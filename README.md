@@ -303,13 +303,17 @@ difference.
   hold the same values at the same places (an unchanged or lightly changed function);
   frames laid out differently are `UNSUPPORTED`, because the extent of the object is unknown.
 
+A difference seen on an explored path is reported even when other paths hit a bound.
+`--explain` prints, under each difference, the two values as expressions over the inputs,
+where they part, and the disassembly of both versions.
+
 `--assume NAME` / `--no-assume NAME` select what is taken for granted; the report always
 prints the set in force:
 
 | name | default | assumption |
 |---|---|---|
 | `sp-aligned` | on | the stack pointer is 8-byte aligned at function entry |
-| `ret32` | on | a function whose r1 differs at return does not return a 64-bit value, unless a caller in the images reads r1 (off: `MAY-DIFFER`) |
+| `ret32` | on | a function whose r1 differs at return does not return a 64-bit value, unless a caller in the images reads r1 (off: `MAY-DIFFER`).  Turn it off when reviewing a patch to code that returns `long long` or `double`: a change confined to the high word is otherwise only a condition printed on an `EQUIVALENT` line |
 | `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
 | `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
 
@@ -333,13 +337,34 @@ open legitimately differs.  Typical examples: gcc at `-O2` does not re-extend a 
 `short` argument that the caller is supposed to have extended while `-O0` does, and a `void`
 function leaves different garbage in r0.
 
-What to expect (the six corpus files of `tests/corpus`, 233 functions, gcc 16 and clang 22;
+What to expect (the six corpus files of `tests/corpus`, gcc 16 and clang 22;
 `cargo test --test bindiff source_free_rates -- --nocapture` prints the table):
 
-RESULTS_TABLE
+| pair (233 functions) | no source: equivalent / may-differ / different / bounded / unsupported | `--assume ext-arity --assume void-r0` | with source |
+|---|---|---|---|
+| gcc `-O0` / `-O2` | 182 / 24 / 1 / 3 / 23 | 206 / 0 / 1 / 3 / 23 | 232, 1 bounded |
+| gcc `-Os` / `-O3` | 206 / 16 / 0 / 4 / 7 | 210 / 12 / 0 / 4 / 7 | 232, 1 bounded |
+| gcc / clang, `-Os` | 179 / 34 / 0 / 4 / 16 | 208 / 5 / 0 / 4 / 16 | 231, 2 bounded |
+| Cortex-M0 / Cortex-M3, gcc `-O2` | 197 / 27 / 0 / 4 / 5 | 224 / 0 / 0 / 4 / 5 | 232, 1 bounded |
+| absolute / `-fropi`, clang M0+ | 230 / 0 / 0 / 3 / 0 | 230 / 0 / 0 / 3 / 0 | 232, 1 bounded |
+| absolute / `-frwpi`, clang M3 | 229 / 1 / 0 / 3 / 0 | 230 / 0 / 0 / 3 / 0 | 232, 1 bounded |
+
+The one `DIFFERENT` is real at machine level and allowed by C: `vol_putc(char)` at `-O2`
+writes the whole argument register to a peripheral register, at `-O0` only its low byte; the
+two differ when the caller passes a register whose upper bits are not the extension of the
+character, which the calling convention forbids and the tool cannot know.  The unsupported
+functions pass the address of a local to a function outside the image from frames laid out
+differently.
+
+Changed code (every `-DMUTANT=n` build of the mutant corpora against the unmutated build,
+gcc `-Os`, `--no-assume ret32`): of 95 mutants 15 are `DIFFERENT`, 75 `MAY-DIFFER` (a changed
+result of a function nothing in the file calls), 1 a data difference, 4 undecided (3
+unsupported, 1 bounded); none is called equivalent and nothing is reported in any other
+function.  With the source all of them are `DIFFERENT`.
 
 Limits of the comparison: loops are explored up to the usual bounds (`BOUNDED`), not proved
-by induction; an access `a[i - 1]` whose constant part falls outside its object is attributed
+by induction; the address of a local stored in a global (rather than passed to the callee)
+is not followed; an access `a[i - 1]` whose constant part falls outside its object is attributed
 to the neighbour; an integer constant that happens to equal an address inside an image is
 taken for a pointer; functions are paired by name only, so a renamed function is one
 `REMOVED` and one `ADDED`; compiler-generated fragments (`.constprop`, `.isra`, `.part`,

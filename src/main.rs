@@ -78,8 +78,10 @@ OPTIONS:
     --old-<OPT>, --new-<OPT>
                            In --compare mode, --symbols, --map, --base, --load and --static-base
                            for one of the two binaries only (unprefixed: for both)
-    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ext-arity, ret32
-    --no-assume <NAME>     (on by default), void-r0 (off by default); the report lists them
+    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ret32 (on by
+    --no-assume <NAME>     default), ext-arity, void-r0 (off by default); the report lists them.
+                           --explain adds, for each difference, both values as expressions
+                           and the code of both versions
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -355,6 +357,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
     let opts = cverif::bindiff::Options {
         verify: a.opts.clone(),
         assume: a.assume.clone(),
+        explain: a.explain.is_some(),
     };
     let src = (!progs.is_empty()).then(|| (&progs[0], &progs[1]));
     let cmp = cverif::bindiff::compare(&images[0], &images[1], src, &opts);

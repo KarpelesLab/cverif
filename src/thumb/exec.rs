@@ -99,11 +99,14 @@ pub struct MachSnap {
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
 
+/// Translation of the address of a data access.
+pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
+
 /// How a machine that is compared with another machine sees data memory.
 #[derive(Clone)]
 pub struct Remap {
     /// Translation applied to the address of every data access.
-    pub addr: std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>,
+    pub addr: AddrMap,
     /// The image data is read from, in the translated address space.
     pub data: std::sync::Arc<Image>,
 }
@@ -812,7 +815,13 @@ impl Machine {
                 // either machine gets the same one.
                 let val = ctx.named_sym(&format!("io{}", self.io.len()), size * 8);
                 let event = 0;
-                self.io.push(VolAccess { write: false, addr, size, val, event });
+                self.io.push(VolAccess {
+                    write: false,
+                    addr,
+                    size,
+                    val,
+                    event,
+                });
                 return val;
             }
             return load(ctx, &r.data, &self.mem, &mut self.data_covered, addr, size);
@@ -830,7 +839,13 @@ impl Machine {
             let (a, io) = self.remapped(ctx, &r, addr, size);
             if io {
                 let event = 0;
-                self.io.push(VolAccess { write: true, addr: a, size, val, event });
+                self.io.push(VolAccess {
+                    write: true,
+                    addr: a,
+                    size,
+                    val,
+                    event,
+                });
                 return;
             }
             addr = a;

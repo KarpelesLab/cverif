@@ -131,9 +131,7 @@ impl Tc {
 
     /// Is the compiler installed and able to generate code for this target?
     fn available(&self) -> bool {
-        let ok = self
-            .try_build(&corpus("arith.c"), "-Os", &["-DCVERIF_PROBE"])
-            .is_ok();
+        let ok = self.try_build(&corpus("arith.c"), "-Os", &["-DCVERIF_PROBE"]).is_ok();
         if !ok {
             eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
         }
@@ -156,6 +154,7 @@ fn options(assume: Assumptions) -> Options {
             ..Default::default()
         },
         assume,
+        explain: false,
     }
 }
 
@@ -184,7 +183,12 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
 }
 
 fn run(a: &Path, b: &Path, src: Option<&Path>) -> Comparison {
-    run_images(load(a), load(b), src.map(|s| vec![s.to_path_buf()]), Assumptions::default())
+    run_images(
+        load(a),
+        load(b),
+        src.map(|s| vec![s.to_path_buf()]),
+        Assumptions::default(),
+    )
 }
 
 fn describe(c: &Comparison) -> String {
@@ -216,6 +220,9 @@ fn paired(c: &Comparison) -> usize {
 fn equivalent(c: &Comparison) -> usize {
     c.funcs.iter().filter(|f| f.is_equivalent()).count()
 }
+
+/// A compiler configuration and an optimisation level.
+type Build = (Tc, &'static str);
 
 /// One line of the result tables printed by the tests.
 fn row(what: &str, c: &Comparison) -> String {
@@ -276,7 +283,7 @@ fn position_independence_with_source() {
 /// pure functions of arith.c, which can differ in nothing but r0, are never DIFFERENT.
 #[test]
 fn source_free_rates() {
-    let pairs: &[((Tc, &str), (Tc, &str))] = &[
+    let pairs: &[(Build, Build)] = &[
         ((GCC_M3, "-O0"), (GCC_M3, "-O2")),
         ((GCC_M3, "-Os"), (GCC_M3, "-O3")),
         ((GCC_M3, "-Os"), (CLANG_M3, "-Os")),
@@ -326,7 +333,11 @@ fn data_layout() {
             continue;
         }
         let src = patch_src();
-        let c = run(&tc.build(&src, "-Os", &[]), &tc.build(&src, "-Os", &["-DREORDER"]), None);
+        let c = run(
+            &tc.build(&src, "-Os", &[]),
+            &tc.build(&src, "-Os", &["-DREORDER"]),
+            None,
+        );
         let what = format!("reordered data, {}", tc.name);
         assert!(paired(&c) >= 14, "{what}\n{}", describe(&c));
         assert!(c.funcs.iter().all(|f| f.is_equivalent()), "{what}\n{}", describe(&c));
@@ -347,9 +358,21 @@ fn patched_function() {
         let src = patch_src();
         let c = run(&tc.build(&src, "-Os", &[]), &tc.build(&src, "-Os", &["-DPATCH"]), None);
         let what = format!("patch, {}", tc.name);
-        let verdict = |n: &str| &c.func(n).unwrap_or_else(|| panic!("{what}: no {n}\n{}", describe(&c))).verdict;
-        assert!(matches!(verdict("clampv"), Verdict::Different(_)), "{what}\n{}", describe(&c));
-        assert!(matches!(verdict("store_limited"), Verdict::Different(_)), "{what}\n{}", describe(&c));
+        let verdict = |n: &str| {
+            &c.func(n)
+                .unwrap_or_else(|| panic!("{what}: no {n}\n{}", describe(&c)))
+                .verdict
+        };
+        assert!(
+            matches!(verdict("clampv"), Verdict::Different(_)),
+            "{what}\n{}",
+            describe(&c)
+        );
+        assert!(
+            matches!(verdict("store_limited"), Verdict::Different(_)),
+            "{what}\n{}",
+            describe(&c)
+        );
         assert_eq!(flagged(&c), ["clampv", "store_limited"], "{what}\n{}", describe(&c));
         let caller = c.func("add_clamped").unwrap();
         assert!(
@@ -493,6 +516,25 @@ const FLOAT_MUTANTS: &[(u32, &str)] = &[
     (16, "mf_negsub"),
 ];
 
+const ARITH_MUTANTS: &[(u32, &str)] = &[
+    (1, "a_div10"),
+    (2, "a_div7"),
+    (3, "a_sdiv8"),
+    (4, "a_sdiv10"),
+    (5, "a_add64"),
+    (6, "a_sub"),
+    (7, "a_below"),
+    (8, "a_divisible3"),
+    (9, "a_mulhi"),
+    (10, "a_rotl5"),
+    (11, "a_lt64"),
+    (12, "a_clamp"),
+    (13, "a_smod7"),
+    (14, "a_ptrdiff"),
+    (15, "a_clz"),
+    (16, "a_mul100"),
+];
+
 /// Every `-DMUTANT=n` build against the unmutated one, without the source: nothing but the
 /// mutated function is reported, and that function is never called equivalent (it is
 /// DIFFERENT or MAY-DIFFER; a limit or an unsupported construct is counted and printed).
@@ -506,7 +548,13 @@ fn expect_mutants_found(file: &str, level: &str, mutants: &[(u32, &str)]) {
     let base = tc.build(&src, level, &[]);
     let (mut hard, mut weak, mut data, mut other) = (0, 0, 0, 0);
     for &(n, func) in mutants {
-        let c = run(&base, &tc.build(&src, level, &[&format!("-DMUTANT={n}")]), None);
+        // A changed high word of a 64-bit result is a difference: nothing is assumed about r1.
+        let strict = Assumptions {
+            ret32: false,
+            ..Default::default()
+        };
+        let mutant = tc.build(&src, level, &[&format!("-DMUTANT={n}")]);
+        let c = run_images(load(&base), load(&mutant), None, strict);
         let what = format!("{file} {level} mutant {n} ({func})");
         let f = c.func(func).unwrap_or_else(|| panic!("{what}: no such function"));
         assert!(
@@ -570,9 +618,10 @@ fn mutants_without_source() {
 }
 
 #[test]
-fn loop_and_float_mutants_without_source() {
+fn loop_float_and_arithmetic_mutants_without_source() {
     expect_mutants_found("mutants_l.c", "-Os", LOOP_MUTANTS);
     expect_mutants_found("mutants_f.c", "-Os", FLOAT_MUTANTS);
+    expect_mutants_found("mutants_a.c", "-Os", ARITH_MUTANTS);
 }
 
 #[test]
@@ -580,6 +629,8 @@ fn mutants_with_source() {
     expect_mutants_different("mutants.c", "-Os", MUTANTS);
     expect_mutants_different("mutants_x.c", "-Os", CALL_MUTANTS);
     expect_mutants_different("mutants_c.c", "-Os", CFEATURE_MUTANTS);
+    expect_mutants_different("mutants_a.c", "-Os", ARITH_MUTANTS);
+    expect_mutants_different("mutants_f.c", "-Os", FLOAT_MUTANTS);
 }
 
 // ----- linked firmware ---------------------------------------------------------------------
@@ -729,8 +780,19 @@ fn command_line() {
     assert!(text.contains("DIFFERENT    clampv"), "{text}");
     assert!(text.contains("assumptions:") && text.contains("sp-aligned"), "{text}");
     let doc = std::fs::read_to_string(&json).unwrap();
-    assert!(doc.contains("\"type\": \"compare\"") && doc.contains("\"different\": true"), "{doc}");
-    assert!(doc.contains("{\"name\": \"clampv\", \"status\": \"DIFFERENT\""), "{doc}");
+    assert!(
+        doc.contains("\"type\": \"compare\"") && doc.contains("\"different\": true"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("{\"name\": \"clampv\", \"status\": \"DIFFERENT\""),
+        "{doc}"
+    );
+    // --explain: the two values as expressions and the code of both versions.
+    let out = cverif(&["--explain"], &old, &new);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("old code:") && text.contains("new code:"), "{text}");
+    assert!(text.contains("cmp r0, #99") && text.contains("cmp r0, #100"), "{text}");
     let out = cverif(&[], &old, &moved);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(String::from_utf8_lossy(&out.stdout).contains("verdict:         EQUIVALENT"));

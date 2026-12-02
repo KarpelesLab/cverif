@@ -61,6 +61,8 @@ pub struct Terms {
     /// the multiply-and-compare form compilers emit.
     rem_facts: HashMap<T, (T, u64, bool)>,
     in_rem_test: bool,
+    /// Extracts already pushed through an if-then-else: shared branches are walked once.
+    ite_extracts: HashMap<(T, u8, u8), T>,
 }
 
 pub fn mask(w: u8) -> u64 {
@@ -89,6 +91,7 @@ impl Terms {
             syms: Vec::new(),
             rem_facts: HashMap::new(),
             in_rem_test: false,
+            ite_extracts: HashMap::new(),
         }
     }
 
@@ -1432,8 +1435,13 @@ impl Terms {
                 self.not(x)
             }
             Node::Ite(c, x, y) => {
+                if let Some(&r) = self.ite_extracts.get(&(a, lo, w)) {
+                    return r;
+                }
                 let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
-                self.ite(c, x, y)
+                let r = self.ite(c, x, y);
+                self.ite_extracts.insert((a, lo, w), r);
+                r
             }
             // clz(x) reaches the width (a power of two) only for x == 0: that bit is the zero test.
             Node::Clz(x) if wa.is_power_of_two() && lo as u32 == wa.trailing_zeros() => {

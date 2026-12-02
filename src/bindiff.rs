@@ -120,6 +120,9 @@ pub const MODEL_ASSUMPTIONS: [&str; 7] = [
 pub struct Options {
     pub verify: VerifyOptions,
     pub assume: Assumptions,
+    /// Explain every reported difference: the two values as expressions, where they differ,
+    /// and the code of both versions.
+    pub explain: bool,
 }
 
 // ----- results ----------------------------------------------------------------------
@@ -165,6 +168,8 @@ pub struct FuncDiff {
     pub via_source: Option<String>,
     pub paths: usize,
     pub millis: u128,
+    /// With `Options::explain`: the difference in detail and both listings.
+    pub explanation: Option<String>,
 }
 
 impl FuncDiff {
@@ -263,6 +268,11 @@ impl Comparison {
                 line.push_str(&d);
             }
             let _ = writeln!(o, "{}", line.trim_end());
+            if let Some(e) = &f.explanation {
+                for l in e.lines() {
+                    let _ = writeln!(o, "    {l}");
+                }
+            }
         }
         for (n, what) in &self.data {
             let _ = writeln!(o, "{:<12} {n}: {what}", "DATA");
@@ -399,7 +409,7 @@ impl Comparison {
             };
             let _ = writeln!(
                 o,
-                "    {{\"name\": {}, \"status\": {}, \"reason\": {reason}, \"old\": {}, \"new\": {}, \"same_code\": {}, \"inlined\": {}, \"conditions\": {}, \"modulo\": {}, \"source\": {}, \"paths\": {}, \"millis\": {}}}{}",
+                "    {{\"name\": {}, \"status\": {}, \"reason\": {reason}, \"old\": {}, \"new\": {}, \"same_code\": {}, \"inlined\": {}, \"conditions\": {}, \"modulo\": {}, \"source\": {}, \"explanation\": {}, \"paths\": {}, \"millis\": {}}}{}",
                 json_str(&f.name),
                 json_str(f.label()),
                 at(f.old),
@@ -414,6 +424,7 @@ impl Comparison {
                         .collect()
                 ),
                 f.via_source.as_ref().map_or("null".into(), |s| json_str(s)),
+                f.explanation.as_ref().map_or("null".into(), |s| json_str(s)),
                 f.paths,
                 f.millis,
                 if i + 1 < self.funcs.len() { "," } else { "" }
@@ -602,7 +613,7 @@ impl Layout {
         }
         // A pointer read from a constant table of the new image: one of a few addresses of
         // the new image, each translated on its own.
-        if ts.is_empty() || !self.from_rom(ctx, addr) {
+        if ts.is_empty() || !self.reads_rom(ctx, addr) {
             return addr;
         }
         let Some(values) = enumerate(ctx, addr, MAX_TABLE_VALUES) else {
@@ -623,7 +634,7 @@ impl Layout {
 
     /// Does the value come out of read-only memory (a load whose address has its constant
     /// part there)?
-    fn from_rom(&self, ctx: &Ctx, t: T) -> bool {
+    fn reads_rom(&self, ctx: &Ctx, t: T) -> bool {
         let mut seen = HashSet::new();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
@@ -721,7 +732,8 @@ fn pair_up(a: &[Named], b: &[Named]) -> Vec<(String, usize, usize)> {
             continue;
         }
         let base = |f: &Option<String>| f.as_ref().map(|f| f.rsplit('/').next().unwrap_or(f).to_string());
-        let once = |l: &[Named], v: &[usize], f: &Option<String>| v.iter().filter(|&&i| base(&l[i].file) == *f).count() == 1;
+        let once =
+            |l: &[Named], v: &[usize], f: &Option<String>| v.iter().filter(|&&i| base(&l[i].file) == *f).count() == 1;
         let (mut ra, mut rb) = (va.clone(), vb.clone());
         for &i in va {
             let f = base(&a[i].file);
@@ -788,7 +800,11 @@ fn same_const(a: &Image, b: &Image, layout: &Layout, ka: u32, kb: u32) -> bool {
 fn first_difference(a: &Image, b: &Image, layout: &Layout, x: &[u8], y: &[u8]) -> Option<(usize, u32, u32)> {
     let mut off = 0usize;
     while off < x.len().min(y.len()) {
-        let n = if off % 4 == 0 && off + 4 <= x.len() { 4 } else { 1 };
+        let n = if off.is_multiple_of(4) && off + 4 <= x.len() {
+            4
+        } else {
+            1
+        };
         let (xs, ys) = (&x[off..off + n], &y[off..off + n]);
         if xs != ys {
             let word = |s: &[u8]| s.iter().rev().fold(0u32, |v, &b| (v << 8) | b as u32);
@@ -823,6 +839,9 @@ struct Space<'a> {
     mmio: Vec<(u32, u32)>,
     /// Lowest and highest address of the segments of both images.
     span: (u32, u32),
+    /// With `Options::explain`: the reported differences (message, detail).
+    explain: bool,
+    notes: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 fn funcs_of(img: &Image) -> Vec<Named> {
@@ -855,7 +874,10 @@ impl<'a> Space<'a> {
             .collect();
         let mut layout = Layout::default();
         for o in &ob {
-            let peer = obj_pairs.iter().find(|p| p.2.addr == o.addr && p.2.name == o.name).map(|p| &p.1);
+            let peer = obj_pairs
+                .iter()
+                .find(|p| p.2.addr == o.addr && p.2.name == o.name)
+                .map(|p| &p.1);
             let same = peer.is_some_and(|p| p.size == o.size && a.read(p.addr, p.size) == b.read(o.addr, o.size));
             let direct = peer.is_some_and(|p| (o.writable && p.writable) || (!o.writable && !p.writable && same));
             layout.objs.push(ObjMap {
@@ -874,13 +896,14 @@ impl<'a> Space<'a> {
                 .filter(|&i| {
                     let o = &layout.objs[i];
                     !o.same
-                        && o.to.is_some_and(|to| match (a.read(to, o.size), b.read(o.start, o.size)) {
-                            (Some(x), Some(y)) => {
-                                oa.iter().any(|p| p.addr == to && p.size == o.size)
-                                    && first_difference(a, b, &layout, x, y).is_none()
-                            }
-                            _ => false,
-                        })
+                        && o.to
+                            .is_some_and(|to| match (a.read(to, o.size), b.read(o.start, o.size)) {
+                                (Some(x), Some(y)) => {
+                                    oa.iter().any(|p| p.addr == to && p.size == o.size)
+                                        && first_difference(a, b, &layout, x, y).is_none()
+                                }
+                                _ => false,
+                            })
                 })
                 .collect();
             if more.is_empty() {
@@ -908,7 +931,9 @@ impl<'a> Space<'a> {
                 .iter()
                 .filter_map(|s| {
                     let at = s.load_addr?;
-                    let free = (0..s.data.len() as u32).step_by(4).all(|o| img.segment_at(at + o).is_none());
+                    let free = (0..s.data.len() as u32)
+                        .step_by(4)
+                        .all(|o| img.segment_at(at + o).is_none());
                     free.then(|| Segment {
                         name: format!("{} (load image)", s.name),
                         addr: at,
@@ -958,10 +983,14 @@ impl<'a> Space<'a> {
             exec: s.exec,
             load_addr: None,
         };
-        let mut da = Image::default();
-        da.segments = a.segments.iter().chain(&stored_a).map(|s| clone(s, 0)).collect();
-        let mut db = Image::default();
-        db.segments = da.segments.iter().map(|s| clone(s, 0)).collect();
+        let da = Image {
+            segments: a.segments.iter().chain(&stored_a).map(|s| clone(s, 0)).collect(),
+            ..Default::default()
+        };
+        let mut db = Image {
+            segments: da.segments.iter().map(|s| clone(s, 0)).collect(),
+            ..Default::default()
+        };
         db.segments
             .extend(b.segments.iter().chain(&stored_b).map(|s| clone(s, layout.delta)));
         layout.rom = db
@@ -993,13 +1022,11 @@ impl<'a> Space<'a> {
                 b.externals.values().cloned().collect(),
             ],
             mmio: mmio.to_vec(),
-            span: a
-                .segments
-                .iter()
-                .chain(&b.segments)
-                .fold((u32::MAX, 0), |(lo, hi), s| {
-                    (lo.min(s.addr), hi.max(s.addr + s.data.len() as u32))
-                }),
+            span: a.segments.iter().chain(&b.segments).fold((u32::MAX, 0), |(lo, hi), s| {
+                (lo.min(s.addr), hi.max(s.addr + s.data.len() as u32))
+            }),
+            explain: false,
+            notes: Default::default(),
         }
     }
 
@@ -1202,7 +1229,7 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
     // Pointers read from constant tables: each value the new one can take must designate
     // what the old one then designates.
     if ctx.tm.as_const(vb).is_none()
-        && sp.layout.from_rom(ctx, vb)
+        && sp.layout.reads_rom(ctx, vb)
         && let Some(values) = enumerate(ctx, vb, MAX_TABLE_VALUES)
     {
         let mut all = true;
@@ -1242,13 +1269,54 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
         Err(Some(env)) => {
             let mut memo = Default::default();
             let (x, y) = (ctx.tm.eval(va, &env, &mut memo), ctx.tm.eval(vb, &env, &mut memo));
-            Ok(Some(format!(
-                "old gives {x:#x}, new gives {y:#x} for {}",
-                witness(ctx, &env)
-            )))
+            let how = format!("old gives {x:#x}, new gives {y:#x} for {}", witness(ctx, &env));
+            if sp.explain {
+                let note = explain_terms(ctx, sp, va, vb, &env);
+                sp.notes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((format!("{what}: {how}"), note));
+            }
+            Ok(Some(how))
         }
         Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
     }
+}
+
+/// The two values that differ as expressions over the inputs, with their values under the
+/// counterexample and the places where the expressions part.
+fn explain_terms(ctx: &Ctx, sp: &Space, va: T, vb: T, env: &Env) -> String {
+    use crate::explain::{Dag, Names, Printer, Style, show_val};
+    let (dag, ids) = Dag::from_terms(&ctx.tm, &[va, vb], Some(env));
+    let names = Names::new(sp.a, None);
+    let pr = Printer::new(&dag, &names, &ids, Style::default());
+    let val = |n: u32| match dag.val(n) {
+        Some(v) => format!("  = {}", show_val(v, dag.width(n))),
+        None => String::new(),
+    };
+    let mut o = String::new();
+    let _ = writeln!(o, "old: {}{}", pr.expr(ids[0]), val(ids[0]));
+    let _ = writeln!(o, "new: {}{}", pr.expr(ids[1]), val(ids[1]));
+    let d = pr.diff(ids[0], ids[1]);
+    if !(d.holes.len() == 1 && d.skeleton == d.holes[0].label) {
+        let _ = writeln!(o, "differ in: {}", d.skeleton);
+        for h in &d.holes {
+            let v = |v: Option<u64>| v.map_or(String::new(), |v| format!("  = {}", show_val(v, h.width)));
+            let _ = writeln!(o, "  {} old: {}{}", h.label, h.source, v(h.source_val));
+            let _ = writeln!(o, "  {} new: {}{}", h.label, h.binary, v(h.binary_val));
+        }
+    }
+    let lets: Vec<_> = pr.lets().into_iter().filter(|l| o.contains(&l.name)).collect();
+    if !lets.is_empty() {
+        let _ = writeln!(o, "where:");
+        for l in lets {
+            let v = l
+                .value
+                .map_or(String::new(), |v| format!("  = {}", show_val(v, l.width)));
+            let _ = writeln!(o, "  {} = {}{v}", l.name, l.text);
+        }
+    }
+    o
 }
 
 /// Prove two observable values equal, or report the input that tells them apart.
@@ -1425,10 +1493,9 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
 fn last_insn(img: &Image, pc: u32) -> bool {
     let site = pc.wrapping_sub(1);
     img.is_data_in_code(pc)
-        || img
-            .symbols
-            .iter()
-            .any(|s| s.kind == SymKind::Func && s.size > 0 && site.wrapping_sub(s.addr) < s.size && pc - s.addr >= s.size)
+        || img.symbols.iter().any(|s| {
+            s.kind == SymKind::Func && s.size > 0 && site.wrapping_sub(s.addr) < s.size && pc - s.addr >= s.size
+        })
 }
 
 fn describe(e: &Exit) -> String {
@@ -1623,7 +1690,11 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
             }
             continue;
         }
-        let word = if i < 4 { format!("r{i}") } else { format!("sp[{}]", 4 * (i - 4)) };
+        let word = if i < 4 {
+            format!("r{i}")
+        } else {
+            format!("sp[{}]", 4 * (i - 4))
+        };
         let known = facts.needs.get(name).is_some_and(|n| n.0 >> i & 1 != 0);
         if known {
             continue;
@@ -1634,6 +1705,25 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
             n.0 |= 1 << i;
             n.1.insert(i as u8, format!("{what}: {how}"));
         }
+    }
+    // What the callee reaches may itself hold the address of a stack object further down.
+    while let Some(from) = p.escaped {
+        let mut lowest = from;
+        for (addr, size) in frame_slots(ctx, job, p, from) {
+            for side in 0..2 {
+                let v = frame_read(ctx, job, p, side, addr, size);
+                if size == 4 && ctx.region(v).is_some() {
+                    lowest = lowest.min(match ctx.tm.const_diff(v, sp0) {
+                        Some(d) => d as u32 as i32 as i64,
+                        None => i64::MIN,
+                    });
+                }
+            }
+        }
+        if lowest == from {
+            break;
+        }
+        p.escaped = Some(lowest);
     }
     if let Some(from) = p.escaped {
         // The callee may read the frame: it must hold the same values at the same places.
@@ -1752,14 +1842,17 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };
                     prove_same(ctx, sp, fa, fb, &format!("callee-saved register {name} at return"))?;
                 }
+                // A register both sides leave holding what a call clobbered is no result.
+                let garbage = |ctx: &Ctx, t: T| matches!(ctx.tm.node(t), Node::Sym(id) if ctx.tm.sym_name(*id).starts_with("clob"));
                 let (a0, b0) = (p.m[0].regs[0], p.m[1].regs[0]);
                 if facts.ret0_diff.is_none()
+                    && !(garbage(ctx, a0) && garbage(ctx, b0))
                     && let Some(how) = difference(ctx, sp, a0, b0, "r0 at return")?
                 {
                     facts.ret0_diff = Some(format!("r0 at return: {how}"));
                 }
                 let (a1, b1) = (p.m[0].regs[1], p.m[1].regs[1]);
-                if !facts.ret1_diff && !sp.corr(ctx, a1, b1) {
+                if !facts.ret1_diff && !(garbage(ctx, a1) && garbage(ctx, b1)) && !sp.corr(ctx, a1, b1) {
                     let e = ctx.tm.eq(a1, b1);
                     facts.ret1_diff = !ctx.implied(e);
                 }
@@ -1981,7 +2074,11 @@ fn complete(v: &Verdict) -> bool {
 // ----- data ---------------------------------------------------------------------------
 
 fn compare_data(sp: &Space, out: &mut Comparison) {
-    let local = |n: &str| n.starts_with(".L") || n.starts_with("__");
+    // Labels and what the compiler generates (switch tables) are no objects of the program:
+    // the code that uses them is compared.
+    let local = |n: &str| {
+        n.starts_with(".L") || n.starts_with("__") || n.starts_with("CSWTCH.") || n.starts_with("switch.table")
+    };
     for (name, x, y) in &sp.obj_pairs {
         if local(name) {
             continue;
@@ -2024,7 +2121,8 @@ fn compare_data(sp: &Space, out: &mut Comparison) {
 /// Compare two images.  With `src` (the source parsed for the old and for the new image) every
 /// function is first verified against the source on both sides.
 pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &Options) -> Comparison {
-    let sp = Space::new(a, b, &opts.verify.mmio);
+    let mut sp = Space::new(a, b, &opts.verify.mmio);
+    sp.explain = opts.explain;
     let mut out = Comparison {
         assume: opts.assume.clone(),
         with_source: src.is_some(),
@@ -2113,7 +2211,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             } else if !matches!(raw[i].verdict, Verdict::Different(_)) {
                 // Keep the call-by-call result and what it says about the callees.
             } else {
-                let Verdict::Different(old) = &raw[i].verdict else { unreachable!() };
+                let Verdict::Different(old) = &raw[i].verdict else {
+                    unreachable!()
+                };
                 let why = match &r.verdict {
                     Verdict::Bounded(w) | Verdict::Inconclusive(w) | Verdict::Unsupported(w) => w.clone(),
                     _ => String::new(),
@@ -2155,7 +2255,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let mut changed = false;
             for (i, r) in raw.iter().enumerate() {
                 let f = &r.facts;
-                let mut u = if complete(&r.verdict) { f.in_always | f.in_r0 } else { 0xff };
+                let mut u = if complete(&r.verdict) {
+                    f.in_always | f.in_r0
+                } else {
+                    0xff
+                };
                 if read[i][1] {
                     u |= f.in_r1;
                 }
@@ -2270,8 +2374,10 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             via_source: None,
             paths: r.paths,
             millis: r.millis,
+            explanation: None,
         };
-        if complete(&r.verdict) {
+        // A difference seen on an explored path stands even if other paths hit a bound.
+        if complete(&r.verdict) || matches!(r.verdict, Verdict::Bounded(_)) {
             let f = &r.facts;
             let mut hard: Option<String> = None;
             let mut weak: Vec<String> = Vec::new();
@@ -2283,7 +2389,13 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 let why = &whys[&(mask.trailing_zeros() as u8)];
                 let words: Vec<String> = (0..ARG_WORDS)
                     .filter(|w| mask >> w & 1 != 0)
-                    .map(|w| if w < 4 { format!("r{w}") } else { format!("sp[{}]", 4 * (w - 4)) })
+                    .map(|w| {
+                        if w < 4 {
+                            format!("r{w}")
+                        } else {
+                            format!("sp[{}]", 4 * (w - 4))
+                        }
+                    })
                     .collect();
                 if opts.assume.ext_arity {
                     d.conditions
@@ -2429,6 +2541,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             via_source: Some(how),
             paths: 0,
             millis: 0,
+            explanation: None,
         });
     }
     // Functions only one image has.
@@ -2451,6 +2564,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 via_source: None,
                 paths: 0,
                 millis: 0,
+                explanation: None,
             });
         }
     }
@@ -2458,6 +2572,31 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         let key = |d: &FuncDiff| (d.old.or(d.new).map_or(0, |x| x.0), d.old.is_none());
         key(x).cmp(&key(y)).then(x.name.cmp(&y.name))
     });
+    if opts.explain {
+        let notes = std::mem::take(&mut *sp.notes.lock().unwrap_or_else(|e| e.into_inner()));
+        let (na, nb) = (crate::explain::Names::new(a, None), crate::explain::Names::new(b, None));
+        for d in diffs.iter_mut() {
+            let (Verdict::Different(why) | Verdict::MayDiffer(why)) = &d.verdict else {
+                continue;
+            };
+            let mut o = String::new();
+            if let Some((_, note)) = notes.iter().find(|n| why.contains(&n.0)) {
+                o.push_str(note);
+            }
+            for (label, image, names, at) in [("old", a, &na, d.old), ("new", b, &nb, d.new)] {
+                if let Some((addr, size)) = at {
+                    let _ = writeln!(o, "{label} code:");
+                    o.push_str(&crate::explain::binary::listing(
+                        image,
+                        names,
+                        addr & !1,
+                        (addr & !1) + size,
+                    ));
+                }
+            }
+            d.explanation = Some(o);
+        }
+    }
     out.funcs = diffs;
     out
 }
