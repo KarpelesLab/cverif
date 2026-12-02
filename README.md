@@ -658,6 +658,216 @@ What the numbers say:
   file defines is in no coverage figure on the source side; its code in the
   binary counts as unproved.
 
+## Constant-time code
+
+Cryptographic code is written so that its running time does not depend on its secrets: no
+branch on a key byte, no table indexed by one, no division of one.  A compiler is free to undo
+that, since C says nothing about time: a mask computed from a comparison can come back as a
+branch.  cverif proves, for the functions a project marks, that the *binary* is constant time
+with respect to the marked secrets.
+
+### Marking functions and secrets
+
+`include/cverif.h` defines two macros.  cverif predefines `__CVERIF__`, compilers do not, so
+for a compiler they expand to nothing (no warning, not even with `-Wall -Wextra -Werror`):
+
+```c
+#include "cverif.h"
+
+SECRET uint8_t device_key[16];                       /* the contents of an object */
+
+CT int ct_compare(const uint8_t *SECRET a,           /* the bytes a points to */
+                  const uint8_t *SECRET b, size_t n) /* n: public */
+{
+    uint32_t d = 0;
+    for (size_t i = 0; i < n; i++)
+        d |= a[i] ^ b[i];
+    return (int)((1 & ((d - 1) >> 8)) - 1);
+}
+
+CT uint32_t ct_select(SECRET uint32_t bit, SECRET uint32_t a, SECRET uint32_t b);
+```
+
+`CT` marks a function, on its definition or on any declaration.  `SECRET` on a pointer parameter
+makes the memory it points to secret (the pointer value stays public); on any other parameter,
+its value; on an object, its contents.  Marks on any declaration of a function count.
+Everything not marked is public.  For code that cannot be edited:
+
+```
+cverif fw.elf src/ --constant-time aes_encrypt:*key,*state --secret round_keys
+cverif fw.elf src/ --constant-time mix:k            # the value of parameter k
+cverif fw.elf src/ --constant-time mix:0            # parameters by position, from 0
+```
+
+The timing model is that of the core the binary is for: the core clang records in the build
+attributes, or `--cpu` (and `--fpu`).  GCC records only the architecture; an ARMv7E-M build
+without `--cpu` is checked under the rules of the Cortex-M4 and the M7 together, the stricter
+of each.
+Constant-time checking is part of the normal mode only, not of `--compare`.  `-U __CVERIF__` makes cverif
+ignore the annotations, as a compiler does.
+
+### What is proved
+
+On every path of the machine code of a marked function explored by the equivalence proof,
+under the source's defined-behaviour preconditions:
+
+1. every branch condition is independent of the secrets: conditional branches, compare and
+   branch, the conditions of instructions in IT blocks, table branches, computed jumps and calls,
+   loop exits and returns.  The one exception is an IT block whose condition depends on secrets
+   and whose conditional instructions are all single-cycle data processing on the core: an
+   instruction that fails its condition takes one cycle, so the time is the same, and the block
+   is executed as a select (the path does not fork on a secret).  A conditional load (one cycle
+   when it fails, two when it executes), store, branch, return or multi-cycle instruction there
+   is a violation;
+2. every load and store address is independent of the secrets;
+3. instructions whose time depends on their operands get no operand that depends on the secrets
+   (see the timing model below);
+4. a call passes nothing that depends on the secrets, as an argument or as the target, and no
+   pointer into secret memory, unless the callee is a function marked constant time and the
+   parameter receiving it is secret there (the caller's claim then rests on the callee's, as the
+   report says), or the callee is `memcpy`, `memmove`, `memset` or their `__aeabi_` forms, which
+   may copy or fill secret bytes but must get public addresses and lengths.  Every other run-time
+   routine of the compiler (division, 64-bit arithmetic, soft float, bit counts) is taken to be
+   variable time: libgcc's are.
+
+"Independent" is decided exactly, by self-composition: a second copy of the secret inputs is
+made (secret symbols renamed, secret memory read from a memory of its own) and the term is
+proved equal to its copy, with the same public inputs, under the path condition; every earlier
+branch having been proved independent, both copies follow the path.  The prover is the one of
+the equivalence proof, so masking idioms are accepted however they are written: `x ^ x`,
+`-(c) & m`, `(a & m) | (b & ~m)`, a borrow computed with shifts.  A term that mentions no
+secret is accepted without asking the prover.
+
+What is secret: the value of a secret parameter that is not a pointer; every byte loaded
+through an address computed from a secret pointer (the whole object is unknown, so any load
+based on the pointer reads secret memory); the contents of a secret object; anything computed
+from these, including values stored to memory and loaded back; after a call that was given
+secrets, its results and all of memory.
+
+### Results
+
+```
+PROVED       ct_min             24 bytes     1 paths       0 ms  [constant time]
+PROVED       ct_memcmp          50 bytes     7 paths       9 ms  [constant time (every loop iteration, by induction)]
+CT-VIOLATION leak_sbox          16 bytes     1 paths       0 ms  the address of a 1-byte load depends on secrets at 0x1019a <leak_sbox+0x6> (source ct.c:151): 0x102dd with secret x = 0x1; 0x102dc with secret x = 0x0
+CT-VIOLATION leak_mod           10 bytes     1 paths       0 ms  `udiv r3, r0, r1` gets an operand that depends on secrets; on the Cortex-M3 it takes 2 to 12 cycles: the divide finishes early when dividend and divisor are close in size at 0x101a4 <leak_mod+0x0> (source ct.c:156): 0x80000000 with secret x = 0x80000000; 0x7fffffff with secret x = 0x7fffffff
+...
+constant time:   23 proved, 2 bounded, 10 violations, 0 not established
+verdict:         CT-VIOLATION - a function marked constant time is not
+```
+
+* `CT-VIOLATION` (`"ct-violation"` in the JSON) gives the reason, the instruction, the source
+  line and a witness: two assignments of the secrets, with the same public inputs, under which
+  the branch goes the other way, or the address or operand differs.  The source line is that of
+  the instruction when the binary has debug information (`-g`; DWARF line tables, relocatable
+  objects included), else that of the source branch on the same condition if there is one.  A
+  violation sets the score to 0 and the exit status to 1, as a mismatch does.  A MISMATCH takes
+  precedence: constant time is not checked on code that differs from its source.
+* A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
+  the note `[constant time]`.
+* `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
+* The JSON entry of a marked function has `"constant_time": {"claim": "proved" | "bounded" |
+  "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
+  "violation": {"reason", "address", "symbol", "symbol_offset", "file", "line", "witness"}}`.
+
+A function given secrets by a marked caller that is itself a violation makes the caller one
+("gives secrets to f, which is not constant time"); one that is not proved constant time is
+named on the caller's line (`[constant time, provided f: bounded is]`).
+
+**Loops.**  Loops explored to a bound give a bounded claim.  A loop proved by induction
+(see [How it works](#how-it-works)) is constant time for every iteration only if the induction
+says so.  The induction state is extended with a fact per location of the loop state, "the same
+in both copies": in the step, which starts from any state the loop relation allows, the
+locations without it are renamed in the second copy like secrets (as are the condition flags,
+and world memory when the loop changes it and stores a secret value there).  The facts are
+weakened to a fixed point: each must hold on the first arrival at the loop head and be
+preserved by every iteration, or it is dropped and everything is checked again.  The
+obligations of the last round's step then hold in every iteration.  If one fails there, the
+loop's state may not be reachable, so it is not reported as a violation: the function is
+`BOUNDED` ("equivalence proved by induction; constant time only for the loop iterations
+explored", with the obligation).
+
+### Timing model
+
+What each core's documentation says, and what cverif takes from it.  Anything that no Arm
+document gives as a fixed cycle count is treated as depending on its operands.
+
+| Core | Variable time (operands must be public) | IT blocks under a secret condition may hold | Source, and what was checked |
+|---|---|---|---|
+| Cortex-M0, M0+, M1 (ARMv6-M) | nothing: no divide, long multiply or FPU (the `__aeabi_` helpers are refused instead); `MULS` takes 1 or 32 cycles according to how the core was built, not according to its operands | no IT blocks | M0 TRM (DDI 0432) table 3-1, as quoted in Arm's and NXP's material for `MULS`; the M0+ TRM (DDI 0484) was not read |
+| Cortex-M3 (ARMv7-M) | `SDIV`/`UDIV` (finish early when dividend and divisor are close in size, 2–12 cycles); `UMULL`/`SMULL`/`UMLAL`/`SMLAL` (operands below 64K in magnitude finish early, 3–7 cycles) | data processing, `MUL` (1 cycle); not `MLA`/`MLS` (2) | M3 TRM DDI 0337B, table 17-1 (checked: `MUL` 1, `MLA`/`MLS` 2, the early-termination notes); the 2–12 range from the r2p1 summary table |
+| Cortex-M4 (ARMv7E-M) | `SDIV`/`UDIV` (2–12 cycles "dependent on the values of the input operands"); nothing else: every multiply, `MLA`/`MLS`, long multiplies and the DSP multiplies take 1 cycle; every FPv4-SP instruction has a fixed count (`VDIV`/`VSQRT` 14), subnormal operands are processed in hardware | data processing and every multiply | M4 TRM 100166_0001_00 (r0p1): tables 3-1 and 3-2, table 7-1 and sections 7.2.2–7.2.4 (checked) |
+| Cortex-M7 (ARMv7E-M) | `SDIV`/`UDIV`, long multiplies, every FPU instruction that computes (no published cycle table) | data processing only | M7 TRM gives no instruction timings |
+| ARMv7E-M, core not recorded | the M7's | data processing only | — |
+| Cortex-M23 (ARMv8-M Baseline) | `SDIV`/`UDIV`: 17 or 34 cycles as a build option, not documented as independent of the operands | no IT blocks | Arm's Cortex-M23 product page |
+| Cortex-M33, M35P (ARMv8-M Mainline) | `SDIV`/`UDIV`, long multiplies, every FPU instruction that computes | data processing only | the M33 TRM gives no instruction timings |
+| unknown | all of the above | data processing only | — |
+
+"Data processing" is: arithmetic and logic with immediate or shifted-register operands, shifts
+by a register, `MOVW`/`MOVT`, `ADR`, the extends, bit-field instructions, `CLZ`, `RBIT`, `REV*`,
+`SSAT`/`USAT`, `NOP`, none of them writing the PC (all 1 cycle in the M3 and M4 tables).  The
+rule for IT blocks also rests on an instruction that fails its condition taking one cycle: the
+M3 and M4 tables say so of branches and conditional loads only; for the others it is an
+assumption.  Floating-point instructions in such a block are refused.  Loads and stores
+(including `VLDR`/`VSTR`/`VLDM`/`VSTM`/`VPUSH`/`VPOP`), branches and calls take a time that
+depends on their addresses, register lists and targets, which are public by (1) and (2).  The
+floating-point registers s0–s31 and the FPU flags are part of the self-composition like the
+core registers: a secret in an FPU register is a secret, a `VCMP` of a secret copied to the
+flags by `VMRS APSR_nzcv` makes the branch on it a violation, and in a loop proved by induction
+each FPU register is a location with its own fact.  Moves, `VABS`, `VNEG` and `VSEL` only move
+bits and are never variable.
+
+### Limits of the constant-time claim
+
+* What is modelled is the core's instruction timing.  Caches and branch predictors (Cortex-M7,
+  cores with a flash accelerator) are not, beyond refusing secret-dependent addresses and
+  branches, which is what they need; neither are bus contention, wait states and DMA, which
+  likewise depend on addresses only.  Power and electromagnetic side channels are out of scope:
+  a value that is computed in constant time still leaks through what it is.
+* Public pointers are taken not to point into secret memory, and secret objects not to overlap
+  public ones; a pointer stored inside a secret object is itself secret, so code that follows it
+  is reported.  An index into an image object that cverif cannot attribute to an object counts
+  as a read of secret memory when there are secret objects.
+* After a call that was given secrets (to a constant-time function or to `memcpy`), all of
+  memory is treated as secret: later loads through public pointers then count as secret values.
+* An external function is assumed to read secret memory only through its arguments (checked);
+  secrets it reaches by other means are not seen.  The library routines accepted with secret
+  contents (`memcpy`, `memmove`, `memset`) are trusted by name not to depend on contents.
+* A secret object in read-only memory is `UNSUPPORTED`: its contents are constants to the analysis.
+* Calls to functions verified on their own are compared as calls (see the MicroPython section):
+  a constant-time caller that gives secrets to such a function rests on that function's own
+  constant-time claim, which the report names; secrets given to a function that is not marked
+  constant time, or that is and is not, make the caller a violation.
+* The claim covers the paths the equivalence proof explores; a `BOUNDED` function has a bounded
+  claim, and a function that is not proved equivalent no claim.
+* A function whose selects on secrets the equivalence proof cannot follow (a stack address
+  chosen by a secret) gets its equivalence verdict from a second run without the selects, and no
+  constant-time claim unless a violation was found.
+
+### What the compilers do
+
+`tests/corpus/ct.c` holds constant-time idioms, leaky functions and candidates for leaks
+introduced by the compiler; `tests/ct.rs` builds it with GCC 16.2 and Apple clang 21 for the
+Cortex-M0, M3 and M4 (soft float) and the M4 and M7 with hard float at `-O0 -O1 -O2 -O3 -Os`
+(clang also `-Oz`) and expects every result.  The
+compilers turn constant-time C into secret-dependent code in these builds:
+
+| function (C idiom) | where | machine code |
+|---|---|---|
+| `ct_min`, `ct_max` (borrow computed with shifts, Hacker's Delight 2-12) | clang, M0, `-O1` and up | `bmi`: the comparison is recognised and the select made a branch |
+| `ct_lookup` (scan of a whole table with an equality mask) | clang, M0, `-O1` and up | `cmp; beq` around a conditional load of the entry: a branch on the index |
+| `ct_calls_ct` (calls `ct_select`, a masked select) | clang, M0, `-O1` and up | once inlined, the mask of a 0/1 value becomes `beq` |
+| `cand_bool_acc` (`ok &= a[i] == b[i]` over 16 bytes) | clang, M0, `-O1 -Os -Oz` | an early exit at the first difference |
+| `cand_mask_lt64` (mask from a 64-bit `a < b` selects between two arguments) | GCC M3/M4 `-O2 -O3 -Os`, M7 `-O1` and up; clang M3/M4/M7 `-O1` and up; every M0 build | GCC: `cmp; sbcs; bcs` choosing the stack argument to load, or with hard float `it`-conditional `ldrd`; clang: the address of the argument to load chosen by `it cc; movcc`, then loaded |
+| `cand_abs` (`(x ^ m) - m`, `m = x >> 31`) | clang, M3/M4/M7, `-Os -Oz` | `it pl; bxpl lr` (a conditional return) or `bpl` |
+| `cand_mask_lt`, `cand_select_nz`, `cand_min_lt`, `cand_max_s`, `cand_eq_mask`, `cand_lookup_eq` (masks from `<`, `!= 0`, `==`) | M0: GCC `-O1` and up (`cand_max_s` also at `-O0`; never `cand_eq_mask`; `cand_lookup_eq` not at `-O3`), clang at every level | a branch on the comparison (ARMv6-M has no IT blocks) |
+| `cand_ternary` (`c ? a : b`) | `-O0` everywhere; M0 at every level | a branch (not constant-time C to begin with) |
+
+The hard-float builds leak where the soft-float builds of the same core do.  On the M3, M4 and
+M7 every other idiom of the corpus (masks from comparisons and from `!= 0`,
+equality masks, table scans, conditional swaps, a Montgomery-ladder step, rotations) is
+constant time at every level with both compilers.
+
 ## What the output means
 
 Per function:
@@ -669,6 +879,7 @@ Per function:
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
 | `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
+| `CT-VIOLATION` | A function marked constant time whose machine code is not: the message gives the instruction, the source line and two secret inputs that show it (see [Constant-time code](#constant-time-code)). |
 
 Overall:
 
@@ -680,7 +891,7 @@ Overall:
 - **Initialised data** — the initial contents of every object the source
   defines are compared with the image.
 - **Score** — the mean of the two coverages, or 0 as soon as anything provably
-  differs.
+  differs or a function marked constant time is not.
 - **Optimisation** — a best guess at the `-O` level from the shape of the
   code, with ties shown when levels produce indistinguishable code. Flags
   recorded in debug info are reported separately as *declared*, because they
@@ -1149,6 +1360,10 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   up as a `DATA` difference, not in each function reading it.
 - The C front end is its own implementation and uses built-in versions of the
   common standard headers; unusual GNU extensions may not parse.
+- Constant time: instruction timing only (no caches, predictors, bus or power and EM side
+  channels); public pointers are assumed not to point into secret memory; all of memory counts
+  as secret after a call given secrets; `memcpy`/`memmove`/`memset` are trusted by name; not
+  checked in `--compare`.  See [Constant-time code](#limits-of-the-constant-time-claim).
 
 ## Building and testing
 
@@ -1182,6 +1397,10 @@ proved, and require deliberately altered builds to be rejected. They cover:
 `tests/vla_asm.rs` covers variable-length arrays, `alloca` and inline
 assembly with GCC and clang for Cortex-M0+ and M3 at `-O0 -Os -O2`, with
 mutants of both and with hand-written frames that misplace the stack pointer.
+
+`tests/ct.rs` builds the constant-time corpus with GCC and clang for Cortex-M0, M3 and M4 at
+every level (with `-Wall -Wextra -Werror`, so the annotations of `include/cverif.h` cost a
+compiler nothing) and expects each function's verdict, including where the compilers leak.
 
 `tests/discover.rs` strips the symbols from linked images and measures what
 `--discover` finds against the ELF file (function starts and `$t`/`$d` bytes),
