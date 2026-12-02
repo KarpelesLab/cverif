@@ -198,7 +198,7 @@ fn build(tc: Toolchain, level: &str, extra: &[&str], tag: &str) -> Build {
 fn check(image: Image) -> Report {
     // Term construction recurses deeply; use a generous stack like the CLI does.
     std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(32 << 20)
         .spawn(move || {
             let files = cverif::c::collect_sources(&fw()).expect("sources");
             let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");

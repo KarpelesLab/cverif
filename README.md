@@ -130,7 +130,7 @@ Per function:
 | Status | Meaning |
 |---|---|
 | `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
-| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop whose trip count depends on the input. The proof covers the explored trip counts only. |
+| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. |
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
 | `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
@@ -219,8 +219,16 @@ out-of-range value to an integer is undefined behaviour.
 cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 `INCONCLUSIVE` or `BOUNDED` rather than silently accepted, except where noted:
 
-- Loops with an input-dependent trip count are proved up to an exploration
-  bound, not by induction.
+- **Loops.** A loop whose trip count depends on the input is proved by
+  induction when the binary loops the way the source does: cverif pairs a
+  point in the source loop with one in the machine loop, finds a relation
+  between the two states and proves that it holds on entry and is preserved by
+  every iteration. Peeled, rotated and plainly unrolled loops are handled.
+  Loops unrolled with a remainder loop, vectorised, or replaced by a closed
+  form or a library call, loops in callees followed from their caller, and
+  recursion are explored to a bound and reported `BOUNDED`. A proof by
+  induction shows that the binary computes what the source computes whenever
+  the source terminates; it does not show that the loop terminates.
 - Variadic function definitions, inline assembly and volatile bit-fields.
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a

@@ -16,6 +16,8 @@ pub enum Exit {
     Call { name: String },
     /// UDF executed (what `__builtin_trap` compiles to).
     Trap,
+    /// Stopped on arrival at a cut address (a loop head chosen by the driver).
+    Cut(u32),
 }
 
 pub enum Callee {
@@ -74,6 +76,24 @@ pub struct Machine {
     pub known_indirect: Vec<T>,
     /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
     pub indirect: Option<T>,
+    /// Addresses at which a proof segment may end (loop cut points), or that are being watched.
+    pub cuts: Vec<u32>,
+    /// Number of arrivals at cut addresses after which execution stops.
+    pub cut_stop: usize,
+    /// State at each arrival at a cut address.
+    pub cut_snaps: Vec<MachSnap>,
+    /// Execution starts at a cut address: the first instruction is not an arrival.
+    pub at_start: bool,
+    /// Targets of backward jumps taken so far.
+    pub back_targets: Vec<u32>,
+}
+
+/// The machine state when control reached a cut address.
+#[derive(Clone, Debug)]
+pub struct MachSnap {
+    pub pc: u32,
+    pub regs: [T; 16],
+    pub mem: Mem,
 }
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
@@ -156,7 +176,18 @@ impl Machine {
             plain: Vec::new(),
             known_indirect: Vec::new(),
             indirect: None,
+            cuts: Vec::new(),
+            cut_stop: usize::MAX,
+            cut_snaps: Vec::new(),
+            at_start: false,
+            back_targets: Vec::new(),
         }
+    }
+
+    /// Replace the condition flags by unknown values.
+    pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
+        let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
+        self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));
     }
 
     pub fn read32(&mut self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
@@ -170,7 +201,7 @@ impl Machine {
 
     /// Continue at `addr` after a helper routine that preserves every register except LR and the flags.
     pub fn resume_at(&mut self, ctx: &mut Ctx, k: usize, addr: u32) {
-        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
+        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);
         self.regs[14] = clob(ctx, "lr", 32);
         self.regs[12] = clob(ctx, "r12", 32);
         let (n, z, c, v) = (
@@ -186,7 +217,7 @@ impl Machine {
     }
 
     pub fn finish_call(&mut self, ctx: &mut Ctx, k: usize, lo: Option<T>, hi: Option<T>) {
-        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
+        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);
         self.regs[0] = lo.unwrap_or_else(|| clob(ctx, "r0", 32));
         self.regs[1] = hi.unwrap_or_else(|| clob(ctx, "r1", 32));
         self.regs[2] = clob(ctx, "r2", 32);
@@ -221,7 +252,7 @@ impl Machine {
                 && (d as u32 as i32 as i64) < sp
             {
                 self.clobbers += 1;
-                let k = ctx.named_sym(&format!("clob.stack{}", self.clobbers), 8);
+                let k = ctx.event_sym(&format!("clob.stack{}", self.clobbers), 8);
                 // Bytes of the entry still above the stack pointer keep their value.
                 let d = d as u32 as i32 as i64;
                 let keep = (d + w.size as i64 - sp).clamp(0, w.size as i64) as u8;
@@ -1363,6 +1394,9 @@ impl Machine {
         let addr = v as u32 & !1;
         match classify(addr) {
             Callee::Internal => {
+                if addr <= self.pc && ret_to.is_none() && !self.back_targets.contains(&addr) {
+                    self.back_targets.push(addr);
+                }
                 self.pc = addr;
                 Ok(None)
             }
@@ -1390,6 +1424,19 @@ impl Machine {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
             let in_it = self.itstate & 0xf != 0;
+            if !self.cuts.is_empty() {
+                if !self.at_start && !in_it && self.cuts.contains(&pc) {
+                    self.cut_snaps.push(MachSnap {
+                        pc,
+                        regs: self.regs,
+                        mem: self.mem.clone(),
+                    });
+                    if self.cut_snaps.len() >= self.cut_stop {
+                        return Ok(Exit::Cut(pc));
+                    }
+                }
+                self.at_start = false;
+            }
             let bytes = image.read(pc, 4).or_else(|| image.read(pc, 2));
             let Some(insn) = bytes.and_then(|b| decode(b, pc, in_it)) else {
                 return Err(Stop::Unsupported(format!("truncated instruction at {pc:#x}")));

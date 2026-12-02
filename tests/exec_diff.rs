@@ -244,6 +244,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         Ok(Exit::Return) => End::Return,
         Ok(Exit::Call { .. }) => End::Left,
         Ok(Exit::Trap) => End::Trap,
+        Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");
             return Err(format!("unsupported: {}", s.split(" 0x").next().unwrap_or("")));
