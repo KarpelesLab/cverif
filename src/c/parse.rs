@@ -33,6 +33,8 @@ struct Declarator {
     loc: Loc,
     /// Parameter names when the declarator declares a function.
     params: Vec<Option<Rc<str>>>,
+    /// Which parameters are `restrict`-qualified pointers.
+    restrict: Vec<bool>,
     is_const: bool,
 }
 
@@ -49,6 +51,8 @@ pub struct Parser<'a> {
     cur_ret: TypeId,
     cur_fn_name: Rc<str>,
     last_params: Vec<Option<Rc<str>>>,
+    last_param_restrict: Vec<bool>,
+    last_restrict: bool,
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
     noreturn_seen: bool,
@@ -138,6 +142,8 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         cur_ret: VOID,
         cur_fn_name: "".into(),
         last_params: Vec::new(),
+        last_param_restrict: Vec::new(),
+        last_restrict: false,
         last_const: false,
         noreturn_seen: false,
         aligned: 0,
@@ -443,6 +449,7 @@ impl<'a> Parser<'a> {
         };
         let mut fields: Vec<Field> = Vec::new();
         // (name, type, bit-field width)
+        #[allow(clippy::type_complexity)]
         let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
         while !self.eat("}") {
@@ -675,10 +682,13 @@ impl<'a> Parser<'a> {
             }
             ty = self.prog.ptr_to(ty);
             self.last_const = false;
+            self.last_restrict = false;
             loop {
                 if self.eat_kw("const") {
                     self.last_const = true;
-                } else if !(self.eat_kw("volatile") || self.eat_kw("restrict") || self.eat_kw("_Atomic")) {
+                } else if self.eat_kw("restrict") {
+                    self.last_restrict = true;
+                } else if !(self.eat_kw("volatile") || self.eat_kw("_Atomic")) {
                     break;
                 }
             }
@@ -720,15 +730,18 @@ impl<'a> Parser<'a> {
             None
         };
         self.last_params = Vec::new();
+        self.last_param_restrict = Vec::new();
         let is_const = self.last_const;
         let ty = self.type_suffix(ty)?;
         let params = std::mem::take(&mut self.last_params);
+        let restrict = std::mem::take(&mut self.last_param_restrict);
         self.attrs()?;
         Ok(Declarator {
             ty,
             name,
             loc,
             params,
+            restrict,
             is_const,
         })
     }
@@ -737,6 +750,7 @@ impl<'a> Parser<'a> {
         if self.eat("(") {
             let mut params = Vec::new();
             let mut names = Vec::new();
+            let mut restricts = Vec::new();
             let mut variadic = false;
             let mut proto = true;
             if self.eat(")") {
@@ -763,8 +777,12 @@ impl<'a> Parser<'a> {
                     }
                     let (base, _) = self.declspec()?;
                     let saved = (std::mem::take(&mut self.last_params), self.last_const);
+                    let saved_restrict = (std::mem::take(&mut self.last_param_restrict), self.last_restrict);
+                    self.last_restrict = false;
                     let d = self.declarator(base)?;
+                    restricts.push(self.last_restrict && d.params.is_empty());
                     (self.last_params, self.last_const) = saved;
+                    (self.last_param_restrict, self.last_restrict) = saved_restrict;
                     let pty = match self.prog.ty(d.ty).clone() {
                         Type::Array(e, _) => self.prog.ptr_to(e),
                         Type::Func(_) => self.prog.ptr_to(d.ty),
@@ -780,6 +798,7 @@ impl<'a> Parser<'a> {
             }
             let ret = self.type_suffix(ty)?;
             self.last_params = names;
+            self.last_param_restrict = restricts;
             return Ok(self.prog.intern(Type::Func(Rc::new(FuncType {
                 ret,
                 params,
@@ -1309,6 +1328,9 @@ impl<'a> Parser<'a> {
                 name: name.clone(),
                 ty: pty,
             });
+            if d.restrict.get(i) == Some(&true) && self.prog.is_ptr(pty) {
+                self.prog.restrict_params.insert((id, i as u32));
+            }
             if !name.is_empty() {
                 self.declare(name, Sym::Local(i as u32));
             }
