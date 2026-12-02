@@ -646,9 +646,9 @@ impl ElfMeta {
         };
         let stroff = if shstrndx < shnum { hdr(shstrndx).3 } else { 0 };
         let names: Vec<String> = (0..shnum).map(|i| cstr(b, stroff + hdr(i).0)).collect();
-        for i in 0..shnum {
+        for (i, name) in names.iter().enumerate() {
             let h = hdr(i);
-            m.sections.push((names[i].clone(), h.1, h.2, h.4 as u32));
+            m.sections.push((name.clone(), h.1, h.2, h.4 as u32));
             let d = data(i);
             match names[i].as_str() {
                 ".ARM.attributes" => m.attributes = d.to_vec(),
@@ -666,7 +666,7 @@ impl ElfMeta {
                         while let Some(p) = d[from..].windows(pat.len()).position(|w| w == pat) {
                             let at = from + p;
                             // Only at the start of a string (debug_info may embed it after a form byte).
-                            if at == 0 || d[at - 1] == 0 || names[i] == ".debug_info" {
+                            if at == 0 || d[at - 1] == 0 || name == ".debug_info" {
                                 let s = cstr(d, at);
                                 if !m.producers.contains(&s) {
                                     m.producers.push(s);

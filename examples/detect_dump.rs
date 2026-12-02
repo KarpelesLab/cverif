@@ -11,7 +11,9 @@ fn main() {
                 Image::from_raw(&b, u32::from_str_radix(parts[1], 16).map_err(|e| e.to_string())?, &syms)
             })
         } else {
-            std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| Image::from_elf(&b))
+            std::fs::read(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|b| Image::from_elf(&b))
         };
         let img = match loaded {
             Ok(i) => i,
@@ -22,7 +24,12 @@ fn main() {
         };
         if std::env::var_os("COMPACT").is_some() {
             let r = cverif::detect::detect(&img);
-            let c: Vec<String> = r.candidates.iter().take(3).map(|c| format!("{}:{:.2}", c.0, c.1)).collect();
+            let c: Vec<String> = r
+                .candidates
+                .iter()
+                .take(3)
+                .map(|c| format!("{}:{:.2}", c.0, c.1))
+                .collect();
             let fl: Vec<String> = r
                 .findings
                 .iter()
@@ -41,7 +48,10 @@ fn main() {
         } else if std::env::var_os("DUMP_FEATURES").is_some() {
             println!("{p}: {:?}", cverif::detect::features(&img));
         } else {
-            println!("{p}:\n{}", cverif::detect::detect(&img).render(std::env::var_os("EXPLAIN").is_some()));
+            println!(
+                "{p}:\n{}",
+                cverif::detect::detect(&img).render(std::env::var_os("EXPLAIN").is_some())
+            );
         }
     }
 }

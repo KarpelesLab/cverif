@@ -577,7 +577,13 @@ fn strip(p: &PathBuf) -> PathBuf {
     let out = p.with_extension("stripped");
     assert!(run_ok(
         Command::new("arm-none-eabi-objcopy")
-            .args(["--remove-section", ".comment", "--remove-section", ".ARM.attributes", "-g"])
+            .args([
+                "--remove-section",
+                ".comment",
+                "--remove-section",
+                ".ARM.attributes",
+                "-g"
+            ])
             .arg(p)
             .arg(&out)
     ));
@@ -675,8 +681,16 @@ fn build_matrix() {
                 // the other family is not.
                 let code = r.family_from_code.map(|f| f.0);
                 tally("compiler (code style)", code == Some(family(cc)));
-                check("compiler (code style) not wrong", code.is_none_or(|f| f == family(cc)), false);
-                check("-O0 against optimised", (best == OptLevel::O0) == (*level == OptLevel::O0), true);
+                check(
+                    "compiler (code style) not wrong",
+                    code.is_none_or(|f| f == family(cc)),
+                    false,
+                );
+                check(
+                    "-O0 against optimised",
+                    (best == OptLevel::O0) == (*level == OptLevel::O0),
+                    true,
+                );
                 if is_speed(*level) || is_size(*level) {
                     let wrong = (is_speed(*level) && is_size(best)) || (is_size(*level) && is_speed(best));
                     check("speed against size", !wrong, false);
@@ -701,18 +715,34 @@ fn build_matrix() {
                 let arch = r.arch.unwrap_or("");
                 check(
                     "architecture",
-                    if c.v6m { arch == "ARMv6-M" } else { arch.contains("Mainline") },
+                    if c.v6m {
+                        arch == "ARMv6-M"
+                    } else {
+                        arch.contains("Mainline")
+                    },
                     true,
                 );
                 check("-fropi", verdict(r, "-fropi") == yes_no(c.ropi), true);
                 check("-frwpi", verdict(r, "-frwpi") == yes_no(c.rwpi), true);
                 // Never the opposite; "unknown" is acceptable (GCC -O0 lowers switches to chains anyway).
                 let jt = verdict(r, "-fno-jump-tables");
-                check("-fno-jump-tables", jt == Verdict::Unknown || jt == yes_no(c.no_jump_tables), false);
+                check(
+                    "-fno-jump-tables",
+                    jt == Verdict::Unknown || jt == yes_no(c.no_jump_tables),
+                    false,
+                );
                 check("-g", verdict(r, "-g") == Verdict::No, true);
                 check("-flto", verdict(r, "-flto") == Verdict::No, true);
-                check("-ffunction-sections", verdict(r, "-ffunction-sections") == Verdict::No, true);
-                check("-fstack-protector", verdict(r, "-fstack-protector") == Verdict::No, true);
+                check(
+                    "-ffunction-sections",
+                    verdict(r, "-ffunction-sections") == Verdict::No,
+                    true,
+                );
+                check(
+                    "-fstack-protector",
+                    verdict(r, "-fstack-protector") == Verdict::No,
+                    true,
+                );
                 check("-mlong-calls", verdict(r, "-mlong-calls") != Verdict::Yes, false);
                 check("-fpic", verdict(r, "-fpic") != Verdict::Yes, true);
                 check("no contradictions", r.contradictions.is_empty(), false);
@@ -755,8 +785,18 @@ fn flag_toggles() {
         let c = config(if cc == Cc::Gcc { "gcc-m3" } else { "clang-m3" });
         // (extra flags, finding, expected verdict, asserted for every compiler version)
         let cases: &[(&[&str], &str, Verdict, bool)] = &[
-            (&["-ffunction-sections", "-fdata-sections"], "-ffunction-sections", Verdict::Yes, true),
-            (&["-ffunction-sections", "-fdata-sections"], "-fdata-sections", Verdict::Yes, true),
+            (
+                &["-ffunction-sections", "-fdata-sections"],
+                "-ffunction-sections",
+                Verdict::Yes,
+                true,
+            ),
+            (
+                &["-ffunction-sections", "-fdata-sections"],
+                "-fdata-sections",
+                Verdict::Yes,
+                true,
+            ),
             (&["-fstack-protector-all"], "-fstack-protector", Verdict::Yes, true),
             (&["-g"], "-g", Verdict::Yes, true),
             (&["-flto"], "-flto", Verdict::Yes, true),
@@ -791,7 +831,11 @@ fn flag_toggles() {
             }
         }
         // Enumeration size is only ever a declared fact.
-        let (extra, on) = if cc == Cc::Gcc { ("-fno-short-enums", false) } else { ("-fshort-enums", true) };
+        let (extra, on) = if cc == Cc::Gcc {
+            ("-fno-short-enums", false)
+        } else {
+            ("-fshort-enums", true)
+        };
         if let Some(o) = build(c, "-Os", &[extra]) {
             let r = detect(&load(&o));
             let f = r.finding("-fshort-enums").unwrap();
@@ -821,7 +865,10 @@ fn stripped_metadata_leaves_code_evidence_only() {
         let Some(o) = build(c, flag, &[]) else { continue };
         let r = detect(&load(&strip(&o)));
         let text = r.render(true);
-        assert!(r.compiler.is_none() && r.declared.is_none() && r.version.is_none(), "{text}");
+        assert!(
+            r.compiler.is_none() && r.declared.is_none() && r.version.is_none(),
+            "{text}"
+        );
         assert!(r.attributes.is_empty() && r.declared_levels.is_empty(), "{text}");
         assert!(r.findings.iter().all(|f| f.declared.is_none()), "{text}");
         assert!(r.contradictions.is_empty(), "{text}");
@@ -840,7 +887,8 @@ fn stripped_metadata_leaves_code_evidence_only() {
         assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{text}");
         assert_eq!(verdict(&r, "-frwpi"), yes_no(c.rwpi), "{text}");
         assert_eq!(verdict(&r, "-fshort-enums"), Verdict::Unknown, "{text}");
-        assert_eq!(verdict(&r, "-mfloat-abi=soft"), Verdict::Unknown, "{text}");
+        // The corpus has floating-point code and these cores have no FPU.
+        assert_ne!(verdict(&r, "-mfloat-abi=soft"), Verdict::No, "{text}");
         if c.v6m {
             // No unaligned access exists on ARMv6-M, so the flag cannot show.
             assert_eq!(verdict(&r, "-mno-unaligned-access"), Verdict::Unknown, "{text}");
@@ -899,7 +947,12 @@ fn raw_binary_reports_unknown_for_what_it_cannot_see() {
         let r = detect(&load(&elf));
         assert_eq!(r.family, Some(family(c.cc)), "{}", r.render(true));
         assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{}", r.render(true));
-        assert_eq!(verdict(&r, "-ffunction-sections"), Verdict::Unknown, "{}", r.render(true));
+        assert_eq!(
+            verdict(&r, "-ffunction-sections"),
+            Verdict::Unknown,
+            "{}",
+            r.render(true)
+        );
 
         let bin = dir.join("linked.bin");
         assert!(run_ok(
@@ -913,14 +966,31 @@ fn raw_binary_reports_unknown_for_what_it_cannot_see() {
         let img = Image::from_raw(&std::fs::read(&bin).unwrap(), 0x8000, &symbols).unwrap();
         let r = detect(&img);
         let text = r.render(true);
-        assert!(r.compiler.is_none() && r.declared.is_none() && r.attributes.is_empty(), "{text}");
+        assert!(
+            r.compiler.is_none() && r.declared.is_none() && r.attributes.is_empty(),
+            "{text}"
+        );
         assert!(r.contradictions.is_empty(), "{text}");
-        for flag in ["-ffunction-sections", "-fdata-sections", "-g", "-flto", "-fshort-enums", "-fpic"] {
+        for flag in [
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-g",
+            "-flto",
+            "-fshort-enums",
+            "-fpic",
+        ] {
             assert_eq!(verdict(&r, flag), Verdict::Unknown, "{flag}\n{text}");
         }
         assert_eq!(r.best() == Some(OptLevel::O0), level == OptLevel::O0, "{text}");
         let arch = r.arch.unwrap_or("");
-        assert!(if c.v6m { arch == "ARMv6-M" } else { arch.contains("Mainline") }, "{text}");
+        assert!(
+            if c.v6m {
+                arch == "ARMv6-M"
+            } else {
+                arch.contains("Mainline")
+            },
+            "{text}"
+        );
         assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{text}");
         assert_ne!(
             r.family,
@@ -1021,13 +1091,23 @@ fn json_and_text_agree() {
     let r = detect(&load(&o));
     let json = r.json();
     assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
-    for key in ["\"compiler\"", "\"architecture\"", "\"optimisation\"", "\"flags\"", "\"command_line\"", "\"contradictions\""] {
+    for key in [
+        "\"compiler\"",
+        "\"architecture\"",
+        "\"optimisation\"",
+        "\"flags\"",
+        "\"command_line\"",
+        "\"contradictions\"",
+    ] {
         assert!(json.contains(key), "{key} missing in {json}");
     }
     assert!(json.contains("-fropi"));
     let text = r.render(true);
     for prefix in ["compiler:", "target:", "optimisation:", "likely built as:"] {
-        assert!(text.lines().any(|l| l.starts_with(prefix)), "{prefix} missing in\n{text}");
+        assert!(
+            text.lines().any(|l| l.starts_with(prefix)),
+            "{prefix} missing in\n{text}"
+        );
     }
     assert!(text.contains("cannot tell -ffast-math"));
 }

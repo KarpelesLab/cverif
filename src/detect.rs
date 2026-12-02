@@ -205,7 +205,16 @@ fn decode_function(image: &Image, start: u32, size: u32) -> Vec<Decoded> {
     let mut pc = start;
     let end = start.saturating_add(size);
     let mut it_left = 0u32;
+    // Without mapping symbols (raw binaries, stripped images) literal pools are found from the
+    // loads that refer to them, so that constants are not read as instructions.
+    let guess_pools = image.data_ranges.is_empty();
+    let mut literals: std::collections::BTreeSet<u32> = Default::default();
     while pc < end {
+        if guess_pools && literals.contains(&(pc & !3)) {
+            pc = (pc & !3) + 4;
+            it_left = 0;
+            continue;
+        }
         if image.is_data_in_code(pc) {
             // Literal pool: skip to the end of the data range.
             match image.data_ranges.iter().find(|&&(a, b)| pc >= a && pc < b) {
@@ -223,6 +232,9 @@ fn decode_function(image: &Image, start: u32, size: u32) -> Vec<Decoded> {
             it_left -= 1;
         } else if let Op::It { mask, .. } = insn.op {
             it_left = 4 - (mask & 0xf).trailing_zeros().min(3);
+        }
+        if let Op::Load { addr: Addr::Lit(a), .. } = insn.op {
+            literals.insert(a & !3);
         }
         out.push(Decoded { addr: pc, insn, in_it });
         pc += insn.len as u32;
@@ -532,7 +544,12 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             match op {
                 Op::Bl { .. } => {}
                 Op::B { .. } | Op::Movt { .. } | Op::Div { .. } => f.wide_baseline += 1,
-                Op::Dp { op: DpOp::Mov, s: false, src: Operand::Imm { .. }, .. } => f.wide_baseline += 1,
+                Op::Dp {
+                    op: DpOp::Mov,
+                    s: false,
+                    src: Operand::Imm { .. },
+                    ..
+                } => f.wide_baseline += 1,
                 Op::Unsupported(w) => {
                     f.undecoded += 1;
                     // Coprocessor space: 0b111x_11xx in the top byte of the first halfword.
@@ -552,12 +569,19 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             Op::MulHalves { .. } => f.dsp_insns += 1,
             Op::TableBranch { .. } => f.table_branches += 1,
             Op::Load { addr: Addr::Lit(_), .. } => f.literal_loads += 1,
-            Op::Dp { op: DpOp::Add, src: Operand::Reg { rm: 15, .. }, rd, .. } if rd != Some(15) => f.add_pc += 1,
-            Op::Dp { op: DpOp::Sub, rd: None, rn: Some(rn), src: Operand::Imm { value, .. }, .. }
-                if !cmp_consts[rn as usize].contains(&value) =>
-            {
-                cmp_consts[rn as usize].push(value)
-            }
+            Op::Dp {
+                op: DpOp::Add,
+                src: Operand::Reg { rm: 15, .. },
+                rd,
+                ..
+            } if rd != Some(15) => f.add_pc += 1,
+            Op::Dp {
+                op: DpOp::Sub,
+                rd: None,
+                rn: Some(rn),
+                src: Operand::Imm { value, .. },
+                ..
+            } if !cmp_consts[rn as usize].contains(&value) => cmp_consts[rn as usize].push(value),
             Op::Bl { target } => {
                 leaf = false;
                 f.direct_calls += 1;
@@ -570,8 +594,22 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
                 if DIV_HELPERS.contains(&name) {
                     // Divisor in r1: set from an immediate within the three preceding instructions?
                     let konst = code[i.saturating_sub(3)..i].iter().any(|p| {
-                        matches!(p.insn.op, Op::Dp { op: DpOp::Mov, rd: Some(1), src: Operand::Imm { .. }, .. })
-                            || matches!(p.insn.op, Op::Load { rt: 1, addr: Addr::Lit(_), .. })
+                        matches!(
+                            p.insn.op,
+                            Op::Dp {
+                                op: DpOp::Mov,
+                                rd: Some(1),
+                                src: Operand::Imm { .. },
+                                ..
+                            }
+                        ) || matches!(
+                            p.insn.op,
+                            Op::Load {
+                                rt: 1,
+                                addr: Addr::Lit(_),
+                                ..
+                            }
+                        )
                     });
                     f.helper_div_by_immediate += konst as u32;
                 }
@@ -586,25 +624,32 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
                     f.literal_calls += 1;
                 }
             }
-            Op::B { cond: Cond::Al, target } if !d.in_it && (target < start || target >= end) => {
-                if starts.binary_search(&(target & !1)).is_ok() || image.externals.contains_key(&(target & !1)) {
-                    leaf = false;
-                    f.tail_calls += 1;
-                }
+            Op::B { cond: Cond::Al, target }
+                if !d.in_it
+                    && (target < start || target >= end)
+                    && (starts.binary_search(&(target & !1)).is_ok()
+                        || image.externals.contains_key(&(target & !1))) =>
+            {
+                leaf = false;
+                f.tail_calls += 1;
             }
             _ => {}
         }
         // Absolute addresses formed in code.
         let abs = match *op {
-            Op::Load { size: 4, addr: Addr::Lit(a), .. } => {
-                image.read(a, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            }
+            Op::Load {
+                size: 4,
+                addr: Addr::Lit(a),
+                ..
+            } => image.read(a, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             Op::Movt { rd, imm } => code[i.saturating_sub(2)..i].iter().rev().find_map(|p| match p.insn.op {
-                Op::Dp { op: DpOp::Mov, s: false, rd: Some(r), src: Operand::Imm { value, .. }, .. }
-                    if r == rd && p.insn.len == 4 =>
-                {
-                    Some((imm as u32) << 16 | (value & 0xffff))
-                }
+                Op::Dp {
+                    op: DpOp::Mov,
+                    s: false,
+                    rd: Some(r),
+                    src: Operand::Imm { value, .. },
+                    ..
+                } if r == rd && p.insn.len == 4 => Some((imm as u32) << 16 | (value & 0xffff)),
                 _ => None,
             }),
             _ => None,
@@ -619,18 +664,36 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             }
         }
         match *op {
-            Op::Load { size: 2 | 4, addr: Addr::Base { rn, offset: Offset::Imm(o), .. }, .. }
-            | Op::Store { size: 2 | 4, addr: Addr::Base { rn, offset: Offset::Imm(o), .. }, .. }
-                if o & 1 == 1 && rn != 13 && rn != 15 =>
-            {
-                f.odd_word_access += 1
+            Op::Load {
+                size: 2 | 4,
+                addr:
+                    Addr::Base {
+                        rn,
+                        offset: Offset::Imm(o),
+                        ..
+                    },
+                ..
             }
+            | Op::Store {
+                size: 2 | 4,
+                addr:
+                    Addr::Base {
+                        rn,
+                        offset: Offset::Imm(o),
+                        ..
+                    },
+                ..
+            } if o & 1 == 1 && rn != 13 && rn != 15 => f.odd_word_access += 1,
             Op::Bl { target } => {
                 if let Some(name) = image.externals.get(&(target & !1)) {
                     f.direct_extern_calls += 1;
                     let n = name.as_str();
-                    if (n.starts_with("__aeabi_f") || n.starts_with("__aeabi_d") || n.starts_with("__aeabi_i2")
-                        || n.starts_with("__aeabi_ui2") || n.starts_with("__aeabi_l2") || n.starts_with("__aeabi_ul2"))
+                    if (n.starts_with("__aeabi_f")
+                        || n.starts_with("__aeabi_d")
+                        || n.starts_with("__aeabi_i2")
+                        || n.starts_with("__aeabi_ui2")
+                        || n.starts_with("__aeabi_l2")
+                        || n.starts_with("__aeabi_ul2"))
                         && !n.contains("div")
                     {
                         f.soft_float_calls += 1;
@@ -645,7 +708,12 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             f.computed_jumps += 1;
         }
         // movs rX, #imm ; lsls rX, rX, #n : a constant built without a literal pool.
-        if let Op::Dp { op: DpOp::Mov, rd: Some(rd), src: Operand::Imm { .. }, .. } = *op
+        if let Op::Dp {
+            op: DpOp::Mov,
+            rd: Some(rd),
+            src: Operand::Imm { .. },
+            ..
+        } = *op
             && d.insn.len == 2
             && let Some(n) = code.get(i + 1)
             && matches!(n.insn.op, Op::Dp { op: DpOp::Mov, rd: Some(r2), src: Operand::Reg { rm, shift: crate::thumb::decode::Shift::Lsl, amount }, .. } if r2 == rd && rm == rd && amount > 0)
@@ -670,12 +738,28 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
         let mut seen: Vec<(u8, i32, usize)> = Vec::new(); // (base, offset, index)
         for (i, d) in code.iter().enumerate() {
             let hit = match d.insn.op {
-                Op::Load { size: 1, addr: Addr::Base { rn, offset: Offset::Imm(o), wback: false, .. }, .. } if !kind => {
-                    Some((rn, o))
-                }
-                Op::Store { size: 1, addr: Addr::Base { rn, offset: Offset::Imm(o), wback: false, .. }, .. } if kind => {
-                    Some((rn, o))
-                }
+                Op::Load {
+                    size: 1,
+                    addr:
+                        Addr::Base {
+                            rn,
+                            offset: Offset::Imm(o),
+                            wback: false,
+                            ..
+                        },
+                    ..
+                } if !kind => Some((rn, o)),
+                Op::Store {
+                    size: 1,
+                    addr:
+                        Addr::Base {
+                            rn,
+                            offset: Offset::Imm(o),
+                            wback: false,
+                            ..
+                        },
+                    ..
+                } if kind => Some((rn, o)),
                 _ => None,
             };
             if let Some((rn, o)) = hit
@@ -693,7 +777,8 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             let (rn, o, i) = seen[a];
             let group: Vec<usize> = (0..4)
                 .filter_map(|k| {
-                    seen.iter().position(|&(r2, o2, i2)| r2 == rn && o2 == o + k && i2 >= i && i2 - i <= 16)
+                    seen.iter()
+                        .position(|&(r2, o2, i2)| r2 == rn && o2 == o + k && i2 >= i && i2 - i <= 16)
                 })
                 .collect();
             if group.len() == 4 {
@@ -708,7 +793,14 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
                     .filter(|d| {
                         matches!(
                             d.insn.op,
-                            Op::Dp { src: Operand::Reg { shift: crate::thumb::decode::Shift::Lsl, amount: 8 | 16 | 24, .. }, .. }
+                            Op::Dp {
+                                src: Operand::Reg {
+                                    shift: crate::thumb::decode::Shift::Lsl,
+                                    amount: 8 | 16 | 24,
+                                    ..
+                                },
+                                ..
+                            }
                         )
                     })
                     .count();
@@ -722,17 +814,47 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
     // Prologue.
     let head = &code[..code.len().min(8)];
     let push = head.iter().find_map(|d| match d.insn.op {
-        Op::StoreMulti { rn: 13, regs, wback: true, before: true } => Some(regs),
+        Op::StoreMulti {
+            rn: 13,
+            regs,
+            wback: true,
+            before: true,
+        } => Some(regs),
         _ => None,
     });
     let sp_adjust = head.iter().any(|d| {
-        matches!(d.insn.op, Op::Dp { op: DpOp::Sub, rd: Some(13), rn: Some(13), .. })
+        matches!(
+            d.insn.op,
+            Op::Dp {
+                op: DpOp::Sub,
+                rd: Some(13),
+                rn: Some(13),
+                ..
+            }
+        )
     });
     let fp_add = head.iter().any(|d| {
-        matches!(d.insn.op, Op::Dp { op: DpOp::Add, rd: Some(7), rn: Some(13), src: Operand::Imm { .. }, .. })
+        matches!(
+            d.insn.op,
+            Op::Dp {
+                op: DpOp::Add,
+                rd: Some(7),
+                rn: Some(13),
+                src: Operand::Imm { .. },
+                ..
+            }
+        )
     });
     let fp_mov = head.iter().any(|d| {
-        matches!(d.insn.op, Op::Dp { op: DpOp::Mov, rd: Some(7), src: Operand::Reg { rm: 13, .. }, .. })
+        matches!(
+            d.insn.op,
+            Op::Dp {
+                op: DpOp::Mov,
+                rd: Some(7),
+                src: Operand::Reg { rm: 13, .. },
+                ..
+            }
+        )
     });
     let is_fp = fp_add || fp_mov;
     f.fp_add += fp_add as u32;
@@ -757,9 +879,9 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             f.push_r4_pad += 1;
         }
     }
-    f.arg_spills += head.iter().any(|d| {
-        matches!(d.insn.op, Op::Store { rt: 0, size: 4, addr, .. } if frame_access(&addr))
-    }) as u32;
+    f.arg_spills +=
+        head.iter()
+            .any(|d| matches!(d.insn.op, Op::Store { rt: 0, size: 4, addr, .. } if frame_access(&addr))) as u32;
 }
 
 fn global_features(image: &Image, funcs: &[(u32, u32, &str)], f: &mut Features) {
@@ -789,7 +911,11 @@ fn global_features(image: &Image, funcs: &[(u32, u32, &str)], f: &mut Features) 
             }
         }
     }
-    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func && !s.global && s.size >= 2) {
+    for s in image
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymKind::Func && !s.global && s.size >= 2)
+    {
         if s.name.starts_with("OUTLINED_FUNCTION_") {
             continue;
         }
@@ -873,9 +999,29 @@ pub fn build_attributes(raw: &[u8]) -> Vec<(&'static str, String)> {
                         "Tag_CPU_arch",
                         pick(
                             &[
-                                "pre-v4", "v4", "v4T", "v5T", "v5TE", "v5TEJ", "v6", "v6KZ", "v6T2", "v6K", "v7", "v6-M",
-                                "v6S-M", "v7E-M", "v8-A", "v8-R", "v8-M.baseline", "v8-M.mainline", "v8.1-A", "v8.2-A",
-                                "v8.3-A", "v8.1-M.mainline", "v9",
+                                "pre-v4",
+                                "v4",
+                                "v4T",
+                                "v5T",
+                                "v5TE",
+                                "v5TEJ",
+                                "v6",
+                                "v6KZ",
+                                "v6T2",
+                                "v6K",
+                                "v7",
+                                "v6-M",
+                                "v6S-M",
+                                "v7E-M",
+                                "v8-A",
+                                "v8-R",
+                                "v8-M.baseline",
+                                "v8-M.mainline",
+                                "v8.1-A",
+                                "v8.2-A",
+                                "v8.3-A",
+                                "v8.1-M.mainline",
+                                "v9",
                             ],
                             v,
                         ),
@@ -895,7 +1041,10 @@ pub fn build_attributes(raw: &[u8]) -> Vec<(&'static str, String)> {
                     25 => Some(("Tag_ABI_align_preserved", v.to_string())),
                     26 => Some(("Tag_ABI_enum_size", pick(&["unused", "small", "int", "forced-int"], v))),
                     27 => Some(("Tag_ABI_HardFP_use", v.to_string())),
-                    28 => Some(("Tag_ABI_VFP_args", pick(&["soft", "hard", "toolchain", "compatible"], v))),
+                    28 => Some((
+                        "Tag_ABI_VFP_args",
+                        pick(&["soft", "hard", "toolchain", "compatible"], v),
+                    )),
                     30 => Some((
                         "Tag_ABI_optimization_goals",
                         pick(
@@ -1086,7 +1235,11 @@ impl FlagReport {
         let Some(best) = self.candidates.first() else {
             return Vec::new();
         };
-        self.candidates.iter().filter(|c| c.1 >= best.1 * 0.5).map(|c| c.0).collect()
+        self.candidates
+            .iter()
+            .filter(|c| c.1 >= best.1 * 0.5)
+            .map(|c| c.0)
+            .collect()
     }
 
     /// The level to quote: the best code candidate, narrowed by the recorded goal when they agree.
@@ -1138,7 +1291,10 @@ impl FlagReport {
             let _ = writeln!(o, "declared flags:  {d}");
         }
         if let Some(a) = self.arch {
-            let cpu = self.attribute("Tag_CPU_name").map(|c| format!("; declared CPU {c}")).unwrap_or_default();
+            let cpu = self
+                .attribute("Tag_CPU_name")
+                .map(|c| format!("; declared CPU {c}"))
+                .unwrap_or_default();
             let _ = writeln!(o, "target:          {a}{cpu}");
         }
         if !self.candidates.is_empty() {
@@ -1175,7 +1331,11 @@ impl FlagReport {
             .findings
             .iter()
             .filter(|f| f.verdict == Verdict::Unknown)
-            .filter_map(|f| f.declared.as_ref().map(|d| format!("{} {}", f.flag, if d.0 { "on" } else { "off" })))
+            .filter_map(|f| {
+                f.declared
+                    .as_ref()
+                    .map(|d| format!("{} {}", f.flag, if d.0 { "on" } else { "off" }))
+            })
             .collect();
         if !declared.is_empty() {
             let _ = writeln!(o, "declared only:   {}", declared.join(", "));
@@ -1273,10 +1433,18 @@ impl FlagReport {
             })
             .collect();
         parts.push(format!("\"flags\":[{}]", flags.join(",")));
-        let attrs: Vec<String> = self.attributes.iter().map(|(k, v)| format!("{}:{}", q(k), q(v))).collect();
+        let attrs: Vec<String> = self
+            .attributes
+            .iter()
+            .map(|(k, v)| format!("{}:{}", q(k), q(v)))
+            .collect();
         parts.push(format!("\"attributes\":{{{}}}", attrs.join(",")));
         parts.push(format!("\"contradictions\":{}", list(&self.contradictions)));
-        let und: Vec<String> = self.undecidable.iter().map(|(f, w)| format!("{}:{}", q(f), q(w))).collect();
+        let und: Vec<String> = self
+            .undecidable
+            .iter()
+            .map(|(f, w)| format!("{}:{}", q(f), q(w)))
+            .collect();
         parts.push(format!("\"undecidable\":{{{}}}", und.join(",")));
         parts.push(format!("\"command_line\":{}", q(&self.command_line)));
         format!("{{{}}}", parts.join(","))
@@ -1312,15 +1480,20 @@ fn identify_compiler(f: &Features, image: &Image, r: &mut FlagReport) {
     texts.extend(image.comment.as_deref());
     texts.extend(image.producer.as_deref());
     let says_clang = texts.iter().any(|t| t.contains("clang"));
-    let says_gcc = texts.iter().any(|t| t.contains("GCC:") || t.contains("GNU C") || t.contains("GNU GIMPLE"));
+    let says_gcc = texts
+        .iter()
+        .any(|t| t.contains("GCC:") || t.contains("GNU C") || t.contains("GNU GIMPLE"));
     for t in &texts {
         let v = if let Some(p) = t.find("clang version ") {
             t[p + 14..].split_whitespace().next()
         } else if t.contains("GCC:") || t.contains("GNU C") {
             // The first token that looks like a version number after any parenthesised vendor text.
             let rest = t.rfind(')').map_or(*t, |p| &t[p + 1..]);
-            rest.split_whitespace()
-                .find(|w| w.split('.').count() >= 2 && w.split('.').all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
+            rest.split_whitespace().find(|w| {
+                w.split('.').count() >= 2
+                    && w.split('.')
+                        .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+            })
         } else {
             None
         };
@@ -1345,16 +1518,23 @@ fn identify_compiler(f: &Features, image: &Image, r: &mut FlagReport) {
     }
     if f.outlined > 0 {
         c += 3.0 * f.outlined.min(2) as f32;
-        r.family_evidence.push(format!("{} OUTLINED_FUNCTION_n symbols (LLVM machine outliner)", f.outlined));
+        r.family_evidence.push(format!(
+            "{} OUTLINED_FUNCTION_n symbols (LLVM machine outliner)",
+            f.outlined
+        ));
     }
     if f.clones > 0 {
         g += 2.0 * f.clones.min(3) as f32;
-        r.family_evidence.push(format!("{} .constprop/.isra/.part function clones (GCC naming)", f.clones));
+        r.family_evidence.push(format!(
+            "{} .constprop/.isra/.part function clones (GCC naming)",
+            f.clones
+        ));
     }
     let case_helpers = thumb1_case_helpers(image);
     if case_helpers > 0 {
         g += 3.0;
-        r.family_evidence.push("uses __gnu_thumb1_case_* switch helpers (GCC, Thumb-1)".into());
+        r.family_evidence
+            .push("uses __gnu_thumb1_case_* switch helpers (GCC, Thumb-1)".into());
     }
     if is_thumb2(f) && f.movw_movt >= 4 && f.movw_movt >= 2 * f.literal_loads {
         c += 2.0;
@@ -1372,10 +1552,14 @@ fn identify_compiler(f: &Features, image: &Image, r: &mut FlagReport) {
     // On Thumb-1 both compilers use `add r7, sp, #n`; on Thumb-2 clang uses `mov r7, sp`.
     if is_thumb2(f) && f.fp_add >= 3 && f.fp_mov == 0 {
         g += 3.0;
-        r.family_evidence.push(format!("{} frame pointers set up with `add r7, sp, #n` (GCC)", f.fp_add));
+        r.family_evidence.push(format!(
+            "{} frame pointers set up with `add r7, sp, #n` (GCC)",
+            f.fp_add
+        ));
     } else if f.fp_mov >= 3 && f.fp_add == 0 {
         c += 1.0;
-        r.family_evidence.push(format!("{} frame pointers set up with `mov r7, sp`", f.fp_mov));
+        r.family_evidence
+            .push(format!("{} frame pointers set up with `mov r7, sp`", f.fp_mov));
     }
     let total = c + g;
     if total >= 1.5 && (c - g).abs() >= 1.0 {
@@ -1392,7 +1576,8 @@ fn identify_compiler(f: &Features, image: &Image, r: &mut FlagReport) {
         }
         (false, false) => {
             if image.meta.present {
-                r.family_evidence.push("no compiler identification recorded in the file".into());
+                r.family_evidence
+                    .push("no compiler identification recorded in the file".into());
             }
             r.family_from_code.map(|x| x.0)
         }
@@ -1424,7 +1609,9 @@ fn identify_target(f: &Features, r: &mut FlagReport) {
             "{} Thumb-2 instructions that only ARMv7-M and ARMv8-M Mainline have ({} IT blocks)",
             f.wide_mainline, f.it_blocks
         ));
-        ev.push("ARMv7-M and ARMv8-M Mainline cannot be told apart unless security or v8-only instructions appear".into());
+        ev.push(
+            "ARMv7-M and ARMv8-M Mainline cannot be told apart unless security or v8-only instructions appear".into(),
+        );
         match (f.dsp_insns > 0, f.fp_insns > 0) {
             (false, false) => "ARMv7-M or ARMv8-M Mainline",
             (true, false) => "ARMv7E-M or ARMv8-M Mainline with DSP",
@@ -1474,7 +1661,11 @@ fn softmax(s: &[f32; 7], levels: &[usize]) -> Vec<(OptLevel, f32)> {
     let max = levels.iter().map(|&l| s[l]).fold(f32::MIN, f32::max);
     let exp: Vec<f32> = levels.iter().map(|&l| (s[l] - max).exp()).collect();
     let total: f32 = exp.iter().sum();
-    let mut c: Vec<(OptLevel, f32)> = levels.iter().zip(&exp).map(|(&l, &e)| (OptLevel::ALL[l], e / total)).collect();
+    let mut c: Vec<(OptLevel, f32)> = levels
+        .iter()
+        .zip(&exp)
+        .map(|(&l, &e)| (OptLevel::ALL[l], e / total))
+        .collect();
     c.sort_by(|a, b| b.1.total_cmp(&a.1));
     c
 }
@@ -1518,10 +1709,18 @@ fn guess_level(f: &Features, thumb1_helpers: u32, r: &mut FlagReport) {
     };
     let nb = f.branch_adjacent + f.branch_separated;
     let na = f.starts_padded + f.starts_unpadded;
-    let padded = if na > 0 { f.starts_padded as f32 / na as f32 } else { 0.0 };
+    let padded = if na > 0 {
+        f.starts_padded as f32 / na as f32
+    } else {
+        0.0
+    };
     // One sample is weak evidence (in a linked image, padding also appears between objects).
     let wa = na.min(3) as f32 / 3.0;
-    let dup = if f.windows > 0 { f.repeated_windows as f32 / f.windows as f32 } else { 0.0 };
+    let dup = if f.windows > 0 {
+        f.repeated_windows as f32 / f.windows as f32
+    } else {
+        0.0
+    };
     // A handful of loops is thin evidence: their shape counts in proportion to their number.
     let wl = loops.min(8) as f32 / 8.0;
 
@@ -1541,7 +1740,10 @@ fn guess_level(f: &Features, thumb1_helpers: u32, r: &mut FlagReport) {
             ev.push("no loops: loop-shape evidence unavailable".into());
         }
         if f.outlined > 0 {
-            ev.push(format!("{} outlined functions: the machine outliner runs at -Oz", f.outlined));
+            ev.push(format!(
+                "{} outlined functions: the machine outliner runs at -Oz",
+                f.outlined
+            ));
             s[OZ] += 4.0;
         }
         if f.push_r3_pad > 0 {
@@ -1729,7 +1931,10 @@ fn guess_level(f: &Features, thumb1_helpers: u32, r: &mut FlagReport) {
         s[OS] += 1.5;
     }
     if thumb1_helpers > 0 {
-        ev.push("switches dispatch through __gnu_thumb1_case_* helpers, which GCC only uses when optimising for size".into());
+        ev.push(
+            "switches dispatch through __gnu_thumb1_case_* helpers, which GCC only uses when optimising for size"
+                .into(),
+        );
         s[OS] += 2.5;
         for l in [O1, O2, O3, OG] {
             s[l] -= 1.0;
@@ -1839,7 +2044,10 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
         );
         x.note("frame pointers are omitted by default by GCC at -O1 and above, and by clang for bare-metal ARM: the flag itself may not have been given");
     } else {
-        x.note(format!("{fp} of {} functions set up a frame pointer: too few to tell", f.funcs));
+        x.note(format!(
+            "{fp} of {} functions set up a frame pointer: too few to tell",
+            f.funcs
+        ));
     }
     out.push(x);
 
@@ -1856,7 +2064,11 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
                 ),
             );
         } else if f.fp_leaf >= 2 {
-            x.set(false, 0.8, format!("{} leaf functions set up a frame pointer", f.fp_leaf));
+            x.set(
+                false,
+                0.8,
+                format!("{} leaf functions set up a frame pointer", f.fp_leaf),
+            );
         }
     } else {
         x.note("no frame pointers are kept, so there is nothing to omit in leaf functions");
@@ -1868,21 +2080,35 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     let rel_ro = reloc(&|q| {
         q.in_code
             && matches!(q.rtype, 3 | 49 | 50)
-            && matches!(q.target, crate::image::RelocTarget::ReadOnlyData | crate::image::RelocTarget::Code)
+            && matches!(
+                q.target,
+                crate::image::RelocTarget::ReadOnlyData | crate::image::RelocTarget::Code
+            )
     });
     let abs_ro = reloc(&|q| {
         q.in_code
             && matches!(q.rtype, 2 | 47 | 48)
-            && matches!(q.target, crate::image::RelocTarget::ReadOnlyData | crate::image::RelocTarget::Code)
+            && matches!(
+                q.target,
+                crate::image::RelocTarget::ReadOnlyData | crate::image::RelocTarget::Code
+            )
     });
     if meta.relocatable && rel_ro + abs_ro >= 1 {
         x.note(format!(
             "code relocations against read-only data and functions: {rel_ro} PC-relative, {abs_ro} absolute"
         ));
         if rel_ro >= 1 && abs_ro == 0 {
-            x.set(true, if rel_ro >= 3 { 0.95 } else { 0.8 }, "all such references are PC-relative".into());
+            x.set(
+                true,
+                if rel_ro >= 3 { 0.95 } else { 0.8 },
+                "all such references are PC-relative".into(),
+            );
         } else if abs_ro >= 1 && rel_ro == 0 {
-            x.set(false, if abs_ro >= 3 { 0.95 } else { 0.8 }, "all such references are absolute".into());
+            x.set(
+                false,
+                if abs_ro >= 3 { 0.95 } else { 0.8 },
+                "all such references are absolute".into(),
+            );
         }
     } else if f.add_pc >= 2 && f.abs_ro_refs * 4 <= f.add_pc {
         x.set(
@@ -1910,16 +2136,18 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     // -frwpi
     let mut x = Finding::new("-frwpi");
     let sb = reloc(&|q| matches!(q.rtype, 9 | 87..=89));
-    let abs_rw = reloc(&|q| {
-        q.in_code && matches!(q.rtype, 2 | 47 | 48) && q.target == crate::image::RelocTarget::WritableData
-    });
+    let abs_rw =
+        reloc(&|q| q.in_code && matches!(q.rtype, 2 | 47 | 48) && q.target == crate::image::RelocTarget::WritableData);
     if sb > 0 {
         x.set(true, 0.99, format!("{sb} static-base-relative relocations"));
     } else if f.r9_reads >= 2 && f.r9_writes == 0 {
         x.set(
             true,
             0.8,
-            format!("r9 is read {} times and never written: it holds the static base", f.r9_reads),
+            format!(
+                "r9 is read {} times and never written: it holds the static base",
+                f.r9_reads
+            ),
         );
     } else if (abs_rw >= 2 || f.abs_rw_refs >= 2) && (f.r9_reads == 0 || f.r9_writes > 0) {
         x.set(
@@ -1928,7 +2156,11 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
             format!(
                 "writable data is addressed absolutely ({} references) and r9 is {}",
                 abs_rw.max(f.abs_rw_refs as usize),
-                if f.r9_writes > 0 { "used as a scratch register" } else { "never used as a base" }
+                if f.r9_writes > 0 {
+                    "used as a scratch register"
+                } else {
+                    "never used as a base"
+                }
             ),
         );
     } else {
@@ -1998,9 +2230,15 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     // -ffunction-sections / -fdata-sections
     let mut x = Finding::new("-ffunction-sections");
     let generic = |n: &str| {
-        [".text.unlikely", ".text.startup", ".text.hot", ".text.exit", ".text.cold"]
-            .iter()
-            .any(|p| n.starts_with(p))
+        [
+            ".text.unlikely",
+            ".text.startup",
+            ".text.hot",
+            ".text.exit",
+            ".text.cold",
+        ]
+        .iter()
+        .any(|p| n.starts_with(p))
     };
     let per_fn = sec(&|n| n.starts_with(".text.") && !generic(n));
     if meta.relocatable {
@@ -2015,13 +2253,16 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     out.push(x);
     let mut x = Finding::new("-fdata-sections");
     let merged = |n: &str| n.starts_with(".rodata.str") || n.starts_with(".rodata.cst") || n.starts_with(".data.rel");
-    let per_obj = sec(&|n| {
-        (n.starts_with(".data.") || n.starts_with(".bss.") || n.starts_with(".rodata.")) && !merged(n)
-    });
+    let per_obj =
+        sec(&|n| (n.starts_with(".data.") || n.starts_with(".bss.") || n.starts_with(".rodata.")) && !merged(n));
     let shared = sec(&|n| n == ".data" || n == ".bss" || n == ".rodata");
     if meta.relocatable {
         if per_obj > 0 {
-            x.set(true, 0.95, format!("{per_obj} sections named .data.<object>, .bss.<object> or .rodata.<object>"));
+            x.set(
+                true,
+                0.95,
+                format!("{per_obj} sections named .data.<object>, .bss.<object> or .rodata.<object>"),
+            );
         } else if shared > 0 && image.symbols.iter().filter(|s| s.kind == SymKind::Object).count() >= 2 {
             x.set(false, 0.85, "several objects share .data/.bss/.rodata".into());
         }
@@ -2040,8 +2281,14 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     if has("__stack_chk_fail") || has("__stack_chk_guard") {
         x.set(true, 0.95, "references __stack_chk_fail / __stack_chk_guard".into());
     } else if f.funcs >= 5 {
-        x.set(false, 0.6, "no reference to __stack_chk_fail or __stack_chk_guard".into());
-        x.note("plain -fstack-protector only instruments functions with character arrays, so it can be on without a trace");
+        x.set(
+            false,
+            0.6,
+            "no reference to __stack_chk_fail or __stack_chk_guard".into(),
+        );
+        x.note(
+            "plain -fstack-protector only instruments functions with character arrays, so it can be on without a trace",
+        );
     }
     out.push(x);
 
@@ -2050,7 +2297,11 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     if sec(&|n| n == ".debug_info") > 0 {
         x.set(true, 1.0, "the file contains DWARF debug information".into());
     } else if meta.present {
-        x.set(false, 0.7, "no debug sections (they may also have been stripped)".into());
+        x.set(
+            false,
+            0.7,
+            "no debug sections (they may also have been stripped)".into(),
+        );
     }
     out.push(x);
 
@@ -2081,7 +2332,10 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
         x.set(
             false,
             0.9,
-            format!("{} direct bl calls to functions defined elsewhere", f.direct_extern_calls),
+            format!(
+                "{} direct bl calls to functions defined elsewhere",
+                f.direct_extern_calls
+            ),
         );
     }
     out.push(x);
@@ -2142,7 +2396,9 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
                 .or_else(|| {
                     attr("Tag_ABI_PCS_RW_data").map(|v| (v == "SB-relative", format!("Tag_ABI_PCS_RW_data: {v}")))
                 })
-                .or_else(|| has_attrs.then(|| (false, "no Tag_ABI_PCS_R9_use: r9 is an ordinary register".to_string()))),
+                .or_else(|| {
+                    has_attrs.then(|| (false, "no Tag_ABI_PCS_R9_use: r9 is an ordinary register".to_string()))
+                }),
             "-mno-unaligned-access" => {
                 attr("Tag_CPU_unaligned_access").map(|v| (v == "none", format!("Tag_CPU_unaligned_access: {v}")))
             }
@@ -2158,7 +2414,10 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
             let t = t.split('=').next().unwrap_or(t);
             let base = x.flag.split('=').next().unwrap_or(x.flag);
             if x.flag.contains('=') {
-                tokens.iter().any(|t| t == x.flag).then(|| (true, format!("recorded command line: {}", x.flag)))
+                tokens
+                    .iter()
+                    .any(|t| t == x.flag)
+                    .then(|| (true, format!("recorded command line: {}", x.flag)))
             } else if t == base {
                 Some((true, format!("recorded command line: {t}")))
             } else if Some(t) == neg.as_deref() {
@@ -2190,13 +2449,34 @@ fn flag_findings(f: &Features, image: &Image, r: &mut FlagReport) {
     }
     r.findings = out;
     r.undecidable = vec![
-        ("-fshort-enums", "enumeration sizes are only visible through build attributes or the source"),
-        ("-ffast-math", "only affects floating-point code generation; nothing to observe without it, and little with it"),
-        ("-fno-builtin / -ffreestanding", "calls to memcpy/memset may come from the source or from the compiler; their absence proves nothing"),
-        ("-fno-strict-aliasing / -fwrapv", "they only remove optimisations that would have needed specific source patterns"),
-        ("-mtune", "tuning for a CPU changes instruction selection too subtly to separate from version differences"),
-        ("-mcpu within one architecture", "cores sharing an instruction set (e.g. Cortex-M0, M0+ and M1) produce the same code"),
-        ("-W..., -std=..., -D..., -I...", "diagnostics, language dialect, macros and include paths leave no trace in machine code"),
+        (
+            "-fshort-enums",
+            "enumeration sizes are only visible through build attributes or the source",
+        ),
+        (
+            "-ffast-math",
+            "only affects floating-point code generation; nothing to observe without it, and little with it",
+        ),
+        (
+            "-fno-builtin / -ffreestanding",
+            "calls to memcpy/memset may come from the source or from the compiler; their absence proves nothing",
+        ),
+        (
+            "-fno-strict-aliasing / -fwrapv",
+            "they only remove optimisations that would have needed specific source patterns",
+        ),
+        (
+            "-mtune",
+            "tuning for a CPU changes instruction selection too subtly to separate from version differences",
+        ),
+        (
+            "-mcpu within one architecture",
+            "cores sharing an instruction set (e.g. Cortex-M0, M0+ and M1) produce the same code",
+        ),
+        (
+            "-W..., -std=..., -D..., -I...",
+            "diagnostics, language dialect, macros and include paths leave no trace in machine code",
+        ),
     ];
 }
 
@@ -2228,9 +2508,14 @@ fn reconstruct(f: &Features, r: &FlagReport) -> String {
     }
     match cpu.or(default_cpu) {
         Some(c) => parts.push(format!("-mcpu={c}")),
-        None if !clang && !march.is_empty() => {
-            parts.push(format!("-march={}", if decl_arch == "v8-M.mainline" { "armv8-m.main" } else { march }))
-        }
+        None if !clang && !march.is_empty() => parts.push(format!(
+            "-march={}",
+            if decl_arch == "v8-M.mainline" {
+                "armv8-m.main"
+            } else {
+                march
+            }
+        )),
         None => {}
     }
     parts.push("-mthumb".into());
@@ -2249,9 +2534,8 @@ fn reconstruct(f: &Features, r: &FlagReport) -> String {
         let no = x.verdict == Verdict::No && x.confidence >= 0.75;
         match x.flag {
             "-fomit-frame-pointer" => {
-                if no && level != Some(OptLevel::O0) {
-                    parts.push("-fno-omit-frame-pointer".into());
-                } else if no && clang {
+                // Keeping frame pointers is GCC's default at -O0, so it is only quoted elsewhere.
+                if no && (clang || level != Some(OptLevel::O0)) {
                     parts.push("-fno-omit-frame-pointer".into());
                 } else if yes && level == Some(OptLevel::O0) && !clang {
                     parts.push(x.flag.into());
@@ -2273,8 +2557,18 @@ fn reconstruct(f: &Features, r: &FlagReport) -> String {
                     parts.push(x.flag.into());
                 }
             }
-            "-fno-inline" | "-fstack-protector" | "-fpic" | "-mlong-calls" | "-flto" | "-g" | "-ffunction-sections"
-            | "-fdata-sections" | "-fno-jump-tables" | "-fropi" | "-frwpi" | "-momit-leaf-frame-pointer"
+            "-fno-inline"
+            | "-fstack-protector"
+            | "-fpic"
+            | "-mlong-calls"
+            | "-flto"
+            | "-g"
+            | "-ffunction-sections"
+            | "-fdata-sections"
+            | "-fno-jump-tables"
+            | "-fropi"
+            | "-frwpi"
+            | "-momit-leaf-frame-pointer"
             | "-mfloat-abi=soft" => {
                 if x.flag == "-fno-inline" {
                     continue;
@@ -2298,7 +2592,12 @@ pub fn detect(image: &Image) -> FlagReport {
         ..Default::default()
     };
     // The recorded command line, or failing that the longest producer string.
-    let mut producers: Vec<&String> = image.meta.producers.iter().filter(|p| !p.starts_with("GCC: ")).collect();
+    let mut producers: Vec<&String> = image
+        .meta
+        .producers
+        .iter()
+        .filter(|p| !p.starts_with("GCC: "))
+        .collect();
     producers.extend(image.producer.as_ref());
     producers.sort_by_key(|p| std::cmp::Reverse(p.len()));
     report.declared = image
@@ -2348,7 +2647,11 @@ pub fn detect(image: &Image) -> FlagReport {
             if (alias == OptLevel::O0) != (best.0 == OptLevel::O0) {
                 report.contradictions.push(format!(
                     "the recorded command line declares {decl}, but the code is {}",
-                    if best.0 == OptLevel::O0 { "unoptimised" } else { "optimised" }
+                    if best.0 == OptLevel::O0 {
+                        "unoptimised"
+                    } else {
+                        "optimised"
+                    }
                 ));
             } else if conf(alias) < best.1 * 0.2 {
                 report.evidence.push(format!(
@@ -2366,7 +2669,11 @@ pub fn detect(image: &Image) -> FlagReport {
                 report.contradictions.push(format!(
                     "build attributes record the optimisation goal of {}, but the code is {}",
                     d.join("/"),
-                    if best.0 == OptLevel::O0 { "unoptimised" } else { "optimised" }
+                    if best.0 == OptLevel::O0 {
+                        "unoptimised"
+                    } else {
+                        "optimised"
+                    }
                 ));
             }
         }
