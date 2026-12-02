@@ -50,6 +50,8 @@ pub struct Parser<'a> {
     cur_fn_name: Rc<str>,
     last_params: Vec<Option<Rc<str>>>,
     last_const: bool,
+    /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
+    noreturn_seen: bool,
 }
 
 const TYPE_KEYWORDS: &[&str] = &[
@@ -112,6 +114,7 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         cur_fn_name: "".into(),
         last_params: Vec::new(),
         last_const: false,
+        noreturn_seen: false,
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -232,6 +235,8 @@ impl<'a> Parser<'a> {
                         return err(self.loc(), "unterminated attribute");
                     } else if self.is_kw("packed") || self.is_kw("__packed__") {
                         packed = true;
+                    } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
+                        self.noreturn_seen = true;
                     }
                     self.pos += 1;
                 }
@@ -260,7 +265,8 @@ impl<'a> Parser<'a> {
                 "inline" => spec.is_inline = true,
                 "const" => spec.is_const = true,
                 "volatile" => spec.is_volatile = true,
-                "restrict" | "register" | "auto" | "_Noreturn" | "_Thread_local" | "_Atomic" => {}
+                "_Noreturn" => self.noreturn_seen = true,
+                "restrict" | "register" | "auto" | "_Thread_local" | "_Atomic" => {}
                 "void" => other = Some("void"),
                 "_Bool" => other = Some("_Bool"),
                 "float" => other = Some("float"),
@@ -635,6 +641,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("_Static_assert") {
             return self.static_assert();
         }
+        self.noreturn_seen = false;
         let (base, spec) = self.declspec()?;
         if self.eat(";") {
             return Ok(());
@@ -649,6 +656,10 @@ impl<'a> Parser<'a> {
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, ft.clone(), &spec, d.loc);
+                self.attrs()?;
+                if self.noreturn_seen {
+                    self.prog.noreturn.insert(name.clone());
+                }
                 if self.is("{") {
                     self.func_body(id, &ft, &d)?;
                     return Ok(());

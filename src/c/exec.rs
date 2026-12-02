@@ -4,7 +4,7 @@
 
 use super::ast::*;
 use crate::image::{Image, SymKind};
-use crate::sym::{Ctx, Event, Mem, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Ctx, Escaped, Event, Mem, R, Stop, UNINIT_EPOCH};
 use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
@@ -160,6 +160,34 @@ impl<'a> CEnv<'a> {
     }
 }
 
+/// Result of comparing two constant byte strings with `strcmp`/`memcmp`: zero when equal, otherwise
+/// a symbol of which only the sign is known.  The symbol is named after the operands so that the
+/// machine side, should it make the same library call, obtains the same value.
+pub fn compare_result(ctx: &mut Ctx, a: &[u8], b: &[u8]) -> T {
+    let zero = ctx.tm.konst(32, 0);
+    if a == b {
+        return zero;
+    }
+    let hex = |s: &[u8]| s.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let v = ctx.named_sym(&format!("cmp:{}:{}", hex(a), hex(b)), 32);
+    ctx.unspecified.insert(v);
+    let sign = if a < b {
+        ctx.tm.slt(v, zero)
+    } else {
+        ctx.tm.slt(zero, v)
+    };
+    // A fact about the library function, recorded with the path's side conditions.
+    if !ctx.ub.contains(&sign) {
+        ctx.ub.push(sign);
+    }
+    v
+}
+
+/// The bytes before the first NUL in `s`, as `strcmp` sees them.
+pub fn c_str(s: &[u8]) -> Option<&[u8]> {
+    s.iter().position(|&b| b == 0).map(|n| &s[..n])
+}
+
 /// Longest memset/memcpy that is modelled as individual memory writes.
 pub const MAX_MEM_INLINE: u64 = 1024;
 
@@ -200,6 +228,12 @@ pub struct CExec<'a> {
     prev: Vec<T>,
     activations: u32,
     strs_ready: HashSet<u32>,
+    /// Private objects holding string literals that were not located in the image: base -> string index.
+    pub str_bases: HashMap<T, u32>,
+    /// Live local objects: base -> (size, name).
+    objs: HashMap<T, (u32, String)>,
+    /// Live local objects whose address has been passed to an external function.
+    escaped: Vec<T>,
 }
 
 const NORETURN: &[&str] = &[
@@ -223,6 +257,9 @@ impl<'a> CExec<'a> {
             prev: Vec::new(),
             activations: 0,
             strs_ready: HashSet::new(),
+            str_bases: HashMap::new(),
+            objs: HashMap::new(),
+            escaped: Vec::new(),
         }
     }
 
@@ -334,6 +371,7 @@ impl<'a> CExec<'a> {
         }
         // Not found in the image: a private object holding the literal's bytes.
         let base = ctx.private_base(&format!("&str#{s}"));
+        self.str_bases.insert(base, s);
         if self.strs_ready.insert(s) {
             for (i, &b) in self.prog().strings[s as usize].iter().enumerate() {
                 let a = ctx.tm.add_const(base, i as u64);
@@ -564,7 +602,7 @@ impl<'a> CExec<'a> {
                 r
             }
             BinOp::Mul => {
-                let r = tm.mul(a, b);
+                let r = crate::sym::mul64(tm, a, b);
                 if signed && w <= 32 {
                     let (wa, wb) = (tm.sext(a, 2 * w), tm.sext(b, 2 * w));
                     let wide = tm.mul(wa, wb);
@@ -692,6 +730,29 @@ impl<'a> CExec<'a> {
                     return Ok(dst);
                 }
             }
+            // Library string functions on string literals have a value known at compile time.
+            "strlen" if vals.len() == 1 => {
+                if let Some(s) = self.literal(ctx, vals[0].0)
+                    && let Some(s) = c_str(s)
+                {
+                    return Ok(ctx.tm.konst(32, s.len() as u64));
+                }
+            }
+            "strcmp" if vals.len() == 2 => {
+                if let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
+                    && let (Some(a), Some(b)) = (c_str(a), c_str(b))
+                {
+                    return Ok(compare_result(ctx, a, b));
+                }
+            }
+            "memcmp" if vals.len() == 3 => {
+                if let Some(n) = ctx.tm.as_const(vals[2].0)
+                    && let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
+                    && let (Some(a), Some(b)) = (a.get(..n as usize), b.get(..n as usize))
+                {
+                    return Ok(compare_result(ctx, a, b));
+                }
+            }
             "__builtin_clz" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let nz = ctx.tm.nonzero(v);
@@ -713,7 +774,7 @@ impl<'a> CExec<'a> {
         if !p.is_scalar(ret_ty) && ret_ty != VOID || p.is_float(ret_ty) {
             return self.unsupported("call returning a non-integer value", e);
         }
-        let noreturn = NORETURN.contains(&&*f.name);
+        let noreturn = NORETURN.contains(&&*f.name) || p.noreturn.contains(&f.name);
         let ret = if ret_ty == VOID || noreturn {
             None
         } else {
@@ -736,6 +797,7 @@ impl<'a> CExec<'a> {
     ) -> Option<T> {
         let k = self.events.len();
         let ret = ret.map(|(w, signed)| (ctx.named_sym(&format!("ret{k}:{name}"), w), signed));
+        let escaped = self.escapes(ctx, &args, k, noreturn);
         self.events.push(Event {
             name: name.to_string(),
             args,
@@ -743,10 +805,97 @@ impl<'a> CExec<'a> {
             epoch: self.mem.epoch,
             ret,
             noreturn,
+            escaped,
         });
         // The callee may have changed any world memory.
         self.mem.epoch += 1;
         ret.map(|r| r.0)
+    }
+
+    /// The rest of the string literal `ptr` points into, if it is a constant pointer into one.
+    fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
+        let p = self.prog();
+        if let Some(a) = ctx.tm.as_const(ptr) {
+            return p.strings.iter().zip(&self.env.str_addr).find_map(|(s, sa)| {
+                let o = (a as u32).checked_sub((*sa)?)? as usize;
+                s.get(o..).filter(|r| !r.is_empty())
+            });
+        }
+        let (base, off) = ctx.private_split(ptr)?;
+        let sid = *self.str_bases.get(&base)?;
+        let o = ctx.tm.as_const(off)? as usize;
+        p.strings[sid as usize].get(o..)
+    }
+
+    /// If `v` points into a live local object, that object is from now on reachable from outside.
+    fn note_escape(&mut self, ctx: &mut Ctx, v: T) {
+        if ctx.tm.width(v) == 32
+            && let Some((base, _)) = ctx.private_split(v)
+            && self.objs.contains_key(&base)
+            && !self.escaped.contains(&base)
+        {
+            self.escaped.push(base);
+        }
+    }
+
+    /// Local objects the callee of call number `k` can reach: those whose address is passed now or was
+    /// passed to an earlier call, and those pointed to from inside such objects.  Their contents are
+    /// recorded for comparison with the binary's stack and then replaced by fresh symbols, since the
+    /// callee may have written to them.
+    ///
+    /// Bytes the C program never wrote hold indeterminate values; no conforming callee can depend on
+    /// them, so the binary is free to hold anything there and they are not compared.
+    fn escapes(&mut self, ctx: &mut Ctx, args: &[(T, bool)], k: usize, noreturn: bool) -> Vec<Escaped> {
+        for &(v, _) in args {
+            self.note_escape(ctx, v);
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.escaped.len() {
+            let base = self.escaped[i];
+            i += 1;
+            let (size, name) = self.objs[&base].clone();
+            let mut pre = Vec::new();
+            let mut off = 0;
+            while off < size {
+                let n: u8 = if size - off >= 4 { 4 } else { 1 };
+                let a = ctx.tm.add_const(base, off as u64);
+                let v = self.read(ctx, a, n);
+                if !ctx.mentions_uninit(v) {
+                    pre.push((off, n, Some(v)));
+                    self.note_escape(ctx, v);
+                } else {
+                    for j in 0..n as u32 {
+                        let a = ctx.tm.add_const(base, (off + j) as u64);
+                        let b = self.read(ctx, a, 1);
+                        let b = if ctx.mentions_uninit(b) { None } else { Some(b) };
+                        pre.push((off + j, 1, b));
+                    }
+                }
+                off += n as u32;
+            }
+            out.push(Escaped {
+                base,
+                size,
+                name,
+                pre,
+                post: Vec::new(),
+            });
+        }
+        if !noreturn {
+            for e in &mut out {
+                let mut off = 0;
+                while off < e.size {
+                    let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
+                    let v = ctx.named_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                    let a = ctx.tm.add_const(e.base, off as u64);
+                    ctx.mem_write(&mut self.mem, a, n, v);
+                    e.post.push((off, n, v));
+                    off += n as u32;
+                }
+            }
+        }
+        out
     }
 
     /// Execute function `fid` with the given argument values.  Returns its value (None for void
@@ -764,7 +913,10 @@ impl<'a> CExec<'a> {
         let act = self.activations;
         let mut locals = Vec::with_capacity(f.locals.len());
         for (i, l) in f.locals.iter().enumerate() {
-            locals.push(ctx.private_base(&format!("&{}.{}#{i}@{act}", f.name, l.name)));
+            let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
+            let base = ctx.private_base(&name);
+            self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
+            locals.push(base);
         }
         for (i, &v) in args.iter().enumerate().take(f.nparams) {
             let ty = f.locals[i].ty;
@@ -784,6 +936,8 @@ impl<'a> CExec<'a> {
         // Locals die with the activation.
         for l in frame.locals {
             self.mem.private.remove(&l);
+            self.objs.remove(&l);
+            self.escaped.retain(|&e| e != l);
         }
         let _ = frame.func;
         r

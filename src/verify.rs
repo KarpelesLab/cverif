@@ -8,7 +8,7 @@ use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Limits, R, Stop, Write, arg_locs};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -189,6 +189,11 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
     match ctx.check(e) {
         Ok(()) => Ok(()),
         Err(Some(env)) => {
+            if ctx.mentions_unspecified(c) || ctx.mentions_unspecified(b) {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: depends on the unspecified magnitude of a string comparison result"
+                )));
+            }
             if ctx.mentions_private(c) || ctx.mentions_private(b) {
                 return Err(Stop::Unsupported(format!(
                     "{what}: the address of a local object escapes"
@@ -240,7 +245,126 @@ fn compare_world(ctx: &mut Ctx, job: &Job, c_log: &[Write], c_epoch: u32, m: &Ma
     Ok(())
 }
 
-fn match_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
+/// Where the binary keeps the C locals whose address is visible to external functions.
+#[derive(Default)]
+struct Escapes {
+    /// C object base -> (address in the binary's frame, its offset from the initial SP, size).
+    map: HashMap<T, (T, i64, u32)>,
+}
+
+/// The bytes of the string literal a constant C-side pointer points into, from that pointer on.
+fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
+    env.prog.strings.iter().zip(&env.str_addr).find_map(|(s, a)| {
+        let o = addr.checked_sub((*a)?)? as usize;
+        s.get(o..).filter(|r| !r.is_empty())
+    })
+}
+
+/// Compare a value the source hands to the outside world with the binary's.  Besides plain
+/// equality this accepts pointers that correspond: the address of a C local against its slot in
+/// the binary's stack frame (the correspondence is fixed the first time it is seen), and string
+/// literals against any read-only copy of the same bytes.
+fn match_value(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    esc: &mut Escapes,
+    ev: &Event,
+    (c, b): (T, T),
+    what: &str,
+) -> R<()> {
+    if c == b {
+        return Ok(());
+    }
+    if ctx.tm.width(c) != 32 {
+        return prove_eq(ctx, c, b, what);
+    }
+    // Two different constant addresses of identical read-only string contents.
+    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
+        && ca != ba
+        && let Some(lit) = literal_at(job.env, ca as u32)
+        && job.image.read_const(ba as u32, lit.len() as u32) == Some(lit)
+    {
+        return Ok(());
+    }
+    let Some((base, off)) = ctx.private_split(c) else {
+        return prove_eq(ctx, c, b, what);
+    };
+    if let Some(&sid) = cx.str_bases.get(&base) {
+        // A literal that was not located in the image by content search.
+        let lit = &job.env.prog.strings[sid as usize];
+        if let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(b))
+            && let Some(rest) = lit.get(o as usize..)
+        {
+            if job.image.read_const(ba as u32, rest.len() as u32) == Some(rest) {
+                return Ok(());
+            }
+            return Err(Stop::Mismatch(
+                format!("{what}: binary passes {ba:#x}, which does not hold the source's string literal"),
+                None,
+            ));
+        }
+        return prove_eq(ctx, c, b, what);
+    }
+    let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
+        return prove_eq(ctx, c, b, what);
+    };
+    let name = obj.name.trim_start_matches('&');
+    let bb = match esc.map.get(&base) {
+        Some(e) => e.0,
+        None => {
+            let bb = ctx.tm.sub(b, off);
+            let sp0 = job.regs[13];
+            let Some(d) = ctx.tm.const_diff(bb, sp0) else {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: source passes the address of local {name}, binary passes {} which is not a fixed stack slot",
+                    ctx.tm.show(b)
+                )));
+            };
+            let d = d as u32 as i32 as i64;
+            let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+            if d + obj.size as i64 > top {
+                return Err(Stop::Mismatch(
+                    format!(
+                        "{what}: source passes the address of local {name}, binary passes a stack address outside its frame"
+                    ),
+                    None,
+                ));
+            }
+            if esc
+                .map
+                .values()
+                .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + obj.size as i64)
+            {
+                return Err(Stop::Mismatch(
+                    format!("{what}: binary places local {name} over another local visible to the callee"),
+                    None,
+                ));
+            }
+            esc.map.insert(base, (bb, d, obj.size));
+            bb
+        }
+    };
+    let expect = ctx.tm.add(bb, off);
+    if expect == b {
+        return Ok(());
+    }
+    let e = ctx.tm.eq(expect, b);
+    match ctx.check(e) {
+        Ok(()) => Ok(()),
+        Err(Some(_)) => Err(Stop::Mismatch(
+            format!(
+                "{what}: source passes the address of local {name}, binary passes {} instead of {}",
+                ctx.tm.show(b),
+                ctx.tm.show(expect)
+            ),
+            None,
+        )),
+        Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
+    }
+}
+
+fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     let sp = m.regs[13];
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(arg_locs(&widths)).enumerate() {
@@ -259,12 +383,40 @@ fn match_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event, k: usize) -
                 (val, ctx.tm.concat(hi, lo))
             }
         };
-        prove_eq(
-            ctx,
-            expect,
-            got,
-            &format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name),
-        )?;
+        let what = format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name);
+        match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
+    }
+    // Locals the callee can reach must hold the same contents on both sides.
+    for obj in &ev.escaped {
+        let name = obj.name.trim_start_matches('&');
+        let Some(&(bb, d, _)) = esc.map.get(&obj.base) else {
+            return Err(Stop::Unsupported(format!(
+                "call #{} to {}: local {name} is reachable by the callee but its place in the binary's frame is unknown",
+                k + 1,
+                ev.name
+            )));
+        };
+        // The object must still be inside the live part of the frame.
+        if let Some(s) = ctx.tm.const_diff(sp, job.regs[13])
+            && d < s as u32 as i32 as i64
+        {
+            return Err(Stop::Mismatch(
+                format!(
+                    "call #{} to {}: local {name} lies below the stack pointer",
+                    k + 1,
+                    ev.name
+                ),
+                None,
+            ));
+        }
+        for &(off, size, v) in &obj.pre {
+            let Some(v) = v else { continue };
+            let a = ctx.tm.add_const(bb, off as u64);
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let bv = ctx.mem_read(&m.mem, a, size, &mut init);
+            let what = format!("local {name} (offset {off}) at call #{} to {}", k + 1, ev.name);
+            match_value(ctx, job, cx, esc, ev, (v, bv), &what)?;
+        }
     }
     compare_world(
         ctx,
@@ -274,6 +426,36 @@ fn match_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event, k: usize) -
         m,
         &format!("memory at call #{} to {}", k + 1, ev.name),
     )
+}
+
+/// Effects of an external call that returned, on the binary's private memory: the callee may have
+/// written to every local it can reach (both sides continue with the same fresh contents) and to
+/// its own stack arguments.
+fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
+    for obj in &ev.escaped {
+        let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
+            continue;
+        };
+        for &(off, size, v) in &obj.post {
+            let a = ctx.tm.add_const(bb, off as u64);
+            ctx.mem_write(&mut m.mem, a, size, v);
+        }
+    }
+    let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
+    let sp = m.regs[13];
+    for loc in arg_locs(&widths) {
+        let (off, n) = match loc {
+            ArgLoc::Stack(off) => (off, 1),
+            ArgLoc::Stack64(off) => (off, 2),
+            _ => continue,
+        };
+        for i in 0..n {
+            let off = off + 4 * i;
+            let v = ctx.named_sym(&format!("clob{k}.stk{off}"), 32);
+            let a = ctx.tm.add_const(sp, off as u64);
+            ctx.mem_write(&mut m.mem, a, 4, v);
+        }
+    }
 }
 
 /// The binary calls a memory helper the source does not call at this point (the compiler
@@ -321,6 +503,199 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     true
 }
 
+/// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
+/// routine continues at the selected entry, preserving every register but LR.
+fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
+    let (esize, signed) = match name {
+        "__gnu_thumb1_case_sqi" => (1u32, true),
+        "__gnu_thumb1_case_uqi" => (1, false),
+        "__gnu_thumb1_case_shi" => (2, true),
+        "__gnu_thumb1_case_uhi" => (2, false),
+        "__gnu_thumb1_case_si" => (4, true),
+        _ => return Ok(false),
+    };
+    let ret = m.resume_pc();
+    let idx = m.regs[0];
+    let mut found = None;
+    for i in 0..1024u32 {
+        let k = ctx.tm.konst(32, i as u64);
+        let e = ctx.tm.eq(idx, k);
+        if ctx.branch(e)? {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(i) = found else {
+        return Err(Stop::Unsupported(format!(
+            "switch table with more than 1024 entries at {ret:#x}"
+        )));
+    };
+    // Word tables are aligned and hold offsets from the table; the others hold half the offset from the return address.
+    let base = if esize == 4 { (ret + 3) & !3 } else { ret };
+    let eaddr = base + esize * i;
+    let Some(bytes) = job.image.read_const(eaddr, esize) else {
+        return Err(Stop::Unsupported(format!(
+            "switch table entry outside the image at {eaddr:#x}"
+        )));
+    };
+    let mut v = 0u32;
+    for (j, &b) in bytes.iter().enumerate() {
+        v |= (b as u32) << (8 * j);
+    }
+    let target = match (esize, signed) {
+        (4, _) => base.wrapping_add(v),
+        (1, true) => ret.wrapping_add((v as u8 as i8 as i32 as u32) << 1),
+        (2, true) => ret.wrapping_add((v as u16 as i16 as i32 as u32) << 1),
+        _ => ret.wrapping_add(v << 1),
+    };
+    m.data_covered.push((eaddr, esize as u8));
+    *count += 1;
+    m.resume_at(ctx, 1000 + *count, target);
+    Ok(true)
+}
+
+/// The binary calls a library string function on read-only constants where the source side
+/// evaluated the call itself (the compiler may fold such calls, or not).
+fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    use crate::c::exec::{c_str, compare_result};
+    // The read-only bytes from a constant address to the end of its segment.
+    let rom = |ctx: &mut Ctx, t: T| -> Option<&[u8]> {
+        let a = ctx.unique_value(t)? as u32;
+        let s = job.image.segment_at(a).filter(|s| !s.writable)?;
+        s.data.get((a - s.addr) as usize..)
+    };
+    let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
+    let v = match name {
+        "strlen" => {
+            let Some(s) = rom(ctx, r0).and_then(c_str) else {
+                return false;
+            };
+            ctx.tm.konst(32, s.len() as u64)
+        }
+        "strcmp" => {
+            let (Some(a), Some(b)) = (rom(ctx, r0).and_then(c_str), rom(ctx, r1).and_then(c_str)) else {
+                return false;
+            };
+            compare_result(ctx, a, b)
+        }
+        "memcmp" => {
+            let Some(n) = ctx.unique_value(r2) else { return false };
+            let (Some(a), Some(b)) = (
+                rom(ctx, r0).and_then(|s| s.get(..n as usize)),
+                rom(ctx, r1).and_then(|s| s.get(..n as usize)),
+            ) else {
+                return false;
+            };
+            compare_result(ctx, a, b)
+        }
+        _ => return false,
+    };
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(v), None);
+    true
+}
+
+/// The binary calls a compiler runtime routine (libgcc / AEABI) where the source has an operator:
+/// apply the routine's defined result to the machine state.  Division by zero follows the term
+/// convention; the source's own no-undefined-behaviour conditions exclude it.
+fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    let r = m.regs;
+    let tm = &mut ctx.tm;
+    let a64 = tm.concat(r[1], r[0]);
+    let b64 = tm.concat(r[3], r[2]);
+    let halves = |tm: &mut crate::term::Terms, v: T| (tm.extract(v, 0, 32), tm.extract(v, 32, 32));
+    // Results for r0..r3; None leaves the register clobbered.
+    let mut out: [Option<T>; 4] = [None; 4];
+    match name {
+        "__aeabi_uidiv" | "__udivsi3" => out[0] = Some(tm.udiv(r[0], r[1])),
+        "__aeabi_idiv" | "__divsi3" => out[0] = Some(tm.sdiv(r[0], r[1])),
+        "__umodsi3" => out[0] = Some(tm.urem(r[0], r[1])),
+        "__modsi3" => out[0] = Some(tm.srem(r[0], r[1])),
+        "__aeabi_uidivmod" => {
+            out[0] = Some(tm.udiv(r[0], r[1]));
+            out[1] = Some(tm.urem(r[0], r[1]));
+        }
+        "__aeabi_idivmod" => {
+            out[0] = Some(tm.sdiv(r[0], r[1]));
+            out[1] = Some(tm.srem(r[0], r[1]));
+        }
+        "__aeabi_uldivmod" | "__aeabi_ldivmod" => {
+            let signed = name == "__aeabi_ldivmod";
+            let q = if signed { tm.sdiv(a64, b64) } else { tm.udiv(a64, b64) };
+            let rem = if signed { tm.srem(a64, b64) } else { tm.urem(a64, b64) };
+            let (q0, q1) = halves(tm, q);
+            let (r0, r1) = halves(tm, rem);
+            out = [Some(q0), Some(q1), Some(r0), Some(r1)];
+        }
+        "__udivdi3" | "__divdi3" | "__umoddi3" | "__moddi3" | "__aeabi_lmul" | "__muldi3" => {
+            let v = match name {
+                "__udivdi3" => tm.udiv(a64, b64),
+                "__divdi3" => tm.sdiv(a64, b64),
+                "__umoddi3" => tm.urem(a64, b64),
+                "__moddi3" => tm.srem(a64, b64),
+                _ => crate::sym::mul64(tm, a64, b64),
+            };
+            let (lo, hi) = halves(tm, v);
+            out[0] = Some(lo);
+            out[1] = Some(hi);
+        }
+        "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3" | "__ashrdi3" => {
+            let amt = tm.zext(r[2], 64);
+            let v = match name {
+                "__aeabi_llsl" | "__ashldi3" => tm.shl(a64, amt),
+                "__aeabi_llsr" | "__lshrdi3" => tm.lshr(a64, amt),
+                _ => tm.ashr(a64, amt),
+            };
+            let (lo, hi) = halves(tm, v);
+            out[0] = Some(lo);
+            out[1] = Some(hi);
+        }
+        "__aeabi_lcmp" | "__aeabi_ulcmp" => {
+            let signed = name == "__aeabi_lcmp";
+            let lt = if signed { tm.slt(a64, b64) } else { tm.ult(a64, b64) };
+            let gt = if signed { tm.slt(b64, a64) } else { tm.ult(b64, a64) };
+            let g = tm.zext(gt, 32);
+            let m1 = tm.konst(32, 0xffff_ffff);
+            out[0] = Some(tm.ite(lt, m1, g));
+        }
+        "__clzsi2" => out[0] = Some(tm.clz(r[0])),
+        "__ctzsi2" => {
+            // Count of trailing zeros: 31 - clz(lowest set bit).
+            let n = tm.neg(r[0]);
+            let low = tm.and(r[0], n);
+            let c = tm.clz(low);
+            let k = tm.konst(32, 31);
+            out[0] = Some(tm.sub(k, c));
+        }
+        "__popcountsi2" => {
+            let mut acc = tm.konst(32, 0);
+            for i in 0..32 {
+                let b = tm.extract(r[0], i, 1);
+                let z = tm.zext(b, 32);
+                acc = tm.add(acc, z);
+            }
+            out[0] = Some(acc);
+        }
+        "__bswapsi2" => {
+            let mut acc = tm.extract(r[0], 0, 8);
+            for i in 1..4 {
+                let b = tm.extract(r[0], i * 8, 8);
+                acc = tm.concat(acc, b);
+            }
+            out[0] = Some(acc);
+        }
+        _ => return false,
+    }
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, out[0], out[1]);
+    for i in 2..4 {
+        if let Some(v) = out[i] {
+            m.regs[i] = v;
+        }
+    }
+    true
+}
+
 fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
@@ -358,11 +733,17 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     }
     let mut k = 0usize;
     let mut helper_calls = 0usize;
+    let mut esc = Escapes::default();
     loop {
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Call { name } => {
+                if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
+                    continue;
+                }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
-                    && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                    && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                        || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
+                        || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
                     continue;
                 }
@@ -378,7 +759,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         None,
                     ));
                 }
-                match_call(ctx, job, &mut m, ev, k)?;
+                match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
                 m.mem.world.clear();
                 m.mem.epoch = ev.epoch + 1;
                 k += 1;
@@ -395,6 +776,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         }
                     }
                 };
+                after_call(ctx, &esc, &mut m, ev, k - 1);
                 m.finish_call(ctx, k - 1, lo, hi);
             }
             Exit::Trap => {

@@ -7,7 +7,7 @@
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, decode};
 use crate::image::Image;
 use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
-use crate::term::T;
+use crate::term::{Node, T};
 
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
@@ -121,6 +121,27 @@ impl Machine {
 
     pub fn read32(&mut self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
         load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
+    }
+
+    /// Address at which execution continues after the current exit.
+    pub fn resume_pc(&self) -> u32 {
+        self.pc
+    }
+
+    /// Continue at `addr` after a helper routine that preserves every register except LR and the flags.
+    pub fn resume_at(&mut self, ctx: &mut Ctx, k: usize, addr: u32) {
+        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
+        self.regs[14] = clob(ctx, "lr", 32);
+        self.regs[12] = clob(ctx, "r12", 32);
+        let (n, z, c, v) = (
+            clob(ctx, "n", 1),
+            clob(ctx, "z", 1),
+            clob(ctx, "c", 1),
+            clob(ctx, "v", 1),
+        );
+        self.flags = Flags::Nzcv(n, z, c, v);
+        self.resume_jump = None;
+        self.pc = addr;
     }
 
     pub fn finish_call(&mut self, ctx: &mut Ctx, k: usize, lo: Option<T>, hi: Option<T>) {
@@ -568,6 +589,26 @@ impl Machine {
                 };
                 self.set(rd, v)
             }
+            Op::MulHalves {
+                rd,
+                rn,
+                rm,
+                ra,
+                n_top,
+                m_top,
+            } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let a = ctx.tm.extract(a, if n_top { 16 } else { 0 }, 16);
+                let b = ctx.tm.extract(b, if m_top { 16 } else { 0 }, 16);
+                let (a, b) = (ctx.tm.sext(a, 32), ctx.tm.sext(b, 32));
+                let mut v = ctx.tm.mul(a, b);
+                if let Some(ra) = ra {
+                    // The Q flag an overflowing accumulation sets is not observable from C.
+                    let acc = self.reg(ctx, ra);
+                    v = ctx.tm.add(v, acc);
+                }
+                self.set(rd, v)
+            }
             Op::MulLong {
                 signed,
                 accumulate,
@@ -914,9 +955,42 @@ impl Machine {
     }
 
     /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
+    /// Resolve a jump target to a constant.  Besides plain constants this handles a target loaded
+    /// from a read-only table of code addresses (`ldr rX, [table, index, lsl #2]; mov pc, rX`, the
+    /// switch dispatch of Thumb-1 code): the index is enumerated through the prover.
+    fn jump_table_target(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<u64>> {
+        if let Some(v) = ctx.tm.as_const(target) {
+            return Ok(Some(v));
+        }
+        let Node::Load(epoch, addr) = *ctx.tm.node(target) else {
+            return Ok(None);
+        };
+        let (ts, base) = ctx.tm.linear(addr);
+        let [(idx, scale)] = ts[..] else { return Ok(None) };
+        if epoch >= UNINIT_EPOCH || ctx.region(addr).is_some() {
+            return Ok(None);
+        }
+        for i in 0..1024u64 {
+            let k = ctx.tm.konst(32, i);
+            let e = ctx.tm.eq(idx, k);
+            if ctx.branch(e)? {
+                let a = scale.wrapping_mul(i).wrapping_add(base) as u32;
+                let Some(bytes) = image.read_const(a, 4) else {
+                    return Ok(None);
+                };
+                if image.segment_at(a).is_some_and(|s| s.exec) {
+                    self.data_covered.push((a, 4));
+                }
+                return Ok(Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64));
+            }
+        }
+        Ok(None)
+    }
+
     fn jump(
         &mut self,
         ctx: &mut Ctx,
+        image: &Image,
         target: T,
         lr0: T,
         classify: &dyn Fn(u32) -> Callee,
@@ -925,7 +999,7 @@ impl Machine {
         if target == lr0 {
             return Ok(Some(Exit::Return));
         }
-        let Some(v) = ctx.tm.as_const(target) else {
+        let Some(v) = self.jump_table_target(ctx, image, target)? else {
             return Err(Stop::Unsupported(format!(
                 "indirect jump to {} at {:#x}",
                 ctx.tm.show(target),
@@ -951,7 +1025,7 @@ impl Machine {
 
     pub fn run(&mut self, ctx: &mut Ctx, image: &Image, lr0: T, classify: &dyn Fn(u32) -> Callee) -> R<Exit> {
         if let Some(t) = self.resume_jump.take()
-            && let Some(exit) = self.jump(ctx, t, lr0, classify, None)?
+            && let Some(exit) = self.jump(ctx, image, t, lr0, classify, None)?
         {
             return Ok(exit);
         }
@@ -986,8 +1060,8 @@ impl Machine {
                     self.pc = next;
                     None
                 }
-                Flow::Jump(t) => self.jump(ctx, t, lr0, classify, None)?,
-                Flow::CallTo(t) => self.jump(ctx, t, lr0, classify, Some(next))?,
+                Flow::Jump(t) => self.jump(ctx, image, t, lr0, classify, None)?,
+                Flow::CallTo(t) => self.jump(ctx, image, t, lr0, classify, Some(next))?,
                 Flow::Exit(e) => Some(e),
             };
             if let Some(e) = exit {
