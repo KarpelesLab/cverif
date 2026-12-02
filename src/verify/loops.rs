@@ -148,6 +148,15 @@ struct Cut {
     fail_pred: bool,
     fail_world: bool,
     grew: bool,
+    /// Constant time: the locations whose unknown value at the start of a step stands for a
+    /// secret (all others are assumed equal in the two runs, and proved so on every arrival),
+    /// and whether world memory does.  Grown until the assumption is inductive.
+    ct_c: BTreeSet<usize>,
+    ct_m: BTreeSet<usize>,
+    ct_world: bool,
+    ct_fail_c: BTreeSet<usize>,
+    ct_fail_m: BTreeSet<usize>,
+    ct_fail_world: bool,
 }
 
 impl Cut {
@@ -159,6 +168,9 @@ impl Cut {
             || self.fail_pred
             || self.fail_world
             || self.grew
+            || !self.ct_fail_c.is_empty()
+            || !self.ct_fail_m.is_empty()
+            || self.ct_fail_world
     }
 }
 
@@ -877,6 +889,12 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         fail_pred: false,
         fail_world: false,
         grew: false,
+        ct_c: BTreeSet::new(),
+        ct_m: BTreeSet::new(),
+        ct_world: false,
+        ct_fail_c: BTreeSet::new(),
+        ct_fail_m: BTreeSet::new(),
+        ct_fail_world: false,
     })
 }
 
@@ -1205,14 +1223,80 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
         )?;
     }
+    ct_arrive(ctx, job, cut, end, &cvals);
     Ok(())
+}
+
+/// Constant time: every location assumed to hold the same value in the two runs at the start
+/// of a step must hold the same value on every arrival (in the base case from the entry, in
+/// the step from any state the assumption allows).
+fn ct_arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T]) {
+    let Some(ct) = &job.ct else { return };
+    let mut ct = ct.borrow_mut();
+    for (i, l) in cut.c_locs.iter().enumerate() {
+        if l.active >= l.cands.len() && !cut.ct_c.contains(&i) && !ct.independent(ctx, cvals[i]) {
+            cut.ct_fail_c.insert(i);
+        }
+    }
+    for i in 0..cut.m_locs.len() {
+        let l = &cut.m_locs[i];
+        if l.active < l.cands.len() || cut.ct_m.contains(&i) {
+            continue;
+        }
+        let place = l.place;
+        let v = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, place);
+        if !ct.independent(ctx, v) {
+            cut.ct_fail_m.insert(i);
+        }
+    }
+    if !cut.world_same && !cut.ct_world {
+        let stores: Vec<(T, T)> = (end.m.mem.world.iter().chain(&end.cx.mem.world))
+            .filter(|w| w.havoc.is_none())
+            .map(|w| (w.addr, w.val))
+            .collect();
+        if ct.world_secret() || stores.into_iter().any(|(a, v)| !ct.public_store(ctx, a, v)) {
+            cut.ct_fail_world = true;
+        }
+    }
+}
+
+/// Constant time: the unknowns of the start state of a step from `cut` that stand for secrets.
+fn ct_step(ctx: &mut Ctx, job: &Job, cut: &Cut) {
+    let Some(ct) = &job.ct else { return };
+    let tag = format!("hv{}", cut.id);
+    let mut fresh = Vec::new();
+    for (i, l) in cut.c_locs.iter().enumerate() {
+        if l.active >= l.cands.len() && cut.ct_c.contains(&i) {
+            let w = l.width();
+            fresh.push(ctx.named_sym(&format!("{tag}.c{i}.{w}"), w));
+        }
+    }
+    for (i, l) in cut.m_locs.iter().enumerate() {
+        if l.active >= l.cands.len() && cut.ct_m.contains(&i) {
+            let w = l.width();
+            fresh.push(ctx.named_sym(&format!("{tag}.m{i}.{w}"), w));
+        }
+    }
+    // Flags (of the core and of the FPU) carried around the loop are not tracked: take them
+    // to be secret.
+    for f in ["n", "z", "c", "v"] {
+        fresh.push(ctx.named_sym(&format!("{tag}.flag.{f}"), 1));
+        fresh.push(ctx.named_sym(&format!("{tag}.fpflag.{f}"), 1));
+    }
+    let world = (!cut.world_same && cut.ct_world).then(|| fresh_epoch(cut));
+    ct.borrow_mut().begin_step(ctx, &fresh, world);
+}
+
+/// The world-memory snapshot a step from `cut` starts from when the loop changes memory.
+fn fresh_epoch(cut: &Cut) -> u32 {
+    0x4000_0000 + ((cut.id as u32) << 16)
 }
 
 /// An arbitrary state satisfying the relation of `cut`, and the conditions on it that the
 /// relation's facts about values state.
 fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<(SegInit, Vec<T>)> {
     let tag = format!("hv{}", cut.id);
-    let fresh_epoch = 0x4000_0000 + ((cut.id as u32) << 16);
+    let fresh_epoch = fresh_epoch(cut);
     let mut c_mem = Mem::default();
     let mut m_mem = Mem::default();
     if cut.world_same {
@@ -1300,6 +1384,9 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
     ctx.limits.max_depth = depth;
     for _round in 0..60 {
         let mut proof = Proof::default();
+        if let Some(ct) = &job.ct {
+            ct.borrow_mut().begin_round();
+        }
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             let (init, conds) = match start {
@@ -1347,6 +1434,9 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
                     if !ctx.pc.contains(&c) {
                         ctx.pc.push(c);
                     }
+                }
+                if let Some(j) = start {
+                    ct_step(ctx, job, &cuts[j]);
                 }
                 let ctl = SegCtl {
                     init: init.as_ref(),
@@ -1446,6 +1536,14 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
                 changed = true;
             }
             changed |= std::mem::take(&mut cut.grew);
+            let (fc, fm) = (std::mem::take(&mut cut.ct_fail_c), std::mem::take(&mut cut.ct_fail_m));
+            changed |= !fc.is_empty() || !fm.is_empty();
+            cut.ct_c.extend(fc);
+            cut.ct_m.extend(fm);
+            if std::mem::take(&mut cut.ct_fail_world) {
+                cut.ct_world = true;
+                changed = true;
+            }
         }
         if !changed {
             return Ok(proof);

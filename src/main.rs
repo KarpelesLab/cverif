@@ -78,6 +78,12 @@ OPTIONS:
                            functions that are verified on their own as calls
     --typed-memory         Assume memory is never reused with another type (what clang's
                            type-based aliasing relies on for two stores)
+    --constant-time <FUNC>[:<PARAM>,...]
+                           Prove that the machine code of FUNC runs in constant time with respect
+                           to the parameters listed (p: its value, *p: the memory it points to;
+                           names or positions from 0) and the secret objects: what the CT and
+                           SECRET annotations of include/cverif.h say in the source; may be repeated
+    --secret <OBJECT>      The contents of this object are secret (may be repeated)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -333,6 +339,25 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--no-modular" => a.opts.modular = false,
             "--typed-memory" => a.opts.typed_memory = true,
+            "--constant-time" => {
+                let v = it.next().ok_or("--constant-time needs a function name")?;
+                let (name, params) = match v.split_once(':') {
+                    Some((n, p)) => (
+                        n,
+                        p.split(',')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect(),
+                    ),
+                    None => (v.as_str(), Vec::new()),
+                };
+                a.opts.ct.funcs.push((name.to_string(), params));
+            }
+            "--secret" => a
+                .opts
+                .ct
+                .secrets
+                .push(it.next().ok_or("--secret needs an object name")?),
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--certify" => a.opts.certify = true,
             "--timeout" => {
@@ -535,6 +560,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
+    cverif::ct::validate(&prog, &a.opts.ct)?;
     let mut preset = cverif::verify::Preset::default();
     if a.discover {
         let (found, p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
@@ -648,6 +674,19 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if let Some(n) = &f.note {
             line.push_str(&format!("  ({n})"));
         }
+        if let Some(ct) = &f.constant_time
+            && matches!(f.status, Status::Proved | Status::Bounded(_))
+        {
+            line.push_str(&format!("  [{}", ct.note));
+            let open: Vec<String> = (ct.rests_on.iter())
+                .filter(|c| c.1 != "proved")
+                .map(|c| format!("{}: {}", c.0, c.1))
+                .collect();
+            if !open.is_empty() {
+                line.push_str(&format!(", provided {} is", open.join(", ")));
+            }
+            line.push(']');
+        }
         println!("{line}");
     }
     for d in &r.data_issues {
@@ -680,6 +719,21 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
+    if r.funcs.iter().any(|f| f.constant_time.is_some()) {
+        let claim = |c: &str| {
+            r.funcs
+                .iter()
+                .filter(|f| f.constant_time.as_ref().is_some_and(|o| o.claim == c))
+                .count()
+        };
+        println!(
+            "constant time:   {} proved, {} bounded, {} violations, {} not established",
+            claim("proved"),
+            claim("bounded"),
+            claim("violation"),
+            claim("inconclusive") + claim("unsupported")
+        );
+    }
     let proved = count(|s| matches!(s, Status::Proved));
     let solid = r.funcs.iter().filter(|f| f.unconditional).count();
     if r.funcs.iter().any(|f| !f.modulo.is_empty()) {
@@ -793,8 +847,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
-        if r.has_mismatch() {
+        if r.has_mismatch() && (!r.data_issues.is_empty() || count(|s| matches!(s, Status::Mismatch(_))) > 0) {
             "MISMATCH - the binary does not match the source"
+        } else if r.has_mismatch() {
+            "CT-VIOLATION - a function marked constant time is not"
         } else {
             "no difference found"
         }

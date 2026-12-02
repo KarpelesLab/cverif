@@ -348,6 +348,13 @@ pub struct Program {
     pub naked: std::collections::HashSet<Rc<str>>,
     /// File-scope `asm` statements: (location, text).
     pub file_asm: Vec<(Loc, String)>,
+    /// Functions declared `__attribute__((cverif_constant_time))` (see `crate::ct`).
+    pub constant_time: std::collections::HashSet<Rc<str>>,
+    /// Parameters declared `__attribute__((cverif_secret))` in some declaration of the
+    /// function: function name -> positions.
+    pub secret_params: HashMap<Rc<str>, std::collections::BTreeSet<usize>>,
+    /// Objects declared `__attribute__((cverif_secret))`: their contents are secret.
+    pub secret_globals: std::collections::HashSet<Rc<str>>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,

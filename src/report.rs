@@ -229,7 +229,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         "{{\n  \"format\": \"cverif-report\",\n  \"version\": 1,\n  \"binary\": {},\n",
         json_str(path)
     );
-    let verdict = if r.has_mismatch() {
+    let ct_only = r.data_issues.is_empty() && !r.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_)));
+    let verdict = if r.has_mismatch() && ct_only {
+        "ct-violation"
+    } else if r.has_mismatch() {
         "mismatch"
     } else {
         "no difference found"
@@ -289,6 +292,41 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         o.push(']');
         if let Some(n) = &f.note {
             let _ = write!(o, ",\"note\":{}", json_str(n));
+        }
+        if let Some(ct) = &f.constant_time {
+            let _ = write!(
+                o,
+                ",\"constant_time\":{{\"claim\":{},\"note\":{},\"rests_on\":[",
+                json_str(ct.claim),
+                json_str(&ct.note)
+            );
+            for (j, (name, state)) in ct.rests_on.iter().enumerate() {
+                let _ = write!(
+                    o,
+                    "{}{{\"name\":{},\"claim\":{}}}",
+                    if j > 0 { "," } else { "" },
+                    json_str(name),
+                    json_str(state)
+                );
+            }
+            o.push(']');
+            if let Some(v) = &ct.violation {
+                let _ = write!(
+                    o,
+                    ",\"violation\":{{\"reason\":{},\"address\":{},\"witness\":{}",
+                    json_str(&v.reason),
+                    v.addr,
+                    json_str(&v.witness)
+                );
+                if let Some((name, off)) = locate(image, v.addr) {
+                    let _ = write!(o, ",\"symbol\":{},\"symbol_offset\":{off}", json_str(name));
+                }
+                if let Some((file, line)) = &ct.source {
+                    let _ = write!(o, ",\"file\":{},\"line\":{line}", json_str(file));
+                }
+                o.push('}');
+            }
+            o.push('}');
         }
         // Why the function is not proved: the goal, the path, both terms, the counterexample.
         if let Some(e) = f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {

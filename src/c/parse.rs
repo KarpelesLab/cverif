@@ -37,6 +37,8 @@ struct Declarator {
     params: Vec<Option<Rc<str>>>,
     /// Which parameters are `restrict`-qualified pointers.
     restrict: Vec<bool>,
+    /// Which parameters carry `__attribute__((cverif_secret))`.
+    secret: Vec<bool>,
     is_const: bool,
 }
 
@@ -54,6 +56,11 @@ pub struct Parser<'a> {
     cur_fn_name: Rc<str>,
     last_params: Vec<Option<Rc<str>>>,
     last_param_restrict: Vec<bool>,
+    last_param_secret: Vec<bool>,
+    /// `cverif_secret` / `cverif_constant_time` attributes seen in the current declaration
+    /// (the former per parameter while a parameter list is parsed).
+    secret_seen: bool,
+    ct_seen: bool,
     /// Nesting depth of parameter lists being parsed.
     in_params: u32,
     /// The declarator being parsed may have a variable array bound (a local variable).
@@ -217,6 +224,9 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         cur_fn_name: "".into(),
         last_params: Vec::new(),
         last_param_restrict: Vec::new(),
+        last_param_secret: Vec::new(),
+        secret_seen: false,
+        ct_seen: false,
         in_params: 0,
         vla_ok: false,
         vla_dim: None,
@@ -389,6 +399,10 @@ impl<'a> Parser<'a> {
                         self.naked_seen = true;
                     } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
                         self.returns_twice_seen = true;
+                    } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
+                        self.secret_seen = true;
+                    } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
+                        self.ct_seen = true;
                     }
                     self.pos += 1;
                 }
@@ -839,10 +853,12 @@ impl<'a> Parser<'a> {
         };
         self.last_params = Vec::new();
         self.last_param_restrict = Vec::new();
+        self.last_param_secret = Vec::new();
         let is_const = self.last_const;
         let ty = self.type_suffix(ty)?;
         let params = std::mem::take(&mut self.last_params);
         let restrict = std::mem::take(&mut self.last_param_restrict);
+        let secret = std::mem::take(&mut self.last_param_secret);
         self.attrs()?;
         Ok(Declarator {
             ty,
@@ -850,6 +866,7 @@ impl<'a> Parser<'a> {
             loc,
             params,
             restrict,
+            secret,
             is_const,
         })
     }
@@ -859,6 +876,7 @@ impl<'a> Parser<'a> {
             let mut params = Vec::new();
             let mut names = Vec::new();
             let mut restricts = Vec::new();
+            let mut secrets = Vec::new();
             let mut variadic = false;
             let mut proto = true;
             if self.eat(")") {
@@ -884,16 +902,21 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.in_params += 1;
+                    // `cverif_secret` anywhere in the parameter's declaration marks this parameter.
+                    let outer_secret = std::mem::take(&mut self.secret_seen);
                     let spec = self.declspec();
                     let saved = (std::mem::take(&mut self.last_params), self.last_const);
                     let saved_restrict = (std::mem::take(&mut self.last_param_restrict), self.last_restrict);
+                    let saved_secret = std::mem::take(&mut self.last_param_secret);
                     self.last_restrict = false;
                     let d = spec.and_then(|(base, _)| self.declarator(base));
                     self.in_params -= 1;
+                    secrets.push(std::mem::replace(&mut self.secret_seen, outer_secret));
                     let d = d?;
                     restricts.push(self.last_restrict && d.params.is_empty());
                     (self.last_params, self.last_const) = saved;
                     (self.last_param_restrict, self.last_restrict) = saved_restrict;
+                    self.last_param_secret = saved_secret;
                     let pty = match self.prog.ty(d.ty).clone() {
                         Type::Array(e, _) => self.prog.ptr_to(e),
                         Type::Func(_) => self.prog.ptr_to(d.ty),
@@ -910,6 +933,7 @@ impl<'a> Parser<'a> {
             let ret = self.type_suffix(ty)?;
             self.last_params = names;
             self.last_param_restrict = restricts;
+            self.last_param_secret = secrets;
             return Ok(self.prog.intern(Type::Func(Rc::new(FuncType {
                 ret,
                 params,
@@ -1026,6 +1050,8 @@ impl<'a> Parser<'a> {
             self.prog.file_asm.push((loc, text));
             return Ok(());
         }
+        self.secret_seen = false;
+        self.ct_seen = false;
         let (base, spec) = self.declspec()?;
         if self.eat(";") {
             return Ok(());
@@ -1091,6 +1117,13 @@ impl<'a> Parser<'a> {
                 if self.naked_seen {
                     self.prog.naked.insert(name.clone());
                 }
+                if self.ct_seen {
+                    self.prog.constant_time.insert(name.clone());
+                }
+                if d.secret.iter().any(|&s| s) {
+                    let set = self.prog.secret_params.entry(name.clone()).or_default();
+                    set.extend(d.secret.iter().enumerate().filter(|p| *p.1).map(|p| p.0));
+                }
                 if self.is("{") {
                     let start = self.pos;
                     let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
@@ -1150,6 +1183,9 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 self.global_var(&name, &d, &spec)?;
+                if self.secret_seen {
+                    self.prog.secret_globals.insert(name.clone());
+                }
             }
             if !self.eat(",") {
                 break;

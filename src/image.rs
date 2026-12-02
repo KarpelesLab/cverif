@@ -75,6 +75,41 @@ pub struct Image {
     /// The instructions the core has: from the build attributes, or given by the user
     /// (`--cpu`, `--fpu`); unknown for images without attributes.
     pub profile: crate::thumb::arch::Profile,
+    /// Source lines of the instructions, from DWARF debug information (for reports only).
+    pub lines: crate::lines::Lines,
+}
+
+/// The line tables of `.debug_line`, with the relocations of a relocatable object applied.
+fn debug_lines(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool) -> crate::lines::Lines {
+    let find = |n: &str| secs.iter().position(|s| s.name == n && s.ty != SHT_NOBITS);
+    let Some(li) = find(".debug_line") else {
+        return Default::default();
+    };
+    let raw = |i: usize| &bytes[secs[i].offset..secs[i].offset + secs[i].size];
+    let mut d = raw(li).to_vec();
+    if relocatable {
+        for s in secs.iter().filter(|s| s.ty == SHT_REL && s.info as usize == li) {
+            for k in 0..s.size / 8 {
+                let o = s.offset + k * 8;
+                let (off, info) = (u32le(bytes, o) as usize, u32le(bytes, o + 4));
+                // R_ARM_ABS32: the symbol's address plus the addend in place.
+                if info & 0xff != 2 || off + 4 > d.len() {
+                    continue;
+                }
+                let Some(&sv) = sym_addr.get((info >> 8) as usize) else {
+                    continue;
+                };
+                let v = (sv & !1).wrapping_add(u32le(&d, off));
+                d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let empty: &[u8] = &[];
+    let strings = crate::lines::Strings {
+        str: find(".debug_str").map_or(empty, raw),
+        line_str: find(".debug_line_str").map_or(empty, raw),
+    };
+    crate::lines::Lines::parse(&d, &strings)
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -575,6 +610,7 @@ impl Image {
                 img.static_base = Some(sb);
             }
         }
+        img.lines = debug_lines(bytes, &secs, &sym_addr, relocatable);
         img.meta = ElfMeta::parse(bytes);
         img.finish();
         Ok(img)

@@ -1,0 +1,292 @@
+//! Line tables of DWARF debug information (`.debug_line`, versions 2 to 5): the source line of
+//! an instruction, for reports.  Nothing that is proved depends on them.
+
+/// Rows of the line tables of an image, sorted by address.
+#[derive(Clone, Debug, Default)]
+pub struct Lines {
+    /// (address, file index, line); a file index of `u32::MAX` ends a sequence.
+    rows: Vec<(u32, u32, u32)>,
+    files: Vec<String>,
+}
+
+const END: u32 = u32::MAX;
+
+struct Reader<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+impl Reader<'_> {
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.d.get(self.p)?;
+        self.p += 1;
+        Some(v)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from(self.u8()?) | u16::from(self.u8()?) << 8)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from(self.u16()?) | u32::from(self.u16()?) << 16)
+    }
+    fn uleb(&mut self) -> Option<u64> {
+        let (mut v, mut shift) = (0u64, 0u32);
+        loop {
+            let b = self.u8()?;
+            if shift < 64 {
+                v |= u64::from(b & 0x7f) << shift;
+            }
+            shift += 7;
+            if b & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+    }
+    fn sleb(&mut self) -> Option<i64> {
+        let (mut v, mut shift) = (0i64, 0u32);
+        loop {
+            let b = self.u8()?;
+            if shift < 64 {
+                v |= i64::from(b & 0x7f) << shift;
+            }
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && b & 0x40 != 0 {
+                    v |= -1i64 << shift;
+                }
+                return Some(v);
+            }
+        }
+    }
+    fn cstr(&mut self) -> Option<String> {
+        let rest = self.d.get(self.p..)?;
+        let n = rest.iter().position(|&c| c == 0)?;
+        self.p += n + 1;
+        Some(String::from_utf8_lossy(&rest[..n]).into_owned())
+    }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        (self.p + n <= self.d.len()).then(|| self.p += n)
+    }
+}
+
+fn cstr_at(d: &[u8], off: usize) -> Option<String> {
+    let rest = d.get(off..)?;
+    let n = rest.iter().position(|&c| c == 0)?;
+    Some(String::from_utf8_lossy(&rest[..n]).into_owned())
+}
+
+/// The strings of `.debug_str` and `.debug_line_str`, for the forms that refer to them.
+pub struct Strings<'a> {
+    pub str: &'a [u8],
+    pub line_str: &'a [u8],
+}
+
+/// Read an attribute of a directory or file entry (DWARF 5): its string, or its number.
+fn form(r: &mut Reader, form: u64, s: &Strings) -> Option<(Option<String>, u64)> {
+    Some(match form {
+        0x08 => (Some(r.cstr()?), 0),
+        0x1f => (cstr_at(s.line_str, r.u32()? as usize), 0),
+        0x0e => (cstr_at(s.str, r.u32()? as usize), 0),
+        0x0b => (None, u64::from(r.u8()?)),
+        0x05 => (None, u64::from(r.u16()?)),
+        0x06 => (None, u64::from(r.u32()?)),
+        0x07 => {
+            let lo = u64::from(r.u32()?);
+            (None, lo | u64::from(r.u32()?) << 32)
+        }
+        0x0f => (None, r.uleb()?),
+        0x1e => {
+            r.skip(16)?;
+            (None, 0)
+        }
+        0x09 => {
+            let n = r.uleb()? as usize;
+            r.skip(n)?;
+            (None, 0)
+        }
+        _ => return None,
+    })
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if name.starts_with('/') || dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
+impl Lines {
+    /// Parse a `.debug_line` section whose relocations have been applied.
+    pub fn parse(d: &[u8], strings: &Strings) -> Lines {
+        let mut out = Lines::default();
+        let mut p = 0usize;
+        while p + 4 <= d.len() {
+            let mut r = Reader { d, p };
+            let Some(len) = r.u32() else { break };
+            if len == 0xffff_ffff || len == 0 {
+                break; // 64-bit DWARF: not produced for 32-bit ARM
+            }
+            let end = (r.p + len as usize).min(d.len());
+            if out.unit(&mut Reader { d: &d[..end], p: r.p }, strings).is_none() {
+                // A unit that cannot be read is skipped.
+            }
+            p = end;
+        }
+        out.rows.sort_by_key(|r| r.0);
+        out
+    }
+
+    fn unit(&mut self, r: &mut Reader, s: &Strings) -> Option<()> {
+        let version = r.u16()?;
+        if !(2..=5).contains(&version) {
+            return None;
+        }
+        if version >= 5 {
+            let _addr_size = r.u8()?;
+            let _seg = r.u8()?;
+        }
+        let header_len = r.u32()? as usize;
+        let prog = r.p + header_len;
+        let min_inst = u32::from(r.u8()?);
+        if version >= 4 {
+            let _max_ops = r.u8()?;
+        }
+        let _default_is_stmt = r.u8()?;
+        let line_base = r.u8()? as i8 as i64;
+        let line_range = u32::from(r.u8()?);
+        let opcode_base = r.u8()?;
+        let lengths: Vec<u8> = (1..opcode_base).map(|_| r.u8()).collect::<Option<_>>()?;
+        let mut files: Vec<usize> = Vec::new();
+        if version >= 5 {
+            let entries = |r: &mut Reader| -> Option<Vec<(String, u64)>> {
+                let n = r.u8()?;
+                let fmt: Vec<(u64, u64)> = (0..n).map(|_| Some((r.uleb()?, r.uleb()?))).collect::<Option<_>>()?;
+                let count = r.uleb()?;
+                let mut v = Vec::new();
+                for _ in 0..count {
+                    let (mut name, mut dir) = (String::new(), 0);
+                    for &(kind, f) in &fmt {
+                        let (text, num) = form(r, f, s)?;
+                        match kind {
+                            1 => name = text.unwrap_or_default(),
+                            2 => dir = num,
+                            _ => {}
+                        }
+                    }
+                    v.push((name, dir));
+                }
+                Some(v)
+            };
+            let dirs = entries(r)?;
+            let names = entries(r)?;
+            // Directory 0 is the compilation directory; the others may be relative to it.
+            let comp = dirs.first().map_or("", |d| d.0.as_str());
+            for (name, dir) in names {
+                let d = match dirs.get(dir as usize) {
+                    Some(d) if dir > 0 => join(comp, &d.0),
+                    Some(d) => d.0.clone(),
+                    None => String::new(),
+                };
+                files.push(self.file(join(&d, &name)));
+            }
+        } else {
+            let mut dirs = vec![String::new()];
+            loop {
+                let d = r.cstr()?;
+                if d.is_empty() {
+                    break;
+                }
+                dirs.push(d);
+            }
+            // File numbers start at 1.
+            files.push(usize::MAX);
+            loop {
+                let name = r.cstr()?;
+                if name.is_empty() {
+                    break;
+                }
+                let dir = r.uleb()? as usize;
+                r.uleb()?;
+                r.uleb()?;
+                let d = dirs.get(dir).map_or("", |d| d.as_str());
+                files.push(self.file(join(d, &name)));
+            }
+        }
+        r.p = prog;
+        let file_of = |f: u64| files.get(f as usize).copied().filter(|&f| f != usize::MAX);
+        let (mut addr, mut file, mut line) = (0u32, 1u64, 1i64);
+        let emit = |rows: &mut Vec<(u32, u32, u32)>, addr: u32, file: u64, line: i64| {
+            if let Some(f) = file_of(file) {
+                rows.push((addr, f as u32, line.max(0) as u32));
+            }
+        };
+        while r.p < r.d.len() {
+            let op = r.u8()?;
+            if op >= opcode_base {
+                let adj = u32::from(op - opcode_base);
+                addr = addr.wrapping_add(adj / line_range.max(1) * min_inst);
+                line += line_base + i64::from(adj % line_range.max(1));
+                emit(&mut self.rows, addr, file, line);
+                continue;
+            }
+            match op {
+                0 => {
+                    let n = r.uleb()? as usize;
+                    let start = r.p;
+                    match r.u8()? {
+                        1 => {
+                            self.rows.push((addr, END, 0));
+                            (addr, file, line) = (0, 1, 1);
+                        }
+                        2 => addr = r.u32()?,
+                        _ => {}
+                    }
+                    r.p = start + n;
+                }
+                1 => emit(&mut self.rows, addr, file, line),
+                2 => addr = addr.wrapping_add(r.uleb()? as u32 * min_inst),
+                3 => line += r.sleb()?,
+                4 => file = r.uleb()?,
+                8 => addr = addr.wrapping_add((255 - u32::from(opcode_base)) / line_range.max(1) * min_inst),
+                9 => addr = addr.wrapping_add(u32::from(r.u16()?)),
+                _ => {
+                    for _ in 0..*lengths.get(op as usize - 1)? {
+                        r.uleb()?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn file(&mut self, name: String) -> usize {
+        match self.files.iter().position(|f| *f == name) {
+            Some(i) => i,
+            None => {
+                self.files.push(name);
+                self.files.len() - 1
+            }
+        }
+    }
+
+    /// The source line of the instruction at `addr`.
+    pub fn at(&self, addr: u32) -> Option<(&str, u32)> {
+        let i = self.rows.partition_point(|r| r.0 <= addr);
+        // The last row at or before the address; among rows at the same address, a line beats
+        // the end of a sequence (which may be the end of the function before).
+        let mut j = i.checked_sub(1)?;
+        let at = self.rows[j].0;
+        while self.rows[j].1 == END && j > 0 && self.rows[j - 1].0 == at {
+            j -= 1;
+        }
+        let (_, f, line) = self.rows[j];
+        if f == END || line == 0 {
+            return None;
+        }
+        Some((self.files.get(f as usize)?.as_str(), line))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}

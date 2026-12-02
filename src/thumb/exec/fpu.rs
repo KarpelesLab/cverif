@@ -113,6 +113,43 @@ impl Machine {
         self.fpflags = FpFlags::Nzcv(f("n"), f("z"), f("c"), f("v"));
     }
 
+    /// For the constant-time checker: the kind of a floating-point instruction that computes
+    /// on values, and its operands.  Moves, loads, stores, absolute value and negation (which
+    /// only move bits) and selects are none.
+    fn fp_operands(&self, ctx: &mut Ctx, op: &VfpOp) -> Option<(crate::ct::FpKind, Vec<T>)> {
+        use crate::ct::FpKind;
+        Some(match *op {
+            VfpOp::Arith { op: a, vd, vn, vm } => {
+                let mut v = vec![self.vreg(ctx, vn), self.vreg(ctx, vm)];
+                if a.accumulates() {
+                    v.push(self.vreg(ctx, vd));
+                }
+                let kind = if a == Arith::Div {
+                    FpKind::DivSqrt
+                } else {
+                    FpKind::Arith
+                };
+                (kind, v)
+            }
+            VfpOp::Unary {
+                op: Unary::Sqrt, vm, ..
+            } => (FpKind::DivSqrt, vec![self.vreg(ctx, vm)]),
+            VfpOp::Cmp { vd, vm, .. } => {
+                let mut v = vec![self.vreg(ctx, vd)];
+                if let Some(vm) = vm {
+                    v.push(self.vreg(ctx, vm));
+                }
+                (FpKind::Arith, v)
+            }
+            VfpOp::IntToF { sm, .. } => (FpKind::Arith, vec![self.fregs[sm as usize]]),
+            VfpOp::FToInt { vm, .. } | VfpOp::FToF { vm, .. } | VfpOp::Rint { vm, .. } => {
+                (FpKind::Arith, vec![self.vreg(ctx, vm)])
+            }
+            VfpOp::Fixed { vd, .. } => (FpKind::Arith, vec![self.vreg(ctx, vd)]),
+            _ => return None,
+        })
+    }
+
     fn fp_unsupported(&self, what: &str) -> Stop {
         Stop::Unsupported(format!("{what} (instruction at {:#x})", self.pc))
     }
@@ -133,6 +170,12 @@ impl Machine {
                     self.pc, self.profile
                 ));
                 return Ok(Flow::Exit(Exit::Trap));
+            }
+        }
+        if let Some(ct) = self.ct.clone() {
+            let ops = self.fp_operands(ctx, &op);
+            if let Some((kind, ops)) = ops {
+                ct.borrow_mut().fp_latency(ctx, kind, &ops, self.pc, &|| op.to_string());
             }
         }
         match op {

@@ -61,11 +61,72 @@ pub enum Fpu {
     Present { double: bool, v8: bool },
 }
 
+/// A Cortex-M core, where it is known exactly: the architecture alone does not say whether an
+/// ARMv7E-M core is a Cortex-M4 or an M7 (they time instructions differently), and GCC records
+/// only the architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Core {
+    M0,
+    M0Plus,
+    M1,
+    M3,
+    M4,
+    M7,
+    M23,
+    M33,
+    M35P,
+}
+
+impl Core {
+    /// A `-mcpu` / `Tag_CPU_name` name: `cortex-m4`, `Cortex-M0+`, ...
+    pub fn from_name(s: &str) -> Option<Core> {
+        let s = s.to_ascii_lowercase();
+        Some(match s.split('+').next().unwrap_or("") {
+            "cortex-m0" if !s.contains('+') => Core::M0,
+            "cortex-m0" | "cortex-m0plus" => Core::M0Plus,
+            "cortex-m1" => Core::M1,
+            "cortex-m3" => Core::M3,
+            "cortex-m4" => Core::M4,
+            "cortex-m7" => Core::M7,
+            "cortex-m23" => Core::M23,
+            "cortex-m33" => Core::M33,
+            "cortex-m35p" => Core::M35P,
+            _ => return None,
+        })
+    }
+
+    pub fn arch(self) -> Arch {
+        match self {
+            Core::M0 | Core::M0Plus | Core::M1 => Arch::V6M,
+            Core::M3 => Arch::V7M,
+            Core::M4 | Core::M7 => Arch::V7EM,
+            Core::M23 => Arch::V8MBase,
+            Core::M33 | Core::M35P => Arch::V8MMain,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Core::M0 => "Cortex-M0",
+            Core::M0Plus => "Cortex-M0+",
+            Core::M1 => "Cortex-M1",
+            Core::M3 => "Cortex-M3",
+            Core::M4 => "Cortex-M4",
+            Core::M7 => "Cortex-M7",
+            Core::M23 => "Cortex-M23",
+            Core::M33 => "Cortex-M33",
+            Core::M35P => "Cortex-M35P",
+        }
+    }
+}
+
 /// The instructions a core has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     /// `None`: not known.
     pub arch: Option<Arch>,
+    /// The core itself, when the build attributes (clang records it) or `--cpu` name it.
+    pub core: Option<Core>,
     /// The DSP extension.
     pub dsp: bool,
     pub fpu: Fpu,
@@ -110,6 +171,7 @@ impl Profile {
     /// Nothing is known about the core.
     pub const UNKNOWN: Profile = Profile {
         arch: None,
+        core: None,
         dsp: false,
         fpu: Fpu::Unknown,
         source: "no build attributes: give --cpu",
@@ -119,6 +181,7 @@ impl Profile {
     /// double-precision FPv5 unit.  For tests and tools that run code on no particular core.
     pub const ANY: Profile = Profile {
         arch: Some(Arch::V8MMain),
+        core: None,
         dsp: true,
         fpu: Fpu::Present { double: true, v8: true },
         source: "any core",
@@ -155,8 +218,15 @@ impl Profile {
             },
             _ => Fpu::Absent,
         };
+        // Tag_CPU_name: clang records the core, GCC only the architecture ("7E-M").
+        let core = crate::detect::build_attributes(raw)
+            .into_iter()
+            .find(|a| a.0 == "Tag_CPU_name")
+            .and_then(|a| Core::from_name(&a.1))
+            .filter(|c| c.arch() == arch);
         Profile {
             arch: Some(arch),
+            core,
             dsp,
             fpu,
             source: "build attributes",
@@ -205,6 +275,7 @@ impl Profile {
         }
         Ok(Profile {
             arch: Some(arch),
+            core: Core::from_name(&lower),
             dsp,
             fpu,
             source: "--cpu",

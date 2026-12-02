@@ -1,0 +1,1197 @@
+//! Constant-time verification of the machine code of marked functions.
+//!
+//! A function marked `cverif_constant_time` (or named with `--constant-time`) must execute in
+//! a time that does not depend on its secrets: the parameters and objects marked
+//! `cverif_secret`.  Its machine code is executed symbolically anyway, for the equivalence
+//! proof; on every path the hooks here prove, for the *binary*, that
+//!
+//! 1. every branch condition (conditional branches, compare-and-branch, the conditions of
+//!    instructions in IT blocks, table branches, computed jumps and calls) is independent of
+//!    the secrets, except that an instruction of an IT block whose condition does depend on
+//!    them is accepted when it is single-cycle data processing on the core (it is then
+//!    executed as a select, not as a fork of the path);
+//! 2. every load and store address is independent of the secrets;
+//! 3. no instruction whose latency depends on its operands gets an operand that depends on the
+//!    secrets (`SDIV`/`UDIV`, and the long multiplies of the Cortex-M3);
+//! 4. a call passes secrets only to a function that is itself constant time with respect to
+//!    the parameters receiving them, or to `memcpy`/`memmove`/`memset` (contents only).
+//!
+//! "Independent" is proved exactly, by self-composition: a second copy of every secret input
+//! is made (secret symbols renamed, secret memory read from a memory of its own) and the term
+//! is proved equal to its copy under the path condition.  Since every earlier branch of the
+//! binary was proved independent, both copies follow the same path.  The path condition also
+//! holds the source's branch decisions, which may depend on secrets: they constrain the first
+//! copy only, which is what the binary's path, shared by both, allows.
+//!
+//! What is secret: the value of a secret parameter that is not a pointer; for a secret
+//! pointer, every byte loaded through an address computed from it (the pointer value itself
+//! is public); the contents of a secret object; what is computed from these, including what
+//! the function stores and loads back (the terms carry it); after a call that was given
+//! secrets, its results and all of memory.  Everything else is public: in particular a public
+//! pointer is assumed not to point into secret memory.
+
+use crate::c::ast::Program;
+use crate::image::{Image, SymKind};
+use crate::sym::{Ctx, UNINIT_EPOCH};
+use crate::term::{Env, Node, T};
+use crate::thumb::arch::{Arch, Core, Profile};
+use crate::thumb::decode::Op;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+/// What the command line marks, for code whose source cannot carry the attributes.  The core
+/// whose timing applies is the image's ([`crate::thumb::arch::Profile`]: build attributes, or
+/// `--cpu` / `--fpu`).
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// `--constant-time FUNC[:p,*q,...]`: the function and its secret parameters, by name or
+    /// position: `p` its value, `*q` the memory it points to.
+    pub funcs: Vec<(String, Vec<String>)>,
+    /// `--secret OBJECT`: an object whose contents are secret.
+    pub secrets: Vec<String>,
+}
+
+/// The timing model that applies to a core.  Taken from the cycle tables of the Technical
+/// Reference Manuals where they exist (see the README for the documents and what in them was
+/// checked); where nothing documents an instruction as taking a fixed time, it is taken to
+/// depend on its operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Timing {
+    /// ARMv6-M: Cortex-M0, M0+, M1.
+    V6m,
+    M3,
+    M4,
+    M7,
+    /// ARMv7E-M without the core recorded: a Cortex-M4 or an M7 (both rules apply).
+    V7em,
+    /// ARMv8-M Baseline: Cortex-M23.
+    M23,
+    /// ARMv8-M Mainline: Cortex-M33, M35P.
+    M33,
+    Unknown,
+}
+
+/// What kind of floating-point instruction: division and square root, or other arithmetic
+/// (including conversions and comparisons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpKind {
+    DivSqrt,
+    Arith,
+}
+
+impl Timing {
+    pub fn of(p: &Profile) -> Timing {
+        match (p.core, p.arch) {
+            (Some(Core::M4), _) => Timing::M4,
+            (Some(Core::M7), _) => Timing::M7,
+            (_, Some(Arch::V6M)) => Timing::V6m,
+            (_, Some(Arch::V7M)) => Timing::M3,
+            (_, Some(Arch::V7EM)) => Timing::V7em,
+            (_, Some(Arch::V8MBase)) => Timing::M23,
+            (_, Some(Arch::V8MMain)) => Timing::M33,
+            (_, None) => Timing::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Timing::V6m => "Cortex-M0/M0+/M1",
+            Timing::M3 => "Cortex-M3",
+            Timing::M4 => "Cortex-M4",
+            Timing::M7 => "Cortex-M7",
+            Timing::V7em => "Cortex-M4 or M7 (the binary records only ARMv7E-M; --cpu says which)",
+            Timing::M23 => "Cortex-M23",
+            Timing::M33 => "Cortex-M33",
+            Timing::Unknown => "unknown core",
+        }
+    }
+
+    /// Why SDIV/UDIV take a time that depends on their operands on this core.
+    fn div_latency(self) -> Option<&'static str> {
+        Some(match self {
+            // ARMv6-M has no divide instruction (the core traps it).
+            Timing::V6m => return None,
+            Timing::M3 => "2 to 12 cycles: the divide finishes early when dividend and divisor are close in size",
+            Timing::M4 => "2 to 12 cycles, depending on the values of the operands",
+            Timing::M23 => "17 or 34 cycles (a build option), not documented as independent of the operands",
+            Timing::M7 | Timing::V7em | Timing::M33 | Timing::Unknown => {
+                "a number of cycles that nothing documents as fixed"
+            }
+        })
+    }
+
+    /// Why UMULL/SMULL/UMLAL/SMLAL take a time that depends on their operands.
+    fn mul_long_latency(self) -> Option<&'static str> {
+        Some(match self {
+            Timing::M3 => "3 to 7 cycles: operands below 64K in magnitude finish early",
+            // One cycle (Cortex-M4 TRM, table 3-1); ARMv6-M and ARMv8-M Baseline lack them.
+            Timing::M4 | Timing::V6m | Timing::M23 => return None,
+            Timing::M7 | Timing::V7em | Timing::M33 | Timing::Unknown => {
+                "a number of cycles that nothing documents as fixed"
+            }
+        })
+    }
+
+    /// Why a floating-point instruction of this kind takes a time that depends on its operands.
+    /// On the Cortex-M4 every FPv4-SP instruction has a fixed cycle count, VDIV and VSQRT 14,
+    /// and subnormal operands are processed in hardware (TRM, table 7-1 and 7.2.4).
+    pub fn fp_latency(self, kind: FpKind) -> Option<&'static str> {
+        match self {
+            Timing::M4 => None,
+            _ => Some(match kind {
+                FpKind::DivSqrt => "a number of cycles that nothing documents as fixed (division and square root)",
+                FpKind::Arith => {
+                    "a number of cycles that nothing documents as fixed (subnormal operands may take longer)"
+                }
+            }),
+        }
+    }
+
+    /// May an instruction of an IT block whose condition depends on secrets be this one: an
+    /// instruction that takes one cycle executed (and one skipped), and has no effect but on
+    /// registers and flags?  A load takes two cycles, a branch refills the pipeline.
+    pub fn single_cycle(self, op: &Op) -> bool {
+        if matches!(self, Timing::V6m | Timing::M23) {
+            return false; // no IT blocks
+        }
+        match *op {
+            Op::Dp { rd, .. } => rd != Some(15),
+            Op::ShiftReg { rd, .. }
+            | Op::Movt { rd, .. }
+            | Op::Adr { rd, .. }
+            | Op::Extend { rd, .. }
+            | Op::Bfi { rd, .. }
+            | Op::Bfc { rd, .. }
+            | Op::Bfx { rd, .. }
+            | Op::Clz { rd, .. }
+            | Op::Rbit { rd, .. }
+            | Op::Rev { rd, .. }
+            | Op::Rev16 { rd, .. }
+            | Op::Revsh { rd, .. }
+            | Op::Sat { rd, .. } => rd != 15,
+            Op::Nop => true,
+            // MUL: one cycle on the M3 and the M4 (their tables); MLA/MLS take two on the M3.
+            Op::Mul { rd, .. } => rd != 15 && matches!(self, Timing::M3 | Timing::M4),
+            // Every multiply takes one cycle on the M4 (tables 3-1 and 3-2).
+            Op::Mla { rd, .. } | Op::Mls { rd, .. } | Op::MulHalves { rd, .. } => rd != 15 && self == Timing::M4,
+            Op::MulLong { rdlo, rdhi, .. } => rdlo != 15 && rdhi != 15 && self == Timing::M4,
+            _ => false,
+        }
+    }
+}
+
+/// The marks of one parameter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// The value is secret.
+    pub value: bool,
+    /// The memory it points to is secret.
+    pub pointee: bool,
+}
+
+/// What a program marks, located in the image.
+#[derive(Debug)]
+pub struct Spec {
+    pub timing: Timing,
+    /// Constant-time functions by name, with the marks of their parameters.
+    funcs: HashMap<String, Vec<Mark>>,
+    /// Secret objects: (start, end, name).
+    objects: Vec<(u32, u32, String)>,
+    /// Other objects of the program and the image: (start, end).
+    public: Vec<(u32, u32)>,
+    /// Loaded parts of the image.
+    image: Vec<(u32, u32)>,
+    /// Secret objects whose contents the analysis cannot treat as unknown.
+    readonly: Vec<String>,
+}
+
+/// Is `name` a parameter reference `p` / `*p` / `2` / `*2` of a function with these
+/// parameter names?  Returns (position, pointee).
+fn param_ref(names: &[String], r: &str) -> Option<(usize, bool)> {
+    let (deref, p) = match r.strip_prefix('*') {
+        Some(p) => (true, p.trim()),
+        None => (false, r.trim()),
+    };
+    let i = names
+        .iter()
+        .position(|n| n == p)
+        .or_else(|| p.parse::<usize>().ok().filter(|&i| i < names.len()))?;
+    Some((i, deref))
+}
+
+fn param_names(f: &crate::c::ast::Func) -> Vec<String> {
+    (0..f.ty.params.len())
+        .map(|i| f.locals.get(i).map(|l| l.name.to_string()).unwrap_or_default())
+        .collect()
+}
+
+/// Check that what the command line names exists in the program.
+pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
+    for (name, params) in &opts.funcs {
+        let Some(f) = prog.funcs.iter().find(|f| *f.name == **name) else {
+            return Err(format!("--constant-time: no function {name} in the sources"));
+        };
+        let names = param_names(f);
+        for p in params {
+            let Some((i, deref)) = param_ref(&names, p) else {
+                return Err(format!("--constant-time {name}: no parameter {p}"));
+            };
+            if deref && !prog.is_ptr(f.ty.params[i]) {
+                return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
+            }
+        }
+    }
+    for g in &opts.secrets {
+        if !prog.globals.iter().any(|x| *x.name == **g) {
+            return Err(format!("--secret: no object {g} in the sources"));
+        }
+    }
+    Ok(())
+}
+
+impl Spec {
+    /// None when nothing is marked constant time.
+    pub fn new(prog: &Program, image: &Image, global_addr: &[Option<u32>], opts: &Options) -> Option<Spec> {
+        let mut funcs: HashMap<String, Vec<Mark>> = HashMap::new();
+        for f in &prog.funcs {
+            let cli: Vec<&(String, Vec<String>)> = opts.funcs.iter().filter(|c| *c.0 == *f.name).collect();
+            if !prog.constant_time.contains(&f.name) && cli.is_empty() {
+                continue;
+            }
+            let n = f.ty.params.len();
+            let marks = funcs
+                .entry(f.name.to_string())
+                .or_insert_with(|| vec![Mark::default(); n]);
+            if marks.len() < n {
+                marks.resize(n, Mark::default());
+            }
+            if let Some(set) = prog.secret_params.get(&f.name) {
+                for &i in set.iter().filter(|&&i| i < n) {
+                    if prog.is_ptr(f.ty.params[i]) {
+                        marks[i].pointee = true;
+                    } else {
+                        marks[i].value = true;
+                    }
+                }
+            }
+            let names = param_names(f);
+            for (_, params) in cli {
+                for p in params {
+                    if let Some((i, deref)) = param_ref(&names, p) {
+                        if deref {
+                            marks[i].pointee = true;
+                        } else {
+                            marks[i].value = true;
+                        }
+                    }
+                }
+            }
+        }
+        if funcs.is_empty() {
+            return None;
+        }
+        let mut objects = Vec::new();
+        let mut public = Vec::new();
+        let mut readonly = Vec::new();
+        for (i, g) in prog.globals.iter().enumerate() {
+            let (Some(addr), Some(size)) = (global_addr.get(i).copied().flatten(), prog.size_of(g.ty)) else {
+                continue;
+            };
+            let range = (addr, addr.wrapping_add(size.max(1)));
+            if prog.secret_globals.contains(&g.name) || opts.secrets.iter().any(|s| **s == *g.name) {
+                if image.segment_at(addr).is_some_and(|s| !s.writable) {
+                    readonly.push(g.name.to_string());
+                }
+                objects.push((range.0, range.1, g.name.to_string()));
+            } else {
+                public.push(range);
+            }
+        }
+        for s in image.symbols.iter().filter(|s| s.kind == SymKind::Object && s.size > 0) {
+            let r = (s.addr, s.addr.wrapping_add(s.size));
+            if !objects.iter().any(|o| o.0 == r.0) {
+                public.push(r);
+            }
+        }
+        let image_ranges = image
+            .segments
+            .iter()
+            .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
+            .collect();
+        Some(Spec {
+            timing: Timing::of(&image.profile),
+            funcs,
+            objects,
+            public,
+            image: image_ranges,
+            readonly,
+        })
+    }
+
+    pub fn is_ct(&self, name: &str) -> bool {
+        self.funcs.contains_key(name)
+    }
+
+    /// The checker for one attempt at proving function `fid`, given the symbolic arguments the
+    /// verifier made for it (`args[i]` as the source sees parameter `i`, `words[i]` the
+    /// registers or stack words that carry it) and the preconditions of the function.
+    pub fn checker(
+        self: &Arc<Self>,
+        ctx: &mut Ctx,
+        prog: &Program,
+        fid: u32,
+        args: &[T],
+        words: &[Vec<T>],
+        pre: &[T],
+    ) -> Option<Checker> {
+        let f = &prog.funcs[fid as usize];
+        let marks = self.funcs.get(&*f.name)?;
+        let mut c = Checker {
+            spec: self.clone(),
+            secret: HashSet::new(),
+            bases: HashSet::new(),
+            epochs: HashSet::new(),
+            from: None,
+            pre_raw: pre.to_vec(),
+            pre: Vec::new(),
+            mention: HashMap::new(),
+            base_mention: HashMap::new(),
+            shadow: HashMap::new(),
+            shadow_mem: HashMap::new(),
+            names: HashMap::new(),
+            provisional: false,
+            entry: (HashSet::new(), HashSet::new(), None),
+            violation: None,
+            unknown: None,
+            prov_fail: None,
+            callees: BTreeSet::new(),
+            unsupported: None,
+            steps: false,
+            predicated: false,
+        };
+        if !self.readonly.is_empty() {
+            c.unsupported = Some(format!(
+                "secret object {} is in read-only memory: the analysis reads its contents as constants",
+                self.readonly.join(", ")
+            ));
+        }
+        let names = param_names(f);
+        for (i, &a) in args.iter().enumerate().take(names.len()) {
+            let mark = marks.get(i).copied().unwrap_or_default();
+            let name = if names[i].is_empty() {
+                format!("argument {}", i + 1)
+            } else {
+                names[i].clone()
+            };
+            // The symbols of the value as the source sees it, and of the words that carry it
+            // (named by their position when there are several).
+            let mut leaves: Vec<T> = Vec::new();
+            let w = words.get(i).map_or(&[][..], |w| &w[..]);
+            for (j, &x) in w.iter().enumerate() {
+                let label = match w.len() {
+                    1 => name.clone(),
+                    2 => format!("{name}.{}", ["lo", "hi"][j]),
+                    _ => format!("{name}.word{j}"),
+                };
+                for l in sym_leaves(ctx, x) {
+                    c.names.entry(l).or_insert_with(|| label.clone());
+                    leaves.push(l);
+                }
+            }
+            for l in sym_leaves(ctx, a) {
+                c.names.entry(l).or_insert_with(|| name.clone());
+                leaves.push(l);
+            }
+            leaves.sort_unstable();
+            leaves.dedup();
+            if mark.value {
+                c.secret.extend(leaves.iter().copied());
+            }
+            if mark.pointee {
+                c.bases.extend(leaves.iter().copied());
+            }
+        }
+        c.entry = (c.secret.clone(), c.epochs.clone(), c.from);
+        c.refresh(ctx);
+        Some(c)
+    }
+}
+
+/// Symbols in a term.
+fn sym_leaves(ctx: &Ctx, t: T) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        match ctx.tm.node(x) {
+            Node::Sym(_) => out.push(x),
+            Node::Load(..) => {}
+            n => stack.extend(crate::bv::Prover::children_of(n)),
+        }
+    }
+    out
+}
+
+/// A failed obligation with the two runs that show it.
+#[derive(Clone, Debug)]
+pub struct Violation {
+    pub reason: String,
+    /// The instruction.
+    pub addr: u32,
+    /// Two secret inputs (with the same public inputs) for which the two runs differ.
+    pub witness: String,
+    /// Coverage point of the source branch with the same condition, if there is one.
+    pub cov: Option<u32>,
+}
+
+/// How a value is shown in a witness.
+#[derive(Clone, Copy)]
+pub enum Show {
+    Cond,
+    Value,
+}
+
+/// Policy for an argument of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arg {
+    /// Must be public and must not point into secret memory.
+    Public,
+    /// May depend on secrets (a secret parameter of a constant-time callee, the fill byte of memset).
+    Value,
+    /// Must be public, may point into secret memory.
+    Pointee,
+}
+
+pub struct Checker {
+    spec: Arc<Spec>,
+    /// Symbols of the first copy that stand for secrets.
+    secret: HashSet<T>,
+    /// Symbols the memory behind which is secret.
+    bases: HashSet<T>,
+    /// World-memory snapshots of which every byte is secret, and the first snapshot from which
+    /// all are (after a call that was given secrets).
+    epochs: HashSet<u32>,
+    from: Option<u32>,
+    pre_raw: Vec<T>,
+    /// The preconditions as they hold for the second copy.
+    pre: Vec<T>,
+    mention: HashMap<T, bool>,
+    base_mention: HashMap<T, bool>,
+    shadow: HashMap<T, T>,
+    shadow_mem: HashMap<u32, u32>,
+    /// Display names of input symbols.
+    names: HashMap<T, String>,
+    /// Obligations of a loop step started from an arbitrary state: a failure is not a violation.
+    provisional: bool,
+    /// The secrets of a path from the entry, kept while loop steps add their own.
+    entry: (HashSet<T>, HashSet<u32>, Option<u32>),
+    pub violation: Option<Violation>,
+    /// An obligation the prover gave up on.
+    pub unknown: Option<String>,
+    /// A failure in a loop step (the claim is then bounded).
+    pub prov_fail: Option<String>,
+    /// Constant-time functions given secrets: the result rests on them.
+    pub callees: BTreeSet<String>,
+    pub unsupported: Option<String>,
+    /// Loop steps were checked (a proof by induction).
+    pub steps: bool,
+    /// An instruction of an IT block was executed as a select (which the equivalence proof of
+    /// some code cannot follow).
+    pub predicated: bool,
+}
+
+const SHADOW_MEM: u32 = 0xc000_0000;
+
+impl Checker {
+    pub fn timing(&self) -> Timing {
+        self.spec.timing
+    }
+
+    pub fn spec(&self) -> &Arc<Spec> {
+        &self.spec
+    }
+
+    /// Nothing more to learn on this path.
+    fn done(&self) -> bool {
+        if self.provisional {
+            self.prov_fail.is_some() || self.violation.is_some()
+        } else {
+            self.violation.is_some()
+        }
+    }
+
+    /// The secret sets changed: forget what was derived from them.
+    fn refresh(&mut self, ctx: &mut Ctx) {
+        self.mention.clear();
+        self.base_mention.clear();
+        self.shadow.clear();
+        let raw = self.pre_raw.clone();
+        self.pre.clear();
+        for p in raw {
+            if self.mentions(ctx, p) {
+                let s = self.shadow_of(ctx, p);
+                self.pre.push(s);
+            }
+        }
+    }
+
+    // ----- what is secret -----------------------------------------------------------------
+
+    fn mentions_base(&mut self, ctx: &Ctx, t: T) -> bool {
+        if self.bases.is_empty() {
+            return false;
+        }
+        if let Some(&b) = self.base_mention.get(&t) {
+            return b;
+        }
+        let mut stack = vec![(t, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if self.base_mention.contains_key(&x) {
+                continue;
+            }
+            let node = ctx.tm.node(x);
+            if let Node::Sym(_) | Node::Const(_) = node {
+                self.base_mention.insert(x, self.bases.contains(&x));
+                continue;
+            }
+            let kids = crate::bv::Prover::children_of(node);
+            if expanded {
+                let b = kids.iter().any(|k| self.base_mention.get(k) == Some(&true));
+                self.base_mention.insert(x, b);
+            } else {
+                stack.push((x, true));
+                stack.extend(
+                    kids.into_iter()
+                        .filter(|k| !self.base_mention.contains_key(k))
+                        .map(|k| (k, false)),
+                );
+            }
+        }
+        self.base_mention[&t]
+    }
+
+    fn in_ranges(r: &[(u32, u32)], a: u32) -> bool {
+        r.iter().any(|&(lo, hi)| a >= lo && a < hi)
+    }
+
+    /// Does the load of `size` bytes at `a` from snapshot `m` read secret memory?
+    fn load_secret(&mut self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
+        if m >= UNINIT_EPOCH {
+            return false;
+        }
+        if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+            return true;
+        }
+        if self.mentions_base(ctx, a) {
+            return true;
+        }
+        if self.spec.objects.is_empty() {
+            return false;
+        }
+        let (terms, k) = ctx.tm.linear(a);
+        let k = k as u32;
+        let secret: Vec<(u32, u32)> = self.spec.objects.iter().map(|o| (o.0, o.1)).collect();
+        if terms.is_empty() {
+            let end = k.wrapping_add(size);
+            return secret.iter().any(|&(lo, hi)| k < hi && end > lo);
+        }
+        if Self::in_ranges(&secret, k) {
+            return true;
+        }
+        if Self::in_ranges(&self.spec.public, k) {
+            return false;
+        }
+        // An index into something of the image that is not a known object: it may be the secret
+        // one.  Anything else is an offset from a pointer, which is not one into secret memory.
+        Self::in_ranges(&self.spec.image, k)
+    }
+
+    /// Does `t` (syntactically) depend on a secret?
+    pub fn mentions(&mut self, ctx: &Ctx, t: T) -> bool {
+        if let Some(&b) = self.mention.get(&t) {
+            return b;
+        }
+        let mut stack = vec![(t, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if self.mention.contains_key(&x) {
+                continue;
+            }
+            let node = ctx.tm.node(x);
+            match node {
+                Node::Sym(_) => {
+                    self.mention.insert(x, self.secret.contains(&x));
+                    continue;
+                }
+                Node::Const(_) => {
+                    self.mention.insert(x, false);
+                    continue;
+                }
+                _ => {}
+            }
+            let kids = crate::bv::Prover::children_of(node);
+            if expanded {
+                let mut b = kids.iter().any(|k| self.mention.get(k) == Some(&true));
+                if !b && let Node::Load(m, a) = *node {
+                    let size = ctx.tm.width(x) as u32 / 8;
+                    b = self.load_secret(ctx, m, a, size);
+                }
+                self.mention.insert(x, b);
+            } else {
+                stack.push((x, true));
+                stack.extend(
+                    kids.into_iter()
+                        .filter(|k| !self.mention.contains_key(k))
+                        .map(|k| (k, false)),
+                );
+            }
+        }
+        self.mention[&t]
+    }
+
+    /// Does the value `t` point into secret memory (as far as the term shows)?
+    fn points_secret(&mut self, ctx: &Ctx, t: T) -> bool {
+        if self.mentions_base(ctx, t) {
+            return true;
+        }
+        let k = ctx.tm.linear(t).1 as u32;
+        self.spec.objects.iter().any(|o| k >= o.0 && k < o.1)
+    }
+
+    fn shadow_mem_of(&mut self, m: u32) -> u32 {
+        let n = self.shadow_mem.len() as u32;
+        *self.shadow_mem.entry(m).or_insert(SHADOW_MEM + n)
+    }
+
+    /// The second copy of `t`: secret symbols renamed, secret memory read from a memory of its own.
+    fn shadow_of(&mut self, ctx: &mut Ctx, t: T) -> T {
+        if !self.mentions(ctx, t) {
+            return t;
+        }
+        let mut stack = vec![(t, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if self.shadow.contains_key(&x) {
+                continue;
+            }
+            if !self.mentions(ctx, x) {
+                self.shadow.insert(x, x);
+                continue;
+            }
+            let node = ctx.tm.node(x).clone();
+            let kids = crate::bv::Prover::children_of(&node);
+            if !expanded {
+                stack.push((x, true));
+                stack.extend(
+                    kids.into_iter()
+                        .filter(|k| !self.shadow.contains_key(k))
+                        .map(|k| (k, false)),
+                );
+                continue;
+            }
+            let w = ctx.tm.width(x);
+            let y = match node {
+                Node::Const(_) => x,
+                Node::Sym(id) => {
+                    let name = format!("{}\u{2032}", ctx.tm.sym_name(id));
+                    ctx.named_sym(&name, w)
+                }
+                Node::Load(m, a) => {
+                    let a2 = self.shadow[&a];
+                    let secret = self.load_secret(ctx, m, a, w as u32 / 8);
+                    let m2 = if secret { self.shadow_mem_of(m) } else { m };
+                    ctx.tm.load(m2, a2, w / 8)
+                }
+                other => {
+                    let sh = &self.shadow;
+                    let s = |k: T| sh[&k];
+                    let tm = &mut ctx.tm;
+                    match other {
+                        Node::Sum(ts, k) => {
+                            let ts: Vec<(T, u64)> = ts.iter().map(|&(t, c)| (s(t), c)).collect();
+                            tm.mk_sum(w, ts, k)
+                        }
+                        Node::Mul(a, b) => tm.mul(s(a), s(b)),
+                        Node::UDiv(a, b) => tm.udiv(s(a), s(b)),
+                        Node::SDiv(a, b) => tm.sdiv(s(a), s(b)),
+                        Node::And(a, b) => tm.and(s(a), s(b)),
+                        Node::Or(a, b) => tm.or(s(a), s(b)),
+                        Node::Xor(a, b) => tm.xor(s(a), s(b)),
+                        Node::Not(a) => tm.not(s(a)),
+                        Node::Shl(a, b) => tm.shl(s(a), s(b)),
+                        Node::LShr(a, b) => tm.lshr(s(a), s(b)),
+                        Node::AShr(a, b) => tm.ashr(s(a), s(b)),
+                        Node::Eq(a, b) => tm.eq(s(a), s(b)),
+                        Node::Ult(a, b) => tm.ult(s(a), s(b)),
+                        Node::Slt(a, b) => tm.slt(s(a), s(b)),
+                        Node::Ite(c, a, b) => tm.ite(s(c), s(a), s(b)),
+                        Node::Extract(a, lo) => tm.extract(s(a), lo, w),
+                        Node::ZExt(a) => tm.zext(s(a), w),
+                        Node::SExt(a) => tm.sext(s(a), w),
+                        Node::Concat(h, l) => tm.concat(s(h), s(l)),
+                        Node::Clz(a) => tm.clz(s(a)),
+                        Node::Fp(op, a, b) => tm.fp_node(op, s(a), s(b), w),
+                        Node::Fma(a, b, c) => tm.fma_node(s(a), s(b), s(c), w),
+                        Node::Const(_) | Node::Sym(_) | Node::Load(..) => unreachable!(),
+                    }
+                }
+            };
+            self.shadow.insert(x, y);
+        }
+        self.shadow[&t]
+    }
+
+    /// Is `t` the same for every two secret inputs (with the same public inputs) on this path?
+    /// On failure, the counterexample and the second copy of `t`.
+    fn indep(&mut self, ctx: &mut Ctx, t: T) -> Result<(), Option<(Box<Env>, T)>> {
+        if !self.mentions(ctx, t) {
+            return Ok(());
+        }
+        let s = self.shadow_of(ctx, t);
+        if s == t {
+            return Ok(());
+        }
+        let goal = ctx.tm.eq(t, s);
+        let n = ctx.pc.len();
+        ctx.pc.extend(self.pre.iter().copied());
+        let r = ctx.check(goal);
+        ctx.pc.truncate(n);
+        r.map_err(|e| e.map(|env| (env, s)))
+    }
+
+    /// Quietly: is `t` independent of the secrets?  (False when the prover gives up.)
+    pub fn independent(&mut self, ctx: &mut Ctx, t: T) -> bool {
+        self.indep(ctx, t).is_ok()
+    }
+
+    /// Prove that `t`, used by the instruction at `at` in the way `what` says, is independent
+    /// of the secrets; record a violation otherwise.
+    pub fn require(&mut self, ctx: &mut Ctx, t: T, at: u32, show: Show, what: &dyn Fn() -> String) {
+        if self.done() {
+            return;
+        }
+        match self.indep(ctx, t) {
+            Ok(()) => {}
+            Err(Some((env, s))) => {
+                let witness = self.witness(ctx, &env, t, s, show);
+                let cov = match show {
+                    Show::Cond => source_branch(ctx, t),
+                    Show::Value => None,
+                };
+                self.fail(what(), at, witness, cov);
+            }
+            Err(None) => {
+                if self.provisional {
+                    self.prov_fail
+                        .get_or_insert_with(|| format!("{} at {at:#x}: prover gave up", what()));
+                } else {
+                    self.unknown
+                        .get_or_insert_with(|| format!("{} at {at:#x}: prover gave up", what()));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, reason: String, at: u32, witness: String, cov: Option<u32>) {
+        if self.provisional {
+            self.prov_fail.get_or_insert_with(|| format!("{reason} at {at:#x}"));
+        } else if self.violation.is_none() {
+            self.violation = Some(Violation {
+                reason,
+                addr: at,
+                witness,
+                cov,
+            });
+        }
+    }
+
+    /// The condition of the instruction at `at` in an IT block.  Ok(true): it depends on the
+    /// secrets and the instruction is to be executed as a select; Ok(false): branch as usual.
+    pub fn it_condition(&mut self, ctx: &mut Ctx, c: T, at: u32, op: &Op, text: &dyn Fn() -> String) -> bool {
+        if self.done() {
+            return false;
+        }
+        match self.indep(ctx, c) {
+            Ok(()) => false,
+            Err(Some((env, s))) => {
+                if self.spec.timing.single_cycle(op) {
+                    self.predicated = true;
+                    return true;
+                }
+                let witness = self.witness(ctx, &env, c, s, Show::Cond);
+                let reason = format!(
+                    "`{}` in an IT block is conditional on secrets and does not take the same time executed or not on the {}",
+                    text(),
+                    self.spec.timing.label()
+                );
+                let cov = source_branch(ctx, c);
+                self.fail(reason, at, witness, cov);
+                false
+            }
+            Err(None) => {
+                let msg = format!("condition of `{}` at {at:#x}: prover gave up", text());
+                if self.provisional {
+                    self.prov_fail.get_or_insert(msg);
+                } else {
+                    self.unknown.get_or_insert(msg);
+                }
+                false
+            }
+        }
+    }
+
+    /// Operands of an instruction whose latency may depend on them.
+    pub fn variable_latency(&mut self, ctx: &mut Ctx, op: &Op, operands: &[T], at: u32, text: &dyn Fn() -> String) {
+        let why = match op {
+            Op::Div { .. } => self.spec.timing.div_latency(),
+            Op::MulLong { .. } => self.spec.timing.mul_long_latency(),
+            _ => None,
+        };
+        let Some(why) = why else { return };
+        let core = self.spec.timing.label();
+        for &t in operands {
+            self.require(ctx, t, at, Show::Value, &|| {
+                format!(
+                    "`{}` gets an operand that depends on secrets; on the {core} it takes {why}",
+                    text()
+                )
+            });
+        }
+    }
+
+    /// Operands of a floating-point instruction that computes on values.
+    pub fn fp_latency(&mut self, ctx: &mut Ctx, kind: FpKind, operands: &[T], at: u32, text: &dyn Fn() -> String) {
+        let Some(why) = self.spec.timing.fp_latency(kind) else {
+            return;
+        };
+        let core = self.spec.timing.label();
+        for &t in operands {
+            self.require(ctx, t, at, Show::Value, &|| {
+                format!(
+                    "`{}` gets an operand that depends on secrets; on the {core} it takes {why}",
+                    text()
+                )
+            });
+        }
+    }
+
+    // ----- calls ---------------------------------------------------------------------------
+
+    /// The arguments of a call to `callee` at `at`, with the policy for each.  Returns whether
+    /// secrets were passed (allowed by the policy): the callee's results are then secret.
+    pub fn call(&mut self, ctx: &mut Ctx, at: u32, callee: &str, args: &[(T, Arg)]) -> bool {
+        let mut passed = false;
+        for (i, &(v, policy)) in args.iter().enumerate() {
+            let n = i + 1;
+            match policy {
+                Arg::Public => {
+                    self.require(ctx, v, at, Show::Value, &|| {
+                        format!("argument {n} of the call to {callee} depends on secrets")
+                    });
+                    if !self.done() && self.points_secret(ctx, v) {
+                        let reason = format!(
+                            "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
+                        );
+                        self.fail(reason, at, "any input".into(), None);
+                    }
+                }
+                Arg::Pointee => {
+                    self.require(ctx, v, at, Show::Value, &|| {
+                        format!("argument {n} (a pointer) of the call to {callee} depends on secrets")
+                    });
+                    passed |= self.points_secret(ctx, v);
+                }
+                Arg::Value => passed |= !self.independent(ctx, v),
+            }
+        }
+        passed
+    }
+
+    /// A call was given secrets: what it returns (`results`, symbols of the first copy) and all of
+    /// memory from snapshot `epoch` on are secret.
+    pub fn secret_results(&mut self, ctx: &mut Ctx, results: &[T], epoch: u32, havoc: &[u32]) {
+        for &r in results {
+            self.secret.extend(sym_leaves(ctx, r));
+        }
+        self.epochs.extend(havoc.iter().copied());
+        self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
+        self.refresh(ctx);
+    }
+
+    // ----- paths and loop steps -----------------------------------------------------------------
+
+    /// A path from the function entry starts.
+    pub fn begin_entry(&mut self, ctx: &mut Ctx) {
+        self.provisional = false;
+        if self.secret != self.entry.0 || self.epochs != self.entry.1 || self.from != self.entry.2 {
+            self.secret = self.entry.0.clone();
+            self.epochs = self.entry.1.clone();
+            self.from = self.entry.2;
+            self.refresh(ctx);
+        }
+    }
+
+    /// A loop step starts from an arbitrary state of the loop relation, in which the symbols
+    /// `fresh` and the world-memory snapshot `world` (if any) are secret.
+    pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>) {
+        self.provisional = true;
+        self.steps = true;
+        let mut secret = self.entry.0.clone();
+        secret.extend(fresh.iter().copied());
+        let mut epochs = self.entry.1.clone();
+        epochs.extend(world);
+        if secret != self.secret || epochs != self.epochs || self.from != self.entry.2 {
+            self.secret = secret;
+            self.epochs = epochs;
+            self.from = self.entry.2;
+            self.refresh(ctx);
+        }
+    }
+
+    /// A new round of loop steps: forget the failures of the last one.
+    pub fn begin_round(&mut self) {
+        self.prov_fail = None;
+    }
+
+    /// The proof by induction is over (whether it succeeded or not).
+    pub fn end_steps(&mut self, ctx: &mut Ctx) {
+        self.begin_entry(ctx);
+    }
+
+    /// Is a world-memory store of `val` at `addr` one of a public value to public memory?
+    pub fn public_store(&mut self, ctx: &mut Ctx, addr: T, val: T) -> bool {
+        self.points_secret(ctx, addr) || self.independent(ctx, val)
+    }
+
+    /// Memory after a call that was given secrets is secret.
+    pub fn world_secret(&self) -> bool {
+        self.from.is_some()
+    }
+
+    // ----- explanations -----------------------------------------------------------------------
+
+    fn label_of_load(&mut self, ctx: &Ctx, l: T, env: &Env) -> String {
+        let Node::Load(_, a) = *ctx.tm.node(l) else {
+            return ctx.tm.show(l);
+        };
+        let size = ctx.tm.width(l) / 8;
+        let (terms, k) = ctx.tm.linear(a);
+        if terms.len() == 1
+            && terms[0].1 == 1
+            && let Some(name) = self.names.get(&terms[0].0)
+            && self.bases.contains(&terms[0].0)
+        {
+            let k = k as u32 as i32;
+            return if size == 1 {
+                format!("{name}[{k}]")
+            } else {
+                format!("*(u{} *)({name} + {k})", size * 8)
+            };
+        }
+        let addr = ctx.tm.eval(a, env, &mut HashMap::new());
+        if let Some(o) = self
+            .spec
+            .objects
+            .iter()
+            .find(|o| addr as u32 >= o.0 && (addr as u32) < o.1)
+        {
+            let off = addr as u32 - o.0;
+            return if size == 1 {
+                format!("{}[{off}]", o.2)
+            } else {
+                format!("*(u{} *)({} + {off})", size * 8, o.2)
+            };
+        }
+        format!("*(u{} *){addr:#x}", size * 8)
+    }
+
+    /// Two runs that differ: the secret inputs of each and the public inputs they share.
+    fn witness(&mut self, ctx: &mut Ctx, env: &Env, t: T, s: T, show: Show) -> String {
+        let mut memo = HashMap::new();
+        let (v1, v2) = (ctx.tm.eval(t, env, &mut memo), ctx.tm.eval(s, env, &mut memo));
+        let fmt = |v: u64| match show {
+            Show::Cond => (if v & 1 == 1 { "true" } else { "false" }).to_string(),
+            Show::Value => format!("{v:#x}"),
+        };
+        // Secret leaves of the first copy, and public inputs, in the cone of `t`.
+        let mut secret_syms = Vec::new();
+        let mut secret_loads = Vec::new();
+        let mut public = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 20000 {
+                continue;
+            }
+            match *ctx.tm.node(x) {
+                Node::Sym(_) => {
+                    if self.secret.contains(&x) {
+                        secret_syms.push(x);
+                    } else if self.names.contains_key(&x) {
+                        public.push(x);
+                    }
+                }
+                Node::Load(m, a) => {
+                    let size = ctx.tm.width(x) as u32 / 8;
+                    if self.load_secret(ctx, m, a, size) {
+                        secret_loads.push(x);
+                    }
+                    stack.push(a);
+                }
+                ref n => stack.extend(crate::bv::Prover::children_of(n)),
+            }
+        }
+        secret_syms.sort_unstable();
+        secret_loads.sort_unstable();
+        public.sort_unstable();
+        let mut items: Vec<(String, u64, u64)> = Vec::new();
+        for x in secret_syms {
+            let y = self.shadow_of(ctx, x);
+            let name = self.names.get(&x).cloned().unwrap_or_else(|| ctx.tm.show(x));
+            let (a, b) = (ctx.tm.eval(x, env, &mut memo), ctx.tm.eval(y, env, &mut memo));
+            items.push((name, a, b));
+        }
+        for x in secret_loads {
+            let y = self.shadow_of(ctx, x);
+            let name = self.label_of_load(ctx, x, env);
+            let (a, b) = (ctx.tm.eval(x, env, &mut memo), ctx.tm.eval(y, env, &mut memo));
+            if !items.iter().any(|i| i.0 == name) {
+                items.push((name, a, b));
+            }
+        }
+        // Inputs that differ first.
+        items.sort_by_key(|i| i.1 == i.2);
+        items.truncate(6);
+        let first: Vec<String> = items.iter().map(|i| format!("{} = {:#x}", i.0, i.1)).collect();
+        let second: Vec<String> = items.iter().map(|i| format!("{} = {:#x}", i.0, i.2)).collect();
+        let mut out = format!(
+            "{} with secret {}; {} with secret {}",
+            fmt(v1),
+            if first.is_empty() {
+                "(as given)".into()
+            } else {
+                first.join(", ")
+            },
+            fmt(v2),
+            if second.is_empty() {
+                "(as given)".into()
+            } else {
+                second.join(", ")
+            },
+        );
+        let mut pubs: Vec<String> = Vec::new();
+        for x in public.into_iter().take(6) {
+            let name = self.names.get(&x).cloned().unwrap_or_default();
+            let v = ctx.tm.eval(x, env, &mut memo);
+            let item = format!("{name} = {v:#x}");
+            if !pubs.contains(&item) {
+                pubs.push(item);
+            }
+        }
+        if !pubs.is_empty() {
+            let _ = write!(out, " (public: {})", pubs.join(", "));
+        }
+        out
+    }
+}
+
+/// The coverage point of a branch of the source on this path whose condition is `c` or its
+/// negation: where the source makes the same decision.
+fn source_branch(ctx: &mut Ctx, c: T) -> Option<u32> {
+    let n = ctx.tm.not(c);
+    (0..ctx.pc.len())
+        .filter(|&i| ctx.pc[i] == c || ctx.pc[i] == n)
+        .find_map(crate::explain::report::src_cov_at)
+}
+
+// ----- helpers and the policies of calls ----------------------------------------------------------
+
+/// Words of arguments a run-time helper of the compiler reads (r0 first).
+pub fn helper_words(name: &str) -> usize {
+    match name {
+        "__aeabi_uidiv" | "__udivsi3" | "__aeabi_idiv" | "__divsi3" | "__umodsi3" | "__modsi3" | "__aeabi_uidivmod"
+        | "__aeabi_idivmod" => 2,
+        "__aeabi_uldivmod" | "__aeabi_ldivmod" | "__udivdi3" | "__divdi3" | "__umoddi3" | "__moddi3"
+        | "__aeabi_lmul" | "__muldi3" | "__aeabi_lcmp" | "__aeabi_ulcmp" => 4,
+        "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3" | "__ashrdi3" => 3,
+        "__clzsi2" | "__ctzsi2" | "__popcountsi2" | "__bswapsi2" | "__paritysi2" | "__ffssi2" => 1,
+        "__clzdi2" | "__ctzdi2" | "__popcountdi2" => 2,
+        "fabsf" => 1,
+        "fabs" | "fabsl" => 2,
+        _ => {
+            // Soft float.  Conversions: the source type decides.
+            if let Some(conv) = name.strip_prefix("__aeabi_")
+                && let Some((from, _)) = conv.split_once('2')
+            {
+                return if matches!(from, "d" | "l" | "ul") { 2 } else { 1 };
+            }
+            let unary = ["fix", "float", "trunc", "extend", "neg"];
+            let double = name.contains("df") || name.starts_with("__aeabi_d") || name.starts_with("__aeabi_cd");
+            if unary.iter().any(|u| name.contains(u)) {
+                // __fixdfsi, __floatdisf, __truncdfsf2, __extendsfdf2, __negdf2, ...
+                let src_double = name.contains("dfsi")
+                    || name.contains("dfdi")
+                    || name.contains("truncdf")
+                    || name.contains("negdf")
+                    || name.contains("float") && name.contains("di");
+                return if src_double { 2 } else { 1 };
+            }
+            if double { 4 } else { 2 }
+        }
+    }
+}
+
+/// The library functions that are accepted with secret contents: their time depends on the
+/// addresses and the length only.
+pub fn mem_policy(name: &str) -> Option<Vec<Arg>> {
+    use Arg::*;
+    Some(match name {
+        "memcpy" | "memmove" => vec![Pointee, Pointee, Public],
+        "memset" => vec![Pointee, Value, Public],
+        "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove" | "__aeabi_memmove4"
+        | "__aeabi_memmove8" => vec![Pointee, Pointee, Public],
+        // __aeabi_memset(dest, n, c)
+        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => vec![Pointee, Public, Value],
+        "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => vec![Pointee, Public],
+        _ => return None,
+    })
+}
+
+/// The policy for the arguments of a call to `name` (a function of the source or external).
+pub fn call_policy(spec: &Spec, name: &str, n: usize) -> (Vec<Arg>, bool) {
+    if let Some(p) = mem_policy(name) {
+        let mut p = p;
+        p.resize(n, Arg::Public);
+        return (p, false);
+    }
+    if let Some(marks) = spec.funcs.get(name) {
+        let p = (0..n)
+            .map(|i| match marks.get(i) {
+                Some(m) if m.value => Arg::Value,
+                Some(m) if m.pointee => Arg::Pointee,
+                _ => Arg::Public,
+            })
+            .collect();
+        return (p, true);
+    }
+    (vec![Arg::Public; n], false)
+}
+
+/// The outcome of the constant-time check of one function, as reported.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    /// `proved`, `bounded`, `violation`, `inconclusive` or `unsupported`.
+    pub claim: &'static str,
+    /// In words, for the report line.
+    pub note: String,
+    pub violation: Option<Violation>,
+    /// The source location of the violation, when known.
+    pub source: Option<(String, u32)>,
+    /// Constant-time functions this one gives secrets to: the claim rests on them.
+    pub rests_on: Vec<(String, String)>,
+    /// Instructions were executed as selects and the equivalence proof did not succeed: its
+    /// verdict is to be taken from a run without them.
+    pub perturbed: bool,
+}

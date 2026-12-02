@@ -163,6 +163,15 @@ pub(crate) fn at_bin(pc_len: usize, addr: u32) {
     });
 }
 
+/// The coverage point of the source branch that added entry `i` of the path condition, if a
+/// source branch did.
+pub(crate) fn src_cov_at(i: usize) -> Option<u32> {
+    TRACK.with(|t| match t.borrow().origin(i) {
+        Origin::Src(c) => Some(c),
+        _ => None,
+    })
+}
+
 /// The memory location whose contents are compared next.
 #[inline]
 pub(crate) fn note_addr(addr: T) {

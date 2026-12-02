@@ -41,7 +41,7 @@ pub enum Callee {
     External(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Flags {
     /// Flags of `a - b` (CMP / SUBS).
     Cmp(T, T),
@@ -132,6 +132,10 @@ pub struct Machine {
     pub asm_text: bool,
     /// How often each instruction was executed, when counted.
     pub visits: Option<std::collections::HashMap<u32, u32>>,
+    /// Address of the instruction being executed (of the call, at an `Exit::Call`).
+    pub at: u32,
+    /// Constant-time obligations of the function being verified (see `crate::ct`).
+    pub ct: Option<std::rc::Rc<std::cell::RefCell<crate::ct::Checker>>>,
 }
 
 /// One access to the stack frame.
@@ -271,7 +275,50 @@ impl Machine {
             trace: None,
             call_addr: None,
             visits: None,
+            at: entry & !1,
+            ct: None,
         }
+    }
+
+    /// `t`, used by the current instruction as `what` says, must not depend on secrets.
+    fn ct_require(&self, ctx: &mut Ctx, t: T, show: crate::ct::Show, what: &dyn Fn() -> String) {
+        if let Some(ct) = &self.ct {
+            ct.borrow_mut().require(ctx, t, self.pc, show, what);
+        }
+    }
+
+    /// Execute an instruction of an IT block whose condition `c` depends on secrets as a select:
+    /// both outcomes take the same time, and the path does not fork on a secret.
+    fn predicated(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn, c: T) -> R<()> {
+        let (regs, flags) = (self.regs, self.flags);
+        let flow = self.exec(ctx, image, insn)?;
+        if let Some(e) = self.vol_err.take() {
+            return Err(e);
+        }
+        if !matches!(flow, Flow::Next) {
+            return Err(Stop::Unsupported(format!(
+                "conditional `{insn}` at {:#x} transfers control",
+                self.pc
+            )));
+        }
+        for (r, &old) in regs.iter().enumerate() {
+            if self.regs[r] != old {
+                self.regs[r] = ctx.tm.ite(c, self.regs[r], old);
+            }
+        }
+        if self.flags != flags {
+            let new = self.nzcv(ctx);
+            self.flags = flags;
+            let old = self.nzcv(ctx);
+            let tm = &mut ctx.tm;
+            self.flags = Flags::Nzcv(
+                tm.ite(c, new.0, old.0),
+                tm.ite(c, new.1, old.1),
+                tm.ite(c, new.2, old.2),
+                tm.ite(c, new.3, old.3),
+            );
+        }
+        Ok(())
     }
 
     fn trace_stack(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
@@ -1121,6 +1168,9 @@ impl Machine {
     }
 
     fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+        self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
+            format!("the address of a {size}-byte load depends on secrets")
+        });
         if let Some(r) = self.remap.clone() {
             let (addr, io) = self.remapped(ctx, &r, addr, size);
             if io {
@@ -1150,6 +1200,9 @@ impl Machine {
     }
 
     fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+        self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
+            format!("the address of a {size}-byte store depends on secrets")
+        });
         let mut addr = addr;
         if let Some(r) = self.remap.clone() {
             let (a, io) = self.remapped(ctx, &r, addr, size);
@@ -1269,6 +1322,14 @@ impl Machine {
                 rm,
             } => {
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                if let Some(ct) = &self.ct {
+                    let mut ops = vec![a, b];
+                    if accumulate {
+                        ops.extend([self.regs[rdlo as usize], self.regs[rdhi as usize]]);
+                    }
+                    ct.borrow_mut()
+                        .variable_latency(ctx, &insn.op, &ops, self.pc, &|| insn.to_string());
+                }
                 let (a, b) = (ctx.tm.resize(a, 64, signed), ctx.tm.resize(b, 64, signed));
                 let mut p = ctx.tm.mul(a, b);
                 if accumulate {
@@ -1283,6 +1344,10 @@ impl Machine {
             }
             Op::Div { signed, rd, rn, rm } => {
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                if let Some(ct) = &self.ct {
+                    ct.borrow_mut()
+                        .variable_latency(ctx, &insn.op, &[a, b], self.pc, &|| insn.to_string());
+                }
                 let v = if signed { ctx.tm.sdiv(a, b) } else { ctx.tm.udiv(a, b) };
                 self.set(rd, v)
             }
@@ -1412,6 +1477,11 @@ impl Machine {
             }
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
+                if cond != Cond::Al {
+                    self.ct_require(ctx, c, crate::ct::Show::Cond, &|| {
+                        format!("the condition of the branch `{insn}` depends on secrets")
+                    });
+                }
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1437,6 +1507,9 @@ impl Machine {
                 let zero = ctx.tm.konst(32, 0);
                 let z = ctx.tm.eq(v, zero);
                 let c = if nonzero { ctx.tm.not(z) } else { z };
+                self.ct_require(ctx, c, crate::ct::Show::Cond, &|| {
+                    format!("the condition of the branch `{insn}` depends on secrets")
+                });
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1452,6 +1525,9 @@ impl Machine {
                     )));
                 };
                 let idx = self.reg(ctx, rm);
+                self.ct_require(ctx, idx, crate::ct::Show::Value, &|| {
+                    format!("the index of the table branch `{insn}` depends on secrets")
+                });
                 // Number of entries: the smallest bound the path condition puts on the index.
                 let bounded = |ctx: &mut Ctx, n: u32| {
                     let k = ctx.tm.konst(32, n as u64);
@@ -1794,6 +1870,9 @@ impl Machine {
         let v = match ctx.tm.as_const(target) {
             Some(v) => v,
             None => {
+                self.ct_require(ctx, target, crate::ct::Show::Value, &|| {
+                    "the target of a computed jump or call depends on secrets".to_string()
+                });
                 let ret = ctx.tm.eq(target, lr0);
                 if ctx.implied(ret) {
                     return Ok(Some(Exit::Return));
@@ -1918,6 +1997,7 @@ impl Machine {
                 }
             }
             self.covered.push((pc, insn.len));
+            self.at = pc;
             crate::explain::report::at_bin(ctx.pc.len(), pc);
             let next = pc.wrapping_add(insn.len as u32);
             if in_it {
@@ -1928,6 +2008,15 @@ impl Machine {
                     (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
                 };
                 let c = self.cond_term(ctx, cond);
+                let select = match &self.ct {
+                    Some(ct) => ct.borrow_mut().it_condition(ctx, c, pc, &insn.op, &|| insn.to_string()),
+                    None => false,
+                };
+                if select {
+                    self.predicated(ctx, image, insn, c)?;
+                    self.pc = next;
+                    continue;
+                }
                 if !ctx.branch(c)? {
                     self.pc = next;
                     continue;

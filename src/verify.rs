@@ -14,8 +14,10 @@ use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod ct_hooks;
 mod loops;
 mod recursion;
+use ct_hooks::{ct_event, ct_helper};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -58,6 +60,10 @@ pub struct Options {
     /// memory, results of external calls, volatile reads) are not signalling NaNs; quiet NaNs
     /// remain possible.  Off by default.
     pub no_snan: bool,
+    /// Constant-time verification: what the command line marks (see `crate::ct`).
+    pub ct: crate::ct::Options,
+    /// What the program and the command line mark, located in the image (set by `verify_with`).
+    pub ct_spec: Option<std::sync::Arc<crate::ct::Spec>>,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -86,6 +92,8 @@ impl Default for Options {
             certify: certify_by_default(),
             mmio: DEFAULT_MMIO.to_vec(),
             no_snan: false,
+            ct: Default::default(),
+            ct_spec: None,
         }
     }
 }
@@ -102,6 +110,9 @@ pub enum Status {
     Inconclusive(String),
     /// The function uses something the tool does not model yet.
     Unsupported(String),
+    /// A function marked constant time whose machine code provably is not: a branch, an
+    /// address or the operand of a variable-latency instruction depends on its secrets.
+    CtViolation(String),
 }
 
 impl Status {
@@ -112,13 +123,18 @@ impl Status {
             Status::Mismatch(_) => "MISMATCH",
             Status::Inconclusive(_) => "INCONCLUSIVE",
             Status::Unsupported(_) => "UNSUPPORTED",
+            Status::CtViolation(_) => "CT-VIOLATION",
         }
     }
 
     pub fn detail(&self) -> &str {
         match self {
             Status::Proved => "",
-            Status::Bounded(s) | Status::Mismatch(s) | Status::Inconclusive(s) | Status::Unsupported(s) => s,
+            Status::Bounded(s)
+            | Status::Mismatch(s)
+            | Status::Inconclusive(s)
+            | Status::Unsupported(s)
+            | Status::CtViolation(s) => s,
         }
     }
 }
@@ -154,6 +170,8 @@ pub struct FuncReport {
     /// The `no-snan` assumption was applied: the function reads floating-point values from
     /// outside, and those were taken not to be signalling NaNs.
     pub no_snan: bool,
+    /// For a function marked constant time: what was established about its timing.
+    pub constant_time: Option<crate::ct::Outcome>,
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -264,7 +282,11 @@ impl Report {
     }
 
     pub fn has_mismatch(&self) -> bool {
-        !self.data_issues.is_empty() || self.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_)))
+        !self.data_issues.is_empty()
+            || self
+                .funcs
+                .iter()
+                .any(|f| matches!(f.status, Status::Mismatch(_) | Status::CtViolation(_)))
     }
 
     /// 0..=100: how much of the source and of the binary is accounted for by proofs.
@@ -344,6 +366,8 @@ struct Job<'a> {
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
     /// Recursive calls have the value the binary's code computes (see `CExec::machine_model`).
     self_model: bool,
+    /// Constant-time obligations, for a function marked constant time.
+    ct: Option<std::rc::Rc<std::cell::RefCell<crate::ct::Checker>>>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -2046,6 +2070,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_stop = stop;
+    if ctl.init.is_none()
+        && let Some(ct) = &job.ct
+    {
+        ct.borrow_mut().begin_entry(ctx);
+    }
     let c_end = match ctl.init {
         None => {
             for (base, words) in &job.struct_args {
@@ -2134,6 +2163,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         m.visits = Some(HashMap::new());
     }
     m.cut_stop = m_stop;
+    m.ct = job.ct.clone();
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.modular = job.modular;
@@ -2287,6 +2317,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
+                if let Some(ct) = &job.ct {
+                    let from_source = cx.events.get(k).is_some_and(|ev| ev.name == name);
+                    ct_helper(ctx, &mut ct.borrow_mut(), &m, &name, from_source);
+                }
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
                 }
@@ -2379,6 +2413,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
                 if let Some((dest, size)) = fortified {
                     fortified_local(ctx, job, &esc, dest, size, &name)?;
+                }
+                if let Some(ct) = &job.ct {
+                    ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name);
                 }
                 m.mem.world.clear();
                 m.mem.epoch = ev.epoch + 1;
@@ -2705,6 +2742,18 @@ struct FuncOutcome {
 /// recursive call given the value the binary's code computes on its arguments, for a binary
 /// that computes the recursion another way (a closed form; see `CExec::machine_model`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let o = verify_calls(prog, image, env, fid, opts);
+    ct_hooks::ct_settle(o, || {
+        let plain = Options {
+            ct_spec: None,
+            ..opts.clone()
+        };
+        verify_calls(prog, image, env, fid, &plain)
+    })
+}
+
+/// Verify one function: modularly, and for a recursive one by induction over the recursion.
+fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let o = verify_modular(prog, image, env, fid, opts);
     let f = &prog.funcs[fid as usize];
     if o.report.status == Status::Proved || f.opaque || !direct_callees(prog, fid).contains(&fid) {
@@ -2923,6 +2972,7 @@ fn verify_attempt(
             unconditional: false,
             note: None,
             no_snan: false,
+            constant_time: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -3039,6 +3089,8 @@ fn verify_attempt(
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
+    // The words that carry each parameter (for the constant-time checker).
+    let mut param_words: Vec<Vec<T>> = Vec::new();
     let first_reg = ret_slot.is_some() as u8;
     let all_locs: Vec<Vec<Word>> = if hard {
         crate::hardfp::arg_words(&classes, first_reg)
@@ -3068,6 +3120,7 @@ fn verify_attempt(
                 }
             })
             .collect();
+        param_words.push(words.clone());
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
@@ -3129,6 +3182,7 @@ fn verify_attempt(
             }
         }
     }
+    let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre);
     let job = Job {
         prog,
         image,
@@ -3159,6 +3213,7 @@ fn verify_attempt(
         rt: Default::default(),
         asm_keeps: Default::default(),
         self_model,
+        ct,
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;
@@ -3174,6 +3229,7 @@ fn verify_attempt(
     schedule.push(max_depth);
     let mut best_paths = 0usize;
     let mut tried_induction = false;
+    let mut by_induction = false;
     'rounds: for (round, &depth) in schedule.iter().enumerate() {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
@@ -3362,6 +3418,9 @@ fn verify_attempt(
             ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
             ctx.set_budget(saved.0, saved.1, saved.2);
+            if let Some(ct) = &job.ct {
+                ct.borrow_mut().end_steps(&mut ctx);
+            }
             // What the prover gave up on under the reduced budget is not settled.
             ctx.prover.forget_unknown();
             if let Some(proof) = proof {
@@ -3370,6 +3429,7 @@ fn verify_attempt(
                 for (a, n) in proof.bytes {
                     out.bytes.extend(a..a + n as u32);
                 }
+                by_induction = true;
                 break;
             }
         }
@@ -3412,6 +3472,7 @@ fn verify_attempt(
         out.cov.clear();
         out.bytes.clear();
     }
+    ct_hooks::ct_verdict(&job, &mut out, by_induction);
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
         out.cov.clear();
@@ -3869,6 +3930,18 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
             .collect();
     }
+    // Functions marked constant time: what is secret, and where it is.
+    let with_ct;
+    let opts = match crate::ct::Spec::new(prog, image, &env.global_addr, &opts.ct) {
+        Some(spec) => {
+            with_ct = Options {
+                ct_spec: Some(std::sync::Arc::new(spec)),
+                ..opts.clone()
+            };
+            &with_ct
+        }
+        None => opts,
+    };
     if opts.modular {
         env.callable = events;
     }
@@ -3931,6 +4004,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
         report.cert = Some(total);
     }
+    ct_hooks::ct_callees(&mut report);
     check_data(prog, image, &env, &mut report);
     report.asm_lints = asm_lints(prog, &env, &todo);
 

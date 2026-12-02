@@ -394,6 +394,9 @@ impl Target {
     pub fn predefines(&self) -> String {
         use std::fmt::Write;
         let mut o = String::from(COMMON);
+        // cverif's own: lets a project's header turn its annotations (see `include/cverif.h`)
+        // into attributes for cverif and into nothing for a compiler.
+        o.push_str("#define __CVERIF__ 1\n");
         let mut def = |name: &str, value: &dyn std::fmt::Display| {
             let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
         };
