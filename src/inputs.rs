@@ -52,10 +52,16 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
 struct Regions(BTreeMap<u32, u8>);
 
 impl Regions {
-    fn put(&mut self, addr: u32, data: &[u8]) {
+    /// A file that gives one address two different values describes no definite image (which
+    /// one ends up in memory depends on the programming tool): refuse it.
+    fn put(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
         for (i, &b) in data.iter().enumerate() {
-            self.0.insert(addr.wrapping_add(i as u32), b);
+            let a = addr.wrapping_add(i as u32);
+            if self.0.insert(a, b).is_some_and(|old| old != b) {
+                return Err(format!("address {a:#x} is given two different values"));
+            }
         }
+        Ok(())
     }
 
     fn finish(self) -> Vec<(u32, Vec<u8>)> {
@@ -93,7 +99,7 @@ pub fn parse_ihex(text: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
         let off = (rec[1] as u32) << 8 | rec[2] as u32;
         let data = &rec[4..rec.len() - 1];
         match rec[3] {
-            0 => regions.put(upper.wrapping_add(off), data),
+            0 => regions.put(upper.wrapping_add(off), data).map_err(|e| bad(&e))?,
             1 => break,
             2 if data.len() == 2 => upper = ((data[0] as u32) << 8 | data[1] as u32) << 4,
             4 if data.len() == 2 => upper = ((data[0] as u32) << 8 | data[1] as u32) << 16,
@@ -131,7 +137,7 @@ pub fn parse_srec(text: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
             return Err(bad("wrong length"));
         }
         let addr = rec[1..1 + alen].iter().fold(0u32, |a, b| a << 8 | *b as u32);
-        regions.put(addr, &rec[1 + alen..rec.len() - 1]);
+        regions.put(addr, &rec[1 + alen..rec.len() - 1])?;
     }
     Ok(regions.finish())
 }
@@ -562,10 +568,16 @@ pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image
         runs.extend(run);
         for (name, start, end, class) in runs {
             let len = end - start;
-            let load = load_of(&name, start);
+            // Zero-initialised memory has no image in the files, whatever load address the map
+            // prints for it: bytes found there are something else and stay unexplained.
+            let load = if class == Class::Bss {
+                None
+            } else {
+                load_of(&name, start)
+            };
             let from = load.unwrap_or(start);
             let writable = matches!(class, Class::Data | Class::Bss);
-            let data = match span_in(&regions, from, len) {
+            let data = match span_in(&regions, from, len).filter(|_| class != Class::Bss) {
                 Some(d) => {
                     used.push((from, from + len));
                     d.to_vec()
