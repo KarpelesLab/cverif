@@ -501,7 +501,9 @@ impl Image {
                     let p = target.addr + off;
                     let o = off as usize;
                     let data = &img.segments[seg].data;
-                    if o + 4 > data.len() {
+                    // R_ARM_THM_JUMP11 and R_ARM_THM_JUMP8 patch a 16-bit instruction.
+                    let width = if matches!(rty, 102 | 103) { 2 } else { 4 };
+                    if o + width > data.len() {
                         return Err("relocation outside its section".into());
                     }
                     // SB-relative relocations: the symbol's offset from the static base.
@@ -773,6 +775,18 @@ fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Resu
             wr16(d, o, (hw1 & 0xf800) | sgn << 10 | (v >> 12 & 0x3ff));
             wr16(d, o + 2, (hw2 & 0xd000) | j1 << 13 | j2 << 11 | (v >> 1 & 0x7ff));
         }
+        102 | 103 => {
+            // R_ARM_THM_JUMP11, R_ARM_THM_JUMP8: the 16-bit branches.
+            let bits = if rty == 102 { 11 } else { 8 };
+            let hw = rd16(d, o);
+            let mask = (1u32 << bits) - 1;
+            let a = sign_extend((hw & mask) << 1, bits + 1) as u32;
+            let v = a.wrapping_add(s).wrapping_sub(p);
+            if !(-(1 << bits)..(1 << bits)).contains(&(v as i32)) {
+                return Err("short branch relocation out of range".into());
+            }
+            wr16(d, o, (hw & !mask) | (v >> 1 & mask));
+        }
         51 => {
             // R_ARM_THM_JUMP19
             let (hw1, hw2) = (rd16(d, o), rd16(d, o + 2));
@@ -800,16 +814,6 @@ fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Resu
             let v = if rty == 47 { x & 0xffff } else { x >> 16 };
             wr16(d, o, (hw1 & 0xfbf0) | (v >> 11 & 1) << 10 | (v >> 12 & 0xf));
             wr16(d, o + 2, (hw2 & 0x8f00) | (v >> 8 & 7) << 12 | (v & 0xff));
-        }
-        102 => {
-            // R_ARM_THM_JUMP11
-            let hw = rd16(d, o);
-            let a = sign_extend((hw & 0x7ff) << 1, 12) as u32;
-            let v = a.wrapping_add(s).wrapping_sub(p);
-            if !(-(1 << 11)..(1 << 11)).contains(&(v as i32)) {
-                return Err("short branch relocation out of range".into());
-            }
-            wr16(d, o, (hw & 0xf800) | (v >> 1 & 0x7ff));
         }
         other => return Err(format!("unsupported relocation type {other}")),
     }
