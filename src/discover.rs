@@ -2267,7 +2267,23 @@ pub fn discover_with_source(
                 let before = first_analysis.discovery.funcs.iter().find(|x| x.addr == f.addr);
                 f.why = match before {
                     Some(x) if x.provenance != Provenance::Speculative => x.why.clone(),
-                    _ => format!("not reached from any entry point; proved equivalent to the source function {name}"),
+                    _ => {
+                        let how = first
+                            .matches
+                            .iter()
+                            .find(|m| m.addr == f.addr && m.source == *name)
+                            .map(|m| m.how);
+                        match how {
+                            Some("proved") | None => {
+                                format!(
+                                    "not reached from any entry point; proved equivalent to the source function {name}"
+                                )
+                            }
+                            Some(how) => format!(
+                                "not reached from any entry point; taken to be the source function {name} ({how} match, not proved outright)"
+                            ),
+                        }
+                    }
                 };
             }
         }

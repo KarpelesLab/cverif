@@ -179,6 +179,63 @@ fn json_str(s: &str) -> String {
 }
 
 /// The function symbol containing `addr`, with the offset into it.
+/// Code coverage of one object file of the image.
+pub struct ObjectCoverage {
+    pub name: String,
+    /// The directory of its source file, as the sources were given; empty without source.
+    pub dir: String,
+    /// Some source file given to the tool has this object's name.
+    pub has_source: bool,
+    pub proved: usize,
+    pub total: usize,
+}
+
+/// [`object_coverage`] with each object's source directory, and the totals by directory
+/// (objects none of whose functions has source under `(no source function)`), largest first.
+#[allow(clippy::type_complexity)]
+pub fn coverage_tables(r: &Report, image: &Image) -> (Vec<ObjectCoverage>, Vec<(String, usize, usize, usize)>) {
+    let stem = |n: &str| {
+        let base = n.rsplit(['/', '\\', '(']).next().unwrap_or(n).trim_end_matches(')');
+        base.rsplit_once('.').map_or(base, |x| x.0).to_string()
+    };
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    for p in &r.src_points {
+        let dir = p.file.rsplit_once('/').map_or("", |x| x.0);
+        dirs.entry(stem(&p.file)).or_insert_with(|| dir.to_string());
+    }
+    for (file, _) in &r.skipped_sources {
+        dirs.entry(stem(file)).or_default();
+    }
+    let objects: Vec<ObjectCoverage> = object_coverage(r, image)
+        .into_iter()
+        .map(|(name, proved, total)| {
+            let dir = dirs.get(&stem(&name));
+            ObjectCoverage {
+                has_source: dir.is_some(),
+                dir: dir.cloned().unwrap_or_default(),
+                name,
+                proved,
+                total,
+            }
+        })
+        .collect();
+    let mut by_dir: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    for o in &objects {
+        let key = if o.has_source {
+            o.dir.clone()
+        } else {
+            "(no source function)".to_string()
+        };
+        let e = by_dir.entry(key).or_default();
+        e.0 += o.proved;
+        e.1 += o.total;
+        e.2 += 1;
+    }
+    let mut totals: Vec<(String, usize, usize, usize)> = by_dir.into_iter().map(|(d, v)| (d, v.0, v.1, v.2)).collect();
+    totals.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    (objects, totals)
+}
+
 fn locate(image: &Image, addr: u32) -> Option<(&str, u32)> {
     image
         .symbols
@@ -345,6 +402,32 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     }
     o.push_str("\n    ]\n  },\n");
 
+    let (objects, dirs) = coverage_tables(r, image);
+    if !objects.is_empty() {
+        o.push_str("  \"objects\": [");
+        for (i, x) in objects.iter().enumerate() {
+            let _ = write!(
+                o,
+                "{}\n    {{\"name\":{},\"directory\":{},\"has_source\":{},\"proved\":{},\"total\":{}}}",
+                if i > 0 { "," } else { "" },
+                json_str(&x.name),
+                json_str(&x.dir),
+                x.has_source,
+                x.proved,
+                x.total
+            );
+        }
+        o.push_str("\n  ],\n  \"directories\": [");
+        for (i, (d, proved, total, n)) in dirs.iter().enumerate() {
+            let _ = write!(
+                o,
+                "{}\n    {{\"directory\":{},\"objects\":{n},\"proved\":{proved},\"total\":{total}}}",
+                if i > 0 { "," } else { "" },
+                json_str(d)
+            );
+        }
+        o.push_str("\n  ],\n");
+    }
     let _ = write!(o, "  \"data\": {{\"compared\": {}, \"issues\": [", r.data_checked);
     for (i, d) in r.data_issues.iter().enumerate() {
         let _ = write!(o, "{}{}", if i > 0 { "," } else { "" }, json_str(d));

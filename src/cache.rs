@@ -120,10 +120,7 @@ impl<'a> Cache<'a> {
         let mut base = Digest::new();
         base.bytes(format!("cverif {} format {FORMAT}", env!("CARGO_PKG_VERSION")).as_bytes());
         // The tool as built: a development build with the same version number is another tool.
-        match std::env::current_exe().and_then(std::fs::read) {
-            Ok(exe) => base.bytes(&exe),
-            Err(e) => return Err(e),
-        }
+        base.bytes(&std::env::current_exe().and_then(std::fs::read)?);
         // Options that bear on a result (not: which functions, how many threads).
         base.debug(&(
             &opts.limits,
@@ -168,6 +165,11 @@ impl<'a> Cache<'a> {
             env.hosted,
             env.typed_memory,
             &env.ambiguous,
+        ));
+        base.debug(&(
+            &env.replaceable,
+            &image.meta.weak_funcs,
+            std::env::var("CVERIF_CHECK_VACUOUS").ok(),
         ));
 
         let mut whole = Digest::new();
@@ -228,11 +230,9 @@ impl<'a> Cache<'a> {
         while a < end {
             // (Any even address may be where an instruction starts: after a literal pool the
             // decoding of what precedes says nothing.)
-            let Some(bytes) = self.image.read(a, 4).or_else(|| self.image.read(a, 2)) else {
-                return None;
-            };
+            let bytes = self.image.read(a, 4).or_else(|| self.image.read(a, 2))?;
             // A word that is the address of code: a pointer to a function, a jump table.
-            if a % 4 == 0 && bytes.len() == 4 {
+            if a.is_multiple_of(4) && bytes.len() == 4 {
                 let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & !1;
                 if exec(w) && self.func_of(w).is_some_and(|f| f != start) {
                     return None;

@@ -240,6 +240,7 @@ pub fn anchor(prog: &Program, image: &Image, starts: &BTreeSet<u32>, code: &[(u3
             .collect();
         (p.bytes.clone(), relocs)
     };
+    #[allow(clippy::type_complexity)]
     let mut alike: BTreeMap<(Vec<u8>, Vec<(u32, u8, i64)>), usize> = BTreeMap::new();
     for p in pats.values() {
         *alike.entry(shape(p)).or_default() += 1;

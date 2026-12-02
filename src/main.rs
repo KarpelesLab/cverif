@@ -546,6 +546,15 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         let n = (report.funcs.iter())
             .filter(|f| matches!(f.status, cverif::verify::Status::Mismatch(_)) && guessed(f))
             .count();
+        let weak = |how: &str| matches!(how, "conditional" | "bounded" | "by-data" | "by-calls" | "recognised");
+        let hyp = d.matches.iter().filter(|m| weak(m.how)).count();
+        if hyp > 0 {
+            println!(
+                "note: the results above hold for the recovered symbol table, in which {hyp} name(s) are not proved \
+                 (conditional, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
+                 calls such a function rests on its name"
+            );
+        }
         if n > 0 {
             println!(
                 "note: {n} of the mismatches are in functions that discovery named (no symbol table gave the name): \
@@ -732,6 +741,50 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             println!(
                 "  {name:<w$}  {:5.1}%  ({proved} of {total})",
                 100.0 * *proved as f64 / (*total).max(1) as f64
+            );
+        }
+    }
+    if objects.len() > 20 {
+        // At this size: where the unproved code is.
+        let (objects, dirs) = cverif::report::coverage_tables(r, image);
+        let pct = |p: usize, t: usize| 100.0 * p as f64 / t.max(1) as f64;
+        println!("code by source directory:");
+        for (d, proved, total, n) in &dirs {
+            let d = if d.is_empty() { "." } else { d };
+            println!(
+                "  {d:<28} {:5.1}%  ({proved} of {total} bytes, {n} object(s))",
+                pct(*proved, *total)
+            );
+        }
+        let mut worst: Vec<&cverif::report::ObjectCoverage> = objects.iter().filter(|o| o.has_source).collect();
+        worst.sort_by_key(|o| std::cmp::Reverse(o.total - o.proved));
+        println!("most unproved code, by object with source:");
+        for o in worst.iter().take(12) {
+            println!(
+                "  {:<28} {:>6} bytes unproved  ({:.1}% proved)",
+                o.name,
+                o.total - o.proved,
+                pct(o.proved, o.total)
+            );
+        }
+        let none: Vec<&cverif::report::ObjectCoverage> = objects.iter().filter(|o| !o.has_source).collect();
+        if !none.is_empty() {
+            let bytes: usize = none.iter().map(|o| o.total).sum();
+            let mut names: Vec<String> = (none.iter())
+                .map(|o| {
+                    format!(
+                        "{} ({})",
+                        if o.name.is_empty() { "(unknown)" } else { &o.name },
+                        o.total
+                    )
+                })
+                .collect();
+            names.truncate(12);
+            println!(
+                "no source function (not verified): {} object(s), {bytes} bytes: {}{}",
+                none.len(),
+                names.join(", "),
+                if none.len() > 12 { ", ..." } else { "" }
             );
         }
     }
