@@ -246,6 +246,26 @@ loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far. `--time-limit` (per function) and `--timeout` (whole run) are
 wall-clock safety nets on top.
 
+### Keeping proofs between runs: `--cache`
+
+`--cache DIR` stores each function's result in `DIR` and reuses it when nothing the result
+can depend on has changed. The key covers the tool (version and the bytes of the executable),
+every option that bears on a result, the program's types, the function's source and
+everything it reaches in the source (callees, objects and their initialisers, string
+literals; the whole program when it calls through a pointer), where each of these is bound
+in the image, and the bytes of the image that the proof can read: all data, and the code of
+every function reachable from this one (the whole image when the code computes a jump or
+takes a code address). Only `PROVED`, `BOUNDED` and `UNSUPPORTED` results are stored, never a
+result cut short by the time limit, a `MISMATCH` or an `INCONCLUSIVE`. A reused result is
+marked `(cached)` in the report and `"cached": true` in the JSON. `--explain` and `--dump`
+bypass the cache.
+
+On the MicroPython firmware below, a second run takes 8 s instead of 57 s (`-j 4`). The key
+errs on the side of proving again: a change to any type, or to any data byte of the image,
+invalidates every entry, and code that moves is proved again. `tests/cache.rs` checks that a
+changed code byte, source token, callee, initialiser or option invalidates exactly the entries
+it should, and that a damaged entry is not taken for a result.
+
 ## Comparing two binaries
 
 `cverif --compare old new` answers a different question: are two pieces of machine code
@@ -468,6 +488,31 @@ Limits of discovery:
   they are told apart as for any `nm` listing.
 - Thumb only; an image that mixes in other code or holds a compressed second
   stage shows it as `unknown`.
+
+### Discovery at the scale of a firmware
+
+On a stripped image of some hundreds of functions, naming by proof alone would try every
+source function at every address. `--discover` narrows the candidates first, and says for
+each name how it was obtained:
+
+- function pointers in constant tables reached from code are entry points (the MicroPython
+  image: 642 of 643 function starts found, 2 of them not functions, in 0.2 s);
+- constant objects of the source are located in the image by their contents; a function
+  pointer in a located object names the function it points to (`by-data`, not a proof);
+- a function already named tells where its callees are (`by-calls`, not a proof);
+- each candidate is then compared with the source. `proved` means proved equivalent with
+  every callee it relies on proved as well; `conditional` means proved given the names of
+  its callees, some of which are not proved; `bounded` means no difference on the paths
+  explored within the budget.
+
+Only `proved` is a proof. The verification that follows uses the recovered table as a
+hypothesis and says so; a `MISMATCH` under a name that discovery chose may mean that the
+name is wrong. Measured on the stripped MicroPython image (`-j 8`, 157 s): 467 functions
+named, 461 of them correctly; 72 `proved`, 202 `conditional`, 51 `bounded`, 83 `by-data`,
+62 `by-calls`. The six wrong names are five `bounded` ones and one `proved`:
+`check_is_str_or_bytes`, a `void` function whose body is empty in this configuration, is
+proved at the address of `mp_obj_get_type`, which has no effect either (that address also
+gets its right name). A proof of equivalence says what the code does, not what it was called.
 
 ## Trying it on real firmware: MicroPython
 

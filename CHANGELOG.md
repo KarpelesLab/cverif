@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--cache DIR`: results kept between runs under a key that covers everything a proof can depend on.
+- `--discover` on large stripped images: entry points from function pointers in constant data,
+  constant objects located by content, call-graph candidates, `conditional` and `by-calls` matches.
+- Coverage by source directory and the objects with most unproved code, in text and JSON.
+- `--compare`: read-only objects that differ only in pointers to the same things are the same
+  (also when they point to each other in cycles); functions made of the same instructions are equivalent.
+
+### Changed
+- Translation units are preprocessed in parallel; startup on a 100-file project went from 4.5 s to 0.7 s.
+
 ## [0.0.3](https://github.com/KarpelesLab/cverif/compare/v0.0.2...v0.0.3) - 2026-12-02
 
 ### Other
