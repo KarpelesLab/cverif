@@ -121,6 +121,39 @@ pub fn drcov(r: &Report, image: &Image, path: &str) -> Vec<u8> {
     out
 }
 
+/// Binary coverage per object file, where the image records which file each byte comes
+/// from: (object, proved bytes, counted bytes), in address order of first appearance.
+/// Bytes of unknown origin are gathered under an empty name.
+pub fn object_coverage(r: &Report, image: &Image) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    if image.owners.is_empty() {
+        return out;
+    }
+    for b in r.bin_ranges.iter().filter(|b| b.state != ByteState::Padding) {
+        let mut a = b.start;
+        while a < b.end {
+            let owner = image.owner(a).unwrap_or("");
+            // The run of bytes up to the next change of owner.
+            let i = image.owners.partition_point(|o| o.0 <= a);
+            let end = image.owners.get(i).map_or(b.end, |o| o.0.min(b.end)).max(a + 1);
+            let n = (end - a) as usize;
+            let slot = match out.iter().position(|o| o.0 == owner) {
+                Some(i) => i,
+                None => {
+                    out.push((owner.to_string(), 0, 0));
+                    out.len() - 1
+                }
+            };
+            out[slot].2 += n;
+            if b.state == ByteState::Proved {
+                out[slot].1 += n;
+            }
+            a = end;
+        }
+    }
+    out
+}
+
 fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');

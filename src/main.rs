@@ -13,14 +13,17 @@ USAGE:
     cverif [OPTIONS] <BINARY> <SOURCE>...
 
 ARGS:
-    <BINARY>       ELF file with symbols (object or executable), or a raw binary (with --symbols)
+    <BINARY>       ELF file with symbols (object or executable), or a raw binary, Intel HEX or
+                   S-record image (with --symbols)
     <SOURCE>...    C source files or directories (searched recursively for *.c)
 
 OPTIONS:
     -I <DIR>               Add an include directory
     -D <NAME>[=<VALUE>]    Define a preprocessor macro
-    --symbols <FILE>       Symbol table for a raw binary, in `nm` format: address [size] type name
+    --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
+                           link map; may be repeated (a map also names the object files)
     --base <HEX>           Load address of a raw binary (default 0)
+    --load <FILE>@<HEX>    A further memory image (raw at the address, HEX or S-record); may be repeated
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
@@ -41,7 +44,8 @@ struct Args {
     binary: PathBuf,
     sources: Vec<PathBuf>,
     copts: cverif::c::Options,
-    symbols: Option<PathBuf>,
+    symbols: Vec<PathBuf>,
+    loads: Vec<(PathBuf, u32)>,
     base: u32,
     static_base: Option<u32>,
     lcov: Option<PathBuf>,
@@ -58,7 +62,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         binary: PathBuf::new(),
         sources: Vec::new(),
         copts: Default::default(),
-        symbols: None,
+        symbols: Vec::new(),
+        loads: Vec::new(),
         base: 0,
         static_base: None,
         lcov: None,
@@ -82,7 +87,19 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "-v" | "--verbose" => a.verbose = true,
-            "--symbols" => a.symbols = Some(it.next().ok_or("--symbols needs a file")?.into()),
+            "--symbols" | "--map" => a.symbols.push(it.next().ok_or("--symbols needs a file")?.into()),
+            "--load" => {
+                let v = it.next().ok_or("--load needs file@address")?;
+                let (file, addr) = match v.rsplit_once('@') {
+                    Some((f, x)) => (
+                        f,
+                        u32::from_str_radix(x.trim_start_matches("0x"), 16)
+                            .map_err(|_| "--load needs file@address with a hex address")?,
+                    ),
+                    None => (v.as_str(), 0),
+                };
+                a.loads.push((file.into(), addr));
+            }
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
             "--json" => a.json = Some(it.next().ok_or("--json needs a file name")?.into()),
@@ -133,22 +150,16 @@ fn split_define(d: &str) -> (String, String) {
 
 fn run(a: Args) -> Result<ExitCode, String> {
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
-    let image = if Image::is_elf(&bytes) {
-        Image::from_elf(&bytes).map_err(|e| format!("{}: {e}", a.binary.display()))?
-    } else {
-        let Some(st) = &a.symbols else {
-            return Err(format!(
-                "{} is not an ELF file; a raw binary needs --symbols",
-                a.binary.display()
-            ));
-        };
-        let text = std::fs::read_to_string(st).map_err(|e| format!("{}: {e}", st.display()))?;
-        Image::from_raw(&bytes, a.base, &text)?
-    };
-    let mut image = image;
-    if a.static_base.is_some() {
-        image.static_base = a.static_base;
+    let mut extra = Vec::new();
+    for (p, addr) in &a.loads {
+        extra.push((std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?, *addr));
     }
+    let mut symtabs = Vec::new();
+    for p in &a.symbols {
+        symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
+    }
+    let image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
+        .map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
@@ -217,6 +228,17 @@ fn print_report(r: &Report, image: &Image, verbose: bool) {
         r.bin.0,
         r.bin.1
     );
+    let objects = cverif::report::object_coverage(r, image);
+    if objects.len() > 1 {
+        let w = objects.iter().map(|o| o.0.len().max(9)).max().unwrap_or(9).min(60);
+        for (name, proved, total) in &objects {
+            let name = if name.is_empty() { "(unknown)" } else { name };
+            println!(
+                "  {name:<w$}  {:5.1}%  ({proved} of {total})",
+                100.0 * *proved as f64 / (*total).max(1) as f64
+            );
+        }
+    }
     println!(
         "initialised data: {} objects compared, {} differ",
         r.data_checked,
