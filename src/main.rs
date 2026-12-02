@@ -63,6 +63,9 @@ OPTIONS:
                            and e0000000-ffffffff)
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
+    --cache <DIR>          Keep results in DIR and reuse those for which nothing a proof can
+                           depend on has changed (tool, options, source, image); such lines
+                           are marked (cached)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
@@ -306,6 +309,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--no-modular" => a.opts.modular = false,
             "--typed-memory" => a.opts.typed_memory = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
             "--timeout" => {
                 a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
             }
@@ -518,6 +522,10 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         preset = p;
     }
     let image = image;
+    // (An explanation is not kept in the cache: with --explain everything is established afresh.)
+    if a.explain.is_some() {
+        a.opts.cache = None;
+    }
     cverif::timing::mark("discover");
     let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
     cverif::timing::mark("coverage accounting");
@@ -525,7 +533,26 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .iter()
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
+    cverif::timing::mark("report: start");
     print_report(&report, &image, a.verbose, a.explain_flags);
+    cverif::timing::mark("report: text");
+    if let Some(d) = &discovery {
+        // A name that discovery chose is a hypothesis unless a symbol table gave it.
+        let guessed = |f: &cverif::verify::FuncReport| {
+            d.matches
+                .iter()
+                .any(|m| m.source == f.name && m.addr == f.addr && m.how != "given")
+        };
+        let n = (report.funcs.iter())
+            .filter(|f| matches!(f.status, cverif::verify::Status::Mismatch(_)) && guessed(f))
+            .count();
+        if n > 0 {
+            println!(
+                "note: {n} of the mismatches are in functions that discovery named (no symbol table gave the name): \
+                 either the code differs from the source, or it is another function"
+            );
+        }
+    }
     print_details(&report, &image, &prog, &a, style);
     if a.list_unsupported {
         list_unsupported(&report);
@@ -539,6 +566,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     };
     write(&a.lcov, cverif::report::lcov(&report).into_bytes())?;
     write(&a.drcov, cverif::report::drcov(&report, &image, &bin_name))?;
+    cverif::timing::mark("report: details, lcov, drcov");
     let mut json = cverif::report::json(&report, &image, &bin_name);
     if let Some(d) = &discovery
         && let Some(i) = json.rfind('}')
@@ -606,6 +634,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             f.paths,
             f.millis
         );
+        if f.cached {
+            line.push_str("  (cached)");
+        }
         if !f.status.detail().is_empty() {
             line.push_str(&format!("  {}", f.status.detail()));
         }

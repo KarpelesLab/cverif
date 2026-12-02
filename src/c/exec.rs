@@ -423,7 +423,9 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 impl<'a> CEnv<'a> {
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
+        crate::timing::mark("environment: start");
         let binding = bind_symbols(prog, image);
+        crate::timing::mark("environment: bind symbols");
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
         let mut ext_funcs = HashMap::new();
@@ -453,6 +455,7 @@ impl<'a> CEnv<'a> {
         }
         let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
         targets.sort_unstable();
+        crate::timing::mark("environment: functions");
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
@@ -489,8 +492,14 @@ impl<'a> CEnv<'a> {
                 .iter()
                 .any(|s| s.kind == SymKind::Object && s.size > 0 && a >= s.addr && a - s.addr < s.size)
         };
+        // (The same literal occurs once per translation unit that includes its header.)
+        let mut placed: HashMap<&[u8], Option<u32>> = HashMap::new();
         for (i, lit) in prog.strings.iter().enumerate() {
             if str_addr[i].is_some() || lit.is_empty() {
+                continue;
+            }
+            if let Some(a) = placed.get(&lit[..]) {
+                str_addr[i] = *a;
                 continue;
             }
             str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
@@ -504,7 +513,9 @@ impl<'a> CEnv<'a> {
                 }
                 None
             });
+            placed.insert(&lit[..], str_addr[i]);
         }
+        crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
         let touched = touched_globals(prog);
         let frozen_ids: Vec<usize> = (0..prog.globals.len())
@@ -565,6 +576,7 @@ impl<'a> CEnv<'a> {
             .map(|s| (s.addr, s.addr + s.data.len() as u32))
             .collect();
         env.merge_rom_ranges();
+        crate::timing::mark("environment: constants");
         env
     }
 

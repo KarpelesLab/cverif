@@ -9,7 +9,7 @@ use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod loops;
@@ -46,6 +46,8 @@ pub struct Options {
     /// another type by storing to it): what compilers that do not implement the C rule
     /// for allocated storage rely on when they reorder two stores of different types.
     pub typed_memory: bool,
+    /// Keep results in this directory and reuse those whose key still fits (see `cache`).
+    pub cache: Option<std::path::PathBuf>,
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -66,6 +68,7 @@ impl Default for Options {
             modular: true,
             typed_memory: false,
             check_solver: false,
+            cache: None,
             mmio: DEFAULT_MMIO.to_vec(),
         }
     }
@@ -127,6 +130,8 @@ pub struct FuncReport {
     pub modulo: Vec<(String, String)>,
     /// Proved, and so is (in the same sense) everything in `modulo`.
     pub unconditional: bool,
+    /// The result was taken from the cache (see `Options::cache`), not established by this run.
+    pub cached: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1710,6 +1715,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 // The same goes for code that discovery found and nothing names.
+                if job.modular && crate::discover::is_anonymous(&s.name) && UNIFIED.with(|u| u.borrow().is_some()) {
+                    // Discovery: which function of the source this is, is what is being found out.
+                    return Callee::External(format!("?{addr:08x}"));
+                }
                 if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
                     Callee::Internal
                 } else {
@@ -1827,6 +1836,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 k += 1;
             }
             Exit::Call { name } => {
+                let name = if name.starts_with('?') {
+                    unify_call(job, &name, cx.events.get(k))?
+                } else {
+                    name
+                };
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
@@ -2239,11 +2253,18 @@ fn verify_attempt(
             detail: None,
             modulo: Vec::new(),
             unconditional: false,
+            cached: false,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
     let mut ctx = Ctx::new(opts.limits);
+    // (Each attempt assumes afresh which unnamed functions are which.)
+    UNIFIED.with(|u| {
+        if let Some(map) = u.borrow_mut().as_mut() {
+            map.clear();
+        }
+    });
     crate::explain::report::begin_function(opts.dump);
     // Explanations of the first path that failed in each way.
     let mut why_inconclusive: Option<crate::explain::Explanation> = None;
@@ -2837,9 +2858,84 @@ pub struct Preset {
 
 /// One equivalence proof of source function `fid` against the code `env` places it at, for
 /// discovery to try candidates with: the status and the number of paths proved.
-pub(crate) fn trial(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> (Status, usize) {
+///
+/// With `env.callable` set, calls to those functions are compared as calls; the last value
+/// names the callees the result rests on.
+pub(crate) fn trial(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+) -> (Status, usize, Vec<String>) {
     let o = verify_function(prog, image, env, fid, opts);
-    (o.report.status, o.report.paths)
+    let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
+    (o.report.status, o.report.paths, modulo)
+}
+
+thread_local! {
+    /// Set during [`trial_unifying`]: the functions of the source that the proof under way
+    /// took the unnamed functions of the binary for, by name.
+    static UNIFIED: std::cell::RefCell<Option<BTreeMap<String, u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`trial`] for an image in which most functions have no name yet.  A call of the binary to
+/// an unnamed function is taken for the call the source makes at that point, if that is a
+/// call to a function that has no address yet, and compared as such (same arguments, same
+/// memory); the pairs this assumes come back with the result.  The proof then says: the code
+/// is the source function *if* those functions are what the proof took them for.
+pub(crate) fn trial_unifying(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+) -> (Status, usize, Vec<String>, Vec<(String, u32)>) {
+    UNIFIED.with(|u| *u.borrow_mut() = Some(BTreeMap::new()));
+    let o = verify_function(prog, image, env, fid, opts);
+    let bound = UNIFIED.with(|u| u.borrow_mut().take()).unwrap_or_default();
+    let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
+    (o.report.status, o.report.paths, modulo, bound.into_iter().collect())
+}
+
+/// The name a call of the binary to the unnamed function `wild` (`?address`) goes by: that of
+/// the function the source calls at this point, where the two can be the same function.
+fn unify_call(job: &Job, wild: &str, ev: Option<&Event>) -> R<String> {
+    let addr = u32::from_str_radix(&wild[1..], 16).unwrap_or(0);
+    let fail = || {
+        Err(Stop::Mismatch(
+            format!(
+                "binary calls the unnamed function at {addr:#x} where the source does not call a function that has no address yet"
+            ),
+            None,
+        ))
+    };
+    let Some(ev) = ev.filter(|ev| ev.asm.is_none() && ev.name != INDIRECT) else {
+        return fail();
+    };
+    let mut named = job
+        .prog
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| *f.name == *ev.name)
+        .peekable();
+    if named.peek().is_none() || named.any(|(i, _)| job.env.func_addr[i].is_some()) {
+        return fail();
+    }
+    let ok = UNIFIED.with(|u| {
+        let mut u = u.borrow_mut();
+        let Some(map) = u.as_mut() else { return false };
+        match map.get(&ev.name) {
+            Some(a) => *a == addr,
+            None if map.values().any(|a| *a == addr) => false,
+            None => {
+                map.insert(ev.name.clone(), addr);
+                true
+            }
+        }
+    });
+    if ok { Ok(ev.name.clone()) } else { fail() }
 }
 
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
@@ -2877,7 +2973,62 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
         .map(|(fid, _)| fid as u32)
         .collect();
-    for o in run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts)) {
+    // Results kept from earlier runs, where everything they can depend on is unchanged.
+    // (Not when path summaries are asked for: those are not stored.)
+    let cache = match &opts.cache {
+        Some(dir) if opts.dump == 0 => match crate::cache::Cache::open(dir, prog, image, &env, opts) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("cverif: warning: cache {}: {e}; not used", dir.display());
+                None
+            }
+        },
+        _ => None,
+    };
+    crate::timing::mark("cache keys");
+    let one = |fid: u32| {
+        let key = cache.as_ref().and_then(|c| c.key(fid));
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some(e) = c.get(k)
+            && *e.report.name == *prog.funcs[fid as usize].name
+        {
+            let mut report = e.report;
+            // (The limit that was hit is kept; the terms left undecided are not.)
+            if let Status::Bounded(why) = &report.status {
+                let limit = why.split(';').next().unwrap_or(why);
+                report.detail = Some(Box::new(crate::explain::FuncDetail {
+                    explanation: Some(crate::explain::report::limit_only(limit)),
+                    paths: Vec::new(),
+                    skipped_paths: 0,
+                }));
+            }
+            return FuncOutcome {
+                report,
+                cov: e.cov,
+                bytes: e.bytes,
+            };
+        }
+        let o = verify_function(prog, image, &env, fid, opts);
+        // A difference or an undecided proof comes with an explanation that is not stored:
+        // those are established afresh every time.
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && matches!(
+                o.report.status,
+                Status::Proved | Status::Bounded(_) | Status::Unsupported(_)
+            )
+        {
+            c.put(
+                k,
+                &crate::cache::Entry {
+                    report: o.report.clone(),
+                    cov: o.cov.clone(),
+                    bytes: o.bytes.clone(),
+                },
+            );
+        }
+        o
+    };
+    for o in run_jobs(&todo, opts.jobs, one) {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);

@@ -260,6 +260,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             f.undefined_paths,
             f.millis
         );
+        if f.cached {
+            let _ = write!(o, ",\"cached\":true");
+        }
         let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
         for (j, m) in f.modulo.iter().enumerate() {
             let _ = write!(
