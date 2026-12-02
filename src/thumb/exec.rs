@@ -183,6 +183,12 @@ impl Machine {
         self.flags = Flags::Nzcv(n, z, c, v);
     }
 
+    /// Overwrite the Z and C flags (a run-time routine that reports through them).
+    pub fn set_zc(&mut self, ctx: &mut Ctx, z: T, c: T) {
+        let (n, _, _, v) = self.nzcv(ctx);
+        self.flags = Flags::Nzcv(n, z, c, v);
+    }
+
     // ----- registers and flags ----------------------------------------------
 
     fn reg(&self, ctx: &mut Ctx, r: Reg) -> T {
