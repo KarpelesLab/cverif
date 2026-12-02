@@ -150,8 +150,8 @@ fn term_cap_is_a_bound_not_a_failure() {
     if !have_gcc() {
         return;
     }
-    let image = compile("cap", "inner_loop.c", "-O0");
-    // Following the callee is what needs the terms: compared as a call it is cheap.
+    // (At -O2 the callee and its loop are inlined: the loop is followed, not proved.)
+    let image = compile("cap", "inner_loop.c", "-O2");
     let opts = Options {
         max_terms: 120,
         modular: false,

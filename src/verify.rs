@@ -1891,7 +1891,9 @@ struct SegCtl<'s> {
     /// The source may run on past the cut point at which it stopped when the machine code goes
     /// on to make a call the source has not made yet, or leaves the function: the segment then
     /// ends at the return of both sides (a remainder loop, after the unrolled loop is left).
-    finish: bool,
+    /// At most this many further arrivals at a cut point (a remainder is shorter than a round
+    /// of the unrolled loop); 0: never.
+    finish: usize,
     /// When the machine code arrives at its cut point, the source moves on to the first of its
     /// arrivals at which this condition holds (the iteration of the source that corresponds
     /// to the machine's is found by value, not by count: a remainder loop run first).
@@ -1903,11 +1905,11 @@ struct SegCtl<'s> {
 /// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
 type SyncKey<'s> = dyn Fn(&mut Ctx, &CExec, &Machine) -> Option<T> + 's;
 
-/// Let the source, stopped at cut block `b`, run on until its next arrival at a cut block (if
-/// `one`) or its return: (return value, halted, cut block).
-fn c_resume(ctx: &mut Ctx, cx: &mut CExec, b: usize, one: bool) -> R<(Option<T>, bool, Option<usize>)> {
+/// Let the source, stopped at cut block `b`, run on until its `upto`-th arrival at a cut block
+/// (counting all of them) or its return: (return value, halted, cut block).
+fn c_resume(ctx: &mut Ctx, cx: &mut CExec, b: usize, upto: usize) -> R<(Option<T>, bool, Option<usize>)> {
     use crate::c::exec::BodyEnd;
-    cx.cut_stop = if one { cx.cut_snaps.len() + 1 } else { usize::MAX };
+    cx.cut_stop = upto;
     match cx.resume(ctx, b) {
         Ok(BodyEnd::Ret(r)) => Ok((r, false, None)),
         Ok(BodyEnd::Cut(b)) => Ok((None, false, Some(b))),
@@ -1981,6 +1983,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
     }
+    // Arrivals of the source at cut points when it stopped.
+    let stopped_at = cx.cut_snaps.len();
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         if let Some(name) = job.image.externals.get(&addr) {
@@ -2204,11 +2208,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     continue;
                 }
                 // The call belongs to an iteration of the source beyond the cut point.
-                while ctl.finish
-                    && cx.events.len() <= k
+                while cx.events.len() <= k
+                    && cx.cut_snaps.len() < stopped_at + ctl.finish
                     && let Some(b) = c_cut
                 {
-                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, true)?;
+                    (ret, halted, c_cut) = {
+                        let next = cx.cut_snaps.len() + 1;
+                        c_resume(ctx, &mut cx, b, next)?
+                    };
                     m.vol = cx.volatile.clone();
                     m.plain = cx.plain_accesses(ctx);
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
@@ -2358,7 +2365,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         if ctx.branch(cond)? {
                             break;
                         }
-                        let (_, _, next) = c_resume(ctx, &mut cx, b, true)?;
+                        let (_, _, next) = {
+                            let next = cx.cut_snaps.len() + 1;
+                            c_resume(ctx, &mut cx, b, next)?
+                        };
                         let Some(next) = next else {
                             return Err(cut_error(
                                 "the binary reaches a loop head where the source leaves the function",
@@ -2385,10 +2395,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Trap => {
                 check_result_slot(ctx, job, &m)?;
-                if ctl.finish
+                if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    c_cut = c_resume(ctx, &mut cx, b, false)?.2;
+                    c_cut = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?.2;
                 }
                 if c_cut.is_some() {
                     return Err(cut_error("the binary traps where the source reaches a loop head"));
@@ -2421,10 +2431,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Return => {
                 check_result_slot(ctx, job, &m)?;
-                if ctl.finish
+                if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, false)?;
+                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?;
                 }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {

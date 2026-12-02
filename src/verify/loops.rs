@@ -183,6 +183,9 @@ struct CLoop {
 /// Natural loops of the control-flow graph, by head.
 fn c_loops(body: &Body) -> Vec<CLoop> {
     let n = body.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let succ: Vec<Vec<usize>> = body.blocks.iter().map(|b| successors(&b.term)).collect();
     // Iterative depth-first search; an edge to a block on the current path is a back edge.
     let mut state = vec![0u8; n];
@@ -1356,7 +1359,9 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
                         Some(j) => cuts[j].ratio,
                     },
                     m_stop: 1,
-                    finish: true,
+                    // A remainder (or the exit test a rotated loop makes before its head) is
+                    // shorter than one round of the machine loop.
+                    finish: cuts.iter().map(|c| c.ratio).max().unwrap_or(1),
                     sync: key_fn.as_ref().map(|f| f as &SyncKey),
                     visits: false,
                 };
