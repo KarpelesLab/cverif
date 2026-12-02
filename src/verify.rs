@@ -1677,8 +1677,9 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
 }
 
 /// Stack size of a verification thread.  Terms are built and walked recursively and a long
-/// path nests them deeply; the stack is only reserved address space until it is used.
-const WORKER_STACK: usize = 512 << 20;
+/// path nests them deeply.  The whole test suite passes with 2 MB; this leaves a wide margin
+/// while keeping a full pool of workers small enough to run under an address-space limit.
+const WORKER_STACK: usize = 32 << 20;
 
 /// Process-wide limit on functions being verified at once, so that several `verify` calls
 /// running concurrently (as in the test suite) share the CPUs instead of each starting one

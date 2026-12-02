@@ -198,7 +198,7 @@ fn check(obj: &Path, src: &Path) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(32 << 20)
         .spawn(move || {
             // GCC and Clang disagree on the size of enumerated types; the binary says which.
             let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");

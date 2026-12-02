@@ -139,7 +139,7 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
     std::thread::scope(|s| {
         for _ in 0..workers {
             std::thread::Builder::new()
-                .stack_size(256 << 20)
+                .stack_size(32 << 20)
                 .spawn_scoped(s, || {
                     loop {
                         let i = {
@@ -215,7 +215,7 @@ fn most_loops_are_proved_at_o1() {
     }
     let src = corpus("loops.c");
     let r = std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(32 << 20)
         .spawn(move || check_obj(&GCC_M3.try_compile(&src, "-O1", &[]).expect("compile"), &src))
         .unwrap()
         .join()
