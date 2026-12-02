@@ -68,6 +68,107 @@ fn cstr(b: &[u8], o: usize) -> String {
     String::from_utf8_lossy(&b[o.min(b.len())..end]).into_owned()
 }
 
+/// A linked file is loaded through its program headers, while everything here reads it through
+/// its section headers.  The two views must describe the same bytes, or the verifier would
+/// examine code that is not what runs: refuse a file in which a section's contents are not the
+/// bytes its load segment puts at that address, or in which sections or load segments overlap,
+/// and expose executable bytes that a load segment brings in without any section describing
+/// them as code that nothing vouches for.
+fn load_view(bytes: &[u8], secs: &[Section], img: &mut Image) -> Result<(), String> {
+    let (phoff, phentsize, phnum) = (
+        u32le(bytes, 28) as usize,
+        u16le(bytes, 42) as usize,
+        u16le(bytes, 44) as usize,
+    );
+    if phoff == 0 || phnum == 0 {
+        return Ok(());
+    }
+    if phentsize < 32 || phoff + phnum * phentsize > bytes.len() {
+        return Err("ELF program headers extend past the end of the file".into());
+    }
+    // (file offset, address, bytes in the file, executable)
+    let mut loads: Vec<(u64, u64, u64, bool)> = Vec::new();
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        if u32le(bytes, o) != 1 {
+            continue;
+        }
+        let (off, vaddr, filesz) = (
+            u32le(bytes, o + 4) as u64,
+            u32le(bytes, o + 8) as u64,
+            u32le(bytes, o + 16) as u64,
+        );
+        if filesz == 0 {
+            continue;
+        }
+        if off + filesz > bytes.len() as u64 {
+            return Err("ELF load segment extends past the end of the file".into());
+        }
+        if loads.iter().any(|l| vaddr < l.1 + l.2 && l.1 < vaddr + filesz) {
+            return Err("ELF load segments overlap".into());
+        }
+        loads.push((off, vaddr, filesz, u32le(bytes, o + 24) & 1 != 0));
+    }
+    if loads.is_empty() {
+        return Ok(());
+    }
+    let mut described: Vec<(u64, u64)> = Vec::new();
+    for s in secs {
+        if s.flags & SHF_ALLOC == 0 || s.size == 0 || s.flags & 0x400 != 0 {
+            continue;
+        }
+        let (a, e) = (s.addr as u64, s.addr as u64 + s.size as u64);
+        if described.iter().any(|d| a < d.1 && d.0 < e) {
+            return Err(format!("section {} overlaps another section", s.name));
+        }
+        described.push((a, e));
+        if s.ty == SHT_NOBITS {
+            continue;
+        }
+        let same = loads
+            .iter()
+            .any(|l| a >= l.1 && e <= l.1 + l.2 && l.0 + (a - l.1) == s.offset as u64);
+        if !same {
+            return Err(format!(
+                "section {} does not hold the bytes the program headers load at {:#x}",
+                s.name, s.addr
+            ));
+        }
+    }
+    described.sort_unstable();
+    for (n, &(off, vaddr, filesz, exec)) in loads.iter().enumerate() {
+        if !exec {
+            continue;
+        }
+        let mut at = vaddr;
+        let end = vaddr + filesz;
+        let mut gaps = Vec::new();
+        for &(a, e) in &described {
+            if e <= at || a >= end {
+                continue;
+            }
+            if a > at {
+                gaps.push((at, a));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            gaps.push((at, end));
+        }
+        for (a, e) in gaps {
+            let o = (off + (a - vaddr)) as usize;
+            img.segments.push(Segment {
+                name: format!("<load segment {n}, no section>"),
+                addr: a as u32,
+                data: bytes[o..o + (e - a) as usize].to_vec(),
+                writable: false,
+                exec: true,
+            });
+        }
+    }
+    Ok(())
+}
+
 struct Section {
     name: String,
     ty: u32,
@@ -197,6 +298,9 @@ impl Image {
                     img.producer = Some(cstr(d, p));
                 }
             }
+        }
+        if !relocatable {
+            load_view(bytes, &secs, &mut img)?;
         }
         // Symbols.
         struct RawSym {
