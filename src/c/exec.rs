@@ -1768,15 +1768,26 @@ impl<'a> CExec<'a> {
                     inv = inv.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inv)));
                 }
                 let r = ctx.tm.scale(q, inv as u64);
-                // Exact means the quotient is small enough that `r * es` does not wrap.
-                let k = (i32::MAX as u32 / es) as u64;
-                let hi = ctx.tm.konst(32, k);
-                let lo = ctx.tm.konst(32, (k as u32).wrapping_neg() as u64);
+                // r * odd == q modulo 2^32; the signed difference is a multiple of the element
+                // size exactly when that product does not wrap, i.e. when r is a small quotient.
+                let hi = ctx.tm.konst(32, (i32::MAX / odd as i32) as u32 as u64);
+                let lo = ctx.tm.konst(32, (i32::MIN / odd as i32) as u32 as u64);
                 let a = ctx.tm.sle(r, hi);
                 let b = ctx.tm.sle(lo, r);
                 let ok = ctx.tm.and(a, b);
-                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                    ctx.ub.push(ok);
+                ctx.assume(ok)?;
+                // Equivalently, the truncating division is exact.  Stated as well because a
+                // compiler may divide instead of multiplying by the inverse.
+                let k = ctx.tm.konst(32, odd as u64);
+                let dv = ctx.tm.sdiv(q, k);
+                let same = ctx.tm.eq(dv, r);
+                ctx.assume(same)?;
+                if tz > 0 {
+                    // ... or divide the whole difference by the element size.
+                    let k = ctx.tm.konst(32, *es as u64);
+                    let dv = ctx.tm.sdiv(d, k);
+                    let same = ctx.tm.eq(dv, r);
+                    ctx.assume(same)?;
                 }
                 Ok(r)
             }
@@ -2108,15 +2119,40 @@ impl<'a> CExec<'a> {
                 return Err(Stop::Halt);
             }
             "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" if vals.len() == 1 => {
+                return Ok(ctx.tm.bswap(vals[0].0));
+            }
+            "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" if vals.len() == 1 => {
+                // Undefined for zero.
                 let v = vals[0].0;
-                let n = ctx.tm.width(v) / 8;
-                // The lowest byte becomes the highest.
-                let mut acc = ctx.tm.extract(v, 0, 8);
-                for i in 1..n {
-                    let b = ctx.tm.extract(v, i * 8, 8);
-                    acc = ctx.tm.concat(acc, b);
-                }
-                return Ok(acc);
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                let c = ctx.tm.ctz(v);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_clzl" | "__builtin_clzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                let c = ctx.tm.clz(v);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
+                let c = ctx.tm.popcount(vals[0].0);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_parity" if vals.len() == 1 => {
+                let c = ctx.tm.popcount(vals[0].0);
+                let b = ctx.tm.extract(c, 0, 1);
+                return Ok(ctx.tm.zext(b, 32));
+            }
+            "__builtin_ffs" if vals.len() == 1 => {
+                // One plus the index of the lowest set bit; zero for zero.
+                let v = vals[0].0;
+                let c = ctx.tm.ctz(v);
+                let c1 = ctx.tm.add_const(c, 1);
+                let z = ctx.tm.konst(32, 0);
+                let nz = ctx.tm.nonzero(v);
+                return Ok(ctx.tm.ite(nz, c1, z));
             }
             "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
                 // With a known length these are plain memory effects (the compiler may expand them inline).

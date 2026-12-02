@@ -344,6 +344,14 @@ impl Prover {
     fn mul(&mut self, x: &[Lit], y: &[Lit]) -> Vec<Lit> {
         let w = x.len();
         let ff = !self.tt;
+        // Fix the roles of the operands by their significant bits only, so that the low
+        // half of a widening multiply shares its gates with the narrow product of the
+        // same operands, whichever way round the two terms happen to be.
+        let sig = |v: &[Lit]| {
+            let n = v.iter().rposition(|&l| l != ff).map_or(0, |p| p + 1);
+            v[..n].to_vec()
+        };
+        let (x, y) = if sig(y) > sig(x) { (y, x) } else { (x, y) };
         let mut acc = vec![ff; w];
         for i in 0..w {
             if y[i] == ff {
@@ -708,7 +716,27 @@ impl Prover {
             }
             Node::Mul(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
-                self.mul(&a, &b)
+                let p = self.mul(&a, &b);
+                // The range of a product of bounded operands is a theorem the multiplier
+                // circuit yields only after a long search: state it.
+                let w = p.len() as u8;
+                let (lo, hi) = tm.srange(t, 0);
+                if w < 64 && w > 1 && (lo > -(1i64 << (w - 1)) || hi < (1i64 << (w - 1)) - 1) {
+                    // Signed order is unsigned order with the sign bit flipped.
+                    let flip = |v: &[Lit]| {
+                        let mut v = v.to_vec();
+                        let top = v.len() - 1;
+                        v[top] = !v[top];
+                        v
+                    };
+                    let konst = |s: &Self, v: i64| -> Vec<Lit> { (0..w).map(|i| s.konst((v >> i) & 1 == 1)).collect() };
+                    let (pf, lf, hf) = (flip(&p), flip(&konst(self, lo)), flip(&konst(self, hi)));
+                    let below = self.ult(&pf, &lf);
+                    let above = self.ult(&hf, &pf);
+                    self.sat.add_clause(&[!below]);
+                    self.sat.add_clause(&[!above]);
+                }
+                p
             }
             Node::UDiv(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
