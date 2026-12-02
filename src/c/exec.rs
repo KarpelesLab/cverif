@@ -16,6 +16,8 @@ pub struct CEnv<'a> {
     pub str_addr: Vec<Option<u32>>,
     /// Read-only data as the *source* defines it: (address, bytes).
     pub rom: Vec<(u32, Vec<u8>)>,
+    /// The address ranges `rom` covers, merged: [start, end).
+    pub rom_ranges: Vec<(u32, u32)>,
     pub addr_to_func: HashMap<u32, u32>,
     /// Functions without a body, by the (odd) address the binary uses for them.
     pub ext_funcs: HashMap<u32, u32>,
@@ -101,6 +103,7 @@ impl<'a> CEnv<'a> {
             func_addr,
             str_addr,
             rom: Vec::new(),
+            rom_ranges: Vec::new(),
             addr_to_func,
             ext_funcs,
             targets,
@@ -117,6 +120,16 @@ impl<'a> CEnv<'a> {
             let Some(addr) = env.global_addr[i] else { continue };
             if let Some(bytes) = env.init_bytes(i as u32) {
                 env.rom.push((addr, bytes));
+            }
+        }
+        let mut ranges: Vec<(u32, u32)> =
+            env.rom.iter().filter(|(_, b)| !b.is_empty()).map(|(a, b)| (*a, a + b.len() as u32)).collect();
+        ranges.sort_unstable();
+        for (lo, hi) in ranges {
+            match env.rom_ranges.last_mut() {
+                // Alignment gaps between constants are not objects either: merge across small gaps.
+                Some(last) if lo <= last.1 + 8 => last.1 = last.1.max(hi),
+                _ => env.rom_ranges.push((lo, hi)),
             }
         }
         env
@@ -410,8 +423,35 @@ impl<'a> CExec<'a> {
     fn store(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds, v: T) -> R<()> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.not_const_object(ctx, addr, size);
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
         Ok(())
+    }
+
+    /// Modifying an object defined `const`, or a string literal, is undefined (C11 6.7.3p6,
+    /// 6.4.5p7): record that a store through a pointer does not land in one.  Compilers rely
+    /// on it when they keep or reorder loads from constant tables across stores.
+    fn not_const_object(&mut self, ctx: &mut Ctx, addr: T, size: u32) {
+        if ctx.region(addr).is_some() || size == 0 {
+            return;
+        }
+        let env = self.env;
+        if let Some(a) = ctx.tm.as_const(addr) {
+            // A constant address is either fine or wrong on every path; nothing to assume.
+            let _ = a;
+            return;
+        }
+        for &(lo, hi) in &env.rom_ranges {
+            // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
+            let span = (hi - lo) as u64 + size as u64 - 1;
+            let off = ctx.tm.add_const(addr, (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1));
+            let k = ctx.tm.konst(32, span);
+            let inside = ctx.tm.ult(off, k);
+            let ok = ctx.tm.not(inside);
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+        }
     }
 
     /// Read memory as the C program sees it at this point.
