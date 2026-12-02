@@ -406,7 +406,9 @@ impl Terms {
             let low = w - n; // 1..=63
             let l = c & mask(low);
             let h = c.wrapping_sub(l) & m;
-            if h == 0 {
+            // Small coefficients of either sign stay as they are (a subtraction is not a
+            // multiplication by a wide constant).
+            if h == 0 || (c.wrapping_neg() & m) <= mask(low) {
                 continue;
             }
             let mut ts2: Vec<(T, u64)> = out
@@ -513,7 +515,9 @@ impl Terms {
         };
         let ((x, sx), (y, sy)) = (operand(self, a)?, operand(self, b)?);
         let n = self.width(x);
-        if !(sx || sy) || self.width(y) != n || w != 2 * n {
+        // Only double words: a 16x16 signed product is one native multiplication, and its
+        // plain form keeps its range visible.
+        if !(sx || sy) || self.width(y) != n || w != 2 * n || w <= 32 {
             return None;
         }
         let (zx, zy) = (self.zext(x, w), self.zext(y, w));
@@ -639,6 +643,21 @@ impl Terms {
             },
             Node::And(x, y) => self.ubound(x, depth + 1).min(self.ubound(y, depth + 1)),
             Node::LShr(x, _) => self.ubound(x, depth + 1),
+            // Products and sums of non-negative terms that cannot wrap.
+            Node::Mul(x, y) => {
+                let p = self.ubound(x, depth + 1) as u128 * self.ubound(y, depth + 1) as u128;
+                if p <= mask(w) as u128 { p as u64 } else { mask(w) }
+            }
+            Node::Sum(ref ts, k) => {
+                let mut acc = Some(k as u128);
+                for &(x, c) in ts.iter() {
+                    acc = acc.and_then(|a| {
+                        let v = a + c as u128 * self.ubound(x, depth + 1) as u128;
+                        (v <= mask(w) as u128).then_some(v)
+                    });
+                }
+                acc.map_or(mask(w), |v| v as u64)
+            }
             _ => mask(w),
         };
         b.min(mask(w))
@@ -666,6 +685,17 @@ impl Terms {
                 Some((a as i128, b as i128))
             }
             Node::ZExt(x) => Some((0, self.ubound(*x, depth + 1) as i128)),
+            // A product lies between the extreme products of the bounds (kept if it fits).
+            Node::Mul(x, y) => {
+                let ((a, b), (c, d)) = (self.srange(*x, depth + 1), self.srange(*y, depth + 1));
+                let ps = [
+                    a as i128 * c as i128,
+                    a as i128 * d as i128,
+                    b as i128 * c as i128,
+                    b as i128 * d as i128,
+                ];
+                Some((*ps.iter().min().unwrap(), *ps.iter().max().unwrap()))
+            }
             Node::SDiv(x, d) => match self.as_const(*d).map(|c| sext64(c, w)) {
                 // Truncating division by a positive constant is monotone.
                 Some(c) if c >= 1 => {
@@ -746,6 +776,16 @@ impl Terms {
                 let k = self.konst(w, c.wrapping_neg() & mask(w));
                 let q = self.sdiv(a, k);
                 return self.neg(q);
+            }
+            // Narrow to the bits the dividend and the (positive) divisor need as signed numbers.
+            let (lo, hi) = self.srange(a, 0);
+            let need = |v: i64| 65 - (if v < 0 { !v } else { v }).leading_zeros();
+            let n = need(lo).max(need(hi)).max(need(c as i64)) as u8;
+            if n < w && !matches!(self.node(a), Node::SExt(_)) {
+                let low = self.extract(a, 0, n);
+                let k = self.konst(n, c);
+                let q = self.sdiv(low, k);
+                return self.sext(q, w);
             }
             // Narrow: sext(y) / c == sext(y / c) when c fits and is not -1 (no overflow case).
             if let Node::SExt(y) = *self.node(a) {
@@ -1424,6 +1464,13 @@ impl Terms {
                 let (x, y) = (self.extract(x, 0, w), self.extract(y, 0, w));
                 self.mul(x, y)
             }
+            // Bits below the top of a product depend only on the operands truncated there.
+            Node::Mul(x, y) if lo as u32 + (w as u32) < wa as u32 => {
+                let n = lo + w;
+                let (x, y) = (self.extract(x, 0, n), self.extract(y, 0, n));
+                let p = self.mul(x, y);
+                self.extract(p, lo, w)
+            }
             _ => self.intern(Node::Extract(a, lo), w),
         }
     }
@@ -1777,6 +1824,16 @@ impl Terms {
         }
         let smax = mask(w) >> 1;
         let smin = smax + 1;
+        // Decided by the ranges of the operands.
+        if self.as_const(a).is_none() || self.as_const(b).is_none() {
+            let ((al, ah), (bl, bh)) = (self.srange(a, 0), self.srange(b, 0));
+            if ah < bl {
+                return self.tru();
+            }
+            if al >= bh {
+                return self.fals();
+            }
+        }
         match (self.as_const(a), self.as_const(b)) {
             (Some(x), Some(y)) => return self.boolean(sext64(x, w) < sext64(y, w)),
             (_, Some(y)) if y == smin => return self.fals(),

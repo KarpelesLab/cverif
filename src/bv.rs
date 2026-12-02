@@ -695,7 +695,27 @@ impl Prover {
             }
             Node::Mul(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
-                self.mul(&a, &b)
+                let p = self.mul(&a, &b);
+                // The range of a product of bounded operands is a theorem the multiplier
+                // circuit yields only after a long search: state it.
+                let w = p.len() as u8;
+                let (lo, hi) = tm.srange(t, 0);
+                if w < 64 && w > 1 && (lo > -(1i64 << (w - 1)) || hi < (1i64 << (w - 1)) - 1) {
+                    // Signed order is unsigned order with the sign bit flipped.
+                    let flip = |v: &[Lit]| {
+                        let mut v = v.to_vec();
+                        let top = v.len() - 1;
+                        v[top] = !v[top];
+                        v
+                    };
+                    let konst = |s: &Self, v: i64| -> Vec<Lit> { (0..w).map(|i| s.konst((v >> i) & 1 == 1)).collect() };
+                    let (pf, lf, hf) = (flip(&p), flip(&konst(self, lo)), flip(&konst(self, hi)));
+                    let below = self.ult(&pf, &lf);
+                    let above = self.ult(&hf, &pf);
+                    self.sat.add_clause(&[!below]);
+                    self.sat.add_clause(&[!above]);
+                }
+                p
             }
             Node::UDiv(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));

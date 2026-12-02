@@ -275,6 +275,11 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
             ctx.tm.show(c),
             ctx.tm.show(b)
         );
+        for (n, l) in [("pc", ctx.pc.clone()), ("ub", ctx.ub.clone())] {
+            for t in l {
+                eprintln!("  {n}: {}", ctx.tm.show(t));
+            }
+        }
     }
     match ctx.check(e) {
         Ok(()) => Ok(()),
