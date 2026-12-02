@@ -1582,6 +1582,9 @@ struct FuncOutcome {
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let none = std::sync::Arc::new(vec![false; prog.funcs.len()]);
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!("verifying {}", prog.funcs[fid as usize].name);
+    }
     if !opts.modular || env.callable.is_empty() {
         return verify_attempt(prog, image, env, fid, opts, (none, false)).0;
     }

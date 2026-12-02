@@ -2217,7 +2217,7 @@ impl<'a> CExec<'a> {
                     let mut known = None;
                     for (id, _) in env.callable.iter().enumerate().filter(|&(id, &c)| c && !self.opaque[id]) {
                         let Some(addr) = env.func_addr[id] else { continue };
-                        if p.funcs[id].ty.params.len() != args.len() {
+                        if ft.is_none_or(|ft| !Self::compatible(ft, &p.funcs[id].ty)) {
                             continue;
                         }
                         let k = ctx.tm.konst(32, (addr | 1) as u64);
@@ -2834,6 +2834,8 @@ impl<'a> CExec<'a> {
             self.mem.private.remove(&base);
             self.objs.remove(&base);
             self.va_areas.remove(&base);
+            self.escaped.retain(|&e| e != base);
+            self.mem.exposed.retain(|e| e.base != base);
         }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
