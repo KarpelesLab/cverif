@@ -598,6 +598,14 @@ impl Ctx {
                     if self.implied(dis) {
                         continue;
                     }
+                    // Two accesses of the same size, both aligned to it, are to the same
+                    // bytes or to disjoint ones: no need to assemble the value from pieces.
+                    if e.size == size && size > 1 && self.aligned(addr, size) && self.aligned(e.addr, size) {
+                        let same = self.tm.eq(addr, e.addr);
+                        let val = e.val;
+                        let rest = self.read_log(log, i, addr, size, init);
+                        return self.tm.ite(same, val, rest);
+                    }
                     slow_at = Some(i);
                     break;
                 }
@@ -640,6 +648,18 @@ impl Ctx {
         }
         let rest = self.read_log(log, i, addr, 1, init);
         self.tm.ite(inside, sel, rest)
+    }
+
+    /// Is the address known to be a multiple of `size` (a power of two) on this path?
+    fn aligned(&mut self, addr: T, size: u8) -> bool {
+        if !size.is_power_of_two() {
+            return false;
+        }
+        let bits = size.trailing_zeros() as u8;
+        let low = self.tm.extract(addr, 0, bits);
+        let zero = self.tm.konst(bits, 0);
+        let ok = self.tm.eq(low, zero);
+        self.tm.is_true(ok) || self.pc.contains(&ok) || self.ub.contains(&ok) || self.implied(ok)
     }
 
     fn disjoint(&mut self, addr: T, size: u8, e: &Write) -> T {
