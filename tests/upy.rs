@@ -643,9 +643,9 @@ fn micropython_minimal() {
 
 /// The floor `micropython_minimal` holds (gcc 16, `-Os`, Cortex-M4, work limit 30000),
 /// a little below what was measured so that compiler versions do not matter.
-const MICROPYTHON_PROVED: usize = 505;
-const MICROPYTHON_BINARY: f64 = 0.55;
-const MICROPYTHON_SOURCE: f64 = 0.15;
+const MICROPYTHON_PROVED: usize = 520;
+const MICROPYTHON_BINARY: f64 = 0.57;
+const MICROPYTHON_SOURCE: f64 = 0.155;
 
 /// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
 /// distributions build their compilers that way), which is then part of how the firmware

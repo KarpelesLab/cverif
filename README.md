@@ -488,10 +488,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
 |---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 519 | 116 | 5 | 0 | 58.5% | 69 s at 4 jobs |
-| GCC `-O2` | 598 | 406 | 186 | 6 | 0 | 57.9% | 98 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 535 | 99 | 6 | 0 | 59.8% | 58 s at 4 jobs |
+| GCC `-O2` | 598 | 434 | 158 | 6 | 0 | 59.4% | 89 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 531 | 175 | 10 | 5 | 65.2% | 120 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 541 | 162 | 10 | 8 | 66.3% | 103 s at 4 jobs |
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
@@ -502,7 +502,7 @@ into a local, see the limits) and two classes left under clang:
   example `items[len++] = x`, where the element and the counter could be the
   same memory as far as C is concerned: C lets a store give allocated memory
   a new type). `--typed-memory` assumes what clang assumes, that memory is
-  never reused with another type, and four of the five reports go away.
+  never reused with another type, and seven of the eight reports go away.
   It is off by default because the C standard does not grant it.  The same
   goes for structures: by default only a store *followed* by a load through
   an unrelated structure type is assumed not to hit the same memory (what GCC
