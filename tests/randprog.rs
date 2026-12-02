@@ -583,6 +583,7 @@ fn corpus_regressions() {
         ("bitfield_alias.c", &[], &[]),
         ("static_range.c", &[], &[]),
         ("static_shift.c", &[], &[]),
+        ("dead_initialiser.c", &[], &["f4"]),
         ("local_holder.c", &[], &["bump", "peek"]),
         ("folded_const.c", &[], &[]),
         ("shrunk_static.c", &[], &["set_mode", "get_mode"]),

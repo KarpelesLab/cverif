@@ -352,13 +352,142 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
     globals_used(prog, true)
 }
 
+/// The globals whose value the program can read: those with external linkage, those a function
+/// that can run names (or the template of an `asm` in it), and those whose address the
+/// initialiser of a global the program reads from holds.  A function can run if it has external
+/// linkage, if the binary has it (`present`), or if a function that can run or such an
+/// initialiser refers to it; a static function the compiler removed and nothing refers to never
+/// runs.  A static pointer that the program only reads to access memory through it (`*p`,
+/// `p[i]`, `p->m`, never `&p` nor `&*p`) is read from, but its value goes nowhere: it is not
+/// in the result, while the objects its initialiser points to are.
+fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
+    /// `e`, under an `&` when `addr`: the globals read (`full`), the static globals only
+    /// dereferenced (`deref`), the functions referred to.
+    fn walk(p: &Program, e: &Expr, addr: bool, full: &mut Vec<u32>, deref: &mut Vec<u32>, fs: &mut Vec<u32>) {
+        match &e.kind {
+            EK::Global(g) => full.push(*g),
+            EK::Func(f) => fs.push(*f),
+            EK::Asm(a) => {
+                let words: HashSet<&str> = a
+                    .template
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+                    .flat_map(|w| [w, w.split('.').next().unwrap_or(w)])
+                    .collect();
+                full.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
+                fs.extend((0..p.funcs.len() as u32).filter(|&f| words.contains(&*p.funcs[f as usize].name)));
+            }
+            EK::Deref(ptr) if !addr => {
+                let mut q: &Expr = ptr;
+                loop {
+                    match &q.kind {
+                        EK::Cast(x) => q = x,
+                        EK::PtrAdd(x, i, _) => {
+                            walk(p, i, addr, full, deref, fs);
+                            q = x;
+                        }
+                        _ => break,
+                    }
+                }
+                if let EK::Load(l) = &q.kind
+                    && let EK::Global(g) = l.kind
+                    && p.globals[g as usize].is_static
+                {
+                    deref.push(g);
+                    return;
+                }
+                walk(p, ptr, addr, full, deref, fs);
+                return;
+            }
+            EK::Addr(x) => {
+                walk(p, x, true, full, deref, fs);
+                return;
+            }
+            _ => {}
+        }
+        for x in subexprs(e) {
+            walk(p, x, addr, full, deref, fs);
+        }
+    }
+    enum Item {
+        Func(u32),
+        Global(u32),
+    }
+    let mut work: Vec<Item> = Vec::new();
+    let mut funcs: HashSet<u32> = HashSet::new();
+    // Globals read from (their initialiser's targets are read from too), and of these, those
+    // whose value is read.
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut globals: HashSet<u32> = HashSet::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if !f.is_static || present.get(i).copied().unwrap_or(true) {
+            funcs.insert(i as u32);
+            work.push(Item::Func(i as u32));
+        }
+    }
+    for (i, g) in prog.globals.iter().enumerate() {
+        if !g.is_static {
+            used.insert(i as u32);
+            globals.insert(i as u32);
+            work.push(Item::Global(i as u32));
+        }
+    }
+    while let Some(item) = work.pop() {
+        let (mut full, mut deref, mut fs) = (Vec::new(), Vec::new(), Vec::new());
+        match item {
+            Item::Func(f) => {
+                let Some(body) = &prog.funcs[f as usize].body else {
+                    continue;
+                };
+                let mut w = |e: &Expr| walk(prog, e, false, &mut full, &mut deref, &mut fs);
+                for b in &body.blocks {
+                    for op in &b.ops {
+                        match &op.kind {
+                            OpKind::Eval(e) => w(e),
+                            OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| w(x)),
+                        }
+                    }
+                    if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
+                        w(e);
+                    }
+                }
+            }
+            Item::Global(g) => {
+                for (_, sym, _) in prog.globals[g as usize].init.iter().flat_map(|i| &i.relocs) {
+                    match sym {
+                        SymRef::Global(i) => full.push(*i),
+                        SymRef::Func(i) => fs.push(*i),
+                        SymRef::Str(_) => {}
+                    }
+                }
+            }
+        }
+        for g in full {
+            globals.insert(g);
+            if used.insert(g) {
+                work.push(Item::Global(g));
+            }
+        }
+        for g in deref {
+            if used.insert(g) {
+                work.push(Item::Global(g));
+            }
+        }
+        for f in fs {
+            if funcs.insert(f) {
+                work.push(Item::Func(f));
+            }
+        }
+    }
+    globals
+}
+
 /// Where the addresses of globals go.  Returns the globals whose address escapes (may reach a
 /// pointer of unknown origin: stored in memory, passed to a function, returned, in an
 /// initialiser...), and the local pointers that hold the address of others: a local assigned
 /// `&g` (or `&g.m`, `&g[i]`) and used only to access memory through it or to be assigned again
 /// keeps the address to itself.  Holders are keyed by (function, local).
 #[allow(clippy::type_complexity)]
-fn escapes(prog: &Program) -> (HashSet<u32>, HashMap<(u32, u32), Vec<u32>>) {
+fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32), Vec<u32>>) {
     /// The global whose address `e` is (through casts and pointer arithmetic), if any.
     fn addr_global(e: &Expr) -> Option<u32> {
         let mut q = e;
@@ -500,12 +629,12 @@ fn escapes(prog: &Program) -> (HashSet<u32>, HashMap<(u32, u32), Vec<u32>>) {
     let mut out = HashSet::new();
     let mut cand: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
     let mut dirty = HashSet::new();
-    for g in &prog.globals {
-        if let Some(init) = &g.init {
-            for (_, sym, _) in &init.relocs {
-                if let SymRef::Global(i) = sym {
-                    out.insert(*i);
-                }
+    // An address in the initialiser of an object that can be read escapes; the addresses in an
+    // object nothing reads go nowhere.
+    for g in readable_globals(prog, present) {
+        for (_, sym, _) in prog.globals[g as usize].init.iter().flat_map(|i| &i.relocs) {
+            if let SymRef::Global(i) = sym {
+                out.insert(*i);
             }
         }
     }
@@ -1059,7 +1188,8 @@ impl<'a> CEnv<'a> {
         // initial value and one other constant to a flag): its bytes cannot be compared.
         // For a one-byte object the flag has the object's size; it shows by its initial value
         // (the flag starts clear) or by the stores (one constant, which the flag cannot hold).
-        let (escaping, holders) = escapes(prog);
+        let present: Vec<bool> = func_addr.iter().map(Option::is_some).collect();
+        let (escaping, holders) = escapes(prog, &present);
         let flag_stores = single_constant_stores(prog);
         for (i, g) in prog.globals.iter().enumerate() {
             let Some(a) = global_addr[i] else { continue };
