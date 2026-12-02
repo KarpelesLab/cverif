@@ -1,0 +1,711 @@
+//! Constant-time verification (`src/ct.rs`): the corpus `tests/corpus/ct.c` built with GCC
+//! and clang for the Cortex-M0, M3 and M4 at every optimisation level.
+//!
+//! * `ct_*` functions are constant-time idioms: PROVED and constant time, except in the builds
+//!   listed by `compiler_leaks`, where the compiler turned them into code that branches on a
+//!   secret.  `cand_*` functions are idioms that are constant time in C and known candidates
+//!   for such leaks: the same list says exactly where they leak.  The list is the finding.
+//! * `leak_*` functions are not constant time: CT-VIOLATION in every build (the 64-bit product
+//!   only where UMULL is variable-time).
+//!
+//! The tests skip a compiler that is not installed or cannot build for the target.  GCC needs
+//! a `CPATH` with the corpus include directory when it has no C library of its own.
+
+use cverif::image::Image;
+use cverif::verify::{FuncReport, Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+struct Cc {
+    name: &'static str,
+    bin: &'static str,
+    target: &'static [&'static str],
+    levels: &'static [&'static str],
+}
+
+const GCC: Cc = Cc {
+    name: "gcc",
+    bin: "arm-none-eabi-gcc",
+    target: &[],
+    levels: &["-O0", "-O1", "-O2", "-O3", "-Os"],
+};
+
+const CLANG: Cc = Cc {
+    name: "clang",
+    bin: "clang",
+    target: &["--target=arm-none-eabi"],
+    levels: &["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"],
+};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn corpus() -> PathBuf {
+    root().join("tests/corpus/ct.c")
+}
+
+fn include() -> PathBuf {
+    root().join("include")
+}
+
+impl Cc {
+    /// Build `src` to an object: with debug information (for the source lines of violations)
+    /// and with every warning an error (the annotations must cost nothing to a compiler).
+    fn try_compile(&self, src: &Path, cpu: &str, level: &str) -> Result<PathBuf, String> {
+        static SERIAL: AtomicU32 = AtomicU32::new(0);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let obj = dir.join(format!("{stem}-{}-{cpu}{level}.o", self.name));
+        let part = dir.join(format!(
+            "{stem}-{}-{cpu}{level}.{}.{}.part",
+            self.name,
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (core, hard) = match cpu.strip_suffix("+hard") {
+            Some(core) => (core, true),
+            None => (cpu, false),
+        };
+        let float: &[&str] = match (hard, core) {
+            (false, _) => &["-mfloat-abi=soft"],
+            (true, "cortex-m7") => &["-mfloat-abi=hard", "-mfpu=fpv5-d16"],
+            (true, _) => &["-mfloat-abi=hard", "-mfpu=fpv4-sp-d16"],
+        };
+        let out = Command::new(self.bin)
+            .args(self.target)
+            .args(["-mthumb", &format!("-mcpu={core}"), level, "-g", "-ffreestanding"])
+            .args(float)
+            .args(["-Wall", "-Wextra", "-Werror", "-c"])
+            .arg("-I")
+            .arg(include())
+            .arg(src)
+            .arg("-o")
+            .arg(&part)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&part);
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        std::fs::rename(&part, &obj).map_err(|e| e.to_string())?;
+        Ok(obj)
+    }
+
+    fn compile(&self, cpu: &str, level: &str) -> PathBuf {
+        self.try_compile(&corpus(), cpu, level)
+            .unwrap_or_else(|e| panic!("{} {cpu} {level} failed: {e}", self.bin))
+    }
+
+    fn available(&self) -> bool {
+        match self.try_compile(&corpus(), "cortex-m3", "-Os") {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!(
+                    "skipping {}: {}",
+                    self.name,
+                    e.lines().next().unwrap_or("not installed")
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Verify the object built for `cpu`, as `--cpu` names the core (GCC records only the
+/// architecture, which does not tell a Cortex-M4 from an M7).
+fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report {
+    let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
+    image.profile = image.profile.declared(Some(core), None).expect("a known core");
+    let undefines: Vec<String> = undefine.iter().map(|s| s.to_string()).collect();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let mut copts = cverif::c::Options::for_image(&image);
+            copts.include_dirs.push(include());
+            copts.undefines = undefines;
+            let prog = cverif::c::parse_files(&[corpus()], &copts).expect("parse C");
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn options() -> Options {
+    Options {
+        jobs: 2,
+        work_limit: 200_000,
+        time_limit: Duration::from_secs(600),
+        ..Default::default()
+    }
+}
+
+fn check(obj: &Path, cpu: &str) -> Report {
+    check_with(obj, cpu, &[], options())
+}
+
+/// Build the corpus for `cpu` at `level` and verify it.
+fn build(cc: Cc, cpu: &str, level: &str) -> Report {
+    check(&cc.compile(cpu, level), cpu)
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a FuncReport {
+    r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} was not verified"))
+}
+
+fn claim(f: &FuncReport) -> &str {
+    f.constant_time.as_ref().map_or("none", |c| c.claim)
+}
+
+/// Where the compilers turn constant-time C into machine code that is not: (compiler, core,
+/// optimisation levels, functions).  Found with GCC 16.2 and Apple clang 21; each is a branch
+/// on a secret, or (clang, 64-bit comparison) a load from a stack address chosen by a secret.
+const COMPILER_LEAKS: &[(&str, &str, &[&str], &[&str])] = &[
+    // The conditional operator is a branch at -O0 everywhere (not constant-time C anyway).
+    ("gcc", "cortex-m3", &["-O0"], &["cand_ternary"]),
+    ("gcc", "cortex-m4", &["-O0"], &["cand_ternary"]),
+    ("clang", "cortex-m3", &["-O0"], &["cand_ternary"]),
+    ("clang", "cortex-m4", &["-O0"], &["cand_ternary"]),
+    ("gcc", "cortex-m7", &["-O0"], &["cand_ternary"]),
+    ("clang", "cortex-m7", &["-O0"], &["cand_ternary"]),
+    // A mask from a 64-bit comparison selects between stack arguments: GCC branches, clang
+    // computes the address of the one to load with IT instructions.
+    ("gcc", "cortex-m3", &["-O2", "-O3", "-Os"], &["cand_mask_lt64"]),
+    ("gcc", "cortex-m4", &["-O2", "-O3", "-Os"], &["cand_mask_lt64"]),
+    ("gcc", "cortex-m7", &["-O1", "-O2", "-O3", "-Os"], &["cand_mask_lt64"]),
+    (
+        "clang",
+        "cortex-m7",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &["cand_mask_lt64"],
+    ),
+    (
+        "clang",
+        "cortex-m3",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &["cand_mask_lt64"],
+    ),
+    (
+        "clang",
+        "cortex-m4",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &["cand_mask_lt64"],
+    ),
+    // Absolute value with a sign mask: a conditional return (`it pl; bxpl lr`) or a branch.
+    ("clang", "cortex-m3", &["-Os", "-Oz"], &["cand_abs"]),
+    ("clang", "cortex-m4", &["-Os", "-Oz"], &["cand_abs"]),
+    ("clang", "cortex-m7", &["-Os", "-Oz"], &["cand_abs"]),
+    // ARMv6-M has no IT blocks: masks made from comparisons become branches.
+    (
+        "gcc",
+        "cortex-m0",
+        &["-O0"],
+        &["cand_ternary", "cand_max_s", "cand_mask_lt64"],
+    ),
+    (
+        "gcc",
+        "cortex-m0",
+        &["-O1", "-O2", "-Os"],
+        &[
+            "cand_mask_lt",
+            "cand_mask_lt64",
+            "cand_select_nz",
+            "cand_ternary",
+            "cand_min_lt",
+            "cand_lookup_eq",
+            "cand_max_s",
+        ],
+    ),
+    (
+        "gcc",
+        "cortex-m0",
+        &["-O3"],
+        &[
+            "cand_mask_lt",
+            "cand_mask_lt64",
+            "cand_select_nz",
+            "cand_ternary",
+            "cand_min_lt",
+            "cand_max_s",
+        ],
+    ),
+    (
+        "clang",
+        "cortex-m0",
+        &["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &[
+            "cand_mask_lt",
+            "cand_mask_lt64",
+            "cand_select_nz",
+            "cand_ternary",
+            "cand_min_lt",
+            "cand_eq_mask",
+            "cand_lookup_eq",
+            "cand_max_s",
+        ],
+    ),
+    // clang recognises the branch-free minimum and maximum, the masked table scan, and the
+    // masked select of `ct_select` once inlined, and branches.
+    (
+        "clang",
+        "cortex-m0",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &["ct_lookup", "ct_min", "ct_max", "ct_calls_ct"],
+    ),
+    // ... and turns the accumulated boolean into an early exit.
+    ("clang", "cortex-m0", &["-O1", "-Os", "-Oz"], &["cand_bool_acc"]),
+];
+
+/// Builds in which the equivalence proof of a function runs out of budget, so that the claim is
+/// bounded: GCC -O3 versions the swap loop on whether the two arrays overlap.
+const EQUIVALENCE_BOUNDED: &[(&str, &[&str], &str)] = &[("gcc", &["-O3"], "ct_cswap8")];
+
+/// The entries of a core apply to its hard-float builds too (`cortex-m4+hard`).
+fn compiler_leaks(cc: &str, cpu: &str, level: &str) -> Vec<&'static str> {
+    let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
+    COMPILER_LEAKS
+        .iter()
+        .filter(|l| l.0 == cc && l.1 == core && l.2.contains(&level))
+        .flat_map(|l| l.3.iter().copied())
+        .collect()
+}
+
+/// Every function of the corpus where it belongs.
+fn expect(cc: &str, cpu: &str, level: &str, r: &Report) -> Vec<String> {
+    let leaks = compiler_leaks(cc, cpu, level);
+    let mut bad = Vec::new();
+    for f in &r.funcs {
+        let n = f.name.as_str();
+        let is_violation = matches!(f.status, Status::CtViolation(_));
+        let ct_proved = f.status == Status::Proved && claim(f) == "proved";
+        let bounded = matches!(f.status, Status::Bounded(_)) && claim(f) == "bounded";
+        let ok = if leaks.contains(&n) {
+            is_violation
+        } else if EQUIVALENCE_BOUNDED
+            .iter()
+            .any(|e| e.0 == cc && e.1.contains(&level) && e.2 == n)
+        {
+            ct_proved || bounded
+        } else if n == "ct_memcmp" {
+            // A loop over a public length: proved by induction or explored to a bound.
+            (f.status == Status::Proved && claim(f) == "proved")
+                || (matches!(f.status, Status::Bounded(_)) && claim(f) == "bounded")
+        } else if n == "leak_mul64" && cpu.starts_with("cortex-m4") {
+            // UMULL takes one cycle on the M4: the product is constant time there.
+            ct_proved
+        } else if n.starts_with("fp_") {
+            // Fixed-latency FPU instructions on the M4 only; soft float calls variable-time
+            // library routines, and nothing documents the M7's FPU timing as fixed.
+            if cpu == "cortex-m4+hard" {
+                ct_proved
+            } else {
+                is_violation
+            }
+        } else if n == "leak_delay" {
+            // Never a constant-time claim; found by exploration or bounded by the induction.
+            is_violation || (matches!(f.status, Status::Bounded(_)) && claim(f) == "bounded")
+        } else if n.starts_with("leak_") {
+            is_violation
+        } else if n.starts_with("ct_") || n.starts_with("cand_") {
+            ct_proved
+        } else {
+            f.status == Status::Proved && f.constant_time.is_none()
+        };
+        if !ok {
+            bad.push(format!(
+                "  {cc} {cpu} {level}: {} {n} [{}]: {}",
+                f.status.label(),
+                claim(f),
+                f.status.detail()
+            ));
+        }
+        // A violation names the source line of the instruction (the objects have debug information).
+        if is_violation
+            && f.constant_time
+                .as_ref()
+                .is_some_and(|c| c.violation.is_some() && c.source.is_none())
+        {
+            bad.push(format!("  {cc} {cpu} {level}: {n}: violation without a source line"));
+        }
+    }
+    for want in [
+        "ct_memcmp16",
+        "ct_lookup",
+        "leak_sbox",
+        "cand_abs",
+        "leak_delay",
+        "plain_mix",
+        "fp_scale",
+        "ct_calls_ct_ni",
+    ] {
+        if !r.funcs.iter().any(|f| f.name == want) {
+            bad.push(format!("  {cc} {cpu} {level}: {want} was not verified"));
+        }
+    }
+    bad
+}
+
+fn matrix(cc: Cc, cpu: &str) {
+    if !cc.available() {
+        return;
+    }
+    let mut bad = Vec::new();
+    for level in cc.levels {
+        let r = build(cc, cpu, level);
+        let v = r
+            .funcs
+            .iter()
+            .filter(|f| matches!(f.status, Status::CtViolation(_)))
+            .count();
+        eprintln!(
+            "ct.c {} {cpu} {level}: {} functions, {v} not constant time",
+            cc.name,
+            r.funcs.len()
+        );
+        bad.extend(expect(cc.name, cpu, level, &r));
+    }
+    assert!(bad.is_empty(), "unexpected constant-time results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn gcc_cortex_m0() {
+    matrix(GCC, "cortex-m0");
+}
+
+#[test]
+fn gcc_cortex_m3() {
+    matrix(GCC, "cortex-m3");
+}
+
+#[test]
+fn gcc_cortex_m4() {
+    matrix(GCC, "cortex-m4");
+}
+
+#[test]
+fn clang_cortex_m0() {
+    matrix(CLANG, "cortex-m0");
+}
+
+#[test]
+fn clang_cortex_m3() {
+    matrix(CLANG, "cortex-m3");
+}
+
+#[test]
+fn clang_cortex_m4() {
+    matrix(CLANG, "cortex-m4");
+}
+
+#[test]
+fn gcc_cortex_m4_hard_float() {
+    matrix(GCC, "cortex-m4+hard");
+}
+
+#[test]
+fn clang_cortex_m4_hard_float() {
+    matrix(CLANG, "cortex-m4+hard");
+}
+
+#[test]
+fn gcc_cortex_m7_hard_float() {
+    matrix(GCC, "cortex-m7+hard");
+}
+
+#[test]
+fn clang_cortex_m7_hard_float() {
+    matrix(CLANG, "cortex-m7+hard");
+}
+
+/// Calls compared as calls: a constant-time caller of a constant-time callee verified on its
+/// own rests on the callee; secrets given to a callee marked constant time that is not, or to
+/// one that is not marked, make the caller a violation.
+#[test]
+fn modular_calls() {
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for level in ["-O1", "-O2", "-Os"] {
+            let r = build(cc, "cortex-m3", level);
+            let ok = func(&r, "ct_calls_ct_ni");
+            let ct = ok.constant_time.as_ref().expect("marked");
+            assert_eq!(ct.claim, "proved", "{} {level}: {}", cc.name, ok.status.detail());
+            assert!(
+                ct.rests_on.iter().any(|c| c.0 == "ct_mix_ni" && c.1 == "proved"),
+                "{} {level}: {:?}",
+                cc.name,
+                ct.rests_on
+            );
+            let bad = func(&r, "leak_calls_leaky");
+            assert!(
+                matches!(&bad.status, Status::CtViolation(d) if d.contains("leak_sbox_ni")),
+                "{} {level}: {}",
+                cc.name,
+                bad.status.detail()
+            );
+            let plain = func(&r, "leak_calls_plain");
+            assert!(
+                matches!(&plain.status, Status::CtViolation(d) if d.contains("plain_helper")),
+                "{} {level}: {}",
+                cc.name,
+                plain.status.detail()
+            );
+        }
+    }
+}
+
+/// The line of the corpus that contains `text`.
+fn line_of(text: &str) -> u32 {
+    let src = std::fs::read_to_string(corpus()).unwrap();
+    src.lines().position(|l| l.contains(text)).expect("text in the corpus") as u32 + 1
+}
+
+/// What the reports say: the instruction, the timing on the core, the witness, the line.
+#[test]
+fn reasons_and_witnesses() {
+    if GCC.available() {
+        let r = build(GCC, "cortex-m3", "-O2");
+        let d = |n: &str| func(&r, n).status.detail().to_string();
+        assert!(
+            d("leak_mod").contains("udiv") && d("leak_mod").contains("Cortex-M3"),
+            "{}",
+            d("leak_mod")
+        );
+        assert!(d("leak_mul64").contains("umull") && d("leak_mul64").contains("finish early"));
+        assert!(
+            d("leak_memcmp").contains("a[0]") && d("leak_memcmp").contains("b[0]"),
+            "{}",
+            d("leak_memcmp")
+        );
+        assert!(
+            d("leak_sbox").contains("address of a 1-byte load"),
+            "{}",
+            d("leak_sbox")
+        );
+        assert!(d("leak_call").contains("argument 1 of the call to ext_consume"));
+        assert!(
+            d("leak_calls_plain").contains("plain_helper"),
+            "{}",
+            d("leak_calls_plain")
+        );
+        assert!(d("leak_key_index").contains("device_key[3]"), "{}", d("leak_key_index"));
+        let sbox = func(&r, "leak_sbox").constant_time.clone().unwrap();
+        let v = sbox.violation.expect("a violation");
+        // (GCC places the load on the line of the closing brace.)
+        let line = sbox.source.map(|s| s.1).unwrap_or(0);
+        let want = line_of("return sbox[x & 0xff];");
+        assert!(line == want || line == want + 1, "line {line}, expected {want}");
+        assert!(v.witness.contains("with secret x = "), "{}", v.witness);
+        // A constant-time function given secrets for its secret parameters.
+        assert_eq!(claim(func(&r, "ct_calls_ct")), "proved");
+        // An object marked secret, read but not used in an address.
+        assert_eq!(claim(func(&r, "ct_key_diff")), "proved");
+        let m0 = build(GCC, "cortex-m0", "-Os");
+        let d = func(&m0, "leak_mod").status.detail().to_string();
+        assert!(d.contains("__aeabi_uidivmod"), "{d}");
+    }
+    if CLANG.available() {
+        let r = build(CLANG, "cortex-m3", "-O2");
+        let d = func(&r, "leak_condload").status.detail().to_string();
+        assert!(d.contains("in an IT block") && d.contains("ldr"), "{d}");
+        assert_eq!(claim(func(&r, "cand_mask_lt")), "proved");
+    }
+}
+
+/// Loops: a public trip count proved by induction keeps the constant-time claim for every
+/// iteration; a secret that reaches an address only in a later iteration never gets one.
+#[test]
+fn loops_by_induction() {
+    if !GCC.available() {
+        return;
+    }
+    let r = build(GCC, "cortex-m3", "-O2");
+    let f = func(&r, "ct_memcmp");
+    assert_eq!(f.status, Status::Proved);
+    let note = &f.constant_time.as_ref().unwrap().note;
+    assert!(note.contains("every loop iteration"), "{note}");
+    let r = build(GCC, "cortex-m0", "-Os");
+    let f = func(&r, "leak_delay");
+    assert!(
+        matches!(&f.status, Status::Bounded(d) if d.contains("constant time only for the loop iterations explored")),
+        "{}: {}",
+        f.status.label(),
+        f.status.detail()
+    );
+    assert_eq!(claim(f), "bounded");
+}
+
+/// The checks of constant time add obligations; they change nothing about equivalence.
+#[test]
+fn equivalence_unchanged() {
+    for (cc, cpu) in [(GCC, "cortex-m3"), (CLANG, "cortex-m0")] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.compile(cpu, "-Os");
+        let with = check(&obj, cpu);
+        let without = check_with(&obj, cpu, &["__CVERIF__"], options());
+        assert!(without.funcs.iter().all(|f| f.constant_time.is_none()));
+        for f in &without.funcs {
+            let g = func(&with, &f.name);
+            // The same verdict, except that a violation replaces it, and that a function whose
+            // selects on secrets are executed as such (not as two paths) may be proved where
+            // the exploration of both paths ran out of budget.  Never a mismatch of its own.
+            let same = match (&f.status, &g.status) {
+                (Status::Mismatch(_), s) | (s, Status::Mismatch(_)) => {
+                    matches!(s, Status::Mismatch(_))
+                }
+                // (or bounded: the equivalence proved by induction, constant time not).
+                (Status::Proved, s) => {
+                    matches!(s, Status::Proved | Status::CtViolation(_))
+                        || matches!(s, Status::Bounded(_)) && claim(g) == "bounded"
+                }
+                (_, Status::CtViolation(_)) => true,
+                (Status::Bounded(_), Status::Proved) => g.constant_time.is_some(),
+                (a, b) => a.label() == b.label(),
+            };
+            if f.constant_time.is_none() && g.constant_time.is_none() {
+                assert_eq!(f.status, g.status, "{}: an unmarked function", f.name);
+            }
+            assert!(
+                same,
+                "{} {cpu}: {} is {} without the marks, {} with",
+                cc.name,
+                f.name,
+                f.status.label(),
+                g.status.label()
+            );
+        }
+    }
+}
+
+/// The annotations of `include/cverif.h` reach the program: `CT` on a declaration or a
+/// definition, `SECRET` on parameters (any declaration) and on objects.
+#[test]
+fn annotations_parse() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("annotations.c");
+    std::fs::write(
+        &src,
+        "#include \"cverif.h\"\n\
+         SECRET unsigned char key[16];\n\
+         unsigned char nonce[16];\n\
+         CT int f(const unsigned char *SECRET a, int n);\n\
+         int f(const unsigned char *a, SECRET int n) { return a[0] + n; }\n\
+         int g(int x) CT;\n\
+         int g(int x) { return x; }\n\
+         int h(int x) { return x; }\n",
+    )
+    .unwrap();
+    let copts = cverif::c::Options {
+        include_dirs: vec![include()],
+        ..Default::default()
+    };
+    let p = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse");
+    let ct: Vec<&str> = p.constant_time.iter().map(|s| &**s).collect();
+    assert!(ct.contains(&"f") && ct.contains(&"g") && !ct.contains(&"h"), "{ct:?}");
+    let f: Vec<usize> = p.secret_params.get("f").unwrap().iter().copied().collect();
+    assert_eq!(f, vec![0, 1]);
+    assert!(p.secret_globals.iter().any(|g| &**g == "key"));
+    assert!(!p.secret_globals.iter().any(|g| &**g == "nonce"));
+    // Without __CVERIF__ the macros are empty: nothing is marked.
+    let copts = cverif::c::Options {
+        include_dirs: vec![include()],
+        undefines: vec!["__CVERIF__".into()],
+        ..Default::default()
+    };
+    let p = cverif::c::parse_files(&[src], &copts).expect("parse");
+    assert!(p.constant_time.is_empty() && p.secret_params.is_empty() && p.secret_globals.is_empty());
+}
+
+fn cli(obj: &Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .args(args)
+        .arg("-I")
+        .arg(include())
+        .arg(obj)
+        .arg(corpus())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn line_for<'a>(out: &'a str, name: &str) -> &'a str {
+    out.lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(name))
+        .unwrap_or_else(|| panic!("no line for {name} in\n{out}"))
+}
+
+/// The command-line forms, for code whose source cannot carry the annotations.
+#[test]
+fn command_line() {
+    if !GCC.available() {
+        return;
+    }
+    let obj = GCC.compile("cortex-m3", "-O2");
+    let json = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct").join("cli.json");
+    let (code, out) = cli(
+        &obj,
+        &[
+            "--constant-time",
+            "plain_lookup:k",
+            "--secret",
+            "session_nonce",
+            "--constant-time",
+            "plain_mix:*tbl",
+            "--only",
+            "plain_lookup",
+            "--only",
+            "plain_mix",
+            "--json",
+            json.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(line_for(&out, "plain_lookup").starts_with("CT-VIOLATION"), "{out}");
+    assert!(
+        line_for(&out, "plain_lookup").contains("address of a 4-byte load"),
+        "{out}"
+    );
+    assert!(
+        line_for(&out, "plain_mix").starts_with("PROVED") && line_for(&out, "plain_mix").contains("[constant time]")
+    );
+    assert!(out.contains("verdict:         CT-VIOLATION"), "{out}");
+    let j = std::fs::read_to_string(&json).unwrap();
+    assert!(j.contains("\"verdict\": \"ct-violation\""), "{j}");
+    assert!(j.contains("\"status\":\"ct-violation\""));
+    assert!(j.contains("\"constant_time\":{\"claim\":\"violation\""));
+    assert!(j.contains("\"witness\":"));
+    assert!(j.contains("\"constant_time\":{\"claim\":\"proved\",\"note\":\"constant time\""));
+    // Positions work as well as names; the timing model can be chosen.
+    let (code, out) = cli(&obj, &["--constant-time", "plain_mix:0", "--only", "plain_mix"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(line_for(&out, "plain_mix").contains("[constant time]"), "{out}");
+    let (code, out) = cli(&obj, &["--constant-time", "plain_lookup:1", "--only", "plain_lookup"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(line_for(&out, "plain_lookup").contains("with secret tbl = "), "{out}");
+    let (code, out) = cli(&obj, &["--cpu", "cortex-m4", "--only", "leak_mul64"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(line_for(&out, "leak_mul64").contains("[constant time]"), "{out}");
+    // Names that do not exist are errors.
+    let (code, _) = cli(&obj, &["--constant-time", "no_such_function"]);
+    assert_eq!(code, 2);
+    let (code, _) = cli(&obj, &["--constant-time", "plain_lookup:zz"]);
+    assert_eq!(code, 2);
+    let (code, _) = cli(&obj, &["--secret", "no_such_object"]);
+    assert_eq!(code, 2);
+}
