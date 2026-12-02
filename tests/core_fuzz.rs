@@ -2110,3 +2110,168 @@ fn signed_range_of_wide_sums() {
         }
     }
 }
+
+/// Products of bounded operands, the shapes whose ranges the normaliser and the bit-blaster
+/// rely on: comparisons decided by ranges, division of bounded products by reciprocals,
+/// truncated products, narrowed signed division.
+fn bounded_product_shape(r: &mut Rng, n: u8) -> E {
+    let w = 2 * n;
+    let ext = |r: &mut Rng, i: u8, to: u8| {
+        let narrow = r.below(3) == 0;
+        let s = if narrow {
+            Extract(bx(Sym(n, i)), 0, n - 1)
+        } else {
+            Sym(n, i)
+        };
+        Ext(r.below(2) == 0, bx(s), to)
+    };
+    let prod = |r: &mut Rng, to: u8| bin(B::Mul, ext(r, 0, to), ext(r, 1, to));
+    let konst = |r: &mut Rng, to: u8| match r.below(3) {
+        0 => edge(r, to),
+        1 => 1u64 << r.below(to as u64),
+        _ => (1u64 << r.below(to as u64)).wrapping_neg() & mk(to),
+    };
+    match r.below(8) {
+        // Signed and unsigned comparisons of a product, or a rounded and shifted one, with a constant.
+        0 => {
+            let p = prod(r, w);
+            let k = Const(w, konst(r, w));
+            let op = r.pick(&[B::Slt, B::Sle, B::Ult, B::Ule]);
+            if r.below(2) == 0 { bin(op, p, k) } else { bin(op, k, p) }
+        }
+        1 => {
+            let sh = 1 + r.below(n as u64 - 1) as u32;
+            let v = ShC(2, bx(AddConst(bx(prod(r, w)), 1 << (sh - 1))), sh);
+            bin(r.pick(&[B::Slt, B::Sle]), v, Const(w, konst(r, w)))
+        }
+        // Saturation of a scaled product, and its truncation.
+        2 => {
+            let sh = 1 + r.below(n as u64 - 1) as u32;
+            let v = ShC(2, bx(prod(r, w)), sh);
+            let hi = Const(w, mk(n) >> 1);
+            let sat = Ite(bx(bin(B::Slt, hi.clone(), v.clone())), bx(hi), bx(v));
+            if r.below(2) == 0 {
+                sat
+            } else {
+                sxt(Extract(bx(sat), 0, n), w)
+            }
+        }
+        // Bits in the middle of a product.
+        3 => {
+            let lo = r.below(w as u64 - 1) as u8;
+            let len = 1 + r.below((w - lo) as u64) as u8;
+            let p = if r.below(2) == 0 {
+                prod(r, w)
+            } else {
+                AddConst(bx(prod(r, w)), edge(r, w))
+            };
+            Extract(bx(p), lo, len)
+        }
+        // Division of a bounded product (plus a rounding constant) by a constant, both ways.
+        4 => {
+            let d = 2 + r.below(mk(n) - 1);
+            let p = bin(B::Mul, zx(Sym(n, 0), w), zx(Extract(bx(Sym(n, 1)), 0, n / 2), w));
+            let p = if r.below(2) == 0 { p } else { AddConst(bx(p), d / 2) };
+            bin(r.pick(&[B::UDiv, B::URem, B::SDiv]), p, Const(w, d))
+        }
+        // Signed division of sums of extended values.
+        5 => {
+            let s = add(
+                sxt(Sym(n, 0), w),
+                if r.below(2) == 0 {
+                    sxt(Sym(n, 1), w)
+                } else {
+                    zx(Sym(n, 1), w)
+                },
+            );
+            let d = match r.below(3) {
+                0 => 1u64 << r.below(n as u64),
+                1 => edge(r, w),
+                _ => 1 + r.below(mk(n)),
+            };
+            bin(r.pick(&[B::SDiv, B::SRem]), s, Const(w, d))
+        }
+        // Sums of products.
+        6 => {
+            let s = add(prod(r, w), prod(r, w));
+            bin(r.pick(&[B::Slt, B::Ult]), s, Const(w, konst(r, w)))
+        }
+        _ => {
+            let p = bin(B::Mul, prod(r, w), ext(r, 0, w));
+            bin(r.pick(&[B::Slt, B::Ult, B::Sle]), Const(w, konst(r, w)), p)
+        }
+    }
+}
+
+#[test]
+fn bounded_products() {
+    let mut r = Rng::new(seed(26));
+    for n in [3u8, 4, 4, 5] {
+        let all = all_pairs(n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for i in 0..iters(if n == 5 { 150 } else { 400 }) {
+            if i % 100 == 0 {
+                tm = Terms::new();
+                sy = Syms::new();
+            }
+            let e = bounded_product_shape(&mut r, n);
+            assert_sound(&e, &mut tm, &mut sy, &all, &format!("bounded product n={n}"));
+        }
+    }
+    let mut tm = Terms::new();
+    let mut sy = Syms::new();
+    for i in 0..iters(4000) {
+        if i % 300 == 0 {
+            tm = Terms::new();
+            sy = Syms::new();
+        }
+        let n = r.pick(&[8u8, 16, 16, 32]);
+        let e = bounded_product_shape(&mut r, n);
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 24), &format!("bounded product n={n}"));
+    }
+}
+
+/// The range the bit-blaster states for a product must hold for every input: with the
+/// operands pinned, the prover has to find exactly the value the reference gives, and for
+/// small widths validity must agree with enumeration.
+#[test]
+fn blaster_bounded_products() {
+    let mut r = Rng::new(seed(27));
+    for i in 0..iters(600) {
+        let n = r.pick(&[3u8, 4, 8, 16]);
+        let e = bounded_product_shape(&mut r, n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        let mut p = Prover::new();
+        let t = build(&e, &mut tm, &mut sy);
+        // Pinned inputs: the value is forced, and no other value is possible.
+        for j in 0..4 {
+            let env = REnv::new(i * 16 + j);
+            let (want, _) = reference(&[&e], &env, &tm, &sy);
+            let mut used = Vec::new();
+            used_syms(&e, &mut used);
+            let asm: Vec<T> = used
+                .into_iter()
+                .map(|(sw, si)| {
+                    let k = tm.konst(sw, env.sym(sw, si));
+                    tm.eq(sy[&(sw, si)], k)
+                })
+                .collect();
+            let k = tm.konst(e.width(), want[0]);
+            let goal = tm.eq(t, k);
+            let v = p.prove(&mut tm, &asm, goal);
+            assert!(
+                matches!(v, Verdict::Proved),
+                "pinned product not proved ({v:?})\n  expr: {e:?}"
+            );
+        }
+        // Unpinned at small widths: a boolean is valid exactly when it holds everywhere.
+        if n <= 4 && e.width() == 1 {
+            let valid = all_pairs(n).iter().all(|env| ev(&e, env) == 1);
+            let v = Prover::new().prove(&mut tm, &[], t);
+            assert_eq!(matches!(v, Verdict::Proved), valid, "validity of {e:?}: {v:?}");
+            assert!(!matches!(v, Verdict::Unknown), "undecided: {e:?}");
+        }
+    }
+}
