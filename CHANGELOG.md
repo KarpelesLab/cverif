@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/KarpelesLab/cverif/compare/v0.0.2...v0.0.3) - 2026-12-02
+
+### Other
+
+- MicroPython numbers after the merge
+- Merge master (VLAs, alloca, inline assembly, returns-twice) into wt-upy
+- Merge branch 'wt-vla'
+- Merge fixes: formatting, lint, MicroPython floors
+- Merge branch 'master' into wt-upy
+- trying cverif on MicroPython
+- Merge remote-tracking branch 'origin/master'
+- Merge master into wt-upy
+- Addresses within one local object compare by offset
+- walk the new expression kinds (alloca, assembly events)
+- Merge master into wt-vla
+- Report what each modular result rests on; mutant tests for calls compared as calls and for cross-unit type compatibility
+- Structural type compatibility across units, store-against-load aliasing, pointer arithmetic does not wrap, --typed-memory, --no-modular
+- 16-bit branch relocations at the end of a section
+- system instructions spelled as objdump does; unnamed special registers are not decoded
+- Devirtualise only through compatible types; variadic areas die with their activation
+- Follow callees the binary runs inline after guessing a pointer; a constant null pointer dereference is undefined; no-store ranges per segment
+- tests against the ELF truth, damaged tables and hidden code; README
+- Accesses below the stack pointer are refused; registers an assembly routine keeps; tests and README for VLAs and inline assembly
+- MicroPython regression tests, script and scoreboard; library entry points, overflow built-ins, inline definition rules
+- VLA and asm corpora with mutants; frame checks for a computed stack pointer
+- Variable-length arrays and alloca: objects of dynamic size on both sides
+- recover functions, data and names from images without a usable symbol table
+- Fortified printf builtins, printf length contract, directives in macro arguments, attribute statements, cross-unit struct initialisers
+- Compare calls to separately verified functions as events; witness for structural mismatches; fortified calls; declared-type aliasing for exposed locals
+- Inline assembly: system instructions as events, functions written in assembly, calls that may return twice
+- Front end: lenient per-file parsing, compiler predefines from the image, inline definitions, flexible array initialisers
+- Raw images with symbols only: bytes nothing accounts for count as unproved
+- Compare mode: stores above the entry stack pointer are compared (assumption caller-stack)
+
 ## [0.0.2](https://github.com/KarpelesLab/cverif/compare/v0.0.1...v0.0.2) - 2026-12-02
 
 ### Added
