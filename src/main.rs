@@ -28,7 +28,11 @@ OPTIONS:
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
-    --time-limit <SECS>    Time budget per function (default 60)
+    --time-limit <SECS>    Wall-clock safety net per function (default 300)
+    --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
+                           solver propagations: same result on any machine (default 500000)
+    --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
+    -j, --jobs <N>         Verify N functions in parallel (default: one per CPU)
     -v, --verbose          List unproved source lines and unmatched binary functions
     -h, --help             Show this help
     -V, --version          Show the version
@@ -101,6 +105,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--only" => a.opts.only.push(it.next().ok_or("--only needs a function name")?),
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
+            "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--timeout" => {
+                a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
+            }
+            "-j" | "--jobs" => a.opts.jobs = num(it.next(), "--jobs")? as usize,
             "--time-limit" => a.opts.time_limit = Duration::from_secs(num(it.next(), "--time-limit")?),
             "-I" => a
                 .copts
