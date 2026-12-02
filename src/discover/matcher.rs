@@ -216,7 +216,7 @@ const VECTORS: &[[u32; 4]] = &[
 pub fn recognise(image: &Image, funcs: &[Func]) -> Vec<(u32, &'static str, usize)> {
     let mut out = Vec::new();
     for f in funcs {
-        if f.provenance == Provenance::Speculative || f.size > 4096 || !f.notes.is_empty() {
+        if f.size > 4096 || !f.notes.is_empty() {
             continue;
         }
         // A helper computes on registers: no object, no peripheral.

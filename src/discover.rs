@@ -150,7 +150,7 @@ pub struct Finding {
     pub addr: u32,
     pub name: String,
     /// `missing`, `wrong-size`, `wrong-address`, `mid-instruction`, `data-covers-code`,
-    /// `function-covers-data`, `overlap`, `not-code`, `proof-fails`, `swapped`.
+    /// `overlap`, `not-code`, `proof-fails`, `swapped`.
     pub kind: &'static str,
     pub text: String,
 }
@@ -759,6 +759,9 @@ impl<'a> Scan<'a> {
                 break;
             }
             let t = t as u32;
+            if t >= table && t < at + size {
+                break; // points into the table itself: padding after the last entry
+            }
             if t > table {
                 min_target = min_target.min(t);
             }
@@ -869,6 +872,29 @@ impl<'a> Scan<'a> {
             pc += insn.len as u32;
         }
         None
+    }
+
+    /// Does `t` (not a known function) hold up as the start of one: well-formed code that
+    /// returns, or ends in a jump to a known function, and calls nothing unknown?
+    fn plausible(&mut self, t: u32, known: &BTreeSet<u32>) -> bool {
+        if t & 1 != 0 || !in_code_space(self.img, t) {
+            return false;
+        }
+        let had = self.entries.contains_key(&t);
+        if !had {
+            self.entries.insert(t, (String::new(), false));
+        }
+        let b = self.explore(t, true);
+        if !had {
+            self.entries.remove(&t);
+        }
+        b.bad.is_none()
+            && b.unresolved.is_empty()
+            && !b.insns.is_empty()
+            && (b.returns || !b.tails.is_empty())
+            && b.calls.iter().all(|(_, x)| known.contains(x))
+            // (Library routines jump into the middle of one another.)
+            && b.tails.iter().all(|(_, x)| known.range(..=*x).next_back().is_some_and(|k| x - k < 0x400))
     }
 
     fn add_entry(&mut self, addr: u32, why: String, certain: bool) -> bool {
@@ -1029,10 +1055,10 @@ pub fn code_score(img: &Image, start: u32, end: u32, known: &BTreeSet<u32>) -> (
             && b.tails
                 .iter()
                 .all(|(_, t)| known.contains(t) || (*t >= start && *t < end))
+            && b.pools.iter().all(|p| p.0 >= start && p.0 + p.1 <= end)
             && b.calls
                 .iter()
-                .all(|(_, t)| known.contains(t) || (*t >= start && *t < end))
-            && b.pools.iter().all(|p| p.0 >= start && p.0 + p.1 <= end);
+                .all(|(_, t)| known.contains(t) || (*t >= start && *t < end) || scan.plausible(*t, known));
         if ok {
             funcs += 1;
             returns += 1;
@@ -1511,15 +1537,35 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
     spec_scan.entries = scan.entries.clone();
     spec_scan.helpers = scan.helpers.clone();
     spec_scan.noreturn = scan.noreturn.clone();
-    let unknown: Vec<(u32, u32)> = d
+    let unknown: Vec<(u32, u32, f32)> = d
         .ranges
         .iter()
-        .filter(|r| matches!(r.kind, Kind::Unknown | Kind::DataRef) && r.score.is_some_and(|s| s >= 0.5))
-        .map(|r| (r.start, r.end))
+        .filter(|r| matches!(r.kind, Kind::Unknown | Kind::DataRef))
+        .map(|r| (r.start, r.end, r.score.unwrap_or(0.0)))
         .collect();
-    for (start, end) in unknown {
+    // A long range may hold code and data side by side: its parts are judged one by one.
+    const WINDOW: u32 = 128;
+    let mut windows: HashMap<u32, f32> = HashMap::new();
+    // Functions that only a guessed function calls: guesses as well.
+    let mut pending: Vec<u32> = Vec::new();
+    for (start, end, whole) in unknown {
         let mut pc = start.next_multiple_of(2);
         while pc + 2 <= end {
+            let local = if whole >= 0.5 {
+                whole
+            } else if end - start <= WINDOW {
+                0.0
+            } else {
+                let w = (pc - start) / WINDOW * WINDOW + start;
+                *windows
+                    .entry(w)
+                    .or_insert_with(|| code_score(img, w, (w + WINDOW).min(end), &known).0)
+            };
+            if local < 0.35 {
+                pc += 2;
+                continue;
+            }
+            let strict = local < 0.5;
             // Alignment padding is not the start of a function.
             if img
                 .read_const(pc, 2)
@@ -1536,17 +1582,23 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
             let ok = b.bad.is_none()
                 && b.returns
                 && b.unresolved.is_empty()
-                && b.insns.len() >= 2
+                && b.insns.len() >= if strict { 4 } else { 2 }
                 && last <= end
                 && b.calls
                     .iter()
                     .chain(&b.tails)
-                    .all(|(_, t)| known.contains(t) || (*t >= start && *t < end));
+                    .all(|(_, t)| known.contains(t) || (*t >= start && *t < end) || spec_scan.plausible(*t, &known));
             if !ok {
                 spec_scan.entries.remove(&pc);
                 pc += 2;
                 continue;
             }
+            pending.extend(
+                b.calls
+                    .iter()
+                    .map(|c| c.1)
+                    .filter(|t| !known.contains(t) && !(*t >= start && *t < end)),
+            );
             let pool_end = b
                 .pools
                 .iter()
@@ -1576,6 +1628,36 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
             });
             pc = fend.next_multiple_of(2).max(pc + 2);
         }
+    }
+    pending.sort_unstable();
+    pending.dedup();
+    for t in pending {
+        if d.funcs.iter().any(|f| f.addr <= t && t < f.addr + f.size.max(2)) {
+            continue;
+        }
+        spec_scan.entries.insert(
+            t,
+            ("called from unreached bytes that decode as a function".into(), false),
+        );
+        let b = spec_scan.explore(t, true);
+        let last = b.insns.iter().map(|(a, n)| a + *n as u32).max().unwrap_or(t);
+        if b.bad.is_some() || b.insns.is_empty() {
+            spec_scan.entries.remove(&t);
+            continue;
+        }
+        d.funcs.push(Func {
+            addr: t,
+            size: last - t,
+            name: format!("sub_{t:08x}"),
+            provenance: Provenance::Speculative,
+            why: "called from unreached bytes that decode as a function (a guess)".into(),
+            code: runs(b.insns.iter().map(|(a, n)| (*a, *a + *n as u32))),
+            pools: Vec::new(),
+            calls: b.calls.iter().map(|c| c.1).collect(),
+            noreturn: false,
+            notes: Vec::new(),
+            consts: Vec::new(),
+        });
     }
     d.funcs.sort_by_key(|f| f.addr);
 
@@ -2248,7 +2330,7 @@ impl Discovery {
         let count = |p: Provenance| self.funcs.iter().filter(|f| f.provenance == p).count();
         let _ = writeln!(
             o,
-            "  functions: {} given, {} corrected, {} discovered (certain: reached from an entry point), {} speculative (guesses)",
+            "  functions: {} given, {} corrected, {} discovered (reached from an entry point, or proved against the source), {} speculative (guesses)",
             count(Provenance::Given),
             count(Provenance::Corrected),
             count(Provenance::Discovered),
