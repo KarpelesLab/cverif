@@ -73,6 +73,9 @@ OPTIONS:
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
+    --certify              Check every UNSAT answer of the SAT solver with an independent proof
+                           checker (LRAT-style clausal proofs); a function whose proof fails to
+                           check is INCONCLUSIVE.  Also on when CVERIF_CERTIFY=1 is set
     -j, --jobs <N>         Verify N functions in parallel (default: one per CPU)
     -v, --verbose          List unproved source lines (with their text), unproved machine code
                            (disassembled) and unmatched binary functions
@@ -306,6 +309,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--no-modular" => a.opts.modular = false,
             "--typed-memory" => a.opts.typed_memory = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--certify" => a.opts.certify = true,
             "--timeout" => {
                 a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
             }
@@ -703,6 +707,16 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.data_checked,
         r.data_issues.len()
     );
+    if let Some(c) = &r.cert {
+        // Share of the functions' run time spent in the checker (proof logging itself is
+        // part of the solver's time).
+        let total: u128 = r.funcs.iter().map(|f| f.millis).sum();
+        println!(
+            "{} ({:.1}% of {total} ms verifying)",
+            c.summary(),
+            100.0 * c.time.as_secs_f64() / (total.max(1) as f64 / 1000.0)
+        );
+    }
     let flags = cverif::detect::detect(image);
     print!("{}", flags.render(explain_flags));
     println!(

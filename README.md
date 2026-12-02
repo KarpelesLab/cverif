@@ -249,6 +249,27 @@ loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far. `--time-limit` (per function) and `--timeout` (whole run) are
 wall-clock safety nets on top.
 
+### Certified answers
+
+`--certify` (or the environment variable `CVERIF_CERTIFY=1`) has every UNSAT
+answer of the SAT solver checked by an independent proof checker before a proof
+may rely on it (see [How it works](#how-it-works)). A function whose proof
+depends on an answer the checker rejects is reported `INCONCLUSIVE` with the
+reason, and a loud message goes to standard error; it is never `PROVED` or
+`EQUIVALENT`. The summary gains a line with what was checked and the time the
+checker took:
+
+```
+certified:       578 UNSAT answers checked (22115 proof steps) in 7 ms (13.2% of 55 ms verifying)
+```
+
+The cost is CPU time, not the outcome: the work budget counts the same units with
+and without certification, so the statuses are the same. Over the test suites
+`e2e`, `realworld`, `loops`, `bindiff` and `float`, certification adds about 12%
+CPU time (2% to 19% per suite), split between writing the proof in the solver
+and checking it; the worst single function seen, a path-heavy loop whose queries
+are decided in throw-away solvers, takes about 20% more.
+
 ## Comparing two binaries
 
 `cverif --compare old new` answers a different question: are two pieces of machine code
@@ -641,6 +662,29 @@ counterexample is a concrete input on which the two sides evaluate differently;
 for floating-point code the search for one also tries inputs near the solver's
 candidate, and each is checked with exact arithmetic before it is reported.
 
+**Certification.** "UNSAT, therefore proved" normally rests on cverif's own
+solver. With `--certify` the solver also writes a clausal proof: every clause
+the encoding adds, and every clause it learns together with LRAT-style hints —
+the earlier clauses which, once the learnt clause is assumed false, each become
+unit in turn until one is falsified. Incremental use is covered: assumptions,
+clauses added between calls and learnt clauses kept across calls. An UNSAT
+answer names a derived clause made only of negated assumptions (or the empty
+clause). The checker in `src/certify.rs` is a separate module of under 300
+lines that shares nothing with the solver but the literal encoding: it accepts
+input clauses as given, checks each derived clause by unit propagation along its
+hints (identifiers are consecutive, so a hint always names an earlier clause),
+and accepts the answer only if the named clause was checked and consists of
+negated assumptions. `tests/certify_fuzz.rs` feeds it real and corrupted proofs
+and checks everything it accepts against brute-force enumeration.
+
+What certification does not cover: the bit-blasting of terms into clauses
+(`src/bv.rs`: the circuits must mean what the terms mean), the normaliser's
+rewrites (`src/term.rs`: most obligations are settled there without reaching the
+solver), the C and Thumb semantics (`src/c`, `src/thumb`), and the reasoning that
+turns individual obligations into a verdict (`src/verify.rs`). Nor does it cover
+SAT answers: a counterexample is a claim of difference, not of equivalence, and is
+reported with the concrete values of both sides.
+
 Some arithmetic that compilers produce is out of reach for a SAT solver. For
 those the normaliser carries rewrite rules that are theorems checked on each
 use — for example, division by a constant compiled into a multiplication by a
@@ -930,7 +974,9 @@ that data blobs are not called code.
 
 Tests skip themselves when the compiler they need is not installed.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
-independent reference evaluator.
+independent reference evaluator. `tests/certify.rs` verifies part of the corpus
+with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
+of the whole suite.
 
 ## License
 

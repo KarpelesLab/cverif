@@ -239,6 +239,8 @@ pub struct Comparison {
     pub data_removed: Vec<String>,
     pub assume: Assumptions,
     pub with_source: bool,
+    /// With `--certify`: what certifying the solver's UNSAT answers did and cost.
+    pub cert: Option<crate::bv::CertStats>,
 }
 
 impl Comparison {
@@ -343,6 +345,9 @@ impl Comparison {
             self.data_added.len(),
             self.data_removed.len()
         );
+        if let Some(c) = &self.cert {
+            let _ = writeln!(o, "{}", c.summary());
+        }
         let _ = writeln!(
             o,
             "mode:            {}",
@@ -2041,14 +2046,15 @@ struct Raw {
     inline: bool,
     paths: usize,
     millis: u128,
+    cert: crate::bv::CertStats,
 }
 
 fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
     let v = &opts.verify;
     let start = Instant::now();
     let mut ctx = Ctx::new(v.limits);
-    if v.check_solver {
-        ctx.prover = crate::bv::Prover::new_checked();
+    if v.check_solver || v.certify {
+        ctx.prover = crate::bv::Prover::configured(v.check_solver, v.certify);
     }
     let mut deadline = start + v.time_limit;
     if let Some(d) = v.deadline {
@@ -2177,6 +2183,17 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         }
     }
     let paths = paths.max(best_paths);
+    let cert = ctx.prover.cert.clone();
+    if let Some(why) = &cert.failure
+        && matches!(verdict, Verdict::Equivalent | Verdict::Bounded(_))
+    {
+        eprintln!(
+            "cverif: CERTIFICATION FAILED: the independent checker rejected an UNSAT answer of the \
+             SAT solver ({why}); the function is reported INCONCLUSIVE.  This is a bug in \
+             cverif's solver: please report it."
+        );
+        verdict = Verdict::Inconclusive(format!("certification failed: {why}"));
+    }
     if verdict == Verdict::Equivalent {
         if let Some(why) = inconclusive {
             verdict = Verdict::Inconclusive(why);
@@ -2190,6 +2207,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         inline,
         paths,
         millis: start.elapsed().as_millis(),
+        cert,
     }
 }
 
@@ -2255,6 +2273,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         with_source: src.is_some(),
         ..Default::default()
     };
+    let cert = std::sync::Mutex::new(crate::bv::CertStats::default());
     compare_data(&sp, &mut out);
     let wanted = |n: &str| opts.verify.only.is_empty() || opts.verify.only.iter().any(|o| o == n);
 
@@ -2267,6 +2286,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
     if let Some((pa, pb)) = src {
         let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
+        for f in ra.funcs.iter().chain(&rb.funcs) {
+            cert.lock().expect("no panics").add(&f.cert);
+        }
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
             voids.insert(f.name.to_string(), f.ty.ret == VOID);
         }
@@ -2318,7 +2340,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let run = |which: &[u32], inline: bool| -> Vec<Raw> {
         run_jobs(which, opts.verify.jobs, |i| {
             let n = names[i as usize];
-            analyse(&sp, sp.paired[n], inline, opts)
+            let r = analyse(&sp, sp.paired[n], inline, opts);
+            cert.lock().expect("no panics").add(&r.cert);
+            r
         })
     };
     let all: Vec<u32> = (0..names.len() as u32).collect();
@@ -2747,5 +2771,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         }
     }
     out.funcs = diffs;
+    if opts.verify.certify {
+        out.cert = Some(cert.lock().expect("no panics").clone());
+    }
     out
 }

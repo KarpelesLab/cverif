@@ -47,6 +47,16 @@ pub struct Options {
     /// another type by storing to it): what compilers that do not implement the C rule
     /// for allocated storage rely on when they reorder two stores of different types.
     pub typed_memory: bool,
+    /// Certify every UNSAT answer: the solver logs a clausal proof and the independent
+    /// checker of [`crate::certify`] must accept it (`--certify`; on by default when the
+    /// environment variable `CVERIF_CERTIFY` is set).  A function for which a check fails is
+    /// `INCONCLUSIVE`, never `PROVED`.
+    pub certify: bool,
+}
+
+/// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
+pub fn certify_by_default() -> bool {
+    std::env::var_os("CVERIF_CERTIFY").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -67,6 +77,7 @@ impl Default for Options {
             modular: true,
             typed_memory: false,
             check_solver: false,
+            certify: certify_by_default(),
             mmio: DEFAULT_MMIO.to_vec(),
         }
     }
@@ -121,6 +132,8 @@ pub struct FuncReport {
     pub conflicts: u64,
     /// Deterministic work units spent (see `Options::work_limit`).
     pub work: u64,
+    /// Certification of the solver's UNSAT answers (all zero without `Options::certify`).
+    pub cert: crate::bv::CertStats,
     /// Why the function is not proved, and the path summaries that were asked for.
     pub detail: Option<Box<crate::explain::FuncDetail>>,
     /// Functions this one calls that were compared as calls, not followed, with the verdict
@@ -159,6 +172,8 @@ pub struct Report {
     pub set_aside: Vec<(u32, u32, String)>,
     /// Bytes outside the known code that nothing accounts for (counted as unproved).
     pub unexplained: usize,
+    /// With `Options::certify`: certification of the solver's answers, all functions together.
+    pub cert: Option<crate::bv::CertStats>,
 }
 
 /// One source coverage point and whether a proved path goes through it.
@@ -278,6 +293,8 @@ struct Job<'a> {
     opaque_names: HashMap<String, u32>,
     /// Calls are compared as events wherever possible, instead of following every callee.
     modular: bool,
+    /// The solver's answers are certified (`Options::certify`).
+    certify: bool,
     /// The opaque function (if any) behind each event of the source on the current path,
     /// and how many events the binary has matched: says which callee to follow instead
     /// when the comparison fails.
@@ -385,8 +402,14 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
 /// that (gcc's `-fipa-ra`).  The registers counted here are those the routine's actual code
 /// leaves unchanged on its one path from entry to return; a routine that branches on its
 /// inputs, calls out or cannot be followed keeps nothing.
-fn asm_keeps(image: &Image, addr: u32) -> u16 {
+///
+/// With `certify`, the solver's answers on the way are checked like those of a proof: a
+/// rejected one is no answer, and the routine then keeps nothing.
+fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
     let mut ctx = Ctx::new(Limits::default());
+    if certify {
+        ctx.prover = crate::bv::Prover::configured(false, true);
+    }
     let mut regs = [0 as T; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
         *r = ctx.named_sym(&format!("r{i}"), 32);
@@ -2143,7 +2166,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         .asm_keeps
                         .borrow_mut()
                         .entry(addr)
-                        .or_insert_with(|| asm_keeps(job.image, addr)),
+                        .or_insert_with(|| asm_keeps(job.image, addr, job.certify)),
                     _ => 0,
                 };
                 let before = m.regs;
@@ -2537,6 +2560,7 @@ fn verify_attempt(
             sat_calls: 0,
             conflicts: 0,
             work: 0,
+            cert: Default::default(),
             detail: None,
             modulo: Vec::new(),
             unconditional: false,
@@ -2550,8 +2574,8 @@ fn verify_attempt(
     let mut why_inconclusive: Option<crate::explain::Explanation> = None;
     let mut why_bounded: Option<crate::explain::Explanation> = None;
     let mut why_mismatch: Option<crate::explain::Explanation> = None;
-    if opts.check_solver {
-        ctx.prover = crate::bv::Prover::new_checked();
+    if opts.check_solver || opts.certify {
+        ctx.prover = crate::bv::Prover::configured(opts.check_solver, opts.certify);
     }
     let mut deadline = start + opts.time_limit;
     if let Some(d) = opts.deadline {
@@ -2761,6 +2785,7 @@ fn verify_attempt(
             .collect(),
         opaque,
         modular,
+        certify: opts.certify,
         trace: Default::default(),
         stray: Default::default(),
         targets: Default::default(),
@@ -2998,6 +3023,28 @@ fn verify_attempt(
         } else if let Some(why) = bounded {
             out.report.status = Status::Bounded(format!("{why}; {} paths proved", out.report.paths));
         }
+    }
+    out.report.cert = ctx.prover.cert.clone();
+    if let Some(why) = &out.report.cert.failure
+        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
+    {
+        // An UNSAT answer the proof may rest on was not confirmed: claim nothing.
+        eprintln!(
+            "cverif: CERTIFICATION FAILED in {}: the independent checker rejected an UNSAT answer \
+             of the SAT solver ({why}); the function is reported INCONCLUSIVE.  This is a bug in \
+             cverif's solver: please report it.",
+            f.name
+        );
+        out.report.status = Status::Inconclusive(format!("certification failed: {why}"));
+        why_inconclusive = Some(crate::explain::Explanation {
+            outcome: "inconclusive".into(),
+            goal: "other".into(),
+            what: "certification of the SAT solver's answers".into(),
+            reason: format!("certification failed: {why}"),
+            ..Default::default()
+        });
+        out.cov.clear();
+        out.bytes.clear();
     }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
@@ -3277,6 +3324,13 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     for f in &mut report.funcs {
         f.unconditional = solid.contains(&f.name);
+    }
+    if opts.certify {
+        let mut total = crate::bv::CertStats::default();
+        for f in &report.funcs {
+            total.add(&f.cert);
+        }
+        report.cert = Some(total);
     }
     check_data(prog, image, &env, &mut report);
 

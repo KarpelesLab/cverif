@@ -3,6 +3,7 @@
 pub mod bindiff;
 pub mod bv;
 pub mod c;
+pub mod certify;
 pub mod detect;
 pub mod discover;
 pub mod explain;

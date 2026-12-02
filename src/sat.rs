@@ -12,10 +12,16 @@
 //! * LBD/activity based learnt-clause database reduction, removal of
 //!   clauses satisfied at level 0, and compaction of the clause arena;
 //! * assumptions handled as the first decisions, so a call that fails
-//!   because of its assumptions leaves the solver fully usable.
+//!   because of its assumptions leaves the solver fully usable;
+//! * optional proof logging (`enable_proof`): every clause added and every
+//!   clause derived, with LRAT-style hints, for the independent checker in
+//!   [`crate::certify`].
 //!
 //! Clauses live in one flat `Vec<u32>` arena. Layout of a clause at offset
-//! `c`: `[len, flags, lit0, lit1, ..., (activity as f32 bits, learnt only)]`.
+//! `c`: `[len, flags, id, lit0, lit1, ..., (activity as f32 bits, learnt only)]`,
+//! where `id` is the clause's identifier in the proof (0 without proof logging).
+
+use crate::certify::{Step, Trace};
 
 /// Literal: variable index v (0-based) with sign; encoded as 2*v + (negated as u32).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -65,7 +71,9 @@ const NO_REF: u32 = u32::MAX;
 /// Flag set in a watcher's clause reference when the clause is binary.
 const BIN: u32 = 1 << 31;
 /// Number of header words before the literals of a clause.
-const HDR: usize = 2;
+const HDR: usize = 3;
+/// Offset of the proof identifier in a clause's header.
+const ID: usize = 2;
 const F_LEARNT: u32 = 1;
 const F_DELETED: u32 = 2;
 const LBD_SHIFT: u32 = 3;
@@ -181,11 +189,22 @@ impl VarHeap {
 
 /// Incremental CDCL SAT solver.
 pub struct Solver {
-    /// Stop with `Unknown` once the total number of propagations reaches this value
-    /// (a deterministic effort bound across calls).
     /// Self-checking mode: every clause ever added, kept so that answers can be checked
     /// independently of the search state (see `enable_checking`).
     log: Option<Vec<Vec<Lit>>>,
+    /// Proof logging (see `enable_proof`): the steps not yet taken by `take_proof`.
+    proof: Option<Trace>,
+    /// Last proof identifier handed out (identifiers start at 1).
+    next_id: u32,
+    /// For a variable assigned at level 0 with proof logging on: the identifier of a unit
+    /// clause asserting its value.
+    unit_id: Vec<u32>,
+    /// Identifier of the empty clause once one has been derived (0: none).
+    empty_id: u32,
+    /// Identifier of the clause justifying the last `Unsat` answer (0: none).
+    final_id: u32,
+    /// Stop with `Unknown` once the total number of propagations reaches this value
+    /// (a deterministic effort bound across calls).
     pub prop_limit: u64,
     /// Stop with `Unknown` after this instant (safety net; checked every few hundred conflicts).
     pub deadline: Option<std::time::Instant>,
@@ -272,6 +291,11 @@ impl Solver {
             decisions: 0,
             propagations: 0,
             log: None,
+            proof: None,
+            next_id: 0,
+            unit_id: Vec::new(),
+            empty_id: 0,
+            final_id: 0,
             prop_limit: u64::MAX,
             deadline: None,
             next_reduce: REDUCE_FIRST,
@@ -294,6 +318,7 @@ impl Solver {
         self.phase_neg.push(true);
         self.activity.push(0.0);
         self.seen.push(0);
+        self.unit_id.push(0);
         self.watches.push(Vec::new());
         self.watches.push(Vec::new());
         self.heap.pos.push(u32::MAX);
@@ -348,6 +373,11 @@ impl Solver {
         if let Some(log) = &mut self.log {
             log.push(lits.to_vec());
         }
+        let mut id = 0;
+        if self.proof.is_some() {
+            id = self.new_id();
+            self.log_step(Step::Input { id: id as u64, lits });
+        }
         if !self.ok {
             return false;
         }
@@ -363,6 +393,8 @@ impl Solver {
         // (after sorting, `x` and `!x` are adjacent).
         let mut satisfied = false;
         let mut j = 0;
+        // Proof: the unit clauses of the literals dropped as false.
+        let mut hints = Vec::new();
         for i in 0..c.len() {
             let l = c[i];
             let v = self.val(l);
@@ -373,20 +405,43 @@ impl Solver {
             if v != V_FALSE {
                 c[j] = l;
                 j += 1;
+            } else if self.proof.is_some() {
+                hints.push(self.unit_id[l.var() as usize] as u64);
             }
         }
         c.truncate(j);
+        if self.proof.is_some() && (satisfied || !hints.is_empty()) {
+            if !satisfied {
+                // What is kept is the clause without its false literals.
+                hints.push(id as u64);
+                let short = self.new_id();
+                self.log_step(Step::Derive {
+                    id: short as u64,
+                    lits: &c,
+                    hints: &hints,
+                });
+                self.log_step(Step::Delete { id: id as u64 });
+                id = short;
+            } else {
+                self.log_step(Step::Delete { id: id as u64 });
+            }
+        }
         if !satisfied {
             match c.len() {
-                0 => self.ok = false,
+                0 => {
+                    self.ok = false;
+                    self.empty_id = id;
+                }
                 1 => {
                     self.enqueue(c[0], NO_REF);
-                    if self.propagate() != NO_REF {
-                        self.ok = false;
+                    self.unit_id[c[0].var() as usize] = id;
+                    let confl = self.propagate();
+                    if confl != NO_REF {
+                        self.refute(confl);
                     }
                 }
                 _ => {
-                    let cr = self.alloc_clause(&c, false, 0);
+                    let cr = self.alloc_clause(&c, false, 0, id);
                     self.clauses.push(cr);
                     self.attach(cr);
                 }
@@ -396,11 +451,12 @@ impl Solver {
         self.ok
     }
 
-    fn alloc_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> u32 {
+    fn alloc_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32, id: u32) -> u32 {
         let cr = self.arena.len();
         assert!(cr + lits.len() + HDR + 1 < BIN as usize, "clause arena overflow");
         self.arena.push(lits.len() as u32);
         self.arena.push(if learnt { F_LEARNT | lbd << LBD_SHIFT } else { 0 });
+        self.arena.push(id);
         self.arena.extend(lits.iter().map(|l| l.0));
         if learnt {
             self.arena.push(0f32.to_bits());
@@ -428,6 +484,9 @@ impl Solver {
         // clauses satisfied at level 0 be deleted freely.
         self.reason[v] = if dl == 0 { NO_REF } else { from };
         self.trail.push(l);
+        if dl == 0 && from != NO_REF && self.proof.is_some() {
+            self.derive_unit(l, from);
+        }
     }
 
     /// Unit propagation. Returns the conflicting clause or `NO_REF`.
@@ -710,6 +769,11 @@ impl Solver {
         let c = cr as usize;
         let flags = self.arena[c + 1];
         self.arena[c + 1] = flags | F_DELETED;
+        if self.proof.is_some() {
+            self.log_step(Step::Delete {
+                id: self.arena[c + ID] as u64,
+            });
+        }
         self.wasted += HDR + self.arena[c] as usize + (flags & F_LEARNT) as usize;
     }
 
@@ -835,17 +899,24 @@ impl Solver {
                 local_conflicts += 1;
                 *used += 1;
                 if self.decision_level() == 0 {
-                    self.ok = false;
+                    self.refute(confl);
+                    self.final_id = self.empty_id;
                     return Some(SatResult::Unsat);
                 }
                 let (bt, lbd) = self.analyze(confl);
+                let id = if self.proof.is_some() {
+                    self.derive_learnt(confl)
+                } else {
+                    0
+                };
                 self.cancel_until(bt);
                 let first = self.learnt_buf[0];
                 if self.learnt_buf.len() == 1 {
                     self.enqueue(first, NO_REF);
+                    self.unit_id[first.var() as usize] = id;
                 } else {
                     let buf = std::mem::take(&mut self.learnt_buf);
-                    let cr = self.alloc_clause(&buf, true, lbd);
+                    let cr = self.alloc_clause(&buf, true, lbd, id);
                     self.learnt_buf = buf;
                     self.learnts.push(cr);
                     self.attach(cr);
@@ -876,7 +947,12 @@ impl Solver {
                     let a = assumptions[self.decision_level() as usize];
                     match self.val(a) {
                         V_TRUE => self.trail_lim.push(self.trail.len()), // dummy level
-                        V_FALSE => return Some(SatResult::Unsat),
+                        V_FALSE => {
+                            if self.proof.is_some() {
+                                self.refute_assumption(a);
+                            }
+                            return Some(SatResult::Unsat);
+                        }
                         _ => {
                             next = Some(a);
                             break;
@@ -901,6 +977,151 @@ impl Solver {
                 self.enqueue(lit, NO_REF);
             }
         }
+    }
+
+    /// Turn on proof logging: from now on every clause added and every clause derived is
+    /// recorded as a [`Step`] (see [`crate::certify`]), and every `Unsat` answer names the
+    /// clause that justifies it (`unsat_clause`).  Call before adding clauses.
+    pub fn enable_proof(&mut self) {
+        assert!(
+            self.ok && self.trail.is_empty() && self.arena.is_empty(),
+            "enable_proof after clauses were added"
+        );
+        self.proof.get_or_insert_with(Trace::default);
+    }
+
+    /// The proof steps recorded since the previous call.
+    pub fn take_proof(&mut self) -> Trace {
+        self.proof.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// After `Unsat` with proof logging on: the identifier of a derived clause made only of
+    /// negated assumptions (the empty clause when the clauses alone are unsatisfiable).
+    pub fn unsat_clause(&self) -> Option<u64> {
+        (self.final_id != 0).then_some(self.final_id as u64)
+    }
+
+    fn new_id(&mut self) -> u32 {
+        self.next_id = self.next_id.checked_add(1).expect("too many proof steps");
+        self.next_id
+    }
+
+    fn log_step(&mut self, step: Step) {
+        if let Some(p) = &mut self.proof {
+            p.push(step);
+        }
+    }
+
+    fn derive(&mut self, lits: &[Lit], hints: &[u64]) -> u32 {
+        let id = self.new_id();
+        self.log_step(Step::Derive {
+            id: id as u64,
+            lits,
+            hints,
+        });
+        id
+    }
+
+    /// Proof hints for a clause all of whose literals are false: the clauses that unit
+    /// propagation goes through, from the negation of the derived clause to the falsified
+    /// clause `confl`, in an order in which each is unit when it is reached (a post-order
+    /// walk of the implication graph).  The walk stops at the variables of `stop` (whose
+    /// value the derived clause assumes), uses the unit clause of every variable assigned
+    /// at level 0, and collects into `open` the false literals of decisions it reaches.
+    fn chain(&mut self, confl: u32, stop: &[Lit], open: &mut Vec<Lit>) -> Vec<u64> {
+        let mut hints = Vec::new();
+        let mut marked: Vec<u32> = Vec::new();
+        for l in stop {
+            let v = l.var();
+            if self.seen[v as usize] == 0 {
+                self.seen[v as usize] = 1;
+                marked.push(v);
+            }
+        }
+        let mut stack: Vec<(u32, usize)> = vec![(confl, 0)];
+        while let Some(top) = stack.last_mut() {
+            let (cr, k) = *top;
+            let c = cr as usize;
+            if k == self.arena[c] as usize {
+                stack.pop();
+                hints.push(self.arena[c + ID] as u64);
+                continue;
+            }
+            top.1 += 1;
+            let q = Lit(self.arena[c + HDR + k]);
+            let v = q.var() as usize;
+            if self.seen[v] != 0 {
+                continue;
+            }
+            self.seen[v] = 1;
+            marked.push(v as u32);
+            debug_assert_eq!(self.val(q), V_FALSE);
+            if self.level[v] == 0 {
+                hints.push(self.unit_id[v] as u64);
+            } else if self.reason[v] == NO_REF {
+                open.push(q);
+            } else {
+                stack.push((self.reason[v], 0));
+            }
+        }
+        for v in marked {
+            self.seen[v as usize] = 0;
+        }
+        hints
+    }
+
+    /// Log the clause just learnt from conflict `confl` (in `learnt_buf`); returns its id.
+    fn derive_learnt(&mut self, confl: u32) -> u32 {
+        let learnt = std::mem::take(&mut self.learnt_buf);
+        let mut open = Vec::new();
+        let hints = self.chain(confl, &learnt, &mut open);
+        debug_assert!(open.is_empty(), "learnt clause does not cut the conflict");
+        let id = self.derive(&learnt, &hints);
+        self.learnt_buf = learnt;
+        id
+    }
+
+    /// Log the unit clause of `l`, just propagated at level 0 by clause `from`.
+    fn derive_unit(&mut self, l: Lit, from: u32) {
+        let c = from as usize;
+        let len = self.arena[c] as usize;
+        let mut hints = Vec::with_capacity(len);
+        for k in 0..len {
+            let q = Lit(self.arena[c + HDR + k]);
+            if q != l {
+                hints.push(self.unit_id[q.var() as usize] as u64);
+            }
+        }
+        hints.push(self.arena[c + ID] as u64);
+        self.unit_id[l.var() as usize] = self.derive(&[l], &hints);
+    }
+
+    /// Clause `confl` is false at level 0: the clauses are unsatisfiable.
+    fn refute(&mut self, confl: u32) {
+        self.ok = false;
+        if self.proof.is_some() {
+            let mut open = Vec::new();
+            let hints = self.chain(confl, &[], &mut open);
+            debug_assert!(open.is_empty());
+            self.empty_id = self.derive(&[], &hints);
+        }
+    }
+
+    /// Assumption `a` is false: log the clause made of `!a` and the negations of the
+    /// assumptions it follows from.
+    fn refute_assumption(&mut self, a: Lit) {
+        let v = a.var() as usize;
+        let (lits, hints) = if self.level[v] == 0 {
+            (vec![!a], vec![self.unit_id[v] as u64])
+        } else if self.reason[v] == NO_REF {
+            // `!a` is itself an assumption.
+            (vec![!a, a], Vec::new())
+        } else {
+            let mut lits = vec![!a];
+            let hints = self.chain(self.reason[v], &[a], &mut lits);
+            (lits, hints)
+        };
+        self.final_id = self.derive(&lits, &hints);
     }
 
     /// Turn on self-checking: from now on every `Sat` model is checked against all clauses
@@ -953,14 +1174,18 @@ impl Solver {
     /// solver permanently unsatisfiable.
     pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         debug_assert_eq!(self.decision_level(), 0);
+        self.final_id = 0;
         if !self.ok {
+            self.final_id = self.empty_id;
             return SatResult::Unsat;
         }
         if let Some(max) = assumptions.iter().max() {
             self.ensure_var(max.var());
         }
-        if self.propagate() != NO_REF {
-            self.ok = false;
+        let confl = self.propagate();
+        if confl != NO_REF {
+            self.refute(confl);
+            self.final_id = self.empty_id;
             return SatResult::Unsat;
         }
         self.simplify();
@@ -1730,6 +1955,117 @@ mod tests {
         }
         let problem_words: usize = c.clauses.iter().map(|cl| cl.len() + HDR).sum();
         assert!(c.s.arena.len() < 4 * problem_words, "arena grew to {}", c.s.arena.len());
+    }
+
+    /// Feeds a proof-logging solver's trace to the independent checker.
+    struct Certified {
+        s: Solver,
+        checker: crate::certify::Checker,
+        checked: usize,
+    }
+
+    impl Certified {
+        fn new() -> Certified {
+            let mut s = Solver::new();
+            s.enable_proof();
+            Certified {
+                s,
+                checker: crate::certify::Checker::new(),
+                checked: 0,
+            }
+        }
+
+        fn solve(&mut self, assumptions: &[Lit], budget: u64) -> SatResult {
+            let r = self.s.solve(assumptions, budget);
+            if r == SatResult::Unsat {
+                for step in self.s.take_proof().steps() {
+                    if let Err(e) = self.checker.step(step) {
+                        panic!("proof step rejected: {e}: {step:?}");
+                    }
+                }
+                let id = self.s.unsat_clause().expect("an UNSAT answer names its clause");
+                if let Err(e) = self.checker.check_unsat(assumptions, id) {
+                    panic!("UNSAT answer not certified: {e}");
+                }
+                self.checked += 1;
+            }
+            r
+        }
+    }
+
+    #[test]
+    fn proofs_random_incremental() {
+        let mut rng = Rng(0x5eed_0f90_01ca_fe11);
+        let mut certified = 0;
+        for iter in 0..1500 {
+            let nvars = 4 + rng.below(11) as u32;
+            let mut c = Certified::new();
+            if iter % 2 == 1 {
+                c.s.reduce_first = 2;
+                c.s.reduce_inc = 1;
+                c.s.next_reduce = 2;
+                c.s.always_gc = true;
+            }
+            let mut clauses: Vec<Vec<Lit>> = Vec::new();
+            for step in 0..10 {
+                for _ in 0..1 + rng.below(nvars as u64 + 2) {
+                    let cl = random_clause(&mut rng, nvars, iter % 3 != 0);
+                    c.s.add_clause(&cl);
+                    clauses.push(cl);
+                }
+                for round in 0..3 {
+                    let assumptions: Vec<Lit> = (0..rng.below(5)).map(|_| rng.lit(nvars)).collect();
+                    let expect = brute_force(nvars, &clauses, &assumptions);
+                    let budget = if round == 2 { 1 + rng.below(3) } else { NO_LIMIT };
+                    match c.solve(&assumptions, budget) {
+                        SatResult::Sat => assert!(expect && model_ok(&c.s, &clauses, &assumptions)),
+                        SatResult::Unsat => assert!(!expect, "iter {iter} step {step}"),
+                        SatResult::Unknown => assert!(budget != NO_LIMIT),
+                    }
+                }
+            }
+            certified += c.checked;
+        }
+        assert!(certified > 3000, "only {certified} UNSAT answers");
+    }
+
+    #[test]
+    fn proofs_pigeonhole_and_circuits() {
+        let mut c = Certified::new();
+        pigeonhole(&mut c.s, 7, 6);
+        assert_eq!(c.solve(&[], NO_LIMIT), SatResult::Unsat);
+        // Permanently unsatisfiable: later answers rest on the same empty clause.
+        assert_eq!(c.solve(&[pos(0)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.checked, 2);
+
+        // Adder commutativity and a multiplier, many incremental queries.
+        let mut k = Circuit::new();
+        k.s.enable_proof();
+        let mut checker = crate::certify::Checker::new();
+        let n = 10;
+        let (a, b) = (k.word(n), k.word(n));
+        let zero = k.constant(false);
+        let ab = k.ripple(&a, &b, zero).0;
+        let ba = k.ripple(&b, &a, zero).0;
+        let d = k.differ(&ab, &ba);
+        let p = k.mul(&a, &b);
+        let mut rng = Rng(77);
+        let mut unsat = 0;
+        for i in 0..200 {
+            let mut asm = vec![d];
+            if i % 3 == 0 {
+                asm = k.fix(&a, rng.next() & 0x3ff);
+                asm.extend(k.fix(&p, rng.next() & 0x3ff));
+            }
+            if k.s.solve(&asm, NO_LIMIT) == SatResult::Unsat {
+                checker.check(&k.s.take_proof()).unwrap();
+                checker.check_unsat(&asm, k.s.unsat_clause().unwrap()).unwrap();
+                unsat += 1;
+            } else {
+                assert!(i % 3 == 0);
+            }
+        }
+        assert!(unsat > 133);
     }
 
     /// Performance probes; run with

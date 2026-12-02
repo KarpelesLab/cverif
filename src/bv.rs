@@ -78,12 +78,55 @@ pub struct Prover {
     /// Skip the candidate shortcut (`CVERIF_NO_CANDIDATES`; for measurements).
     no_candidates: bool,
     checked: bool,
+    /// Certification (see `Prover::certified`): the independent checker fed with the
+    /// solver's proof, which every UNSAT answer must satisfy.
+    checker: Option<Box<crate::certify::Checker>>,
+    /// Certification statistics and the first failure.
+    pub cert: CertStats,
     /// Limit on all propagations, scratch solvers included.
     prop_limit: u64,
     /// Queries decided in a scratch solver, and the effort spent there.
     pub scratch_queries: u64,
     extra_conflicts: u64,
     extra_props: u64,
+}
+
+/// What certification of UNSAT answers has done so far (see `Prover::certified`).
+#[derive(Clone, Debug, Default)]
+pub struct CertStats {
+    /// UNSAT answers checked and accepted.
+    pub checked: u64,
+    /// Proof steps checked.
+    pub steps: u64,
+    /// Time spent checking.
+    pub time: std::time::Duration,
+    /// The first rejected UNSAT answer: why the checker refused it.
+    pub failure: Option<String>,
+}
+
+impl CertStats {
+    /// One line for the report.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "certified:       {} UNSAT answers checked ({} proof steps) in {} ms",
+            self.checked,
+            self.steps,
+            self.time.as_millis()
+        );
+        if let Some(why) = &self.failure {
+            s.push_str(&format!("; FAILED: {why}"));
+        }
+        s
+    }
+
+    pub fn add(&mut self, o: &CertStats) {
+        self.checked += o.checked;
+        self.steps += o.steps;
+        self.time += o.time;
+        if self.failure.is_none() {
+            self.failure = o.failure.clone();
+        }
+    }
 }
 
 /// An assignment to try against new queries, with the values it gives to terms seen so far.
@@ -127,20 +170,35 @@ impl Default for Prover {
 
 impl Prover {
     /// A new prover.  With `CVERIF_CHECK_SAT` set in the environment its solver
-    /// double-checks every answer (see `Solver::enable_checking`).
+    /// double-checks every answer (see `Solver::enable_checking`); with `CVERIF_CERTIFY`
+    /// its UNSAT answers are certified (see `configured`).
     pub fn new() -> Prover {
-        Self::build(std::env::var_os("CVERIF_CHECK_SAT").is_some())
+        Self::build(
+            std::env::var_os("CVERIF_CHECK_SAT").is_some(),
+            crate::verify::certify_by_default(),
+        )
     }
 
     /// A prover whose solver double-checks every answer.
     pub fn new_checked() -> Prover {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(checked: bool) -> Prover {
+    /// A prover configured by the verifier's options: `checked` as for `new_checked`, and
+    /// with `certify` every UNSAT answer of the solver is certified: the solver logs a
+    /// clausal proof and the independent checker of [`crate::certify`] must accept it.  An
+    /// answer it rejects becomes `Unknown`, and `cert.failure` says why.
+    pub fn configured(checked: bool, certify: bool) -> Prover {
+        Self::build(checked || std::env::var_os("CVERIF_CHECK_SAT").is_some(), certify)
+    }
+
+    fn build(checked: bool, certify: bool) -> Prover {
         let mut sat = Solver::new();
         if checked {
             sat.enable_checking();
+        }
+        if certify {
+            sat.enable_proof();
         }
         let v = sat.new_var();
         let tt = Lit::new(v, false);
@@ -175,6 +233,8 @@ impl Prover {
             scratch: false,
             no_candidates: std::env::var_os("CVERIF_NO_CANDIDATES").is_some(),
             checked,
+            checker: certify.then(Default::default),
+            cert: CertStats::default(),
             prop_limit: u64::MAX,
             scratch_queries: 0,
             extra_conflicts: 0,
@@ -1056,7 +1116,7 @@ impl Prover {
         // decide it in a scratch solver holding the cone alone.
         let vars = self.sat.num_vars() as usize;
         if !self.scratch && vars > 20_000 && cone.saturating_mul(3) < vars {
-            let mut sub = Prover::build(self.checked);
+            let mut sub = Prover::build(self.checked, self.checker.is_some());
             sub.scratch = true;
             sub.rom = std::mem::take(&mut self.rom);
             sub.budget = self.budget;
@@ -1069,6 +1129,7 @@ impl Prover {
             self.extra_conflicts += c;
             self.extra_props += p;
             self.sat_calls += sub.sat_calls;
+            self.cert.add(&sub.cert);
             self.scratch_queries += 1;
             if let Verdict::Refuted(env) = &v {
                 self.remember((**env).clone());
@@ -1100,6 +1161,13 @@ impl Prover {
         let v = loop {
             self.sat_calls += 1;
             match self.sat.solve(&lits, self.budget) {
+                SatResult::Unsat if self.checker.is_some() => {
+                    break if self.certify(&lits) {
+                        Verdict::Proved
+                    } else {
+                        Verdict::Unknown
+                    };
+                }
                 SatResult::Unsat => break Verdict::Proved,
                 SatResult::Unknown => break Verdict::Unknown,
                 SatResult::Sat => {
@@ -1148,6 +1216,38 @@ impl Prover {
         }
         self.cache.insert((key, goal), v.clone());
         v
+    }
+
+    /// Check the solver's proof that the clauses added so far and `assumptions` are
+    /// unsatisfiable.  False (and `cert.failure` set) if the checker rejects it.
+    fn certify(&mut self, assumptions: &[Lit]) -> bool {
+        let t0 = std::time::Instant::now();
+        let checker = self.checker.as_mut().expect("certifying");
+        let trace = self.sat.take_proof();
+        self.cert.steps += trace.len() as u64;
+        let mut result = checker.check(&trace);
+        if result.is_ok() {
+            result = match self.sat.unsat_clause() {
+                Some(id) => checker.check_unsat(assumptions, id),
+                None => Err("the solver named no clause for its UNSAT answer".into()),
+            };
+        }
+        self.cert.time += t0.elapsed();
+        match result {
+            Ok(()) => {
+                self.cert.checked += 1;
+                true
+            }
+            Err(e) => {
+                if self.cert.failure.is_none() {
+                    eprintln!("cverif: CERTIFICATION FAILED: proof of an UNSAT answer rejected: {e}");
+                }
+                // The checker may now lack clauses the solver relies on: certify nothing more.
+                self.checker = Some(Box::new(crate::certify::Checker::new()));
+                self.cert.failure.get_or_insert(e);
+                false
+            }
+        }
     }
 
     /// Keep a model as a candidate for later queries.
@@ -1391,6 +1491,45 @@ mod tests {
 
     fn valid(tm: &mut Terms, p: &mut Prover, g: T) -> bool {
         matches!(p.prove(tm, &[], g), Verdict::Proved)
+    }
+
+    /// The goal `(x ^ y) + 2*(x & y) == x + y` and the prover's verdict on it.
+    fn adder_identity(tm: &mut Terms, p: &mut Prover, width: u8) -> Verdict {
+        let x = tm.sym("x", width);
+        let y = tm.sym("y", width);
+        let xo = tm.xor(x, y);
+        let an = tm.and(x, y);
+        let an2 = tm.scale(an, 2);
+        let lhs = tm.add(xo, an2);
+        let rhs = tm.add(x, y);
+        let g = tm.eq(lhs, rhs);
+        p.prove(tm, &[], g)
+    }
+
+    #[test]
+    fn certified_answers() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, true);
+        assert!(matches!(adder_identity(&mut tm, &mut p, 32), Verdict::Proved));
+        assert!(p.cert.checked > 0 && p.cert.failure.is_none(), "{:?}", p.cert);
+        assert!(matches!(adder_identity(&mut tm, &mut p, 24), Verdict::Proved));
+        assert!(p.cert.checked > 1 && p.cert.failure.is_none(), "{:?}", p.cert);
+    }
+
+    #[test]
+    fn rejected_certificate_is_unknown() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, true);
+        // A checker that has not seen the clauses so far rejects the next proof: the answer
+        // must not be `Proved`, and the failure must be recorded.
+        p.sat.take_proof();
+        let v = adder_identity(&mut tm, &mut p, 32);
+        assert!(matches!(v, Verdict::Unknown), "{v:?}");
+        assert!(p.cert.failure.is_some());
+        assert_eq!(p.cert.checked, 0);
+        // Nothing later is certified either.
+        let v = adder_identity(&mut tm, &mut p, 16);
+        assert!(matches!(v, Verdict::Unknown), "{v:?}");
     }
 
     #[test]
