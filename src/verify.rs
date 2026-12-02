@@ -332,6 +332,10 @@ impl Job<'_> {
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
     fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
+        if !self.modular {
+            // The last attempt: its verdict is final.
+            return None;
+        }
         if let Some(f) = self.stray.get() {
             return Some(f);
         }
@@ -2173,7 +2177,13 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    let none = std::sync::Arc::new(vec![false; prog.funcs.len()]);
+    // A callee the model cannot execute (inline assembly, an unmodelled construct) cannot be
+    // followed: where the binary has it under its own symbol its calls stay events whatever
+    // the mode, and it is reported on its own as unverified.
+    let fixed: Vec<bool> = (prog.funcs.iter().enumerate())
+        .map(|(i, f)| i as u32 != fid && f.unsupported.is_some() && env.callable.get(i).copied().unwrap_or(false))
+        .collect();
+    let none = std::sync::Arc::new(fixed.clone());
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
@@ -2193,11 +2203,18 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     for _ in 0..MODULAR_RETRIES {
         let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
         let Some(c) = culprit else { return finish(o, spent) };
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("  following {}", prog.funcs[c as usize].name);
+        }
         spent = (
             spent.0 + o.report.sat_calls,
             spent.1 + o.report.conflicts,
             spent.2 + o.report.work,
         );
+        if fixed[c as usize] {
+            // Nothing to follow.
+            break;
+        }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
@@ -2518,7 +2535,14 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
-                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit(&mut ctx).is_some() => {
+                Err(e @ (Stop::Mismatch(..) | Stop::Unsupported(_))) if job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        match &e {
+                            Stop::Mismatch(w, _) => eprintln!("  attempt failed: mismatch: {w}"),
+                            Stop::Unsupported(w) => eprintln!("  attempt failed: unsupported: {w}"),
+                            _ => {}
+                        }
+                    }
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
@@ -2867,6 +2891,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     resolve_ambiguous(prog, image, &mut env, opts);
     if opts.modular {
         env.callable = callable(prog, image, &env);
+        env.borrowed = crate::c::borrow::borrowed_params(prog);
     }
     env.typed_memory = opts.typed_memory;
     let env = env;

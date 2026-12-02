@@ -42,6 +42,9 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// For each function and parameter: a pointer the function only borrows (see
+    /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
+    pub borrowed: Vec<Vec<bool>>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Memory keeps the type it is first accessed with (see `verify::Options`).
@@ -537,6 +540,7 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            borrowed: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             typed_memory: false,
         };
@@ -1147,6 +1151,11 @@ pub struct CExec<'a> {
     accesses: Vec<Access>,
     /// Value-bit masks of the arguments collected for the call being made.
     pending_masks: Vec<(usize, u64)>,
+    /// For the next event: the arguments that the callee only borrows.
+    pending_borrow: Vec<bool>,
+    /// While an event's escapes are collected: locals handed over by a borrowed pointer and
+    /// by nothing else so far.
+    borrowing: Vec<T>,
     plain: Vec<(T, u32)>,
     access_seq: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
@@ -1236,6 +1245,8 @@ impl<'a> CExec<'a> {
             deref_roots: Vec::new(),
             accesses: Vec::new(),
             pending_masks: Vec::new(),
+            pending_borrow: Vec::new(),
+            borrowing: Vec::new(),
             plain: Vec::new(),
             access_seq: 0,
             restricts: Vec::new(),
@@ -2790,6 +2801,16 @@ impl<'a> CExec<'a> {
                 f.name
             )));
         }
+        if opaque
+            && !twice
+            && args.len() == vals.len()
+            && let Some(b) = self.env.borrowed.get(fid as usize)
+            && b.len() == vals.len()
+        {
+            // The callee's own source shows which pointers it does not keep; the caller's
+            // compiler may have relied on that.
+            self.pending_borrow = b.clone();
+        }
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
             return Err(Stop::Halt);
@@ -2982,9 +3003,13 @@ impl<'a> CExec<'a> {
         if ctx.tm.width(v) == 32
             && let Some((base, _)) = ctx.private_split(v)
             && self.objs.contains_key(&base)
-            && !self.escaped.contains(&base)
         {
-            self.escaped.push(base);
+            if let Some(i) = self.borrowing.iter().position(|&b| b == base) {
+                // Reachable some other way than through the borrowed pointer: handed over.
+                self.borrowing.swap_remove(i);
+            } else if !self.escaped.contains(&base) {
+                self.escaped.push(base);
+            }
         }
     }
 
@@ -2996,8 +3021,22 @@ impl<'a> CExec<'a> {
     /// Bytes the C program never wrote hold indeterminate values; no conforming callee can depend on
     /// them, so the binary is free to hold anything there and they are not compared.
     fn escapes(&mut self, ctx: &mut Ctx, args: &[(T, bool)], k: usize, noreturn: bool) -> Vec<Escaped> {
-        for &(v, _) in args {
-            self.note_escape(ctx, v);
+        let borrow = std::mem::take(&mut self.pending_borrow);
+        self.borrowing.clear();
+        for (i, &(v, _)) in args.iter().enumerate() {
+            if borrow.get(i) == Some(&true)
+                && ctx.tm.width(v) == 32
+                && let Some((base, _)) = ctx.private_split(v)
+                && self.objs.contains_key(&base)
+                && !self.dyn_objs.contains_key(&base)
+                && !self.escaped.contains(&base)
+            {
+                // For the duration of this call only, unless something below says otherwise.
+                self.escaped.push(base);
+                self.borrowing.push(base);
+            } else {
+                self.note_escape(ctx, v);
+            }
         }
         // A pointer to a local stored in memory the callee can read hands the local over as well.
         let stored: Vec<T> = self.mem.world.iter().filter(|w| w.size == 4).map(|w| w.val).collect();
@@ -3065,9 +3104,12 @@ impl<'a> CExec<'a> {
                 post: Vec::new(),
             });
         }
+        // What the callee only borrowed is the caller's own again when it returns.
+        let lent = std::mem::take(&mut self.borrowing);
+        self.escaped.retain(|b| !lent.contains(b));
         // From the callee's return on, pointers of unknown origin may point into these objects.
         for e in &out {
-            if !self.mem.exposed.iter().any(|x| x.base == e.base) {
+            if !lent.contains(&e.base) && !self.mem.exposed.iter().any(|x| x.base == e.base) {
                 self.mem.exposed.push(crate::sym::Exposed {
                     base: e.base,
                     size: e.size,
