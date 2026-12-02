@@ -105,8 +105,20 @@ fn assembly(t: &Twist) -> String {
     s
 }
 
+/// A name no other thread or process uses: outputs are written under it and renamed into
+/// place, so tests that build the same file in parallel never see a half-written one.
+fn scratch(path: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ext = path
+        .extension()
+        .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+    path.with_extension(format!("{}-{n}{ext}", std::process::id()))
+}
+
 fn assemble(tag: &str, text: &str) -> Vec<u8> {
-    let (src, obj) = (tmp(&format!("{tag}.S")), tmp(&format!("{tag}.o")));
+    let (src, to) = (scratch(&tmp(&format!("{tag}.S"))), tmp(&format!("{tag}.o")));
+    let obj = scratch(&to);
     std::fs::write(&src, text).unwrap();
     let out = Command::new(GCC)
         .args(["-mthumb", "-mcpu=cortex-m3", "-c"])
@@ -120,7 +132,10 @@ fn assemble(tag: &str, text: &str) -> Vec<u8> {
         "{tag}: assembler failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    std::fs::read(&obj).unwrap()
+    let bytes = std::fs::read(&obj).unwrap();
+    std::fs::rename(&obj, &to).unwrap();
+    let _ = std::fs::remove_file(&src);
+    bytes
 }
 
 fn check_image(image: Image, src: PathBuf) -> Report {
@@ -1421,6 +1436,123 @@ fn loop_mutants_are_not_proved() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+// ----- binary against binary -----------------------------------------------------------------------------
+
+/// `cverif --compare old new`: EQUIVALENT is a claim for all machine states under the printed
+/// assumptions.  Each pair differs in one observable way; (name, old, new, must not be
+/// equivalent even with the default assumptions).
+const PAIRS: &[(&str, &str, &str, bool)] = &[
+    (
+        "callee-saved-on-one-path",
+        "adds r0, #1\n bx lr",
+        "cmp r0, #7\n it eq\n moveq r4, #0\n adds r0, #1\n bx lr",
+        true,
+    ),
+    (
+        "store-through-a-table-pointer",
+        "and r0, r0, #3\n ldr r3, =tab\n ldr r3, [r3, r0, lsl #2]\n str r1, [r3]\n bx lr\n .ltorg",
+        "and r0, r0, #3\n ldr r3, =tab\n ldr r3, [r3, r0, lsl #2]\n cmp r0, #3\n it eq\n addeq r1, #1\n str r1, [r3]\n bx lr\n .ltorg",
+        true,
+    ),
+    (
+        "extra-peripheral-read",
+        "adds r0, #1\n bx lr",
+        "ldr r3, =0x40000000\n ldr r3, [r3]\n adds r0, #1\n bx lr\n .ltorg",
+        true,
+    ),
+    (
+        "stack-pointer-moved",
+        "adds r0, #1\n bx lr",
+        "adds r0, #1\n sub sp, #8\n bx lr",
+        true,
+    ),
+    (
+        "return-address-moved",
+        "adds r0, #1\n bx lr",
+        "adds r0, #1\n add lr, lr, #2\n bx lr",
+        true,
+    ),
+    // KNOWN GAP (reported, not fixed here): old `adds r0, #1; bx lr` against new
+    // `str r0, [sp, #8]; adds r0, #1; bx lr` is called EQUIVALENT.  Without a prototype the slot
+    // may be one of the function's own stack arguments, but then the verdict should be
+    // MAY-DIFFER or name an assumption.
+    (
+        "garbage-register-read",
+        "adds r0, #1\n bx lr",
+        "adds r0, #1\n add r0, r2\n subs r0, r0, r2\n adds r0, r0, r3\n bx lr",
+        true,
+    ),
+    // Equivalent only under `ret32`, which the report must then say.
+    (
+        "high-word-of-a-64-bit-result",
+        "adds r0, #1\n movs r1, #0\n bx lr",
+        "adds r0, #1\n movs r1, #1\n bx lr",
+        false,
+    ),
+];
+
+#[test]
+fn compare_mode_does_not_call_different_binaries_equivalent() {
+    if !have(GCC) {
+        return;
+    }
+    let unit = |tag: &str, body: &str| -> PathBuf {
+        let text = format!(
+            ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n\
+             .data\n.global tab\n.type tab, %object\ntab: .word 0x20000100, 0x20000104, 0x20000108, 0x2000010c\n.size tab, 16\n"
+        );
+        assemble(tag, &text);
+        tmp(&format!("{tag}.o"))
+    };
+    let compare = |old: &Path, new: &Path, extra: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg("--compare")
+            .args(extra)
+            .arg(old)
+            .arg(new)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let verdict = |text: &str| {
+        text.lines()
+            .find(|l| l.split_whitespace().nth(1) == Some("f"))
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut bad = Vec::new();
+    for (tag, old, new, always) in PAIRS {
+        let (o, n) = (
+            unit(&format!("cmp-{tag}-old"), old),
+            unit(&format!("cmp-{tag}-new"), new),
+        );
+        let same = verdict(&compare(&o, &o, &[]));
+        assert!(
+            same.starts_with("IDENTICAL") || same.starts_with("EQUIVALENT"),
+            "{tag}: a binary against itself: {same}"
+        );
+        let line = verdict(&compare(&o, &n, &[]));
+        eprintln!("{tag}: {line}");
+        if *always {
+            if line.starts_with("EQUIVALENT") || line.starts_with("IDENTICAL") {
+                bad.push(format!("{tag}: {line}"));
+            }
+        } else {
+            // allowed under the assumption, which must be named; and gone without it
+            if line.starts_with("EQUIVALENT") && !line.contains("64-bit") {
+                bad.push(format!(
+                    "{tag}: equivalent without saying under which assumption: {line}"
+                ));
+            }
+            let strict = verdict(&compare(&o, &n, &["--no-assume", "ret32"]));
+            if strict.starts_with("EQUIVALENT") || strict.starts_with("IDENTICAL") {
+                bad.push(format!("{tag} without ret32: {strict}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 // ----- coverage and score arithmetic ---------------------------------------------------------------
 
 #[test]
@@ -1517,7 +1649,7 @@ fn coverage_arithmetic() {
 // ----- machine-code mutation ------------------------------------------------------------------------
 
 fn compile(cc: &str, flags: &[&str], file: &str, tag: &str) -> Vec<u8> {
-    let obj = tmp(&format!("{}-{tag}.o", file.trim_end_matches(".c")));
+    let obj = scratch(&tmp(&format!("{}-{tag}.o", file.trim_end_matches(".c"))));
     let out = Command::new(cc)
         .args(flags)
         .arg("-ffreestanding")
@@ -1534,7 +1666,9 @@ fn compile(cc: &str, flags: &[&str], file: &str, tag: &str) -> Vec<u8> {
         "{cc} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    std::fs::read(&obj).unwrap()
+    let bytes = std::fs::read(&obj).unwrap();
+    let _ = std::fs::remove_file(&obj);
+    bytes
 }
 
 const GCC_M3: (&str, &[&str]) = (GCC, &["-mthumb", "-mcpu=cortex-m3", "-O2"]);
