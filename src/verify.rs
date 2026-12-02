@@ -983,9 +983,13 @@ fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
     if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
         return false;
     }
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    // The solver is asked for the binary's value only once the source's is known to be the
+    // address of a literal: `unique_value` is a query, and an expensive one on a product.
+    if c != b
+        && let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
     {
         return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
     }
@@ -1012,9 +1016,10 @@ fn match_value(
         return prove_eq(ctx, c, b, what);
     }
     // Two different constant addresses of identical read-only string contents.
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    if let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
         && job.image.read_const(ba as u32, lit.len() as u32) == Some(lit)
     {
         return Ok(());
@@ -1025,7 +1030,8 @@ fn match_value(
     if let Some(&sid) = cx.str_bases.get(&base) {
         // A literal that was not located in the image by content search.
         let lit = &job.env.prog.strings[sid as usize];
-        if let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(b))
+        if let Some(o) = ctx.tm.as_const(off)
+            && let Some(ba) = ctx.unique_value(b)
             && let Some(rest) = lit.get(o as usize..)
         {
             if job.image.read_const(ba as u32, rest.len() as u32) == Some(rest) {
@@ -2078,7 +2084,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
                         if let Some((base, off)) = ctx.private_split(expect)
                             && let Some(&sid) = cx.str_bases.get(&base)
-                            && let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(m.regs[0]))
+                            && let Some(o) = ctx.tm.as_const(off)
+                            && let Some(ba) = ctx.unique_value(m.regs[0])
                             && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
                         {
                             // A literal whose bytes are nowhere in the image as the source has them.

@@ -1070,6 +1070,9 @@ impl Prover {
                 eprintln!("   assume[{}] {}", t.len(), t.chars().take(160).collect::<String>());
             }
         }
+        if std::env::var_os("CVERIF_TRACE_BT").is_some() {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
         let t0 = std::time::Instant::now();
         let c0 = self.sat.stats();
         if !self.scratch {
