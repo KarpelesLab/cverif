@@ -991,6 +991,21 @@ impl Gen {
                 let (spell, t) = self.int_spelling();
                 writeln!(self.top, "{stat}volatile {spell} {name};").unwrap();
                 self.vol_globals.push((name, t));
+            } else if r == 8 && self.rng.chance(40) {
+                // A character array initialised from a string literal (plain `char` is unsigned).
+                let words = ["ok", "uart", "error", "Hello, world", "fw-1.2.3", "\\t\\x7f\\n"];
+                let text = *self.rng.pick(&words);
+                let len = text.replace("\\x7f", "#").replace('\\', "").len() as u32 + 1;
+                let konst = self.rng.chance(70);
+                let cq = if konst { "static const " } else { "" };
+                writeln!(self.top, "{cq}char {name}[] = \"{text}\";").unwrap();
+                self.globals.push(Var {
+                    name,
+                    spell: "char".into(),
+                    ty: U8,
+                    shape: Shape::Array(vec![len]),
+                    konst,
+                });
             } else if r == 7 && self.rng.chance(50) {
                 let (spell, t) = self.spelling();
                 writeln!(self.top, "extern {spell} {name};").unwrap();

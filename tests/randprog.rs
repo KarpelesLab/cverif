@@ -571,6 +571,7 @@ fn corpus_regressions() {
         ("aligned_frame.c", &[]),
         ("object_bounds.c", &[]),
         ("folded_table.c", &[]),
+        ("int_long_alias.c", &[]),
     ];
     let dir = tmpdir("randprog-corpus");
     let mut bad = Vec::new();
