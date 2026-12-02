@@ -488,10 +488,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
 |---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 492 | 108 | 40 | 0 | 50.1% | 31 s, 0.7 GB |
-| the same without `_FORTIFY_SOURCE` | 639 | 490 | 109 | 40 | 0 | 50.2% | 31 s, 0.6 GB |
-| GCC `-O2` | 598 | 385 | 170 | 43 | 0 | 49.6% | 47 s, 1.1 GB |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 507 | 165 | 44 | 5 | 56.9% | 64 s, 1.7 GB |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 493 | 113 | 34 | 0 | 50.7% | 31 s, 0.7 GB |
+| the same without `_FORTIFY_SOURCE` | 639 | 490 | 109 | 40 | 0 | 50.2% (before the last merge) | 31 s, 0.6 GB |
+| GCC `-O2` | 598 | 386 | 174 | 38 | 0 | 49.8% | 47 s, 1.1 GB |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 509 | 169 | 38 | 5 | 57.3% | 64 s, 1.7 GB |
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with two
@@ -515,18 +515,17 @@ What the numbers say:
   proved to call it with the arguments, memory and order the source gives,
   and the callee is proved on its own. Without this (`--no-modular`) each
   function drags its whole call tree along and 107 of 640 functions are
-  proved instead of 492. The price is that a caller's `PROVED` rests on its
+  proved instead of 493. The price is that a caller's `PROVED` rests on its
   callees: the report says so on the line (`(modulo g: UNSUPPORTED)`), in the
   JSON (`"modulo"`, `"unconditional"`) and in the summary. On this firmware
-  152 of the 492 proved functions rest only on proved functions.
+  152 of the 493 proved functions rest only on proved functions.
   Recursion is the usual induction: the function is right if its recursive
   calls are, which says nothing about termination.
 - **About half the code bytes are not proved**, in this order: functions that
   run out of budget, mostly on loops for which no invariant is found (the
   parser, the compiler, the bytecode interpreter, string formatting);
-  variable-length arrays and `alloca` (MicroPython's `mp_obj_t args[n]`);
-  inline assembly (`nlr_push`, and through it everything that catches
-  exceptions); the vector table and start-up code.
+  variable array bounds in a type name (one macro in MicroPython's `obj.h`
+  accounts for 24 functions); the assembly of `nlr_jump`; the vector table and start-up code.
 - **Initialised data**: all 223 objects the source defines are compared with
   the image, and none differs. Constant tables, string literals and the
   compressed error texts are read from the image and proved against the
