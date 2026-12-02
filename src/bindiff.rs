@@ -25,7 +25,7 @@ use crate::image::{Image, Segment, SymKind};
 use crate::sym::{Ctx, R, Stop};
 use crate::term::{Env, Node, T};
 use crate::thumb::exec::{Callee, Exit, Machine, Remap, image_init};
-use crate::verify::{Options as VerifyOptions, Status, model_runtime_call, run_jobs, verify};
+use crate::verify::{Options as VerifyOptions, Status, model_math_call, model_runtime_call, run_jobs, verify};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -117,10 +117,11 @@ impl Assumptions {
 }
 
 /// Assumptions of the model itself: they cannot be switched off.
-pub const MODEL_ASSUMPTIONS: [&str; 7] = [
+pub const MODEL_ASSUMPTIONS: [&str; 8] = [
     "a callee does not read an argument register that some caller leaves holding what an earlier call clobbered, nor a stack word some caller never wrote",
     "a call that is the last instruction of a function does not return",
-    "results are returned in r0 (r0:r1); r4-r11 and sp are compared as outputs, r2, r3, r12 and the flags are not",
+    "results are returned in r0 (r0:r1) or s0 (s0-s7); r4-r11, s16-s31 and sp are compared as outputs, r2, r3, r12, s8-s15 and the flags are not",
+    "floating-point code runs with the default FPSCR (round to nearest, no flush-to-zero); code that reads or writes FPSCR is not compared",
     "pointers received from the caller do not point into the function's own stack frame or its stack arguments",
     "behaviour does not depend on the numeric value of addresses: a value that designates the same symbol and offset in both images is the same pointer",
     "an access whose address has a constant part inside an object is an access to that object",
@@ -1131,6 +1132,12 @@ struct Facts {
     saw_internal: RefCell<bool>,
     ret0_diff: Option<String>,
     ret1_diff: bool,
+    /// s0 differs at return (a floating-point result under the hard-float convention).
+    fret0_diff: Option<String>,
+    /// s1-s7 differ at return (the rest of a double or of a floating-point aggregate).
+    fret_hi_diff: bool,
+    /// A floating-point argument register differs at a call: the first such difference.
+    fcall_diff: Option<String>,
     /// Argument words that differ at a call: callee -> mask of words it must not read, and
     /// the first such difference.
     needs: BTreeMap<String, (u8, BTreeMap<u8, String>)>,
@@ -1493,7 +1500,10 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
             if switch_helper(ctx, image, m, name, helpers)? {
                 continue;
             }
-            if model_runtime_call(ctx, m, name, helpers) || mem_call(ctx, job, side, m, name, helpers) {
+            if model_math_call(ctx, image, m, name, helpers)
+                || model_runtime_call(ctx, m, name, helpers)
+                || mem_call(ctx, job, side, m, name, helpers)
+            {
                 continue;
             }
         }
@@ -1678,6 +1688,15 @@ fn frame_read(ctx: &mut Ctx, job: &Job, p: &Pair, side: usize, addr: T, size: u8
     ctx.mem_read(&p.m[side].mem, addr, size, &mut init)
 }
 
+/// What an earlier call clobbered, or stack nobody wrote, is not an argument.
+fn garbage(ctx: &Ctx, t: T) -> bool {
+    match ctx.tm.node(t) {
+        Node::Sym(id) => ctx.tm.sym_name(*id).starts_with("clob"),
+        Node::Load(epoch, _) => *epoch == crate::sym::UNINIT_EPOCH,
+        _ => false,
+    }
+}
+
 /// The two machines are at a call to `name`: compare what the callee can observe.
 fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name: &str) -> R<()> {
     let sp = job.sp;
@@ -1721,12 +1740,6 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
         if sp.corr(ctx, ta, tb) {
             continue;
         }
-        // What an earlier call clobbered, or stack nobody wrote, is not an argument.
-        let garbage = |ctx: &Ctx, t: T| match ctx.tm.node(t) {
-            Node::Sym(id) => ctx.tm.sym_name(*id).starts_with("clob"),
-            Node::Load(epoch, _) => *epoch == crate::sym::UNINIT_EPOCH,
-            _ => false,
-        };
         if garbage(ctx, ta) || garbage(ctx, tb) {
             for j in i..if i < 4 { i + 1 } else { ARG_WORDS } {
                 facts.dead.insert((name.to_string(), j as u8));
@@ -1747,6 +1760,21 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
             let n = facts.needs.entry(name.to_string()).or_default();
             n.0 |= 1 << i;
             n.1.insert(i as u8, format!("{what}: {how}"));
+        }
+    }
+    // Floating-point argument registers (hard-float convention).  Which of them the callee
+    // reads is not tracked, so a difference is a possible one unless either side passes
+    // garbage there.
+    for i in 0..16 {
+        let (ta, tb) = (p.m[0].fregs[i], p.m[1].fregs[i]);
+        if ta == tb || facts.fcall_diff.is_some() || sp.corr(ctx, ta, tb) || garbage(ctx, ta) || garbage(ctx, tb) {
+            continue;
+        }
+        let what = format!("s{i} at the call to {name}");
+        if let Some(how) = difference(ctx, sp, ta, tb, &what)? {
+            facts.fcall_diff = Some(format!(
+                "{what}: {how} (not a difference if {name} takes no floating-point argument there)"
+            ));
         }
     }
     // What the callee reaches may itself hold the address of a stack object further down.
@@ -1820,8 +1848,13 @@ fn after_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name: &
         Some(from) => frame_slots(ctx, job, p, from),
         None => Vec::new(),
     };
+    // A floating-point result (s0-s7 under the hard-float convention) is the same on both sides.
+    let fres: Vec<T> = (0..8)
+        .map(|i| ctx.named_sym(&format!("ret{k}:s{i}:{name}"), 32))
+        .collect();
     for (side, m) in p.m.iter_mut().enumerate() {
         m.finish_call(ctx, 2000 * side + k, Some(lo), Some(hi));
+        m.fregs[..8].copy_from_slice(&fres);
         m.mem.world.clear();
         m.mem.epoch = k as u32 + 1;
     }
@@ -1854,6 +1887,7 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
             data: sp.data(side).clone(),
         });
         m.mmio = sp.mmio.clone();
+        m.set_fpu(sp.image(side));
         m.stack_top = job.stack.iter().map(|a| a.0 + 4).max().unwrap_or(0);
         // The garbage one machine finds below its stack pointer is not the other's.
         m.clobbers = (side as u32) << 20;
@@ -1888,6 +1922,27 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 }
                 // A register both sides leave holding what a call clobbered is no result.
                 let garbage = |ctx: &Ctx, t: T| matches!(ctx.tm.node(t), Node::Sym(id) if ctx.tm.sym_name(*id).starts_with("clob"));
+                for r in 16..32 {
+                    let (fa, fb) = (p.m[0].fregs[r], p.m[1].fregs[r]);
+                    if fa != fb {
+                        prove_same(ctx, sp, fa, fb, &format!("callee-saved register s{r} at return"))?;
+                    }
+                }
+                // A floating-point result: s0, and s1-s7 for a double or an aggregate.
+                let (a0, b0) = (p.m[0].fregs[0], p.m[1].fregs[0]);
+                if facts.fret0_diff.is_none()
+                    && !(garbage(ctx, a0) && garbage(ctx, b0))
+                    && let Some(how) = difference(ctx, sp, a0, b0, "s0 at return")?
+                {
+                    facts.fret0_diff = Some(format!("s0 at return: {how}"));
+                }
+                for i in 1..8 {
+                    let (a, b) = (p.m[0].fregs[i], p.m[1].fregs[i]);
+                    if !facts.fret_hi_diff && !(garbage(ctx, a) && garbage(ctx, b)) && !sp.corr(ctx, a, b) {
+                        let e = ctx.tm.eq(a, b);
+                        facts.fret_hi_diff = !ctx.implied(e);
+                    }
+                }
                 let (a0, b0) = (p.m[0].regs[0], p.m[1].regs[0]);
                 if facts.ret0_diff.is_none()
                     && !(garbage(ctx, a0) && garbage(ctx, b0))
@@ -2497,6 +2552,28 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                         r0_only.insert((*n).clone());
                     }
                     weak.push(format!("{why} (not a difference if it returns nothing)"));
+                }
+            }
+            if let Some(why) = &f.fcall_diff {
+                weak.push(why.clone());
+            }
+            if let Some(why) = &f.fret0_diff
+                && voids.get(n.as_str()) != Some(&true)
+            {
+                weak.push(format!(
+                    "{why} (not a difference unless it returns a floating-point value)"
+                ));
+            }
+            if f.fret_hi_diff && voids.get(n.as_str()) != Some(&true) {
+                if opts.assume.ret32 {
+                    d.conditions.push(
+                        "it does not return a double or a floating-point aggregate (s1-s7 differ at return)".into(),
+                    );
+                } else {
+                    weak.push(
+                        "s1-s7 differ at return (not a difference unless it returns a double or a floating-point aggregate)"
+                            .into(),
+                    );
                 }
             }
             if f.ret1_diff && hard.is_none() {

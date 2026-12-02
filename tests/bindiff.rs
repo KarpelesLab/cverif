@@ -98,6 +98,53 @@ const CLANG_M0P_ROPI: Tc = Tc {
     ],
 };
 
+/// Builds for floating-point units (see tests/float.rs for why `-ffp-contract=off`).
+const GCC_M4F: Tc = Tc {
+    name: "gcc-m4f-hard",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m4",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv4-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M4F_SOFTFP: Tc = Tc {
+    name: "gcc-m4f-softfp",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m4",
+        "-mfloat-abi=softfp",
+        "-mfpu=fpv4-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M7: Tc = Tc {
+    name: "gcc-m7-hard",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m7",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-d16",
+        "-ffp-contract=off",
+    ],
+};
+const CLANG_M33: Tc = Tc {
+    name: "clang-m33-hard",
+    cc: CLANG,
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mthumb",
+        "-mcpu=cortex-m33",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+
 impl Tc {
     fn try_build(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
         let stem = src.file_stem().unwrap().to_string_lossy();
@@ -546,7 +593,10 @@ const ARITH_MUTANTS: &[(u32, &str)] = &[
 /// DIFFERENT or MAY-DIFFER; a limit or an unsupported construct is counted and printed).
 /// A mutant that only changes initialised data is a data difference.
 fn expect_mutants_found(file: &str, level: &str, mutants: &[(u32, &str)]) {
-    let tc = GCC_M3;
+    expect_mutants_found_with(GCC_M3, file, level, mutants);
+}
+
+fn expect_mutants_found_with(tc: Tc, file: &str, level: &str, mutants: &[(u32, &str)]) {
     if !tc.available() {
         return;
     }
@@ -591,7 +641,10 @@ fn expect_mutants_found(file: &str, level: &str, mutants: &[(u32, &str)]) {
 /// The same with the source: the mutated build does not match it, so the function is
 /// DIFFERENT (or its data is), and nothing else is.
 fn expect_mutants_different(file: &str, level: &str, mutants: &[(u32, &str)]) {
-    let tc = GCC_M3;
+    expect_mutants_different_with(GCC_M3, file, level, mutants);
+}
+
+fn expect_mutants_different_with(tc: Tc, file: &str, level: &str, mutants: &[(u32, &str)]) {
     if !tc.available() {
         return;
     }
@@ -637,6 +690,50 @@ fn mutants_with_source() {
     expect_mutants_different("mutants_c.c", "-Os", CFEATURE_MUTANTS);
     expect_mutants_different("mutants_a.c", "-Os", ARITH_MUTANTS);
     expect_mutants_different("mutants_f.c", "-Os", FLOAT_MUTANTS);
+}
+
+// ----- floating-point units ----------------------------------------------------------------
+
+/// Software floating point against the floating-point units, the hard-float against the
+/// soft-float calling convention, one unit against another: with the source, the same.
+#[test]
+fn hard_float_with_source() {
+    let files = &["float.c", "hardfp.c"];
+    expect_same_with_source((GCC_M3, "-O2"), (GCC_M4F, "-O2"), files);
+    expect_same_with_source((GCC_M4F_SOFTFP, "-Os"), (GCC_M4F, "-Os"), files);
+    expect_same_with_source((GCC_M4F, "-O0"), (GCC_M7, "-O3"), files);
+    expect_same_with_source((CLANG_M33, "-Oz"), (GCC_M7, "-O2"), files);
+}
+
+const HF_MUTANTS: &[(u32, &str)] = &[
+    (1, "mh_fused"),
+    (2, "mh_unfused"),
+    (3, "mh_fms"),
+    (4, "mh_conv"),
+    (5, "mh_round"),
+    (6, "mh_floor"),
+    (7, "mh_swap_div"),
+    (8, "mh_swap_fma"),
+    (9, "mh_swap_call"),
+    (10, "mh_single"),
+    (11, "mh_double"),
+    (12, "mh_call_prec"),
+    (13, "mh_max"),
+    (14, "mh_select"),
+    (15, "mh_sqrt"),
+    (16, "mh_keep"),
+    (17, "mh_minmax"),
+    (18, "mh_fixed"),
+];
+
+/// Changed floating-point code compared as machine code (floating-point registers are state
+/// like the core registers) and with the source.
+#[test]
+fn hard_float_mutants() {
+    expect_mutants_found_with(GCC_M4F, "mutants_hf.c", "-O2", HF_MUTANTS);
+    expect_mutants_found_with(GCC_M7, "mutants_hf.c", "-Os", HF_MUTANTS);
+    expect_mutants_different_with(GCC_M7, "mutants_hf.c", "-O2", HF_MUTANTS);
+    expect_mutants_different_with(CLANG_M33, "mutants_hf.c", "-Os", HF_MUTANTS);
 }
 
 // ----- linked firmware ---------------------------------------------------------------------
