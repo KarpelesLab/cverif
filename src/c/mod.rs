@@ -1,6 +1,7 @@
 //! C front end: preprocessor, parser, type checker and CFG lowering.
 
 pub mod ast;
+pub mod borrow;
 pub mod exec;
 pub mod lex;
 pub mod lower;

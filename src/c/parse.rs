@@ -907,7 +907,7 @@ impl<'a> Parser<'a> {
                         if !self.vla_ok {
                             return err(
                                 at,
-                                "a variable array bound is only modelled in the declaration of a local array (not in a type name, typedef or member)",
+                                "a variable array bound is only modelled in the declaration of a local array and in `sizeof(T[n])` (not in a cast, typedef or member)",
                             );
                         }
                         if self.vla_dim.is_some() {
@@ -2748,8 +2748,31 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let ty = if self.is("(") && self.is_typename_at(1) {
                 self.pos += 1;
-                let t = self.type_name()?;
+                // `sizeof(T[n])` with a variable bound: the bound is evaluated (C11 6.5.3.4p2)
+                // and the result is `n * sizeof(T)`.  Nothing is assumed about `n`: a bound
+                // that is not positive is undefined, but the model does not lean on that.
+                let saved = (self.vla_ok, self.vla_dim.take());
+                self.vla_ok = !align && (!self.cur_fn_name.is_empty() || self.scopes.len() > 1);
+                let t = self.type_name();
+                let dim = self.vla_dim.take();
+                (self.vla_ok, self.vla_dim) = saved;
+                let t = t?;
                 self.expect(")")?;
+                if let Some(n) = dim {
+                    let Type::Array(elem, None) = self.prog.ty(t).clone() else {
+                        return err(
+                            loc,
+                            "sizeof a pointer to (or function returning) a variable-length array type is not modelled",
+                        );
+                    };
+                    let es = self.prog.size_of(elem).unwrap_or(0);
+                    let k = self.konst(es as u64, UINT, loc);
+                    return Ok(Expr {
+                        kind: EK::Bin(BinOp::Mul, Box::new(n), Box::new(k)),
+                        ty: UINT,
+                        loc,
+                    });
+                }
                 t
             } else {
                 let e = self.unary()?;
