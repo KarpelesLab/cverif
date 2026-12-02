@@ -1557,16 +1557,21 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     }
 }
 
-/// Does record `r` have a member (at any depth) of class `c`?  Unlike `record_contains_class`,
-/// a character member does not stand for every class.
+/// Does record `r` have an addressable member (at any depth) of class `c`?  Unlike
+/// `record_contains_class`, a character member does not stand for every class, and bit-fields,
+/// which no pointer can point to, do not count.
 fn member_of_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
-    p.records[r as usize].fields.iter().any(|f| match record_of(p, f.ty) {
-        Some(inner) => depth >= 16 || member_of_class(p, inner, c, depth + 1),
-        None => {
-            let fc = class(p, strip_arrays(p, f.ty));
-            fc == c || fc == Class::Other
-        }
-    })
+    p.records[r as usize]
+        .fields
+        .iter()
+        .filter(|f| f.bits.is_none())
+        .any(|f| match record_of(p, f.ty) {
+            Some(inner) => depth >= 16 || member_of_class(p, inner, c, depth + 1),
+            None => {
+                let fc = class(p, strip_arrays(p, f.ty));
+                fc == c || fc == Class::Other
+            }
+        })
 }
 
 /// May an object declared with type `obj` be accessed, in whole or in part, through an lvalue
@@ -2026,6 +2031,14 @@ impl<'a> CExec<'a> {
             .iter()
             .filter_map(|&(a, n)| Some((ctx.tm.as_const(a)? as u32, n)))
             .collect()
+    }
+
+    /// A bit-field access: the bytes holding the field, as a member of its structure.  No
+    /// pointer can point to a bit-field, so it is recorded as a character member (another
+    /// scalar access overlaps it only if the structure has an addressable member of that type).
+    fn note_bits(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, bit: u8, width: u8, store: bool) -> R<()> {
+        let size = (bit as u32 + width as u32).div_ceil(8);
+        self.note_access(ctx, addr, size, access_base(lv), UCHAR, store)
     }
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
@@ -2778,6 +2791,7 @@ impl<'a> CExec<'a> {
                         return Ok(self.vbf_read(ctx, c, *bw, e.ty));
                     }
                     let addr = ctx.tm.add_const(addr, *off as u64);
+                    self.note_bits(ctx, lv, addr, *bit, *bw, false)?;
                     return self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty);
                 }
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
@@ -2927,6 +2941,7 @@ impl<'a> CExec<'a> {
                         return Ok(self.vbf_write(ctx, c, *bw, e.ty, v));
                     }
                     let addr = ctx.tm.add_const(addr, *off as u64);
+                    self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
                     return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
                 }
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
@@ -2961,6 +2976,7 @@ impl<'a> CExec<'a> {
                         return Ok(if *post { old } else { nv });
                     }
                     let addr = ctx.tm.add_const(addr, *off as u64);
+                    self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
                     let old = self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty)?;
                     self.prev.push(old);
                     let nv = self.eval(ctx, newv);
