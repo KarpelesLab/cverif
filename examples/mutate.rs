@@ -63,6 +63,7 @@ fn main() -> ExitCode {
         s.survivors.len(),
         suspects.len()
     );
+    println!("  of which {} retargeted relocations", s.relocations);
     for (why, n) in &s.not_vouched {
         println!("  not vouched {n:6}  {why}");
     }

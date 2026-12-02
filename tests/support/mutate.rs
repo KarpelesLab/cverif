@@ -166,6 +166,61 @@ pub fn mutants(elf: &[u8], sites: &[Site]) -> Vec<Mutant> {
     out
 }
 
+/// Relocations of the mutated functions retargeted to other symbols the same section refers to
+/// (a call to another function, the address of another object).
+pub fn reloc_mutants(image: &Image, elf: &[u8], sites: &[Site]) -> Vec<Mutant> {
+    let (shoff, shentsize, shnum) = (u32le(elf, 32), u16le(elf, 46), u16le(elf, 48));
+    let hdr = |i: usize| shoff + i * shentsize;
+    let names = sections(elf);
+    let mut out = Vec::new();
+    for i in (0..shnum).filter(|&i| u32le(elf, hdr(i) + 4) == 9) {
+        let target = u32le(elf, hdr(i) + 28);
+        if target >= shnum {
+            continue;
+        }
+        let (toff, tsize) = (u32le(elf, hdr(target) + 16), u32le(elf, hdr(target) + 20));
+        let Some(name) = names.iter().find(|n| n.1 == toff && n.2 == tsize).map(|n| &n.0) else {
+            continue;
+        };
+        let mut segs = image
+            .segments
+            .iter()
+            .filter(|g| &g.name == name && g.data.len() == tsize);
+        let (Some(seg), None) = (segs.next(), segs.next()) else {
+            continue;
+        };
+        let (off, n) = (u32le(elf, hdr(i) + 16), u32le(elf, hdr(i) + 20) / 8);
+        let entries: Vec<(usize, u32, usize)> = (0..n)
+            .map(|k| {
+                (
+                    off + 8 * k,
+                    seg.addr + u32le(elf, off + 8 * k) as u32,
+                    u32le(elf, off + 8 * k + 4) >> 8,
+                )
+            })
+            .collect();
+        let mut symbols: Vec<usize> = entries.iter().map(|e| e.2).collect();
+        symbols.sort_unstable();
+        symbols.dedup();
+        for &(at, addr, sym) in &entries {
+            let Some(site) = sites.iter().find(|t| t.addr <= addr && addr < t.addr + t.len as u32) else {
+                continue;
+            };
+            let start = symbols.iter().position(|&x| x == sym).unwrap_or(0);
+            for k in 1..=symbols.len().saturating_sub(1).min(3) {
+                let other = symbols[(start + k) % symbols.len()];
+                out.push(Mutant {
+                    func: site.func.clone(),
+                    what: format!("{addr:#x}: relocation retargeted from symbol {sym} to symbol {other}"),
+                    addrs: (0..site.len as u32).map(|b| site.addr + b).collect(),
+                    patch: (0..3).map(|b| (at + 5 + b, (other >> (8 * b)) as u8)).collect(),
+                });
+            }
+        }
+    }
+    out
+}
+
 pub fn apply(elf: &[u8], m: &Mutant) -> Vec<u8> {
     let mut v = elf.to_vec();
     for &(o, b) in &m.patch {
@@ -242,6 +297,14 @@ pub struct Sig {
     pub narrow: Vec<(u32, u32, bool)>,
     /// Declared as never returning.
     pub noreturn: bool,
+    /// Pointer parameters: (word, size of the object pointed to).
+    pub pointers: Vec<(u32, u32)>,
+    /// Floating-point parameters: (word, is double).
+    pub floats: Vec<(u32, bool)>,
+    /// The result is an integer narrower than a word (conversions to it can overflow).
+    pub ret_narrow: bool,
+    /// Bits of r0 that carry the result (a small structure may have padding).
+    pub ret_mask: u32,
 }
 
 impl Sig {
@@ -252,6 +315,10 @@ impl Sig {
             ret_words,
             narrow: Vec::new(),
             noreturn: false,
+            pointers: Vec::new(),
+            floats: Vec::new(),
+            ret_narrow: false,
+            ret_mask: !0,
         }
     }
 }
@@ -261,6 +328,7 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
     for f in &prog.funcs {
         let mut ncrn = 0u32;
         let mut narrow = Vec::new();
+        let (mut pointers, mut floats) = (Vec::new(), Vec::new());
         for &p in &f.ty.params {
             let size = prog.size_of(p).unwrap_or(4);
             let wide = matches!(prog.ty(p), Type::Int { size: 8, .. } | Type::Float { size: 8 });
@@ -270,6 +338,8 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
             match prog.ty(p) {
                 Type::Bool => narrow.push((ncrn, 1, false)),
                 Type::Int { size, signed } if *size < 4 => narrow.push((ncrn, *size as u32 * 8, *signed)),
+                Type::Ptr(to) => pointers.push((ncrn, prog.size_of(*to).unwrap_or(1).clamp(1, 256))),
+                Type::Float { size } => floats.push((ncrn, *size == 8)),
                 _ => {}
             }
             ncrn += size.div_ceil(4).max(1);
@@ -296,11 +366,22 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
                 stack_words: ncrn.saturating_sub(4).min(8),
                 ret_words,
                 narrow,
-                noreturn: false,
+                ..Sig::unknown(0)
             }
+        };
+        let ret_mask = match prog.ty(f.ty.ret) {
+            Type::Record(r) => prog.records[*r as usize].fields.iter().fold(0u32, |m, fld| {
+                let n = prog.size_of(fld.ty).unwrap_or(4).min(4) as u64;
+                m | ((((1u64 << (8 * n)) - 1) << (8 * fld.offset.min(4))) as u32)
+            }),
+            _ => !0,
         };
         let sig = Sig {
             noreturn: prog.noreturn.contains(&f.name),
+            pointers,
+            floats,
+            ret_narrow: matches!(prog.ty(f.ty.ret), Type::Bool | Type::Int { size: 1 | 2, .. }),
+            ret_mask,
             ..sig
         };
         out.insert(f.name.to_string(), sig);
@@ -485,8 +566,24 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
     if let Some(sb) = image.static_base {
         cpu.r[9] = sb;
     }
-    // The caller passes narrow arguments extended to a full word.
     let own = sigs.get(func).cloned().unwrap_or(Sig::unknown(1));
+    // Pointer arguments designate distinct, aligned objects.
+    for &(word, _) in own.pointers.iter().filter(|p| p.0 < 4) {
+        cpu.r[word as usize] = 0x2100_0000 + 0x1_0000 * word + (mix(inp.seed, 300 + word as u64) as u32 & 0xff0);
+    }
+    // A floating-point value converted to a narrow integer must fit it: keep such arguments small.
+    if own.ret_narrow {
+        for &(word, double) in own.floats.iter().filter(|p| p.0 + p.1 as u32 <= 3) {
+            let v = (mix(inp.seed, 400 + word as u64) % 1000) as f64 / 8.0;
+            if double {
+                cpu.r[word as usize] = v.to_bits() as u32;
+                cpu.r[word as usize + 1] = (v.to_bits() >> 32) as u32;
+            } else {
+                cpu.r[word as usize] = (v as f32).to_bits();
+            }
+        }
+    }
+    // The caller passes narrow arguments extended to a full word.
     for &(word, bits, signed) in &own.narrow {
         let fit = |v: u32| {
             if signed {
@@ -513,7 +610,11 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
     let finish = |end: End, cpu: &Cpu, w: &World, events: Vec<Event>| Run {
         end,
         events,
-        ret: cpu.r[..own.ret_words as usize].to_vec(),
+        ret: cpu.r[..own.ret_words as usize]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i == 0 { v & own.ret_mask } else { v })
+            .collect(),
         world: w.visible(),
         preserved: cpu.r[4..12] == entry[..] && cpu.r[13] == STACK_TOP,
     };
@@ -554,6 +655,16 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
                 };
             }
             w.havoc();
+            // The callee may store through the pointers it was given, also into our frame.
+            for &(word, size) in sig.pointers.iter().filter(|p| p.0 < 4) {
+                let at = cpu.r[word as usize];
+                if in_frame(at) && mix(inp.seed, 2000 + 16 * k + word as u64) % 4 != 0 {
+                    for b in 0..size {
+                        let v = mix(inp.seed ^ (k + 1) << 48, at.wrapping_add(b) as u64) as u8;
+                        w.write8(at.wrapping_add(b), v);
+                    }
+                }
+            }
             for (i, r) in [0usize, 1, 2, 3, 12].into_iter().enumerate() {
                 cpu.r[r] = mix(inp.seed, 1000 + 16 * k + i as u64) as u32;
             }
@@ -668,7 +779,11 @@ fn helper(name: &str, cpu: &mut Cpu, w: &mut World) -> Option<Result<(), End>> {
         "__ctzsi2" => cpu.r[0] = r0.trailing_zeros(),
         "__popcountsi2" => cpu.r[0] = r0.count_ones(),
         "__bswapsi2" => cpu.r[0] = r0.swap_bytes(),
-        n if soft_float(n, cpu, a64, b64) => {}
+        n if match soft_float(n, cpu, a64, b64) {
+            Some(true) => true,
+            Some(false) => return Some(Err(End::Undefined)),
+            None => false,
+        } => {}
         "memcmp" | "strcmp" | "strlen" => {
             // Pure functions of memory; the magnitude of a comparison result is unspecified, the
             // sign is not.
@@ -725,10 +840,8 @@ fn helper(name: &str, cpu: &mut Cpu, w: &mut World) -> Option<Result<(), End>> {
 
 /// IEEE arithmetic helpers of the run-time ABI (round to nearest, conversions towards zero and
 /// saturating, as the library's are).  The result is in r0 (r0:r1).
-fn soft_float(name: &str, cpu: &mut Cpu, a64: u64, b64: u64) -> bool {
-    let Some(op) = name.strip_prefix("__aeabi_") else {
-        return false;
-    };
+fn soft_float(name: &str, cpu: &mut Cpu, a64: u64, b64: u64) -> Option<bool> {
+    let op = name.strip_prefix("__aeabi_")?;
     let (r0, r1) = (cpu.r[0], cpu.r[1]);
     let (fa, fb) = (f32::from_bits(r0), f32::from_bits(r1));
     let (da, db) = (f64::from_bits(a64), f64::from_bits(b64));
@@ -782,12 +895,24 @@ fn soft_float(name: &str, cpu: &mut Cpu, a64: u64, b64: u64) -> bool {
         "dcmpge" => (false, b(da >= db)),
         "dcmpgt" => (false, b(da > db)),
         "dcmpun" => (false, b(da.is_nan() || db.is_nan())),
-        _ => return false,
+        _ => return None,
     };
+    // A conversion to an integer type that cannot hold the value is undefined in the source.
+    let x = if op.starts_with('f') { fa as f64 } else { da }.trunc();
+    let fits = match op {
+        "f2iz" | "d2iz" => x >= -2147483648.0 && x <= 2147483647.0,
+        "f2uiz" | "d2uiz" => x >= 0.0 && x <= 4294967295.0,
+        "f2lz" | "d2lz" => x >= -9223372036854775808.0 && x < 9223372036854775808.0,
+        "f2ulz" | "d2ulz" => x >= 0.0 && x < 18446744073709551616.0,
+        _ => true,
+    };
+    if !fits {
+        return Some(false);
+    }
     cpu.r[0] = v as u32;
     // The second result register is scratch for a one-word result.
     cpu.r[1] = if wide { (v >> 32) as u32 } else { mix(v, 0xf1) as u32 };
-    true
+    Some(true)
 }
 
 /// Compare the original and the mutated function on `samples` inputs.  Returns a description
@@ -864,6 +989,8 @@ pub struct Summary {
     pub killed: usize,
     pub not_vouched: BTreeMap<String, usize>,
     pub survivors: Vec<Survivor>,
+    /// How many of the mutants are retargeted relocations.
+    pub relocations: usize,
     /// Mutants on which the verifier crashed.
     pub panics: Vec<String>,
 }
@@ -923,7 +1050,14 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
                     .into_iter()
                     .filter(|s| (0..s.len as u32).all(|k| covered(&r, s.addr + k)))
                     .collect();
-                (mutants(&elf, &kept), !r.has_mismatch())
+                (
+                    {
+                        let mut all = mutants(&elf, &kept);
+                        all.extend(reloc_mutants(&image, &elf, &kept));
+                        all
+                    },
+                    !r.has_mismatch(),
+                )
             })
             .unwrap();
         h.join().unwrap()
@@ -935,6 +1069,7 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
         .filter(|(i, m)| stride <= 1 || mix(0x5eed, *i as u64 ^ m.addrs[0] as u64) % stride as u64 == 0)
         .map(|x| x.1)
         .collect();
+    let relocations = list.iter().filter(|m| m.what.contains("relocation")).count();
     let list = std::sync::Arc::new(list);
     let next = std::sync::Arc::new(AtomicUsize::new(0));
     let total = std::sync::Arc::new(Mutex::new(Summary::default()));
@@ -991,6 +1126,7 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
         h.join().unwrap();
     }
     let mut s = std::mem::take(&mut *total.lock().unwrap());
+    s.relocations = relocations;
     s.survivors.sort_by(|a, b| (&a.func, &a.what).cmp(&(&b.func, &b.what)));
     s
 }
