@@ -2228,6 +2228,19 @@ impl<'a> CExec<'a> {
                 }
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le => {
+                // Two addresses within one local object compare as their offsets do: the
+                // object does not wrap around the end of the address space.
+                let (a, b) = match (op, w) {
+                    (BinOp::Lt | BinOp::Le, 32) if !signed => match (ctx.private_split(a), ctx.private_split(b)) {
+                        (Some((ba, oa)), Some((bb, ob))) if ba == bb && self.objs.contains_key(&ba) => {
+                            let bias = ctx.tm.konst(32, 0x4000_0000);
+                            (ctx.tm.add(oa, bias), ctx.tm.add(ob, bias))
+                        }
+                        _ => (a, b),
+                    },
+                    _ => (a, b),
+                };
+                let tm = &mut ctx.tm;
                 let c = match (op, signed) {
                     (BinOp::Eq, _) => tm.eq(a, b),
                     (BinOp::Ne, _) => tm.ne(a, b),
