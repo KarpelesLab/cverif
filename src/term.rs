@@ -201,10 +201,7 @@ impl Terms {
     pub fn scale(&mut self, a: T, c: u64) -> T {
         let w = self.width(a);
         let (ta, ka) = self.linear(a);
-        let ta = ta
-            .into_iter()
-            .map(|(t, x)| (t, x.wrapping_mul(c)))
-            .collect();
+        let ta = ta.into_iter().map(|(t, x)| (t, x.wrapping_mul(c))).collect();
         self.mk_sum(w, ta, ka.wrapping_mul(c))
     }
 
@@ -298,11 +295,7 @@ impl Terms {
     pub fn and(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         debug_assert_eq!(w, self.width(b));
-        let (a, b) = if self.as_const(a).is_some() {
-            (b, a)
-        } else {
-            (a, b)
-        };
+        let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
         }
@@ -340,11 +333,7 @@ impl Terms {
     pub fn or(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         debug_assert_eq!(w, self.width(b));
-        let (a, b) = if self.as_const(a).is_some() {
-            (b, a)
-        } else {
-            (a, b)
-        };
+        let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
         }
@@ -370,11 +359,7 @@ impl Terms {
     pub fn xor(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         debug_assert_eq!(w, self.width(b));
-        let (a, b) = if self.as_const(a).is_some() {
-            (b, a)
-        } else {
-            (a, b)
-        };
+        let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return self.konst(w, 0);
         }
@@ -398,8 +383,7 @@ impl Terms {
     }
 
     fn is_complement(&self, a: T, b: T) -> bool {
-        matches!(self.node(a), Node::Not(x) if *x == b)
-            || matches!(self.node(b), Node::Not(x) if *x == a)
+        matches!(self.node(a), Node::Not(x) if *x == b) || matches!(self.node(b), Node::Not(x) if *x == a)
     }
 
     pub fn implies(&mut self, a: T, b: T) -> T {
@@ -492,10 +476,7 @@ impl Terms {
 
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(
-            w >= 1 && lo as u32 + w as u32 <= wa as u32,
-            "extract {lo}+{w} of {wa}"
-        );
+        debug_assert!(w >= 1 && lo as u32 + w as u32 <= wa as u32, "extract {lo}+{w} of {wa}");
         if lo == 0 && w == wa {
             return a;
         }
@@ -537,7 +518,7 @@ impl Terms {
                     self.concat(h, l)
                 }
             }
-            Node::Load(m, addr) if lo % 8 == 0 && w % 8 == 0 => {
+            Node::Load(m, addr) if lo.is_multiple_of(8) && w.is_multiple_of(8) => {
                 let a2 = self.add_const(addr, (lo / 8) as u64);
                 self.load(m, a2, w / 8)
             }
@@ -562,10 +543,7 @@ impl Terms {
                 self.ite(c, x, y)
             }
             Node::Sum(ts, k) if lo == 0 => {
-                let ts = ts
-                    .iter()
-                    .map(|&(t, c)| (self.extract(t, 0, w), c))
-                    .collect();
+                let ts = ts.iter().map(|&(t, c)| (self.extract(t, 0, w), c)).collect();
                 self.mk_sum(w, ts, k)
             }
             Node::Mul(x, y) if lo == 0 => {
@@ -634,10 +612,10 @@ impl Terms {
             (Node::Extract(x, l1), Node::Extract(y, l0)) if x == y && l1 == l0 + wl => {
                 return self.extract(x, l0, w);
             }
-            (Node::Load(m1, a1), Node::Load(m0, a0)) if m1 == m0 && w <= 64 => {
-                if self.const_diff(a1, a0) == Some((wl / 8) as u64) {
-                    return self.load(m0, a0, w / 8);
-                }
+            (Node::Load(m1, a1), Node::Load(m0, a0))
+                if m1 == m0 && w <= 64 && self.const_diff(a1, a0) == Some((wl / 8) as u64) =>
+            {
+                return self.load(m0, a0, w / 8);
             }
             _ => {}
         }
@@ -782,6 +760,8 @@ impl Terms {
         match (self.as_const(a), self.as_const(b)) {
             (Some(x), Some(y)) => return self.boolean(sext64(x, w) < sext64(y, w)),
             (_, Some(y)) if y == smin => return self.fals(),
+            // x <s 0 is the sign bit.
+            (_, Some(0)) => return self.extract(a, w - 1, 1),
             (Some(x), None) => {
                 if x == smax {
                     return self.fals();
@@ -864,18 +844,13 @@ impl Terms {
                 }
                 acc
             }
-            Node::Mul(a, b) => self
-                .eval(a, env, memo)
-                .wrapping_mul(self.eval(b, env, memo)),
+            Node::Mul(a, b) => self.eval(a, env, memo).wrapping_mul(self.eval(b, env, memo)),
             Node::UDiv(a, b) => {
                 let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
                 a.checked_div(b).unwrap_or(0)
             }
             Node::SDiv(a, b) => {
-                let (a, b) = (
-                    sext64(self.eval(a, env, memo), w),
-                    sext64(self.eval(b, env, memo), w),
-                );
+                let (a, b) = (sext64(self.eval(a, env, memo), w), sext64(self.eval(b, env, memo), w));
                 if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
             }
             Node::And(a, b) => self.eval(a, env, memo) & self.eval(b, env, memo),
@@ -910,9 +885,7 @@ impl Terms {
             Node::Extract(a, lo) => self.eval(a, env, memo) >> lo,
             Node::ZExt(a) => self.eval(a, env, memo),
             Node::SExt(a) => sext64(self.eval(a, env, memo), self.width(a)) as u64,
-            Node::Concat(h, l) => {
-                (self.eval(h, env, memo) << self.width(l)) | self.eval(l, env, memo)
-            }
+            Node::Concat(h, l) => (self.eval(h, env, memo) << self.width(l)) | self.eval(l, env, memo),
             Node::Load(mem, a) => {
                 let a = self.eval(a, env, memo);
                 let mut v = 0u64;

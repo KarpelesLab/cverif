@@ -484,11 +484,7 @@ fn decode16(hw: u32, pc: u32, in_it: bool) -> Option<Op> {
             }
         }
         0b00011 => {
-            let op = if hw & 0x200 != 0 {
-                DpOp::Sub
-            } else {
-                DpOp::Add
-            };
+            let op = if hw & 0x200 != 0 { DpOp::Sub } else { DpOp::Add };
             let src = if hw & 0x400 != 0 {
                 imm_op((hw >> 6) & 7)
             } else {
@@ -517,11 +513,7 @@ fn decode16(hw: u32, pc: u32, in_it: bool) -> Option<Op> {
             src: imm_op(imm8),
         },
         0b00110 | 0b00111 => Op::Dp {
-            op: if hw & 0x800 != 0 {
-                DpOp::Sub
-            } else {
-                DpOp::Add
-            },
+            op: if hw & 0x800 != 0 { DpOp::Sub } else { DpOp::Add },
             s,
             rd: Some(r(8)),
             rn: Some(r(8)),
@@ -757,11 +749,7 @@ fn decode16_special(hw: u32) -> Option<Op> {
             if hw & 7 != 0 {
                 return None; // should-be-zero bits
             }
-            if hw & 0x80 != 0 {
-                Op::Blx { rm }
-            } else {
-                Op::Bx { rm }
-            }
+            if hw & 0x80 != 0 { Op::Blx { rm } } else { Op::Bx { rm } }
         }
     })
 }
@@ -909,10 +897,8 @@ fn dp32(op: u32, s: bool, rd: Reg, rn: Reg, mut src: Operand) -> Option<Op> {
         14 => (DpOp::Rsb, false),
         _ => return None,
     };
-    if matches!(
-        dop,
-        DpOp::Add | DpOp::Adc | DpOp::Sub | DpOp::Sbc | DpOp::Rsb
-    ) && let Operand::Imm { carry, .. } = &mut src
+    if matches!(dop, DpOp::Add | DpOp::Adc | DpOp::Sub | DpOp::Sbc | DpOp::Rsb)
+        && let Operand::Imm { carry, .. } = &mut src
     {
         *carry = None;
     }
@@ -930,11 +916,7 @@ fn dp32(op: u32, s: bool, rd: Reg, rn: Reg, mut src: Operand) -> Option<Op> {
     }
     if rn == 15 && matches!(dop, DpOp::Orr | DpOp::Orn) {
         return Some(Op::Dp {
-            op: if dop == DpOp::Orr {
-                DpOp::Mov
-            } else {
-                DpOp::Mvn
-            },
+            op: if dop == DpOp::Orr { DpOp::Mov } else { DpOp::Mvn },
             s,
             rd: Some(rd),
             rn: None,
@@ -1230,12 +1212,7 @@ fn decode32_load_store(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
         return Some(Op::Nop);
     }
     Some(if load {
-        Op::Load {
-            rt,
-            size,
-            signed,
-            addr,
-        }
+        Op::Load { rt, size, signed, addr }
     } else {
         Op::Store { rt, size, addr }
     })
@@ -1308,12 +1285,7 @@ fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
     let op2 = (hw2 >> 4) & 15;
     if hw1 & 0x80 == 0 {
         return match (op1, op2) {
-            (0, 0) if ra == 15 => Some(Op::Mul {
-                s: false,
-                rd,
-                rn,
-                rm,
-            }),
+            (0, 0) if ra == 15 => Some(Op::Mul { s: false, rd, rn, rm }),
             (0, 0) => Some(Op::Mla { rd, rn, rm, ra }),
             (0, 1) => Some(Op::Mls { rd, rn, rm, ra }),
             _ => None, // DSP multiplies
@@ -1395,9 +1367,7 @@ impl fmt::Display for Operand {
                 amount: 0,
             } => write!(f, "{}", R(rm)),
             Operand::Reg {
-                rm,
-                shift: Shift::Rrx,
-                ..
+                rm, shift: Shift::Rrx, ..
             } => write!(f, "{}, rrx", R(rm)),
             Operand::Reg { rm, shift, amount } => {
                 write!(f, "{}, {} #{}", R(rm), shift.name(), amount)
@@ -1472,43 +1442,19 @@ impl fmt::Display for Op {
                         DpOp::Mov,
                         _,
                         Operand::Reg {
-                            rm,
-                            shift: Shift::Rrx,
-                            ..
+                            rm, shift: Shift::Rrx, ..
                         },
                     ) => write!(f, "rrx{} {}, {}", sfx(s), R(rd), R(rm)),
-                    (DpOp::Mov, _, Operand::Reg { rm, shift, amount })
-                        if !(shift == Shift::Lsl && amount == 0) =>
-                    {
-                        write!(
-                            f,
-                            "{}{} {}, {}, #{}",
-                            shift.name(),
-                            sfx(s),
-                            R(rd),
-                            R(rm),
-                            amount
-                        )
+                    (DpOp::Mov, _, Operand::Reg { rm, shift, amount }) if !(shift == Shift::Lsl && amount == 0) => {
+                        write!(f, "{}{} {}, {}, #{}", shift.name(), sfx(s), R(rd), R(rm), amount)
                     }
                     (_, Some(rn), _) => write!(f, "{name}{} {}, {}, {src}", sfx(s), R(rd), R(rn)),
                     (_, None, _) => write!(f, "{name}{} {}, {src}", sfx(s), R(rd)),
                 }
             }
-            Op::ShiftReg {
-                shift,
-                s,
-                rd,
-                rn,
-                rm,
-            } => write!(
-                f,
-                "{}{} {}, {}, {}",
-                shift.name(),
-                sfx(s),
-                R(rd),
-                R(rn),
-                R(rm)
-            ),
+            Op::ShiftReg { shift, s, rd, rn, rm } => {
+                write!(f, "{}{} {}, {}, {}", shift.name(), sfx(s), R(rd), R(rn), R(rm))
+            }
             Op::Movt { rd, imm } => write!(f, "movt {}, #{imm}", R(rd)),
             Op::Adr { rd, target } => write!(f, "adr {}, {target:#x}", R(rd)),
             Op::Mul { s, rd, rn, rm } => {
@@ -1545,12 +1491,7 @@ impl fmt::Display for Op {
                 R(rn),
                 R(rm)
             ),
-            Op::Load {
-                rt,
-                size,
-                signed,
-                addr,
-            } => {
+            Op::Load { rt, size, signed, addr } => {
                 let name = match (size, signed) {
                     (1, false) => "ldrb",
                     (1, true) => "ldrsb",
@@ -1612,16 +1553,9 @@ impl fmt::Display for Op {
             Op::Bl { target } => write!(f, "bl {target:#x}"),
             Op::Bx { rm } => write!(f, "bx {}", R(rm)),
             Op::Blx { rm } => write!(f, "blx {}", R(rm)),
-            Op::Cbz {
-                nonzero,
-                rn,
-                target,
-            } => write!(
-                f,
-                "{} {}, {target:#x}",
-                if nonzero { "cbnz" } else { "cbz" },
-                R(rn)
-            ),
+            Op::Cbz { nonzero, rn, target } => {
+                write!(f, "{} {}, {target:#x}", if nonzero { "cbnz" } else { "cbz" }, R(rn))
+            }
             Op::TableBranch { rn, rm, half } => {
                 if half {
                     write!(f, "tbh [{}, {}, lsl #1]", R(rn), R(rm))
@@ -1637,15 +1571,7 @@ impl fmt::Display for Op {
                     let bit = (mask >> (3 - i)) & 1;
                     f.write_str(if bit == c0 { "t" } else { "e" })?;
                 }
-                write!(
-                    f,
-                    " {}",
-                    if cond == Cond::Al {
-                        "al"
-                    } else {
-                        cond.suffix()
-                    }
-                )
+                write!(f, " {}", if cond == Cond::Al { "al" } else { cond.suffix() })
             }
             Op::Bfi { rd, rn, lsb, width } => {
                 write!(f, "bfi {}, {}, #{lsb}, #{width}", R(rd), R(rn))
@@ -1702,13 +1628,7 @@ impl fmt::Display for Op {
                 shift,
                 amount,
             } => {
-                write!(
-                    f,
-                    "{}sat {}, #{bits}, {}",
-                    if signed { "s" } else { "u" },
-                    R(rd),
-                    R(rn)
-                )?;
+                write!(f, "{}sat {}, #{bits}, {}", if signed { "s" } else { "u" }, R(rd), R(rn))?;
                 if amount != 0 {
                     write!(f, ", {} #{amount}", shift.name())?;
                 }
@@ -1763,10 +1683,7 @@ mod tests {
         assert_eq!(decode(&[0x4f, 0xf0], 0, false), None);
         assert_eq!(decode(&[0x4f, 0xf0, 0xab], 0, false), None);
         assert_eq!(decode(&[0x70, 0x47], 0, false).unwrap().len, 2);
-        assert_eq!(
-            decode(&[0x70, 0x47, 0xff], 0, false).unwrap().op,
-            Op::Bx { rm: 14 }
-        );
+        assert_eq!(decode(&[0x70, 0x47, 0xff], 0, false).unwrap().op, Op::Bx { rm: 14 });
     }
 
     #[test]
@@ -1923,10 +1840,7 @@ mod tests {
     fn wide_data_processing() {
         assert_eq!(text(&[0xf601, 0x70ff], 0), "add r0, r1, #4095");
         assert_eq!(text(&[0xf6a1, 0x0001], 0), "sub r0, r1, #2049");
-        assert_eq!(
-            d(&[0xf6ca, 0x30cd], 0, false).op,
-            Op::Movt { rd: 0, imm: 0xabcd }
-        );
+        assert_eq!(d(&[0xf6ca, 0x30cd], 0, false).op, Op::Movt { rd: 0, imm: 0xabcd });
         assert_eq!(text(&[0xeb18, 0x0f02], 0), "cmn r8, r2");
         // mov.w r0, r1, asr #32
         assert_eq!(
@@ -2001,13 +1915,7 @@ mod tests {
             }
         );
         // adr r1, 0x404 at 0x3f8; ldr r3, [pc, #16] at 0x8002 -> 0x8014 (Align(pc+4, 4))
-        assert_eq!(
-            d(&[0xa102], 0x3f8, false).op,
-            Op::Adr {
-                rd: 1,
-                target: 0x404
-            }
-        );
+        assert_eq!(d(&[0xa102], 0x3f8, false).op, Op::Adr { rd: 1, target: 0x404 });
         assert_eq!(
             d(&[0x4b04], 0x8002, false).op,
             Op::Load {
@@ -2064,14 +1972,8 @@ mod tests {
                 target: 0x45c
             }
         );
-        assert_eq!(
-            d(&[0xf7ff, 0xfff7], 0x46a, false).op,
-            Op::Bl { target: 0x45c }
-        );
-        assert_eq!(
-            d(&[0xf7fe, 0xfd9d], 0x191e, false).op,
-            Op::Bl { target: 0x45c }
-        );
+        assert_eq!(d(&[0xf7ff, 0xfff7], 0x46a, false).op, Op::Bl { target: 0x45c });
+        assert_eq!(d(&[0xf7fe, 0xfd9d], 0x191e, false).op, Op::Bl { target: 0x45c });
         assert_eq!(
             d(&[0xb130], 0x4a0, false).op,
             Op::Cbz {
@@ -2118,10 +2020,7 @@ mod tests {
         assert_eq!(d(&[0xf7f0, 0xa000], 0, false).op, Op::Udf);
         assert_eq!(d(&[0xb672], 0, false).op, Op::Unsupported(0xb672)); // cpsid i
         assert_eq!(d(&[0xbf30], 0, false).op, Op::Unsupported(0xbf30)); // wfi
-        assert_eq!(
-            d(&[0xf3ef, 0x8010], 0, false).op,
-            Op::Unsupported(0xf3ef_8010)
-        ); // mrs
+        assert_eq!(d(&[0xf3ef, 0x8010], 0, false).op, Op::Unsupported(0xf3ef_8010)); // mrs
         assert_eq!(d(&[0xee07, 0x0a90], 0, false).len, 4); // vmov
     }
 

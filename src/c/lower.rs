@@ -153,12 +153,7 @@ impl Lower<'_> {
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
-                let (head, bb, st, end) = (
-                    self.new_block(),
-                    self.new_block(),
-                    self.new_block(),
-                    self.new_block(),
-                );
+                let (head, bb, st, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
                 self.goto(head, head, loc);
                 match c {
                     Some(c) => self.finish(head, Term::Br(c.clone(), bb, end), loc, true),

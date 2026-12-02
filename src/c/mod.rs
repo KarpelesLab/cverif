@@ -19,13 +19,10 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
     let mut prog = ast::Program::new();
     let mut externs = parse::Externs::default();
     for path in paths {
-        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &opts.defines)
-            .map_err(|e| fmt_err(&[], &e))?;
+        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &opts.defines).map_err(|e| fmt_err(&[], &e))?;
         // File ids are per translation unit; rebase them onto the program-wide table.
         let base = prog.files.len() as u16;
-        let toks = pp
-            .preprocess_file(path)
-            .map_err(|e| fmt_err(&pp.files, &e))?;
+        let toks = pp.preprocess_file(path).map_err(|e| fmt_err(&pp.files, &e))?;
         let files: Vec<PathBuf> = pp.files.clone();
         let toks = toks
             .into_iter()
@@ -34,8 +31,7 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
                 t
             })
             .collect();
-        prog.files
-            .extend(files.iter().map(|f| f.display().to_string()));
+        prog.files.extend(files.iter().map(|f| f.display().to_string()));
         parse::parse_unit(&mut prog, &mut externs, toks).map_err(|mut e| {
             e.loc.file -= base;
             fmt_err(&files, &e)

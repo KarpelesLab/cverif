@@ -191,10 +191,7 @@ fn parse_imm(s: &str) -> Option<i64> {
 }
 
 fn is_shift_part(s: &str) -> bool {
-    ["lsl ", "lsr ", "asr ", "ror "]
-        .iter()
-        .any(|p| s.starts_with(p))
-        || s == "rrx"
+    ["lsl ", "lsr ", "asr ", "ror "].iter().any(|p| s.starts_with(p)) || s == "rrx"
 }
 
 /// Turn one objdump line into the decoder's `Display` syntax.
@@ -271,8 +268,7 @@ fn normalize(line: &Line, it_cond: Option<Cond>) -> String {
 
     // Two-operand forms -> three-operand forms.
     const THREE: &[&str] = &[
-        "add", "sub", "and", "eor", "orr", "orn", "bic", "adc", "sbc", "rsb", "lsl", "lsr", "asr",
-        "ror", "mul",
+        "add", "sub", "and", "eor", "orr", "orn", "bic", "adc", "sbc", "rsb", "lsl", "lsr", "asr", "ror", "mul",
     ];
     let base = mnem.strip_suffix('s').unwrap_or(&mnem);
     if THREE.contains(&base) || THREE.contains(&mnem.as_str()) {
@@ -483,9 +479,8 @@ fn check_listing(tag: &str, text: &str, stats: &mut Stats) {
         }
         if let Op::Unsupported(_) = insn.op {
             *stats.unsupported.entry(line.mnem.clone()).or_default() += 1;
-            let tolerated = stats.any_unsupported
-                || unsupported_ok(&line.mnem)
-                || (stats.lenient && lenient_unsupported(line));
+            let tolerated =
+                stats.any_unsupported || unsupported_ok(&line.mnem) || (stats.lenient && lenient_unsupported(line));
             if !tolerated {
                 stats.mismatches.push(format!(
                     "{tag} {:x}: unexpectedly unsupported: {} {} [{:02x?}]",
@@ -1234,11 +1229,7 @@ fn thumb_compiled_c_matches_objdump() {
             ])
             .arg(format!("-mcpu={cpu}"))
             .arg(opt)
-            .args([
-                "-Wl,-e,sw",
-                "-Wl,-Ttext=0x8000",
-                "-Wl,--unresolved-symbols=ignore-all",
-            ])
+            .args(["-Wl,-e,sw", "-Wl,-Ttext=0x8000", "-Wl,--unresolved-symbols=ignore-all"])
             .arg("-o")
             .arg(&elf)
             .args(&srcs)
@@ -1296,9 +1287,7 @@ fn assemble_and_check(dir: &Path, name: &str, asm: &str, stats: &mut Stats) {
     let obj = dir.join(format!("{name}.o"));
     std::fs::write(&src, asm).unwrap();
     let mut cmd = Command::new(GCC);
-    cmd.args(["-mthumb", "-c", "-mcpu=cortex-m4", "-o"])
-        .arg(&obj)
-        .arg(&src);
+    cmd.args(["-mthumb", "-c", "-mcpu=cortex-m4", "-o"]).arg(&obj).arg(&src);
     run(&mut cmd);
     let text = run(Command::new(OBJDUMP).arg("-d").arg(&obj));
     check_listing(name, &text, stats);

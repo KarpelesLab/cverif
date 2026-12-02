@@ -269,38 +269,14 @@ impl Program {
         let base = [
             Type::Void,
             Type::Bool,
-            Type::Int {
-                size: 1,
-                signed: false,
-            },
-            Type::Int {
-                size: 1,
-                signed: true,
-            },
-            Type::Int {
-                size: 2,
-                signed: true,
-            },
-            Type::Int {
-                size: 2,
-                signed: false,
-            },
-            Type::Int {
-                size: 4,
-                signed: true,
-            },
-            Type::Int {
-                size: 4,
-                signed: false,
-            },
-            Type::Int {
-                size: 8,
-                signed: true,
-            },
-            Type::Int {
-                size: 8,
-                signed: false,
-            },
+            Type::Int { size: 1, signed: false },
+            Type::Int { size: 1, signed: true },
+            Type::Int { size: 2, signed: true },
+            Type::Int { size: 2, signed: false },
+            Type::Int { size: 4, signed: true },
+            Type::Int { size: 4, signed: false },
+            Type::Int { size: 8, signed: true },
+            Type::Int { size: 8, signed: false },
             Type::Float { size: 4 },
             Type::Float { size: 8 },
         ];

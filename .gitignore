@@ -1,1 +1,4 @@
 /target
+**/*.rs.bk
+# No dependencies: the lock file is intentionally not committed.
+/Cargo.lock

@@ -19,10 +19,7 @@ pub struct CError {
 pub type Res<T> = Result<T, CError>;
 
 pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Res<T> {
-    Err(CError {
-        loc,
-        msg: msg.into(),
-    })
+    Err(CError { loc, msg: msg.into() })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,9 +47,7 @@ pub struct Token {
 
 impl Token {
     fn hidden(&self, name: &str) -> bool {
-        self.hide
-            .as_ref()
-            .is_some_and(|h| h.iter().any(|n| &**n == name))
+        self.hide.as_ref().is_some_and(|h| h.iter().any(|n| &**n == name))
     }
 
     pub fn is_punct(&self, p: &str) -> bool {
@@ -92,9 +87,9 @@ impl Token {
 }
 
 const PUNCTS: &[&str] = &[
-    "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=",
-    "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "[", "]", "(", ")", "{", "}", ".", "&", "*",
-    "+", "-", "~", "!", "/", "%", "<", ">", "^", "|", "?", ":", ";", "=", ",", "#",
+    "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=",
+    "-=", "&=", "^=", "|=", "##", "[", "]", "(", ")", "{", "}", ".", "&", "*", "+", "-", "~", "!", "/", "%", "<", ">",
+    "^", "|", "?", ":", ";", "=", ",", "#",
 ];
 
 fn read_escape(b: &[u8], i: &mut usize) -> u32 {
@@ -149,10 +144,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             i += 1;
             continue;
         }
-        if c == b'\\'
-            && i + 1 < b.len()
-            && (b[i + 1] == b'\n' || (b[i + 1] == b'\r' && b.get(i + 2) == Some(&b'\n')))
-        {
+        if c == b'\\' && i + 1 < b.len() && (b[i + 1] == b'\n' || (b[i + 1] == b'\r' && b.get(i + 2) == Some(&b'\n'))) {
             i += if b[i + 1] == b'\n' { 2 } else { 3 };
             line += 1;
             space = true;
@@ -193,9 +185,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             continue;
         }
         let start = i;
-        let tok = if c.is_ascii_digit()
-            || (c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
-        {
+        let tok = if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             i += 1;
             while i < b.len() {
                 let d = b[i];
@@ -214,8 +204,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             }
             Tok::Num(src[start..i].into())
         } else if (c == b'"' || c == b'\'')
-            || ((c == b'L' || c == b'u' || c == b'U')
-                && matches!(b.get(i + 1), Some(b'"') | Some(b'\'')))
+            || ((c == b'L' || c == b'u' || c == b'U') && matches!(b.get(i + 1), Some(b'"') | Some(b'\'')))
             || (c == b'u' && b.get(i + 1) == Some(&b'8') && b.get(i + 2) == Some(&b'"'))
         {
             while b[i] != b'"' && b[i] != b'\'' {
@@ -324,10 +313,7 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
         "typedef unsigned int size_t; typedef int ptrdiff_t; typedef unsigned int wchar_t;\n#define NULL ((void*)0)\n\
          #define offsetof(t, m) __builtin_offsetof(t, m)\n",
     ),
-    (
-        "stdbool.h",
-        "#define bool _Bool\n#define true 1\n#define false 0\n",
-    ),
+    ("stdbool.h", "#define bool _Bool\n#define true 1\n#define false 0\n"),
     (
         "limits.h",
         "#define CHAR_BIT 8\n#define SCHAR_MIN (-128)\n#define SCHAR_MAX 127\n#define UCHAR_MAX 255\n#define CHAR_MIN 0\n#define CHAR_MAX 255\n\
@@ -427,13 +413,7 @@ impl Preprocessor {
         tokenize(src, id)
     }
 
-    fn include(
-        &mut self,
-        name: &str,
-        angled: bool,
-        cur: Option<&Path>,
-        loc: Loc,
-    ) -> Res<Vec<Token>> {
+    fn include(&mut self, name: &str, angled: bool, cur: Option<&Path>, loc: Loc) -> Res<Vec<Token>> {
         let mut cands = Vec::new();
         if !angled && let Some(dir) = cur.and_then(|c| c.parent()) {
             cands.push(dir.join(name));
@@ -473,12 +453,7 @@ impl Preprocessor {
     }
 
     /// Expand macros in `input`; with `directives`, also process preprocessor directives.
-    fn run(
-        &mut self,
-        mut input: VecDeque<Token>,
-        directives: bool,
-        cur: Option<PathBuf>,
-    ) -> Res<Vec<Token>> {
+    fn run(&mut self, mut input: VecDeque<Token>, directives: bool, cur: Option<PathBuf>) -> Res<Vec<Token>> {
         let mut out = Vec::new();
         let mut conds: Vec<Cond> = Vec::new();
         while let Some(t) = input.pop_front() {
@@ -488,14 +463,7 @@ impl Preprocessor {
                 while input.front().is_some_and(|n| !n.bol) {
                     line.push(input.pop_front().unwrap());
                 }
-                self.directive(
-                    t.loc,
-                    line,
-                    &mut conds,
-                    &mut input,
-                    &mut out,
-                    cur.as_deref(),
-                )?;
+                self.directive(t.loc, line, &mut conds, &mut input, &mut out, cur.as_deref())?;
                 continue;
             }
             if !active {
@@ -519,31 +487,21 @@ impl Preprocessor {
                 }
                 if !t.hidden(name)
                     && let Some(m) = self.macros.get(name).cloned()
+                    && self.expand_macro(&t, name.clone(), &m, &mut input)?
                 {
-                    if self.expand_macro(&t, name.clone(), &m, &mut input)? {
-                        continue;
-                    }
+                    continue;
                 }
             }
             out.push(t);
         }
         if !conds.is_empty() {
-            return err(
-                out.last().map(|t| t.loc).unwrap_or_default(),
-                "unterminated #if",
-            );
+            return err(out.last().map(|t| t.loc).unwrap_or_default(), "unterminated #if");
         }
         Ok(out)
     }
 
     /// Returns false if `t` names a function-like macro not followed by `(`.
-    fn expand_macro(
-        &mut self,
-        t: &Token,
-        name: Rc<str>,
-        m: &Macro,
-        input: &mut VecDeque<Token>,
-    ) -> Res<bool> {
+    fn expand_macro(&mut self, t: &Token, name: Rc<str>, m: &Macro, input: &mut VecDeque<Token>) -> Res<bool> {
         let mut hide: Vec<Rc<str>> = t.hide.as_ref().map(|h| (**h).clone()).unwrap_or_default();
         hide.push(name.clone());
         let mut body: Vec<Token>;
@@ -567,10 +525,7 @@ impl Preprocessor {
                         break;
                     }
                     depth -= 1;
-                } else if a.is_punct(",")
-                    && depth == 0
-                    && (args.len() < m.params.len() || !m.variadic)
-                {
+                } else if a.is_punct(",") && depth == 0 && (args.len() < m.params.len() || !m.variadic) {
                     args.push(Vec::new());
                     continue;
                 }
@@ -586,10 +541,7 @@ impl Preprocessor {
             if args.len() != nparams {
                 return err(
                     t.loc,
-                    format!(
-                        "macro {name} expects {nparams} arguments, got {}",
-                        args.len()
-                    ),
+                    format!("macro {name} expects {nparams} arguments, got {}", args.len()),
                 );
             }
             let param_index = |tk: &Token| -> Option<usize> {
@@ -623,8 +575,8 @@ impl Preprocessor {
                     i += 2;
                     continue;
                 }
-                let pasting = m.body.get(i + 1).is_some_and(|n| n.is_punct("##"))
-                    || (i > 0 && m.body[i - 1].is_punct("##"));
+                let pasting =
+                    m.body.get(i + 1).is_some_and(|n| n.is_punct("##")) || (i > 0 && m.body[i - 1].is_punct("##"));
                 if let Some(pi) = param_index(bt) {
                     let mut arg = if pasting {
                         args[pi].clone()
@@ -783,10 +735,7 @@ impl Preprocessor {
                             m.variadic = true;
                         } else if let Some(p) = t.ident() {
                             if rest.get(i).is_some_and(|n| n.is_punct("...")) {
-                                return err(
-                                    loc,
-                                    "named variadic macro parameters are not supported",
-                                );
+                                return err(loc, "named variadic macro parameters are not supported");
                             }
                             m.params.push(p.clone());
                         } else if !t.is_punct(",") {
@@ -831,10 +780,7 @@ impl Preprocessor {
                 let _ = input;
             }
             "pragma" => {
-                if rest
-                    .first()
-                    .and_then(|t| t.ident())
-                    .is_some_and(|i| &**i == "once")
+                if rest.first().and_then(|t| t.ident()).is_some_and(|i| &**i == "once")
                     && let Some(c) = cur
                 {
                     self.once.push(c.to_path_buf());
@@ -1032,9 +978,7 @@ pub fn parse_int(s: &str) -> Option<(u64, bool, u8)> {
     } else {
         (&lower[..], 10)
     };
-    let end = digits
-        .find(|c: char| !c.is_digit(radix))
-        .unwrap_or(digits.len());
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
     let (num, suffix) = digits.split_at(end);
     let (unsigned, longs) = match suffix {
         "" => (false, 0),

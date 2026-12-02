@@ -136,8 +136,7 @@ impl VarHeap {
             if child >= n {
                 break;
             }
-            if child + 1 < n && act[self.heap[child + 1] as usize] > act[self.heap[child] as usize]
-            {
+            if child + 1 < n && act[self.heap[child + 1] as usize] > act[self.heap[child] as usize] {
                 child += 1;
             }
             let cv = self.heap[child];
@@ -385,16 +384,9 @@ impl Solver {
 
     fn alloc_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> u32 {
         let cr = self.arena.len();
-        assert!(
-            cr + lits.len() + HDR + 1 < BIN as usize,
-            "clause arena overflow"
-        );
+        assert!(cr + lits.len() + HDR + 1 < BIN as usize, "clause arena overflow");
         self.arena.push(lits.len() as u32);
-        self.arena.push(if learnt {
-            F_LEARNT | lbd << LBD_SHIFT
-        } else {
-            0
-        });
+        self.arena.push(if learnt { F_LEARNT | lbd << LBD_SHIFT } else { 0 });
         self.arena.extend(lits.iter().map(|l| l.0));
         if learnt {
             self.arena.push(0f32.to_bits());
@@ -407,14 +399,8 @@ impl Solver {
         let l0 = Lit(self.arena[c + HDR]);
         let l1 = Lit(self.arena[c + HDR + 1]);
         let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
-        self.watches[(!l0).0 as usize].push(Watcher {
-            cref: tag,
-            blocker: l1,
-        });
-        self.watches[(!l1).0 as usize].push(Watcher {
-            cref: tag,
-            blocker: l0,
-        });
+        self.watches[(!l0).0 as usize].push(Watcher { cref: tag, blocker: l1 });
+        self.watches[(!l1).0 as usize].push(Watcher { cref: tag, blocker: l0 });
     }
 
     #[inline]
@@ -681,8 +667,7 @@ impl Solver {
                 if l.var() == qv || self.seen[v] != 0 || self.level[v] == 0 {
                     continue;
                 }
-                if self.reason[v] != NO_REF && (1u32 << (self.level[v] & 31)) & abstract_levels != 0
-                {
+                if self.reason[v] != NO_REF && (1u32 << (self.level[v] & 31)) & abstract_levels != 0 {
                     self.seen[v] = 1;
                     self.stack.push(l);
                     self.toclear.push(l);
@@ -732,8 +717,7 @@ impl Solver {
         for list in [&mut self.clauses, &mut self.learnts] {
             for cr in list.iter_mut() {
                 let old = *cr as usize;
-                let total =
-                    HDR + self.arena[old] as usize + (self.arena[old + 1] & F_LEARNT) as usize;
+                let total = HDR + self.arena[old] as usize + (self.arena[old + 1] & F_LEARNT) as usize;
                 let n = new.len() as u32;
                 new.extend_from_slice(&self.arena[old..old + total]);
                 // Leave a forwarding pointer behind.
@@ -774,8 +758,7 @@ impl Solver {
             self.mark_deleted(cr);
         }
         let arena = &self.arena;
-        self.learnts
-            .retain(|&cr| arena[cr as usize + 1] & F_DELETED == 0);
+        self.learnts.retain(|&cr| arena[cr as usize + 1] & F_DELETED == 0);
         self.sweep();
     }
 
@@ -867,8 +850,7 @@ impl Solver {
                 }
                 if self.conflicts >= self.next_reduce {
                     self.reductions += 1;
-                    self.next_reduce =
-                        self.conflicts + self.reduce_first + self.reduce_inc * self.reductions;
+                    self.next_reduce = self.conflicts + self.reduce_first + self.reduce_inc * self.reductions;
                     self.reduce_db();
                 }
                 // Assumptions are the first decisions.
@@ -1120,15 +1102,9 @@ mod tests {
         assert!(!s.model_value(a) && !s.model_value(b) && !s.model_value(c));
         // Contradictory assumptions.
         assert_eq!(s.solve(&[pos(a), neg(a)], NO_LIMIT), SatResult::Unsat);
-        assert_eq!(
-            s.solve(&[neg(b), pos(c), pos(b)], NO_LIMIT),
-            SatResult::Unsat
-        );
+        assert_eq!(s.solve(&[neg(b), pos(c), pos(b)], NO_LIMIT), SatResult::Unsat);
         // Duplicate assumptions are fine.
-        assert_eq!(
-            s.solve(&[pos(a), pos(a), pos(c), pos(a)], NO_LIMIT),
-            SatResult::Sat
-        );
+        assert_eq!(s.solve(&[pos(a), pos(a), pos(c), pos(a)], NO_LIMIT), SatResult::Sat);
         assert!(s.model_value(a) && s.model_value(b) && s.model_value(c));
         // Assumption falsified at level 0.
         assert!(s.add_clause(&[neg(a)]));
@@ -1189,13 +1165,7 @@ mod tests {
         for n in 1..=6 {
             let mut s = Solver::new();
             pigeonhole(&mut s, n + 1, n);
-            assert_eq!(
-                s.solve(&[], NO_LIMIT),
-                SatResult::Unsat,
-                "php({},{})",
-                n + 1,
-                n
-            );
+            assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat, "php({},{})", n + 1, n);
             let mut s = Solver::new();
             let cl = pigeonhole(&mut s, n, n);
             assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat, "php({n},{n})");
@@ -1240,9 +1210,7 @@ mod tests {
         let mut found_unknown = false;
         for _ in 0..20 {
             let mut s = Solver::new();
-            let clauses: Vec<Vec<Lit>> = (0..n * 4)
-                .map(|_| (0..3).map(|_| rng.lit(n)).collect())
-                .collect();
+            let clauses: Vec<Vec<Lit>> = (0..n * 4).map(|_| (0..3).map(|_| rng.lit(n)).collect()).collect();
             for c in &clauses {
                 s.add_clause(c);
             }
@@ -1286,15 +1254,9 @@ mod tests {
             let mixed = iter % 3 == 0;
             // Around the phase transition (4.26 for 3-SAT); mixed widths
             // contain units and binaries, so use fewer clauses.
-            let ratio = if mixed {
-                20 + rng.below(20)
-            } else {
-                36 + rng.below(14)
-            };
+            let ratio = if mixed { 20 + rng.below(20) } else { 36 + rng.below(14) };
             let nclauses = (nvars as u64 * ratio / 10) as usize;
-            let clauses: Vec<Vec<Lit>> = (0..nclauses)
-                .map(|_| random_clause(&mut rng, nvars, mixed))
-                .collect();
+            let clauses: Vec<Vec<Lit>> = (0..nclauses).map(|_| random_clause(&mut rng, nvars, mixed)).collect();
             let mut s = Solver::new();
             if iter % 2 == 0 {
                 // Stress clause deletion and arena compaction.
@@ -1331,13 +1293,7 @@ mod tests {
                     &format!("iter {iter} round {round}"),
                 );
             }
-            check(
-                &mut s,
-                nvars,
-                &clauses,
-                &[],
-                &format!("iter {iter} plain again"),
-            );
+            check(&mut s, nvars, &clauses, &[], &format!("iter {iter} plain again"));
         }
         // Make sure the generator really straddles the phase transition.
         assert!(sat > 500 && unsat > 500, "sat {sat} unsat {unsat}");
@@ -1397,9 +1353,7 @@ mod tests {
         let n = 130u32;
         let mut reductions = 0;
         for iter in 0..12 {
-            let clauses: Vec<Vec<Lit>> = (0..n * 43 / 10)
-                .map(|_| (0..3).map(|_| rng.lit(n)).collect())
-                .collect();
+            let clauses: Vec<Vec<Lit>> = (0..n * 43 / 10).map(|_| (0..3).map(|_| rng.lit(n)).collect()).collect();
             let mut a = Solver::new();
             let mut b = Solver::new();
             b.reduce_first = 50;
@@ -1423,10 +1377,7 @@ mod tests {
             }
             reductions += b.reductions;
         }
-        assert!(
-            reductions > 0,
-            "clause database reduction was never exercised"
-        );
+        assert!(reductions > 0, "clause database reduction was never exercised");
     }
 
     // ---- circuit-style tests -------------------------------------------
@@ -1617,10 +1568,7 @@ mod tests {
         asm.extend(c.fix(&r2, 0x1234_5678));
         assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
         assert_eq!(c.value(&a), 0xdead_beef);
-        assert_eq!(
-            c.value(&b),
-            0x1234_5678u64.wrapping_sub(0xdead_beef) & 0xffff_ffff
-        );
+        assert_eq!(c.value(&b), 0x1234_5678u64.wrapping_sub(0xdead_beef) & 0xffff_ffff);
         assert_eq!(c.value(&r1), 0x1234_5678);
         assert_eq!(c.value(&r3), 0x1234_5678);
 
@@ -1651,10 +1599,7 @@ mod tests {
         eprintln!("assoc16: {:?}, stats {:?}", t.elapsed(), c.s.stats());
         assert_eq!(c.s.solve(&[!d], NO_LIMIT), SatResult::Sat);
         let mask = (1u64 << n) - 1;
-        assert_eq!(
-            c.value(&l),
-            (c.value(&x) + c.value(&y) + c.value(&z)) & mask
-        );
+        assert_eq!(c.value(&l), (c.value(&x) + c.value(&y) + c.value(&z)) & mask);
         assert_eq!(c.value(&r), c.value(&l));
     }
 
@@ -1721,11 +1666,7 @@ mod tests {
             }
         }
         let problem_words: usize = c.clauses.iter().map(|cl| cl.len() + HDR).sum();
-        assert!(
-            c.s.arena.len() < 4 * problem_words,
-            "arena grew to {}",
-            c.s.arena.len()
-        );
+        assert!(c.s.arena.len() < 4 * problem_words, "arena grew to {}", c.s.arena.len());
     }
 
     /// Performance probes; run with

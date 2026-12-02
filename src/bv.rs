@@ -248,7 +248,11 @@ impl Prover {
         let m = mask(w as u8);
         let c = c & m;
         let nc = c.wrapping_neg() & m;
-        let (c, negate) = if nc.count_ones() < c.count_ones() { (nc, true) } else { (c, false) };
+        let (c, negate) = if nc.count_ones() < c.count_ones() {
+            (nc, true)
+        } else {
+            (c, false)
+        };
         let mut acc = vec![ff; w];
         for i in 0..w {
             if c >> i & 1 == 1 {
@@ -292,7 +296,9 @@ impl Prover {
         // Amounts >= w (for non power-of-two widths this also needs the in-range check).
         let mut over = self.any(&amt[stages.min(amt.len())..]);
         if !w.is_power_of_two() {
-            let wbits: Vec<Lit> = (0..amt.len()).map(|i| self.konst(i < 64 && (w as u64) >> i & 1 == 1)).collect();
+            let wbits: Vec<Lit> = (0..amt.len())
+                .map(|i| self.konst(i < 64 && (w as u64) >> i & 1 == 1))
+                .collect();
             let lt = self.ult(amt, &wbits);
             over = self.or(over, !lt);
         }
@@ -343,7 +349,7 @@ impl Prover {
 
     // ----- term translation -------------------------------------------------
 
-    fn children(n: &Node) -> Vec<T> {
+    pub fn children_of(n: &Node) -> Vec<T> {
         match n {
             Node::Const(_) | Node::Sym(_) => vec![],
             Node::Sum(ts, _) => ts.iter().map(|x| x.0).collect(),
@@ -361,7 +367,9 @@ impl Prover {
             | Node::Slt(a, b)
             | Node::Concat(a, b) => vec![*a, *b],
             Node::Ite(c, a, b) => vec![*c, *a, *b],
-            Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Load(_, a) | Node::Clz(a) => vec![*a],
+            Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Load(_, a) | Node::Clz(a) => {
+                vec![*a]
+            }
         }
     }
 
@@ -372,7 +380,10 @@ impl Prover {
                 stack.pop();
                 continue;
             }
-            let missing: Vec<T> = Self::children(tm.node(t)).into_iter().filter(|k| !self.bits.contains_key(k)).collect();
+            let missing: Vec<T> = Self::children_of(tm.node(t))
+                .into_iter()
+                .filter(|k| !self.bits.contains_key(k))
+                .collect();
             if !missing.is_empty() {
                 stack.extend(missing);
                 continue;
@@ -408,7 +419,11 @@ impl Prover {
             }
         }
         let list = self.loads.entry(mem).or_default();
-        list.push(LoadByte { addr, addr_bits, val: val.clone() });
+        list.push(LoadByte {
+            addr,
+            addr_bits,
+            val: val.clone(),
+        });
         self.load_index.insert((mem, addr), list.len() - 1);
         val
     }
@@ -743,7 +758,13 @@ mod tests {
                 let g = tm.eq(a, b);
                 if let Verdict::Refuted(env) = p.prove(&mut tm, &[], g) {
                     let mut memo = HashMap::new();
-                    assert_ne!(tm.eval(a, &env, &mut memo), tm.eval(b, &env, &mut memo), "{} vs {}", tm.show(a), tm.show(b));
+                    assert_ne!(
+                        tm.eval(a, &env, &mut memo),
+                        tm.eval(b, &env, &mut memo),
+                        "{} vs {}",
+                        tm.show(a),
+                        tm.show(b)
+                    );
                 }
             }
         }

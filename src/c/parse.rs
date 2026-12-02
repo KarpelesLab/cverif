@@ -99,11 +99,7 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
 #[derive(Default)]
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
-pub fn parse_unit(
-    prog: &mut Program,
-    externs: &mut Externs,
-    toks: Vec<Token>,
-) -> Result<(), CError> {
+pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
     let mut p = Parser {
         prog,
         toks,
@@ -168,10 +164,7 @@ impl<'a> Parser<'a> {
         if self.eat(p) {
             Ok(())
         } else {
-            err(
-                self.loc(),
-                format!("expected '{p}' but found '{}'", self.tok().text()),
-            )
+            err(self.loc(), format!("expected '{p}' but found '{}'", self.tok().text()))
         }
     }
 
@@ -217,9 +210,7 @@ impl<'a> Parser<'a> {
 
     fn is_typename_at(&self, n: usize) -> bool {
         match self.peek_at(n).ident() {
-            Some(s) => {
-                TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_)))
-            }
+            Some(s) => TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_))),
             None => false,
         }
     }
@@ -255,8 +246,7 @@ impl<'a> Parser<'a> {
     fn declspec(&mut self) -> Res<(TypeId, Spec)> {
         let mut spec = Spec::default();
         let mut base: Option<TypeId> = None;
-        let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) =
-            (0, 0, false, false, 0, 0);
+        let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) = (0, 0, false, false, 0, 0);
         let mut other: Option<&'static str> = None;
         loop {
             self.attrs()?;
@@ -325,10 +315,7 @@ impl<'a> Parser<'a> {
         } else if n_long + n_int > 0 || signed || unsigned {
             if unsigned { UINT } else { INT }
         } else {
-            return err(
-                self.loc(),
-                format!("type expected, found '{}'", self.tok().text()),
-            );
+            return err(self.loc(), format!("type expected, found '{}'", self.tok().text()));
         };
         Ok((ty, spec))
     }
@@ -408,17 +395,9 @@ impl<'a> Parser<'a> {
                 None => return err(self.loc(), "field has incomplete type"),
             };
             let falign = if packed { 1 } else { self.prog.align_of(fty) };
-            let off = if is_union {
-                0
-            } else {
-                size.next_multiple_of(falign)
-            };
+            let off = if is_union { 0 } else { size.next_multiple_of(falign) };
             align = align.max(falign);
-            size = if is_union {
-                size.max(fsize)
-            } else {
-                off + fsize
-            };
+            size = if is_union { size.max(fsize) } else { off + fsize };
             match name {
                 Some(name) => fields.push(Field {
                     name,
@@ -448,7 +427,11 @@ impl<'a> Parser<'a> {
 
     fn enum_spec(&mut self) -> Res<TypeId> {
         self.attrs()?;
-        let name = if self.tok().ident().is_some() && !self.is("{") { Some(self.ident()?) } else { None };
+        let name = if self.tok().ident().is_some() && !self.is("{") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         if !self.eat("{") {
             // Reference to a previously defined enum (or an incomplete one, assumed int-sized).
             return Ok(name.and_then(|n| self.lookup_tag(&n)).unwrap_or(INT));
@@ -473,7 +456,13 @@ impl<'a> Parser<'a> {
         self.attrs()?;
         // arm-none-eabi defaults to -fshort-enums: the smallest type that holds all values.
         let ty = if lo >= 0 {
-            if hi <= 0xff { UCHAR } else if hi <= 0xffff { USHORT } else { UINT }
+            if hi <= 0xff {
+                UCHAR
+            } else if hi <= 0xffff {
+                USHORT
+            } else {
+                UINT
+            }
         } else if lo >= -128 && hi <= 127 {
             SCHAR
         } else if lo >= -32768 && hi <= 32767 {
@@ -515,10 +504,7 @@ impl<'a> Parser<'a> {
             loop {
                 if self.eat_kw("const") {
                     self.last_const = true;
-                } else if !(self.eat_kw("volatile")
-                    || self.eat_kw("restrict")
-                    || self.eat_kw("_Atomic"))
-                {
+                } else if !(self.eat_kw("volatile") || self.eat_kw("restrict") || self.eat_kw("_Atomic")) {
                     break;
                 }
             }
@@ -617,11 +603,7 @@ impl<'a> Parser<'a> {
             }))));
         }
         if self.eat("[") {
-            while self.eat_kw("static")
-                || self.eat_kw("const")
-                || self.eat_kw("restrict")
-                || self.eat_kw("volatile")
-            {}
+            while self.eat_kw("static") || self.eat_kw("const") || self.eat_kw("restrict") || self.eat_kw("volatile") {}
             let n = if self.is("]") {
                 None
             } else {
@@ -693,10 +675,8 @@ impl<'a> Parser<'a> {
         let id = match existing {
             Some(id) => {
                 let f = &mut self.prog.funcs[id as usize];
-                if !f.ty.proto || ft.proto {
-                    if f.body.is_none() {
-                        f.ty = ft;
-                    }
+                if (!f.ty.proto || ft.proto) && f.body.is_none() {
+                    f.ty = ft;
                 }
                 f.is_inline |= spec.is_inline;
                 id
@@ -755,11 +735,7 @@ impl<'a> Parser<'a> {
             self.externs.insert(name.clone(), Sym::Global(id));
         }
         // A later declaration may complete an array type.
-        if self
-            .prog
-            .size_of(self.prog.globals[id as usize].ty)
-            .is_none()
-        {
+        if self.prog.size_of(self.prog.globals[id as usize].ty).is_none() {
             self.prog.globals[id as usize].ty = d.ty;
         }
         if self.eat("=") {
@@ -804,13 +780,7 @@ impl<'a> Parser<'a> {
 
     /// Parse an initializer for an object of type `ty` at `off`, appending scalar stores.
     /// Returns the type, completed if it was an array of unknown size.
-    fn initializer(
-        &mut self,
-        ty: TypeId,
-        off: u32,
-        items: &mut Vec<(u32, Expr)>,
-        top: bool,
-    ) -> Res<TypeId> {
+    fn initializer(&mut self, ty: TypeId, off: u32, items: &mut Vec<(u32, Expr)>, top: bool) -> Res<TypeId> {
         let loc = self.loc();
         match self.prog.ty(ty).clone() {
             Type::Array(elem, len) => {
@@ -819,8 +789,7 @@ impl<'a> Parser<'a> {
                     None => return err(loc, "array of incomplete type"),
                 };
                 // String literal initialising a char array.
-                let braced_str =
-                    self.is("{") && matches!(self.peek_at(1).tok, Tok::Str(_)) && esize == 1;
+                let braced_str = self.is("{") && matches!(self.peek_at(1).tok, Tok::Str(_)) && esize == 1;
                 if esize == 1 && (matches!(self.tok().tok, Tok::Str(_)) || braced_str) {
                     if braced_str {
                         self.pos += 1;
@@ -880,9 +849,7 @@ impl<'a> Parser<'a> {
                 if braces {
                     self.expect("}")?;
                 }
-                Ok(self
-                    .prog
-                    .intern(Type::Array(elem, Some(len.unwrap_or(max)))))
+                Ok(self.prog.intern(Type::Array(elem, Some(len.unwrap_or(max)))))
             }
             Type::Record(r) => {
                 if !self.is("{") {
@@ -952,10 +919,7 @@ impl<'a> Parser<'a> {
 
     fn func_body(&mut self, id: u32, ft: &Rc<FuncType>, d: &Declarator) -> Res<()> {
         if self.prog.funcs[id as usize].body.is_some() {
-            return err(
-                d.loc,
-                format!("redefinition of {}", self.prog.funcs[id as usize].name),
-            );
+            return err(d.loc, format!("redefinition of {}", self.prog.funcs[id as usize].name));
         }
         if ft.variadic {
             return err(d.loc, "defining variadic functions is not supported yet");
@@ -965,12 +929,7 @@ impl<'a> Parser<'a> {
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
         for (i, &pty) in ft.params.iter().enumerate() {
-            let name: Rc<str> = d
-                .params
-                .get(i)
-                .cloned()
-                .flatten()
-                .unwrap_or_else(|| "".into());
+            let name: Rc<str> = d.params.get(i).cloned().flatten().unwrap_or_else(|| "".into());
             self.locals.push(Local {
                 name: name.clone(),
                 ty: pty,
@@ -1038,10 +997,7 @@ impl<'a> Parser<'a> {
                 let id = self.declare_func(&name, ft, &spec, d.loc);
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
-                let gid = match self.scopes[0]
-                    .get(&name)
-                    .or_else(|| self.externs.get(&name))
-                {
+                let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
                     Some(Sym::Global(g)) => *g,
                     _ => {
                         let save = self.scopes.len();
@@ -1182,16 +1138,9 @@ impl<'a> Parser<'a> {
                         let e = self.expr()?;
                         let e = self.rval(e);
                         self.expect(";")?;
-                        Some(Box::new(Stmt {
-                            kind: SK::Expr(e),
-                            loc,
-                        }))
+                        Some(Box::new(Stmt { kind: SK::Expr(e), loc }))
                     };
-                    let cond = if self.is(";") {
-                        None
-                    } else {
-                        Some(self.cond_expr()?)
-                    };
+                    let cond = if self.is(";") { None } else { Some(self.cond_expr()?) };
                     self.expect(";")?;
                     let step = if self.is(")") {
                         None
@@ -1222,10 +1171,7 @@ impl<'a> Parser<'a> {
                         return err(self.loc(), "case ranges are not supported");
                     }
                     self.expect(":")?;
-                    let mut items = vec![Stmt {
-                        kind: SK::Case(v),
-                        loc,
-                    }];
+                    let mut items = vec![Stmt { kind: SK::Case(v), loc }];
                     if !self.is("}") {
                         self.block_item(&mut items)?;
                     }
@@ -1234,10 +1180,7 @@ impl<'a> Parser<'a> {
                 "default" => {
                     self.pos += 1;
                     self.expect(":")?;
-                    let mut items = vec![Stmt {
-                        kind: SK::Default,
-                        loc,
-                    }];
+                    let mut items = vec![Stmt { kind: SK::Default, loc }];
                     if !self.is("}") {
                         self.block_item(&mut items)?;
                     }
@@ -1263,10 +1206,7 @@ impl<'a> Parser<'a> {
                     if self.cur_ret == VOID {
                         let e = self.rval(e);
                         return mk(SK::Block(vec![
-                            Stmt {
-                                kind: SK::Expr(e),
-                                loc,
-                            },
+                            Stmt { kind: SK::Expr(e), loc },
                             Stmt {
                                 kind: SK::Return(None),
                                 loc,
@@ -1313,11 +1253,7 @@ impl<'a> Parser<'a> {
 
     fn usual(&self, a: TypeId, b: TypeId) -> TypeId {
         if self.prog.is_float(a) || self.prog.is_float(b) {
-            return if a == DOUBLE || b == DOUBLE {
-                DOUBLE
-            } else {
-                FLOAT
-            };
+            return if a == DOUBLE || b == DOUBLE { DOUBLE } else { FLOAT };
         }
         let (a, b) = (self.promote(a), self.promote(b));
         if a == ULLONG || b == ULLONG {
@@ -1488,9 +1424,7 @@ impl<'a> Parser<'a> {
         let (a, b) = (self.rval(a), self.rval(b));
         let ty = if self.prog.is_arith(a.ty) && self.prog.is_arith(b.ty) {
             self.usual(a.ty, b.ty)
-        } else if self.prog.is_ptr(a.ty)
-            && (!self.prog.is_ptr(b.ty) || self.prog.pointee(a.ty) != Some(VOID))
-        {
+        } else if self.prog.is_ptr(a.ty) && (!self.prog.is_ptr(b.ty) || self.prog.pointee(a.ty) != Some(VOID)) {
             a.ty
         } else if self.prog.is_ptr(b.ty) {
             b.ty
@@ -1553,13 +1487,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr { kind, ty: INT, loc });
         }
         let (lp, rp) = (self.prog.is_ptr(l.ty), self.prog.is_ptr(r.ty));
-        let elem = |s: &Self, t: TypeId| {
-            s.prog
-                .pointee(t)
-                .and_then(|p| s.prog.size_of(p))
-                .unwrap_or(1)
-                .max(1)
-        };
+        let elem = |s: &Self, t: TypeId| s.prog.pointee(t).and_then(|p| s.prog.size_of(p)).unwrap_or(1).max(1);
         match op {
             "+" | "-" if lp && !rp => {
                 let es = elem(self, l.ty);
@@ -1809,11 +1737,7 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat("(") {
                 let callee = self.rval(e);
-                let fty = match self
-                    .prog
-                    .pointee(callee.ty)
-                    .map(|p| self.prog.ty(p).clone())
-                {
+                let fty = match self.prog.pointee(callee.ty).map(|p| self.prog.ty(p).clone()) {
                     Some(Type::Func(f)) => f,
                     _ => return err(loc, "called object is not a function"),
                 };
@@ -1824,11 +1748,7 @@ impl<'a> Parser<'a> {
                         Some(&pt) => self.conv(a, pt),
                         None => {
                             let a = self.rval(a);
-                            let pt = if a.ty == FLOAT {
-                                DOUBLE
-                            } else {
-                                self.promote(a.ty)
-                            };
+                            let pt = if a.ty == FLOAT { DOUBLE } else { self.promote(a.ty) };
                             self.conv(a, pt)
                         }
                     };
@@ -1937,11 +1857,7 @@ impl<'a> Parser<'a> {
                 let txt = s.trim_end_matches(['f', 'F', 'l', 'L']);
                 match txt.parse::<f64>() {
                     Ok(f) => {
-                        let ty = if s.ends_with(['f', 'F']) {
-                            FLOAT
-                        } else {
-                            DOUBLE
-                        };
+                        let ty = if s.ends_with(['f', 'F']) { FLOAT } else { DOUBLE };
                         Ok(Expr {
                             kind: EK::FConst(f),
                             ty,
