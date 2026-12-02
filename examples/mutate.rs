@@ -2,7 +2,7 @@
 //!
 //!     cargo run --release --example mutate -- <object.o> <source.c> [options]
 //!
-//!     --jobs N      worker threads (default: all cores)
+//!     --jobs N      worker threads (default and maximum: 8; memory use grows with it)
 //!     --stride N    keep one mutant in N (default 1: all of them)
 //!     --samples N   concrete inputs tried on each survivor (default 400)
 //!     -I DIR        include directory for the C source
@@ -23,7 +23,9 @@ fn main() -> ExitCode {
     let mut pos = Vec::new();
     let mut include = Vec::new();
     let (mut jobs, mut stride, mut samples, mut verbose) = (
-        std::thread::available_parallelism().map_or(4, |n| n.get()),
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(support::mutate::MAX_JOBS),
         1usize,
         400u64,
         false,

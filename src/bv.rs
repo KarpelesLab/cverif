@@ -35,7 +35,16 @@ struct LoadByte {
     val: Vec<Lit>,
 }
 
+/// Upper bound on the size of the circuit one prover may hold (variables; twice as many
+/// clauses).  The consistency constraints between memory loads grow with the square of their
+/// number, and nothing else stops a pathological path from blasting gigabytes of them: the
+/// work limit only counts terms and propagations.
+const CIRCUIT_CAP: usize = 3_000_000;
+
 pub struct Prover {
+    /// The circuit outgrew `CIRCUIT_CAP`: what was built after that point is unconstrained, so
+    /// every answer from now on is `Unknown`.
+    overflow: bool,
     sat: Solver,
     tt: Lit,
     bits: HashMap<T, Vec<Lit>>,
@@ -135,6 +144,7 @@ impl Prover {
         let tt = Lit::new(v, false);
         sat.add_clause(&[tt]);
         Prover {
+            overflow: false,
             sat,
             tt,
             bits: HashMap::new(),
@@ -501,7 +511,14 @@ impl Prover {
                 stack.extend(missing);
                 continue;
             }
-            let b = self.blast_node(tm, t);
+            if self.sat.num_vars() as usize > CIRCUIT_CAP || self.sat.num_clauses() > 2 * CIRCUIT_CAP {
+                self.overflow = true;
+            }
+            let b = if self.overflow {
+                (0..tm.width(t)).map(|_| self.fresh()).collect()
+            } else {
+                self.blast_node(tm, t)
+            };
             debug_assert_eq!(b.len(), tm.width(t) as usize);
             self.bits.insert(t, b);
             stack.pop();
@@ -518,6 +535,10 @@ impl Prover {
         // Functional consistency with every earlier byte of this snapshot that may alias.
         let n = self.loads.get(&mem).map_or(0, |v| v.len());
         for i in 0..n {
+            if self.sat.num_clauses() > 2 * CIRCUIT_CAP {
+                self.overflow = true;
+                break;
+            }
             let (oaddr, obits, oval) = {
                 let o = &self.loads[&mem][i];
                 (o.addr, o.addr_bits.clone(), o.val.clone())
@@ -952,6 +973,14 @@ impl Prover {
 
     /// Is `goal` true for every input satisfying all `assumptions`?
     pub fn prove(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
+        if self.overflow {
+            return Verdict::Unknown;
+        }
+        let v = self.prove_within_cap(tm, assumptions, goal);
+        if self.overflow { Verdict::Unknown } else { v }
+    }
+
+    fn prove_within_cap(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
         self.queries += 1;
         if tm.is_true(goal) || assumptions.contains(&goal) {
             return Verdict::Proved;

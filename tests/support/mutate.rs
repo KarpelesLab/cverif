@@ -256,6 +256,7 @@ pub fn options(func: &str) -> Options {
         only: vec![func.to_string()],
         time_limit: Duration::from_secs(20),
         work_limit: 30_000,
+        max_terms: 2_000_000,
         jobs: 1,
         check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
         ..Default::default()
@@ -1056,7 +1057,13 @@ fn parse(src: &Path, include: &[PathBuf]) -> Program {
 
 /// Mutate every instruction of every function the verifier proves in `elf`, keeping one mutant
 /// in `stride` (deterministically).  `samples` concrete inputs are tried on each survivor.
+/// Worker threads a campaign may use: each holds a verifier with its own term store, so the
+/// count bounds the memory needed.
+pub const MAX_JOBS: usize = 8;
+
 pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs: usize, samples: u64) -> Summary {
+    let jobs = jobs.clamp(1, MAX_JOBS);
+    let trace = std::env::var_os("CVERIF_MUTATE_TRACE").is_some();
     let elf = elf.to_vec();
     let src = src.to_path_buf();
     let include = include.to_vec();
@@ -1073,6 +1080,7 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
                 let opts = Options {
                     time_limit: Duration::from_secs(20),
                     work_limit: 30_000,
+                    max_terms: 2_000_000,
                     jobs: 1,
                     check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
                     ..Default::default()
@@ -1124,6 +1132,9 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(m) = list.get(i) else { break };
+                if trace {
+                    eprintln!("mutant {i}: {} {}", m.func, m.what);
+                }
                 let bytes = apply(&elf, m);
                 local.mutants += 1;
                 let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| judge(&prog, &bytes, m)))

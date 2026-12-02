@@ -1224,6 +1224,65 @@ fn assumptions_do_not_outrun_the_language() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// Found by the mutation campaign, which it brought down: one flipped bit in rw_crc.c's
+/// `crc32_4` (gcc -O2: `mov.w r3, #-1` becomes `mov.w r3, #0x1fe0000`) turns the loop into four
+/// billion iterations of table loads at unknown addresses, and the prover built the pairwise
+/// consistency constraints between those loads without any bound: tens of gigabytes.  The
+/// object is kept as it was (tests/corpus/redteam/crc_blowup.o).
+#[test]
+fn pathological_mutant_stays_within_memory() {
+    let elf = std::fs::read(corpus("redteam/crc_blowup.o")).unwrap();
+    let before = resident_kb();
+    let r = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let opts = cverif::c::Options {
+                include_dirs: vec![corpus("include")],
+                ..Default::default()
+            };
+            let prog = cverif::c::parse_files(&[corpus("rw_crc.c")], &opts).expect("parse C");
+            let image = Image::from_elf(&elf).unwrap();
+            verify(
+                &prog,
+                &image,
+                &Options {
+                    only: vec!["crc32_4".into()],
+                    jobs: 1,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!proved(&r, "crc32_4"), "{}", describe(&r));
+    if let (Some(a), Some(b)) = (before, peak_kb()) {
+        assert!(
+            b - a.min(b) < 4 << 20,
+            "the verifier used {} MB on one function",
+            (b - a) >> 10
+        );
+    }
+}
+
+fn status_kb(key: &str) -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    s.lines()
+        .find(|l| l.starts_with(key))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn resident_kb() -> Option<u64> {
+    status_kb("VmRSS:")
+}
+
+fn peak_kb() -> Option<u64> {
+    status_kb("VmHWM:")
+}
+
 // ----- coverage and score arithmetic ---------------------------------------------------------------
 
 #[test]
@@ -1387,7 +1446,9 @@ fn mutation(tc: (&str, &[&str]), tag: &str, file: &str, stride: usize) -> Option
         return None;
     }
     let elf = compile(tc.0, tc.1, file, tag);
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(mutate::MAX_JOBS);
     let s = mutate::campaign(&elf, &corpus(file), &[corpus("include")], stride, jobs, 300);
     eprintln!(
         "{file} {tag}: {} mutants, {} killed, {} not vouched for, {} survived, {} crashed the verifier",
@@ -1437,7 +1498,8 @@ fn mutation_sample() {
 }
 
 /// The whole campaign: every mutant of every proved function, every corpus file, seven
-/// toolchain profiles.  About 600 000 mutants: an hour on 64 cores.
+/// toolchain profiles.  About a million mutants on eight threads: several hours.  Run it under
+/// a memory limit (`ulimit -v`).
 ///
 ///     cargo test --release --test redteam -- --ignored mutation_campaign --nocapture
 ///
