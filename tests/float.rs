@@ -223,6 +223,11 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn check_obj(obj: &Path, src: &Path) -> Report {
+    check_obj_with(obj, src, false)
+}
+
+/// `check_obj` with or without the `no-snan` assumption.
+fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let src = src.to_path_buf();
     // Term construction recurses deeply; use a generous stack like the CLI does.
@@ -232,6 +237,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
             let opts = Options {
                 time_limit: Duration::from_secs(10),
+                no_snan,
                 ..Default::default()
             };
             verify(&prog, &image, &opts)
@@ -582,4 +588,83 @@ fn nan_mutants_are_rejected_soft_float() {
         &[(20, "mh_nan_lost"), (21, "mh_nan_made")],
         &["-O0", "-O2"],
     );
+}
+
+/// `--assume no-snan`: signalling-NaN inputs outside the contract.  clang compiles a clamp at
+/// zero to VMAXNM, which differs from the source only for a signalling NaN: a mismatch by
+/// default, proved with the assumption.  A change that differs for a quiet NaN is rejected
+/// either way, and functions without floating point are not affected.
+#[test]
+fn signalling_nan_assumption() {
+    let src = corpus("snan.c");
+    let status = |r: &Report, name: &str| r.funcs.iter().find(|f| f.name == name).unwrap().status.clone();
+    for t in [CLANG_M7, CLANG_M33, GCC_M7, GCC_M4F, GCC_M3, CLANG_M3_RWPI] {
+        if !t.available() {
+            continue;
+        }
+        for level in ["-O2", "-Os"] {
+            let ctx = format!("snan.c {} {level}", t.name);
+            let obj = t.compile(&src, level, &[]);
+            let (exact, relaxed) = (check_obj(&obj, &src), check_obj_with(&obj, &src, true));
+            assert!(!exact.no_snan && relaxed.no_snan, "{ctx}");
+            assert!(
+                relaxed.funcs.iter().all(|f| f.status == Status::Proved),
+                "{ctx} with no-snan:\n{}",
+                describe(&relaxed)
+            );
+            for f in &exact.funcs {
+                match f.name.as_str() {
+                    // VMAXNM where the FPv5 unit has it (clang), a comparison otherwise.
+                    "clamp0" | "dclamp0" => {
+                        let vmaxnm = t.cc == CLANG && t.name != "clang-m3-rwpi";
+                        if vmaxnm && f.name == "clamp0" {
+                            assert!(
+                                matches!(f.status, Status::Mismatch(_)),
+                                "{ctx}: {} is {:?}",
+                                f.name,
+                                f.status
+                            );
+                        } else if !vmaxnm {
+                            assert_eq!(f.status, Status::Proved, "{ctx}: {}", f.name);
+                        }
+                    }
+                    _ => assert_eq!(f.status, Status::Proved, "{ctx}: {}", f.name),
+                }
+            }
+            // The assumption is applied only where floating-point values come in.
+            for name in ["iclamp0", "mix"] {
+                assert_eq!(status(&exact, name), status(&relaxed, name), "{ctx}: {name}");
+                assert!(
+                    !relaxed.funcs.iter().any(|f| f.name == name && f.no_snan),
+                    "{ctx}: {name}"
+                );
+            }
+            assert!(relaxed.funcs.iter().any(|f| f.name == "clamp0" && f.no_snan), "{ctx}");
+            // A quiet NaN still counts.
+            let r = check_obj_with(&t.compile(&src, level, &["-DMUTANT=1"]), &src, true);
+            assert!(
+                matches!(status(&r, "clamp0"), Status::Mismatch(_)),
+                "{ctx} mutant: {:?}",
+                status(&r, "clamp0")
+            );
+        }
+    }
+}
+
+/// The assumption changes nothing for code without floating point.
+#[test]
+fn signalling_nan_assumption_leaves_integer_code_alone() {
+    if !GCC_M3.available() {
+        return;
+    }
+    for file in ["arith.c", "control.c"] {
+        let src = corpus(file);
+        let obj = GCC_M3.compile(&src, "-O2", &[]);
+        let (a, b) = (check_obj(&obj, &src), check_obj_with(&obj, &src, true));
+        assert_eq!(a.funcs.len(), b.funcs.len());
+        for (x, y) in a.funcs.iter().zip(&b.funcs) {
+            assert_eq!((&x.name, &x.status), (&y.name, &y.status), "{file}");
+            assert!(!y.no_snan, "{file}: {}", y.name);
+        }
+    }
 }

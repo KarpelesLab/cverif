@@ -241,6 +241,22 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         r.score()
     );
     let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
+    // Assumptions in force beyond the model's own, and the functions they were applied in.
+    o.push_str("  \"assumptions\": [");
+    if r.no_snan {
+        let used: Vec<String> = r
+            .funcs
+            .iter()
+            .filter(|f| f.no_snan)
+            .map(|f| json_str(&f.name))
+            .collect();
+        let _ = write!(
+            o,
+            "{{\"name\":\"no-snan\",\"meaning\":\"floating-point inputs are not signalling NaNs\",\"functions\":[{}]}}",
+            used.join(",")
+        );
+    }
+    o.push_str("],\n");
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");
     }

@@ -1548,6 +1548,9 @@ impl<'a> CExec<'a> {
             let ok = ctx.tm.ult(v, two);
             ctx.assume(ok)?;
         }
+        if self.prog().is_float(ty) {
+            ctx.input_float(v)?;
+        }
         Ok(v)
     }
 
@@ -1705,6 +1708,9 @@ impl<'a> CExec<'a> {
             let two = ctx.tm.konst(8, 2);
             let ok = ctx.tm.ult(val, two);
             ctx.assume(ok)?;
+        }
+        if self.prog().is_float(lv.ty) {
+            ctx.input_float(val)?;
         }
         Ok(val)
     }
@@ -3178,6 +3184,9 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.trunc(r, size * 8);
             ctx.mem_write(&mut self.mem, t, size, v);
             return Ok(t);
+        }
+        if p.is_float(ret_ty) {
+            ctx.input_float(r)?;
         }
         Ok(r)
     }

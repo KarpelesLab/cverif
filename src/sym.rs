@@ -3,7 +3,7 @@
 //! and the machine-code executors.
 
 use crate::bv::{Prover, Verdict};
-use crate::term::{Env, T, Terms};
+use crate::term::{Env, Node, T, Terms};
 use std::collections::{HashMap, HashSet};
 
 /// Why a path stopped before producing a comparable result.
@@ -114,6 +114,11 @@ pub struct Ctx {
     pub pc: Vec<T>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
+    /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
+    /// NaNs (a precondition recorded with the undefined-behaviour conditions).
+    pub no_snan: bool,
+    /// The `no-snan` precondition was recorded for some value of this function.
+    pub snan_assumed: bool,
     pub decisions: Vec<bool>,
     pub pos: usize,
     pub steps: u64,
@@ -151,6 +156,8 @@ impl Ctx {
             prover: Prover::new(),
             pc: Vec::new(),
             ub: Vec::new(),
+            no_snan: false,
+            snan_assumed: false,
             decisions: Vec::new(),
             pos: 0,
             steps: 0,
@@ -404,6 +411,32 @@ impl Ctx {
         self.pos += 1;
         self.pc.push(if d { cond } else { n });
         Ok(d)
+    }
+
+    /// A floating-point value of `bits` width that the C program read from outside (a
+    /// parameter, memory it did not compute, the result of an external call, a volatile
+    /// read): with the `no-snan` assumption, it is not a signalling NaN.  Values the program
+    /// computed itself are left alone.
+    pub fn input_float(&mut self, v: T) -> R<()> {
+        if !self.no_snan || !matches!(self.tm.width(v), 32 | 64) || !self.is_input(v) {
+            return Ok(());
+        }
+        let s = crate::fp::is_snan(&mut self.tm, v);
+        let ok = self.tm.not(s);
+        if !self.tm.is_true(ok) {
+            self.snan_assumed = true;
+        }
+        self.assume(ok)
+    }
+
+    /// Is `v` made only of inputs (symbols and loads of initial memory)?
+    fn is_input(&self, v: T) -> bool {
+        match *self.tm.node(v) {
+            Node::Sym(_) | Node::Load(..) => true,
+            Node::Concat(h, l) => self.is_input(h) && self.is_input(l),
+            Node::Extract(x, _) => self.is_input(x),
+            _ => false,
+        }
     }
 
     /// Record that the C program is only defined when `cond` holds.

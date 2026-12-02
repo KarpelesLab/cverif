@@ -106,9 +106,10 @@ OPTIONS:
     --old-<OPT>, --new-<OPT>
                            In --compare mode, --symbols, --map, --base, --load, --static-base,
                            --cpu and --fpu for one of the two binaries only (unprefixed: for both)
-    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ret32,
-    --no-assume <NAME>     caller-stack (on by default), ext-arity, void-r0 (off by default);
-                           the report lists them.
+    --assume <NAME>        Rely on an assumption: no-snan (off by default: floating-point inputs
+    --no-assume <NAME>     are not signalling NaNs), and in --compare mode also sp-aligned, ret32,
+                           caller-stack (on by default), ext-arity, void-r0 (off by default); the
+                           report lists them.
                            --explain adds, for each difference, both values as expressions
                            and the code of both versions
     -h, --help             Show this help
@@ -365,6 +366,13 @@ fn parse_args() -> Result<Option<Args>, String> {
         a.binary = pos.remove(0);
         return Ok(Some(a));
     }
+    // Outside --compare only `no-snan` means something; it also sets the verifier's option.
+    let mut compare_only = a.assume.clone();
+    compare_only.no_snan = false;
+    if !a.compare && compare_only.list() != cverif::bindiff::Assumptions::default().list() {
+        return Err("--assume / --no-assume: only no-snan applies outside --compare".into());
+    }
+    a.opts.no_snan = a.assume.no_snan;
     if a.compare {
         if pos.len() < 2 {
             return Err("--compare expects two binaries".into());
@@ -753,6 +761,18 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.data_checked,
         r.data_issues.len()
     );
+    if r.no_snan {
+        let used: Vec<&str> = r.funcs.iter().filter(|f| f.no_snan).map(|f| f.name.as_str()).collect();
+        println!(
+            "assumptions:     no-snan (floating-point inputs are not signalling NaNs): applied in {} function(s){}",
+            used.len(),
+            if used.is_empty() || used.len() > 8 {
+                String::new()
+            } else {
+                format!(": {}", used.join(", "))
+            }
+        );
+    }
     if let Some(c) = &r.cert {
         // Share of the functions' run time spent in the checker (proof logging itself is
         // part of the solver's time).

@@ -63,7 +63,8 @@ pub enum FpOp {
     RintZero,
     RintPlus,
     RintMinus,
-    /// IEEE 754-2008 maxNum / minNum (a quiet NaN loses against a number; +0 > -0).
+    /// IEEE 754-2008 maxNum / minNum (a quiet NaN loses against a number; +0 > -0).  Terms
+    /// use the exact formula of [`max_min`]; the operations remain for the arithmetic.
     MaxNum,
     MinNum,
     /// Fused multiply-add `a * b + c`, rounded once.  Only in [`Node::Fma`], never in
@@ -674,6 +675,15 @@ pub fn nonzero(tm: &mut Terms, x: T) -> T {
     tm.nonzero(lo)
 }
 
+/// Is `x` a signalling NaN (a NaN whose quiet bit is clear)?
+pub fn is_snan(tm: &mut Terms, x: T) -> T {
+    let f = fmt_of(tm, x);
+    let n = is_nan(tm, x);
+    let q = tm.extract(x, (f.mbits - 1) as u8, 1);
+    let nq = tm.not(q);
+    tm.and(n, nq)
+}
+
 pub fn is_nan(tm: &mut Terms, x: T) -> T {
     let f = fmt_of(tm, x);
     let m = fabs(tm, x);
@@ -925,10 +935,53 @@ pub fn rint(tm: &mut Terms, x: T, op: FpOp) -> T {
 }
 
 /// maxNum (`max`) or minNum.
+///
+/// An exact bit-level formula, the same function as [`Fmt::max_min`]: a quiet NaN loses
+/// against a number, a signalling NaN gives a NaN, numbers compare with +0 > -0.
 pub fn max_min(tm: &mut Terms, max: bool, a: T, b: T) -> T {
-    let w = tm.width(a);
+    let f = fmt_of(tm, a);
+    let w = f.width();
     debug_assert_eq!(w, tm.width(b));
-    node(tm, if max { FpOp::MaxNum } else { FpOp::MinNum }, a, b, w)
+    if let (Some(x), Some(y)) = (tm.as_const(a), tm.as_const(b)) {
+        return tm.konst(w, f.max_min(max, x, y));
+    }
+    let q = tm.konst(w, f.quiet());
+    let (na, nb) = (is_nan(tm, a), is_nan(tm, b));
+    let (sa, sb) = (is_snan(tm, a), is_snan(tm, b));
+    // Both numbers: the larger (smaller); equal values differ at most in the sign of a zero,
+    // and `a & b` / `a | b` picks +0 / -0 there.
+    let lt_ab = lt(tm, a, b);
+    let equal = if max { tm.and(a, b) } else { tm.or(a, b) };
+    let (bigger, smaller) = (tm.ite(lt_ab, b, a), tm.ite(lt_ab, a, b));
+    let pick = if max { bigger } else { smaller };
+    let ordered_eq = {
+        let e = eq(tm, a, b);
+        tm.ite(e, equal, pick)
+    };
+    // NaNs: signalling ones first, then the first quiet one, quieted.
+    let (aq, bq) = (tm.or(a, q), tm.or(b, q));
+    let nan_pick = {
+        let t = tm.ite(na, aq, bq);
+        let t = tm.ite(sb, bq, t);
+        tm.ite(sa, aq, t)
+    };
+    // A quiet NaN against a number loses.
+    let only_a = {
+        let nnb = tm.not(nb);
+        let nsa = tm.not(sa);
+        let t = tm.and(na, nnb);
+        tm.and(t, nsa)
+    };
+    let only_b = {
+        let nna = tm.not(na);
+        let nsb = tm.not(sb);
+        let t = tm.and(nb, nna);
+        tm.and(t, nsb)
+    };
+    let any_nan = tm.or(na, nb);
+    let r = tm.ite(any_nan, nan_pick, ordered_eq);
+    let r = tm.ite(only_b, a, r);
+    tm.ite(only_a, b, r)
 }
 
 /// Fused multiply-add: `a * b + c` rounded once.
@@ -1589,6 +1642,33 @@ mod tests {
             assert!(!F32.is_nan(a) || F64.is_nan(apply(FpOp::Ext, 64, 32, a, a)));
             let d = r.float(F64);
             assert!(!F64.is_nan(d) || F32.is_nan(apply(FpOp::Trunc, 32, 64, d, d)));
+        }
+    }
+
+    /// The maxNum / minNum formula is `Fmt::max_min`, bit for bit, NaNs included.
+    #[test]
+    fn max_min_formula() {
+        let mut tm = Terms::new();
+        let mut r = Rng(0x1234_5678_9abc_def1);
+        for f in [F32, F64] {
+            let w = f.width();
+            let (a, b) = (tm.sym("a", w), tm.sym("b", w));
+            let id = |tm: &Terms, t: T| match *tm.node(t) {
+                Node::Sym(i) => i,
+                _ => unreachable!(),
+            };
+            let (ia, ib) = (id(&tm, a), id(&tm, b));
+            let terms = [max_min(&mut tm, true, a, b), max_min(&mut tm, false, a, b)];
+            for _ in 0..200_000 {
+                let (x, y) = (r.float(f), r.float(f));
+                let mut env = crate::term::Env::default();
+                env.syms.insert(ia, x);
+                env.syms.insert(ib, y);
+                for (max, &t) in [true, false].iter().zip(&terms) {
+                    let got = tm.eval(t, &env, &mut Default::default());
+                    assert_eq!(got, f.max_min(*max, x, y), "max={max} {x:#x} {y:#x}");
+                }
+            }
         }
     }
 

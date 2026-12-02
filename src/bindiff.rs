@@ -53,6 +53,9 @@ pub struct Assumptions {
     /// say how many stack arguments a function has (those it owns and may overwrite), so every
     /// word there counts as visible to the caller: the two versions must leave the same values.
     pub caller_stack: bool,
+    /// Floating-point values that enter from outside are not signalling NaNs (see
+    /// `verify::Options::no_snan`); applies to both images and to the source checks.
+    pub no_snan: bool,
 }
 
 impl Default for Assumptions {
@@ -63,6 +66,7 @@ impl Default for Assumptions {
             ret32: true,
             void_r0: false,
             caller_stack: true,
+            no_snan: false,
         }
     }
 }
@@ -96,6 +100,11 @@ impl Assumptions {
                 self.caller_stack,
                 "the stack at and above the entry stack pointer belongs to the caller (the number of stack arguments is unknown): a store there is a difference unless both versions leave the same value",
             ),
+            (
+                "no-snan",
+                self.no_snan,
+                "floating-point values that enter from outside are not signalling NaNs (quiet NaNs remain possible)",
+            ),
         ]
     }
 
@@ -106,9 +115,10 @@ impl Assumptions {
             "ret32" => self.ret32 = on,
             "void-r0" => self.void_r0 = on,
             "caller-stack" => self.caller_stack = on,
+            "no-snan" => self.no_snan = on,
             _ => {
                 return Err(format!(
-                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0, caller-stack)"
+                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0, caller-stack, no-snan)"
                 ));
             }
         }
@@ -2548,7 +2558,12 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let mut in_source: HashMap<String, (bool, bool)> = HashMap::new();
     let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
     if let Some((pa, pb)) = src {
-        let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
+        // The source checks of both images take the same assumptions.
+        let vopts = crate::verify::Options {
+            no_snan: opts.verify.no_snan || opts.assume.no_snan,
+            ..opts.verify.clone()
+        };
+        let (ra, rb) = (verify(pa, a, &vopts), verify(pb, b, &vopts));
         for f in ra.funcs.iter().chain(&rb.funcs) {
             cert.lock().expect("no panics").add(&f.cert);
         }

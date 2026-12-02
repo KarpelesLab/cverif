@@ -97,6 +97,9 @@ firmware loads into r9 with `--static-base <hex>` (relocatable objects need
 nothing). `--mmio <start>-<end>` (hex, repeatable) names the address ranges of
 memory-mapped peripherals, where the binary may access memory only as the
 source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
+`--assume no-snan` takes signalling-NaN inputs to be outside the contract (see the
+floating-point section; off by default, and printed on the `assumptions:` line and in the
+JSON `assumptions` member when on).
 `cverif --help` shows the remaining options.
 
 A raw image whose only description is a symbol table (no link map) does not
@@ -410,6 +413,7 @@ prints the set in force:
 | `caller-stack` | on | the stack at and above the entry stack pointer belongs to the caller: machine code does not say how many stack arguments a function owns, so a store there is a difference unless both versions leave the same value (off: such stores are not compared) |
 | `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
 | `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
+| `no-snan` | off | floating-point values that enter from outside are not signalling NaNs (see the floating-point section); applies to both images and to their source checks, and is the one assumption that also works outside `--compare` |
 
 The model itself assumes, always: results in r0/r1 (or s0-s7) and nothing observable in r2,
 r3, r12, s8-s15 and the flags; floating-point code runs with the default FPSCR (see below); pointers received from the caller do not point into the callee's own frame;
@@ -760,9 +764,9 @@ Floating point is supported for code built for software floating point (the
 default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
 units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
 (FPv5-SP). Values are IEEE bit patterns; comparisons, negation and `fabs` are
-exact bit-level formulas, while addition, multiplication, division, square
-root, fused multiply-add, rounding to an integral value, `fmin`/`fmax` and the
-conversions are functions the prover knows nothing about except that equal
+exact bit-level formulas, as are `fmin`/`fmax` (maxNum/minNum), while
+addition, multiplication, division, square root, fused multiply-add, rounding
+to an integral value and the conversions are functions the prover knows nothing about except that equal
 operands give equal results. The runtime routines a soft-float binary calls
 (`__aeabi_fadd`, `__aeabi_dcmplt`, `__aeabi_f2iz`, … and their libgcc names) and
 the instructions of the floating-point unit (`VADD`, `VCMP` + `VMRS`, `VCVT`,
@@ -793,6 +797,21 @@ is false. The limit: a program that reads the bits of a floating-point value as
 an integer (through a union, `memcpy` or a pointer cast) observes the payload,
 and there the comparison is bit-exact, so a compiler that applied one of these
 identities on one side only shows up as a mismatch for a NaN input.
+
+Signalling NaNs are modelled exactly by default: a signalling NaN in, a quieted
+NaN out, as the hardware does. C leaves their behaviour undefined (Annex F does
+not specify it) and compilers assume they do not occur: clang compiles
+`x > 0.0f ? x : 0.0f` to `VMAXNM` with zero, which returns a NaN for a
+signalling NaN where the source returns 0, and that is reported as a mismatch.
+`--assume no-snan` takes such inputs to be outside the contract: every
+floating-point value that enters from outside — a parameter, memory the
+function did not compute itself, the result of an external call, a volatile
+read — is assumed not to be a signalling NaN, a precondition recorded with the
+conditions for defined behaviour. Quiet NaNs remain possible inputs, so code
+that differs for a quiet NaN is still a mismatch. The report prints the
+assumption and the functions it was applied in. `fmin`/`fmax` and VMAXNM/VMINNM
+are exact bit-level formulas (a quiet NaN loses against a number, a signalling
+NaN gives a NaN, +0 > -0), so such code is proved, not merely left unrefuted.
 
 A fused multiply-add (`VFMA`, `fma()`) rounds once and is a function of its own,
 never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/

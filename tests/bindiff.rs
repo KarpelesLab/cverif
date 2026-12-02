@@ -961,3 +961,25 @@ fn command_line() {
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(text.contains("three-way"), "{text}");
 }
+
+/// `--assume no-snan` in --compare mode applies to both images: clang's VMAXNM clamp is no
+/// difference against gcc's comparison under it, and is one (clang's image does not match the
+/// source) without it.
+#[test]
+fn signalling_nan_assumption_with_source() {
+    if !CLANG_M33.available() || !GCC_M7.available() {
+        return;
+    }
+    let src = corpus("snan.c");
+    let (a, b) = (CLANG_M33.build(&src, "-O2", &[]), GCC_M7.build(&src, "-O2", &[]));
+    let exact = run_images(load(&a), load(&b), Some(vec![src.clone()]), Assumptions::default());
+    let f = exact.func("clamp0").expect("paired");
+    assert!(matches!(f.verdict, Verdict::Different(_)), "{:?}", f.verdict);
+    let relaxed = Assumptions {
+        no_snan: true,
+        ..Default::default()
+    };
+    let c = run_images(load(&a), load(&b), Some(vec![src]), relaxed);
+    assert!(!c.differs() && !c.may_differ(), "{}", describe(&c));
+    assert!(c.func("clamp0").is_some_and(|f| f.is_equivalent()));
+}

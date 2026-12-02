@@ -54,6 +54,10 @@ pub struct Options {
     /// environment variable `CVERIF_CERTIFY` is set).  A function for which a check fails is
     /// `INCONCLUSIVE`, never `PROVED`.
     pub certify: bool,
+    /// Assumption `no-snan`: floating-point values that enter from outside (parameters,
+    /// memory, results of external calls, volatile reads) are not signalling NaNs; quiet NaNs
+    /// remain possible.  Off by default.
+    pub no_snan: bool,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -81,6 +85,7 @@ impl Default for Options {
             check_solver: false,
             certify: certify_by_default(),
             mmio: DEFAULT_MMIO.to_vec(),
+            no_snan: false,
         }
     }
 }
@@ -146,6 +151,9 @@ pub struct FuncReport {
     /// How the result was obtained when not by symbolic execution (e.g. "by identity with the
     /// asm text" for a naked function).
     pub note: Option<String>,
+    /// The `no-snan` assumption was applied: the function reads floating-point values from
+    /// outside, and those were taken not to be signalling NaNs.
+    pub no_snan: bool,
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -193,6 +201,8 @@ pub struct Report {
     pub cert: Option<crate::bv::CertStats>,
     /// Inline assembly that could be written in C (does not affect the score).
     pub asm_lints: Vec<AsmLint>,
+    /// The `no-snan` assumption was in force.
+    pub no_snan: bool,
 }
 
 /// One source coverage point and whether a proved path goes through it.
@@ -2912,6 +2922,7 @@ fn verify_attempt(
             modulo: Vec::new(),
             unconditional: false,
             note: None,
+            no_snan: false,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -2922,6 +2933,7 @@ fn verify_attempt(
         return (out, None);
     }
     let mut ctx = Ctx::new(opts.limits);
+    ctx.no_snan = opts.no_snan;
     crate::explain::report::begin_function(opts.dump);
     // Explanations of the first path that failed in each way.
     let mut why_inconclusive: Option<crate::explain::Explanation> = None;
@@ -3433,6 +3445,7 @@ fn verify_attempt(
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
+    out.report.no_snan = ctx.snan_assumed;
     (out, retry)
 }
 
@@ -3861,7 +3874,10 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     env.typed_memory = opts.typed_memory;
     let env = env;
-    let mut report = Report::default();
+    let mut report = Report {
+        no_snan: opts.no_snan,
+        ..Default::default()
+    };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
     let todo: Vec<u32> = prog
