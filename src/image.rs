@@ -35,7 +35,7 @@ pub struct Segment {
     pub load_addr: Option<u32>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Image {
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,
@@ -66,6 +66,12 @@ pub struct Image {
     /// Built for the hard-float variant of the procedure call standard: floating-point
     /// arguments and results travel in VFP registers.
     pub hard_float: bool,
+    /// Nothing authoritative says where code ends and data begins (a raw, HEX or S-record
+    /// image described by a symbol listing only, or by discovery): loaded bytes outside the
+    /// code are then data only where something accounts for them.
+    pub soft_bounds: bool,
+    /// Address ranges taken to be data without proof, with who says so: (start, end, why).
+    pub set_aside: Vec<(u32, u32, String)>,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.

@@ -1472,10 +1472,14 @@ const PAIRS: &[(&str, &str, &str, bool)] = &[
         "adds r0, #1\n add lr, lr, #2\n bx lr",
         true,
     ),
-    // KNOWN GAP (reported, not fixed here): old `adds r0, #1; bx lr` against new
-    // `str r0, [sp, #8]; adds r0, #1; bx lr` is called EQUIVALENT.  Without a prototype the slot
-    // may be one of the function's own stack arguments, but then the verdict should be
-    // MAY-DIFFER or name an assumption.
+    // Without a prototype the slot may be one of the function's own stack arguments: under the
+    // assumption `caller-stack` (on by default) it is the caller's, and the store a difference.
+    (
+        "store-into-the-caller-frame",
+        "adds r0, #1\n bx lr",
+        "str r0, [sp, #8]\n adds r0, #1\n bx lr",
+        true,
+    ),
     (
         "garbage-register-read",
         "adds r0, #1\n bx lr",

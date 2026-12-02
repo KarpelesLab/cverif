@@ -129,7 +129,11 @@ pub fn object_coverage(r: &Report, image: &Image) -> Vec<(String, usize, usize)>
     if image.owners.is_empty() {
         return out;
     }
-    for b in r.bin_ranges.iter().filter(|b| b.state != ByteState::Padding) {
+    for b in r
+        .bin_ranges
+        .iter()
+        .filter(|b| !matches!(b.state, ByteState::Padding | ByteState::SetAside))
+    {
         let mut a = b.start;
         while a < b.end {
             let owner = image.owner(a).unwrap_or("");
@@ -199,6 +203,14 @@ fn range_json(image: &Image, b: &BinRange) -> String {
             json_str(&seg.name),
             b.start - seg.addr
         );
+        if image.soft_bounds {
+            let _ = write!(o, ",\"known_code\":{}", seg.exec);
+        }
+    }
+    if let Some(r) = image.set_aside.iter().find(|r| b.start >= r.0 && b.start < r.1)
+        && b.state == ByteState::SetAside
+    {
+        let _ = write!(o, ",\"why\":{}", json_str(&r.2));
     }
     if let Some((name, off)) = locate(image, b.start) {
         let _ = write!(o, ",\"symbol\":{},\"symbol_offset\":{off}", json_str(name));

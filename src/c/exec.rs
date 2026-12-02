@@ -9,6 +9,7 @@ use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
 /// Placement of the program's objects in the binary's address space.
+#[derive(Clone)]
 pub struct CEnv<'a> {
     pub prog: &'a Program,
     pub global_addr: Vec<Option<u32>>,
@@ -22,6 +23,8 @@ pub struct CEnv<'a> {
     /// that hold constants (no object of the program that may be modified lives in one),
     /// and the constants elsewhere.
     pub no_store: Vec<(u32, u32)>,
+    /// The read-only segments of the image: [start, end).
+    ro_segments: Vec<(u32, u32)>,
     pub addr_to_func: HashMap<u32, u32>,
     /// Functions without a body, by the (odd) address the binary uses for them.
     pub ext_funcs: HashMap<u32, u32>,
@@ -520,6 +523,7 @@ impl<'a> CEnv<'a> {
             rom: Vec::new(),
             rom_ranges: Vec::new(),
             no_store: Vec::new(),
+            ro_segments: Vec::new(),
             addr_to_func,
             ext_funcs,
             targets,
@@ -550,31 +554,123 @@ impl<'a> CEnv<'a> {
                 env.rom.push((addr, bytes));
             }
         }
-        let mut ranges: Vec<(u32, u32)> = env
+        env.ro_segments = (image.segments.iter())
+            .filter(|s| !s.writable)
+            .map(|s| (s.addr, s.addr + s.data.len() as u32))
+            .collect();
+        env.merge_rom_ranges();
+        env
+    }
+
+    fn merge_rom_ranges(&mut self) {
+        let mut ranges: Vec<(u32, u32)> = self
             .rom
             .iter()
             .filter(|(_, b)| !b.is_empty())
             .map(|(a, b)| (*a, a + b.len() as u32))
             .collect();
         ranges.sort_unstable();
+        self.rom_ranges.clear();
         for (lo, hi) in ranges {
-            match env.rom_ranges.last_mut() {
+            match self.rom_ranges.last_mut() {
                 // Alignment gaps between constants are not objects either: merge across small gaps.
                 Some(last) if lo <= last.1 + 8 => last.1 = last.1.max(hi),
-                _ => env.rom_ranges.push((lo, hi)),
+                _ => self.rom_ranges.push((lo, hi)),
             }
         }
-        for &(lo, hi) in &env.rom_ranges {
-            let seg = image
-                .segments
-                .iter()
-                .find(|s| !s.writable && lo >= s.addr && hi <= s.addr + s.data.len() as u32);
-            let r = seg.map_or((lo, hi), |s| (s.addr, s.addr + s.data.len() as u32));
-            if !env.no_store.contains(&r) {
-                env.no_store.push(r);
+        self.no_store.clear();
+        for i in 0..self.rom_ranges.len() {
+            let (lo, hi) = self.rom_ranges[i];
+            let seg = self.ro_segments.iter().find(|s| lo >= s.0 && hi <= s.1);
+            let r = seg.map_or((lo, hi), |&s| s);
+            if !self.no_store.contains(&r) {
+                self.no_store.push(r);
             }
         }
-        env
+    }
+
+    /// Place (or displace, or with `None` remove) source function `fid`, whatever the symbol
+    /// table says: discovery decides by proof which code a function is.
+    pub fn set_func(&mut self, fid: u32, addr: Option<u32>) {
+        if let Some(old) = self.func_addr[fid as usize].take() {
+            if self.addr_to_func.get(&old) == Some(&fid) {
+                self.addr_to_func.remove(&old);
+            }
+            self.targets.retain(|t| t.1 != fid);
+        }
+        self.ambiguous.retain(|a| a.0 != fid);
+        if let Some(a) = addr {
+            self.bind_func(fid, a);
+        }
+    }
+
+    /// Place object `gid` at `addr`, whatever the symbol table says.  String literals its
+    /// initialiser points to are then where the image's copy of the object points, as for an
+    /// object placed by its symbol.
+    pub fn set_global(&mut self, image: &Image, gid: u32, addr: u32) {
+        let g = &self.prog.globals[gid as usize];
+        let old = self.global_addr[gid as usize].replace(addr);
+        let mut was_frozen = false;
+        if let Some(old) = old {
+            was_frozen = self.frozen.iter().any(|r| r.0 == old);
+            self.rom.retain(|r| r.0 != old);
+            self.frozen.retain(|r| r.0 != old);
+        }
+        for (off, target, add) in g.init.iter().flat_map(|i| &i.relocs) {
+            let SymRef::Str(sid) = target else { continue };
+            let lit = &self.prog.strings[*sid as usize];
+            let Some(ptr) = image.read(addr.wrapping_add(*off), 4) else {
+                continue;
+            };
+            let at = u32::from_le_bytes([ptr[0], ptr[1], ptr[2], ptr[3]]).wrapping_sub(*add as u32);
+            if image.read_const(at, lit.len() as u32) == Some(&lit[..]) && self.str_addr[*sid as usize] != Some(at) {
+                self.str_addr[*sid as usize] = Some(at);
+                self.rom.push((at, lit.to_vec()));
+            }
+        }
+        if g.defined
+            && (g.is_const || was_frozen)
+            && let Some(bytes) = self.init_bytes(gid)
+        {
+            if was_frozen {
+                self.frozen.push((addr, bytes.clone()));
+            }
+            self.rom.push((addr, bytes));
+        }
+        self.merge_rom_ranges();
+    }
+
+    /// Does the image hold the initial value of object `gid` at `at`?  Pointers to string
+    /// literals may point to any copy of the literal.
+    pub fn matches_at(&self, image: &Image, gid: u32, at: u32) -> bool {
+        let g = &self.prog.globals[gid as usize];
+        let Some(size) = self.prog.size_of(g.ty) else {
+            return false;
+        };
+        let Some(have) = image.read_const(at, size) else {
+            return false;
+        };
+        let mut want = g.init.as_ref().map(|i| i.bytes.clone()).unwrap_or_default();
+        want.resize(size as usize, 0);
+        let mut skip = vec![false; size as usize];
+        for (off, target, add) in g.init.iter().flat_map(|i| &i.relocs) {
+            let o = *off as usize;
+            let Some(w) = have.get(o..o + 4) else { return false };
+            let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).wrapping_sub(*add as u32);
+            let ok = match target {
+                SymRef::Str(s) => {
+                    let lit = &self.prog.strings[*s as usize];
+                    image.read_const(w, lit.len() as u32) == Some(&lit[..])
+                }
+                SymRef::Global(i) => self.global_addr[*i as usize] == Some(w),
+                SymRef::Func(i) => self.func_addr[*i as usize].map(|a| a | 1) == Some(w),
+            };
+            if !ok {
+                return false;
+            }
+            skip[o..o + 4].fill(true);
+        }
+        (0..size as usize).all(|i| skip[i] || want[i] == have[i])
     }
 
     /// Is `addr` an address this environment invented for an object the binary does not contain?

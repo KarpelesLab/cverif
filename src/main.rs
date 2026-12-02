@@ -1,7 +1,7 @@
 //! cverif command-line interface.
 
 use cverif::image::Image;
-use cverif::verify::{Options, Report, Status, verify};
+use cverif::verify::{Options, Report, Status};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -26,6 +26,7 @@ cverif - prove that compiled machine code matches its C source
 
 USAGE:
     cverif [OPTIONS] <BINARY> <SOURCE>...
+    cverif --discover [OPTIONS] <IMAGE> [<SOURCE>...]
     cverif --compare [OPTIONS] <OLD-BINARY> <NEW-BINARY> [<SOURCE>...]
 
 ARGS:
@@ -39,6 +40,18 @@ OPTIONS:
     --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
                            link map; may be repeated (a map also names the object files)
     --base <HEX>           Load address of a raw binary (default 0)
+    --discover             The image has no symbol table, or an incomplete or wrong one: find its
+                           functions from the vector table (and the symbols given, which are
+                           audited), classify the rest, and with sources name the functions by
+                           proof; then verify with the recovered table.  -v lists everything
+    --vectors <HEX>        Address of the vector table for --discover (default: start of the image)
+    --no-vectors           The image has no vector table: entry points come from --symbols only
+    --emit-symbols <FILE>  Write the symbol table --discover recovers (nm format, provenance
+                           after each name; readable back with --symbols)
+    --data <HEX>-<HEX>     Declare an address range (end exclusive) of a raw image to be data.
+                           Without a link map nothing says what the bytes outside the functions
+                           are: they count as unproved unless a proved path reads them or they
+                           match the source's data.  Declared ranges are listed, not counted
     --load <FILE>@<HEX>    A further memory image (raw at the address, HEX or S-record); may be repeated
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
@@ -82,8 +95,9 @@ OPTIONS:
     --old-<OPT>, --new-<OPT>
                            In --compare mode, --symbols, --map, --base, --load and --static-base
                            for one of the two binaries only (unprefixed: for both)
-    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ret32 (on by
-    --no-assume <NAME>     default), ext-arity, void-r0 (off by default); the report lists them.
+    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ret32,
+    --no-assume <NAME>     caller-stack (on by default), ext-arity, void-r0 (off by default);
+                           the report lists them.
                            --explain adds, for each difference, both values as expressions
                            and the code of both versions
     -h, --help             Show this help
@@ -118,6 +132,10 @@ struct Args {
     dump_all: bool,
     dump_binary: Vec<String>,
     full: bool,
+    data: Vec<(u32, u32)>,
+    discover: bool,
+    dopts: cverif::discover::Options,
+    emit_symbols: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -171,6 +189,10 @@ fn parse_args() -> Result<Option<Args>, String> {
         dump_all: false,
         dump_binary: Vec::new(),
         full: false,
+        data: Vec::new(),
+        discover: false,
+        dopts: Default::default(),
+        emit_symbols: None,
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -259,6 +281,20 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
                 a.opts.mmio.push(range);
             }
+            "--discover" => a.discover = true,
+            "--no-vectors" => a.dopts.no_vectors = true,
+            "--vectors" => a.dopts.vectors = Some(hex_arg(it.next(), "--vectors")?),
+            "--emit-symbols" => a.emit_symbols = Some(it.next().ok_or("--emit-symbols needs a file name")?.into()),
+            "--data" => {
+                let v = it.next().ok_or("--data needs a range")?;
+                let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+                let range = v
+                    .split_once('-')
+                    .and_then(|(lo, hi)| Some((hex(lo)?, hex(hi)?)))
+                    .filter(|(lo, hi)| lo < hi)
+                    .ok_or("--data needs a range of hex addresses: START-END")?;
+                a.data.push(range);
+            }
             "--base" => {
                 let v = it.next().ok_or("--base needs an address")?;
                 a.base =
@@ -297,7 +333,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => pos.push(arg.into()),
         }
     }
-    if pos.len() == 1 && !a.dump_binary.is_empty() {
+    if pos.len() == 1 && (!a.dump_binary.is_empty() || a.discover) {
         a.binary = pos.remove(0);
         return Ok(Some(a));
     }
@@ -393,8 +429,35 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     for p in &a.symbols {
         symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
-    let image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
-        .map_err(|e| format!("{}: {e}", a.binary.display()))?;
+    let mut image = if a.discover {
+        let mut image = cverif::discover::open(&bytes, a.base, &extra, &symtabs, &mut a.dopts)
+            .map_err(|e| format!("{}: {e}", a.binary.display()))?;
+        if a.static_base.is_some() {
+            image.static_base = a.static_base;
+        }
+        image
+    } else {
+        cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
+            .map_err(|e| format!("{}: {e}", a.binary.display()))?
+    };
+    for &(lo, hi) in &a.data {
+        image.set_aside.push((lo, hi, "declared by the user (--data)".into()));
+    }
+    let mut discovery: Option<cverif::discover::Discovery> = None;
+    if a.discover && a.sources.is_empty() {
+        let found = cverif::discover::discover(&image, &a.dopts);
+        print!("{}", found.discovery.render(a.verbose));
+        if let Some(p) = &a.emit_symbols {
+            std::fs::write(p, found.discovery.symbols_text(&found.image))
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if let Some(p) = &a.json {
+            let text = format!("{{\n  \"discovery\": {}\n}}\n", found.discovery.json());
+            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        image = found.image;
+        discovery = Some(found.discovery);
+    }
     let style = if a.full {
         cverif::explain::Style::full()
     } else {
@@ -438,7 +501,21 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
-    let mut report = verify(&prog, &image, &a.opts);
+    let mut preset = cverif::verify::Preset::default();
+    if a.discover {
+        let (found, p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
+        print!("{}", found.discovery.render(a.verbose));
+        println!();
+        if let Some(p) = &a.emit_symbols {
+            std::fs::write(p, found.discovery.symbols_text(&found.image))
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        image = found.image;
+        discovery = Some(found.discovery);
+        preset = p;
+    }
+    let image = image;
+    let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
     report.skipped_sources = skipped.iter().map(|(f, e)| (f.display().to_string(), e.clone())).collect();
     print_report(&report, &image, a.verbose, a.explain_flags);
     print_details(&report, &image, &prog, &a, style);
@@ -454,7 +531,14 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     };
     write(&a.lcov, cverif::report::lcov(&report).into_bytes())?;
     write(&a.drcov, cverif::report::drcov(&report, &image, &bin_name))?;
-    write(&a.json, cverif::report::json(&report, &image, &bin_name).into_bytes())?;
+    let mut json = cverif::report::json(&report, &image, &bin_name);
+    if let Some(d) = &discovery
+        && let Some(i) = json.rfind('}')
+    {
+        json.truncate(i);
+        json = format!("{},\n  \"discovery\": {}\n}}\n", json.trim_end(), d.json());
+    }
+    write(&a.json, json.into_bytes())?;
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else {
@@ -562,6 +646,27 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.bin.0,
         r.bin.1
     );
+    if r.unexplained > 0 {
+        println!(
+            "  {} bytes outside the known code are unaccounted for (no proved path reads them, no source \
+             object has their value): counted as unproved (-v lists them; see --data and --discover)",
+            r.unexplained
+        );
+    }
+    // Per declared or classified range: the bytes of it that nothing else accounts for.
+    for (lo, hi, why) in &image.set_aside {
+        let n: u32 = r
+            .set_aside
+            .iter()
+            .map(|x| x.1.min(*hi).saturating_sub(x.0.max(*lo)))
+            .sum();
+        if n > 0 {
+            println!(
+                "  not counted: {n} of the {} bytes at {lo:#x}-{hi:#x}, taken to be data: {why}",
+                hi - lo
+            );
+        }
+    }
     let objects = cverif::report::object_coverage(r, image);
     if objects.len() > 1 {
         // Directories of object files and archives say nothing here.
@@ -677,7 +782,12 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
         };
         println!();
         println!(
-            "  unproved machine code {:#x}-{:#x}{at} ({} bytes):",
+            "  {} {:#x}-{:#x}{at} ({} bytes):",
+            if image.segment_at(b.start).is_none_or(|s| s.exec) {
+                "unproved machine code"
+            } else {
+                "unaccounted bytes (code or data, shown as code)"
+            },
             b.start,
             b.end,
             b.end - b.start

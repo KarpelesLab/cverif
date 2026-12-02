@@ -149,10 +149,15 @@ pub struct Report {
     /// Every source coverage point (a statement or a branch condition), in source order.
     pub src_points: Vec<SrcPoint>,
     /// The executable segments as maximal address ranges of one state, in address order.
+    /// Where the image does not say what is code (`Image::soft_bounds`), every loaded byte.
     pub bin_ranges: Vec<BinRange>,
     /// Source files the front end could not parse, with the error: their functions were
     /// not verified (filled in by the caller that parsed the sources).
     pub skipped_sources: Vec<(String, String)>,
+    /// Ranges left out of the binary total because someone says they are data: (start, end, why).
+    pub set_aside: Vec<(u32, u32, String)>,
+    /// Bytes outside the known code that nothing accounts for (counted as unproved).
+    pub unexplained: usize,
 }
 
 /// One source coverage point and whether a proved path goes through it.
@@ -172,6 +177,9 @@ pub enum ByteState {
     Unproved,
     /// Alignment padding between functions; not counted in the coverage.
     Padding,
+    /// Taken to be data on somebody's word (declared by the user, or classified by discovery
+    /// with evidence): listed with the reason in `Report::set_aside`, not counted.
+    SetAside,
 }
 
 impl ByteState {
@@ -180,6 +188,7 @@ impl ByteState {
             ByteState::Proved => "proved",
             ByteState::Unproved => "unproved",
             ByteState::Padding => "padding",
+            ByteState::SetAside => "set-aside",
         }
     }
 }
@@ -1247,7 +1256,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     .any(|f| f.body.is_some() && *f.name == *base_name(&s.name));
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
-                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") {
+                // The same goes for code that discovery found and nothing names.
+                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
@@ -2242,8 +2252,36 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
         .collect()
 }
 
+/// Where source functions and objects are in the image, decided outside the symbol table
+/// (by discovery): (index in `Program::funcs` / `Program::globals`, address).
+#[derive(Clone, Debug, Default)]
+pub struct Preset {
+    pub funcs: Vec<(u32, u32)>,
+    pub globals: Vec<(u32, u32)>,
+}
+
+/// One equivalence proof of source function `fid` against the code `env` places it at, for
+/// discovery to try candidates with: the status and the number of paths proved.
+pub(crate) fn trial(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> (Status, usize) {
+    let o = verify_function(prog, image, env, fid, opts);
+    (o.report.status, o.report.paths)
+}
+
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
+    verify_with(prog, image, opts, &Preset::default())
+}
+
+/// [`verify`] with some functions and objects placed by `preset` instead of by their symbols.
+pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     let mut env = CEnv::new(prog, image);
+    for &(g, a) in &preset.globals {
+        env.set_global(image, g, a);
+    }
+    for &(f, a) in &preset.funcs {
+        if image.func_at(a).is_some() {
+            env.set_func(f, Some(a));
+        }
+    }
     resolve_ambiguous(prog, image, &mut env, opts);
     if opts.modular {
         env.callable = callable(prog, image, &env);
@@ -2329,9 +2367,30 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     }
 
     // Binary coverage: code bytes are everything in executable segments except alignment padding.
+    // Where the boundaries between code and data are not authoritative, the other loaded bytes
+    // count as well unless something accounts for them: a proved path reads them, they equal
+    // the source's initial value of an object or a string literal, or they were set aside.
     let mut total = 0usize;
     let mut proved = 0usize;
-    for seg in image.segments.iter().filter(|s| s.exec) {
+    if image.soft_bounds {
+        for (i, g) in prog.globals.iter().enumerate() {
+            if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
+                && image.read(addr, expect.len() as u32) == Some(&expect[..])
+            {
+                bytes.extend(addr..addr + expect.len() as u32);
+            }
+        }
+        for (addr, expect) in &env.rom {
+            if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
+                bytes.extend(*addr..*addr + expect.len() as u32);
+            }
+        }
+    }
+    let aside = |a: u32| image.set_aside.iter().find(|r| a >= r.0 && a < r.1);
+    for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
+        if !seg.exec && seg.writable && seg.load_addr.is_none() {
+            continue; // zero-initialised memory: not in the files
+        }
         let in_func = |a: u32| {
             image
                 .symbols
@@ -2348,14 +2407,25 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
                 seg.data[o] as u16
             };
             let covered = (0..n as u32).filter(|i| bytes.contains(&(a + i))).count();
-            let padding = covered == 0 && !in_func(a) && matches!(hw, 0 | 0xbf00 | 0x46c0);
-            if !padding {
+            let fill = if seg.exec {
+                matches!(hw, 0 | 0xbf00 | 0x46c0)
+            } else {
+                matches!(hw, 0 | 0xffff) || (n == 1 && matches!(hw, 0 | 0xff))
+            };
+            let padding = covered == 0 && !in_func(a) && fill;
+            let set_aside = !padding && (0..n as u32).all(|i| !bytes.contains(&(a + i)) && aside(a + i).is_some());
+            if !padding && !set_aside {
                 total += n;
                 proved += covered;
+                if !seg.exec {
+                    report.unexplained += n - covered;
+                }
             }
             for i in 0..n as u32 {
                 let state = if padding {
                     ByteState::Padding
+                } else if set_aside {
+                    ByteState::SetAside
                 } else if bytes.contains(&(a + i)) {
                     ByteState::Proved
                 } else {
@@ -2374,6 +2444,12 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
         }
     }
     report.bin = (proved, total);
+    for r in &report.bin_ranges {
+        if r.state == ByteState::SetAside {
+            let why = aside(r.start).map(|x| x.2.clone()).unwrap_or_default();
+            report.set_aside.push((r.start, r.end, why));
+        }
+    }
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size > 0) {
         if image.segment_at(s.addr).is_some() && !(s.addr..s.addr + s.size).any(|a| bytes.contains(&a)) {
             let verified = report.funcs.iter().any(|f| f.name == s.name);
