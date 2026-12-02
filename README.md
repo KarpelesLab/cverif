@@ -113,6 +113,118 @@ ELF or a raw binary they are the real addresses.
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
 
+### Looking at the symbolic representation
+
+cverif compares *terms*: for every path, what the source computes and what the machine
+code computes, as expressions over the function's inputs. Three options show them.
+
+`--explain` (every function that is not PROVED) or `--explain=<function>` says what was
+compared, on which path, what each side is and where the two differ, and gives the
+counterexample with the value of each side:
+
+```
+== MISMATCH m_add: return value: source gives 0x1, binary gives 0xffffffff for r1=0x1 ==
+  compared:  return value
+  at:        source mutants.c:27, binary 0x10002 <m_add+0x2>
+  path:      every input (no branch decision)
+  assuming:  the source has no undefined behaviour, that is
+    - !((bit31(a) != t1) && (t1 != bit31(b)))
+  where:
+    t1 = bit31(a + b)  = false
+  source:    a + b  = 1
+  binary:    a - b  = 0xffffffff (-1)
+  differ in: a + ⟦1⟧
+    ⟦1⟧ source: b   = 1
+        binary: -b  = 0xffffffff (-1)
+  counterexample:
+    a = 0  (r0)
+    b = 1  (r1)
+```
+
+For INCONCLUSIVE and BOUNDED results the same block names the goal that was left
+undecided, both terms, and the limit that stopped the proof (and whether a proof by
+induction over the loop was attempted). `--explain` and `-v` also print the text of
+every unproved source line and a disassembly of every unproved range of machine code,
+with its symbolic summary when the range is a whole function.
+
+`--dump <function>` (verifies only that function) and `--dump-all` print, for every
+path, its condition (with the source line or the instruction that decided each branch)
+and what each side does: stores to memory, external calls with their arguments,
+accesses to volatile objects, the value returned.
+
+```
+== m_call at 0x1003c: PROVED ==
+  path 1 of 1: proved
+    when:   always
+    source: mutants.c:70
+      call #1 ext_a(x + 1) → ret(ext_a #1)
+      return  ret(ext_a #1)
+    binary: 0x1003c-0x10046
+      call #1 ext_a(r0 = x + 1)
+      return  r0 = ret(ext_a #1)
+```
+
+`--dump-binary <symbol | address | start-end>` needs no source: it disassembles the
+code and executes it symbolically with every register and all of memory unknown. Calls
+that leave the range are events whose results are fresh unknowns; a summary that does
+not cover every path says so.
+
+```
+$ cverif firmware.elf --dump-binary m_cmp
+m_cmp: 0x10004-0x10010 (12 bytes)
+  <m_cmp>:
+     10004:  2302       movs r3, #2
+     10006:  4288       cmp r0, r1
+     10008:  dc00       bgt 0x1000c  ; <m_cmp+0x8>
+     ...
+  symbolic summary: 2 paths (inputs: r0-r12, sp0, lr0 and memory at entry)
+  path 1 of 2: returns
+    when:   r1 <s r0  [binary 0x10008 <m_cmp+0x4>]
+    binary: 0x10004-0x1000a 0x1000c-0x10010
+      return  r0 = 2
+  ...
+```
+
+How to read the terms: C operators, with `<s`, `>=s`, `/s`, `%s`, `>>s` for the signed
+variants; `(u8)x` / `(s32)(s8)x` for truncation and extension; `bit31(x)`,
+`bits15_8(x)` for bit ranges. Parameters appear under their names (the register is
+shown in the counterexample), addresses through the symbol table (`table[i & 7]`,
+`&g_counter`, `"hello"[i % 5]`, `sp0[-8]` for the stack slot 8 bytes below the entry
+stack pointer), other memory as `*(u32 *)(p + 4)`. `ret(f #2)` is the result of the
+second external call, `x{after call #2 to f}` memory as that call left it,
+`uninit(...)` memory nothing has written. A sub-term used more than once is named
+(`t1 = ...`) and shown once; large terms are cut with `…` unless `--full` is given.
+
+The JSON report carries the same explanation for every function that is not proved, as
+an `"explanation"` member of its entry in `"functions"` (absent for proved and
+unsupported functions; the report's `"version"` is unchanged since nothing else moved):
+
+| Member | Contents |
+|---|---|
+| `outcome` | `mismatch`, `inconclusive` or `bounded` |
+| `goal` | what kind of thing was compared: `return_value`, `memory`, `argument`, `call_target`, `register`, `volatile`, `call_sequence`, `limit` (bounded), `other` |
+| `what`, `reason` | the goal and the result in words (`reason` is the limit's name when bounded) |
+| `induction_attempted` | bounded only: whether a proof by induction was tried |
+| `location` | `file`, `line` of the last source statement and `address` of the last instruction executed |
+| `address` | for `memory`: the address compared, as a term (see below) |
+| `path` | the path condition: one object per entry with `side` (`precondition`, `source`, `binary`, `comparison`), `condition` (text), `node`, and `file`/`line` or `address` of the branch that decided it |
+| `assumptions` | terms the proof may assume because the source would otherwise have undefined behaviour |
+| `source`, `binary` | the two terms compared (absent when the difference is not between two values, e.g. a different call) |
+| `diff` | `skeleton` (the common structure with numbered holes) and `holes`: `label`, `source`, `binary` text and, under a counterexample, `source_value`, `binary_value` |
+| `lets` | shared sub-terms: `name`, `text`, `node`, `value` |
+| `counterexample` | mismatch only: `inputs` (`name`, `symbol` — the register or internal symbol —, `value`, `width`) and `memory` (`snapshot`, `address`, `bytes`, `symbol`) |
+| `nodes` | the terms as a graph, each node once |
+
+A term is `{"text": ..., "node": id, "value": ...}`. `nodes` lists every node with its
+`id`, `op`, `width` and `value`; operands are `args` (ids of earlier nodes). `op` is one
+of `const` (`const`), `sym` (`name`, `label`), `sum` (`terms`: `coef`/`node` pairs, and
+`const`: the linear form Σ coef·node + const), `mul`, `udiv`, `sdiv`, `and`, `or`,
+`xor`, `not`, `shl`, `lshr`, `ashr`, `eq`, `ult`, `slt`, `ite`, `extract` (`low_bit`),
+`zext`, `sext`, `concat` (high, low), `load` (`snapshot`; the argument is the address),
+`clz`, and the floating-point operations (`fadd`, `fmul`, ...). All bit-vector values
+are hexadecimal strings (`"0x1f"`), since they may exceed what a JSON number holds.
+Explanations keep at most 4000 nodes; what is cut off is a `sym` named `…`.
+
 ### Speed and limits
 
 Functions are verified independently and in parallel (`-j N`, default one per

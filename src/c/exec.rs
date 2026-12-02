@@ -2661,6 +2661,7 @@ impl<'a> CExec<'a> {
             let blk = &body.blocks[b];
             for op in &blk.ops {
                 self.cov.push(op.cov);
+                crate::explain::report::at_src(ctx.pc.len(), op.cov);
                 match &op.kind {
                     OpKind::Eval(e) => {
                         self.eval(ctx, e)?;
@@ -2674,6 +2675,7 @@ impl<'a> CExec<'a> {
             }
             if blk.term_cov != super::lower::NO_COV {
                 self.cov.push(blk.term_cov);
+                crate::explain::report::at_src(ctx.pc.len(), blk.term_cov);
             }
             match &blk.term {
                 Term::Jump(t) => b = *t,

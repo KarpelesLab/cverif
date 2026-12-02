@@ -232,11 +232,12 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");
     }
+    let names = crate::explain::Names::new(image, None);
     o.push_str("  \"functions\": [");
     for (i, f) in r.funcs.iter().enumerate() {
         let _ = write!(
             o,
-            "{}\n    {{\"name\":{},\"address\":{},\"size\":{},\"status\":{},\"detail\":{},\"paths\":{},\"undefined_paths\":{},\"ms\":{}}}",
+            "{}\n    {{\"name\":{},\"address\":{},\"size\":{},\"status\":{},\"detail\":{},\"paths\":{},\"undefined_paths\":{},\"ms\":{}",
             if i > 0 { "," } else { "" },
             json_str(&f.name),
             f.addr,
@@ -247,6 +248,11 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             f.undefined_paths,
             f.millis
         );
+        // Why the function is not proved: the goal, the path, both terms, the counterexample.
+        if let Some(e) = f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
+            let _ = write!(o, ",\"explanation\":{}", e.json(&names));
+        }
+        o.push('}');
     }
     o.push_str("\n  ],\n");
 
