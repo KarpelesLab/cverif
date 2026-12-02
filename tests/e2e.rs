@@ -716,3 +716,83 @@ fn gcc_m35p_all_levels() {
 fn gcc_m35p_mutants_are_rejected() {
     firmware_rejected(GCC_M35P, &["-Os"]);
 }
+
+// ----- coverage output --------------------------------------------------------------------------
+
+/// The LCOV, drcov and JSON outputs agree with the report they are made from.
+#[test]
+fn coverage_outputs() {
+    use cverif::verify::ByteState;
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("mutants.c");
+    let obj = compile(&src, "-O2", &["-DMUTANT=7"]);
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+    let r = check_obj(&obj, &src);
+    assert!(r.has_mismatch());
+
+    // Ranges tile the code without gaps or overlaps, and add up to the reported totals.
+    assert!(
+        r.bin_ranges
+            .windows(2)
+            .all(|w| w[0].end <= w[1].start && w[0].start < w[0].end)
+    );
+    let count = |s: ByteState| {
+        r.bin_ranges
+            .iter()
+            .filter(|b| b.state == s)
+            .map(|b| (b.end - b.start) as usize)
+            .sum::<usize>()
+    };
+    assert_eq!(count(ByteState::Proved), r.bin.0);
+    assert_eq!(count(ByteState::Proved) + count(ByteState::Unproved), r.bin.1);
+    assert_eq!(r.src_points.iter().filter(|p| p.proved).count(), r.src.0);
+    assert_eq!(r.src_points.len(), r.src.1);
+    // The altered function is not covered on either side.
+    let bad = r.funcs.iter().find(|f| f.name == "m_backdoor").unwrap();
+    assert!(
+        r.bin_ranges
+            .iter()
+            .any(|b| b.state == ByteState::Unproved && b.start <= bad.addr && bad.addr < b.end)
+    );
+    assert!(r.src_points.iter().any(|p| p.func == "m_backdoor" && !p.proved));
+
+    let lcov = cverif::report::lcov(&r);
+    assert!(lcov.contains("SF:") && lcov.trim_end().ends_with("end_of_record"));
+    assert!(lcov.contains("FNDA:0,m_backdoor") && lcov.contains("FNDA:1,m_add"));
+    let da: Vec<&str> = lcov.lines().filter(|l| l.starts_with("DA:")).collect();
+    let hit = da.iter().filter(|l| l.ends_with(",1")).count();
+    assert!(lcov.contains(&format!("LF:{}", da.len())) && lcov.contains(&format!("LH:{hit}")));
+    assert!(hit > 0 && hit < da.len());
+
+    let drcov = cverif::report::drcov(&r, &image, "mutants.o");
+    let marker = b"bbs\n";
+    let at = drcov.windows(marker.len()).position(|w| w == marker).unwrap() + marker.len();
+    let header = String::from_utf8(drcov[..at].to_vec()).unwrap();
+    assert!(header.starts_with("DRCOV VERSION: 2\n"));
+    let blocks: Vec<(u32, u16)> = drcov[at..]
+        .chunks(8)
+        .map(|c| {
+            (
+                u32::from_le_bytes(c[..4].try_into().unwrap()),
+                u16::from_le_bytes(c[4..6].try_into().unwrap()),
+            )
+        })
+        .collect();
+    assert!(header.contains(&format!("BB Table: {} bbs", blocks.len())));
+    assert_eq!(blocks.iter().map(|b| b.1 as usize).sum::<usize>(), r.bin.0);
+
+    let json = cverif::report::json(&r, &image, "mutants.o");
+    assert!(json.contains("\"verdict\": \"mismatch\"") && json.contains("\"status\":\"mismatch\""));
+    assert!(json.contains("\"state\":\"unproved\"") && json.contains("\"symbol\":\"m_backdoor\""));
+    // Balanced and free of raw control characters (a full parser is not available without dependencies).
+    let depth = json.chars().fold((0i32, 0i32), |(b, k), c| match c {
+        '{' => (b + 1, k),
+        '}' => (b - 1, k),
+        '[' => (b, k + 1),
+        ']' => (b, k - 1),
+        _ => (b, k),
+    });
+    assert_eq!(depth, (0, 0));
+}

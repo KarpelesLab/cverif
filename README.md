@@ -75,6 +75,20 @@ proof covers. For linked or raw code built with `-frwpi`, give the data base add
 firmware loads into r9 with `--static-base <hex>` (relocatable objects need
 nothing). `cverif --help` shows the remaining options.
 
+### Coverage output
+
+Three optional files describe exactly what the proofs cover:
+
+| Option | Format | Contents |
+|---|---|---|
+| `--lcov <file>` | LCOV tracefile | Source side, for `genhtml`, CI coverage services and editor plugins. A line is hit only when every statement and branch condition on it lies on a proved path; lines with several coverage points also get one branch record per point. |
+| `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
+| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding`) with section, enclosing function and offsets, and the data comparison. |
+
+For a relocatable object, addresses are positions in cverif's own layout of the
+sections; use the section and symbol offsets in the JSON instead. For a linked
+ELF or a raw binary they are the real addresses.
+
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
 

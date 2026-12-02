@@ -4,6 +4,7 @@ pub mod bv;
 pub mod c;
 pub mod detect;
 pub mod image;
+pub mod report;
 pub mod sat;
 pub mod sym;
 pub mod term;

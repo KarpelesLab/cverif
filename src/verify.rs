@@ -93,6 +93,47 @@ pub struct Report {
     pub data_checked: usize,
     /// Source lines never reached by a proved path: (file, line).
     pub uncovered_lines: Vec<(String, u32)>,
+    /// Every source coverage point (a statement or a branch condition), in source order.
+    pub src_points: Vec<SrcPoint>,
+    /// The executable segments as maximal address ranges of one state, in address order.
+    pub bin_ranges: Vec<BinRange>,
+}
+
+/// One source coverage point and whether a proved path goes through it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrcPoint {
+    pub file: String,
+    pub line: u32,
+    pub func: String,
+    pub proved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteState {
+    /// On a proved path (instructions executed, literal-pool and table data read).
+    Proved,
+    /// Code or data in code that no proved path accounts for.
+    Unproved,
+    /// Alignment padding between functions; not counted in the coverage.
+    Padding,
+}
+
+impl ByteState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ByteState::Proved => "proved",
+            ByteState::Unproved => "unproved",
+            ByteState::Padding => "padding",
+        }
+    }
+}
+
+/// Addresses `start..end` of the binary, all in the same state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinRange {
+    pub start: u32,
+    pub end: u32,
+    pub state: ByteState,
 }
 
 impl Report {
@@ -1223,6 +1264,15 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
         }
     }
     report.uncovered_lines = lines.into_iter().collect();
+    for (c, (fid, loc)) in prog.cov_info.iter().enumerate() {
+        // Only functions that were candidates for verification have meaningful points.
+        report.src_points.push(SrcPoint {
+            file: prog.files.get(loc.file as usize).cloned().unwrap_or_default(),
+            line: loc.line,
+            func: prog.funcs[*fid as usize].name.to_string(),
+            proved: cov.contains(&(c as u32)),
+        });
+    }
     let reached_funcs: HashSet<u32> = cov.iter().map(|&c| prog.cov_info[c as usize].0).collect();
     for (fid, f) in prog.funcs.iter().enumerate() {
         if f.body.is_some() && image.func(&f.name).is_none() && !reached_funcs.contains(&(fid as u32)) {
@@ -1254,6 +1304,23 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
             if !padding {
                 total += n;
                 proved += covered;
+            }
+            for i in 0..n as u32 {
+                let state = if padding {
+                    ByteState::Padding
+                } else if bytes.contains(&(a + i)) {
+                    ByteState::Proved
+                } else {
+                    ByteState::Unproved
+                };
+                match report.bin_ranges.last_mut() {
+                    Some(r) if r.end == a + i && r.state == state => r.end += 1,
+                    _ => report.bin_ranges.push(BinRange {
+                        start: a + i,
+                        end: a + i + 1,
+                        state,
+                    }),
+                }
             }
             o += n;
         }

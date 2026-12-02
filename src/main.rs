@@ -21,6 +21,9 @@ OPTIONS:
     -D <NAME>[=<VALUE>]    Define a preprocessor macro
     --symbols <FILE>       Symbol table for a raw binary, in `nm` format: address [size] type name
     --base <HEX>           Load address of a raw binary (default 0)
+    --lcov <FILE>          Write source coverage as an LCOV tracefile
+    --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
+    --json <FILE>          Write the full report, with coverage ranges, as JSON
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
@@ -41,6 +44,9 @@ struct Args {
     symbols: Option<PathBuf>,
     base: u32,
     static_base: Option<u32>,
+    lcov: Option<PathBuf>,
+    drcov: Option<PathBuf>,
+    json: Option<PathBuf>,
     opts: Options,
     verbose: bool,
 }
@@ -55,6 +61,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         symbols: None,
         base: 0,
         static_base: None,
+        lcov: None,
+        drcov: None,
+        json: None,
         opts: Options::default(),
         verbose: false,
     };
@@ -74,6 +83,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "-v" | "--verbose" => a.verbose = true,
             "--symbols" => a.symbols = Some(it.next().ok_or("--symbols needs a file")?.into()),
+            "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
+            "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
+            "--json" => a.json = Some(it.next().ok_or("--json needs a file name")?.into()),
             "--static-base" => {
                 let v = it.next().ok_or("--static-base needs an address")?;
                 a.static_base = Some(
@@ -147,6 +159,16 @@ fn run(a: Args) -> Result<ExitCode, String> {
     let prog = cverif::c::parse_files(&files, &a.copts)?;
     let report = verify(&prog, &image, &a.opts);
     print_report(&report, &image, a.verbose);
+    let bin_name = a.binary.display().to_string();
+    let write = |path: &Option<PathBuf>, data: Vec<u8>| -> Result<(), String> {
+        match path {
+            Some(p) => std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display())),
+            None => Ok(()),
+        }
+    };
+    write(&a.lcov, cverif::report::lcov(&report).into_bytes())?;
+    write(&a.drcov, cverif::report::drcov(&report, &image, &bin_name))?;
+    write(&a.json, cverif::report::json(&report, &image, &bin_name).into_bytes())?;
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else {
