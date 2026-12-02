@@ -763,7 +763,7 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
 /// The binary calls a compiler runtime routine (libgcc / AEABI) where the source has an operator:
 /// apply the routine's defined result to the machine state.  Division by zero follows the term
 /// convention; the source's own no-undefined-behaviour conditions exclude it.
-fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let r = m.regs;
     // Soft-float arithmetic, comparisons and conversions.
     if let Some(o) = crate::fp::runtime_call(&mut ctx.tm, name, [r[0], r[1], r[2], r[3]]) {
@@ -1575,7 +1575,7 @@ impl Drop for Permit {
 /// Run `work` on every item, on up to `jobs` threads (0 = one per CPU), and return the results
 /// in the order of the items.  Each call is independent: it builds its own term store and
 /// solver and only reads the shared program and image.
-fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
