@@ -211,6 +211,39 @@ pub fn c_str(s: &[u8]) -> Option<&[u8]> {
     s.iter().position(|&b| b == 0).map(|n| &s[..n])
 }
 
+/// Leading zeros of a 64-bit value as a 32-bit count.
+fn clz64(ctx: &mut Ctx, v: T) -> T {
+    let hi = ctx.tm.extract(v, 32, 32);
+    let lo = ctx.tm.extract(v, 0, 32);
+    let hz = ctx.tm.nonzero(hi);
+    let a = ctx.tm.clz(hi);
+    let b = ctx.tm.clz(lo);
+    let b = ctx.tm.add_const(b, 32);
+    ctx.tm.ite(hz, a, b)
+}
+
+/// Trailing zeros (of a non-zero 32- or 64-bit value) as a 32-bit count: the lowest set bit
+/// `v & -v` has `width - 1 - ctz` leading zeros.
+fn ctz(ctx: &mut Ctx, v: T) -> T {
+    let w = ctx.tm.width(v);
+    let n = ctx.tm.neg(v);
+    let low = ctx.tm.and(v, n);
+    let lz = if w == 64 { clz64(ctx, low) } else { ctx.tm.clz(low) };
+    let k = ctx.tm.konst(32, w as u64 - 1);
+    ctx.tm.sub(k, lz)
+}
+
+/// Number of set bits as a 32-bit count.
+fn popcount(ctx: &mut Ctx, v: T) -> T {
+    let w = ctx.tm.width(v);
+    let mut terms = Vec::with_capacity(w as usize);
+    for i in 0..w {
+        let b = ctx.tm.extract(v, i, 1);
+        terms.push((ctx.tm.zext(b, 32), 1u64));
+    }
+    ctx.tm.mk_sum(32, terms, 0)
+}
+
 /// Assigning an object to one that partly overlaps it is undefined (C11 6.5.16.1p3), as is
 /// memcpy between overlapping objects: record that the two are identical or disjoint.
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
@@ -282,6 +315,8 @@ pub struct CExec<'a> {
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
+    /// Structure objects accessed through pointers on this path: (address, type).
+    claims: Vec<(T, TypeId)>,
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -327,6 +362,7 @@ impl<'a> CExec<'a> {
             indirect: Vec::new(),
             volatile: Vec::new(),
             temps: 0,
+            claims: Vec::new(),
         }
     }
 
@@ -602,7 +638,37 @@ impl<'a> CExec<'a> {
                 Ok((base, Some((base, p.strings[*s as usize].len() as u32))))
             }
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
-            EK::Deref(ptr) => self.pointer(ctx, ptr),
+            EK::Deref(ptr) => {
+                let (a, bounds) = self.pointer(ctx, ptr)?;
+                // Accessing an object through a pointer that is not suitably aligned for its
+                // type is undefined (C11 6.3.2.3p7); compilers rely on it.
+                let align = p.align_of(e.ty);
+                if align > 1 && align.is_power_of_two() {
+                    let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
+                    let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
+                    let ok = ctx.tm.eq(low, zero);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                }
+                // Two objects of the same structure type are the same object or do not overlap:
+                // a member access through `p->m` implies such an object at `p`.
+                if let Type::Record(_) = p.ty(e.ty)
+                    && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
+                    && !self.claims.contains(&(a, e.ty))
+                {
+                    for i in 0..self.claims.len() {
+                        let (other, ty) = self.claims[i];
+                        if ty == e.ty {
+                            no_partial_overlap(ctx, a, other, size);
+                        }
+                    }
+                    if self.claims.len() < 64 {
+                        self.claims.push((a, e.ty));
+                    }
+                }
+                Ok((a, bounds))
+            }
             EK::Member(b, off) => {
                 let (a, bounds) = self.lvalue(ctx, b)?;
                 Ok((ctx.tm.add_const(a, *off as u64), bounds))
@@ -973,8 +1039,9 @@ impl<'a> CExec<'a> {
             "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let n = ctx.tm.width(v) / 8;
-                let mut acc = ctx.tm.extract(v, (n - 1) * 8, 8);
-                for i in (0..n - 1).rev() {
+                // The lowest byte becomes the highest.
+                let mut acc = ctx.tm.extract(v, 0, 8);
+                for i in 1..n {
                     let b = ctx.tm.extract(v, i * 8, 8);
                     acc = ctx.tm.concat(acc, b);
                 }
@@ -1021,13 +1088,45 @@ impl<'a> CExec<'a> {
                     return Ok(compare_result(ctx, a, b));
                 }
             }
-            "__builtin_clz" if vals.len() == 1 => {
+            "__builtin_clz" | "__builtin_clzl" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let nz = ctx.tm.nonzero(v);
                 ctx.assume(nz)?;
                 return Ok(ctx.tm.clz(v));
             }
-            "__builtin_abs" | "abs" if vals.len() == 1 => {
+            "__builtin_clzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                return Ok(clz64(ctx, v));
+            }
+            "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                return Ok(ctz(ctx, v));
+            }
+            "__builtin_ffs" | "__builtin_ffsl" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                let t = ctz(ctx, v);
+                let t1 = ctx.tm.add_const(t, 1);
+                let zero = ctx.tm.konst(32, 0);
+                return Ok(ctx.tm.ite(nz, t1, zero));
+            }
+            "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
+                return Ok(popcount(ctx, vals[0].0));
+            }
+            "__builtin_parity" | "__builtin_parityl" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let mut acc = ctx.tm.extract(v, 0, 1);
+                for i in 1..ctx.tm.width(v) {
+                    let b = ctx.tm.extract(v, i, 1);
+                    acc = ctx.tm.xor(acc, b);
+                }
+                return Ok(ctx.tm.zext(acc, 32));
+            }
+            "__builtin_abs" | "__builtin_labs" | "abs" | "labs" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(32, 1 << 31);
                 let ok = ctx.tm.ne(v, min);

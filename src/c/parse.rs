@@ -92,6 +92,17 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_clz", INT, &[UINT]),
     ("__builtin_ctz", INT, &[UINT]),
     ("__builtin_popcount", INT, &[UINT]),
+    ("__builtin_clzl", INT, &[UINT]),
+    ("__builtin_ctzl", INT, &[UINT]),
+    ("__builtin_popcountl", INT, &[UINT]),
+    ("__builtin_clzll", INT, &[ULLONG]),
+    ("__builtin_ctzll", INT, &[ULLONG]),
+    ("__builtin_popcountll", INT, &[ULLONG]),
+    ("__builtin_ffs", INT, &[INT]),
+    ("__builtin_ffsl", INT, &[INT]),
+    ("__builtin_parity", INT, &[UINT]),
+    ("__builtin_parityl", INT, &[UINT]),
+    ("__builtin_labs", INT, &[INT]),
     ("__builtin_abs", INT, &[INT]),
     ("__builtin_unreachable", VOID, &[]),
     ("__builtin_trap", VOID, &[]),
@@ -2085,7 +2096,14 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         return Ok(self.rval(e));
                     }
-                    "__func__" | "__FUNCTION__" => {
+                    "__builtin_constant_p" => {
+                        self.expect("(")?;
+                        let e = self.assign()?;
+                        self.expect(")")?;
+                        let known = self.fold(&e).is_some();
+                        return Ok(self.konst(known as u64, INT, loc));
+                    }
+                    "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__" => {
                         let mut s = self.cur_fn_name.as_bytes().to_vec();
                         s.push(0);
                         let n = s.len() as u32;
