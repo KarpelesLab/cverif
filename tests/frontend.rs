@@ -59,7 +59,7 @@ fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let srcs = srcs.to_vec();
     std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(32 << 20)
         .spawn(move || {
             // The enum ABI comes from the binary's build attributes, as in the CLI.
             let copts = cverif::c::Options {

@@ -86,7 +86,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(32 << 20)
         .spawn(move || {
             let copts = cverif::c::Options {
                 include_dirs: vec![corpus("include")],

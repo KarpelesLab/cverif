@@ -404,7 +404,7 @@ fn main() -> ExitCode {
     };
     // Term construction and evaluation recurse deeply on long paths.
     let worker = std::thread::Builder::new()
-        .stack_size(512 << 20)
+        .stack_size(64 << 20)
         .spawn(move || run(args))
         .expect("spawn worker thread");
     match worker.join() {
