@@ -198,13 +198,16 @@ fn unsupported_constructs_are_local() {
     let r = check(&obj, std::slice::from_ref(&src), Default::default());
     let expect: &[(&str, Option<&str>)] = &[
         ("before_unsupported", None),
-        ("vla_sum", Some("variable-length arrays are not modelled")),
+        ("vla_sum", Some("more than one variable bound is not modelled")),
         ("asm_nop", Some("inline assembly is not modelled")),
         ("asm_after", None),
         ("computed_goto", Some("computed goto")),
         ("stmt_expr_loop", Some("control flow inside a statement expression")),
-        ("use_alloca", Some("alloca is not modelled")),
-        ("calls_vla", Some("calls vla_sum: variable-length arrays")),
+        ("use_alloca", Some("alloca: an alignment above 8 bytes is not modelled")),
+        (
+            "calls_vla",
+            Some("calls vla_sum: an array with more than one variable bound"),
+        ),
         ("after_unsupported", None),
     ];
     assert_eq!(r.funcs.len(), expect.len(), "{}", describe(&r));

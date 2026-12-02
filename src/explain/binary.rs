@@ -247,6 +247,16 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
                         break "not explored to the end: more than 64 calls".to_string();
                     }
                 }
+                Ok(Exit::Asm { name, out, .. }) => {
+                    report::note_call(&m, &format!("`{name}`"), Some(0));
+                    if let Some(rd) = out {
+                        m.regs[rd as usize] = ctx.named_sym(&format!("ret{k}:asm:{name}"), 32);
+                    }
+                    k += 1;
+                    if k > 64 {
+                        break "not explored to the end: more than 64 calls".to_string();
+                    }
+                }
                 Ok(Exit::Return) => {
                     report::note_return(&m, Some(32));
                     break "returns".to_string();

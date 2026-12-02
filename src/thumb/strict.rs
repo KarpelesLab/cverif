@@ -46,6 +46,8 @@ fn narrow(w: u32, in_it: bool, mid_block: bool) -> bool {
             1 | 3 | 9 | 11 => in_it,
             // PUSH / POP
             4 | 5 => w & 0x1ff == 0,
+            // CPS
+            6 if w & 0xffe0 == 0xb660 => in_it || w & 3 == 0 || w & 0xc != 0,
             12 | 13 => w & 0x1ff == 0 || (w & 0x100 != 0 && mid_block),
             // IT
             15 if w & 15 != 0 => {

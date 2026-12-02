@@ -79,8 +79,10 @@ impl Bus for SparseMem {
 pub enum Stop {
     /// Permanently undefined instruction (what `__builtin_trap` compiles to).
     Udf,
-    Bkpt,
-    Svc,
+    /// An instruction whose effect is on the system, not on the state modelled here (BKPT,
+    /// SVC, CPS, WFI, WFE, SEV, YIELD, barriers, MRS, MSR): its name as an assembler writes
+    /// it, without register operands.  The instruction has not been executed.
+    Event(String),
     /// An encoding this interpreter does not implement.
     Unsupported(u32),
     /// An encoding whose behaviour the architecture leaves unpredictable.
@@ -507,7 +509,7 @@ impl Cpu {
                 let c = (w >> 8) & 15;
                 match c {
                     14 => return Err(Stop::Udf),
-                    15 => return Err(Stop::Svc),
+                    15 => return Err(Stop::Event(format!("svc {}", w & 0xff))),
                     _ => {
                         if in_it {
                             return Err(Stop::Unpredictable(w));
@@ -592,17 +594,37 @@ impl Cpu {
                     self.bx(t)?;
                 }
             }
-            14 => return Err(Stop::Bkpt),
+            6 if w & 0xffe0 == 0xb660 => {
+                // CPS: outside IT blocks, with at least one of I and F and the two
+                // should-be-zero bits clear.
+                if self.it & 0xf != 0 || w & 3 == 0 || w & 0xc != 0 {
+                    return Err(Stop::Unpredictable(w));
+                }
+                let (dis, i, f) = (w & 0x10 != 0, w & 2 != 0, w & 1 != 0);
+                return Err(Stop::Event(format!(
+                    "cps{} {}{}",
+                    if dis { "id" } else { "ie" },
+                    if i { "i" } else { "" },
+                    if f { "f" } else { "" }
+                )));
+            }
+            14 => return Err(Stop::Event(format!("bkpt {}", w & 0xff))),
             15 => {
                 if w & 15 != 0 {
                     if self.it & 0xf != 0 {
                         return Err(Stop::Unpredictable(w));
                     }
                     self.it = (w & 0xff) as u8;
-                } else if (w >> 4) & 15 > 4 {
-                    return Err(Stop::Unsupported(w));
+                } else {
+                    match (w >> 4) & 15 {
+                        0 => {} // NOP
+                        1 => return Err(Stop::Event("yield".into())),
+                        2 => return Err(Stop::Event("wfe".into())),
+                        3 => return Err(Stop::Event("wfi".into())),
+                        4 => return Err(Stop::Event("sev".into())),
+                        _ => return Err(Stop::Unsupported(w)),
+                    }
                 }
-                // NOP, YIELD, WFE, WFI, SEV: no architectural state change
             }
             _ => return Err(Stop::Unsupported(w)),
         }
@@ -1043,8 +1065,63 @@ impl Cpu {
             0 => {
                 let c = (hw1 >> 6) & 15;
                 if c >= 14 {
-                    if hw1 == 0xf3af && hw2 & 0xff00 == 0x8000 && hw2 & 0xff <= 4 {
-                        return Ok(()); // NOP.W and the other hints
+                    if hw1 == 0xf3af && hw2 & 0xff00 == 0x8000 {
+                        return match hw2 & 0xff {
+                            0 => Ok(()), // NOP.W
+                            1 => Err(Stop::Event("yield".into())),
+                            2 => Err(Stop::Event("wfe".into())),
+                            3 => Err(Stop::Event("wfi".into())),
+                            4 => Err(Stop::Event("sev".into())),
+                            _ => Err(Stop::Unsupported(enc)),
+                        };
+                    }
+                    if hw1 == 0xf3bf && hw2 & 0xff0f == 0x8f0f {
+                        // Memory barriers over the full system.
+                        return match (hw2 >> 4) & 15 {
+                            4 => Err(Stop::Event("dsb".into())),
+                            5 => Err(Stop::Event("dmb".into())),
+                            6 => Err(Stop::Event("isb".into())),
+                            _ => Err(Stop::Unsupported(enc)),
+                        };
+                    }
+                    let special = |sysm: u32| {
+                        Some(match sysm {
+                            5 => "ipsr",
+                            8 => "msp",
+                            9 => "psp",
+                            16 => "primask",
+                            17 => "basepri",
+                            18 => "basepri_max",
+                            19 => "faultmask",
+                            20 => "control",
+                            _ => return None,
+                        })
+                    };
+                    if hw1 == 0xf3ef && hw2 & 0xf000 == 0x8000 {
+                        // MRS
+                        let rd = (hw2 >> 8) & 15;
+                        if rd == 13 || rd == 15 {
+                            return Err(Stop::Unpredictable(enc));
+                        }
+                        return match special(hw2 & 0xff) {
+                            Some(name) => Err(Stop::Event(format!("mrs {name}"))),
+                            None => Err(Stop::Unsupported(enc)),
+                        };
+                    }
+                    if hw1 & 0xfff0 == 0xf380 && hw2 & 0xf300 == 0x8000 {
+                        // MSR to a special register other than the APSR (mask field `10`).
+                        // Writing a stack pointer or CONTROL changes the stack in use: not
+                        // something a function-level model follows.
+                        let rn = hw1 & 15;
+                        if rn == 13 || rn == 15 {
+                            return Err(Stop::Unpredictable(enc));
+                        }
+                        return match special(hw2 & 0xff) {
+                            Some(name) if hw2 & 0x0c00 == 0x0800 && !matches!(hw2 & 0xff, 8 | 9 | 20) => {
+                                Err(Stop::Event(format!("msr {name}")))
+                            }
+                            _ => Err(Stop::Unsupported(enc)),
+                        };
                     }
                     if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
                         return Err(Stop::Udf);

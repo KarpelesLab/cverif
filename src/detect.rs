@@ -542,7 +542,8 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
         }
         if d.insn.len == 4 {
             match op {
-                Op::Bl { .. } => {}
+                // (MRS, MSR and the barriers exist in every M-profile architecture)
+                Op::Bl { .. } | Op::Sys(_) => {}
                 Op::B { .. } | Op::Movt { .. } | Op::Div { .. } => f.wide_baseline += 1,
                 Op::Dp {
                     op: DpOp::Mov,
