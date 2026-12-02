@@ -96,6 +96,17 @@ memory-mapped peripherals, where the binary may access memory only as the
 source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
 `cverif --help` shows the remaining options.
 
+A raw image whose only description is a symbol table (no link map) does not
+say where its code ends, so nothing in it is taken to be data on trust: every
+byte no symbol covers counts as unproved unless something accounts for it — a
+proved path executes or reads it, it is the initial value of a source object
+that was compared, or it is alignment fill. The summary gives the number of
+such bytes and `-v` lists them. `--data <start>-<end>` (hex, repeatable)
+declares a range to be data; it is then left out of the total and listed as
+*declared*, with the number of bytes that rest on that declaration alone.
+When the table itself is missing or not to be trusted, see
+[Images without a usable symbol table](#images-without-a-usable-symbol-table).
+
 ### Coverage output
 
 Three optional files describe exactly what the proofs cover:
@@ -314,6 +325,7 @@ prints the set in force:
 |---|---|---|
 | `sp-aligned` | on | the stack pointer is 8-byte aligned at function entry |
 | `ret32` | on | a function whose r1 differs at return does not return a 64-bit value, unless a caller in the images reads r1 (off: `MAY-DIFFER`).  Turn it off when reviewing a patch to code that returns `long long` or `double`: a change confined to the high word is otherwise only a condition printed on an `EQUIVALENT` line |
+| `caller-stack` | on | the stack at and above the entry stack pointer belongs to the caller: machine code does not say how many stack arguments a function owns, so a store there is a difference unless both versions leave the same value (off: such stores are not compared) |
 | `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
 | `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
 
@@ -369,6 +381,93 @@ to the neighbour; an integer constant that happens to equal an address inside an
 taken for a pointer; functions are paired by name only, so a renamed function is one
 `REMOVED` and one `ADDED`; compiler-generated fragments (`.constprop`, `.isra`, `.part`,
 `.cold`, outlined code) have no interface of their own and are followed into, never listed.
+
+## Images without a usable symbol table
+
+```
+cverif --discover [--base <hex>] [--symbols partial.txt] [--map f] <IMAGE> [<SOURCE>...]
+```
+
+`--discover` is for a memory image with no symbol table, or with one that is
+incomplete or wrong. It finds the functions and the data itself, says how sure
+it is of each, checks the table it was given, and — with sources — names the
+functions it found by proving them against the source before the usual
+verification runs with the recovered table. `--emit-symbols <file>` writes that
+table in `nm` format, each line with its provenance; `-v` adds the list of
+functions and a map-like listing of every classified range; `--json` gains a
+`"discovery"` object with the same content.
+
+What is certain and what is a guess are kept apart everywhere:
+
+| Level | What it rests on |
+|---|---|
+| **certain** code | reached by following control flow from an entry point that is one for a reason: the Cortex-M vector table (at the start of the image, or `--vectors <hex>`; `--no-vectors` for an image without one), a symbol the user gave, a function address stored in data the source defines |
+| **proved** name | the function is equivalent to the source function of that name (the same proof as in ordinary verification); `bounded match` when the proof is by exploration up to the usual bounds with at least one path |
+| named **by the source's data** | the source stores the function's address in a constant object (the vector table, a table of handlers) that was located in the image; not proved |
+| **recognised** helper | an unnamed function agrees with a run-time helper of the compiler (`__aeabi_uidivmod`, `__aeabi_lmul`, ...) on a set of test vectors; not proved, and a function that computes more than the helper (`__udivsi3` also leaves the remainder) gets the helper's name |
+| **speculative** function | bytes that nothing reaches but that decode as a well-formed function ending in a return and calling only known code. A guess: written as a comment in the emitted table, counted as unproved code, promoted only by a proof against a source function |
+| data **with evidence** | a literal pool or jump table that reached code reads, the vector table, bytes whose address reached code loads; set aside from the coverage total with the reason |
+| **guessed from the contents** | pointer tables, strings, fill bytes, and everything else as `unknown` with a score between 0 and 1 for "looks like Thumb code". Never set aside: such bytes count as unproved unless a proof accounts for them |
+
+Following control flow means decoding with the strict decoder (an
+UNPREDICTABLE encoding ends a path and is reported), following calls, tail
+calls and conditional branches, resolving computed jumps (`tbb`/`tbh`, clang's
+`add pc` tables, tables of absolute addresses, libgcc's
+`__gnu_thumb1_case_*` helpers, which are recognised by what they do, and the
+symbolic executor for whatever is left), treating literal pools as data and an
+odd in-image word in a pool as the address of a function that is taken, and
+finding functions that do not return by the absence of any path to a return,
+not from a list of names.
+
+A table that was given is audited against this: functions without a symbol
+(`missing`), sizes that disagree with the extent of the code (`wrong-size`),
+symbols in the middle of an instruction (`mid-instruction`), data symbols over
+code (`data-covers-code`), overlapping symbols (`overlap`), and — with sources —
+names at the wrong place: when the proof of a function fails where the table
+puts it and succeeds two or four bytes away (`wrong-address`) or at the address
+of another symbol (`swapped`), the table is corrected and says so. A table that
+is merely consistent is never trusted for more than its entry points.
+
+Matching to source is by cheap signatures first (constants, calls, peripheral
+addresses, size) and by proof always: a function gets a source name only when
+the equivalence proof succeeds. Objects are located the same way, as the
+addresses under which the proofs of the functions using them succeed. The
+report lists source functions that were matched, those not found (`-v`: with
+the result of the best attempt) and functions of the binary without source.
+
+On the firmware corpus without any symbols (`tests/discover.rs`, six builds,
+gcc and clang, `-Os` and `-O2`) every byte called code is code, 95–96% of the
+functions and 98% of the instruction bytes are found from the vector table
+alone, and 13–16 of the 28 source functions are named by a full proof, 2–3 more
+as bounded matches and 2 by the vector table (several of the rest are inlined
+everywhere and have no code of their own).
+
+Limits of discovery:
+
+- Names are proved up to equivalence: two functions with identical behaviour
+  (identical-code folding, or two different sources that compute the same) are
+  interchangeable, and the report says which other functions a proof also
+  holds for. A function whose proof needs more than the limits allow (here
+  `main` and the start-up code) is found as code but stays unnamed unless its
+  address is in the source's data.
+- A function nothing reaches is only ever a guess until a proof names it. An
+  unreachable function without source, or one that cannot be proved, is
+  reported as `unknown` bytes that look like code — never as data, never as
+  certain code.
+- Code reached only through a computed jump that neither the table patterns
+  nor the symbolic executor resolve is not found; the jump is reported as
+  unresolved.
+- The helper recognition is by test vectors and is not a proof; helpers stay
+  unverified code in the coverage, as library code does with a link map.
+- RAM contents are not known for a raw image: an object in `.data` is located
+  by the address the code uses, its initial values (stored somewhere in flash)
+  are not compared unless the table names it. With `-frwpi` the static base
+  must still be given (`--static-base`).
+- Function-local statics and file-local functions of the same name are written
+  to the emitted table under their plain name; read back as an ordinary table
+  they are told apart as for any `nm` listing.
+- Thumb only; an image that mixes in other code or holds a compressed second
+  stage shows it as `unknown`.
 
 ## What the output means
 
@@ -628,6 +727,13 @@ proved, and require deliberately altered builds to be rejected. They cover:
 `tests/vla_asm.rs` covers variable-length arrays, `alloca` and inline
 assembly with GCC and clang for Cortex-M0+ and M3 at `-O0 -Os -O2`, with
 mutants of both and with hand-written frames that misplace the stack pointer.
+
+`tests/discover.rs` strips the symbols from linked images and measures what
+`--discover` finds against the ELF file (function starts and `$t`/`$d` bytes),
+damages symbol tables (entries deleted, sizes removed, addresses shifted, names
+swapped) and requires each defect to be flagged and the repaired table to give
+the original result, and checks that appended or hidden code is reported and
+that data blobs are not called code.
 
 Tests skip themselves when the compiler they need is not installed.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an

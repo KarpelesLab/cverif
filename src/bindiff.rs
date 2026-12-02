@@ -49,6 +49,10 @@ pub struct Assumptions {
     /// A function whose effects are the same and whose r0 differs at return returns nothing,
     /// unless a caller in one of the images reads r0 after calling it.
     pub void_r0: bool,
+    /// The stack at and above the entry stack pointer is the caller's.  Machine code does not
+    /// say how many stack arguments a function has (those it owns and may overwrite), so every
+    /// word there counts as visible to the caller: the two versions must leave the same values.
+    pub caller_stack: bool,
 }
 
 impl Default for Assumptions {
@@ -58,6 +62,7 @@ impl Default for Assumptions {
             ext_arity: false,
             ret32: true,
             void_r0: false,
+            caller_stack: true,
         }
     }
 }
@@ -86,6 +91,11 @@ impl Assumptions {
                 self.void_r0,
                 "a function with the same effects whose r0 differs at return returns nothing, unless a caller in the images reads r0",
             ),
+            (
+                "caller-stack",
+                self.caller_stack,
+                "the stack at and above the entry stack pointer belongs to the caller (the number of stack arguments is unknown): a store there is a difference unless both versions leave the same value",
+            ),
         ]
     }
 
@@ -95,9 +105,10 @@ impl Assumptions {
             "ext-arity" => self.ext_arity = on,
             "ret32" => self.ret32 = on,
             "void-r0" => self.void_r0 = on,
+            "caller-stack" => self.caller_stack = on,
             _ => {
                 return Err(format!(
-                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0)"
+                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0, caller-stack)"
                 ));
             }
         }
@@ -1108,6 +1119,8 @@ struct Job<'a> {
     stack: Vec<(u32, T)>,
     /// Follow every call into the code of the image instead of matching calls one to one.
     inline: bool,
+    /// Compare the stack at and above the entry stack pointer (assumption `caller-stack`).
+    caller_stack: bool,
 }
 
 /// What the paths of one function establish beyond the verdict.
@@ -1622,6 +1635,35 @@ fn frame_slots(ctx: &mut Ctx, job: &Job, p: &Pair, from: i64) -> Vec<(T, u8)> {
     out
 }
 
+/// The stack at and above the entry stack pointer when the function is left: without a
+/// signature there is no telling the function's own stack arguments from its caller's frame,
+/// so whatever either version stored there has to be the same in both.
+fn compare_caller_stack(ctx: &mut Ctx, job: &Job, p: &Pair, what: &str) -> R<()> {
+    if !job.caller_stack {
+        return Ok(());
+    }
+    let sp0 = job.regs[0][13];
+    for (addr, size) in frame_slots(ctx, job, p, 0) {
+        let va = frame_read(ctx, job, p, 0, addr, size);
+        let vb = frame_read(ctx, job, p, 1, addr, size);
+        if va == vb {
+            continue;
+        }
+        let at = match ctx.tm.const_diff(addr, sp0) {
+            Some(d) => format!("entry sp+{}", d as u32 as i32),
+            None => ctx.tm.show(addr),
+        };
+        prove_same(
+            ctx,
+            job.sp,
+            va,
+            vb,
+            &format!("{what}: {size}-byte value in the caller's stack at {at} (assumption caller-stack)"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Values a frame slot holds when it keeps a register saved at entry.
 fn saved_regs(job: &Job) -> Vec<T> {
     (4..=11)
@@ -1835,6 +1877,7 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
         match (&ea, &eb) {
             (Exit::Return, Exit::Return) => {
                 compare_effects(ctx, job, facts, &mut p, "at return")?;
+                compare_caller_stack(ctx, job, &p, "at return")?;
                 for r in (4..=11).chain([13]) {
                     let (fa, fb) = (p.m[0].regs[r], p.m[1].regs[r]);
                     if fa == job.regs[0][r] && fb == job.regs[1][r] {
@@ -1871,6 +1914,7 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
             }
             (Exit::Trap, Exit::Trap) => {
                 compare_effects(ctx, job, facts, &mut p, "at trap")?;
+                compare_caller_stack(ctx, job, &p, "at trap")?;
                 break;
             }
             (Exit::Call { name: na }, Exit::Call { name: nb }) if na == nb => {
@@ -1999,6 +2043,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         lr0: shared[14],
         stack,
         inline,
+        caller_stack: opts.assume.caller_stack,
     };
     let mut verdict = Verdict::Equivalent;
     let mut bounded: Option<String> = None;
