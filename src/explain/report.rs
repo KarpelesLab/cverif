@@ -409,6 +409,13 @@ fn aliases(prog: &Program, fid: u32) -> BTreeMap<String, String> {
                 (2, false, _) => format!("{}.hi", l.name),
                 _ => format!("{}.word{j}", l.name),
             };
+            // A narrow argument is a narrow symbol (`r0:8`) extended to the register.
+            let ty = f.ty.params[i];
+            let bits = prog.bits(ty);
+            if locs.len() == 1 && !rec && bits < 32 {
+                let vw = if ty == crate::c::ast::BOOL { 1 } else { bits };
+                m.insert(format!("{sym}:{vw}"), name.clone());
+            }
             m.insert(sym, name);
         }
     }
