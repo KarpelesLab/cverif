@@ -19,6 +19,8 @@ pub enum Stop {
     Inconclusive(String),
     /// The C program has undefined behaviour on every input of this path.
     Undefined,
+    /// The C program stopped by calling a function that does not return.
+    Halt,
 }
 
 pub type R<V> = Result<V, Stop>;
@@ -263,6 +265,11 @@ impl Ctx {
             Some(r) => mem.private.get(&r).unwrap_or(&EMPTY),
             None => &mem.world,
         };
+        self.read_log(log, log.len(), addr, size, init)
+    }
+
+    /// Read from an explicit write log (newest entry last).
+    pub fn read_world(&mut self, log: &[Write], addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         self.read_log(log, log.len(), addr, size, init)
     }
 

@@ -1,0 +1,1312 @@
+//! Symbolic executor for Thumb-2 machine code.
+//!
+//! Executes decoded instructions over [`crate::term`] terms.  Branches are
+//! decided through [`Ctx::branch`], so a path forks exactly where the path
+//! condition does not determine the outcome.
+
+use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, decode};
+use crate::image::Image;
+use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
+use crate::term::T;
+
+pub enum Exit {
+    /// Control returned to the caller (jump to the initial LR symbol).
+    Return,
+    /// The code calls (or tail-calls) a function that is external; `name` from the classifier.
+    Call { name: String },
+    /// UDF executed (what `__builtin_trap` compiles to).
+    Trap,
+}
+
+pub enum Callee {
+    Internal,
+    External(String),
+}
+
+#[derive(Clone, Copy)]
+enum Flags {
+    /// Flags of `a - b` (CMP / SUBS).
+    Cmp(T, T),
+    Nzcv(T, T, T, T),
+}
+
+enum Flow {
+    Next,
+    /// Transfer control to the address given by a term.
+    Jump(T),
+    /// BL/BLX: like Jump, but an external target is a call that returns to the next instruction.
+    CallTo(T),
+    Exit(Exit),
+}
+
+pub struct Machine {
+    pub regs: [T; 16],
+    pub mem: Mem,
+    /// Executed instructions (address, length) on this path.
+    pub covered: Vec<(u32, u8)>,
+    /// Literal-pool / read-only bytes in executable segments that were read (address, length).
+    pub data_covered: Vec<(u32, u8)>,
+    flags: Flags,
+    itstate: u8,
+    pc: u32,
+    /// Jump to perform when execution resumes (return of a tail-called external function).
+    resume_jump: Option<T>,
+}
+
+/// Initial-value function for binary-side memory: constant bytes from read-only image segments when
+/// the address is constant (or pinned to one value by the path condition), otherwise a symbolic load.
+pub fn image_init<'a>(
+    image: &'a Image,
+    epoch: u32,
+    mut data_covered: Option<&'a mut Vec<(u32, u8)>>,
+) -> impl FnMut(&mut Ctx, T, u8) -> T + 'a {
+    move |ctx: &mut Ctx, addr: T, size: u8| {
+        if ctx.region(addr).is_some() {
+            return ctx.tm.load(UNINIT_EPOCH, addr, size);
+        }
+        let mut cv = ctx.tm.as_const(addr);
+        if cv.is_none() {
+            let (_, k) = ctx.tm.linear(addr);
+            if image.read_const(k as u32, 1).is_some() {
+                cv = ctx.unique_value(addr);
+            }
+        }
+        if let Some(a) = cv
+            && let Some(bytes) = image.read_const(a as u32, size as u32)
+        {
+            let mut v = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                v |= (b as u64) << (8 * i);
+            }
+            if image.segment_at(a as u32).is_some_and(|s| s.exec)
+                && let Some(dc) = data_covered.as_deref_mut()
+            {
+                dc.push((a as u32, size));
+            }
+            return ctx.tm.konst(size * 8, v);
+        }
+        ctx.tm.load(epoch, addr, size)
+    }
+}
+
+fn load(ctx: &mut Ctx, image: &Image, mem: &Mem, dc: &mut Vec<(u32, u8)>, addr: T, size: u8) -> T {
+    let mut init = image_init(image, mem.epoch, Some(dc));
+    // Read-only memory is never written: skip the write log (a store through an unknown
+    // pointer would otherwise be considered a possible alias of every literal pool).
+    if let Some(a) = ctx.tm.as_const(addr)
+        && image.read_const(a as u32, size as u32).is_some()
+    {
+        return init(ctx, addr, size);
+    }
+    ctx.mem_read(mem, addr, size, &mut init)
+}
+
+impl Machine {
+    pub fn new(ctx: &mut Ctx, entry: u32, regs: [T; 16]) -> Machine {
+        let n = ctx.named_sym("flag.n", 1);
+        let z = ctx.named_sym("flag.z", 1);
+        let c = ctx.named_sym("flag.c", 1);
+        let v = ctx.named_sym("flag.v", 1);
+        Machine {
+            regs,
+            mem: Mem::default(),
+            covered: Vec::new(),
+            data_covered: Vec::new(),
+            flags: Flags::Nzcv(n, z, c, v),
+            itstate: 0,
+            pc: entry & !1,
+            resume_jump: None,
+        }
+    }
+
+    pub fn read32(&mut self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
+        load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
+    }
+
+    pub fn finish_call(&mut self, ctx: &mut Ctx, k: usize, lo: Option<T>, hi: Option<T>) {
+        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
+        self.regs[0] = lo.unwrap_or_else(|| clob(ctx, "r0", 32));
+        self.regs[1] = hi.unwrap_or_else(|| clob(ctx, "r1", 32));
+        self.regs[2] = clob(ctx, "r2", 32);
+        self.regs[3] = clob(ctx, "r3", 32);
+        self.regs[12] = clob(ctx, "r12", 32);
+        self.regs[14] = clob(ctx, "lr", 32);
+        let (n, z, c, v) = (
+            clob(ctx, "n", 1),
+            clob(ctx, "z", 1),
+            clob(ctx, "c", 1),
+            clob(ctx, "v", 1),
+        );
+        self.flags = Flags::Nzcv(n, z, c, v);
+    }
+
+    // ----- registers and flags ----------------------------------------------
+
+    fn reg(&self, ctx: &mut Ctx, r: Reg) -> T {
+        if r == 15 {
+            ctx.tm.konst(32, self.pc.wrapping_add(4) as u64)
+        } else {
+            self.regs[r as usize]
+        }
+    }
+
+    /// Write a register; writing the PC is a jump.
+    fn set(&mut self, r: Reg, v: T) -> Flow {
+        if r == 15 {
+            Flow::Jump(v)
+        } else {
+            self.regs[r as usize] = v;
+            Flow::Next
+        }
+    }
+
+    fn nzcv(&self, ctx: &mut Ctx) -> (T, T, T, T) {
+        match self.flags {
+            Flags::Nzcv(n, z, c, v) => (n, z, c, v),
+            Flags::Cmp(a, b) => {
+                let tm = &mut ctx.tm;
+                let r = tm.sub(a, b);
+                let n = tm.extract(r, 31, 1);
+                let z = tm.eq(a, b);
+                let lt = tm.ult(a, b);
+                let c = tm.not(lt);
+                let x1 = tm.xor(a, b);
+                let x2 = tm.xor(a, r);
+                let o = tm.and(x1, x2);
+                let v = tm.extract(o, 31, 1);
+                (n, z, c, v)
+            }
+        }
+    }
+
+    fn carry(&self, ctx: &mut Ctx) -> T {
+        self.nzcv(ctx).2
+    }
+
+    fn set_nz(&mut self, ctx: &mut Ctx, res: T, carry: Option<T>) {
+        let (_, _, c, v) = self.nzcv(ctx);
+        let n = ctx.tm.extract(res, 31, 1);
+        let zero = ctx.tm.konst(32, 0);
+        let z = ctx.tm.eq(res, zero);
+        self.flags = Flags::Nzcv(n, z, carry.unwrap_or(c), v);
+    }
+
+    fn cond_term(&self, ctx: &mut Ctx, cond: Cond) -> T {
+        if cond == Cond::Al {
+            return ctx.tm.tru();
+        }
+        if let Flags::Cmp(a, b) = self.flags {
+            let tm = &mut ctx.tm;
+            let neg = |tm: &mut crate::term::Terms, t: T| tm.not(t);
+            match cond {
+                Cond::Eq => return tm.eq(a, b),
+                Cond::Ne => return tm.ne(a, b),
+                Cond::Cs => {
+                    let t = tm.ult(a, b);
+                    return neg(tm, t);
+                }
+                Cond::Cc => return tm.ult(a, b),
+                Cond::Hi => return tm.ult(b, a),
+                Cond::Ls => {
+                    let t = tm.ult(b, a);
+                    return neg(tm, t);
+                }
+                Cond::Ge => {
+                    let t = tm.slt(a, b);
+                    return neg(tm, t);
+                }
+                Cond::Lt => return tm.slt(a, b),
+                Cond::Gt => return tm.slt(b, a),
+                Cond::Le => {
+                    let t = tm.slt(b, a);
+                    return neg(tm, t);
+                }
+                _ => {}
+            }
+        }
+        let (n, z, c, v) = self.nzcv(ctx);
+        let tm = &mut ctx.tm;
+        match cond {
+            Cond::Eq => z,
+            Cond::Ne => tm.not(z),
+            Cond::Cs => c,
+            Cond::Cc => tm.not(c),
+            Cond::Mi => n,
+            Cond::Pl => tm.not(n),
+            Cond::Vs => v,
+            Cond::Vc => tm.not(v),
+            Cond::Hi => {
+                let nz = tm.not(z);
+                tm.and(c, nz)
+            }
+            Cond::Ls => {
+                let nc = tm.not(c);
+                tm.or(nc, z)
+            }
+            Cond::Ge => tm.eq(n, v),
+            Cond::Lt => tm.xor(n, v),
+            Cond::Gt => {
+                let e = tm.eq(n, v);
+                let nz = tm.not(z);
+                tm.and(nz, e)
+            }
+            Cond::Le => {
+                let x = tm.xor(n, v);
+                tm.or(z, x)
+            }
+            Cond::Al => tm.tru(),
+        }
+    }
+
+    // ----- operands -----------------------------------------------------------
+
+    /// Rotate right by a constant 1..=31.
+    fn ror_c(ctx: &mut Ctx, x: T, n: u8) -> T {
+        let n = n % 32;
+        if n == 0 {
+            return x;
+        }
+        let lo = ctx.tm.extract(x, 0, n);
+        let hi = ctx.tm.extract(x, n, 32 - n);
+        ctx.tm.concat(lo, hi)
+    }
+
+    /// Value of a shifted register and the shifter carry-out (None = carry unchanged).
+    fn shifted(&self, ctx: &mut Ctx, x: T, shift: Shift, amount: u8, want_carry: bool) -> (T, Option<T>) {
+        let bit = |ctx: &mut Ctx, i: u8| {
+            if want_carry {
+                Some(ctx.tm.extract(x, i, 1))
+            } else {
+                None
+            }
+        };
+        match shift {
+            Shift::Lsl => {
+                if amount == 0 {
+                    (x, None)
+                } else if amount >= 32 {
+                    let c = if amount == 32 {
+                        bit(ctx, 0)
+                    } else {
+                        want_carry.then(|| ctx.tm.fals())
+                    };
+                    (ctx.tm.konst(32, 0), c)
+                } else {
+                    (ctx.tm.shl_c(x, amount as u32), bit(ctx, 32 - amount))
+                }
+            }
+            Shift::Lsr => {
+                if amount == 0 {
+                    (x, None)
+                } else if amount >= 32 {
+                    let c = if amount == 32 {
+                        bit(ctx, 31)
+                    } else {
+                        want_carry.then(|| ctx.tm.fals())
+                    };
+                    (ctx.tm.konst(32, 0), c)
+                } else {
+                    (ctx.tm.lshr_c(x, amount as u32), bit(ctx, amount - 1))
+                }
+            }
+            Shift::Asr => {
+                if amount == 0 {
+                    (x, None)
+                } else {
+                    let a = amount.min(32);
+                    (ctx.tm.ashr_c(x, a.min(31) as u32), bit(ctx, a - 1))
+                }
+            }
+            Shift::Ror => {
+                if amount.is_multiple_of(32) {
+                    (x, if amount == 0 { None } else { bit(ctx, 31) })
+                } else {
+                    (Self::ror_c(ctx, x, amount), bit(ctx, (amount % 32) - 1))
+                }
+            }
+            Shift::Rrx => {
+                let c = self.carry(ctx);
+                let hi = ctx.tm.extract(x, 1, 31);
+                (ctx.tm.concat(c, hi), bit(ctx, 0))
+            }
+        }
+    }
+
+    fn operand(&self, ctx: &mut Ctx, src: Operand, want_carry: bool) -> (T, Option<T>) {
+        match src {
+            Operand::Imm { value, carry } => (ctx.tm.konst(32, value as u64), carry.map(|c| ctx.tm.boolean(c))),
+            Operand::Reg { rm, shift, amount } => {
+                let x = self.reg(ctx, rm);
+                self.shifted(ctx, x, shift, amount, want_carry)
+            }
+        }
+    }
+
+    /// x + y + cin with flags, through a 33-bit sum.
+    fn add_carry(&mut self, ctx: &mut Ctx, x: T, y: T, cin: T, s: bool) -> T {
+        let tm = &mut ctx.tm;
+        let (x33, y33, c33) = (tm.zext(x, 33), tm.zext(y, 33), tm.zext(cin, 33));
+        let s1 = tm.add(x33, y33);
+        let sum = tm.add(s1, c33);
+        let res = tm.extract(sum, 0, 32);
+        if s {
+            let c = tm.extract(sum, 32, 1);
+            let n = tm.extract(res, 31, 1);
+            let zero = tm.konst(32, 0);
+            let z = tm.eq(res, zero);
+            let x1 = tm.xor(x, res);
+            let x2 = tm.xor(y, res);
+            let o = tm.and(x1, x2);
+            let v = tm.extract(o, 31, 1);
+            self.flags = Flags::Nzcv(n, z, c, v);
+        }
+        res
+    }
+
+    fn dp(&mut self, ctx: &mut Ctx, op: DpOp, s: bool, rd: Option<Reg>, rn: Option<Reg>, src: Operand) -> Flow {
+        let logical = matches!(
+            op,
+            DpOp::And | DpOp::Eor | DpOp::Orr | DpOp::Orn | DpOp::Bic | DpOp::Mov | DpOp::Mvn
+        );
+        let (y, sh_carry) = self.operand(ctx, src, s && logical);
+        let x = match rn {
+            Some(r) => self.reg(ctx, r),
+            None => ctx.tm.konst(32, 0),
+        };
+        let res = if logical {
+            let tm = &mut ctx.tm;
+            let res = match op {
+                DpOp::And => tm.and(x, y),
+                DpOp::Eor => tm.xor(x, y),
+                DpOp::Orr => tm.or(x, y),
+                DpOp::Orn => {
+                    let ny = tm.not(y);
+                    tm.or(x, ny)
+                }
+                DpOp::Bic => {
+                    let ny = tm.not(y);
+                    tm.and(x, ny)
+                }
+                DpOp::Mov => y,
+                _ => tm.not(y),
+            };
+            if s {
+                self.set_nz(ctx, res, sh_carry);
+            }
+            res
+        } else {
+            match op {
+                DpOp::Sub => {
+                    if s {
+                        self.flags = Flags::Cmp(x, y);
+                    }
+                    ctx.tm.sub(x, y)
+                }
+                DpOp::Rsb => {
+                    if s {
+                        self.flags = Flags::Cmp(y, x);
+                    }
+                    ctx.tm.sub(y, x)
+                }
+                DpOp::Add => {
+                    let imm = match src {
+                        Operand::Imm { value, .. } if value != 0 && value != 0x8000_0000 => Some(value),
+                        _ => None,
+                    };
+                    if let (true, Some(imm)) = (s, imm) {
+                        // Same flags as comparing against the negated immediate.
+                        let k = ctx.tm.konst(32, imm.wrapping_neg() as u64);
+                        self.flags = Flags::Cmp(x, k);
+                        ctx.tm.add(x, y)
+                    } else if s {
+                        let f = ctx.tm.fals();
+                        self.add_carry(ctx, x, y, f, true)
+                    } else {
+                        ctx.tm.add(x, y)
+                    }
+                }
+                DpOp::Adc => {
+                    let c = self.carry(ctx);
+                    self.add_carry(ctx, x, y, c, s)
+                }
+                _ => {
+                    // Sbc
+                    let c = self.carry(ctx);
+                    let ny = ctx.tm.not(y);
+                    self.add_carry(ctx, x, ny, c, s)
+                }
+            }
+        };
+        match rd {
+            Some(r) => self.set(r, res),
+            None => Flow::Next,
+        }
+    }
+
+    fn shift_reg(&mut self, ctx: &mut Ctx, shift: Shift, s: bool, rd: Reg, rn: Reg, rm: Reg) -> Flow {
+        let x = self.reg(ctx, rn);
+        let m = self.reg(ctx, rm);
+        let low = ctx.tm.extract(m, 0, 8);
+        let amt = ctx.tm.zext(low, 32);
+        let amt64 = ctx.tm.zext(low, 64);
+        let zero32 = ctx.tm.konst(32, 0);
+        let (res, carry) = match shift {
+            Shift::Lsl => {
+                let res = ctx.tm.shl(x, amt);
+                let c = s.then(|| {
+                    let wide = ctx.tm.zext(x, 64);
+                    let sh = ctx.tm.shl(wide, amt64);
+                    ctx.tm.extract(sh, 32, 1)
+                });
+                (res, c)
+            }
+            Shift::Lsr | Shift::Asr => {
+                let res = if shift == Shift::Lsr {
+                    ctx.tm.lshr(x, amt)
+                } else {
+                    ctx.tm.ashr(x, amt)
+                };
+                let c = s.then(|| {
+                    let wide = ctx.tm.concat(x, zero32);
+                    let sh = if shift == Shift::Lsr {
+                        ctx.tm.lshr(wide, amt64)
+                    } else {
+                        ctx.tm.ashr(wide, amt64)
+                    };
+                    ctx.tm.extract(sh, 31, 1)
+                });
+                (res, c)
+            }
+            _ => {
+                // Ror
+                let k31 = ctx.tm.konst(32, 31);
+                let n = ctx.tm.and(amt, k31);
+                let nn = ctx.tm.neg(n);
+                let back = ctx.tm.and(nn, k31);
+                let a = ctx.tm.lshr(x, n);
+                let b = ctx.tm.shl(x, back);
+                let res = ctx.tm.or(a, b);
+                let c = s.then(|| ctx.tm.extract(res, 31, 1));
+                (res, c)
+            }
+        };
+        if s {
+            let old = self.carry(ctx);
+            let is0 = ctx.tm.eq(amt, zero32);
+            let c = ctx.tm.ite(is0, old, carry.unwrap());
+            self.set_nz(ctx, res, Some(c));
+        }
+        self.set(rd, res)
+    }
+
+    // ----- memory ---------------------------------------------------------------
+
+    fn address(&self, ctx: &mut Ctx, a: Addr) -> (T, Option<(Reg, T)>) {
+        match a {
+            Addr::Lit(x) => (ctx.tm.konst(32, x as u64), None),
+            Addr::Base {
+                rn,
+                offset,
+                index,
+                wback,
+            } => {
+                let base = self.reg(ctx, rn);
+                let off = match offset {
+                    Offset::Imm(i) => ctx.tm.konst(32, i as u32 as u64),
+                    Offset::Reg { rm, shift } => {
+                        let m = self.reg(ctx, rm);
+                        ctx.tm.shl_c(m, shift as u32)
+                    }
+                };
+                let sum = ctx.tm.add(base, off);
+                (if index { sum } else { base }, wback.then_some((rn, sum)))
+            }
+        }
+    }
+
+    fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+        load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
+    }
+
+    fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+        ctx.mem_write(&mut self.mem, addr, size, val);
+    }
+
+    // ----- execution --------------------------------------------------------------
+
+    fn exec(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn) -> R<Flow> {
+        let next = self.pc.wrapping_add(insn.len as u32);
+        Ok(match insn.op {
+            Op::Dp { op, s, rd, rn, src } => self.dp(ctx, op, s, rd, rn, src),
+            Op::ShiftReg { shift, s, rd, rn, rm } => self.shift_reg(ctx, shift, s, rd, rn, rm),
+            Op::Movt { rd, imm } => {
+                let x = self.reg(ctx, rd);
+                let lo = ctx.tm.extract(x, 0, 16);
+                let hi = ctx.tm.konst(16, imm as u64);
+                let v = ctx.tm.concat(hi, lo);
+                self.set(rd, v)
+            }
+            Op::Adr { rd, target } => {
+                let v = ctx.tm.konst(32, target as u64);
+                self.set(rd, v)
+            }
+            Op::Mul { s, rd, rn, rm } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let v = ctx.tm.mul(a, b);
+                if s {
+                    self.set_nz(ctx, v, None);
+                }
+                self.set(rd, v)
+            }
+            Op::Mla { rd, rn, rm, ra } | Op::Mls { rd, rn, rm, ra } => {
+                let (a, b, acc) = (self.reg(ctx, rn), self.reg(ctx, rm), self.reg(ctx, ra));
+                let p = ctx.tm.mul(a, b);
+                let v = if matches!(insn.op, Op::Mla { .. }) {
+                    ctx.tm.add(acc, p)
+                } else {
+                    ctx.tm.sub(acc, p)
+                };
+                self.set(rd, v)
+            }
+            Op::MulLong {
+                signed,
+                accumulate,
+                rdlo,
+                rdhi,
+                rn,
+                rm,
+            } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let (a, b) = (ctx.tm.resize(a, 64, signed), ctx.tm.resize(b, 64, signed));
+                let mut p = ctx.tm.mul(a, b);
+                if accumulate {
+                    let (lo, hi) = (self.reg(ctx, rdlo), self.reg(ctx, rdhi));
+                    let acc = ctx.tm.concat(hi, lo);
+                    p = ctx.tm.add(p, acc);
+                }
+                let (lo, hi) = (ctx.tm.extract(p, 0, 32), ctx.tm.extract(p, 32, 32));
+                self.regs[rdlo as usize] = lo;
+                self.regs[rdhi as usize] = hi;
+                Flow::Next
+            }
+            Op::Div { signed, rd, rn, rm } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let v = if signed { ctx.tm.sdiv(a, b) } else { ctx.tm.udiv(a, b) };
+                self.set(rd, v)
+            }
+            Op::Load { rt, size, signed, addr } => {
+                let (a, wb) = self.address(ctx, addr);
+                let v = self.rd_mem(ctx, image, a, size);
+                let v = ctx.tm.resize(v, 32, signed);
+                if let Some((r, nv)) = wb {
+                    self.regs[r as usize] = nv;
+                }
+                self.set(rt, v)
+            }
+            Op::Store { rt, size, addr } => {
+                let (a, wb) = self.address(ctx, addr);
+                let v = self.reg(ctx, rt);
+                let v = ctx.tm.trunc(v, size * 8);
+                self.wr_mem(ctx, a, size, v);
+                if let Some((r, nv)) = wb {
+                    self.regs[r as usize] = nv;
+                }
+                Flow::Next
+            }
+            Op::LoadDual { rt, rt2, addr } => {
+                let (a, wb) = self.address(ctx, addr);
+                let a2 = ctx.tm.add_const(a, 4);
+                let v1 = self.rd_mem(ctx, image, a, 4);
+                let v2 = self.rd_mem(ctx, image, a2, 4);
+                if let Some((r, nv)) = wb {
+                    self.regs[r as usize] = nv;
+                }
+                self.regs[rt as usize] = v1;
+                self.regs[rt2 as usize] = v2;
+                Flow::Next
+            }
+            Op::StoreDual { rt, rt2, addr } => {
+                let (a, wb) = self.address(ctx, addr);
+                let a2 = ctx.tm.add_const(a, 4);
+                let (v1, v2) = (self.reg(ctx, rt), self.reg(ctx, rt2));
+                self.wr_mem(ctx, a, 4, v1);
+                self.wr_mem(ctx, a2, 4, v2);
+                if let Some((r, nv)) = wb {
+                    self.regs[r as usize] = nv;
+                }
+                Flow::Next
+            }
+            Op::LoadMulti {
+                rn,
+                regs,
+                wback,
+                before,
+            } => {
+                let n = regs.count_ones() as u64;
+                let base = self.reg(ctx, rn);
+                let start = if before {
+                    ctx.tm.add_const(base, (4 * n).wrapping_neg())
+                } else {
+                    base
+                };
+                let end = if before { start } else { ctx.tm.add_const(base, 4 * n) };
+                let mut vals = Vec::new();
+                let mut k = 0u64;
+                for r in 0..16u8 {
+                    if regs >> r & 1 == 1 {
+                        let a = ctx.tm.add_const(start, 4 * k);
+                        vals.push((r, self.rd_mem(ctx, image, a, 4)));
+                        k += 1;
+                    }
+                }
+                if wback {
+                    self.regs[rn as usize] = end;
+                }
+                let mut flow = Flow::Next;
+                for (r, v) in vals {
+                    if let Flow::Jump(t) = self.set(r, v) {
+                        flow = Flow::Jump(t);
+                    }
+                }
+                flow
+            }
+            Op::StoreMulti {
+                rn,
+                regs,
+                wback,
+                before,
+            } => {
+                let n = regs.count_ones() as u64;
+                let base = self.reg(ctx, rn);
+                let start = if before {
+                    ctx.tm.add_const(base, (4 * n).wrapping_neg())
+                } else {
+                    base
+                };
+                let end = if before { start } else { ctx.tm.add_const(base, 4 * n) };
+                let mut k = 0u64;
+                for r in 0..16u8 {
+                    if regs >> r & 1 == 1 {
+                        let a = ctx.tm.add_const(start, 4 * k);
+                        let v = self.reg(ctx, r);
+                        self.wr_mem(ctx, a, 4, v);
+                        k += 1;
+                    }
+                }
+                if wback {
+                    self.regs[rn as usize] = end;
+                }
+                Flow::Next
+            }
+            Op::B { cond, target } => {
+                let c = self.cond_term(ctx, cond);
+                if ctx.branch(c)? {
+                    Flow::Jump(ctx.tm.konst(32, target as u64))
+                } else {
+                    Flow::Next
+                }
+            }
+            Op::Bl { target } => {
+                self.regs[14] = ctx.tm.konst(32, (next | 1) as u64);
+                Flow::CallTo(ctx.tm.konst(32, target as u64))
+            }
+            Op::Bx { rm } => Flow::Jump(self.reg(ctx, rm)),
+            Op::Blx { rm } => {
+                let t = self.reg(ctx, rm);
+                self.regs[14] = ctx.tm.konst(32, (next | 1) as u64);
+                Flow::CallTo(t)
+            }
+            Op::Cbz { nonzero, rn, target } => {
+                let v = self.reg(ctx, rn);
+                let zero = ctx.tm.konst(32, 0);
+                let z = ctx.tm.eq(v, zero);
+                let c = if nonzero { ctx.tm.not(z) } else { z };
+                if ctx.branch(c)? {
+                    Flow::Jump(ctx.tm.konst(32, target as u64))
+                } else {
+                    Flow::Next
+                }
+            }
+            Op::TableBranch { rn, rm, half } => {
+                let base = self.reg(ctx, rn);
+                let Some(base) = ctx.tm.as_const(base) else {
+                    return Err(Stop::Unsupported(format!(
+                        "table branch with a symbolic base at {:#x}",
+                        self.pc
+                    )));
+                };
+                let idx = self.reg(ctx, rm);
+                let mut found = None;
+                for i in 0..1024u32 {
+                    let k = ctx.tm.konst(32, i as u64);
+                    let e = ctx.tm.eq(idx, k);
+                    if ctx.branch(e)? {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = found else {
+                    return Err(Stop::Unsupported(format!(
+                        "table branch with more than 1024 entries at {:#x}",
+                        self.pc
+                    )));
+                };
+                let (esize, eaddr) = if half {
+                    (2u32, base as u32 + 2 * i)
+                } else {
+                    (1, base as u32 + i)
+                };
+                let Some(bytes) = image.read(eaddr, esize) else {
+                    return Err(Stop::Unsupported(format!(
+                        "branch table outside the image at {eaddr:#x}"
+                    )));
+                };
+                let entry = if half {
+                    u16::from_le_bytes([bytes[0], bytes[1]]) as u32
+                } else {
+                    bytes[0] as u32
+                };
+                self.data_covered.push((eaddr, esize as u8));
+                Flow::Jump(ctx.tm.konst(32, self.pc.wrapping_add(4).wrapping_add(2 * entry) as u64))
+            }
+            Op::It { cond, mask } => {
+                self.itstate = (cond as u8) << 4 | (mask & 0xf);
+                Flow::Next
+            }
+            Op::Bfi { rd, rn, lsb, width }
+            | Op::Bfx {
+                signed: _,
+                rd,
+                rn,
+                lsb,
+                width,
+            } => {
+                let src = self.reg(ctx, rn);
+                if let Op::Bfx { signed, .. } = insn.op {
+                    let f = ctx.tm.extract(src, lsb, width);
+                    let v = ctx.tm.resize(f, 32, signed);
+                    return Ok(self.set(rd, v));
+                }
+                let mid = ctx.tm.extract(src, 0, width);
+                let v = self.insert_field(ctx, rd, mid, lsb, width);
+                self.set(rd, v)
+            }
+            Op::Bfc { rd, lsb, width } => {
+                let mid = ctx.tm.konst(width, 0);
+                let v = self.insert_field(ctx, rd, mid, lsb, width);
+                self.set(rd, v)
+            }
+            Op::Extend {
+                signed,
+                size,
+                rd,
+                rn,
+                rm,
+                rotation,
+            } => {
+                let x = self.reg(ctx, rm);
+                let x = Self::ror_c(ctx, x, rotation);
+                let low = ctx.tm.extract(x, 0, size * 8);
+                let mut v = ctx.tm.resize(low, 32, signed);
+                if let Some(rn) = rn {
+                    let a = self.reg(ctx, rn);
+                    v = ctx.tm.add(a, v);
+                }
+                self.set(rd, v)
+            }
+            Op::Clz { rd, rm } => {
+                let x = self.reg(ctx, rm);
+                let v = ctx.tm.clz(x);
+                self.set(rd, v)
+            }
+            Op::Rbit { rd, rm } => {
+                let x = self.reg(ctx, rm);
+                let mut acc = ctx.tm.extract(x, 31, 1);
+                for i in 1..32u8 {
+                    let b = ctx.tm.extract(x, 31 - i, 1);
+                    acc = ctx.tm.concat(b, acc);
+                }
+                self.set(rd, acc)
+            }
+            Op::Rev { rd, rm } => {
+                let x = self.reg(ctx, rm);
+                let v = Self::bytes(ctx, x, &[3, 2, 1, 0]);
+                self.set(rd, v)
+            }
+            Op::Rev16 { rd, rm } => {
+                let x = self.reg(ctx, rm);
+                let v = Self::bytes(ctx, x, &[1, 0, 3, 2]);
+                self.set(rd, v)
+            }
+            Op::Revsh { rd, rm } => {
+                let x = self.reg(ctx, rm);
+                let h = Self::bytes(ctx, x, &[1, 0]);
+                let v = ctx.tm.sext(h, 32);
+                self.set(rd, v)
+            }
+            Op::Sat {
+                signed,
+                rd,
+                rn,
+                bits,
+                shift,
+                amount,
+            } => {
+                let x = self.reg(ctx, rn);
+                let (v, _) = self.shifted(ctx, x, shift, amount, false);
+                let tm = &mut ctx.tm;
+                let (lo, hi) = if signed {
+                    let b = bits.clamp(1, 32) as u32;
+                    let hi = ((1u64 << (b - 1)) - 1) as u32;
+                    (!hi, hi)
+                } else {
+                    (
+                        0,
+                        if bits >= 32 {
+                            u32::MAX
+                        } else {
+                            ((1u64 << bits) - 1) as u32
+                        },
+                    )
+                };
+                let (klo, khi) = (tm.konst(32, lo as u64), tm.konst(32, hi as u64));
+                let below = tm.slt(v, klo);
+                let res = if !signed && bits >= 31 {
+                    // The upper bound is not representable as a signed comparison bound: only clamp negatives.
+                    tm.ite(below, klo, v)
+                } else {
+                    let above = tm.slt(khi, v);
+                    let inner = tm.ite(above, khi, v);
+                    tm.ite(below, klo, inner)
+                };
+                self.set(rd, res)
+            }
+            Op::Nop => Flow::Next,
+            Op::Udf => Flow::Exit(Exit::Trap),
+            Op::Bkpt(_) | Op::Svc(_) | Op::Unsupported(_) => {
+                return Err(Stop::Unsupported(format!("instruction `{insn}` at {:#x}", self.pc)));
+            }
+        })
+    }
+
+    /// Assemble a value from bytes of `x`: `order[k]` is the source byte index of result byte `k`.
+    fn bytes(ctx: &mut Ctx, x: T, order: &[u8]) -> T {
+        let mut acc = ctx.tm.extract(x, order[0] * 8, 8);
+        for &o in &order[1..] {
+            let b = ctx.tm.extract(x, o * 8, 8);
+            acc = ctx.tm.concat(b, acc);
+        }
+        acc
+    }
+
+    fn insert_field(&self, ctx: &mut Ctx, rd: Reg, mid: T, lsb: u8, width: u8) -> T {
+        let old = self.reg(ctx, rd);
+        let mut v = mid;
+        if lsb > 0 {
+            let lo = ctx.tm.extract(old, 0, lsb);
+            v = ctx.tm.concat(v, lo);
+        }
+        if lsb + width < 32 {
+            let hi = ctx.tm.extract(old, lsb + width, 32 - lsb - width);
+            v = ctx.tm.concat(hi, v);
+        }
+        v
+    }
+
+    /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
+    fn jump(
+        &mut self,
+        ctx: &mut Ctx,
+        target: T,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        ret_to: Option<u32>,
+    ) -> R<Option<Exit>> {
+        if target == lr0 {
+            return Ok(Some(Exit::Return));
+        }
+        let Some(v) = ctx.tm.as_const(target) else {
+            return Err(Stop::Unsupported(format!(
+                "indirect jump to {} at {:#x}",
+                ctx.tm.show(target),
+                self.pc
+            )));
+        };
+        let addr = v as u32 & !1;
+        match classify(addr) {
+            Callee::Internal => {
+                self.pc = addr;
+                Ok(None)
+            }
+            Callee::External(name) => {
+                match ret_to {
+                    Some(next) => self.pc = next,
+                    // Tail call: when the callee returns, control goes to the current LR.
+                    None => self.resume_jump = Some(self.regs[14]),
+                }
+                Ok(Some(Exit::Call { name }))
+            }
+        }
+    }
+
+    pub fn run(&mut self, ctx: &mut Ctx, image: &Image, lr0: T, classify: &dyn Fn(u32) -> Callee) -> R<Exit> {
+        if let Some(t) = self.resume_jump.take()
+            && let Some(exit) = self.jump(ctx, t, lr0, classify, None)?
+        {
+            return Ok(exit);
+        }
+        loop {
+            ctx.step()?;
+            let pc = self.pc;
+            if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
+                return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
+            }
+            let in_it = self.itstate & 0xf != 0;
+            let bytes = image.read(pc, 4).or_else(|| image.read(pc, 2));
+            let Some(insn) = bytes.and_then(|b| decode(b, pc, in_it)) else {
+                return Err(Stop::Unsupported(format!("truncated instruction at {pc:#x}")));
+            };
+            self.covered.push((pc, insn.len));
+            let next = pc.wrapping_add(insn.len as u32);
+            if in_it {
+                let cond = Cond::from_bits(self.itstate >> 4);
+                self.itstate = if self.itstate & 7 == 0 {
+                    0
+                } else {
+                    (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
+                };
+                let c = self.cond_term(ctx, cond);
+                if !ctx.branch(c)? {
+                    self.pc = next;
+                    continue;
+                }
+            }
+            let exit = match self.exec(ctx, image, insn)? {
+                Flow::Next => {
+                    self.pc = next;
+                    None
+                }
+                Flow::Jump(t) => self.jump(ctx, t, lr0, classify, None)?,
+                Flow::CallTo(t) => self.jump(ctx, t, lr0, classify, Some(next))?,
+                Flow::Exit(e) => Some(e),
+            };
+            if let Some(e) = exit {
+                return Ok(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sym::Limits;
+    use std::process::Command;
+
+    const OPTS: &[&str] = &["-O0", "-O1", "-O2", "-Os"];
+
+    fn have_gcc() -> bool {
+        Command::new("arm-none-eabi-gcc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn compile(name: &str, src: &str, opt: &str) -> Image {
+        let dir = std::env::temp_dir().join(format!("cverif-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = dir.join(format!("{name}{opt}.c"));
+        let o = dir.join(format!("{name}{opt}.o"));
+        std::fs::write(&c, src).unwrap();
+        let st = Command::new("arm-none-eabi-gcc")
+            .args(["-mthumb", "-mcpu=cortex-m3", "-c", opt, "-o"])
+            .arg(&o)
+            .arg(&c)
+            .status()
+            .unwrap();
+        assert!(st.success(), "gcc failed for {name} {opt}");
+        Image::from_elf(&std::fs::read(&o).unwrap()).unwrap()
+    }
+
+    struct Setup {
+        m: Machine,
+        init: [T; 16],
+        lr0: T,
+    }
+
+    fn setup(ctx: &mut Ctx, image: &Image, func: &str) -> Setup {
+        let mut regs = [0; 16];
+        for (i, r) in regs.iter_mut().enumerate().take(13) {
+            *r = ctx.named_sym(&format!("r{i}"), 32);
+        }
+        regs[13] = ctx.private_base("SP0");
+        regs[14] = ctx.named_sym("LR0", 32);
+        regs[15] = regs[14];
+        let entry = image.func(func).unwrap_or_else(|| panic!("no symbol {func}")).addr;
+        Setup {
+            m: Machine::new(ctx, entry, regs),
+            init: regs,
+            lr0: regs[14],
+        }
+    }
+
+    fn classify(image: &Image) -> impl Fn(u32) -> Callee + '_ {
+        |a| match image.externals.get(&a) {
+            Some(n) => Callee::External(n.clone()),
+            None => Callee::Internal,
+        }
+    }
+
+    fn check_eq(ctx: &mut Ctx, got: T, want: T, what: &str) {
+        let e = ctx.tm.eq(got, want);
+        if ctx.check(e).is_err() {
+            panic!("{what}: got {} want {}", ctx.tm.show(got), ctx.tm.show(want));
+        }
+    }
+
+    fn check_saved(ctx: &mut Ctx, s: &Setup, what: &str) {
+        for r in (4..=11).chain([13]) {
+            check_eq(ctx, s.m.regs[r], s.init[r], &format!("{what}: r{r} preserved"));
+        }
+    }
+
+    /// Run every path of `func` to its return and check r0 against `want(ctx, initial regs)`.
+    fn check_fn(name: &str, src: &str, func: &str, want: &dyn Fn(&mut Ctx, &[T; 16]) -> T) {
+        if !have_gcc() {
+            return;
+        }
+        for opt in OPTS {
+            let image = compile(name, src, opt);
+            let mut ctx = Ctx::new(Limits::default());
+            let mut paths = 0;
+            loop {
+                ctx.restart(&[]);
+                let mut s = setup(&mut ctx, &image, func);
+                let what = format!("{func} {opt} path {paths}");
+                match s.m.run(&mut ctx, &image, s.lr0, &classify(&image)) {
+                    Ok(Exit::Return) => {}
+                    Ok(_) => panic!("{what}: unexpected exit"),
+                    Err(e) => panic!("{what}: {e:?}"),
+                }
+                let w = want(&mut ctx, &s.init);
+                check_eq(&mut ctx, s.m.regs[0], w, &what);
+                check_saved(&mut ctx, &s, &what);
+                assert!(!s.m.covered.is_empty());
+                paths += 1;
+                if !ctx.next_path() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add() {
+        check_fn("add", "int f(int a, int b) { return a + b; }", "f", &|ctx, r| {
+            ctx.tm.add(r[0], r[1])
+        });
+    }
+
+    #[test]
+    fn max() {
+        check_fn(
+            "max",
+            "int f(int a, int b) { return a > b ? a : b; }",
+            "f",
+            &|ctx, r| {
+                let c = ctx.tm.slt(r[1], r[0]);
+                ctx.tm.ite(c, r[0], r[1])
+            },
+        );
+    }
+
+    #[test]
+    fn loop_sum() {
+        let src = "int f(int a) { int s = 0; for (int i = 0; i < 10; i++) s += a + i; return s; }";
+        check_fn("loop", src, "f", &|ctx, r| {
+            let t = ctx.tm.scale(r[0], 10);
+            ctx.tm.add_const(t, 45)
+        });
+    }
+
+    #[test]
+    fn switch_table() {
+        if !have_gcc() {
+            return;
+        }
+        let src = "int f(unsigned x) { switch (x) { case 0: return 11; case 1: return 22; case 2: return 37;\n\
+                   case 3: return 41; case 4: return 59; case 5: return 63; case 6: return 2; default: return 7; } }";
+        let vals = [11u64, 22, 37, 41, 59, 63, 2, 7, 7];
+        for opt in OPTS {
+            let image = compile("switch", src, opt);
+            let mut ctx = Ctx::new(Limits::default());
+            // The selector is pinned per case, as the C side's path condition would do: this exercises
+            // both TBB/TBH dispatch and lookups in a read-only table at a path-determined address.
+            for (x, want) in vals.iter().enumerate() {
+                let r0 = ctx.named_sym("r0", 32);
+                let k = ctx.tm.konst(32, if x == 8 { 0x8000_0000 } else { x as u64 });
+                let pre = ctx.tm.eq(r0, k);
+                ctx.decisions.clear();
+                ctx.restart(&[pre]);
+                let mut s = setup(&mut ctx, &image, "f");
+                let what = format!("switch {opt} x={x}");
+                assert!(
+                    matches!(s.m.run(&mut ctx, &image, s.lr0, &classify(&image)), Ok(Exit::Return)),
+                    "{what}"
+                );
+                let w = ctx.tm.konst(32, *want);
+                check_eq(&mut ctx, s.m.regs[0], w, &what);
+                check_saved(&mut ctx, &s, &what);
+                assert!(!ctx.next_path(), "{what}: selector pinned, expected a single path");
+            }
+        }
+    }
+
+    #[test]
+    fn bit_ops() {
+        let src = "unsigned f(unsigned x, unsigned n) { n &= 31; unsigned r = (x << n) | (x >> ((32 - n) & 31));\n\
+                   return __builtin_bswap32(r) ^ ((x >> 5) & 0x3f) ^ (unsigned)(signed char)x; }";
+        check_fn("bits", src, "f", &|ctx, r| {
+            let tm = &mut ctx.tm;
+            let k31 = tm.konst(32, 31);
+            let n = tm.and(r[1], k31);
+            let nn = tm.neg(n);
+            let back = tm.and(nn, k31);
+            let a = tm.shl(r[0], n);
+            let b = tm.lshr(r[0], back);
+            let rot = tm.or(a, b);
+            let mut sw = tm.extract(rot, 24, 8);
+            for i in [2u8, 1, 0] {
+                let byte = tm.extract(rot, i * 8, 8);
+                sw = tm.concat(byte, sw);
+            }
+            let f = tm.extract(r[0], 5, 6);
+            let f = tm.zext(f, 32);
+            let sb = tm.extract(r[0], 0, 8);
+            let sb = tm.sext(sb, 32);
+            let t = tm.xor(sw, f);
+            tm.xor(t, sb)
+        });
+    }
+
+    #[test]
+    fn division() {
+        let src = "int f(int a, int b) { return a / b + (unsigned)a / (unsigned)b; }";
+        check_fn("div", src, "f", &|ctx, r| {
+            let tm = &mut ctx.tm;
+            let q = tm.sdiv(r[0], r[1]);
+            let u = tm.udiv(r[0], r[1]);
+            tm.add(q, u)
+        });
+    }
+
+    #[test]
+    fn add64() {
+        if !have_gcc() {
+            return;
+        }
+        let src = "unsigned long long f(unsigned long long a, unsigned long long b) { return a + b * 3; }";
+        for opt in OPTS {
+            let image = compile("add64", src, opt);
+            let mut ctx = Ctx::new(Limits::default());
+            ctx.restart(&[]);
+            let mut s = setup(&mut ctx, &image, "f");
+            assert!(matches!(
+                s.m.run(&mut ctx, &image, s.lr0, &classify(&image)),
+                Ok(Exit::Return)
+            ));
+            let a = ctx.tm.concat(s.init[1], s.init[0]);
+            let b = ctx.tm.concat(s.init[3], s.init[2]);
+            let b3 = ctx.tm.scale(b, 3);
+            let want = ctx.tm.add(a, b3);
+            let got = ctx.tm.concat(s.m.regs[1], s.m.regs[0]);
+            check_eq(&mut ctx, got, want, &format!("add64 {opt}"));
+            check_saved(&mut ctx, &s, &format!("add64 {opt}"));
+            assert!(!ctx.next_path());
+        }
+    }
+
+    #[test]
+    fn memory_and_globals() {
+        if !have_gcc() {
+            return;
+        }
+        let src = "int g; const int tbl[4] = {5, 6, 7, 8};\n\
+                   int f(int *p, int i) { int old = *p; *p = old + tbl[2]; g = i; return old + p[1]; }";
+        for opt in OPTS {
+            let image = compile("mem", src, opt);
+            let mut ctx = Ctx::new(Limits::default());
+            // Precondition: p points below the image, so *p and p[1] cannot alias the global.
+            let r0 = ctx.named_sym("r0", 32);
+            let lim = ctx.tm.konst(32, 0x8000);
+            let pre = ctx.tm.ult(r0, lim);
+            ctx.restart(&[pre]);
+            let mut s = setup(&mut ctx, &image, "f");
+            assert!(matches!(
+                s.m.run(&mut ctx, &image, s.lr0, &classify(&image)),
+                Ok(Exit::Return)
+            ));
+            let what = format!("mem {opt}");
+            let p = s.init[0];
+            let old = ctx.tm.load(0, p, 4);
+            let p4 = ctx.tm.add_const(p, 4);
+            let p1 = ctx.tm.load(0, p4, 4);
+            let want = ctx.tm.add(old, p1);
+            check_eq(&mut ctx, s.m.regs[0], want, &what);
+            let stored = s.m.read32(&mut ctx, &image, p);
+            let want = ctx.tm.add_const(old, 7);
+            check_eq(&mut ctx, stored, want, &what);
+            let ga = ctx.tm.konst(32, image.object("g").unwrap().addr as u64);
+            let gv = s.m.read32(&mut ctx, &image, ga);
+            check_eq(&mut ctx, gv, s.init[1], &what);
+            check_saved(&mut ctx, &s, &what);
+        }
+    }
+
+    #[test]
+    fn external_calls() {
+        if !have_gcc() {
+            return;
+        }
+        let src = "int ext(int); int f(int a) { return ext(a + 1) + 2; } int g(int a) { return ext(a + 1); }";
+        for opt in OPTS {
+            let image = compile("ext", src, opt);
+            for (func, add) in [("f", 2u64), ("g", 0)] {
+                let mut ctx = Ctx::new(Limits::default());
+                ctx.restart(&[]);
+                let mut s = setup(&mut ctx, &image, func);
+                let what = format!("{func} {opt}");
+                match s.m.run(&mut ctx, &image, s.lr0, &classify(&image)) {
+                    Ok(Exit::Call { name }) => assert_eq!(name, "ext"),
+                    _ => panic!("{what}: expected a call"),
+                }
+                let want = ctx.tm.add_const(s.init[0], 1);
+                check_eq(&mut ctx, s.m.regs[0], want, &what);
+                let ret = ctx.named_sym("ret0", 32);
+                s.m.finish_call(&mut ctx, 0, Some(ret), None);
+                assert!(
+                    matches!(s.m.run(&mut ctx, &image, s.lr0, &classify(&image)), Ok(Exit::Return)),
+                    "{what}"
+                );
+                let want = ctx.tm.add_const(ret, add);
+                check_eq(&mut ctx, s.m.regs[0], want, &what);
+                check_saved(&mut ctx, &s, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn trap() {
+        if !have_gcc() {
+            return;
+        }
+        let image = compile("trap", "void f(void) { __builtin_trap(); }", "-O2");
+        let mut ctx = Ctx::new(Limits::default());
+        ctx.restart(&[]);
+        let mut s = setup(&mut ctx, &image, "f");
+        assert!(matches!(
+            s.m.run(&mut ctx, &image, s.lr0, &classify(&image)),
+            Ok(Exit::Trap)
+        ));
+    }
+}
