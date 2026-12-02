@@ -598,6 +598,22 @@ impl Ctx {
                     if self.implied(dis) {
                         continue;
                     }
+                    // Accesses of the same power-of-two size whose addresses differ by a
+                    // multiple of it (both aligned, typically) either coincide or are disjoint:
+                    // a difference d with d = 0 (mod size) and d != 0 is at least size both
+                    // ways round modulo 2^w.  One test on the whole value then replaces one per byte.
+                    if e.size == size && size > 1 && size.is_power_of_two() {
+                        let (ea, ev) = (e.addr, e.val);
+                        let d = self.tm.sub(addr, ea);
+                        let low = self.tm.extract(d, 0, size.trailing_zeros() as u8);
+                        let zero = self.tm.konst(self.tm.width(low), 0);
+                        let aligned = self.tm.eq(low, zero);
+                        if self.implied(aligned) {
+                            let same = self.tm.eq(addr, ea);
+                            let rest = self.read_log(log, i, addr, size, init);
+                            return self.tm.ite(same, ev, rest);
+                        }
+                    }
                     slow_at = Some(i);
                     break;
                 }

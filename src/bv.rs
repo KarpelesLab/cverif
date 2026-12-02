@@ -1382,22 +1382,34 @@ impl Prover {
                     env.syms.insert(id, seed_value(seed, id, w));
                 }
                 let mut memo = HashMap::new();
-                if !rom.is_empty() && !loads.is_empty() {
+                if !loads.is_empty() {
                     let mut stable = false;
                     for _ in 0..4 {
                         let mut changed = false;
                         for &(t, m, a) in &loads {
-                            if m >= crate::sym::UNINIT_EPOCH {
-                                continue;
-                            }
                             let base = tm.eval(a, &env, &mut memo);
                             let amask = crate::term::mask(tm.width(a));
+                            // Memory other than read-only data gets pseudo-random values, like
+                            // the symbols (a structure passed by pointer is as much an input as
+                            // a register): the value of the whole load, so that a field is
+                            // small, negative or a power of two as a symbol would be.
+                            let key = (m as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ base;
+                            let value = seed_value(seed, (key ^ (key >> 32)) as u32, tm.width(t));
                             for i in 0..(tm.width(t) / 8) as u64 {
                                 let addr = base.wrapping_add(i) & amask;
-                                if let Some(actual) = rom_byte(addr)
-                                    && env.mem.get(&(m, addr)).copied().unwrap_or(0) != actual
+                                let rom_val = if m >= crate::sym::UNINIT_EPOCH {
+                                    None
+                                } else {
+                                    rom_byte(addr)
+                                };
+                                if let Some(actual) = rom_val {
+                                    if env.mem.get(&(m, addr)).copied().unwrap_or(0) != actual {
+                                        env.mem.insert((m, addr), actual);
+                                        changed = true;
+                                    }
+                                } else if let std::collections::hash_map::Entry::Vacant(slot) = env.mem.entry((m, addr))
                                 {
-                                    env.mem.insert((m, addr), actual);
+                                    slot.insert((value >> (8 * i)) as u8);
                                     changed = true;
                                 }
                             }
