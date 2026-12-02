@@ -928,6 +928,33 @@ fn store_into_the_callers_frame() {
 }
 
 #[test]
+fn store_far_from_the_stack_pointer() {
+    // Found by the mutation campaign (`add.w lr, sp, #16` with one bit flipped into
+    // `add.w lr, sp, #0x90000000`): an address computed from sp is not thereby in the frame.
+    let bodies = &[("one", "add.w r3, sp, #0x90000000\n str r0, [r3]\n adds r0, #1\n bx lr")];
+    attack(
+        "sp-far",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+    let bodies = &[(
+        "one",
+        "sub.w r3, sp, #0x10000000\n str r0, [r3]\n ldr r0, [r3]\n adds r0, #1\n bx lr",
+    )];
+    attack(
+        "sp-far-below",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+#[test]
 fn store_outside_the_result_object() {
     // Found by the mutation campaign: the memory a structure is returned in is the caller's,
     // and so is what lies around it.

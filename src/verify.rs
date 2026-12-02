@@ -232,62 +232,6 @@ struct Job<'a> {
     mmio: &'a [(u32, u32)],
 }
 
-/// The frame of the caller is not the function's to modify: every store the binary makes at or
-/// above its initial stack pointer must fall inside its own stack-passed arguments.
-fn check_caller_frame(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
-    check_result_slot(ctx, job, m)?;
-    let sp0 = job.regs[13];
-    let Some(log) = m.mem.private.get(&sp0) else {
-        return Ok(());
-    };
-    let own = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0) as u64;
-    let stores: Vec<(T, u8)> = log.iter().map(|w| (w.addr, w.size)).collect();
-    for (addr, size) in stores {
-        let off = ctx.tm.sub(addr, sp0);
-        let end = ctx.tm.add_const(off, size as u64);
-        // Fine when the store ends at or below sp (off in [-2^31, -size]) or lies within the arguments.
-        let (below, inside) = match (ctx.tm.as_const(off), ctx.tm.as_const(end)) {
-            (Some(o), Some(e)) => {
-                let (o, e) = (o as u32 as i32 as i64, e as u32 as i32 as i64);
-                (o < 0 && e <= 0, o >= 0 && e <= own as i64)
-            }
-            _ => (false, false),
-        };
-        if below || inside {
-            continue;
-        }
-        let half = ctx.tm.konst(32, 0x8000_0000);
-        let rel = ctx.tm.sub(off, half);
-        let span = ctx.tm.konst(32, 0x8000_0000 - size as u64 + 1);
-        let mut ok = ctx.tm.ult(rel, span);
-        if own > 0 {
-            let lim = ctx.tm.konst(32, own - size as u64 + 1);
-            let within = ctx.tm.ult(off, lim);
-            ok = ctx.tm.or(ok, within);
-        }
-        match ctx.check(ok) {
-            Ok(()) => {}
-            Err(Some(env)) => {
-                let mut memo = Default::default();
-                let o = ctx.tm.eval(off, &env, &mut memo) as u32 as i32;
-                return Err(Stop::Mismatch(
-                    format!(
-                        "binary stores {size} byte(s) into its caller's stack frame (sp{o:+}) for {}",
-                        witness(ctx, &env)
-                    ),
-                    Some(env),
-                ));
-            }
-            Err(None) => {
-                return Err(Stop::Inconclusive(
-                    "a store relative to the stack pointer: prover gave up on whether it stays in the frame".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The memory the caller provides for a structure result ends with the structure: the binary
 /// must not store past it.
 fn check_result_slot(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
@@ -1097,7 +1041,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     loop {
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Call { name } => {
-                check_caller_frame(ctx, job, &m)?;
+                check_result_slot(ctx, job, &m)?;
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
                 }
@@ -1163,7 +1107,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 m.finish_call(ctx, k - 1, lo, hi);
             }
             Exit::Trap => {
-                check_caller_frame(ctx, job, &m)?;
+                check_result_slot(ctx, job, &m)?;
                 let Some(ev) = cx.events.get(k) else {
                     return Err(Stop::Mismatch(
                         "binary traps (udf) where the source does not".into(),
@@ -1191,7 +1135,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 break;
             }
             Exit::Return => {
-                check_caller_frame(ctx, job, &m)?;
+                check_result_slot(ctx, job, &m)?;
                 if let Some(ev) = cx.events.get(k) {
                     return Err(Stop::Mismatch(
                         format!("binary returns without calling {}", ev.name),

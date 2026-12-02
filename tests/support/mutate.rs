@@ -438,6 +438,17 @@ impl Bus for World {
         if let Some(&v) = self.written.get(&addr) {
             return v;
         }
+        self.initial(addr)
+    }
+
+    fn write8(&mut self, addr: u32, val: u8) {
+        self.written.insert(addr, val);
+    }
+}
+
+impl World {
+    /// What the byte holds before the function writes it.
+    fn initial(&self, addr: u32) -> u8 {
         for (base, data) in &self.rom {
             if addr >= *base && ((addr - *base) as usize) < data.len() {
                 return data[(addr - *base) as usize];
@@ -447,18 +458,12 @@ impl Bus for World {
         (mix(self.seed ^ epoch << 40, addr as u64) >> 24) as u8
     }
 
-    fn write8(&mut self, addr: u32, val: u8) {
-        self.written.insert(addr, val);
-    }
-}
-
-impl World {
     /// Writes outside the frame, in address order.
     fn visible(&self) -> Vec<(u32, u8)> {
         let mut v: Vec<(u32, u8)> = self
             .written
             .iter()
-            .filter(|w| !in_frame(*w.0))
+            .filter(|w| !in_frame(*w.0) && self.initial(*w.0) != *w.1)
             .map(|(&a, &b)| (a, b))
             .collect();
         v.sort_unstable();

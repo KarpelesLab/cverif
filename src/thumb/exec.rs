@@ -255,9 +255,11 @@ impl Machine {
         let err = match ctx.tm.as_const(off) {
             Some(d) => {
                 let d = d as u32 as i32 as i64;
-                (d + size as i64 > top).then(|| Stop::Mismatch(
+                // (the same bound as for a computed offset below: an address a gigabyte away
+                // from the stack pointer is not in the frame, whichever way it is reached)
+                (d + size as i64 > top || d < -(1 << 20)).then(|| Stop::Mismatch(
                     format!(
-                        "binary stores {size} byte(s) at offset {d} from its entry stack pointer, in its caller's frame (instruction at {:#x})",
+                        "binary stores {size} byte(s) at offset {d} from its entry stack pointer, outside its own frame (instruction at {:#x})",
                         self.pc
                     ),
                     None,
