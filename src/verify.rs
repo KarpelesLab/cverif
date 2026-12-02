@@ -1730,8 +1730,8 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
     }
     *count += 1;
     m.finish_call(ctx, 1000 + *count, out[0], out[1]);
-    for (i, o) in out.iter().enumerate().skip(2) {
-        if let Some(v) = *o {
+    for (i, v) in out.iter().enumerate().take(4).skip(2) {
+        if let Some(v) = *v {
             m.regs[i] = v;
         }
     }
