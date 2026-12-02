@@ -1087,16 +1087,30 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             words[0]
         };
         let w = prog.bits(ty);
-        let v = ctx.tm.trunc(raw, w);
-        if w < 32 {
-            // The caller passes narrow arguments already extended to a full register.
-            let ext = ctx.tm.resize(v, 32, prog.is_signed(ty));
-            pre.push(ctx.tm.eq(raw, ext));
-            if ty == crate::c::ast::BOOL {
-                let two = ctx.tm.konst(8, 2);
-                pre.push(ctx.tm.ult(v, two));
+        if w < 32 && locs.len() == 1 {
+            // The caller passes narrow arguments already extended to a full register: the
+            // word *is* the extension of a narrow value (a fact the terms can then use, which
+            // a side condition on a 32-bit symbol would hide from the normaliser).
+            let is_bool = ty == crate::c::ast::BOOL;
+            let (name, vw) = match locs[0] {
+                WordLoc::Reg(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
+                WordLoc::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
+            };
+            let narrow = ctx.named_sym(&format!("{name}:{vw}"), vw);
+            let v = ctx.tm.resize(narrow, w, false);
+            let word = ctx.tm.resize(v, 32, prog.is_signed(ty));
+            match locs[0] {
+                WordLoc::Reg(n) => regs[n as usize] = word,
+                WordLoc::Stack(off) => {
+                    if let Some(slot) = stack_args.iter_mut().rev().find(|s| s.0 == off) {
+                        slot.1 = word;
+                    }
+                }
             }
+            args.push(v);
+            continue;
         }
+        let v = ctx.tm.trunc(raw, w);
         args.push(v);
     }
     let job = Job {

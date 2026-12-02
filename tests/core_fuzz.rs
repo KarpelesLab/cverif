@@ -1616,3 +1616,67 @@ fn rom_contents_are_respected() {
         }
     }
 }
+
+// ----- arithmetic normal forms added for compiler idioms ----------------------------------
+
+fn pinned(vals: impl IntoIterator<Item = u64>) -> Vec<REnv> {
+    vals.into_iter()
+        .map(|v| REnv {
+            x0: Some(v),
+            ..REnv::new(v)
+        })
+        .collect()
+}
+
+/// `x % d == r` is rewritten to the multiply-and-compare test: check it for every divisor,
+/// every remainder and every input at small widths, and on edge inputs at 16 and 32 bits.
+#[test]
+fn remainder_tests() {
+    let mut r = Rng::new(seed(20));
+    let mut fired = 0u32;
+    let mut check = |n: u8, d: u64, rv: u64, signed: bool, ne: bool, shifted: bool, inputs: &[u64]| {
+        let x = if shifted { AddConst(bx(Sym(n, 0)), 3) } else { Sym(n, 0) };
+        let rem = bin(if signed { B::SRem } else { B::URem }, x, Const(n, d));
+        let e = bin(if ne { B::Ne } else { B::Eq }, rem, Const(n, rv));
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        assert_sound(
+            &e,
+            &mut tm,
+            &mut sy,
+            &pinned(inputs.iter().copied()),
+            &format!("rem test n={n} d={d} r={rv} signed={signed}"),
+        );
+        let t = build(&e, &mut tm, &mut sy);
+        fired += !contains_div(&tm, t, &mut Default::default()) as u32;
+    };
+    for n in 3u8..=8 {
+        let all: Vec<u64> = (0..=mk(n)).collect();
+        for d in 0..=mk(n) {
+            for rv in
+                (0..=mk(n)).filter(|&rv| n <= 5 || rv < 3 || rv + 2 > d.min(mk(n) - 1) && rv < d + 2 || rv > mk(n) - 2)
+            {
+                for signed in [false, true] {
+                    check(n, d, rv, signed, (d + rv) % 2 == 1, d % 3 == 1, &all);
+                }
+            }
+        }
+    }
+    for _ in 0..iters(300) {
+        let n = r.pick(&[16u8, 32, 32, 64]);
+        let d = match r.below(3) {
+            0 => r.pick(DIVS),
+            1 => 2 + r.below(100),
+            _ => r.next() & mk(n),
+        } & mk(n);
+        let rv = match r.below(4) {
+            0 => 0,
+            1 => r.below(d.max(1)),
+            2 => d.wrapping_sub(1) & mk(n),
+            _ => edge(&mut r, n),
+        };
+        let inputs = div_inputs(&mut r, d.max(1), n);
+        check(n, d, rv, r.below(2) == 0, r.below(2) == 0, r.below(4) == 0, &inputs);
+    }
+    assert!(fired > 500, "the remainder rule fired only {fired} times");
+}

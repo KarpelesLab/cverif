@@ -785,6 +785,12 @@ impl<'a> CExec<'a> {
                 let b = ctx.tm.sle(lo, r);
                 let ok = ctx.tm.and(a, b);
                 ctx.assume(ok)?;
+                // Equivalently, the truncating division is exact.  Stated as well because a
+                // compiler may divide instead of multiplying by the inverse.
+                let k = ctx.tm.konst(32, odd as u64);
+                let dv = ctx.tm.sdiv(q, k);
+                let same = ctx.tm.eq(dv, r);
+                ctx.assume(same)?;
                 Ok(r)
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
