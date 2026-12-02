@@ -30,6 +30,7 @@ OPTIONS:
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --time-limit <SECS>    Time budget per function (default 60)
     -v, --verbose          List unproved source lines and unmatched binary functions
+    --explain-flags        Show the evidence behind every detected compiler flag
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -49,6 +50,7 @@ struct Args {
     json: Option<PathBuf>,
     opts: Options,
     verbose: bool,
+    explain_flags: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -66,6 +68,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         json: None,
         opts: Options::default(),
         verbose: false,
+        explain_flags: false,
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -82,6 +85,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "-v" | "--verbose" => a.verbose = true,
+            "--explain-flags" => a.explain_flags = true,
             "--symbols" => a.symbols = Some(it.next().ok_or("--symbols needs a file")?.into()),
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
@@ -158,7 +162,7 @@ fn run(a: Args) -> Result<ExitCode, String> {
     }
     let prog = cverif::c::parse_files(&files, &a.copts)?;
     let report = verify(&prog, &image, &a.opts);
-    print_report(&report, &image, a.verbose);
+    print_report(&report, &image, a.verbose, a.explain_flags);
     let bin_name = a.binary.display().to_string();
     let write = |path: &Option<PathBuf>, data: Vec<u8>| -> Result<(), String> {
         match path {
@@ -176,7 +180,7 @@ fn run(a: Args) -> Result<ExitCode, String> {
     })
 }
 
-fn print_report(r: &Report, image: &Image, verbose: bool) {
+fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     let width = r.funcs.iter().map(|f| f.name.len()).max().unwrap_or(8);
     for f in &r.funcs {
         let mut line = format!(
@@ -223,22 +227,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool) {
         r.data_issues.len()
     );
     let flags = cverif::detect::detect(image);
-    if let Some(c) = &flags.compiler {
-        println!("compiler:        {c}");
-    }
-    if let Some(d) = &flags.declared {
-        println!("declared flags:  {d}");
-    }
-    if !flags.candidates.is_empty() {
-        let best = flags.candidates[0].1;
-        let c: Vec<String> = flags
-            .candidates
-            .iter()
-            .filter(|c| c.1 >= best - 0.15)
-            .map(|(l, s)| format!("{l} ({:.0}%)", s * 100.0))
-            .collect();
-        println!("optimisation:    {}", c.join(", "));
-    }
+    print!("{}", flags.render(explain_flags));
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -248,10 +237,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool) {
             "no difference found"
         }
     );
-    if verbose {
+    if verbose && !explain_flags {
         for e in &flags.evidence {
             println!("  flag evidence: {e}");
         }
+    }
+    if verbose {
         for (n, s) in &r.unmatched {
             println!("  unmatched binary function: {n} ({s} bytes)");
         }
