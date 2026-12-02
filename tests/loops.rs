@@ -169,8 +169,9 @@ fn acceptable(s: &Status) -> bool {
 /// source does.
 const ALWAYS_PROVED: &[&str] = &["l_popcount", "l_do_while", "l_call_each"];
 
-/// Loops the unoptimised code of which is not proved (see the README: limits).
-const BOUNDED_AT_O0: &[&str] = &[];
+/// Loops whose unoptimised code is not always proved: gcc for Cortex-M0 keeps the address of a
+/// local in a scratch register across the nested loop heads.
+const BOUNDED_AT_O0: &[&str] = &["l_crc8"];
 
 #[test]
 fn loops_are_proved_or_bounded() {

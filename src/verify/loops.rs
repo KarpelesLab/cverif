@@ -20,7 +20,7 @@
 //! bounded exploration; nothing found here is ever reported as a difference.
 
 use super::*;
-use crate::c::ast::{Body, EK, Expr, Term};
+use crate::c::ast::{BinOp, Body, EK, Expr, Term};
 use crate::c::exec::CutSnap;
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
@@ -269,9 +269,17 @@ fn simple_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for e in found {
-        if seen.insert(format!("{:?}", e.kind)) && out.len() < 24 {
+        if seen.insert(format!("{:?}", e.kind)) && out.len() < 40 {
             out.push((e.clone(), true));
             out.push((e.clone(), false));
+            // A loop counting up to a bound keeps `i <= n`, though it tests `i < n`.
+            if let EK::Bin(op @ (BinOp::Lt | BinOp::Le), a, b) = &e.kind {
+                let other = if *op == BinOp::Lt { BinOp::Le } else { BinOp::Lt };
+                let mut weak = e.clone();
+                weak.kind = EK::Bin(other, a.clone(), b.clone());
+                out.push((weak.clone(), true));
+                out.push((weak, false));
+            }
         }
     }
     out
@@ -594,12 +602,16 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         // Moving in step with an earlier source variable: c_i = a * c_j + b.
         let Some(c2) = &cv2 else { continue };
         let w = c_locs[i].width();
-        let Some(di) = ctx.tm.const_diff(c2[i], cv1[i]) else { continue };
+        let Some(di) = ctx.tm.const_diff(c2[i], cv1[i]) else {
+            continue;
+        };
         for j in 0..i {
             if ctx.tm.width(cv1[j]) != w || c_locs[j].cands.iter().any(|c| matches!(c, Cand::Inv(_))) {
                 continue;
             }
-            let Some(dj) = ctx.tm.const_diff(c2[j], cv1[j]) else { continue };
+            let Some(dj) = ctx.tm.const_diff(c2[j], cv1[j]) else {
+                continue;
+            };
             let (di, dj) = (crate::term::sext64(di, w), crate::term::sext64(dj, w));
             if dj == 0 || di % dj != 0 {
                 continue;
@@ -619,7 +631,9 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         // Equal to a source variable at every arrival seen.
         for (j, &c) in cv1.iter().enumerate() {
             for view in views(ctx.tm.width(c), w) {
-                let Some(t1) = apply_view(ctx, c, view, w) else { continue };
+                let Some(t1) = apply_view(ctx, c, view, w) else {
+                    continue;
+                };
                 if t1 != mv1[i] {
                     continue;
                 }
@@ -639,7 +653,9 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         {
             for (j, &c) in cv1.iter().enumerate() {
                 let cw = ctx.tm.width(c);
-                let Some(dc) = ctx.tm.const_diff(c2[j], c) else { continue };
+                let Some(dc) = ctx.tm.const_diff(c2[j], c) else {
+                    continue;
+                };
                 let view = match cw {
                     32 => View::Same,
                     8 | 16 => View::Zext,
@@ -650,7 +666,9 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                     continue;
                 }
                 let a = (dm / dc) as u64 & 0xffff_ffff;
-                let Some(v1) = apply_view(ctx, c, view, 32) else { continue };
+                let Some(v1) = apply_view(ctx, c, view, 32) else {
+                    continue;
+                };
                 let scaled = ctx.tm.scale(v1, a);
                 let b = ctx.tm.sub(mv1[i], scaled);
                 if a == 1 && ctx.tm.as_const(b) == Some(0) {
@@ -786,7 +804,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
             None => {
                 if may_point_private(ctx, cvals[i]) {
-                    return Err(fail("a pointer to a local object changes in the loop in a way that is not understood"));
+                    return Err(fail(
+                        "a pointer to a local object changes in the loop in a way that is not understood",
+                    ));
                 }
             }
         }
@@ -813,7 +833,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
             None => {
                 if may_point_private(ctx, got) {
-                    return Err(fail("a stack address changes in the loop in a way that is not understood"));
+                    return Err(fail(
+                        "a stack address changes in the loop in a way that is not understood",
+                    ));
                 }
             }
         }
@@ -834,7 +856,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 continue;
             }
             let a = (d / dc) as u64 & 0xffff_ffff;
-            let Some(c32) = apply_view(ctx, cv, view, 32) else { continue };
+            let Some(c32) = apply_view(ctx, cv, view, 32) else {
+                continue;
+            };
             let scaled = ctx.tm.scale(c32, a);
             let b = ctx.tm.sub(v, scaled);
             cut.m_locs[i].cands.push(Cand::Lin(j, view, a, b));
@@ -1023,7 +1047,14 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
             for cut in cuts.iter() {
                 eprintln!(
                     "  round {_round} cut ({}, {:#x}): refuted source {:?} machine {:?} facts {:?} pred {} world {} grew {}",
-                    cut.c_block, cut.m_pc, cut.fail_c, cut.fail_m, cut.fail_facts, cut.fail_pred, cut.fail_world, cut.grew
+                    cut.c_block,
+                    cut.m_pc,
+                    cut.fail_c,
+                    cut.fail_m,
+                    cut.fail_facts,
+                    cut.fail_pred,
+                    cut.fail_world,
+                    cut.grew
                 );
             }
         }
@@ -1076,7 +1107,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
         // loops only show their period after several iterations).
         let mut short = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            let Some(ex) = explore(ctx, job, pre, &loops, range, depths) else { continue };
+            let Some(ex) = explore(ctx, job, pre, &loops, range, depths) else {
+                continue;
+            };
             let plain = !short;
             short = true;
             // Candidate pairings per loop: a cut block of the source with a machine address that
@@ -1105,16 +1138,13 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                         }
                         if stage == 1 && nm >= 2 && nc > nm {
                             // `ratio` source iterations per machine iteration, after `lead` of them.
-                            let ratio = (nc - 1).div_ceil(nm - 1).max(2);
-                            for ratio in [ratio, ratio - 1] {
-                                if ratio < 2 {
-                                    continue;
-                                }
+                            let (low, high) = (nc.div_ceil(nm + 1).max(2), (nc - 1) / (nm - 1));
+                            for ratio in (low..=high).rev().take(4) {
                                 let span = (nm - 1) * ratio;
-                                for lead in (1..=ratio).rev() {
-                                    if lead + span <= nc && nc < lead + span + ratio {
+                                for lead in 1..=ratio {
+                                    if lead + span <= nc {
                                         let pair = Pair { block, pc, lead, ratio };
-                                        pairs.push((100 + order, pair));
+                                        pairs.push((100 + order + 2 * lead, pair));
                                     }
                                 }
                             }
@@ -1122,7 +1152,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                     }
                 }
                 pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
-                pairs.truncate(if stage == 0 { 6 } else { 12 });
+                pairs.truncate(if stage == 0 { 6 } else { 30 });
                 if !pairs.is_empty() {
                     per_loop.push(pairs.into_iter().map(|p| p.1).collect());
                 }
@@ -1134,7 +1164,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                 for pairs in &per_loop {
                     let mut next = Vec::new();
                     for c in &combos {
-                        for &p in pairs.iter().take(3) {
+                        for &p in pairs.iter().take(4) {
                             if c.iter().any(|q: &Pair| q.pc == p.pc) {
                                 continue;
                             }
@@ -1148,13 +1178,15 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                 }
                 plans.extend(combos);
             }
-            for plan in plans.into_iter().take(40) {
+            for plan in plans.into_iter().take(64) {
                 if ctx.check_deadline().is_err() {
                     return None;
                 }
                 let mut cuts = Vec::new();
                 for (id, &pair) in plan.iter().enumerate() {
-                    let Some(cut) = build_cut(ctx, job, &ex, id, pair) else { break };
+                    let Some(cut) = build_cut(ctx, job, &ex, id, pair) else {
+                        break;
+                    };
                     cuts.push(cut);
                 }
                 if cuts.len() != plan.len() {

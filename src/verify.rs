@@ -965,7 +965,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Cut(pc) => {
                 let Some(b) = c_cut else {
-                    return Err(cut_error("the binary reaches a loop head where the source leaves the function"));
+                    return Err(cut_error(
+                        "the binary reaches a loop head where the source leaves the function",
+                    ));
                 };
                 if k != cx.events.len() {
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
