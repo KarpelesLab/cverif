@@ -73,10 +73,13 @@ pub struct CEnv<'a> {
     pub ghost_funcs: HashMap<u32, u32>,
 }
 
-/// Addresses given to source functions the binary does not contain.  A value in this range
-/// reaching a comparison means the binary would need the function: unsupported, never a
-/// mismatch.
-pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..0xf7f0_0000;
+/// Addresses given to source functions the binary does not contain.
+pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..FROZEN_BASE;
+
+/// Addresses cverif gives to functions and objects the binary does not contain (see
+/// `GHOST_FUNCS` and `FROZEN_BASE`).  Such an address reaching a comparison means the binary
+/// would need the function or object: unsupported, never a mismatch.
+pub const NO_BINARY_ADDRESS: std::ops::Range<u32> = GHOST_FUNCS.start..0xf800_0000;
 
 /// Which symbol of the image each source function and object is.
 pub struct Binding {
@@ -621,6 +624,20 @@ impl<'a> CEnv<'a> {
                 next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
             }
         }
+        // So does a constant the binary does not contain although its address is taken (the
+        // compiler folded every use, and the pointers to it with them): its contents cannot
+        // change, and a pointer to it that reaches a comparison is reported as unsupported.
+        let mut frozen_ids = frozen_ids;
+        for (i, g) in prog.globals.iter().enumerate() {
+            if g.is_const && g.defined && !g.is_volatile && global_addr[i].is_none() && image.object(&g.name).is_none()
+            {
+                global_addr[i] = Some(next);
+                next += prog.size_of(g.ty).unwrap_or(4).next_multiple_of(16) + 16;
+                if !frozen_ids.contains(&i) {
+                    frozen_ids.push(i);
+                }
+            }
+        }
         // A symbol that may be this object, under its own name or a compiler-made variant of it
         // (`name.N`, `function.name`).
         let may_name = |sym: &str, name: &str| {
@@ -680,6 +697,25 @@ impl<'a> CEnv<'a> {
             asm_target: asm::asm_target(image),
             profile: image.profile,
         };
+        // An object cverif placed itself whose contents cannot be built (it points to something
+        // without an address) is not located after all: its contents would otherwise be
+        // arbitrary memory that nothing flags.
+        loop {
+            let lost: Vec<usize> = frozen_ids
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    env.global_addr[i].is_some_and(|a| NO_BINARY_ADDRESS.contains(&a))
+                        && env.init_bytes(i as u32).is_none()
+                })
+                .collect();
+            if lost.is_empty() {
+                break;
+            }
+            for i in lost {
+                env.global_addr[i] = None;
+            }
+        }
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
                 env.rom.push((addr, bytes.clone()));
@@ -821,7 +857,7 @@ impl<'a> CEnv<'a> {
 
     /// Is `addr` an address this environment invented for an object the binary does not contain?
     pub fn is_synthetic(&self, addr: u32) -> bool {
-        addr >= FROZEN_BASE && self.frozen.iter().any(|(a, _)| *a == addr)
+        NO_BINARY_ADDRESS.contains(&addr)
     }
 
     /// Record that source function `fid` is the code at `addr`.

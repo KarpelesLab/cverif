@@ -748,13 +748,13 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                 // Never report what the relaxed equality accepts (a different NaN).
                 return Err(Stop::Inconclusive(format!("{what}: counterexample not confirmed")));
             }
-            // The address the source gives a function the binary does not contain.
+            // The address the source gives a function or object the binary does not contain.
             if [cv, bv]
                 .iter()
-                .any(|&v| ctx.tm.width(c) == 32 && crate::c::exec::GHOST_FUNCS.contains(&((v as u32) & !1)))
+                .any(|&v| ctx.tm.width(c) == 32 && crate::c::exec::NO_BINARY_ADDRESS.contains(&(v as u32)))
             {
                 return Err(Stop::Unsupported(format!(
-                    "{what}: uses the address of a function that the binary does not contain"
+                    "{what}: uses the address of a function or object that the binary does not contain"
                 )));
             }
             Err(Stop::Mismatch(
