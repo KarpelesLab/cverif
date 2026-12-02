@@ -435,6 +435,9 @@ struct RtPath {
     /// Stack ranges the path stores to after the call and before a later call.
     writes: Vec<(i64, u8)>,
     writes_unknown: bool,
+    /// The highest stack pointer (offset from the entry stack pointer) at a later call:
+    /// whatever lies below it then is the callee's to overwrite.
+    freed: i64,
 }
 
 /// Record what a finished path did to the frame after each call that may return twice.
@@ -463,10 +466,13 @@ fn record_rt(
             reads_unknown: false,
             writes: Vec::new(),
             writes_unknown: false,
+            freed: i64::MIN,
         };
         let mut written: Vec<(i64, i64)> = Vec::new();
         for a in &trace[*start..] {
             match (a.write, a.off) {
+                // A later call (see `mark_call`): the stack pointer there.
+                (true, Some(o)) if a.size == 0 => p.freed = p.freed.max(o),
                 (true, Some(o)) => {
                     written.push((o, o + a.size as i64));
                     if (a.ev as usize) < k {
@@ -499,15 +505,16 @@ fn rt_conflict(paths: &[RtPath]) -> Option<String> {
             Some("a computed stack address".to_string())
         } else {
             p.reads.iter().find_map(|&(o, n)| {
-                same()
-                    .flat_map(|q| q.writes.iter())
-                    .any(|&(w, wn)| o < w + wn as i64 && w < o + n as i64)
-                    .then(|| format!("offset {o} from the entry stack pointer"))
+                (same().any(|q| o < q.freed)
+                    || same()
+                        .flat_map(|q| q.writes.iter())
+                        .any(|&(w, wn)| o < w + wn as i64 && w < o + n as i64))
+                .then(|| format!("offset {o} from the entry stack pointer"))
             })
         };
         if let Some(at) = hit {
             return Some(format!(
-                "{} may return a second time: the code after it reads the stack frame at {at}, which the function overwrites before a later call (the frame is not restored by the jump back)",
+                "{} may return a second time: the code after it reads the stack frame at {at}, which the function overwrites or releases before a later call (the frame is not restored by the jump back)",
                 p.name
             ));
         }
@@ -1832,7 +1839,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 // the destination, which is undefined.  The size is the compiler's knowledge.
                 let differs = cx.events.get(k).filter(|ev| ev.name != name);
                 let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
-                let plain = name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"));
+                let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
+                let plain = plain.as_deref();
                 let name = match (differs, &map, plain) {
                     (Some(ev), Some(_), _) => ev.name.clone(),
                     (_, _, Some(plain))
@@ -1841,6 +1849,23 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         plain.to_string()
                     }
                     _ => name,
+                };
+                // After a call that may return twice, the stack below the stack pointer of a
+                // later call is no longer the function's to read back.
+                if let Some(t) = &mut m.trace {
+                    let off = ctx.tm.const_diff(m.regs[13], job.regs[13]);
+                    t.push(crate::thumb::exec::StackAcc {
+                        write: true,
+                        off: off.map(|d| d as u32 as i32 as i64),
+                        size: 0,
+                        ev: k as u32,
+                    });
+                }
+                // The size the binary passes decides when the fortified function refuses to
+                // run: it must not refuse a call the source defines.
+                let fortified = match plain {
+                    Some(plain) if name == plain => fortified_size(ctx, job, &m, plain)?,
+                    _ => None,
                 };
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
@@ -1853,6 +1878,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
+                    if let Some((dest, size)) = fortified {
+                        fortified_local(ctx, job, &esc, dest, size, &name)?;
+                    }
                     continue;
                 }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
@@ -1918,6 +1946,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
                 }
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
+                if let Some((dest, size)) = fortified {
+                    fortified_local(ctx, job, &esc, dest, size, &name)?;
+                }
                 m.mem.world.clear();
                 m.mem.epoch = ev.epoch + 1;
                 m.mem.exposed = exposed_in_binary(&esc, ev);
@@ -2197,6 +2228,72 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     finish(o, spent)
 }
 
+/// A fortified library call (`__memcpy_chk(d, s, n, size)`) in the binary where the source
+/// makes the plain call: the function stops the program when the operation needs more than
+/// `size` bytes, so `size` must be at least what is left of the destination object, or the
+/// binary would stop where the source goes on.  Settled here when the size is "unknown", when
+/// the length is provably within it, or when the destination is a static object; otherwise
+/// the destination and the size are returned, for a local object (`fortified_local`).
+fn fortified_size(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str) -> R<Option<(T, u64)>> {
+    // (register holding the length, register holding the size of the destination)
+    let (len, size) = match plain {
+        "memcpy" | "memmove" | "mempcpy" | "memset" | "strncpy" | "stpncpy" => (Some(2), 3),
+        "strncat" => (None, 3),
+        "snprintf" | "vsnprintf" => (Some(1), 3),
+        _ => (None, 2),
+    };
+    let os = m.regs[size];
+    let Some(os) = ctx.tm.as_const(os) else {
+        return Err(Stop::Unsupported(format!(
+            "fortified library call __{plain}_chk: the size of the destination is not a constant"
+        )));
+    };
+    if os == 0xffff_ffff {
+        return Ok(None);
+    }
+    if let Some(len) = len {
+        let k = ctx.tm.konst(32, os);
+        let fits = ctx.tm.ule(m.regs[len], k);
+        if ctx.implied(fits) {
+            return Ok(None);
+        }
+    }
+    let dest = m.regs[0];
+    if let Some(a) = ctx.tm.as_const(dest) {
+        let whole = (job.image.symbols.iter())
+            .filter(|s| s.kind == SymKind::Object && s.size > 0)
+            .find(|s| (s.addr as u64..s.addr as u64 + s.size as u64).contains(&a));
+        return match whole {
+            Some(s) if os >= s.addr as u64 + s.size as u64 - a => Ok(None),
+            _ => Err(Stop::Unsupported(format!(
+                "fortified library call __{plain}_chk: it stops the program beyond {os} bytes, which may be less than the destination holds"
+            ))),
+        };
+    }
+    Ok(Some((dest, os)))
+}
+
+/// The rest of `fortified_size`, for a destination in the function's frame: once the
+/// arguments are matched, the local objects the callee can reach have a known place.
+fn fortified_local(ctx: &mut Ctx, job: &Job, esc: &Escapes, dest: T, os: u64, name: &str) -> R<()> {
+    if let Some(off) = ctx.tm.const_diff(dest, job.regs[13]) {
+        let off = off as u32 as i32 as i64;
+        if (esc.map.values())
+            .any(|&(_, d, size)| d <= off && off < d + size as i64 && os as i64 >= d + size as i64 - off)
+        {
+            return Ok(());
+        }
+    }
+    Err(Stop::Unsupported(format!(
+        "fortified form of library call {name}: it stops the program beyond {os} bytes, which may be less than the destination holds"
+    )))
+}
+
+fn vacuity_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CVERIF_CHECK_VACUOUS").is_some())
+}
+
 /// Library functions with a fortified variant taking the size of the destination last.
 const FORTIFIED: [&str; 10] = [
     "memcpy", "memmove", "mempcpy", "memset", "strcpy", "stpcpy", "strcat", "strncpy", "stpncpy", "strncat",
@@ -2473,6 +2570,14 @@ fn verify_attempt(
                 r => r,
             };
             crate::explain::report::end_path(&ctx, Some(prog), fid, &res);
+            // Audit aid (`CVERIF_CHECK_VACUOUS=1`): a path counted as proved although no input
+            // takes it under the assumptions made is reported; it proves nothing.
+            if res.is_ok() && vacuity_audit() {
+                let never = ctx.tm.fals();
+                if ctx.check(never).is_ok() {
+                    eprintln!("vacuous: {}: a proved path that no input takes", f.name);
+                }
+            }
             match res {
                 Ok(r) => {
                     out.report.paths += 1;
