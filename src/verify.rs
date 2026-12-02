@@ -3481,7 +3481,14 @@ fn verify_attempt(
         out.cov.clear();
         out.bytes.clear();
     }
-    if let Status::Mismatch(why) = &out.report.status
+    // A garbage result (the address of a stack slot) of a function whose result no caller uses
+    // shows up as a local whose address escapes.
+    let specialised = match &out.report.status {
+        Status::Mismatch(why) => Some(why.clone()),
+        Status::Unsupported(why) if why.ends_with("the address of a local object escapes") => Some(why.clone()),
+        _ => None,
+    };
+    if let Some(why) = specialised
         && internal_direct_only(prog, fid)
     {
         // The difference may lie outside what the callers pass or use; they are verified with
