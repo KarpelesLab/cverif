@@ -331,6 +331,20 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             );
         }
         o.push(']');
+        if !f.hazards.is_empty() {
+            o.push_str(",\"hazards\":[");
+            for (j, h) in f.hazards.iter().enumerate() {
+                let _ = write!(
+                    o,
+                    "{}{{\"kind\":\"below-sp {}\",\"address\":{},\"size\":{}}}",
+                    if j > 0 { "," } else { "" },
+                    if h.write { "store" } else { "read" },
+                    h.pc,
+                    h.size
+                );
+            }
+            o.push(']');
+        }
         // Why the function is not proved: the goal, the path, both terms, the counterexample.
         if let Some(e) = f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
             let _ = write!(o, ",\"explanation\":{}", e.json(&names));

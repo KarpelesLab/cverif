@@ -1745,6 +1745,7 @@ fn describe(e: &Exit) -> String {
     match e {
         Exit::Return => "returns".into(),
         Exit::Trap => "traps".into(),
+        Exit::Hang => "loops for ever".into(),
         Exit::Call { name } => format!("calls {name}"),
         Exit::Cut(a) => format!("stops at {a:#x}"),
         Exit::Asm { name, .. } => format!("executes `{name}`"),
@@ -2145,6 +2146,11 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
             (Exit::Trap, Exit::Trap) => {
                 compare_effects(ctx, job, facts, &mut p, "at trap")?;
                 compare_caller_stack(ctx, job, &p, "at trap")?;
+                break;
+            }
+            (Exit::Hang, Exit::Hang) => {
+                compare_effects(ctx, job, facts, &mut p, "at the endless loop")?;
+                compare_caller_stack(ctx, job, &p, "at the endless loop")?;
                 break;
             }
             (Exit::Call { name: na }, Exit::Call { name: nb }) if na == nb => {

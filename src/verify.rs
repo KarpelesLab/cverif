@@ -132,6 +132,8 @@ pub struct FuncReport {
     pub unconditional: bool,
     /// The result was taken from the cache (see `Options::cache`), not established by this run.
     pub cached: bool,
+    /// Accesses below the stack pointer on the paths explored (see `sym::Hazard`).
+    pub hazards: Vec<crate::sym::Hazard>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -337,6 +339,10 @@ impl Job<'_> {
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
     fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
+        if !self.modular {
+            // The last attempt: its verdict is final.
+            return None;
+        }
         if let Some(f) = self.stray.get() {
             return Some(f);
         }
@@ -1012,9 +1018,13 @@ fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
     if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
         return false;
     }
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    // The solver is asked for the binary's value only once the source's is known to be the
+    // address of a literal: `unique_value` is a query, and an expensive one on a product.
+    if c != b
+        && let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
     {
         return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
     }
@@ -1041,9 +1051,10 @@ fn match_value(
         return prove_eq(ctx, c, b, what);
     }
     // Two different constant addresses of identical read-only string contents.
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    if let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
         && job.image.read_const(ba as u32, lit.len() as u32) == Some(lit)
     {
         return Ok(());
@@ -1054,7 +1065,8 @@ fn match_value(
     if let Some(&sid) = cx.str_bases.get(&base) {
         // A literal that was not located in the image by content search.
         let lit = &job.env.prog.strings[sid as usize];
-        if let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(b))
+        if let Some(o) = ctx.tm.as_const(off)
+            && let Some(ba) = ctx.unique_value(b)
             && let Some(rest) = lit.get(o as usize..)
         {
             if job.image.read_const(ba as u32, rest.len() as u32) == Some(rest) {
@@ -2054,34 +2066,42 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     m,
                 });
             }
-            Exit::Trap => {
+            ref e @ (Exit::Trap | Exit::Hang) => {
+                let (does, name) = match e {
+                    Exit::Trap => ("traps (udf)", "<trap>"),
+                    _ => ("loops for ever", "<hang>"),
+                };
                 check_result_slot(ctx, job, &m)?;
                 if c_cut.is_some() {
-                    return Err(cut_error("the binary traps where the source reaches a loop head"));
+                    return Err(cut_error(&format!(
+                        "the binary {does} where the source reaches a loop head"
+                    )));
                 }
                 let Some(ev) = cx.events.get(k) else {
-                    return Err(Stop::Mismatch(
-                        "binary traps (udf) where the source does not".into(),
-                        None,
-                    ));
+                    return Err(Stop::Mismatch(format!("binary {does} where the source does not"), None));
                 };
-                if ev.name != "<trap>" {
+                if ev.name != name {
                     return Err(Stop::Mismatch(
-                        format!("binary traps (udf) where the source is {}", doing(ev)),
+                        format!("binary {does} where the source is {}", doing(ev)),
                         None,
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
-                compare_world(
-                    ctx,
-                    job,
-                    &ev.writes,
-                    ev.epoch,
-                    &ev.exposed,
-                    &m,
-                    "memory at trap",
-                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-                )?;
+                // In a loop that never ends and does nothing, no part of the C program reads
+                // memory again: stores made on the way in (other than volatile ones, compared
+                // above) cannot be observed, and compilers drop them.
+                if matches!(e, Exit::Trap) {
+                    compare_world(
+                        ctx,
+                        job,
+                        &ev.writes,
+                        ev.epoch,
+                        &ev.exposed,
+                        &m,
+                        "memory at trap",
+                        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    )?;
+                }
                 k += 1;
                 break;
             }
@@ -2143,7 +2163,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
                         if let Some((base, off)) = ctx.private_split(expect)
                             && let Some(&sid) = cx.str_bases.get(&base)
-                            && let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(m.regs[0]))
+                            && let Some(o) = ctx.tm.as_const(off)
+                            && let Some(ba) = ctx.unique_value(m.regs[0])
                             && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
                         {
                             // A literal whose bytes are nowhere in the image as the source has them.
@@ -2156,6 +2177,15 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                                 ));
                             }
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
+                            {
+                                // Two inputs that take this path and give the binary different
+                                // results: the prover tries the inputs it has seen before
+                                // anything else, and a wrong result often shows on one of them.
+                                // A probe on a small budget; its answer is not used.
+                                let full = std::mem::replace(&mut ctx.prover.budget, 2_000);
+                                let _ = ctx.unique_value(m.regs[0]);
+                                ctx.prover.budget = full;
+                            }
                             prove_eq(ctx, expect, m.regs[0], "return value")?;
                         }
                     }
@@ -2232,8 +2262,13 @@ struct FuncOutcome {
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // Callees followed on both sides when comparing their calls does not do: all but those
-    // the linker may replace.
-    let pinned = |f: usize| env.replaceable.get(f).copied().unwrap_or(false);
+    // the linker may replace, and those the model cannot execute (inline assembly, an
+    // unmodelled construct) where the binary has them under their own symbol: their calls
+    // stay events whatever the mode, and they are reported on their own as unverified.
+    let pinned = |f: usize| {
+        env.replaceable.get(f).copied().unwrap_or(false)
+            || (f as u32 != fid && prog.funcs[f].unsupported.is_some() && env.callable.get(f).copied().unwrap_or(false))
+    };
     let none = std::sync::Arc::new((0..prog.funcs.len()).map(pinned).collect::<Vec<bool>>());
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
@@ -2254,14 +2289,17 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     for _ in 0..MODULAR_RETRIES {
         let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
         let Some(c) = culprit else { return finish(o, spent) };
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("  following {}", prog.funcs[c as usize].name);
+        }
         spent = (
             spent.0 + o.report.sat_calls,
             spent.1 + o.report.conflicts,
             spent.2 + o.report.work,
         );
         if pinned(c as usize) {
-            // The callee to follow is one the linker may replace: the attempt stands, and is
-            // run to its end (an attempt that names a callee stops early).
+            // The callee to follow is one that cannot be followed: the attempt stands, and
+            // is run to its end (an attempt that names a callee stops early).
             let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false)).0;
             return finish(o, spent);
         }
@@ -2380,6 +2418,7 @@ fn verify_attempt(
             modulo: Vec::new(),
             unconditional: false,
             cached: false,
+            hazards: Vec::new(),
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -2676,7 +2715,14 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
-                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit(&mut ctx).is_some() => {
+                Err(e @ (Stop::Mismatch(..) | Stop::Unsupported(_))) if job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        match &e {
+                            Stop::Mismatch(w, _) => eprintln!("  attempt failed: mismatch: {w}"),
+                            Stop::Unsupported(w) => eprintln!("  attempt failed: unsupported: {w}"),
+                            _ => {}
+                        }
+                    }
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
@@ -2834,6 +2880,7 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    out.report.hazards = ctx.hazards.iter().copied().collect();
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
@@ -3111,6 +3158,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     if opts.modular {
         env.callable = events;
+        env.borrowed = crate::c::borrow::borrowed_params_except(prog, &env.replaceable);
     }
     crate::timing::mark("callable");
     env.typed_memory = opts.typed_memory;

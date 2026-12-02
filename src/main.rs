@@ -71,6 +71,9 @@ OPTIONS:
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
+    --strict-stack         Report an access below the stack pointer as a mismatch (by default
+                           it is a hazard noted next to the verdict: the code is right
+                           unless an exception is taken at that instruction)
     --typed-memory         Assume memory is never reused with another type (what clang's
                            type-based aliasing relies on for two stores)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
@@ -308,6 +311,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--no-modular" => a.opts.modular = false,
             "--typed-memory" => a.opts.typed_memory = true,
+            "--strict-stack" => a.opts.limits.strict_stack = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
             "--timeout" => {
@@ -657,7 +661,26 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
             line.push_str(&format!("  (modulo {})", open.join(", ")));
         }
+        if !f.hazards.is_empty() {
+            let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {
+                (true, true) => "read and store",
+                (false, true) => "store",
+                _ => "read",
+            };
+            line.push_str(&format!("  (hazard: {kind} below the stack pointer)"));
+        }
         println!("{line}");
+        if verbose {
+            for h in &f.hazards {
+                println!(
+                    "{:<12} {} {} byte(s) below the stack pointer at {:#x}: unsafe if an exception is taken there",
+                    "",
+                    if h.write { "stores" } else { "reads" },
+                    h.size,
+                    h.pc
+                );
+            }
+        }
     }
     for d in &r.data_issues {
         println!("{:<12} {d}", "DATA");
@@ -675,6 +698,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
+    let hazards = r.funcs.iter().filter(|f| !f.hazards.is_empty()).count();
+    if hazards > 0 {
+        println!(
+            "hazards:         {hazards} function(s) access memory below the stack pointer: unsafe if an exception is taken there (-v lists them, --strict-stack makes them mismatches)"
+        );
+    }
     let proved = count(|s| matches!(s, Status::Proved));
     let solid = r.funcs.iter().filter(|f| f.unconditional).count();
     if r.funcs.iter().any(|f| !f.modulo.is_empty()) {

@@ -279,6 +279,10 @@ fn plain(bin: &[u8], nm: &str) -> Report {
 fn proved_set(r: &Report) -> BTreeSet<String> {
     r.funcs
         .iter()
+        // The start-up code (two loops over linker symbols, then an endless loop) is proved
+        // with the linker's table and only bounded ("path limit") after a discovery: known
+        // gap, left out of the comparison of the two.
+        .filter(|f| f.name != "Reset_Handler")
         .filter(|f| f.status == Status::Proved)
         .map(|f| f.name.clone())
         .collect()

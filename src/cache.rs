@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -472,6 +472,9 @@ fn render(e: &Entry) -> String {
     for m in &r.modulo {
         let _ = writeln!(o, "modulo\t{}", esc(&m.0));
     }
+    for h in &r.hazards {
+        let _ = writeln!(o, "hazard\t{}\t{}\t{}", h.pc, h.size, h.write as u8);
+    }
     let list = |s: &BTreeSet<u32>| s.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
     let _ = writeln!(o, "cov\t{}", list(&e.cov));
     let _ = writeln!(o, "bytes\t{}", list(&e.bytes));
@@ -499,6 +502,7 @@ fn parse(text: &str) -> Option<Entry> {
         modulo: Vec::new(),
         unconditional: false,
         cached: true,
+        hazards: Vec::new(),
     };
     let (mut cov, mut bytes) = (BTreeSet::new(), BTreeSet::new());
     let mut complete = false;
@@ -527,6 +531,11 @@ fn parse(text: &str) -> Option<Entry> {
             }
             "paths" => r.paths = f.next()?.parse().ok()?,
             "undefined" => r.undefined_paths = f.next()?.parse().ok()?,
+            "hazard" => r.hazards.push(crate::sym::Hazard {
+                pc: f.next()?.parse().ok()?,
+                size: f.next()?.parse().ok()?,
+                write: f.next()? == "1",
+            }),
             "effort" => {
                 r.millis = f.next()?.parse().ok()?;
                 r.sat_calls = f.next()?.parse().ok()?;
