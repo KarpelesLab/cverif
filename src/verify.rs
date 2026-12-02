@@ -181,6 +181,9 @@ struct PathResult {
     data: Vec<(u32, u8)>,
 }
 
+/// Stack words of variable arguments modelled for a variadic function under verification.
+const VA_STACK_WORDS: u32 = 8;
+
 struct Job<'a> {
     prog: &'a Program,
     image: &'a Image,
@@ -1033,7 +1036,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let scalar = |t| prog.is_scalar(t);
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
     let passable = |t| scalar(t) || record(t);
-    if !(f.ty.ret == VOID || passable(f.ty.ret)) || !f.ty.params.iter().all(|&t| passable(t)) || f.ty.variadic {
+    if !(f.ty.ret == VOID || passable(f.ty.ret)) || !f.ty.params.iter().all(|&t| passable(t)) {
         out.report.status = Status::Unsupported("non-integer parameter or return type".into());
         return out;
     }
@@ -1121,6 +1124,21 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             }
         }
         args.push(v);
+    }
+    if f.variadic_def {
+        // The variable arguments: whatever the caller left in the remaining argument
+        // registers and in the first stack words after the named arguments.
+        let start = crate::c::exec::va_start_word(&shapes, ret_slot.is_some() as u8);
+        for w in start..start.max(4) + VA_STACK_WORDS {
+            if w < 4 {
+                args.push(regs[w as usize]);
+            } else {
+                let off = (w - 4) * 4;
+                let s = ctx.named_sym(&format!("stk{off}"), 32);
+                stack_args.push((off, s));
+                args.push(s);
+            }
+        }
     }
     let job = Job {
         prog,

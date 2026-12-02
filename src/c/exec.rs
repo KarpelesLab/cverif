@@ -80,16 +80,40 @@ impl<'a> CEnv<'a> {
             .iter()
             .map(|g| {
                 if g.is_local_static {
-                    // GCC names function-local statics `name.N`.
+                    // GCC names function-local statics `name.N`, Clang `function.name`
+                    // (`function.name.N` for a second one of that name in the function).
+                    let numbered = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
                     let prefix = format!("{}.", g.name);
-                    let mut it = image.symbols.iter().filter(|s| {
-                        s.kind != SymKind::Func
-                            && s.name
-                                .strip_prefix(&prefix)
-                                .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()))
-                    });
-                    match (it.next(), it.next()) {
-                        (Some(s), None) => Some(s.addr),
+                    let owned = g.owner.as_ref().map(|o| format!("{o}.{}", g.name));
+                    let data = || image.symbols.iter().filter(|s| s.kind != SymKind::Func);
+                    let clang: Vec<u32> = data()
+                        .filter(|s| {
+                            owned.as_ref().is_some_and(|o| {
+                                s.name == *o || s.name.strip_prefix(o.as_str()).and_then(|r| r.strip_prefix('.')).is_some_and(numbered)
+                            })
+                        })
+                        .map(|s| s.addr)
+                        .collect();
+                    let mut gcc: Vec<(u32, u32)> = data()
+                        .filter_map(|s| {
+                            let r = s.name.strip_prefix(&prefix).filter(|r| numbered(r))?;
+                            Some((r.parse().ok()?, s.addr))
+                        })
+                        .collect();
+                    gcc.sort();
+                    // Same-named statics of other functions: GCC numbers them in source order.
+                    let same: Vec<usize> = prog
+                        .globals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| o.is_local_static && o.name == g.name)
+                        .map(|(i, _)| i)
+                        .collect();
+                    let rank = same.iter().position(|&i| std::ptr::eq(&prog.globals[i], g));
+                    match (clang.as_slice(), gcc.as_slice()) {
+                        ([a], []) => Some(*a),
+                        ([], [(_, a)]) if same.len() == 1 => Some(*a),
+                        ([], many) if many.len() == same.len() => rank.map(|r| many[r].1),
                         _ => None,
                     }
                 } else {
@@ -302,6 +326,23 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
 struct Frame {
     func: u32,
     locals: Vec<T>,
+    /// Base of the variable-argument area of a variadic function.
+    va: Option<T>,
+}
+
+/// Position, in the AAPCS argument word sequence (r0-r3 are words 0-3, the stack follows), of
+/// the first variable argument of a function whose named parameters have the given shapes.
+pub fn va_start_word(shapes: &[(u32, bool)], first_reg: u8) -> u32 {
+    let mut next = first_reg as u32;
+    for locs in crate::sym::arg_words(shapes, first_reg) {
+        for l in locs {
+            next = next.max(match l {
+                crate::sym::WordLoc::Reg(n) => n as u32 + 1,
+                crate::sym::WordLoc::Stack(off) => 4 + off / 4 + 1,
+            });
+        }
+    }
+    next
 }
 
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
@@ -317,6 +358,10 @@ pub struct CExec<'a> {
     prev: Vec<T>,
     activations: u32,
     strs_ready: HashSet<u32>,
+    /// Live variable-argument areas: base -> (position of the first word, number of words).
+    va_areas: HashMap<T, (u32, u32)>,
+    /// Constants without storage in the binary whose private copy has been initialised.
+    consts_ready: HashSet<u32>,
     /// Private objects holding string literals that were not located in the image: base -> string index.
     pub str_bases: HashMap<T, u32>,
     /// Live local objects: base -> (size, name).
@@ -369,6 +414,8 @@ impl<'a> CExec<'a> {
             prev: Vec::new(),
             activations: 0,
             strs_ready: HashSet::new(),
+            va_areas: HashMap::new(),
+            consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             escaped: Vec::new(),
@@ -634,7 +681,31 @@ impl<'a> CExec<'a> {
     fn global_addr(&mut self, ctx: &mut Ctx, g: u32) -> T {
         match self.env.global_addr[g as usize] {
             Some(a) => ctx.tm.konst(32, a as u64),
-            None => ctx.named_sym(&format!("&{}#g{g}", self.prog().globals[g as usize].name), 32),
+            None => {
+                let gl = &self.prog().globals[g as usize];
+                // A constant the compiler folded into the code has no storage in the binary:
+                // give the source its own copy with the contents the source defines.
+                if gl.is_const
+                    && gl.defined
+                    && !gl.is_volatile
+                    && let Some(bytes) = self.env.init_bytes(g)
+                {
+                    let base = ctx.private_base(&format!("&{}#g{g}", gl.name));
+                    if self.consts_ready.insert(g) {
+                        let mut off = 0usize;
+                        while off < bytes.len() {
+                            let n = (bytes.len() - off).min(4);
+                            let v = bytes[off..off + n].iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+                            let a = ctx.tm.add_const(base, off as u64);
+                            let v = ctx.tm.konst(n as u8 * 8, v);
+                            ctx.mem_write(&mut self.mem, a, n as u8, v);
+                            off += n;
+                        }
+                    }
+                    return base;
+                }
+                ctx.named_sym(&format!("&{}#g{g}", gl.name), 32)
+            }
         }
     }
 
@@ -950,6 +1021,47 @@ impl<'a> CExec<'a> {
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
             EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::VaStart(ap) => {
+                let (a, _) = self.lvalue(ctx, ap)?;
+                let Some(base) = self.frames.last().and_then(|f| f.va) else {
+                    return self.unsupported("va_start outside a variadic function", e);
+                };
+                ctx.mem_write(&mut self.mem, a, 4, base);
+                Ok(ctx.tm.konst(32, 0))
+            }
+            EK::VaArg(ap) => {
+                let (a, _) = self.lvalue(ctx, ap)?;
+                let cur = self.read(ctx, a, 4);
+                let size = p.size_of(e.ty).unwrap_or(4);
+                let wide = size == 8;
+                let slot = if wide { 8 } else { 4 };
+                let area = ctx.region(cur).and_then(|b| self.va_areas.get(&b).map(|&v| (b, v)));
+                let at = if let Some((base, (start, words))) = area {
+                    let (ts, c) = ctx.tm.linear(cur);
+                    if ts.len() != 1 {
+                        return self.unsupported("va_list position is not a constant", e);
+                    }
+                    let mut off = c as u32;
+                    if wide && !(start + off / 4).is_multiple_of(2) {
+                        off += 4;
+                    }
+                    if off + slot > 4 * words {
+                        return Err(Stop::Truncated("variable arguments beyond the modelled area".into()));
+                    }
+                    ctx.tm.add_const(base, off as u64)
+                } else if wide {
+                    // A va_list from the caller: 64-bit arguments sit at 8-byte boundaries.
+                    let up = ctx.tm.add_const(cur, 7);
+                    let mask = ctx.tm.konst(32, 0xffff_fff8);
+                    ctx.tm.and(up, mask)
+                } else {
+                    cur
+                };
+                let raw = self.read(ctx, at, slot as u8);
+                let next = ctx.tm.add_const(at, slot as u64);
+                ctx.mem_write(&mut self.mem, a, 4, next);
+                Ok(ctx.tm.trunc(raw, p.bits(e.ty)))
+            }
         }
     }
 
@@ -1511,6 +1623,13 @@ impl<'a> CExec<'a> {
         let Some(body) = &f.body else {
             return Err(Stop::Unsupported(format!("function {} has no body", f.name)));
         };
+        if let Some(why) = &f.unsupported {
+            return Err(Stop::Unsupported(if self.frames.is_empty() {
+                why.clone()
+            } else {
+                format!("calls {}: {why}", f.name)
+            }));
+        }
         if self.frames.len() >= ctx.limits.max_call_depth {
             return Err(Stop::Truncated("call depth limit".into()));
         }
@@ -1540,8 +1659,47 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
-        self.frames.push(Frame { func: fid, locals });
+        let mut va = None;
+        if f.variadic_def {
+            // Variable arguments follow the named ones in the AAPCS argument sequence: the
+            // rest of r0-r3, then the stack.  The source sees them as one array of words
+            // (what the binary builds by pushing the remaining registers below the stack
+            // arguments).  `start` is the position of its first word in that sequence.
+            let shapes: Vec<(u32, bool)> = f.locals[..f.nparams]
+                .iter()
+                .map(|l| (p.size_of(l.ty).unwrap_or(4), p.align_of(l.ty) == 8))
+                .collect();
+            let first = (matches!(p.ty(f.ty.ret), Type::Record(_)) && p.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
+            let start = va_start_word(&shapes, first);
+            let mut words = Vec::new();
+            for &v in args.iter().skip(f.nparams) {
+                if self.frames.is_empty() || ctx.tm.width(v) <= 32 {
+                    words.push(ctx.tm.resize(v, 32, false));
+                } else {
+                    if !(start as usize + words.len()).is_multiple_of(2) {
+                        words.push(ctx.tm.konst(32, 0));
+                    }
+                    words.push(ctx.tm.extract(v, 0, 32));
+                    words.push(ctx.tm.extract(v, 32, 32));
+                }
+            }
+            let name = format!("&{}.<va>@{act}", f.name);
+            let base = ctx.private_base(&name);
+            self.objs.insert(base, (4 * words.len() as u32, name));
+            for (i, &w) in words.iter().enumerate() {
+                let a = ctx.tm.add_const(base, 4 * i as u64);
+                ctx.mem_write(&mut self.mem, a, 4, w);
+            }
+            self.va_areas.insert(base, (start, words.len() as u32));
+            va = Some(base);
+        }
+        self.frames.push(Frame { func: fid, locals, va });
         let r = self.run_body(ctx, body, f.ty.ret);
+        if let Some(base) = va {
+            self.mem.private.remove(&base);
+            self.objs.remove(&base);
+            self.va_areas.remove(&base);
+        }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
         for l in frame.locals {

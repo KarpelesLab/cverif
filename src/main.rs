@@ -114,7 +114,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "-fshort-enums" => a.copts.short_enums = Some(true),
             "-fno-short-enums" => a.copts.short_enums = Some(false),
+            "-U" => a.copts.undefines.push(it.next().ok_or("-U needs a macro name")?),
+            "-include" => a
+                .copts
+                .forced_includes
+                .push(it.next().ok_or("-include needs a file")?.into()),
             s if s.starts_with("-I") => a.copts.include_dirs.push(s[2..].into()),
+            s if s.starts_with("-U") => a.copts.undefines.push(s[2..].into()),
             s if s.starts_with("-D") => a.copts.defines.push(split_define(&s[2..])),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ => pos.push(arg.into()),

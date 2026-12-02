@@ -52,6 +52,10 @@ pub struct Parser<'a> {
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
     noreturn_seen: bool,
+    /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
+    aligned: u32,
+    /// Parameter types declared between the declarator and the body of an old-style definition.
+    knr_types: HashMap<Rc<str>, TypeId>,
 }
 
 const TYPE_KEYWORDS: &[&str] = &[
@@ -83,7 +87,14 @@ const TYPE_KEYWORDS: &[&str] = &[
     "__builtin_va_list",
     "_Atomic",
     "_Thread_local",
+    "typeof",
+    "__typeof__",
+    "__typeof",
+    "typeof_unqual",
 ];
+
+/// Tag of the structure behind `va_list`.
+pub const VA_LIST: &str = "__va_list";
 
 const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_bswap16", USHORT, &[USHORT]),
@@ -129,6 +140,8 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         last_params: Vec::new(),
         last_const: false,
         noreturn_seen: false,
+        aligned: 0,
+        knr_types: HashMap::new(),
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -237,6 +250,17 @@ impl<'a> Parser<'a> {
         let mut packed = false;
         loop {
             if self.is_kw("__attribute__") || self.is_kw("asm") || self.is_kw("_Alignas") {
+                if self.is_kw("_Alignas") && self.peek_at(1).is_punct("(") {
+                    let save = self.pos;
+                    self.pos += 2;
+                    let a = if self.is_typename() {
+                        self.type_name().map(|t| self.prog.align_of(t))
+                    } else {
+                        self.const_expr().map(|v| v as u32)
+                    };
+                    self.pos = save;
+                    self.aligned = self.aligned.max(a?);
+                }
                 self.pos += 1;
                 self.expect("(")?;
                 let mut depth = 1;
@@ -249,6 +273,15 @@ impl<'a> Parser<'a> {
                         return err(self.loc(), "unterminated attribute");
                     } else if self.is_kw("packed") || self.is_kw("__packed__") {
                         packed = true;
+                    } else if self.is_kw("aligned") || self.is_kw("__aligned__") {
+                        let mut a = 8;
+                        if self.peek_at(1).is_punct("(") {
+                            let save = self.pos;
+                            self.pos += 2;
+                            a = self.const_expr()? as u32;
+                            self.pos = save;
+                        }
+                        self.aligned = self.aligned.max(a);
                     } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
                         self.noreturn_seen = true;
                     }
@@ -302,6 +335,18 @@ impl<'a> Parser<'a> {
                     base = Some(self.enum_spec()?);
                     continue;
                 }
+                "typeof" | "__typeof__" | "__typeof" | "typeof_unqual" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let t = if self.is_typename() {
+                        self.type_name()?
+                    } else {
+                        self.expr()?.ty
+                    };
+                    self.expect(")")?;
+                    base = Some(if &*id == "typeof_unqual" { self.prog.unqual(t) } else { t });
+                    continue;
+                }
                 _ => {
                     let plain = base.is_none()
                         && other.is_none()
@@ -324,7 +369,7 @@ impl<'a> Parser<'a> {
                 "_Bool" => BOOL,
                 "float" => FLOAT,
                 "double" => DOUBLE,
-                _ => self.prog.ptr_to(VOID),
+                _ => self.va_list_type(),
             }
         } else if n_char > 0 {
             if signed { SCHAR } else { UCHAR }
@@ -346,6 +391,13 @@ impl<'a> Parser<'a> {
     }
 
     fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
+        let outer_aligned = std::mem::take(&mut self.aligned);
+        let r = self.record_spec1(is_union);
+        self.aligned = outer_aligned;
+        r
+    }
+
+    fn record_spec1(&mut self, is_union: bool) -> Res<TypeId> {
         let mut packed = self.attrs()?;
         let name = if self.tok().ident().is_some() && !self.is_kw("__attribute__") {
             Some(self.ident()?)
@@ -387,18 +439,21 @@ impl<'a> Parser<'a> {
         };
         let mut fields: Vec<Field> = Vec::new();
         // (name, type, bit-field width)
-        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>)> = Vec::new();
+        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32)> = Vec::new();
+        let mut rec_aligned = std::mem::take(&mut self.aligned);
         while !self.eat("}") {
             if self.is_kw("_Static_assert") {
                 self.static_assert()?;
                 continue;
             }
+            self.aligned = 0;
             let (base, _) = self.declspec()?;
             if self.eat(";") {
                 // anonymous struct/union member
-                raw.push((None, base, None));
+                raw.push((None, base, None, self.aligned));
                 continue;
             }
+            let base_aligned = self.aligned;
             loop {
                 let d = if self.is(":") {
                     None
@@ -425,18 +480,21 @@ impl<'a> Parser<'a> {
                 };
                 self.attrs()?;
                 if width.is_some() || name.is_some() {
-                    raw.push((name, fty, width));
+                    raw.push((name, fty, width, self.aligned));
                 }
+                self.aligned = base_aligned;
                 if !self.eat(",") {
                     break;
                 }
             }
             self.expect(";")?;
         }
+        self.aligned = 0;
         packed |= self.attrs()?;
+        rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
-        let (mut bits, mut size, mut align) = (0u64, 0u32, 1u32);
-        for (name, fty, width) in raw {
+        let (mut bits, mut size, mut align) = (0u64, 0u32, rec_aligned.max(1));
+        for (name, fty, width, faligned) in raw {
             if let Some(w) = width {
                 let unit = self.prog.size_of(fty).unwrap_or(4) as u64 * 8;
                 let start = if is_union { 0 } else { bits };
@@ -474,7 +532,7 @@ impl<'a> Parser<'a> {
                 None if matches!(self.prog.ty(fty), Type::Array(_, None)) => 0, // flexible array member
                 None => return err(self.loc(), "field has incomplete type"),
             };
-            let falign = if packed { 1 } else { self.prog.align_of(fty) };
+            let falign = if packed { 1 } else { self.prog.align_of(fty) }.max(faligned);
             let off = if is_union { 0 } else { size.next_multiple_of(falign) };
             align = align.max(falign);
             size = if is_union { size.max(fsize) } else { off + fsize };
@@ -505,6 +563,23 @@ impl<'a> Parser<'a> {
         r.size = size.next_multiple_of(align);
         r.complete = true;
         Ok(ty)
+    }
+
+    /// `__builtin_va_list`: per the AAPCS a structure holding one pointer.
+    fn va_list_type(&mut self) -> TypeId {
+        if let Some(i) = self.prog.records.iter().position(|r| r.name.as_deref() == Some(VA_LIST)) {
+            return self.prog.intern(Type::Record(i as u32));
+        }
+        let field = Field { name: "__ap".into(), ty: self.prog.ptr_to(VOID), offset: 0, bits: None };
+        self.prog.records.push(Record {
+            name: Some(VA_LIST.into()),
+            is_union: false,
+            fields: vec![field],
+            size: 4,
+            align: 4,
+            complete: true,
+        });
+        self.prog.intern(Type::Record(self.prog.records.len() as u32 - 1))
     }
 
     fn enum_spec(&mut self) -> Res<TypeId> {
@@ -654,6 +729,17 @@ impl<'a> Parser<'a> {
                 proto = false;
             } else if self.is_kw("void") && self.peek_at(1).is_punct(")") {
                 self.pos += 2;
+            } else if self.tok().ident().is_some() && !self.is_typename() && !self.is_kw("__attribute__") {
+                // Old-style identifier list; the types follow the declarator (int by default).
+                proto = false;
+                loop {
+                    names.push(Some(self.ident()?));
+                    params.push(INT);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
             } else {
                 loop {
                     if self.eat("...") {
@@ -692,7 +778,14 @@ impl<'a> Parser<'a> {
             let n = if self.is("]") {
                 None
             } else {
-                Some(self.const_expr()? as u32)
+                let at = self.loc();
+                match self.const_expr() {
+                    Ok(n) => Some(n as u32),
+                    Err(_) if !self.cur_fn_name.is_empty() || self.scopes.len() > 1 => {
+                        return err(at, "variable-length arrays are not modelled");
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             self.expect("]")?;
             let elem = self.type_suffix(ty)?;
@@ -733,14 +826,79 @@ impl<'a> Parser<'a> {
             };
             if spec.typedef {
                 self.declare(name, Sym::Typedef(d.ty));
-            } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
+            } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
+                self.knr_types.clear();
+                if !ft.proto && !ft.params.is_empty() && self.is_typename() {
+                    // Old-style definition: the parameter declarations follow the declarator.
+                    while !self.is("{") {
+                        let (pbase, _) = self.declspec()?;
+                        loop {
+                            let pd = self.declarator(pbase)?;
+                            let Some(pname) = pd.name else {
+                                return err(pd.loc, "parameter name expected");
+                            };
+                            let pty = match self.prog.ty(pd.ty).clone() {
+                                Type::Array(el, _) => self.prog.ptr_to(el),
+                                Type::Func(_) => self.prog.ptr_to(pd.ty),
+                                Type::Float { .. } => return err(pd.loc, "floating-point parameter in an old-style definition"),
+                                _ => pd.ty,
+                            };
+                            let Some(i) = d.params.iter().position(|n| n.as_ref() == Some(&pname)) else {
+                                return err(pd.loc, format!("{pname} is not a parameter"));
+                            };
+                            self.knr_types.insert(pname, pty);
+                            // The caller passes the promoted value; the function converts it.
+                            let passed = if self.prog.is_scalar(pty) && self.prog.size_of(pty).unwrap_or(4) < 4 { INT } else { pty };
+                            let mut nft = (*ft).clone();
+                            nft.params[i] = passed;
+                            ft = Rc::new(nft);
+                            if !self.eat(",") {
+                                break;
+                            }
+                        }
+                        self.expect(";")?;
+                    }
+                }
                 let id = self.declare_func(&name, ft.clone(), &spec, d.loc);
                 self.attrs()?;
                 if self.noreturn_seen {
                     self.prog.noreturn.insert(name.clone());
                 }
                 if self.is("{") {
-                    self.func_body(id, &ft, &d)?;
+                    let start = self.pos;
+                    let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
+                    if let Err(e) = self.func_body(id, &ft, &d) {
+                        // Something in the body is beyond the front end.  Keep the rest of the
+                        // file: skip the body and remember why this function cannot be verified.
+                        if self.prog.funcs[id as usize].body.is_some() {
+                            return Err(e);
+                        }
+                        self.scopes.truncate(nscopes);
+                        self.tags.truncate(ntags);
+                        self.pos = start;
+                        let mut depth = 0usize;
+                        loop {
+                            if self.is("{") {
+                                depth += 1;
+                            } else if self.is("}") {
+                                depth -= 1;
+                            } else if matches!(self.tok().tok, Tok::Eof) {
+                                return Err(e);
+                            }
+                            self.pos += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        let f = &mut self.prog.funcs[id as usize];
+                        f.ty = ft.clone();
+                        f.nparams = ft.params.len();
+                        f.locals = ft.params.iter().map(|&ty| Local { name: "".into(), ty }).collect();
+                        f.loc = d.loc;
+                        f.body = Some(Body::default());
+                        let file = self.prog.files.get(e.loc.file as usize).cloned().unwrap_or_default();
+                        self.prog.funcs[id as usize].unsupported = Some(format!("{} ({file}:{})", e.msg, e.loc.line));
+                    }
                     return Ok(());
                 }
             } else {
@@ -782,6 +940,8 @@ impl<'a> Parser<'a> {
                     locals: Vec::new(),
                     body: None,
                     loc,
+                    unsupported: None,
+                    variadic_def: false,
                 });
                 id
             }
@@ -811,6 +971,7 @@ impl<'a> Parser<'a> {
                     ty: d.ty,
                     is_static: spec.is_static,
                     is_local_static: false,
+                    owner: None,
                     is_const: d.is_const,
                     is_volatile: spec.is_volatile,
                     defined: false,
@@ -1109,15 +1270,14 @@ impl<'a> Parser<'a> {
         if self.prog.funcs[id as usize].body.is_some() {
             return err(d.loc, format!("redefinition of {}", self.prog.funcs[id as usize].name));
         }
-        if ft.variadic {
-            return err(d.loc, "defining variadic functions is not supported yet");
-        }
+        self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
         self.cur_ret = ft.ret;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
         for (i, &pty) in ft.params.iter().enumerate() {
             let name: Rc<str> = d.params.get(i).cloned().flatten().unwrap_or_else(|| "".into());
+            let pty = self.knr_types.get(&name).copied().unwrap_or(pty);
             self.locals.push(Local {
                 name: name.clone(),
                 ty: pty,
@@ -1205,6 +1365,7 @@ impl<'a> Parser<'a> {
                     ty: d.ty,
                     is_static: true,
                     is_local_static: true,
+                    owner: Some(self.cur_fn_name.clone()),
                     is_const: d.is_const,
                     is_volatile: spec.is_volatile,
                     defined: true,
@@ -1410,11 +1571,14 @@ impl<'a> Parser<'a> {
                 }
                 "goto" => {
                     self.pos += 1;
+                    if self.is("*") {
+                        return err(loc, "computed goto is not modelled");
+                    }
                     let l = self.ident()?;
                     self.expect(";")?;
                     return mk(SK::Goto(l));
                 }
-                "asm" | "__asm" => return err(loc, "inline assembly is not supported"),
+                "asm" | "__asm" | "__asm__" => return err(loc, "inline assembly is not modelled"),
                 _ => {}
             }
         }
@@ -1628,7 +1792,29 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         self.pos += 1;
         let c = self.rval(c);
-        let a = self.expr()?;
+        let (c, a) = if self.is(":") {
+            // GNU `a ?: b`: the first operand is evaluated once and is also the result.
+            if self.fold(&c).is_some() {
+                (c.clone(), c)
+            } else if self.scopes.len() > 1 && self.prog.is_scalar(c.ty) {
+                let var = self.locals.len() as u32;
+                let ty = c.ty;
+                self.locals.push(Local { name: "".into(), ty });
+                let cloc = c.loc;
+                let lv = Expr { kind: EK::Compound { var, zero: false, items: vec![(0, c)] }, ty, loc: cloc };
+                let pty = self.prog.ptr_to(ty);
+                let init = Expr { kind: EK::Addr(Box::new(lv)), ty: pty, loc: cloc };
+                let local = Expr { kind: EK::Local(var), ty, loc: cloc };
+                let load = Expr { kind: EK::Load(Box::new(local)), ty, loc: cloc };
+                let first = Expr { kind: EK::Comma(Box::new(init), Box::new(load.clone())), ty, loc: cloc };
+                (first, load)
+            } else {
+                return err(loc, "conditional with omitted operand is not modelled here");
+            }
+        } else {
+            let a = self.expr()?;
+            (c, a)
+        };
         self.expect(":")?;
         let b = self.cond()?;
         let (a, b) = (self.rval(a), self.rval(b));
@@ -1836,6 +2022,9 @@ impl<'a> Parser<'a> {
         let bx = Box::new;
         if let Tok::Punct(p) = self.tok().tok {
             match p {
+                "&&" if self.peek_at(1).ident().is_some() => {
+                    return err(loc, "computed goto (address of a label) is not modelled");
+                }
                 "+" | "-" | "~" => {
                     self.pos += 1;
                     let e = self.cast()?;
@@ -2065,7 +2254,41 @@ impl<'a> Parser<'a> {
             Tok::Punct("(") => {
                 self.pos += 1;
                 if self.is("{") {
-                    return err(loc, "statement expressions are not supported");
+                    // GNU statement expression.  Declarations and expression statements
+                    // become a comma chain; control flow inside one is not modelled.
+                    self.pos += 1;
+                    self.enter();
+                    let mut stmts = Vec::new();
+                    while !self.eat("}") {
+                        if matches!(self.tok().tok, Tok::Eof) {
+                            return err(loc, "unexpected end of file in statement expression");
+                        }
+                        self.block_item(&mut stmts)?;
+                    }
+                    self.leave();
+                    self.expect(")")?;
+                    let mut acc: Option<Expr> = None;
+                    for st in stmts {
+                        let e = match st.kind {
+                            SK::Expr(e) => e,
+                            SK::Empty => continue,
+                            SK::Init { var, zero, items } => {
+                                let ty = self.locals[var as usize].ty;
+                                let lv = Expr { kind: EK::Compound { var, zero, items }, ty, loc: st.loc };
+                                let pty = self.prog.ptr_to(ty);
+                                Expr { kind: EK::Addr(Box::new(lv)), ty: pty, loc: st.loc }
+                            }
+                            _ => return err(st.loc, "control flow inside a statement expression is not modelled"),
+                        };
+                        acc = Some(match acc {
+                            None => e,
+                            Some(a) => {
+                                let (ty, loc) = (e.ty, e.loc);
+                                Expr { kind: EK::Comma(Box::new(a), Box::new(e)), ty, loc }
+                            }
+                        });
+                    }
+                    return Ok(acc.unwrap_or_else(|| self.konst(0, VOID, loc)));
                 }
                 let e = self.expr()?;
                 self.expect(")")?;
@@ -2125,6 +2348,27 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(self.konst(*c as u64, INT, loc))
             }
+            Tok::WStr(_, unit) => {
+                let unit = *unit;
+                let mut s = Vec::new();
+                while let Tok::WStr(b, u) = &self.tok().tok {
+                    if *u != unit {
+                        return err(loc, "concatenation of different kinds of wide string");
+                    }
+                    s.extend_from_slice(b);
+                    self.pos += 1;
+                }
+                s.resize(s.len() + unit as usize, 0);
+                let n = s.len() as u32 / unit as u32;
+                let id = self.prog.strings.len() as u32;
+                self.prog.strings.push(s.into());
+                let ty = self.prog.intern(Type::Array(if unit == 2 { USHORT } else { UINT }, Some(n)));
+                Ok(Expr {
+                    kind: EK::Str(id),
+                    ty,
+                    loc,
+                })
+            }
             Tok::Str(_) => {
                 let mut s = self.string_literal();
                 s.push(0);
@@ -2176,6 +2420,86 @@ impl<'a> Parser<'a> {
                         self.assign()?;
                         self.expect(")")?;
                         return Ok(self.rval(e));
+                    }
+                    "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_arg" | "__builtin_va_copy" => {
+                        self.expect("(")?;
+                        let ap = self.assign()?;
+                        if !Self::is_lvalue(&ap) || self.prog.unqual(ap.ty) != self.va_list_type() {
+                            return err(loc, "va_list object expected");
+                        }
+                        let e = match &**name {
+                            "__builtin_va_start" => {
+                                if self.eat(",") {
+                                    self.assign()?;
+                                }
+                                Expr { kind: EK::VaStart(Box::new(ap)), ty: VOID, loc }
+                            }
+                            "__builtin_va_end" => self.konst(0, VOID, loc),
+                            "__builtin_va_copy" => {
+                                self.expect(",")?;
+                                let src = self.assign()?;
+                                let src = self.rval(src);
+                                let ty = ap.ty;
+                                Expr { kind: EK::Assign(Box::new(ap), Box::new(src)), ty, loc }
+                            }
+                            _ => {
+                                self.expect(",")?;
+                                let ty = self.type_name()?;
+                                if !self.prog.is_scalar(ty) {
+                                    return err(loc, "va_arg of a non-scalar type");
+                                }
+                                Expr { kind: EK::VaArg(Box::new(ap)), ty, loc }
+                            }
+                        };
+                        self.expect(")")?;
+                        return Ok(e);
+                    }
+                    "__builtin_types_compatible_p" => {
+                        self.expect("(")?;
+                        let a = self.type_name()?;
+                        self.expect(",")?;
+                        let b = self.type_name()?;
+                        self.expect(")")?;
+                        let same = self.prog.unqual(a) == self.prog.unqual(b);
+                        return Ok(self.konst(same as u64, INT, loc));
+                    }
+                    "__builtin_choose_expr" => {
+                        self.expect("(")?;
+                        let c = self.const_expr()?;
+                        self.expect(",")?;
+                        let a = self.assign()?;
+                        self.expect(",")?;
+                        let b = self.assign()?;
+                        self.expect(")")?;
+                        return Ok(if c != 0 { a } else { b });
+                    }
+                    "__builtin_alloca" | "alloca" if self.lookup(name).is_none() => {
+                        return err(loc, "alloca is not modelled");
+                    }
+                    "_Generic" => {
+                        self.expect("(")?;
+                        let ctrl = self.assign()?;
+                        let ctrl = self.rval(ctrl);
+                        let cty = self.prog.unqual(ctrl.ty);
+                        let (mut chosen, mut fallback) = (None, None);
+                        while self.eat(",") {
+                            if self.eat_kw("default") {
+                                self.expect(":")?;
+                                fallback = Some(self.assign()?);
+                            } else {
+                                let t = self.type_name()?;
+                                self.expect(":")?;
+                                let e = self.assign()?;
+                                if self.prog.unqual(t) == cty && chosen.is_none() {
+                                    chosen = Some(e);
+                                }
+                            }
+                        }
+                        self.expect(")")?;
+                        return match chosen.or(fallback) {
+                            Some(e) => Ok(e),
+                            None => err(loc, "_Generic: no association matches the controlling type"),
+                        };
                     }
                     "__builtin_constant_p" => {
                         self.expect("(")?;

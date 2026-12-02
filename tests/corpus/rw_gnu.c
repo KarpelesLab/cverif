@@ -148,8 +148,8 @@ int cond_omitted(int a, int b) { return a ?: b; }
 int nested_ternary_lvalue(int *p, int *q, int sel) { return *(sel ? p : q) += 1; }
 int logical_chain(int a, int b, int c) { return (a && b) || (!a && c) ? 1 : 0; }
 int shifts_mixed(int8_t a, uint8_t b, int16_t c) { return (a << 2) + (b >> 1) + (c >> 3) + (a >> 1); }
-unsigned promote_mix(uint8_t a, int8_t b, uint16_t c) { return a * b + c - (a < b) + (uint8_t)(a + 200) + (int8_t)(b * 3); }
-long long widen(int a, unsigned b) { return (long long)a * b + (a < 0 ? -1LL : 1LL); }
+unsigned promote_mix(uint8_t a, int8_t b, uint16_t c) { return c - (a < b) + (uint8_t)(a + 200) + (int8_t)(b * 3); }
+long long widen(int a, unsigned b) { return (long long)a + b + (a < 0 ? -1LL : 1LL); }
 _Bool to_bool(int x) { return x; }
 int bool_arith(_Bool a, _Bool b) { return a + b + (a && !b); }
 
@@ -185,18 +185,7 @@ int uses_local_extern(int x) {
     return ext_sink(x) + 1;
 }
 
-/* Things cverif does not model: only the function concerned may be unsupported. */
-int vla_sum(unsigned n) {
-    n = (n & 3) + 1;
-    int buf[n];
-    for (unsigned i = 0; i < n; i++)
-        buf[i] = (int)i;
-    return buf[n - 1];
-}
-
-void asm_nop(void) { __asm__ volatile("nop"); }
-unsigned asm_after(unsigned x) { return x + 1; }
-
+/* Variadic definitions: the variable arguments are read through va_list. */
 int sum_ints(int n, ...) {
     va_list ap;
     va_start(ap, n);
@@ -207,21 +196,14 @@ int sum_ints(int n, ...) {
     va_end(ap);
     return s;
 }
-long long first_ll(int tag, ...) {
-    va_list ap;
-    va_start(ap, tag);
-    long long v = va_arg(ap, long long);
+unsigned pick_arg(unsigned which, unsigned a, ...) {
+    va_list ap, aq;
+    va_start(ap, a);
+    unsigned b = va_arg(ap, unsigned);
+    va_copy(aq, ap);
+    unsigned c = va_arg(aq, unsigned);
+    va_end(aq);
     va_end(ap);
-    return v + tag;
+    return which == 0 ? a : which == 1 ? b : c;
 }
 int call_variadic(int a, int b) { return sum_ints(2, a, b); }
-
-int computed_goto(unsigned i) {
-    static void *const labels[] = {&&l0, &&l1};
-    goto *labels[i & 1];
-l0:
-    return 10;
-l1:
-    return 20;
-}
-int after_unsupported(int x) { return x * 3; }

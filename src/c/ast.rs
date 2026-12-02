@@ -82,6 +82,8 @@ pub struct Global {
     pub is_static: bool,
     /// Function-local static: the binary symbol is `name.N`.
     pub is_local_static: bool,
+    /// For a function-local static, the function it belongs to (Clang's symbol is `function.name`).
+    pub owner: Option<Rc<str>>,
     pub is_const: bool,
     pub is_volatile: bool,
     /// Has a definition (initializer or tentative definition) rather than only `extern`.
@@ -107,6 +109,11 @@ pub struct Func {
     pub locals: Vec<Local>,
     pub body: Option<Body>,
     pub loc: Loc,
+    /// The body uses something the front end cannot model ("line N: reason"); the function
+    /// has an empty stand-in body and must be reported as unsupported, as must its callers.
+    pub unsupported: Option<String>,
+    /// Number of fixed parameters is `nparams`; this one also takes variable arguments.
+    pub variadic_def: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +191,10 @@ pub enum EK {
     Prev,
     /// Callee is a pointer-to-function rvalue.
     Call(Box<Expr>, Vec<Expr>),
+    /// `va_start(ap, last)`: the operand is the `va_list` lvalue.
+    VaStart(Box<Expr>),
+    /// `va_arg(ap, type)`: the operand is the `va_list` lvalue, the expression type is `type`.
+    VaArg(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
