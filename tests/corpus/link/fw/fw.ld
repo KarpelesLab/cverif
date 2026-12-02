@@ -6,14 +6,18 @@ MEMORY
     RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 8K
 }
 ENTRY(Reset_Handler)
+/* Entry points that nothing in the image calls: keep them through --gc-sections. */
+EXTERN(str_ready str_tail str_full str_pick str_entry str_value str_banner str_say ring_pushed)
 SECTIONS
 {
     .vectors : { KEEP(*(.vectors)) } > FLASH
     .text : { *(.text*) } > FLASH
-    .rodata : { *(.rodata*) . = ALIGN(4); } > FLASH
+    /* g_banner goes first: its bytes then precede the identical string literal. */
+    .rodata : { *(.rodata.g_banner) *(.rodata*) . = ALIGN(4); } > FLASH
     _sidata = LOADADDR(.data);
     .data : { _sdata = .; *(.data*) . = ALIGN(4); _edata = .; } > RAM AT > FLASH
     .bss (NOLOAD) : { _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; } > RAM
     _estack = ORIGIN(RAM) + LENGTH(RAM);
-    /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.note*) }
+    .ARM.attributes 0 : { *(.ARM.attributes) }
+    /DISCARD/ : { *(.ARM.exidx*) *(.note*) }
 }

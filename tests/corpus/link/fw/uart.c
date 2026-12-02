@@ -23,6 +23,8 @@ void uart_puts(const char *s) {
 }
 
 int uart_report(int v) {
+    static unsigned calls;
+    calls++;
     counter += clamp(v);
     uart_putc((char)('0' + counter % 10));
     return counter;

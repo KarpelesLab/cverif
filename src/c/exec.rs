@@ -24,6 +24,8 @@ pub struct CEnv<'a> {
     pub targets: Vec<(u32, u32)>,
     /// Source functions that several symbols of the image could be: (function, candidate addresses).
     pub ambiguous: Vec<(u32, Vec<u32>)>,
+    /// Initialised pointers to string literals that do not point to the literal's bytes.
+    pub data_notes: Vec<String>,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -294,17 +296,6 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 impl<'a> CEnv<'a> {
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
-        let str_addr: Vec<Option<u32>> = prog
-            .strings
-            .iter()
-            .map(|s| {
-                image
-                    .segments
-                    .iter()
-                    .filter(|seg| !seg.writable)
-                    .find_map(|seg| find_bytes(&seg.data, s).map(|o| seg.addr + o as u32))
-            })
-            .collect();
         let binding = bind_symbols(prog, image);
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
@@ -336,6 +327,57 @@ impl<'a> CEnv<'a> {
         let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
         targets.sort_unstable();
         let global_addr = binding.globals;
+        // Where each string literal lives.  A literal an initialised object points to is where
+        // the binary's copy of that object points, provided the source's bytes are there.  Any
+        // other literal is looked up by content, outside the named objects (an object may hold
+        // the same bytes without being the literal); the comparison of pointer values later
+        // accepts any read-only copy of the same bytes, so the choice among copies is immaterial.
+        let mut str_addr: Vec<Option<u32>> = vec![None; prog.strings.len()];
+        let mut data_notes: Vec<String> = Vec::new();
+        for (i, g) in prog.globals.iter().enumerate() {
+            let (Some(addr), Some(init), true) = (global_addr[i], &g.init, g.defined) else {
+                continue;
+            };
+            for (off, target, add) in &init.relocs {
+                let SymRef::Str(sid) = target else { continue };
+                let lit = &prog.strings[*sid as usize];
+                let Some(ptr) = image.read(addr.wrapping_add(*off), 4) else {
+                    continue;
+                };
+                let at = u32::from_le_bytes([ptr[0], ptr[1], ptr[2], ptr[3]]).wrapping_sub(*add as u32);
+                if image.read_const(at, lit.len() as u32) == Some(&lit[..]) {
+                    str_addr[*sid as usize] = Some(at);
+                } else {
+                    data_notes.push(format!(
+                        "{}: the pointer at offset {off} does not point to the string literal \"{}\"",
+                        g.name,
+                        lit.escape_ascii().to_string().trim_end_matches("\\x00")
+                    ));
+                }
+            }
+        }
+        let in_object = |a: u32| {
+            image
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymKind::Object && s.size > 0 && a >= s.addr && a - s.addr < s.size)
+        };
+        for (i, lit) in prog.strings.iter().enumerate() {
+            if str_addr[i].is_some() || lit.is_empty() {
+                continue;
+            }
+            str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
+                let mut from = 0;
+                while let Some(o) = find_bytes(&seg.data[from..], lit) {
+                    let a = seg.addr + (from + o) as u32;
+                    if !in_object(a) {
+                        return Some(a);
+                    }
+                    from += o + 1;
+                }
+                None
+            });
+        }
         let mut env = CEnv {
             prog,
             global_addr,
@@ -346,6 +388,7 @@ impl<'a> CEnv<'a> {
             ext_funcs,
             targets,
             ambiguous: binding.ambiguous,
+            data_notes,
         };
         for (i, s) in prog.strings.iter().enumerate() {
             if let Some(a) = env.str_addr[i] {

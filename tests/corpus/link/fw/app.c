@@ -41,7 +41,9 @@ int main(void) {
     uart_puts(app_version());
     for (;;) {
         int b = ring_pop(&g_rx);
-        if (b >= 0)
-            uart_report(app_step(b) + crc8_byte(0, (uint8_t)b));
+        if (b >= 0) {
+            uart_puts(app_name((unsigned)b & 3));
+            uart_report(app_scale(app_step(b)) + crc8_byte(0, (uint8_t)b));
+        }
     }
 }

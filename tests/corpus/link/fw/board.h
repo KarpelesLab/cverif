@@ -40,6 +40,16 @@ const char *app_version(void);
 int app_scale(int v);
 int main(void);
 
+extern const char g_banner[];
+const char *str_ready(void);
+const char *str_tail(void);
+const char *str_full(void);
+int str_pick(unsigned i);
+const char *str_entry(unsigned i);
+int str_value(unsigned i);
+char str_banner(unsigned i);
+void str_say(void);
+
 void Reset_Handler(void);
 void Default_Handler(void);
 void SysTick_Handler(void);

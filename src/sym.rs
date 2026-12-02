@@ -109,6 +109,11 @@ impl Ctx {
     }
 
     /// A symbol identified by name: the same name gives the same symbol on every path.
+    /// Names of the named symbols created so far.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.named.keys().map(|k| k.as_str())
+    }
+
     pub fn named_sym(&mut self, name: &str, w: u8) -> T {
         if let Some(&t) = self.named.get(name) {
             debug_assert_eq!(self.tm.width(t), w);

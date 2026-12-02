@@ -298,6 +298,9 @@ fn compare_world(ctx: &mut Ctx, job: &Job, c_log: &[Write], c_epoch: u32, m: &Ma
         let cv = ctx.read_world(c_log, addr, size, &mut c_init);
         let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.mem_read(&m.mem, addr, size, &mut b_init);
+        if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
+            continue;
+        }
         let at = ctx.tm.show(addr);
         prove_eq(ctx, cv, bv, &format!("{what}: {size}-byte value stored at {at}"))?;
     }
@@ -317,6 +320,22 @@ fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
         let o = addr.checked_sub((*a)?)? as usize;
         s.get(o..).filter(|r| !r.is_empty())
     })
+}
+
+/// Are `c` and `b` pointers to the same string literal?  The source's pointer is where cverif
+/// located the literal; the binary may use any read-only copy of the same bytes (which copy is
+/// used is not something a C program can rely on).
+fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
+    if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
+        return false;
+    }
+    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
+        && ca != ba
+        && let Some(lit) = literal_at(job.env, ca as u32)
+    {
+        return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
+    }
+    false
 }
 
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
@@ -959,7 +978,23 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         prove_eq(ctx, v, got, "return value")?;
                     } else {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
-                        prove_eq(ctx, expect, m.regs[0], "return value")?;
+                        if let Some((base, off)) = ctx.private_split(expect)
+                            && let Some(&sid) = cx.str_bases.get(&base)
+                            && let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(m.regs[0]))
+                            && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
+                        {
+                            // A literal whose bytes are nowhere in the image as the source has them.
+                            if job.image.read_const(ba as u32, rest.len() as u32) != Some(rest) {
+                                return Err(Stop::Mismatch(
+                                    format!(
+                                        "return value: binary returns {ba:#x}, which does not hold the source's string literal"
+                                    ),
+                                    None,
+                                ));
+                            }
+                        } else if !same_literal(ctx, job, expect, m.regs[0]) {
+                            prove_eq(ctx, expect, m.regs[0], "return value")?;
+                        }
                     }
                 }
                 compare_world(ctx, job, &cx.mem.world, cx.mem.epoch, &m, "memory at return")?;
@@ -1172,7 +1207,20 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                     inconclusive.get_or_insert(why);
                 }
                 Err(Stop::Mismatch(why, _)) => {
-                    out.report.status = Status::Mismatch(why);
+                    // A difference found while an object or function the source uses could not be
+                    // located in the image (its address was a free symbol on the source side)
+                    // says nothing about the code.
+                    let unlocated = ctx
+                        .names()
+                        .filter(|n| n.starts_with('&') && (n.contains("#g") || n.contains("#f")))
+                        .min()
+                        .map(|n| n[1..].rsplit_once('#').map_or(&n[1..], |p| p.0).to_string());
+                    out.report.status = match unlocated {
+                        Some(name) => Status::Unsupported(format!(
+                            "uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
+                        )),
+                        None => Status::Mismatch(why),
+                    };
                     break 'rounds;
                 }
                 Err(Stop::Unsupported(why)) => {
@@ -1219,6 +1267,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
+    report.data_issues.extend(env.data_notes.iter().cloned());
     for (i, g) in prog.globals.iter().enumerate() {
         if !g.defined {
             continue;

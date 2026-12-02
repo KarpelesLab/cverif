@@ -5,13 +5,11 @@ struct ring g_rx;
 unsigned ring_count(const struct ring *r) { return (uint8_t)(r->head - r->tail) & 15u; }
 
 int ring_push(struct ring *r, uint8_t b) {
-    static unsigned pushed;
     uint8_t next = (r->head + 1) & 15;
     if (next == r->tail)
         return -1;
     r->buf[r->head] = b;
     r->head = next;
-    pushed++;
     return 0;
 }
 
