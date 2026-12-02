@@ -53,6 +53,10 @@ OPTIONS:
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
+    --no-modular           Follow every callee on both sides instead of comparing calls to
+                           functions that are verified on their own as calls
+    --typed-memory         Assume memory is never reused with another type (what clang's
+                           type-based aliasing relies on for two stores)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -263,6 +267,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--only" => a.opts.only.push(it.next().ok_or("--only needs a function name")?),
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
+            "--no-modular" => a.opts.modular = false,
+            "--typed-memory" => a.opts.typed_memory = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--timeout" => {
                 a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))

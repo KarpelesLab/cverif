@@ -429,6 +429,60 @@ impl Program {
         self.is_arith(t) || self.is_ptr(t)
     }
 
+    /// May records `a` and `b` be one structure type?  Each translation unit reads the
+    /// headers afresh and so has records of its own for the types it shares with the others:
+    /// the same tag (or none) and the same layout, or a declaration left incomplete.
+    pub fn records_may_match(&self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let (ra, rb) = (&self.records[a as usize], &self.records[b as usize]);
+        if ra.name != rb.name || ra.is_union != rb.is_union {
+            return false;
+        }
+        !ra.complete
+            || !rb.complete
+            || (ra.size == rb.size
+                && ra.fields.len() == rb.fields.len()
+                && ra.fields.iter().zip(&rb.fields).all(|(x, y)| x.name == y.name && x.offset == y.offset))
+    }
+
+    /// May `a` and `b` be compatible types?  False only for types that certainly are not:
+    /// used to rule a function out as the target of a call through a pointer, which is
+    /// sound only when the call would be undefined.  Integer types of one size, pointers
+    /// to `void` and to anything, unprototyped functions and incomplete types all count as
+    /// possibly compatible.
+    pub fn may_be_compatible(&self, a: TypeId, b: TypeId, depth: u32) -> bool {
+        let (a, b) = (self.unqual(a), self.unqual(b));
+        if a == b || depth > 8 {
+            return true;
+        }
+        match (self.ty(a), self.ty(b)) {
+            (Type::Void, Type::Void) => true,
+            (Type::Bool | Type::Int { .. }, Type::Bool | Type::Int { .. }) => self.size_of(a) == self.size_of(b),
+            (Type::Float { size: x }, Type::Float { size: y }) => x == y,
+            (Type::Ptr(x), Type::Ptr(y)) => {
+                let void = |t: TypeId| matches!(self.ty(self.unqual(t)), Type::Void);
+                void(*x) || void(*y) || self.may_be_compatible(*x, *y, depth + 1)
+            }
+            (Type::Array(x, n), Type::Array(y, m)) => {
+                (n.is_none() || m.is_none() || n == m) && self.may_be_compatible(*x, *y, depth + 1)
+            }
+            (Type::Func(x), Type::Func(y)) => self.funcs_may_be_compatible(x, y, depth + 1),
+            (Type::Record(x), Type::Record(y)) => self.records_may_match(*x, *y),
+            _ => false,
+        }
+    }
+
+    pub fn funcs_may_be_compatible(&self, a: &FuncType, b: &FuncType, depth: u32) -> bool {
+        self.may_be_compatible(a.ret, b.ret, depth)
+            && (!a.proto
+                || !b.proto
+                || (a.variadic == b.variadic
+                    && a.params.len() == b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(&x, &y)| self.may_be_compatible(x, y, depth))))
+    }
+
     pub fn is_signed(&self, t: TypeId) -> bool {
         matches!(self.ty(t), Type::Int { signed: true, .. })
     }

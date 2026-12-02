@@ -42,6 +42,10 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
+    /// Assume that memory is only ever accessed with one type (no storage is reused for
+    /// another type by storing to it): what compilers that do not implement the C rule
+    /// for allocated storage rely on when they reorder two stores of different types.
+    pub typed_memory: bool,
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -60,6 +64,7 @@ impl Default for Options {
             dump: 0,
             deadline: None,
             modular: true,
+            typed_memory: false,
             check_solver: false,
             mmio: DEFAULT_MMIO.to_vec(),
         }
@@ -2227,6 +2232,7 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     if opts.modular {
         env.callable = callable(prog, image, &env);
     }
+    env.typed_memory = opts.typed_memory;
     let env = env;
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();

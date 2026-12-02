@@ -41,6 +41,8 @@ pub struct CEnv<'a> {
     pub callable: Vec<bool>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
+    /// Memory keeps the type it is first accessed with (see `verify::Options`).
+    pub typed_memory: bool,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -526,6 +528,7 @@ impl<'a> CEnv<'a> {
             data_notes,
             callable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
+            typed_memory: false,
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
@@ -921,7 +924,7 @@ fn record_of(p: &Program, t: TypeId) -> Option<u32> {
 
 /// Does record `a` contain an object of record type `b` (or is it `b`)?
 fn record_contains_record(p: &Program, a: u32, b: u32, depth: u32) -> bool {
-    a == b
+    p.records_may_match(a, b)
         || depth < 16
             && p.records[a as usize]
                 .fields
@@ -1264,6 +1267,31 @@ impl<'a> CExec<'a> {
                     }
                     continue;
                 }
+            }
+            // On request: no two accesses of incompatible types touch the same memory.
+            if self.env.typed_memory && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // The same rule the other way round: this store against an earlier load.  The
+            // stored-to object was already accessed with this store's type before that
+            // load, with no store in between that could have given it another type; had the
+            // load read it with its incompatible type, that would have been undefined.
+            if x.store
+                && !y.store
+                && !types_may_alias(p, &x, y)
+                && earlier[..i].iter().rev().take_while(|z| !z.store).any(|z| {
+                    z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
+                })
+            {
+                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
             }
             // restrict: one access through the pointer, one not, at least one of them a store.
             if x.store || y.store {
@@ -1727,7 +1755,26 @@ impl<'a> CExec<'a> {
                 let iv = self.eval(ctx, idx)?;
                 let iv = ctx.tm.resize(iv, 32, true);
                 let scaled = ctx.tm.scale(iv, *es as u64);
-                Ok((ctx.tm.add(pv, scaled), bounds))
+                let sum = ctx.tm.add(pv, scaled);
+                // An object does not wrap around the end of the address space and pointer
+                // arithmetic stays within one: adding a count that cannot be negative
+                // does not give a lower address.
+                let p = self.prog();
+                let mut count = &**idx;
+                while let EK::Cast(x) = &count.kind
+                    && p.size_of(x.ty) == Some(4)
+                    && p.size_of(count.ty) == Some(4)
+                {
+                    count = x;
+                }
+                let counted = matches!(p.ty(p.unqual(count.ty)), Type::Int { signed: false, size: 4 });
+                if counted && ctx.region(pv).is_none() && ctx.tm.as_const(iv).is_none() {
+                    let ok = ctx.tm.ule(pv, sum);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                }
+                Ok((sum, bounds))
             }
             EK::Cast(x) if self.prog().is_ptr(x.ty) && self.prog().is_ptr(e.ty) => {
                 // A cast to another pointer type keeps the object but not the element type; keep the bounds.
@@ -2217,7 +2264,7 @@ impl<'a> CExec<'a> {
                     let mut known = None;
                     for (id, _) in env.callable.iter().enumerate().filter(|&(id, &c)| c && !self.opaque[id]) {
                         let Some(addr) = env.func_addr[id] else { continue };
-                        if ft.is_none_or(|ft| !Self::compatible(ft, &p.funcs[id].ty)) {
+                        if ft.is_none_or(|ft| !p.funcs_may_be_compatible(ft, &p.funcs[id].ty, 0)) {
                             continue;
                         }
                         let k = ctx.tm.konst(32, (addr | 1) as u64);
@@ -2542,7 +2589,7 @@ impl<'a> CExec<'a> {
         for &(addr, id) in &self.env.targets {
             let k = ctx.tm.konst(32, (addr | 1) as u64);
             let c = ctx.tm.eq(v, k);
-            if ft.is_some_and(|ft| !Self::compatible(ft, &self.prog().funcs[id as usize].ty)) {
+            if ft.is_some_and(|ft| !self.prog().funcs_may_be_compatible(ft, &self.prog().funcs[id as usize].ty, 0)) {
                 // Calling a function through a pointer to an incompatible type is undefined.
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
@@ -2553,9 +2600,6 @@ impl<'a> CExec<'a> {
         Ok(None)
     }
 
-    fn compatible(a: &FuncType, b: &FuncType) -> bool {
-        a.ret == b.ret && (!a.proto || !b.proto || (a.params == b.params && a.variadic == b.variadic))
-    }
 
     /// A call through a pointer to unknown code: an observable event whose target (compared
     /// with the address the binary branches to) is the pointer value itself.
