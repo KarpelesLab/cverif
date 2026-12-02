@@ -1888,6 +1888,8 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
 struct SegInit {
     pc: [u32; 2],
     regs: [[T; 16]; 2],
+    /// Floating-point registers (s0-s31): as the relation says, never the entry values by default.
+    fregs: [[T; 32]; 2],
     mem: [crate::sym::Mem; 2],
     tag: String,
     /// Number of the first call of the segment (names and memory snapshots stay distinct).
@@ -1919,6 +1921,7 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
             None => Machine::new(ctx, job.entry[side], job.regs[side]),
             Some(init) => {
                 let mut m = Machine::new(ctx, init.pc[side], init.regs[side]);
+                m.fregs = init.fregs[side];
                 m.mem = init.mem[side].clone();
                 m.sp0 = job.regs[side][13];
                 m.havoc_flags(ctx, &format!("{}.{side}", init.tag));

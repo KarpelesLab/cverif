@@ -408,9 +408,9 @@ function.  With the source all of them are `DIFFERENT`.
 
 Loops are proved by induction as in the normal mode, with the old code in the place of the
 source: a loop head of each image is paired, and a relation between the two machine states
-(registers and frame slots of the old code that keep their value or move with another,
-registers and slots of the new code that hold a location of the old code or a linear function
-of it, facts about the counters) is proved to hold on entry and to be preserved; one round of
+(core and floating-point registers and frame slots of the old code that keep their value or
+move with another, registers and slots of the new code that hold a location of the old code
+or a linear function of it, facts about the counters) is proved to hold on entry and to be preserved; one round of
 one loop may be several of the other (rolled against unrolled), and a remainder loop is
 followed to the return.  Loops that write memory are only proved when the two images start
 with the same data, and a difference in a register that may be dead seen only from such a

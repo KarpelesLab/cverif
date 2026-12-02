@@ -1836,6 +1836,11 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
         }
     };
     let mut m = Machine::new(ctx, entry, regs);
+    // Nothing is passed in the floating-point registers (the arguments are integers): they
+    // hold unknown values, not those the function itself was entered with.
+    for (i, f) in m.fregs.iter_mut().enumerate() {
+        *f = ctx.event_sym(&format!("clobmm{k}.s{i}"), 32);
+    }
     m.sp0 = regs[13];
     let not_a_value = || cut_error("the binary's code for the function does more than compute a value");
     match m.run(ctx, image, lr, &classify)? {

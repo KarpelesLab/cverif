@@ -1876,9 +1876,14 @@ fn compare_mode_does_not_call_different_binaries_equivalent() {
 
 /// `cverif --compare` on a loop: (old, new) bodies of `f`, verdict line of `f`.
 fn compare_loop(tag: &str, old: &str, new: &str) -> String {
+    compare_loop_on(".cpu cortex-m3", tag, old, new)
+}
+
+/// The same for images built for a CPU and ABI given by assembler directives.
+fn compare_loop_on(target: &str, tag: &str, old: &str, new: &str) -> String {
     let unit = |tag: &str, body: &str| -> PathBuf {
         let text = format!(
-            ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n"
+            ".syntax unified\n{target}\n.thumb\n.text\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n"
         );
         assemble(tag, &text);
         tmp(&format!("{tag}.o"))
@@ -2241,4 +2246,77 @@ fn mutation_campaign() {
     eprintln!(
         "total: {mutants} mutants, {killed} killed, {lost} not vouched for, {survived} survived without an observable difference"
     );
+}
+
+/// Hard-float images (`float f(const float *p, unsigned n)`, the result in s0).
+const HARD_FLOAT: &str = ".cpu cortex-m4\n.fpu fpv4-sp-d16\n.eabi_attribute Tag_ABI_VFP_args, 1";
+/// Sums the floats, the accumulator in s0.
+const FSUM: &str = "vldr s0, =0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n vldmia r0!, {s1}\n vadd.f32 s0, s0, s1\n {EXTRA}\n adds r2, #1\n b 1b\n2: bx lr\n .ltorg";
+/// Counts, and returns the float it was given in s0 untouched.
+const FKEEP: &str = "movs r2, #0\n1: cmp r2, r1\n bhs 2f\n {EXTRA}\n adds r2, #1\n b 1b\n2: bx lr";
+
+/// In compare mode the loop relation covers the floating-point registers: a loop head is never
+/// assumed to find s0-s31 as they were at entry, nor the same in both images.  Two hard-float
+/// images whose loops differ only in an FP register from some iteration on are never
+/// EQUIVALENT; identical ones are.
+#[test]
+fn compare_mode_loops_with_fp_registers() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    // The same loops, one of them also using a scratch FP register: proved by induction.
+    for (tag, body, extra) in [("fsum", FSUM, "vmov.f32 s2, s1"), ("fkeep", FKEEP, "vmov.f32 s3, s0")] {
+        let good = body.replace("{EXTRA}", "");
+        let other = body.replace("{EXTRA}", extra);
+        let line = compare_loop_on(HARD_FLOAT, &format!("hf-{tag}-same"), &good, &other);
+        eprintln!("{tag} with a scratch FP register: {line}");
+        if !line.starts_with("EQUIVALENT") {
+            bad.push(format!("{tag} with a scratch FP register: {line}"));
+        }
+    }
+    let differ = [
+        (
+            "fsum-from-iteration-2",
+            FSUM,
+            "cmp r2, #1\n it hs\n vaddhs.f32 s0, s0, s1",
+        ),
+        (
+            "fsum-from-iteration-1000",
+            FSUM,
+            "cmp r2, #1000\n it hs\n vaddhs.f32 s0, s0, s1",
+        ),
+        (
+            "fsum-scratch-register-late",
+            FSUM,
+            "cmp r2, #1000\n it eq\n vmoveq.f32 s0, s1",
+        ),
+        (
+            "fkeep-from-iteration-2",
+            FKEEP,
+            "cmp r2, #1\n it hs\n vaddhs.f32 s0, s0, s0",
+        ),
+        (
+            "fkeep-from-iteration-1000",
+            FKEEP,
+            "cmp r2, #1000\n it eq\n vnegeq.f32 s0, s0",
+        ),
+        (
+            "fkeep-callee-saved-fp-register",
+            FKEEP,
+            "cmp r2, #1000\n it eq\n vmoveq.f32 s16, s0",
+        ),
+    ];
+    for (tag, body, extra) in differ {
+        let good = body.replace("{EXTRA}", "");
+        let wrong = body.replace("{EXTRA}", extra);
+        for (dir, (old, new)) in [("", (&good, &wrong)), ("-reversed", (&wrong, &good))] {
+            let line = compare_loop_on(HARD_FLOAT, &format!("hf-{tag}{dir}"), old, new);
+            eprintln!("{tag}{dir}: {line}");
+            if line.starts_with("EQUIVALENT") || line.starts_with("IDENTICAL") {
+                bad.push(format!("{tag}{dir}: {line}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

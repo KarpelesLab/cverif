@@ -2804,7 +2804,12 @@ impl<'a> CExec<'a> {
                 let v = ctx.tm.resize(v, p.bits(pt), p.is_signed(a.ty));
                 regs.push(ctx.tm.resize(v, 32, p.is_signed(pt)));
             }
-            if args.len() != f.ty.params.len() || regs.len() > 4 || !p.is_scalar(ret_ty) || p.bits(ret_ty) > 32 {
+            if args.len() != f.ty.params.len()
+                || regs.len() > 4
+                || !p.is_scalar(ret_ty)
+                || p.is_float(ret_ty)
+                || p.bits(ret_ty) > 32
+            {
                 return self.unsupported("call of a function computed by the binary", e);
             }
             let r0 = model(ctx, &regs)?;

@@ -27,6 +27,9 @@ use crate::thumb::exec::MachSnap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     Reg(u8),
+    /// A floating-point register (s0-s31): the step must not take them to keep their values
+    /// at entry unless the relation says so.
+    FReg(u8),
     /// A frame slot: offset from the stack pointer at entry, size.
     Slot(i64, u8),
 }
@@ -91,9 +94,10 @@ pub(super) struct Recorded {
     pub visits: [HashMap<u32, u32>; 2],
 }
 
-fn read(ctx: &mut Ctx, job: &Job, side: usize, regs: &[T; 16], mem: &Mem, place: Place) -> T {
+fn read(ctx: &mut Ctx, job: &Job, side: usize, (regs, fregs): (&[T; 16], &[T; 32]), mem: &Mem, place: Place) -> T {
     match place {
         Place::Reg(r) => regs[r as usize],
+        Place::FReg(r) => fregs[r as usize],
         Place::Slot(off, size) => {
             let a = ctx.tm.add_const(job.regs[0][13], off as u64);
             let data = job.sp.data(side).clone();
@@ -198,10 +202,22 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, vals: &[Vec<T>; 2]) -> T {
 
 /// Facts that hold at both arrivals of the explored path (`env`, a model of it), on one side:
 /// see `verify::loops::guess_vfacts`.
-fn guess_vfacts(ctx: &mut Ctx, job: &Job, side: usize, v1: &[T], v2: &[T], env: &Env, out: &mut Vec<VFact>) {
+#[allow(clippy::too_many_arguments)]
+fn guess_vfacts(
+    ctx: &mut Ctx,
+    job: &Job,
+    side: usize,
+    locs: &[Loc],
+    v1: &[T],
+    v2: &[T],
+    env: &Env,
+    out: &mut Vec<VFact>,
+) {
     let start = out.len();
-    // Registers that keep the caller's value and stack addresses say nothing about the loop.
+    // Registers that keep the caller's value and stack addresses say nothing about the loop;
+    // floating-point values are not counters.
     let idx: Vec<usize> = (0..v1.len())
+        .filter(|&i| !matches!(locs[i].place, Place::FReg(_)))
         .filter(|&i| ctx.tm.width(v1[i]) == 32 && ctx.tm.width(v2[i]) == 32)
         .filter(|&i| {
             !job.regs[side][4..15].contains(&v1[i])
@@ -381,8 +397,10 @@ fn build_cut(
     let mut locs: [Vec<Loc>; 2] = Default::default();
     for side in 0..2 {
         locs[side] = (0..15)
-            .map(|r| Loc {
-                place: Place::Reg(r),
+            .map(Place::Reg)
+            .chain((0..32).map(Place::FReg))
+            .map(|place| Loc {
+                place,
                 cands: Vec::new(),
                 active: 0,
             })
@@ -394,7 +412,7 @@ fn build_cut(
     }
     let vals = |ctx: &mut Ctx, side: usize, s: &MachSnap, locs: &[Loc]| -> Vec<T> {
         locs.iter()
-            .map(|l| read(ctx, job, side, &s.regs, &s.mem, l.place))
+            .map(|l| read(ctx, job, side, (&s.regs, &s.fregs), &s.mem, l.place))
             .collect()
     };
     let a1 = vals(ctx, 0, first[0], &locs[0]);
@@ -464,8 +482,8 @@ fn build_cut(
     }
     let mut vfacts = Vec::new();
     if let Some(env) = env {
-        guess_vfacts(ctx, job, 0, &a1, &a2, env, &mut vfacts);
-        guess_vfacts(ctx, job, 1, &b1, &b2, env, &mut vfacts);
+        guess_vfacts(ctx, job, 0, &locs[0], &a1, &a2, env, &mut vfacts);
+        guess_vfacts(ctx, job, 1, &locs[1], &b1, &b2, env, &mut vfacts);
     }
     let same_log = |x: &[crate::sym::Write], y: &[crate::sym::Write]| {
         x.len() == y.len()
@@ -513,7 +531,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, p: &Pair) -> R<()> {
         let m = &p.m[side];
         vals[side] = cut.locs[side]
             .iter()
-            .map(|l| read(ctx, job, side, &m.regs, &m.mem, l.place))
+            .map(|l| read(ctx, job, side, (&m.regs, &m.fregs), &m.mem, l.place))
             .collect();
     }
     for side in 0..2 {
@@ -577,6 +595,8 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut, id: usize, facts: &mut Facts
     let tag = format!("bhv{id}");
     let mut vals: [Vec<T>; 2] = Default::default();
     let mut regs = [[ctx.tm.konst(32, 0); 16]; 2];
+    // Every floating-point register is a location of the relation: each gets its value from it.
+    let mut fregs = [[ctx.tm.konst(32, 0); 32]; 2];
     let mut mem: [Mem; 2] = Default::default();
     let fresh = 0x4000_0000 + ((id as u32) << 16);
     for side in 0..2 {
@@ -595,7 +615,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut, id: usize, facts: &mut Facts
             for i in 0..n {
                 let l = &cut.locs[side][i];
                 let w = match l.place {
-                    Place::Reg(_) => 32,
+                    Place::Reg(_) | Place::FReg(_) => 32,
                     Place::Slot(_, s) => s * 8,
                 };
                 let cand = l.cands.get(l.active);
@@ -643,6 +663,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut, id: usize, facts: &mut Facts
             vals[side].push(v);
             match l.place {
                 Place::Reg(r) => regs[side][r as usize] = v,
+                Place::FReg(r) => fregs[side][r as usize] = v,
                 Place::Slot(off, size) => {
                     let a = ctx.tm.add_const(job.regs[0][13], off as u64);
                     ctx.mem_write(&mut mem[side], a, size, v);
@@ -655,6 +676,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut, id: usize, facts: &mut Facts
     SegInit {
         pc: cut.pc,
         regs,
+        fregs,
         mem,
         tag,
         first_call: 100_000 * (id + 1),
@@ -678,7 +700,16 @@ fn attempt(ctx: &mut Ctx, job: &Job, facts: &mut Facts, pre: &[T], cut: &mut Cut
                     for side in 0..2 {
                         vals[side] = cut.locs[side]
                             .iter()
-                            .map(|l| read(ctx, job, side, &init.regs[side], &init.mem[side], l.place))
+                            .map(|l| {
+                                read(
+                                    ctx,
+                                    job,
+                                    side,
+                                    (&init.regs[side], &init.fregs[side]),
+                                    &init.mem[side],
+                                    l.place,
+                                )
+                            })
                             .collect();
                     }
                     cut.vfacts.iter().map(|&f| vfact_cond(ctx, f, &vals)).collect()
@@ -832,6 +863,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, facts: &mut Facts, pre: &[T]) -> O
                 Ok(_)
                     if (scratch.ret0_diff.is_some() && facts.ret0_diff.is_none())
                         || (scratch.ret1_diff && !facts.ret1_diff)
+                        || (scratch.fret0_diff.is_some() && facts.fret0_diff.is_none())
+                        || (scratch.fret_hi_diff && !facts.fret_hi_diff)
+                        || (scratch.fcall_diff.is_some() && facts.fcall_diff.is_none())
                         || (scratch.slot_diff.is_some() && facts.slot_diff.is_none())
                         || scratch.needs.len() > facts.needs.len()
                         || scratch
