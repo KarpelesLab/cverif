@@ -415,7 +415,7 @@ fn same_log(a: &[Write], b: &[Write]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(x, y)| x.addr == y.addr && x.size == y.size && x.val == y.val)
+            .all(|(x, y)| x.addr == y.addr && x.size == y.size && x.val == y.val && x.guard == y.guard)
 }
 
 /// A candidate pairing of a source cut block with a machine address.
@@ -915,8 +915,10 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             job,
             &end.cx.mem.world,
             end.cx.mem.epoch,
+            &end.cx.mem.exposed,
             &end.m,
             "memory at a loop head",
+            &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
         )?;
     }
     Ok(())

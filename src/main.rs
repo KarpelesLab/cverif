@@ -27,6 +27,9 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
+    --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
+                           source does (may be repeated; replaces the default 40000000-5fffffff
+                           and e0000000-ffffffff)
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
@@ -83,6 +86,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         s.and_then(|v| v.parse().ok())
             .ok_or_else(|| format!("{what} needs a number"))
     };
+    let mut mmio_given = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -117,6 +121,20 @@ fn parse_args() -> Result<Option<Args>, String> {
                     u32::from_str_radix(v.trim_start_matches("0x"), 16)
                         .map_err(|_| "--static-base needs a hex address")?,
                 );
+            }
+            "--mmio" => {
+                let v = it.next().ok_or("--mmio needs a range")?;
+                let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+                let range = v
+                    .split_once('-')
+                    .and_then(|(lo, hi)| Some((hex(lo)?, hex(hi)?)))
+                    .filter(|(lo, hi)| lo <= hi)
+                    .ok_or("--mmio needs a range of hex addresses: START-END")?;
+                if !mmio_given {
+                    a.opts.mmio.clear();
+                    mmio_given = true;
+                }
+                a.opts.mmio.push(range);
             }
             "--base" => {
                 let v = it.next().ok_or("--base needs an address")?;
