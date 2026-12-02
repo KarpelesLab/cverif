@@ -352,6 +352,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
         }
     };
     let mut m = Machine::new(ctx, job.entry, job.regs);
+    m.targets = job.env.targets.iter().map(|t| t.0).collect();
     for &(off, v) in &job.stack_args {
         let a = ctx.tm.add_const(job.regs[13], off as u64);
         ctx.mem_write(&mut m.mem, a, 4, v);
@@ -377,6 +378,15 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         format!("binary calls {name} where the source calls {}", ev.name),
                         None,
                     ));
+                }
+                if let Some(got) = m.indirect.take() {
+                    let want = cx
+                        .indirect
+                        .iter()
+                        .find(|t| t.0 == k)
+                        .expect("indirect event has a target")
+                        .1;
+                    prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
                 }
                 match_call(ctx, job, &mut m, ev, k)?;
                 m.mem.world.clear();

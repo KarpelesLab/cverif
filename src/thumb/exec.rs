@@ -51,7 +51,13 @@ pub struct Machine {
     pc: u32,
     /// Jump to perform when execution resumes (return of a tail-called external function).
     resume_jump: Option<T>,
+    /// Entry points (even addresses, ascending) a computed branch may reach as a known function.
+    pub targets: Vec<u32>,
+    /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
+    pub indirect: Option<T>,
 }
+
+pub use crate::c::exec::INDIRECT;
 
 /// Initial-value function for binary-side memory: constant bytes from read-only image segments when
 /// the address is constant (or pinned to one value by the path condition), otherwise a symbolic load.
@@ -116,6 +122,8 @@ impl Machine {
             itstate: 0,
             pc: entry & !1,
             resume_jump: None,
+            targets: Vec::new(),
+            indirect: None,
         }
     }
 
@@ -913,6 +921,24 @@ impl Machine {
         v
     }
 
+    /// The address a non-constant branch target designates: the value the path condition pins
+    /// it to, or one of the known function entry points (splitting the path per candidate, in
+    /// the same order as the C executor).  None when it is none of them.
+    fn resolve_target(&mut self, ctx: &mut Ctx, target: T) -> R<Option<u64>> {
+        if let Some(v) = ctx.unique_value(target) {
+            return Ok(Some(v));
+        }
+        for i in 0..self.targets.len() {
+            let v = (self.targets[i] | 1) as u64;
+            let k = ctx.tm.konst(32, v);
+            let c = ctx.tm.eq(target, k);
+            if ctx.branch(c)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
     /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
     fn jump(
         &mut self,
@@ -925,12 +951,28 @@ impl Machine {
         if target == lr0 {
             return Ok(Some(Exit::Return));
         }
-        let Some(v) = ctx.tm.as_const(target) else {
-            return Err(Stop::Unsupported(format!(
-                "indirect jump to {} at {:#x}",
-                ctx.tm.show(target),
-                self.pc
-            )));
+        let v = match ctx.tm.as_const(target) {
+            Some(v) => v,
+            None => {
+                let ret = ctx.tm.eq(target, lr0);
+                if ctx.implied(ret) {
+                    return Ok(Some(Exit::Return));
+                }
+                match self.resolve_target(ctx, target)? {
+                    Some(v) => v,
+                    None => {
+                        // A pointer to unknown code: the call is an observable event.
+                        self.indirect = Some(target);
+                        match ret_to {
+                            Some(next) => self.pc = next,
+                            None => self.resume_jump = Some(self.regs[14]),
+                        }
+                        return Ok(Some(Exit::Call {
+                            name: INDIRECT.to_string(),
+                        }));
+                    }
+                }
+            }
         };
         let addr = v as u32 & !1;
         match classify(addr) {

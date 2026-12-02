@@ -17,6 +17,11 @@ pub struct CEnv<'a> {
     /// Read-only data as the *source* defines it: (address, bytes).
     pub rom: Vec<(u32, Vec<u8>)>,
     pub addr_to_func: HashMap<u32, u32>,
+    /// Functions without a body, by the (odd) address the binary uses for them.
+    pub ext_funcs: HashMap<u32, u32>,
+    /// Functions defined in the source and present in the binary, by address: the possible
+    /// targets of a call through a pointer that is not pinned to one value.
+    pub targets: Vec<(u32, u32)>,
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -41,17 +46,33 @@ impl<'a> CEnv<'a> {
             .collect();
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
+        let mut ext_funcs = HashMap::new();
         for (i, f) in prog.funcs.iter().enumerate() {
             let a = if f.body.is_some() {
                 image.func(&f.name).map(|s| s.addr)
             } else {
-                None
+                // Defined elsewhere: a function of a linked image, or an undefined symbol of an object file.
+                let a = image.func(&f.name).map(|s| s.addr).or_else(|| {
+                    let mut it = image.externals.iter().filter(|(_, n)| **n == *f.name);
+                    match (it.next(), it.next()) {
+                        (Some((a, _)), None) => Some(*a & !1),
+                        _ => None,
+                    }
+                });
+                if let Some(a) = a {
+                    ext_funcs.insert(a | 1, i as u32);
+                }
+                a
             };
-            if let Some(a) = a {
+            if let Some(a) = a
+                && f.body.is_some()
+            {
                 addr_to_func.insert(a, i as u32);
             }
             func_addr.push(a);
         }
+        let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
+        targets.sort_unstable();
         let global_addr: Vec<Option<u32>> = prog
             .globals
             .iter()
@@ -81,6 +102,8 @@ impl<'a> CEnv<'a> {
             str_addr,
             rom: Vec::new(),
             addr_to_func,
+            ext_funcs,
+            targets,
         };
         for (i, s) in prog.strings.iter().enumerate() {
             if let Some(a) = env.str_addr[i] {
@@ -200,7 +223,12 @@ pub struct CExec<'a> {
     prev: Vec<T>,
     activations: u32,
     strs_ready: HashSet<u32>,
+    /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
+    pub indirect: Vec<(usize, T)>,
 }
+
+/// Event name of a call through a pointer to unknown code.
+pub const INDIRECT: &str = "<indirect call>";
 
 const NORETURN: &[&str] = &[
     "abort",
@@ -223,6 +251,7 @@ impl<'a> CExec<'a> {
             prev: Vec::new(),
             activations: 0,
             strs_ready: HashSet::new(),
+            indirect: Vec::new(),
         }
     }
 
@@ -636,12 +665,20 @@ impl<'a> CExec<'a> {
             }
             _ => {
                 let v = self.eval(ctx, callee)?;
-                let target = ctx
-                    .unique_value(v)
-                    .and_then(|a| self.env.addr_to_func.get(&(a as u32 & !1)).copied());
-                match target {
-                    Some(id) => id,
-                    None => return self.unsupported("call through a pointer that is not a known function", e),
+                let pinned = ctx.tm.as_const(v).is_some();
+                match self.resolve_callee(ctx, v)? {
+                    Some(id) => {
+                        // Calling a function through a pointer to an incompatible type is undefined.
+                        // (A constant pointer is taken at face value: casts of known functions are common.)
+                        if !pinned
+                            && let Some(Type::Func(ft)) = p.pointee(callee.ty).map(|t| p.ty(t))
+                            && !Self::compatible(ft, &p.funcs[id as usize].ty)
+                        {
+                            return Err(Stop::Undefined);
+                        }
+                        id
+                    }
+                    None => return self.indirect_call(ctx, e, callee, v, args),
                 }
             }
         };
@@ -724,6 +761,60 @@ impl<'a> CExec<'a> {
             return Err(Stop::Halt);
         }
         Ok(r.unwrap_or(void))
+    }
+
+    /// Which function does the pointer value `v` designate?  A value the path condition pins is
+    /// looked up directly; otherwise every function of the program that the binary contains is
+    /// tried in address order (the machine-code executor makes the same case split).  None when
+    /// the pointer is none of them: the callee is unknown code.
+    fn resolve_callee(&mut self, ctx: &mut Ctx, v: T) -> R<Option<u32>> {
+        if let Some(a) = ctx.unique_value(v) {
+            let a = a as u32;
+            return Ok(match self.env.addr_to_func.get(&(a & !1)) {
+                Some(&id) => Some(id),
+                None => self.env.ext_funcs.get(&(a | 1)).copied(),
+            });
+        }
+        for &(addr, id) in &self.env.targets {
+            let k = ctx.tm.konst(32, (addr | 1) as u64);
+            let c = ctx.tm.eq(v, k);
+            if ctx.branch(c)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn compatible(a: &FuncType, b: &FuncType) -> bool {
+        a.ret == b.ret && (!a.proto || !b.proto || (a.params == b.params && a.variadic == b.variadic))
+    }
+
+    /// A call through a pointer to unknown code: an observable event whose target (compared
+    /// with the address the binary branches to) is the pointer value itself.
+    fn indirect_call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, target: T, args: &[Expr]) -> R<T> {
+        let p = self.prog();
+        let ft = match p.pointee(callee.ty).map(|t| p.ty(t)) {
+            Some(Type::Func(ft)) => ft.clone(),
+            _ => return self.unsupported("call through a non-function pointer", e),
+        };
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            if !p.is_scalar(a.ty) || p.is_float(a.ty) {
+                return self.unsupported("non-integer argument", a);
+            }
+            vals.push((self.eval(ctx, a)?, p.is_signed(a.ty)));
+        }
+        if !p.is_scalar(ft.ret) && ft.ret != VOID || p.is_float(ft.ret) {
+            return self.unsupported("call returning a non-integer value", e);
+        }
+        let ret = if ft.ret == VOID {
+            None
+        } else {
+            Some((p.bits(ft.ret), p.is_signed(ft.ret)))
+        };
+        self.indirect.push((self.events.len(), target));
+        let r = self.event(ctx, INDIRECT, vals, ret, false);
+        Ok(r.unwrap_or_else(|| ctx.tm.konst(32, 0)))
     }
 
     fn event(

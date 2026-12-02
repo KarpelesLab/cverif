@@ -256,3 +256,61 @@ fn raw_binary_and_linked_elf() {
     );
     assert!(r.bin_coverage() > 0.9, "raw binary coverage {}", r.bin_coverage());
 }
+
+#[test]
+fn cfeatures() {
+    expect_equivalent("cfeatures.c", &[]);
+}
+
+/// Mutants of `file`: `(n, function)` — building with `-DMUTANT=n` must make exactly `function`
+/// fail (or, when `data` lists `n`, an initialised object differ).
+fn expect_mutants(file: &str, mutants: &[(u32, &str)], data: &[u32]) {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus(file);
+    for level in LEVELS {
+        for &(n, func) in mutants {
+            let obj = compile(&src, level, &[&format!("-DMUTANT={n}")]);
+            let r = check_obj(&obj, &src);
+            assert!(
+                r.has_mismatch(),
+                "{file} mutant {n} ({func}) at {level} was not detected\n{}",
+                describe(&r)
+            );
+            for f in &r.funcs {
+                if f.name == func {
+                    let as_data = data.contains(&n) && !r.data_issues.is_empty();
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)) || as_data,
+                        "{file} mutant {n} at {level}: {func} is {:?}\n{}",
+                        f.status,
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{file} mutant {n} at {level}: {} should be unaffected\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unmodified_cfeature_mutant_source_is_proved() {
+    expect_equivalent("mutants_c.c", &[]);
+}
+
+#[test]
+fn cfeature_mutants_are_rejected() {
+    expect_mutants(
+        "mutants_c.c",
+        &[(1, "mc_fp_table"), (2, "mc_fp_target"), (3, "mc_fp_args")],
+        &[1],
+    );
+}
