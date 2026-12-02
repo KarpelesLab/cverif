@@ -946,7 +946,7 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
         };
         let v = match l.cands.get(l.active) {
             Some(cand) => expected(ctx, cand, &cvals, size * 8)?,
-            None => ctx.named_sym(&format!("{tag}.c{i}"), size * 8),
+            None => ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8),
         };
         let a = ctx.tm.add_const(base, off as u64);
         ctx.mem_write(&mut c_mem, a, size, v);
@@ -957,7 +957,7 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
         let w = l.width();
         let v = match l.cands.get(l.active) {
             Some(cand) => expected(ctx, cand, &cvals, w)?,
-            None => ctx.named_sym(&format!("{tag}.m{i}"), w),
+            None => ctx.named_sym(&format!("{tag}.m{i}.{w}"), w),
         };
         match l.place {
             Place::Reg(r) => regs[r as usize] = v,

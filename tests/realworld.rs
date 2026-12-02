@@ -1,0 +1,278 @@
+//! A corpus written the way firmware is written (ring buffers, CRCs, memory-mapped drivers,
+//! state machines, formatting, fixed point, protocol headers, lists and pools, time keeping,
+//! and a file of GNU and C11 language corners), verified against GCC and Clang builds for
+//! the profiles small Cortex-M firmware is built with.
+//!
+//! Every function must be proved.  The exceptions are listed per module: `loops` may be
+//! proved up to the exploration bound only (their trip count depends on the input), and
+//! `gaps` are functions whose proof currently exceeds the work budget (wide multiplies,
+//! division by constants, long unrolled digit loops).  A gap may be bounded or inconclusive;
+//! nothing may ever be a mismatch or unsupported.  Shrink the `gaps` lists as the prover improves.
+//!
+//! The tests skip themselves when a compiler is not installed.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+struct Module {
+    file: &'static str,
+    loops: &'static [&'static str],
+    gaps: &'static [&'static str],
+}
+
+const MODULES: &[Module] = &[
+    Module {
+        file: "rw_ringbuf.c",
+        loops: &[],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_crc.c",
+        loops: &["crc32_buf", "xor_checksum"],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_driver.c",
+        loops: &["uart_putc"],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_fsm.c",
+        loops: &[],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_fmt.c",
+        loops: &[
+            "my_memcmp",
+            "my_memcpy",
+            "my_memset",
+            "my_strchr",
+            "my_strcmp",
+            "my_strnlen",
+        ],
+        gaps: &[
+            "copy16",
+            "fmt_centi",
+            "fmt_i32",
+            "fmt_u16_dec5",
+            "fmt_u32",
+            "sb_put_hex8",
+        ],
+    },
+    Module {
+        file: "rw_fixed.c",
+        loops: &[],
+        gaps: &[
+            "isqrt32",
+            "mul_div_u32",
+            "pid_update",
+            "pwm_compare",
+            "q15_mul",
+            "q16_lerp",
+            "q16_mul",
+            "scale_u16",
+            "sin_q15",
+        ],
+    },
+    Module {
+        file: "rw_cipher.c",
+        loops: &[],
+        gaps: &["sha256_rounds4"],
+    },
+    Module {
+        file: "rw_proto.c",
+        loops: &[],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_list.c",
+        loops: &[],
+        gaps: &[],
+    },
+    Module {
+        file: "rw_time.c",
+        loops: &[],
+        gaps: &["ms_to_ticks", "split_time_of_day"],
+    },
+    Module {
+        file: "rw_gnu.c",
+        loops: &[],
+        gaps: &[],
+    },
+];
+
+#[derive(Clone, Copy)]
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC_M3: Toolchain = Toolchain {
+    name: "gcc-m3",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
+const GCC_M0PLUS: Toolchain = Toolchain {
+    name: "gcc-m0plus",
+    cc: "arm-none-eabi-gcc",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+/// The production command line.
+const CLANG_M0PLUS_ROPI: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: "clang",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "--target=armv6m-none-eabi",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+const CLANG_M3_RWPI: Toolchain = Toolchain {
+    name: "clang-m3-rwpi",
+    cc: "clang",
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+};
+const CLANG_M35P_RWPI: Toolchain = Toolchain {
+    name: "clang-m35p-rwpi",
+    cc: "clang",
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mcpu=cortex-m35p+nodsp",
+        "-mthumb",
+        "-msoft-float",
+        "-frwpi",
+    ],
+};
+
+const ALL_LEVELS: &[&str] = &["-Oz", "-Os", "-O0", "-O1", "-O2", "-O3"];
+const MAIN_LEVELS: &[&str] = &["-Os", "-O2"];
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+fn try_compile(tc: Toolchain, src: &Path, level: &str) -> Result<PathBuf, String> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("realworld");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!(
+        "{}-{}{level}.o",
+        src.file_stem().unwrap().to_string_lossy(),
+        tc.name
+    ));
+    let out = Command::new(tc.cc)
+        .args(tc.flags)
+        .args(["-ffreestanding", "-w", "-c", level])
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(obj)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn check(obj: &Path, src: &Path) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let src = src.to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            // GCC and Clang disagree on the size of enumerated types; the binary says which.
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
+            let opts = Options {
+                work_limit: 30_000,
+                time_limit: Duration::from_secs(900),
+                ..Default::default()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn run(tc: Toolchain, levels: &[&str]) {
+    if try_compile(tc, &corpus("rw_ringbuf.c"), "-Os").is_err() {
+        eprintln!("skipping: {} cannot build for {}", tc.cc, tc.name);
+        return;
+    }
+    let mut bad = String::new();
+    for m in MODULES {
+        let src = corpus(m.file);
+        for level in levels {
+            let obj = try_compile(tc, &src, level).unwrap_or_else(|e| panic!("{} failed: {e}", tc.cc));
+            let r = check(&obj, &src);
+            assert!(!r.funcs.is_empty(), "{} {} {level}: nothing verified", m.file, tc.name);
+            for f in &r.funcs {
+                let name = f.name.as_str();
+                let ok = match &f.status {
+                    Status::Proved => true,
+                    Status::Bounded(_) => m.loops.contains(&name) || m.gaps.contains(&name),
+                    Status::Inconclusive(_) => m.gaps.contains(&name),
+                    _ => false,
+                };
+                if !ok {
+                    bad.push_str(&format!(
+                        "  {} {} {level}: {} {name}: {}\n",
+                        m.file,
+                        tc.name,
+                        f.status.label(),
+                        f.status.detail()
+                    ));
+                }
+            }
+            for d in &r.data_issues {
+                bad.push_str(&format!("  {} {} {level}: DATA {d}\n", m.file, tc.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results\n{bad}");
+}
+
+#[test]
+fn clang_m0plus_ropi_all_levels() {
+    run(CLANG_M0PLUS_ROPI, ALL_LEVELS);
+}
+
+#[test]
+fn gcc_m3_all_levels() {
+    run(GCC_M3, ALL_LEVELS);
+}
+
+#[test]
+fn gcc_m0plus() {
+    run(GCC_M0PLUS, MAIN_LEVELS);
+}
+
+#[test]
+fn clang_m3_rwpi() {
+    run(CLANG_M3_RWPI, MAIN_LEVELS);
+}
+
+#[test]
+fn clang_m35p_rwpi() {
+    run(CLANG_M35P_RWPI, MAIN_LEVELS);
+}

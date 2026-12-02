@@ -6,6 +6,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Printing that survives a closed pipe (`cverif ... | head`): the report is cut short, the
+/// exit status still tells the verdict.
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+
 const USAGE: &str = "\
 cverif - prove that compiled machine code matches its C source
 
@@ -27,6 +42,8 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
+    -fshort-enums          Enumerated types take the smallest type that fits
+    -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
                            source does (may be repeated; replaces the default 40000000-5fffffff
                            and e0000000-ffffffff)
@@ -40,6 +57,9 @@ OPTIONS:
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
     -j, --jobs <N>         Verify N functions in parallel (default: one per CPU)
     -v, --verbose          List unproved source lines and unmatched binary functions
+    --list-unsupported     Summarise why functions are unsupported, grouped by reason
+    -U <NAME>              Undefine a preprocessor macro
+    -include <FILE>        Process a file before each source file
     --explain-flags        Show the evidence behind every detected compiler flag
     -h, --help             Show this help
     -V, --version          Show the version
@@ -62,6 +82,7 @@ struct Args {
     opts: Options,
     verbose: bool,
     explain_flags: bool,
+    list_unsupported: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -81,6 +102,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         opts: Options::default(),
         verbose: false,
         explain_flags: false,
+        list_unsupported: false,
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -112,6 +134,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.loads.push((file.into(), addr));
             }
             "--explain-flags" => a.explain_flags = true,
+            "--list-unsupported" => a.list_unsupported = true,
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
             "--json" => a.json = Some(it.next().ok_or("--json needs a file name")?.into()),
@@ -158,7 +181,15 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let d = it.next().ok_or("-D needs a macro")?;
                 a.copts.defines.push(split_define(&d));
             }
+            "-fshort-enums" => a.copts.short_enums = Some(true),
+            "-fno-short-enums" => a.copts.short_enums = Some(false),
+            "-U" => a.copts.undefines.push(it.next().ok_or("-U needs a macro name")?),
+            "-include" => a
+                .copts
+                .forced_includes
+                .push(it.next().ok_or("-include needs a file")?.into()),
             s if s.starts_with("-I") => a.copts.include_dirs.push(s[2..].into()),
+            s if s.starts_with("-U") => a.copts.undefines.push(s[2..].into()),
             s if s.starts_with("-D") => a.copts.defines.push(split_define(&s[2..])),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ => pos.push(arg.into()),
@@ -198,9 +229,16 @@ fn run(a: Args) -> Result<ExitCode, String> {
     if files.is_empty() {
         return Err("no C source files found".into());
     }
-    let prog = cverif::c::parse_files(&files, &a.copts)?;
+    let mut copts = a.copts.clone();
+    if copts.short_enums.is_none() {
+        copts.short_enums = image.short_enums;
+    }
+    let prog = cverif::c::parse_files(&files, &copts)?;
     let report = verify(&prog, &image, &a.opts);
     print_report(&report, &image, a.verbose, a.explain_flags);
+    if a.list_unsupported {
+        list_unsupported(&report);
+    }
     let bin_name = a.binary.display().to_string();
     let write = |path: &Option<PathBuf>, data: Vec<u8>| -> Result<(), String> {
         match path {
@@ -216,6 +254,46 @@ fn run(a: Args) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Why functions could not be verified, most frequent reason first.  Source locations are
+/// dropped from the reason so that one construct used in many places is one line.
+fn list_unsupported(r: &Report) {
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for f in &r.funcs {
+        let Status::Unsupported(why) = &f.status else { continue };
+        let mut key = why.as_str();
+        // "reason (file:line)" -> "reason"
+        if key.ends_with(')')
+            && let Some(i) = key.rfind(" (")
+            && key[i..].contains(':')
+        {
+            key = &key[..i];
+        }
+        let key = match key.strip_prefix("calls ") {
+            Some(rest) => match rest.split_once(": ") {
+                Some((_, inner)) => format!("calls a function that is unsupported: {inner}"),
+                None => key.to_string(),
+            },
+            None => key.to_string(),
+        };
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(&f.name),
+            None => groups.push((key, vec![&f.name])),
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    println!();
+    println!(
+        "unsupported:     {} functions, {} distinct reasons",
+        groups.iter().map(|g| g.1.len()).sum::<usize>(),
+        groups.len()
+    );
+    for (why, names) in &groups {
+        let shown: Vec<&str> = names.iter().copied().take(4).collect();
+        let more = if names.len() > shown.len() { ", ..." } else { "" };
+        println!("  {:>4}  {why}  [{}{more}]", names.len(), shown.join(", "));
+    }
 }
 
 fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {

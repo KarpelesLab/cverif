@@ -135,7 +135,7 @@ fn describe(r: &Report) -> String {
 fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync) {
     let next = Mutex::new(0usize);
     let complaints = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(6);
     std::thread::scope(|s| {
         for _ in 0..workers {
             std::thread::Builder::new()
