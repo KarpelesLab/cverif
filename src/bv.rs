@@ -413,10 +413,18 @@ impl Prover {
                 let o = &self.loads[&mem][i];
                 (o.addr, o.addr_bits.clone(), o.val.clone())
             };
-            if tm.const_diff(addr, oaddr).is_some_and(|d| d != 0) {
-                continue;
+            // Addresses are numbers: terms of different widths are compared zero-extended.
+            let (mut x, mut y) = (addr_bits.clone(), obits);
+            if x.len() == y.len() {
+                if tm.const_diff(addr, oaddr).is_some_and(|d| d != 0) {
+                    continue;
+                }
+            } else {
+                let n = x.len().max(y.len());
+                x.resize(n, !self.tt);
+                y.resize(n, !self.tt);
             }
-            let same = self.eq(&addr_bits, &obits);
+            let same = self.eq(&x, &y);
             for k in 0..8 {
                 let d = self.xor(val[k], oval[k]);
                 self.sat.add_clause(&[!same, !d]);

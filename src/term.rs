@@ -955,7 +955,10 @@ impl Terms {
                 return self.extract(x, l0, w);
             }
             (Node::Load(m1, a1), Node::Load(m0, a0))
-                if m1 == m0 && w <= 64 && self.const_diff(a1, a0) == Some((wl / 8) as u64) =>
+                if m1 == m0
+                    && w <= 64
+                    && self.width(a1) == self.width(a0)
+                    && self.const_diff(a1, a0) == Some((wl / 8) as u64) =>
             {
                 return self.load(m0, a0, w / 8);
             }
@@ -1108,7 +1111,7 @@ impl Terms {
                 if x == smax {
                     return self.fals();
                 }
-                let k = self.konst(w, x + 1);
+                let k = self.konst(w, x.wrapping_add(1));
                 let r = self.slt(b, k);
                 return self.not(r);
             }

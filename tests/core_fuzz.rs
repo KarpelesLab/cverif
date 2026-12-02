@@ -5,7 +5,8 @@
 //! straightforward reference semantics written here, and once through the smart
 //! constructors.  The two must agree on every input; the prover must agree with both.
 //!
-//! Deterministic (fixed seeds).  `CVERIF_FUZZ_ITERS=<n>` multiplies the iteration counts.
+//! Deterministic (fixed seeds).  `CVERIF_FUZZ_ITERS=<n>` multiplies the iteration counts and
+//! `CVERIF_FUZZ_SEED=<n>` selects a different set of cases.
 
 use cverif::bv::{Prover, Verdict};
 use cverif::term::{Env, Node, T, Terms};
@@ -41,6 +42,12 @@ impl Rng {
     fn pick<X: Copy>(&mut self, xs: &[X]) -> X {
         xs[self.below(xs.len() as u64) as usize]
     }
+}
+
+/// `CVERIF_FUZZ_SEED=<n>` explores a different set of cases.
+fn seed(test: u64) -> u64 {
+    let k = std::env::var("CVERIF_FUZZ_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    test ^ mix(k).wrapping_mul((k != 0) as u64)
 }
 
 fn iters(default: u64) -> u64 {
@@ -650,7 +657,7 @@ fn envs(seed: u64, n: u64) -> Vec<REnv> {
 #[test]
 fn constructors_random_trees() {
     let cfg = Cfg { widths: vec![1, 3, 8, 16, 29, 32, 33, 64], sym_widths: vec![], loads: 2, div: true, maxw: 64 };
-    let mut r = Rng::new(1);
+    let mut r = Rng::new(seed(1));
     let mut tm = Terms::new();
     let mut sy = Syms::new();
     for i in 0..iters(30_000) {
@@ -669,7 +676,7 @@ fn constructors_random_trees() {
 #[test]
 fn constructors_small_widths_exhaustive() {
     // Every assignment of two w-bit symbols and one boolean.
-    let mut r = Rng::new(2);
+    let mut r = Rng::new(seed(2));
     for round in 0..iters(40) {
         let w = r.pick(&[2u8, 3, 4, 5]);
         let cfg = Cfg { widths: vec![1, w, w + 1, 2 * w], sym_widths: vec![1, w], loads: 0, div: true, maxw: 2 * w };
@@ -685,6 +692,74 @@ fn constructors_small_widths_exhaustive() {
             let e = generate(&mut r, tw, depth, &cfg);
             assert_sound(&e, &mut tm, &mut sy, &all, &format!("exhaustive w={w} round {round}"));
         }
+    }
+}
+
+/// Loads, their pieces and their reassembly: the rules that split and merge memory reads.
+#[test]
+fn constructors_memory_shapes() {
+    fn piece(r: &mut Rng) -> E {
+        let base = match r.below(4) {
+            0 => Const(32, 0xffff_fffc + r.below(6)),
+            1 => AddConst(bx(Sym(32, 1)), r.below(4)),
+            _ => AddConst(bx(Sym(32, 0)), r.below(8)),
+        };
+        let n = r.pick(&[1u8, 1, 2, 2, 4, 8]);
+        let l = Load(r.below(6).min(1) as u32 ^ 1, bx(base), n);
+        match r.below(4) {
+            0 => {
+                // A byte-aligned slice.
+                let lo = r.below(n as u64) as u8;
+                let len = 1 + r.below((n - lo) as u64) as u8;
+                Extract(bx(l), 8 * lo, 8 * len)
+            }
+            1 => {
+                let lo = r.below(n as u64 * 8) as u8;
+                let w = 1 + r.below((n * 8 - lo) as u64) as u8;
+                Extract(bx(l), lo, w)
+            }
+            _ => l,
+        }
+    }
+    fn glue(r: &mut Rng, d: u32) -> E {
+        if d == 0 {
+            return piece(r);
+        }
+        let (h, l) = (glue(r, d - 1), glue(r, d - 1));
+        if h.width() + l.width() > 64 {
+            return h;
+        }
+        let c = Concat(bx(h), bx(l));
+        let w = c.width();
+        match r.below(5) {
+            0 => {
+                let lo = r.below(w as u64) as u8;
+                let n = 1 + r.below((w - lo) as u64) as u8;
+                Extract(bx(c), lo, n)
+            }
+            1 if w < 64 => Ext(r.below(2) == 0, bx(c), 64),
+            _ => c,
+        }
+    }
+    let mut r = Rng::new(seed(10));
+    let mut tm = Terms::new();
+    let mut sy = Syms::new();
+    for i in 0..iters(20_000) {
+        if i % 300 == 0 {
+            tm = Terms::new();
+            sy = Syms::new();
+        }
+        let d = r.below(4) as u32;
+        let a = glue(&mut r, d);
+        let e = match r.below(3) {
+            0 => {
+                let b = glue(&mut r, d);
+                let w = a.width().min(b.width());
+                bin(r.pick(&[B::Eq, B::Ult, B::Sub, B::Xor]), Extract(bx(a), 0, w), Extract(bx(b), 0, w))
+            }
+            _ => a,
+        };
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 6), "memory shape");
     }
 }
 
@@ -749,7 +824,7 @@ fn contains_div(tm: &Terms, t: T, seen: &mut std::collections::HashSet<T>) -> bo
 /// The instruction sequences compilers emit for division by a constant — and near misses.
 #[test]
 fn division_by_multiplication_shapes() {
-    let mut r = Rng::new(3);
+    let mut r = Rng::new(seed(3));
     let mut recognised = 0u64;
     let mut exact = 0u64;
     for i in 0..iters(6_000) {
@@ -839,7 +914,7 @@ fn division_by_multiplication_shapes() {
 /// Arbitrary (multiplier, shift) pairs on 8-bit inputs, checked on every input.
 #[test]
 fn division_by_multiplication_arbitrary_constants() {
-    let mut r = Rng::new(4);
+    let mut r = Rng::new(seed(4));
     let all: Vec<REnv> = (0..256u64).map(|v| REnv { x0: Some(v), ..REnv::new(0) }).collect();
     let mut fired = 0;
     for _ in 0..iters(30_000) {
@@ -896,7 +971,7 @@ fn used_syms(e: &E, out: &mut Vec<(u8, u8)>) {
 /// With every input pinned, the solver must compute exactly the reference value.
 #[test]
 fn blaster_pinned_inputs() {
-    let mut r = Rng::new(5);
+    let mut r = Rng::new(seed(5));
     let mut tm = Terms::new();
     let mut sy = Syms::new();
     let mut p = Prover::new();
@@ -958,7 +1033,7 @@ fn blaster_pinned_inputs() {
 /// Validity of `assumptions => goal` on small widths must match exhaustive enumeration.
 #[test]
 fn blaster_exhaustive_validity() {
-    let mut r = Rng::new(6);
+    let mut r = Rng::new(seed(6));
     let (mut proved, mut refuted) = (0, 0);
     for round in 0..iters(60) {
         let w = r.pick(&[2u8, 3, 4]);
@@ -1063,7 +1138,7 @@ fn blaster_exhaustive_validity() {
 /// Wider terms with symbolic memory: refutations must be genuine, proofs must survive sampling.
 #[test]
 fn blaster_unpinned_models_and_sampling() {
-    let mut r = Rng::new(7);
+    let mut r = Rng::new(seed(7));
     let mut tm = Terms::new();
     let mut sy = Syms::new();
     let mut p = Prover::new();
@@ -1114,7 +1189,7 @@ fn blaster_unpinned_models_and_sampling() {
 /// Aliasing loads in a tiny address space, where sampling covers every aliasing pattern.
 #[test]
 fn blaster_load_aliasing() {
-    let mut r = Rng::new(8);
+    let mut r = Rng::new(seed(8));
     let mut tm = Terms::new();
     let mut sy = Syms::new();
     let mut p = Prover::new();
@@ -1184,7 +1259,7 @@ fn blaster_load_aliasing() {
 
 #[test]
 fn rom_contents_are_respected() {
-    let mut r = Rng::new(9);
+    let mut r = Rng::new(seed(9));
     const BASE: u32 = 0x0800_1000;
     for round in 0..iters(30) {
         let len = 4 + r.below(20) as usize;
