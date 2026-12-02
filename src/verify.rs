@@ -3472,6 +3472,20 @@ fn verify_attempt(
         out.cov.clear();
         out.bytes.clear();
     }
+    if let Status::Mismatch(why) = &out.report.status
+        && internal_direct_only(prog, fid)
+    {
+        // The difference may lie outside what the callers pass or use; they are verified with
+        // this code, and a difference that matters shows up there.
+        out.report.status = Status::Inconclusive(format!(
+            "{SPECIALISED} ({why}), but a static function called only directly may be \
+             specialised to its callers: verified through them"
+        ));
+        why_inconclusive = why_mismatch.take().map(|mut e| {
+            e.outcome = "inconclusive".into();
+            e
+        });
+    }
     ct_hooks::ct_verdict(&job, &mut out, by_induction);
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
@@ -3946,7 +3960,6 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         env.callable = events;
     }
     env.typed_memory = opts.typed_memory;
-    let env = env;
     let mut report = Report {
         no_snan: opts.no_snan,
         ..Default::default()
@@ -3961,7 +3974,53 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
         .map(|(fid, _)| fid as u32)
         .collect();
-    let outs = run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts));
+    // A static function called only directly may be specialised to its callers, so on its own
+    // a difference is only inconclusive (see `internal_direct_only`).  Its callers must then
+    // not compare calls to it as events: they follow its code and verify it in context, where
+    // a difference does count.  Such functions go first, until no more of them is set aside
+    // (a result that compared a call to a function set aside since is redone).
+    let specialised: HashSet<u32> = if opts.modular {
+        todo.iter()
+            .copied()
+            .filter(|&f| internal_direct_only(prog, f))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut done: HashMap<u32, FuncOutcome> = HashMap::new();
+    let mut again: Vec<u32> = todo.iter().copied().filter(|f| specialised.contains(f)).collect();
+    while !again.is_empty() {
+        for (&fid, o) in again.iter().zip(run_jobs(&again, opts.jobs, |fid| {
+            verify_function(prog, image, &env, fid, opts)
+        })) {
+            done.insert(fid, o);
+        }
+        let mut aside: HashSet<String> = HashSet::new();
+        for (&fid, o) in &done {
+            if env.callable[fid as usize]
+                && matches!(&o.report.status, Status::Inconclusive(why) if why.starts_with(SPECIALISED))
+            {
+                env.callable[fid as usize] = false;
+                aside.insert(prog.funcs[fid as usize].name.to_string());
+            }
+        }
+        again = (done.iter())
+            .filter(|(_, o)| o.report.modulo.iter().any(|m| aside.contains(&m.0)))
+            .map(|(&fid, _)| fid)
+            .collect();
+        again.sort_unstable();
+    }
+    let env = env;
+    let rest: Vec<u32> = todo.iter().copied().filter(|f| !specialised.contains(f)).collect();
+    for (&fid, o) in rest.iter().zip(run_jobs(&rest, opts.jobs, |fid| {
+        verify_function(prog, image, &env, fid, opts)
+    })) {
+        done.insert(fid, o);
+    }
+    let outs: Vec<FuncOutcome> = todo
+        .iter()
+        .map(|f| done.remove(f).expect("every function verified"))
+        .collect();
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
@@ -4201,4 +4260,80 @@ pub(crate) fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
         }
     }
     out
+}
+
+/// How the verdict of a function that differs on its own but may be specialised to its
+/// callers (see [`internal_direct_only`]) begins.
+const SPECIALISED: &str = "differs when called on its own";
+
+/// Is `fid` a function with internal linkage that the program only ever calls directly?  Its
+/// callers are then all in its translation unit, and compilers specialise such a function to
+/// them: they propagate the ranges of the arguments its callers pass, drop the result when no
+/// caller uses it, remove unused parameters.  Its own code is only meaningful through its
+/// callers (which follow calls into it), not for arbitrary arguments.
+fn internal_direct_only(prog: &Program, fid: u32) -> bool {
+    use crate::c::ast::{EK, Expr, OpKind, SymRef, Term};
+    fn taken(e: &Expr, fid: u32, name: &str) -> bool {
+        match &e.kind {
+            EK::Func(f) => *f == fid,
+            EK::Call(callee, args) => {
+                let direct = matches!(&callee.kind, EK::Addr(f) if matches!(f.kind, EK::Func(_)));
+                (!direct && taken(callee, fid, name)) || args.iter().any(|a| taken(a, fid, name))
+            }
+            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Prev | EK::VlaLive(_) => {
+                false
+            }
+            EK::Deref(a)
+            | EK::Member(a, _)
+            | EK::BitField(a, ..)
+            | EK::Bits(a, ..)
+            | EK::Addr(a)
+            | EK::Load(a)
+            | EK::Cast(a)
+            | EK::Neg(a)
+            | EK::BitNot(a)
+            | EK::VaStart(a)
+            | EK::VaArg(a)
+            | EK::LogNot(a)
+            | EK::Alloca(a, ..) => taken(a, fid, name),
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => taken(a, fid, name) || taken(b, fid, name),
+            EK::Cond(a, b, c) => taken(a, fid, name) || taken(b, fid, name) || taken(c, fid, name),
+            EK::Compound { items, .. } => items.iter().any(|(_, x)| taken(x, fid, name)),
+            // Assembly may name the function (`bl name`) or receive its address.
+            EK::Asm(a) => {
+                a.template
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+                    .any(|w| w == name)
+                    || a.outputs.iter().chain(&a.inputs).any(|o| taken(&o.expr, fid, name))
+            }
+        }
+    }
+    let f = &prog.funcs[fid as usize];
+    let name: &str = &f.name;
+    if !f.is_static {
+        return false;
+    }
+    let in_init = prog.globals.iter().any(|g| {
+        g.init
+            .as_ref()
+            .is_some_and(|i| i.relocs.iter().any(|(_, s, _)| *s == SymRef::Func(fid)))
+    });
+    if in_init {
+        return false;
+    }
+    !prog.funcs.iter().filter_map(|g| g.body.as_ref()).any(|body| {
+        body.blocks.iter().any(|b| {
+            b.ops.iter().any(|op| match &op.kind {
+                OpKind::Eval(e) => taken(e, fid, name),
+                OpKind::Init { items, .. } => items.iter().any(|(_, x)| taken(x, fid, name)),
+            }) || matches!(&b.term, Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) if taken(e, fid, name))
+        })
+    })
 }
