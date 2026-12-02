@@ -18,6 +18,9 @@ pub struct Symbol {
     pub size: u32,
     pub kind: SymKind,
     pub global: bool,
+    /// The object or source file the symbol comes from, when the image says (ELF `FILE`
+    /// symbols, linker map contributions).
+    pub file: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +30,9 @@ pub struct Segment {
     pub data: Vec<u8>,
     pub writable: bool,
     pub exec: bool,
+    /// Where the bytes are stored in the load image when that differs from `addr`
+    /// (initialised data kept in flash and copied to RAM by startup code).
+    pub load_addr: Option<u32>,
 }
 
 #[derive(Default, Debug)]
@@ -47,6 +53,16 @@ pub struct Image {
     /// Value of the static base register (r9) for code built with read-write position
     /// independence (`-frwpi`): the address its data offsets are relative to.
     pub static_base: Option<u32>,
+    /// The image declares (in its build attributes) that data is addressed relative to r9.
+    pub rwpi: bool,
+    /// A linked image (not a relocatable object, whose static base cverif chooses itself).
+    pub needs_static_base: bool,
+    /// Start addresses of the contributions of each object file, sorted: the bytes from one
+    /// entry up to the next belong to the named file.
+    pub owners: Vec<(u32, String)>,
+    /// ELF metadata that does not affect verification (build attributes, section names,
+    /// relocation statistics); used to identify how the binary was built.
+    pub meta: ElfMeta,
     /// Built for the hard-float variant of the procedure call standard: floating-point
     /// arguments and results travel in VFP registers.
     pub hard_float: bool,
@@ -159,6 +175,33 @@ impl Image {
                 }
             }
         }
+        // Load addresses come from the program headers.
+        let phoff = u32le(bytes, 28) as usize;
+        let phentsize = u16le(bytes, 42) as usize;
+        let phnum = u16le(bytes, 44) as usize;
+        let mut loads: Vec<(u32, u32, u32, u32)> = Vec::new(); // (offset, vaddr, paddr, filesz)
+        if !relocatable && phoff != 0 && phentsize >= 32 && phoff + phnum * phentsize <= bytes.len() {
+            for i in 0..phnum {
+                let o = phoff + i * phentsize;
+                if u32le(bytes, o) == 1 {
+                    loads.push((
+                        u32le(bytes, o + 4),
+                        u32le(bytes, o + 8),
+                        u32le(bytes, o + 12),
+                        u32le(bytes, o + 16),
+                    ));
+                }
+            }
+        }
+        let load_addr = |s: &Section| -> Option<u32> {
+            if s.ty == SHT_NOBITS {
+                return None;
+            }
+            loads
+                .iter()
+                .find(|l| s.offset as u32 >= l.0 && (s.offset as u32) < l.0 + l.3)
+                .map(|l| l.2 + (s.offset as u32 - l.0))
+        };
         let mut img = Image::default();
         let mut seg_of_sec: HashMap<usize, usize> = HashMap::new();
         for (i, s) in secs.iter().enumerate() {
@@ -178,12 +221,19 @@ impl Image {
                     data,
                     writable: s.flags & SHF_WRITE != 0,
                     exec: s.flags & SHF_EXEC != 0,
+                    load_addr: load_addr(s).filter(|&l| l != s.addr),
                 });
             }
             let raw = || &bytes[s.offset..s.offset + s.size];
-            if s.name == ".ARM.attributes" && s.offset + s.size <= bytes.len() {
+            if s.ty == 0x7000_0003 && s.offset + s.size <= bytes.len() {
+                // SHT_ARM_ATTRIBUTES: Tag_ABI_PCS_RW_data = 2 means SB-relative data.
+                img.rwpi = aeabi_attribute(raw(), 15) == Some(2);
                 img.hard_float |= crate::fp::vfp_args(raw());
-                img.short_enums = enum_size_attr(raw()).or(img.short_enums);
+                img.short_enums = match aeabi_attribute(raw(), 26) {
+                    Some(1) => Some(true),
+                    Some(2) => Some(false),
+                    _ => img.short_enums,
+                };
             }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()
@@ -223,6 +273,7 @@ impl Image {
         if let Some(st) = secs.iter().find(|s| s.ty == SHT_SYMTAB) {
             let stroff = secs.get(st.link as usize).map_or(0, |s| s.offset);
             let mut code_marks: Vec<(u32, bool)> = Vec::new();
+            let mut cur_file: Option<String> = None;
             for i in 0..st.size / 16 {
                 let o = st.offset + i * 16;
                 let name = cstr(bytes, stroff + u32le(bytes, o) as usize);
@@ -231,6 +282,10 @@ impl Image {
                 let info = bytes[o + 12];
                 let shndx = u16le(bytes, o + 14) as usize;
                 let ty = info & 0xf;
+                if ty == 4 {
+                    cur_file = Some(name.clone());
+                }
+                let local = info >> 4 == 0;
                 let base = if relocatable && shndx != 0 && shndx < shnum {
                     secs[shndx].addr
                 } else {
@@ -248,7 +303,24 @@ impl Image {
                     if ty == 2 || ty == 0 {
                         addr |= 1;
                     }
+                } else if shndx == 0xfff1 && !relocatable && ty == 0 && !name.is_empty() {
+                    // An absolute symbol of a linked image: defined by the linker script.
+                    img.symbols.push(Symbol {
+                        name: name.clone(),
+                        addr,
+                        size: 0,
+                        kind: SymKind::Other,
+                        global: !local,
+                        file: None,
+                    });
                 } else if shndx != 0 && shndx < shnum {
+                    if local
+                        && secs[shndx].flags & SHF_ALLOC != 0
+                        && ty != 3
+                        && let Some(f) = &cur_file
+                    {
+                        img.owners.push((addr & !1, f.clone()));
+                    }
                     if name == "$t" || name == "$a" || name.starts_with("$t.") {
                         code_marks.push((addr, true));
                     } else if name == "$d" || name.starts_with("$d.") {
@@ -267,6 +339,7 @@ impl Image {
                             size,
                             kind,
                             global: info >> 4 != 0,
+                            file: if local { cur_file.clone() } else { None },
                         });
                     }
                 }
@@ -350,6 +423,42 @@ impl Image {
                 }
             }
         }
+        img.needs_static_base = !relocatable;
+        if !relocatable {
+            // A linked image keeps its relocations with `--emit-relocs`: SB-relative ones give
+            // away the static base (value in place = S + A - SB; A is zero more often than not).
+            let mut votes: HashMap<u32, u32> = HashMap::new();
+            for s in secs.iter().filter(|s| s.ty == SHT_REL) {
+                for i in 0..s.size / 8 {
+                    let o = s.offset + i * 8;
+                    let (off, info) = (u32le(bytes, o), u32le(bytes, o + 4));
+                    let (symi, rty) = ((info >> 8) as usize, info & 0xff);
+                    let Some(&sv) = sym_addr.get(symi) else { continue };
+                    let value = match rty {
+                        9 => img.read(off, 4).map(|d| u32le(d, 0)),
+                        87 | 89 => img.read(off, 8).and_then(|d| {
+                            let imm = |o: usize| {
+                                let (hw1, hw2) = (u16le(d, o), u16le(d, o + 2));
+                                (hw1 & 0xf) << 12 | (hw1 >> 10 & 1) << 11 | (hw2 >> 12 & 7) << 8 | (hw2 & 0xff)
+                            };
+                            // movw immediately followed by the matching movt
+                            (u16le(d, 4) & 0xfbf0 == 0xf2c0).then(|| imm(4) << 16 | imm(0))
+                        }),
+                        _ => None,
+                    };
+                    if let Some(v) = value {
+                        *votes.entry((sv & !1).wrapping_sub(v)).or_default() += 1;
+                    }
+                }
+            }
+            let total: u32 = votes.values().sum();
+            if let Some((&sb, &n)) = votes.iter().max_by_key(|(sb, n)| (**n, std::cmp::Reverse(**sb)))
+                && n * 2 > total
+            {
+                img.static_base = Some(sb);
+            }
+        }
+        img.meta = ElfMeta::parse(bytes);
         img.finish();
         Ok(img)
     }
@@ -357,54 +466,11 @@ impl Image {
     /// A raw binary loaded at `base`, with symbols given in `nm` format:
     /// `address [size] type name` per line (hex address and size).
     pub fn from_raw(bytes: &[u8], base: u32, symtab: &str) -> Result<Image, String> {
-        let mut img = Image::default();
-        img.segments.push(Segment {
-            name: "raw".into(),
-            addr: base,
-            data: bytes.to_vec(),
-            writable: false,
-            exec: true,
-        });
-        for (ln, line) in symtab.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let bad = || format!("symbol table line {}: expected 'address [size] type name'", ln + 1);
-            let (addr, size, ty, name) = match f.len() {
-                3 => (f[0], None, f[1], f[2]),
-                4 => (f[0], Some(f[1]), f[2], f[3]),
-                _ => return Err(bad()),
-            };
-            let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16).map_err(|_| bad())?;
-            let size = match size {
-                Some(s) => u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| bad())?,
-                None => 0,
-            };
-            let c = ty.chars().next().unwrap_or('?');
-            if name.starts_with('$') {
-                continue;
-            }
-            let kind = match c.to_ascii_lowercase() {
-                't' | 'w' => SymKind::Func,
-                'd' | 'b' | 'r' | 'c' | 'g' | 's' => SymKind::Object,
-                'u' => continue,
-                _ => SymKind::Other,
-            };
-            img.symbols.push(Symbol {
-                name: name.to_string(),
-                addr: addr & !((kind == SymKind::Func) as u32),
-                size,
-                kind,
-                global: c.is_ascii_uppercase(),
-            });
-        }
-        img.finish();
-        Ok(img)
+        let info = crate::inputs::parse_symbols(symtab)?;
+        crate::inputs::build_image(vec![(base, bytes.to_vec())], &info)
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.symbols
             .sort_by_key(|s| (s.addr, s.kind != SymKind::Func, s.name.clone()));
         // Infer missing function sizes from the next symbol or the end of the segment.
@@ -429,6 +495,28 @@ impl Image {
             }
         }
         self.data_ranges.sort();
+        self.owners.sort();
+        self.owners.dedup();
+        for i in 0..self.symbols.len() {
+            if self.symbols[i].file.is_none() && self.symbols[i].kind != SymKind::Other {
+                self.symbols[i].file = self.owner(self.symbols[i].addr).map(str::to_string);
+            }
+        }
+    }
+
+    /// The object file that contributed the byte at `addr`, if the image records it.
+    pub fn owner(&self, addr: u32) -> Option<&str> {
+        let seg = self.segment_at(addr)?;
+        let i = self.owners.partition_point(|o| o.0 <= addr);
+        let (start, name) = self.owners.get(i.checked_sub(1)?)?;
+        (*start >= seg.addr).then_some(name.as_str())
+    }
+
+    /// All symbols with this name that are functions (or not), locals included.
+    pub fn named(&self, name: &str, func: bool) -> impl Iterator<Item = &Symbol> {
+        self.symbols
+            .iter()
+            .filter(move |s| (s.kind == SymKind::Func) == func && s.name == name)
     }
 
     pub fn segment_at(&self, addr: u32) -> Option<&Segment> {
@@ -471,73 +559,65 @@ impl Image {
     }
 }
 
-/// `Tag_ABI_enum_size` (26) from an `.ARM.attributes` section: 1 = smallest type, 2 = int.
-fn enum_size_attr(d: &[u8]) -> Option<bool> {
-    fn uleb(d: &[u8], o: &mut usize) -> Option<u64> {
-        let (mut v, mut sh) = (0u64, 0);
+/// Value of an integer-valued tag in the file scope of the "aeabi" build attributes.
+fn aeabi_attribute(d: &[u8], want: u32) -> Option<u32> {
+    fn uleb(d: &[u8], p: &mut usize) -> Option<u32> {
+        let (mut v, mut shift) = (0u32, 0);
         loop {
-            let b = *d.get(*o)?;
-            *o += 1;
-            v |= ((b & 0x7f) as u64) << sh;
-            sh += 7;
-            if b & 0x80 == 0 || sh > 63 {
+            let b = *d.get(*p)?;
+            *p += 1;
+            v |= ((b & 0x7f) as u32).checked_shl(shift).unwrap_or(0);
+            shift += 7;
+            if b & 0x80 == 0 {
                 return Some(v);
             }
         }
     }
-    fn ntbs(d: &[u8], o: &mut usize) -> Option<()> {
-        *o += d.get(*o..)?.iter().position(|&c| c == 0)? + 1;
+    fn ntbs(d: &[u8], p: &mut usize) -> Option<()> {
+        *p += d.get(*p..)?.iter().position(|&c| c == 0)? + 1;
         Some(())
     }
     if d.first() != Some(&b'A') {
         return None;
     }
-    let mut o = 1;
-    while o + 4 <= d.len() {
-        let len = u32le(d, o) as usize;
-        let end = (o + len).min(d.len());
-        let mut q = o + 4;
-        let vendor_start = q;
-        ntbs(d, &mut q)?;
-        if &d[vendor_start..q - 1] == b"aeabi" {
-            // Sub-sections: tag (1 = whole file), 4-byte length, attributes.
-            while q + 5 <= end {
-                let tag = d[q];
-                let sub_end = (q + u32le(d, q + 1) as usize).min(end);
-                let mut a = q + 5;
-                if tag == 1 {
-                    while a < sub_end {
-                        let t = uleb(d, &mut a)?;
-                        match t {
-                            4 | 5 | 67 => ntbs(d, &mut a)?,
-                            32 => {
-                                uleb(d, &mut a)?;
-                                ntbs(d, &mut a)?;
-                            }
-                            t if t > 32 && t % 2 == 1 => ntbs(d, &mut a)?,
-                            26 => {
-                                return match uleb(d, &mut a)? {
-                                    1 => Some(true),
-                                    2 => Some(false),
-                                    _ => None,
-                                };
-                            }
-                            _ => {
-                                uleb(d, &mut a)?;
-                            }
+    let mut p = 1;
+    while p + 4 <= d.len() {
+        let len = u32le(d, p) as usize;
+        let end = (p + len).min(d.len());
+        let mut q = p + 4;
+        let vendor_end = q + d.get(q..end)?.iter().position(|&c| c == 0)?;
+        let is_aeabi = &d[q..vendor_end] == b"aeabi";
+        q = vendor_end + 1;
+        while is_aeabi && q + 5 <= end {
+            let tag = d[q];
+            let sub_end = (q + u32le(d, q + 1) as usize).min(end);
+            let mut r = q + 5;
+            while tag == 1 && r < sub_end {
+                let t = uleb(d, &mut r)?;
+                match t {
+                    4 | 5 | 65 | 67 => ntbs(d, &mut r)?,
+                    32 => {
+                        uleb(d, &mut r)?;
+                        ntbs(d, &mut r)?;
+                    }
+                    t if t > 32 && t % 2 == 1 => ntbs(d, &mut r)?,
+                    _ => {
+                        let v = uleb(d, &mut r)?;
+                        if t == want {
+                            return Some(v);
                         }
                     }
                 }
-                if sub_end <= q {
-                    break;
-                }
-                q = sub_end;
             }
+            if sub_end <= q {
+                break;
+            }
+            q = sub_end;
         }
-        if end <= o {
+        if len == 0 {
             break;
         }
-        o = end;
+        p = end;
     }
     None
 }
@@ -629,4 +709,188 @@ fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Resu
         other => return Err(format!("unsupported relocation type {other}")),
     }
     Ok(())
+}
+
+/// What a relocation refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocTarget {
+    Code,
+    ReadOnlyData,
+    WritableData,
+    Undefined,
+    Other,
+}
+
+/// One relocation of a relocatable object, reduced to what build identification needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocInfo {
+    /// ARM ELF relocation type (R_ARM_*).
+    pub rtype: u32,
+    /// The relocated place is in an executable section.
+    pub in_code: bool,
+    pub target: RelocTarget,
+    /// Name of the symbol referred to (empty for section symbols).
+    pub symbol: String,
+}
+
+/// ELF metadata collected independently of the loader proper.  Everything here is a
+/// *claim* recorded by the toolchain or an incidental property of the file; nothing in
+/// the equivalence proof depends on it.
+#[derive(Clone, Debug, Default)]
+pub struct ElfMeta {
+    /// The file is an ELF file (false for raw binaries: all other fields are empty).
+    pub present: bool,
+    pub relocatable: bool,
+    pub e_flags: u32,
+    /// Raw contents of `.ARM.attributes`.
+    pub attributes: Vec<u8>,
+    /// Every section: (name, type, flags, size).
+    pub sections: Vec<(String, u32, u32, u32)>,
+    pub relocs: Vec<RelocInfo>,
+    /// Names of undefined symbols.
+    pub undefined: Vec<String>,
+    /// Producer strings found in debug info or `.comment` (`clang version ...`, `GNU C17 ...`).
+    pub producers: Vec<String>,
+    /// A recorded command line (`.GCC.command.line`, from `-frecord-command-line`).
+    pub command_line: Option<String>,
+}
+
+impl ElfMeta {
+    /// Parse the metadata of a 32-bit little-endian ELF file; never fails (returns what it could read).
+    pub fn parse(b: &[u8]) -> ElfMeta {
+        let mut m = ElfMeta::default();
+        if b.len() < 52 || !b.starts_with(b"\x7fELF") || b[4] != 1 || b[5] != 1 {
+            return m;
+        }
+        m.present = true;
+        m.relocatable = u16le(b, 16) == 1;
+        m.e_flags = u32le(b, 36);
+        let (shoff, shentsize, shnum, shstrndx) = (
+            u32le(b, 32) as usize,
+            u16le(b, 46) as usize,
+            u16le(b, 48) as usize,
+            u16le(b, 50) as usize,
+        );
+        if shoff == 0 || shentsize < 40 || shoff.saturating_add(shnum * shentsize) > b.len() {
+            return m;
+        }
+        // (name offset, type, flags, offset, size, link, info)
+        let hdr = |i: usize| {
+            let o = shoff + i * shentsize;
+            (
+                u32le(b, o) as usize,
+                u32le(b, o + 4),
+                u32le(b, o + 8),
+                u32le(b, o + 16) as usize,
+                u32le(b, o + 20) as usize,
+                u32le(b, o + 24) as usize,
+                u32le(b, o + 28) as usize,
+            )
+        };
+        let data = |i: usize| -> &[u8] {
+            let h = hdr(i);
+            if h.1 == 8 || h.3.saturating_add(h.4) > b.len() {
+                &[]
+            } else {
+                &b[h.3..h.3 + h.4]
+            }
+        };
+        let stroff = if shstrndx < shnum { hdr(shstrndx).3 } else { 0 };
+        let names: Vec<String> = (0..shnum).map(|i| cstr(b, stroff + hdr(i).0)).collect();
+        for (i, name) in names.iter().enumerate() {
+            let h = hdr(i);
+            m.sections.push((name.clone(), h.1, h.2, h.4 as u32));
+            let d = data(i);
+            match names[i].as_str() {
+                ".ARM.attributes" => m.attributes = d.to_vec(),
+                ".GCC.command.line" => {
+                    let parts: Vec<String> = d
+                        .split(|&c| c == 0)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect();
+                    m.command_line = Some(parts.join(" "));
+                }
+                ".debug_str" | ".debug_info" | ".debug_line_str" | ".comment" => {
+                    for pat in [&b"clang version"[..], b"GNU C", b"GNU GIMPLE", b"GCC: "] {
+                        let mut from = 0;
+                        while let Some(p) = d[from..].windows(pat.len()).position(|w| w == pat) {
+                            let at = from + p;
+                            // Only at the start of a string (debug_info may embed it after a form byte).
+                            if at == 0 || d[at - 1] == 0 || name == ".debug_info" {
+                                let s = cstr(d, at);
+                                if !m.producers.contains(&s) {
+                                    m.producers.push(s);
+                                }
+                            }
+                            from = at + pat.len();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Symbols and relocations.
+        let Some(symtab) = (0..shnum).find(|&i| hdr(i).1 == 2) else {
+            return m;
+        };
+        let st = data(symtab);
+        let sym_str = hdr(hdr(symtab).5.min(shnum - 1)).3;
+        // (name, section index, type)
+        let syms: Vec<(String, usize, u8)> = (0..st.len() / 16)
+            .map(|i| {
+                let o = i * 16;
+                (
+                    cstr(b, sym_str + u32le(st, o) as usize),
+                    u16le(st, o + 14) as usize,
+                    st[o + 12] & 0xf,
+                )
+            })
+            .collect();
+        for (i, (name, shndx, ty)) in syms.iter().enumerate() {
+            if i != 0 && *shndx == 0 && *ty != 3 && !name.is_empty() {
+                m.undefined.push(name.clone());
+            }
+        }
+        if !m.relocatable {
+            return m;
+        }
+        for i in 0..shnum {
+            let h = hdr(i);
+            if h.1 != 9 || h.6 >= shnum || hdr(h.6).2 & SHF_ALLOC == 0 {
+                continue;
+            }
+            let in_code = hdr(h.6).2 & SHF_EXEC != 0;
+            let d = data(i);
+            for r in 0..d.len() / 8 {
+                let info = u32le(d, r * 8 + 4);
+                let Some((name, shndx, _)) = syms.get((info >> 8) as usize) else {
+                    continue;
+                };
+                let target = if *shndx == 0 {
+                    RelocTarget::Undefined
+                } else if *shndx >= shnum {
+                    RelocTarget::Other
+                } else {
+                    let f = hdr(*shndx).2;
+                    if f & SHF_EXEC != 0 {
+                        RelocTarget::Code
+                    } else if f & SHF_WRITE != 0 {
+                        RelocTarget::WritableData
+                    } else if f & SHF_ALLOC != 0 {
+                        RelocTarget::ReadOnlyData
+                    } else {
+                        RelocTarget::Other
+                    }
+                };
+                m.relocs.push(RelocInfo {
+                    rtype: info & 0xff,
+                    in_code,
+                    target,
+                    symbol: name.clone(),
+                });
+            }
+        }
+        m
+    }
 }

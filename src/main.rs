@@ -6,6 +6,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Printing that survives a closed pipe (`cverif ... | head`): the report is cut short, the
+/// exit status still tells the verdict.
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+
 const USAGE: &str = "\
 cverif - prove that compiled machine code matches its C source
 
@@ -13,14 +28,17 @@ USAGE:
     cverif [OPTIONS] <BINARY> <SOURCE>...
 
 ARGS:
-    <BINARY>       ELF file with symbols (object or executable), or a raw binary (with --symbols)
+    <BINARY>       ELF file with symbols (object or executable), or a raw binary, Intel HEX or
+                   S-record image (with --symbols)
     <SOURCE>...    C source files or directories (searched recursively for *.c)
 
 OPTIONS:
     -I <DIR>               Add an include directory
     -D <NAME>[=<VALUE>]    Define a preprocessor macro
-    --symbols <FILE>       Symbol table for a raw binary, in `nm` format: address [size] type name
+    --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
+                           link map; may be repeated (a map also names the object files)
     --base <HEX>           Load address of a raw binary (default 0)
+    --load <FILE>@<HEX>    A further memory image (raw at the address, HEX or S-record); may be repeated
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
@@ -30,8 +48,16 @@ OPTIONS:
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
-    --time-limit <SECS>    Time budget per function (default 60)
+    --time-limit <SECS>    Wall-clock safety net per function (default 300)
+    --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
+                           solver propagations: same result on any machine (default 500000)
+    --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
+    -j, --jobs <N>         Verify N functions in parallel (default: one per CPU)
     -v, --verbose          List unproved source lines and unmatched binary functions
+    --list-unsupported     Summarise why functions are unsupported, grouped by reason
+    -U <NAME>              Undefine a preprocessor macro
+    -include <FILE>        Process a file before each source file
+    --explain-flags        Show the evidence behind every detected compiler flag
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -43,7 +69,8 @@ struct Args {
     binary: PathBuf,
     sources: Vec<PathBuf>,
     copts: cverif::c::Options,
-    symbols: Option<PathBuf>,
+    symbols: Vec<PathBuf>,
+    loads: Vec<(PathBuf, u32)>,
     base: u32,
     static_base: Option<u32>,
     lcov: Option<PathBuf>,
@@ -51,6 +78,8 @@ struct Args {
     json: Option<PathBuf>,
     opts: Options,
     verbose: bool,
+    explain_flags: bool,
+    list_unsupported: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -60,7 +89,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         binary: PathBuf::new(),
         sources: Vec::new(),
         copts: Default::default(),
-        symbols: None,
+        symbols: Vec::new(),
+        loads: Vec::new(),
         base: 0,
         static_base: None,
         lcov: None,
@@ -68,6 +98,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         json: None,
         opts: Options::default(),
         verbose: false,
+        explain_flags: false,
+        list_unsupported: false,
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -84,7 +116,21 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "-v" | "--verbose" => a.verbose = true,
-            "--symbols" => a.symbols = Some(it.next().ok_or("--symbols needs a file")?.into()),
+            "--symbols" | "--map" => a.symbols.push(it.next().ok_or("--symbols needs a file")?.into()),
+            "--load" => {
+                let v = it.next().ok_or("--load needs file@address")?;
+                let (file, addr) = match v.rsplit_once('@') {
+                    Some((f, x)) => (
+                        f,
+                        u32::from_str_radix(x.trim_start_matches("0x"), 16)
+                            .map_err(|_| "--load needs file@address with a hex address")?,
+                    ),
+                    None => (v.as_str(), 0),
+                };
+                a.loads.push((file.into(), addr));
+            }
+            "--explain-flags" => a.explain_flags = true,
+            "--list-unsupported" => a.list_unsupported = true,
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
             "--json" => a.json = Some(it.next().ok_or("--json needs a file name")?.into()),
@@ -103,6 +149,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--only" => a.opts.only.push(it.next().ok_or("--only needs a function name")?),
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
+            "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--timeout" => {
+                a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
+            }
+            "-j" | "--jobs" => a.opts.jobs = num(it.next(), "--jobs")? as usize,
             "--time-limit" => a.opts.time_limit = Duration::from_secs(num(it.next(), "--time-limit")?),
             "-I" => a
                 .copts
@@ -143,22 +194,16 @@ fn split_define(d: &str) -> (String, String) {
 
 fn run(a: Args) -> Result<ExitCode, String> {
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
-    let image = if Image::is_elf(&bytes) {
-        Image::from_elf(&bytes).map_err(|e| format!("{}: {e}", a.binary.display()))?
-    } else {
-        let Some(st) = &a.symbols else {
-            return Err(format!(
-                "{} is not an ELF file; a raw binary needs --symbols",
-                a.binary.display()
-            ));
-        };
-        let text = std::fs::read_to_string(st).map_err(|e| format!("{}: {e}", st.display()))?;
-        Image::from_raw(&bytes, a.base, &text)?
-    };
-    let mut image = image;
-    if a.static_base.is_some() {
-        image.static_base = a.static_base;
+    let mut extra = Vec::new();
+    for (p, addr) in &a.loads {
+        extra.push((std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?, *addr));
     }
+    let mut symtabs = Vec::new();
+    for p in &a.symbols {
+        symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
+    }
+    let image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
+        .map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
@@ -172,7 +217,10 @@ fn run(a: Args) -> Result<ExitCode, String> {
     }
     let prog = cverif::c::parse_files(&files, &copts)?;
     let report = verify(&prog, &image, &a.opts);
-    print_report(&report, &image, a.verbose);
+    print_report(&report, &image, a.verbose, a.explain_flags);
+    if a.list_unsupported {
+        list_unsupported(&report);
+    }
     let bin_name = a.binary.display().to_string();
     let write = |path: &Option<PathBuf>, data: Vec<u8>| -> Result<(), String> {
         match path {
@@ -190,7 +238,43 @@ fn run(a: Args) -> Result<ExitCode, String> {
     })
 }
 
-fn print_report(r: &Report, image: &Image, verbose: bool) {
+/// Why functions could not be verified, most frequent reason first.  Source locations are
+/// dropped from the reason so that one construct used in many places is one line.
+fn list_unsupported(r: &Report) {
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for f in &r.funcs {
+        let Status::Unsupported(why) = &f.status else { continue };
+        let mut key = why.as_str();
+        // "reason (file:line)" -> "reason"
+        if key.ends_with(')')
+            && let Some(i) = key.rfind(" (")
+            && key[i..].contains(':')
+        {
+            key = &key[..i];
+        }
+        let key = match key.strip_prefix("calls ") {
+            Some(rest) => match rest.split_once(": ") {
+                Some((_, inner)) => format!("calls a function that is unsupported: {inner}"),
+                None => key.to_string(),
+            },
+            None => key.to_string(),
+        };
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(&f.name),
+            None => groups.push((key, vec![&f.name])),
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    println!();
+    println!("unsupported:     {} functions, {} distinct reasons", groups.iter().map(|g| g.1.len()).sum::<usize>(), groups.len());
+    for (why, names) in &groups {
+        let shown: Vec<&str> = names.iter().copied().take(4).collect();
+        let more = if names.len() > shown.len() { ", ..." } else { "" };
+        println!("  {:>4}  {why}  [{}{more}]", names.len(), shown.join(", "));
+    }
+}
+
+fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     let width = r.funcs.iter().map(|f| f.name.len()).max().unwrap_or(8);
     for f in &r.funcs {
         let mut line = format!(
@@ -231,28 +315,35 @@ fn print_report(r: &Report, image: &Image, verbose: bool) {
         r.bin.0,
         r.bin.1
     );
+    let objects = cverif::report::object_coverage(r, image);
+    if objects.len() > 1 {
+        // Directories of object files and archives say nothing here.
+        let short = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
+        let w = objects
+            .iter()
+            .map(|o| short(&o.0).len().max(9))
+            .max()
+            .unwrap_or(9)
+            .min(60);
+        for (name, proved, total) in &objects {
+            let name = if name.is_empty() {
+                "(unknown)".to_string()
+            } else {
+                short(name)
+            };
+            println!(
+                "  {name:<w$}  {:5.1}%  ({proved} of {total})",
+                100.0 * *proved as f64 / (*total).max(1) as f64
+            );
+        }
+    }
     println!(
         "initialised data: {} objects compared, {} differ",
         r.data_checked,
         r.data_issues.len()
     );
     let flags = cverif::detect::detect(image);
-    if let Some(c) = &flags.compiler {
-        println!("compiler:        {c}");
-    }
-    if let Some(d) = &flags.declared {
-        println!("declared flags:  {d}");
-    }
-    if !flags.candidates.is_empty() {
-        let best = flags.candidates[0].1;
-        let c: Vec<String> = flags
-            .candidates
-            .iter()
-            .filter(|c| c.1 >= best - 0.15)
-            .map(|(l, s)| format!("{l} ({:.0}%)", s * 100.0))
-            .collect();
-        println!("optimisation:    {}", c.join(", "));
-    }
+    print!("{}", flags.render(explain_flags));
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -262,10 +353,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool) {
             "no difference found"
         }
     );
-    if verbose {
+    if verbose && !explain_flags {
         for e in &flags.evidence {
             println!("  flag evidence: {e}");
         }
+    }
+    if verbose {
         for (n, s) in &r.unmatched {
             println!("  unmatched binary function: {n} ({s} bytes)");
         }

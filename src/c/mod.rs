@@ -58,6 +58,11 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
             e.loc.file -= base;
             fmt_err(&files, &e)
         })?;
+        // Everything created while parsing this file belongs to its translation unit.
+        let unit = prog.units.len() as u16;
+        prog.units.push(path.display().to_string());
+        prog.func_unit.resize(prog.funcs.len(), unit);
+        prog.global_unit.resize(prog.globals.len(), unit);
     }
     Ok(prog)
 }

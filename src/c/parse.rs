@@ -6,7 +6,7 @@
 use super::ast::*;
 use super::lex::{CError, Loc, Res, Tok, Token, err, parse_int};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc as Rc; // shared read-only between verification threads
 
 #[derive(Clone, Debug)]
 enum Sym {
@@ -971,7 +971,6 @@ impl<'a> Parser<'a> {
                     ty: d.ty,
                     is_static: spec.is_static,
                     is_local_static: false,
-                    owner: None,
                     is_const: d.is_const,
                     is_volatile: spec.is_volatile,
                     defined: false,
@@ -1365,7 +1364,6 @@ impl<'a> Parser<'a> {
                     ty: d.ty,
                     is_static: true,
                     is_local_static: true,
-                    owner: Some(self.cur_fn_name.clone()),
                     is_const: d.is_const,
                     is_volatile: spec.is_volatile,
                     defined: true,

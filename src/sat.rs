@@ -181,6 +181,14 @@ impl VarHeap {
 
 /// Incremental CDCL SAT solver.
 pub struct Solver {
+    /// Stop with `Unknown` once the total number of propagations reaches this value
+    /// (a deterministic effort bound across calls).
+    /// Self-checking mode: every clause ever added, kept so that answers can be checked
+    /// independently of the search state (see `enable_checking`).
+    log: Option<Vec<Vec<Lit>>>,
+    pub prop_limit: u64,
+    /// Stop with `Unknown` after this instant (safety net; checked every few hundred conflicts).
+    pub deadline: Option<std::time::Instant>,
     /// False once the clause set is known to be unsatisfiable.
     ok: bool,
     arena: Vec<u32>,
@@ -263,6 +271,9 @@ impl Solver {
             conflicts: 0,
             decisions: 0,
             propagations: 0,
+            log: None,
+            prop_limit: u64::MAX,
+            deadline: None,
             next_reduce: REDUCE_FIRST,
             reduce_first: REDUCE_FIRST,
             reduce_inc: REDUCE_INC,
@@ -334,6 +345,9 @@ impl Solver {
     /// now known to be unsatisfiable (and stays so forever).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
         debug_assert_eq!(self.decision_level(), 0);
+        if let Some(log) = &mut self.log {
+            log.push(lits.to_vec());
+        }
         if !self.ok {
             return false;
         }
@@ -840,10 +854,13 @@ impl Solver {
                 }
                 self.var_inc /= VAR_DECAY;
                 self.cla_inc /= CLA_DECAY;
-                if *used >= max_conflicts {
+                if *used >= max_conflicts || self.out_of_budget(true) {
                     return Some(SatResult::Unknown);
                 }
             } else {
+                if self.propagations >= self.prop_limit {
+                    return Some(SatResult::Unknown);
+                }
                 if local_conflicts >= restart_after {
                     self.cancel_until(0);
                     return None;
@@ -886,6 +903,49 @@ impl Solver {
         }
     }
 
+    /// Turn on self-checking: from now on every `Sat` model is checked against all clauses
+    /// added after this call, and every `Unsat` answer is confirmed by a second solver that
+    /// starts from those clauses with the opposite phase preference and none of the learnt
+    /// clauses.  Call before adding clauses.  Roughly doubles the cost; meant for tests.
+    pub fn enable_checking(&mut self) {
+        self.log.get_or_insert_with(Vec::new);
+    }
+
+    fn check_answer(&self, assumptions: &[Lit], r: SatResult) {
+        let log = self.log.as_ref().expect("checking is on");
+        match r {
+            SatResult::Sat => {
+                let holds = |l: &Lit| self.model_value(l.var()) != l.is_neg();
+                assert!(assumptions.iter().all(holds), "SAT model violates an assumption");
+                for c in log {
+                    assert!(c.iter().any(holds), "SAT model violates a clause");
+                }
+            }
+            SatResult::Unsat => {
+                let mut fresh = Solver::new();
+                for _ in 0..self.num_vars() {
+                    let v = fresh.new_var();
+                    fresh.phase_neg[v as usize] = false;
+                }
+                for c in log {
+                    fresh.add_clause(c);
+                }
+                assert!(
+                    fresh.solve(assumptions, u64::MAX) == SatResult::Unsat,
+                    "UNSAT answer not confirmed by an independent run"
+                );
+            }
+            SatResult::Unknown => {}
+        }
+    }
+
+    fn out_of_budget(&self, at_conflict: bool) -> bool {
+        self.propagations >= self.prop_limit
+            || (at_conflict
+                && self.conflicts & 0xff == 0
+                && self.deadline.is_some_and(|d| std::time::Instant::now() > d))
+    }
+
     /// Solve under the given assumptions. `max_conflicts` is the conflict
     /// budget for this call (`u64::MAX` for no limit). Learnt clauses are
     /// kept across calls. After the call the solver is back at decision
@@ -911,6 +971,9 @@ impl Solver {
             restarts += 1;
             if let Some(r) = self.search(assumptions, limit, &mut used, max_conflicts) {
                 self.cancel_until(0);
+                if self.log.is_some() {
+                    self.check_answer(assumptions, r);
+                }
                 return r;
             }
         }

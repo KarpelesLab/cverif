@@ -3,7 +3,7 @@
 use super::ast::*;
 use super::lex::{Loc, Res, err};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc as Rc; // shared read-only between verification threads
 
 pub const NO_COV: u32 = u32::MAX;
 

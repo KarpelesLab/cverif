@@ -16,8 +16,21 @@ pub struct Options {
     pub limits: Limits,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
-    /// Wall-clock budget per function.
+    /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
+    /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
+    /// Worker threads (0 = one per available CPU).
+    pub jobs: usize,
+    /// Budget per function in deterministic work units: one per term built plus one per
+    /// thousand solver propagations.  Unlike `time_limit` it gives the same result on a
+    /// fast and on a slow machine; `time_limit` remains as a safety net.
+    pub work_limit: u64,
+    /// Cap on the number of terms per function (memory guard).
+    pub max_terms: usize,
+    /// Give up on everything still running or not yet started at this instant.
+    pub deadline: Option<Instant>,
+    /// Have the SAT solver double-check each of its answers (slow; for tests).
+    pub check_solver: bool,
 }
 
 impl Default for Options {
@@ -25,7 +38,12 @@ impl Default for Options {
         Options {
             limits: Limits::default(),
             only: Vec::new(),
-            time_limit: Duration::from_secs(60),
+            time_limit: Duration::from_secs(300),
+            jobs: 0,
+            work_limit: 500_000,
+            max_terms: 20_000_000,
+            deadline: None,
+            check_solver: false,
         }
     }
 }
@@ -74,6 +92,11 @@ pub struct FuncReport {
     /// Paths on which the source has undefined behaviour (nothing to prove).
     pub undefined_paths: usize,
     pub millis: u128,
+    /// Solver effort: SAT calls and conflicts.
+    pub sat_calls: u64,
+    pub conflicts: u64,
+    /// Deterministic work units spent (see `Options::work_limit`).
+    pub work: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,6 +270,20 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
                     "{what}: the address of a local object escapes"
                 )));
             }
+            // An object or function the source uses could not be located in the image: its
+            // address is a free symbol on the source side, and no comparison involving it means anything.
+            if let Some(name) = env
+                .syms
+                .keys()
+                .map(|id| ctx.tm.sym_name(*id))
+                .filter(|n| n.starts_with('&') && (n.contains("#g") || n.contains("#f")))
+                .min()
+            {
+                let name = name[1..].rsplit_once('#').map_or(&name[1..], |p| p.0);
+                return Err(Stop::Unsupported(format!(
+                    "{what}: uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
+                )));
+            }
             let mut memo = Default::default();
             let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
             Err(Stop::Mismatch(
@@ -287,6 +324,9 @@ fn compare_world(ctx: &mut Ctx, job: &Job, c_log: &[Write], c_epoch: u32, m: &Ma
         let cv = ctx.read_world(c_log, addr, size, &mut c_init);
         let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.mem_read(&m.mem, addr, size, &mut b_init);
+        if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
+            continue;
+        }
         let at = ctx.tm.show(addr);
         prove_eq(ctx, cv, bv, &format!("{what}: {size}-byte value stored at {at}"))?;
     }
@@ -306,6 +346,22 @@ fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
         let o = addr.checked_sub((*a)?)? as usize;
         s.get(o..).filter(|r| !r.is_empty())
     })
+}
+
+/// Are `c` and `b` pointers to the same string literal?  The source's pointer is where cverif
+/// located the literal; the binary may use any read-only copy of the same bytes (which copy is
+/// used is not something a C program can rely on).
+fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
+    if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
+        return false;
+    }
+    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
+        && ca != ba
+        && let Some(lit) = literal_at(job.env, ca as u32)
+    {
+        return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
+    }
+    false
 }
 
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
@@ -966,7 +1022,23 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         prove_eq(ctx, v, got, "return value")?;
                     } else {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
-                        prove_eq(ctx, expect, m.regs[0], "return value")?;
+                        if let Some((base, off)) = ctx.private_split(expect)
+                            && let Some(&sid) = cx.str_bases.get(&base)
+                            && let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(m.regs[0]))
+                            && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
+                        {
+                            // A literal whose bytes are nowhere in the image as the source has them.
+                            if job.image.read_const(ba as u32, rest.len() as u32) != Some(rest) {
+                                return Err(Stop::Mismatch(
+                                    format!(
+                                        "return value: binary returns {ba:#x}, which does not hold the source's string literal"
+                                    ),
+                                    None,
+                                ));
+                            }
+                        } else if !same_literal(ctx, job, expect, m.regs[0]) {
+                            prove_eq(ctx, expect, m.regs[0], "return value")?;
+                        }
                     }
                 }
                 compare_world(ctx, job, &cx.mem.world, cx.mem.epoch, &m, "memory at return")?;
@@ -1009,7 +1081,9 @@ struct FuncOutcome {
 
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let f = &prog.funcs[fid as usize];
-    let sym = image.func(&f.name).expect("entry has a symbol");
+    let sym = env.func_addr[fid as usize]
+        .and_then(|a| image.func_at(a))
+        .expect("entry has a symbol");
     let start = Instant::now();
     let mut out = FuncOutcome {
         report: FuncReport {
@@ -1020,12 +1094,22 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             paths: 0,
             undefined_paths: 0,
             millis: 0,
+            sat_calls: 0,
+            conflicts: 0,
+            work: 0,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
     let mut ctx = Ctx::new(opts.limits);
-    ctx.deadline = Some(start + opts.time_limit);
+    if opts.check_solver {
+        ctx.prover = crate::bv::Prover::new_checked();
+    }
+    let mut deadline = start + opts.time_limit;
+    if let Some(d) = opts.deadline {
+        deadline = deadline.min(d);
+    }
+    ctx.set_budget(opts.work_limit, opts.max_terms, Some(deadline));
     ctx.prover.rom = image
         .segments
         .iter()
@@ -1193,10 +1277,32 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                     }
                 }
                 Err(Stop::Inconclusive(why)) => {
-                    inconclusive.get_or_insert(why);
+                    // A prover that gave up because the function's budget ran out is a
+                    // limit, not a hard obligation.
+                    match ctx.check_deadline() {
+                        Err(Stop::Truncated(limit)) => {
+                            bounded.get_or_insert(limit);
+                        }
+                        _ => {
+                            inconclusive.get_or_insert(why);
+                        }
+                    }
                 }
                 Err(Stop::Mismatch(why, _)) => {
-                    out.report.status = Status::Mismatch(why);
+                    // A difference found while an object or function the source uses could not be
+                    // located in the image (its address was a free symbol on the source side)
+                    // says nothing about the code.
+                    let unlocated = ctx
+                        .names()
+                        .filter(|n| n.starts_with('&') && (n.contains("#g") || n.contains("#f")))
+                        .min()
+                        .map(|n| n[1..].rsplit_once('#').map_or(&n[1..], |p| p.0).to_string());
+                    out.report.status = match unlocated {
+                        Some(name) => Status::Unsupported(format!(
+                            "uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
+                        )),
+                        None => Status::Mismatch(why),
+                    };
                     break 'rounds;
                 }
                 Err(Stop::Unsupported(why)) => {
@@ -1205,8 +1311,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                 }
             }
             best_paths = best_paths.max(out.report.paths);
-            if start.elapsed() > opts.time_limit {
-                bounded.get_or_insert_with(|| "time limit".into());
+            if let Err(Stop::Truncated(limit)) = ctx.check_deadline() {
+                bounded.get_or_insert(limit);
                 break 'rounds;
             }
             if explored >= opts.limits.max_paths {
@@ -1238,11 +1344,16 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         out.bytes.clear();
     }
     out.report.millis = start.elapsed().as_millis();
+    let (_, sat_calls, conflicts, props) = ctx.prover.counters();
+    out.report.sat_calls = sat_calls;
+    out.report.conflicts = conflicts;
+    out.report.work = props / 1000 + ctx.tm.len() as u64;
     out
 }
 
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
+    report.data_issues.extend(env.data_notes.iter().cloned());
     for (i, g) in prog.globals.iter().enumerate() {
         if !g.defined {
             continue;
@@ -1271,19 +1382,141 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
     }
 }
 
+/// Internal-linkage functions that several symbols of the image could be (the same static name
+/// in several translation units, and no record of which file a symbol comes from): try each
+/// candidate and keep the assignment under which the code proves to be the function.
+fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) {
+    let pending = std::mem::take(&mut env.ambiguous);
+    if pending.is_empty() {
+        return;
+    }
+    let trial = Options {
+        only: Vec::new(),
+        time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        ..opts.clone()
+    };
+    let mut fits: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (fid, cands) in &pending {
+        let mut ok = Vec::new();
+        for &a in cands {
+            env.func_addr[*fid as usize] = Some(a);
+            let o = verify_function(prog, image, env, *fid, &trial);
+            let good = match o.report.status {
+                Status::Proved => true,
+                Status::Bounded(_) => o.report.paths > 0,
+                _ => false,
+            };
+            if good {
+                ok.push(a);
+            }
+        }
+        env.func_addr[*fid as usize] = None;
+        fits.push((*fid, ok));
+    }
+    // Most constrained first; identical bodies may fit several symbols, any pairing will do.
+    fits.sort_by_key(|f| f.1.len());
+    let mut taken: HashSet<u32> = HashSet::new();
+    for (fid, ok) in fits {
+        if let Some(&a) = ok.iter().find(|a| !taken.contains(a)) {
+            taken.insert(a);
+            env.bind_func(fid, a);
+        }
+    }
+}
+
+/// Stack size of a verification thread.  Terms are built and walked recursively and a long
+/// path nests them deeply; the stack is only reserved address space until it is used.
+const WORKER_STACK: usize = 512 << 20;
+
+/// Process-wide limit on functions being verified at once, so that several `verify` calls
+/// running concurrently (as in the test suite) share the CPUs instead of each starting one
+/// thread per CPU.
+struct Permit;
+
+static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Permit {
+    fn acquire(cap: usize) -> Permit {
+        let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= cap {
+            n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Permit
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FREED.notify_one();
+    }
+}
+
+/// Run `work` on every item, on up to `jobs` threads (0 = one per CPU), and return the results
+/// in the order of the items.  Each call is independent: it builds its own term store and
+/// solver and only reads the shared program and image.
+fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = match jobs {
+        0 => cpus,
+        n => n,
+    }
+    .min(items.len().max(1));
+    let cap = jobs.max(cpus);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..jobs)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(s, || {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&item) = items.get(i) else { break };
+                            let permit = Permit::acquire(cap);
+                            let r = work(item);
+                            drop(permit);
+                            results.lock().unwrap()[i] = Some(r);
+                        }
+                    })
+                    .expect("spawn verification thread")
+            })
+            .collect();
+        for h in handles {
+            if let Err(e) = h.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every item was processed"))
+        .collect()
+}
+
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
-    let env = CEnv::new(prog, image);
+    let mut env = CEnv::new(prog, image);
+    resolve_ambiguous(prog, image, &mut env, opts);
+    let env = env;
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
-    for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_none() || image.func(&f.name).is_none() {
-            continue;
-        }
-        if !opts.only.is_empty() && !opts.only.iter().any(|n| **n == *f.name) {
-            continue;
-        }
-        let o = verify_function(prog, image, &env, fid as u32, opts);
+    let todo: Vec<u32> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(fid, f)| f.body.is_some() && env.func_addr[*fid].is_some())
+        .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
+        .map(|(fid, _)| fid as u32)
+        .collect();
+    for o in run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts)) {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
@@ -1315,7 +1548,7 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     }
     let reached_funcs: HashSet<u32> = cov.iter().map(|&c| prog.cov_info[c as usize].0).collect();
     for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_some() && image.func(&f.name).is_none() && !reached_funcs.contains(&(fid as u32)) {
+        if f.body.is_some() && env.func_addr[fid].is_none() && !reached_funcs.contains(&(fid as u32)) {
             report.absent.push(f.name.to_string());
         }
     }
