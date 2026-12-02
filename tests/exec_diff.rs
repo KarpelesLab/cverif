@@ -314,7 +314,11 @@ fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
         Ok(x) => x,
         Err(why) => {
             // Which encodings does the executor accept that the reference does not model?
-            if std::env::var_os("CVERIF_DIFF_GAPS").is_some() && run_symbolic(&image, st, mode, &HashMap::new()).is_ok()
+            // An encoding the architecture leaves unpredictable, or one the reference does not
+            // know, must be refused: a core may do anything on it.
+            let strict = why.starts_with("Un");
+            if (strict || std::env::var_os("CVERIF_DIFF_GAPS").is_some())
+                && run_symbolic(&image, st, mode, &HashMap::new()).is_ok()
             {
                 let hw1 = u16::from_le_bytes([code[0], code[1]]);
                 let class = if is_wide(hw1) {
@@ -323,6 +327,14 @@ fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
                     format!("{:02x}xx", hw1 >> 8)
                 };
                 let kind = why.split('(').next().unwrap_or("").to_string();
+                let class = if kind.starts_with("Un") {
+                    disasm_hint(&code[..if is_wide(hw1) { 4 } else { 2 }])
+                } else {
+                    class
+                };
+                if strict {
+                    stats.failures.push(format!("executor accepts {kind} encoding {class}"));
+                }
                 *stats.gaps.entry(format!("{kind} {class}")).or_default() += 1;
             }
             return;

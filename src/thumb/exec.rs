@@ -49,6 +49,9 @@ pub struct Machine {
     flags: Flags,
     itstate: u8,
     pc: u32,
+    /// The pending jump is an interworking branch (BX, BLX, a load into the PC): its target must
+    /// have bit 0 set, since M-profile cores fault on a switch to ARM state.
+    exchange: bool,
     /// Jump to perform when execution resumes (return of a tail-called external function).
     resume_jump: Option<T>,
     /// Entry points (even addresses, ascending) a computed branch may reach as a known function.
@@ -130,6 +133,7 @@ impl Machine {
             data_covered: Vec::new(),
             flags: Flags::Nzcv(n, z, c, v),
             itstate: 0,
+            exchange: false,
             pc: entry & !1,
             resume_jump: None,
             targets: Vec::new(),
@@ -733,6 +737,7 @@ impl Machine {
                 if let Some((r, nv)) = wb {
                     self.regs[r as usize] = nv;
                 }
+                self.exchange = rt == 15;
                 self.set(rt, v)
             }
             Op::Store { rt, size, addr } => {
@@ -797,6 +802,7 @@ impl Machine {
                 let mut flow = Flow::Next;
                 for (r, v) in vals {
                     if let Flow::Jump(t) = self.set(r, v) {
+                        self.exchange = true;
                         flow = Flow::Jump(t);
                     }
                 }
@@ -842,8 +848,12 @@ impl Machine {
                 self.regs[14] = ctx.tm.konst(32, (next | 1) as u64);
                 Flow::CallTo(ctx.tm.konst(32, target as u64))
             }
-            Op::Bx { rm } => Flow::Jump(self.reg(ctx, rm)),
+            Op::Bx { rm } => {
+                self.exchange = true;
+                Flow::Jump(self.reg(ctx, rm))
+            }
             Op::Blx { rm } => {
+                self.exchange = true;
                 let t = self.reg(ctx, rm);
                 self.regs[14] = ctx.tm.konst(32, (next | 1) as u64);
                 Flow::CallTo(t)
@@ -1173,6 +1183,7 @@ impl Machine {
         classify: &dyn Fn(u32) -> Callee,
         ret_to: Option<u32>,
     ) -> R<Option<Exit>> {
+        let exchange = std::mem::take(&mut self.exchange);
         if target == lr0 {
             return Ok(Some(Exit::Return));
         }
@@ -1199,6 +1210,12 @@ impl Machine {
                 }
             }
         };
+        if exchange && v & 1 == 0 {
+            return Err(Stop::Unsupported(format!(
+                "interworking branch at {:#x} to {v:#x}: the Thumb bit is clear",
+                self.pc
+            )));
+        }
         let addr = v as u32 & !1;
         match classify(addr) {
             Callee::Internal => {
@@ -1233,6 +1250,14 @@ impl Machine {
             let Some(insn) = bytes.and_then(|b| decode(b, pc, in_it)) else {
                 return Err(Stop::Unsupported(format!("truncated instruction at {pc:#x}")));
             };
+            if let Some(b) = bytes {
+                let hw = |o: usize| b.get(o + 1).map_or(0, |&h| u32::from(u16::from_le_bytes([b[o], h])));
+                if super::strict::unpredictable(hw(0), if insn.len == 4 { hw(2) } else { 0 }, self.itstate) {
+                    return Err(Stop::Unsupported(format!(
+                        "instruction at {pc:#x} is architecturally unpredictable"
+                    )));
+                }
+            }
             self.covered.push((pc, insn.len));
             let next = pc.wrapping_add(insn.len as u32);
             if in_it {

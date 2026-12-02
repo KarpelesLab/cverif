@@ -1068,7 +1068,7 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                     cond: Cond::from_bits(cond as u8),
                     target: branch_target(pc, sext(imm, 21)),
                 })
-            } else if hw1 == 0xf3af && hw2 & 0xd7ff == 0x8000 {
+            } else if hw1 == 0xf3af && hw2 == 0x8000 {
                 Some(Op::Nop)
             } else if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
                 Some(Op::Udf)
