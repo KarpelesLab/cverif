@@ -318,3 +318,12 @@ fn weak_definitions_are_not_relied_upon() {
 fn two_allocations_are_two_blocks() {
     case("al", &["f"], &["f2"]);
 }
+
+/// A local, an `alloca` block and a variable-length array whose address a callee receives
+/// must be aligned for their type: the callee is compiled for that type (and an unaligned
+/// word access faults on ARMv6-M).  (Found in this pass by the mutation campaign: any
+/// address in the frame was accepted.)
+#[test]
+fn objects_handed_to_a_callee_are_aligned() {
+    case("align", &["f", "f2", "f3"], &[]);
+}

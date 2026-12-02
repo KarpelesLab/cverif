@@ -772,6 +772,22 @@ fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
     )))
 }
 
+/// The place the binary gives an object whose address a callee receives is aligned as the
+/// object's type requires: the callee, compiled for that type, may rely on it (and an
+/// unaligned word access faults on ARMv6-M).
+fn aligned(ctx: &mut Ctx, bb: T, align: u32, name: &str, what: &str) -> R<()> {
+    if align <= 1 {
+        return Ok(());
+    }
+    let mask = ctx.tm.konst(32, align as u64 - 1);
+    let low = ctx.tm.and(bb, mask);
+    let zero = ctx.tm.konst(32, 0);
+    let ok = ctx.tm.eq(low, zero);
+    frame_rule(ctx, ok, || {
+        format!("{what}: the binary keeps {name} at an address that is not aligned to {align} bytes")
+    })
+}
+
 /// `[a, a + an)` and `[b, b + bn)` do not overlap, for frame positions.
 fn apart(ctx: &mut Ctx, a: T, an: T, b: T, bn: T) -> T {
     let ae = ctx.tm.add(a, an);
@@ -835,6 +851,7 @@ fn bind_dynamic(
                     format!("{what}: binary places {name} over another local visible to the callee")
                 })?;
             }
+            aligned(ctx, bb, obj.align, name, what)?;
             esc.dynamic.insert(obj.base, (bb, size));
             // From here on the source's object and the binary's stack block are the same memory.
             can_bind(ctx, obj.base, bb, name, what)?;
@@ -1103,6 +1120,7 @@ fn match_value(
             } else {
                 ctx.tm.add_const(sp0, d as u64)
             };
+            aligned(ctx, bb, obj.align, name, what)?;
             esc.map.insert(base, (bb, d, obj.size));
             // From here on the source's object and the binary's stack slot are the same memory.
             can_bind(ctx, base, bb, name, what)?;
@@ -2586,7 +2604,17 @@ fn verify_attempt(
             if res.is_ok() && vacuity_audit() {
                 let never = ctx.tm.fals();
                 if ctx.check(never).is_ok() {
-                    eprintln!("vacuous: {}: a proved path that no input takes", f.name);
+                    let pc = ctx.pc.clone();
+                    let plain = matches!(ctx.prover.prove(&mut ctx.tm, &pc, never), crate::bv::Verdict::Proved);
+                    eprintln!(
+                        "vacuous: {}: a proved path that no input takes ({})",
+                        f.name,
+                        if plain {
+                            "its branch conditions contradict each other"
+                        } else {
+                            "only because of what the source is assumed not to do"
+                        }
+                    );
                 }
             }
             match res {

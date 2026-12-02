@@ -1133,6 +1133,9 @@ pub struct CExec<'a> {
     objs: HashMap<T, (u32, String)>,
     /// Declared types of the local variables among them.
     obj_types: HashMap<T, TypeId>,
+    /// Alignment of the objects that have one other than a word's: the binary must give an
+    /// object whose address a callee receives a place aligned for its type.
+    obj_aligns: HashMap<T, u32>,
     /// Those among them whose size is not a constant: base -> size in bytes.
     dyn_objs: HashMap<T, T>,
     /// Number of objects of dynamic size created on this path.
@@ -1237,6 +1240,7 @@ impl<'a> CExec<'a> {
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             obj_types: HashMap::new(),
+            obj_aligns: HashMap::new(),
             dyn_objs: HashMap::new(),
             dyn_count: 0,
             escaped: Vec::new(),
@@ -2332,6 +2336,13 @@ impl<'a> CExec<'a> {
                 }
                 let bytes = ctx.tm.scale(n, *es as u64);
                 let base = self.alloca(ctx, bytes)?;
+                // `alloca` memory suits any type; an array's elements are aligned for their
+                // size at most.
+                let align = match decl {
+                    Some(_) => 1u32 << (*es).max(1).trailing_zeros().min(3),
+                    None => 8,
+                };
+                self.obj_aligns.insert(base, align);
                 if let Some(d) = decl {
                     self.frames.last_mut().unwrap().vlas.push((*d, base));
                 }
@@ -3043,6 +3054,7 @@ impl<'a> CExec<'a> {
                 }
                 out.push(Escaped {
                     base,
+                    align: self.obj_aligns.get(&base).copied().unwrap_or(4),
                     size: 0,
                     dynamic: Some(Box::new(crate::sym::DynEscaped {
                         size: total,
@@ -3077,6 +3089,7 @@ impl<'a> CExec<'a> {
             out.push(Escaped {
                 base,
                 size,
+                align: self.obj_aligns.get(&base).copied().unwrap_or(4),
                 dynamic: None,
                 name,
                 pre,
@@ -3164,6 +3177,7 @@ impl<'a> CExec<'a> {
             let base = ctx.private_base(&name);
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             self.obj_types.insert(base, l.ty);
+            self.obj_aligns.insert(base, p.align_of(l.ty).clamp(1, 8));
             locals.push(base);
         }
         for (i, &v) in args.unwrap_or(&[]).iter().enumerate().take(f.nparams) {
