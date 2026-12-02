@@ -504,7 +504,8 @@ fn reg_use(op: &Op) -> (u16, u16) {
         Op::Bfi { rd, rn, .. } => (b(rd) | b(rn), b(rd)),
         Op::Bfc { rd, .. } => (b(rd), b(rd)),
         Op::Bfx { rd, rn, .. } | Op::Sat { rd, rn, .. } => (b(rn), b(rd)),
-        Op::Extend { rd, rn, rm, .. } => (o(rn) | b(rm), b(rd)),
+        Op::Extend { rd, rn, rm, .. } | Op::Extend16 { rd, rn, rm, .. } => (o(rn) | b(rm), b(rd)),
+        Op::Pack { rd, rn, rm, .. } => (b(rn) | b(rm), b(rd)),
         Op::Clz { rd, rm } | Op::Rbit { rd, rm } | Op::Rev { rd, rm } | Op::Rev16 { rd, rm } | Op::Revsh { rd, rm } => {
             (b(rm), b(rd))
         }
@@ -568,7 +569,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             Op::Cbz { .. } => f.cbz += 1,
             Op::Div { .. } => f.hw_divides += 1,
             Op::Movt { .. } => f.movw_movt += 1,
-            Op::MulHalves { .. } | Op::MulHigh { .. } => f.dsp_insns += 1,
+            Op::MulHalves { .. } | Op::MulHigh { .. } | Op::Extend16 { .. } | Op::Pack { .. } => f.dsp_insns += 1,
             Op::TableBranch { .. } => f.table_branches += 1,
             Op::Load { addr: Addr::Lit(_), .. } => f.literal_loads += 1,
             Op::Dp {

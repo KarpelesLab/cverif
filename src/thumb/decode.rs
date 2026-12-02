@@ -418,6 +418,24 @@ pub enum Op {
         rm: Reg,
         rotation: u8,
     },
+    /// PKHBT (`top` false): bottom half of `rn`, top half of `rm << amount`; PKHTB: top half of
+    /// `rn`, bottom half of `rm >> amount` (arithmetic, 0 meaning 32).  DSP extension.
+    Pack {
+        top: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        amount: u8,
+    },
+    /// SXTB16 / UXTB16 / SXTAB16 / UXTAB16 (DSP): bytes 0 and 2 of the rotated `rm`, extended
+    /// to halfwords, added halfword by halfword to `rn` if present.
+    Extend16 {
+        signed: bool,
+        rd: Reg,
+        rn: Option<Reg>,
+        rm: Reg,
+        rotation: u8,
+    },
     Clz {
         rd: Reg,
         rm: Reg,
@@ -1050,6 +1068,15 @@ fn decode32_dp_shifted_reg(hw1: u32, hw2: u32) -> Option<Op> {
     let rd = ((hw2 >> 8) & 15) as Reg;
     let rm = (hw2 & 15) as Reg;
     let imm5 = ((hw2 >> 10) & 0x1c) | ((hw2 >> 6) & 3);
+    if op == 6 && !s && hw2 & 0x10 == 0 {
+        return Some(Op::Pack {
+            top: hw2 & 0x20 != 0,
+            rd,
+            rn,
+            rm,
+            amount: imm5 as u8,
+        });
+    }
     let (shift, amount) = decode_imm_shift(hw2 >> 4, imm5);
     dp32(op, s, rd, rn, Operand::Reg { rm, shift, amount })
 }
@@ -1387,7 +1414,16 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
                 1 => (false, 2),
                 4 => (true, 1),
                 5 => (false, 1),
-                _ => return None, // SXTAB16 / UXTAB16
+                op @ (2 | 3) => {
+                    return Some(Op::Extend16 {
+                        signed: op == 2,
+                        rd,
+                        rn: if rn == 15 { None } else { Some(rn) },
+                        rm,
+                        rotation: (((hw2 >> 4) & 3) * 8) as u8,
+                    });
+                }
+                _ => return None,
             };
             return Some(Op::Extend {
                 signed,
@@ -1797,6 +1833,51 @@ impl fmt::Display for Op {
                     if signed { "s" } else { "u" },
                     if rn.is_some() { "a" } else { "" },
                     if size == 1 { "b" } else { "h" },
+                    R(rd)
+                )?;
+                if let Some(rn) = rn {
+                    write!(f, "{}, ", R(rn))?;
+                }
+                write!(f, "{}", R(rm))?;
+                if rotation != 0 {
+                    write!(f, ", ror #{rotation}")?;
+                }
+                Ok(())
+            }
+            Op::Pack {
+                top,
+                rd,
+                rn,
+                rm,
+                amount,
+            } => {
+                write!(
+                    f,
+                    "pkh{} {}, {}, {}",
+                    if top { "tb" } else { "bt" },
+                    R(rd),
+                    R(rn),
+                    R(rm)
+                )?;
+                match (top, amount) {
+                    (false, 0) => Ok(()),
+                    (false, n) => write!(f, ", lsl #{n}"),
+                    (true, 0) => write!(f, ", asr #32"),
+                    (true, n) => write!(f, ", asr #{n}"),
+                }
+            }
+            Op::Extend16 {
+                signed,
+                rd,
+                rn,
+                rm,
+                rotation,
+            } => {
+                write!(
+                    f,
+                    "{}xt{}b16 {}, ",
+                    if signed { "s" } else { "u" },
+                    if rn.is_some() { "a" } else { "" },
                     R(rd)
                 )?;
                 if let Some(rn) = rn {

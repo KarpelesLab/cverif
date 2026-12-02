@@ -1657,6 +1657,47 @@ impl Machine {
                 let v = self.insert_field(ctx, rd, mid, lsb, width);
                 self.set(rd, v)
             }
+            Op::Pack {
+                top,
+                rd,
+                rn,
+                rm,
+                amount,
+            } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let v = if top {
+                    let n = ctx.tm.konst(32, if amount == 0 { 31 } else { amount as u64 });
+                    let s = ctx.tm.ashr(b, n);
+                    let (hi, lo) = (ctx.tm.extract(a, 16, 16), ctx.tm.extract(s, 0, 16));
+                    ctx.tm.concat(hi, lo)
+                } else {
+                    let n = ctx.tm.konst(32, amount as u64);
+                    let s = ctx.tm.shl(b, n);
+                    let (hi, lo) = (ctx.tm.extract(s, 16, 16), ctx.tm.extract(a, 0, 16));
+                    ctx.tm.concat(hi, lo)
+                };
+                self.set(rd, v)
+            }
+            Op::Extend16 {
+                signed,
+                rd,
+                rn,
+                rm,
+                rotation,
+            } => {
+                let x = self.reg(ctx, rm);
+                let x = Self::ror_c(ctx, x, rotation);
+                let (b0, b2) = (ctx.tm.extract(x, 0, 8), ctx.tm.extract(x, 16, 8));
+                let (mut lo, mut hi) = (ctx.tm.resize(b0, 16, signed), ctx.tm.resize(b2, 16, signed));
+                if let Some(rn) = rn {
+                    let a = self.reg(ctx, rn);
+                    let (alo, ahi) = (ctx.tm.extract(a, 0, 16), ctx.tm.extract(a, 16, 16));
+                    lo = ctx.tm.add(alo, lo);
+                    hi = ctx.tm.add(ahi, hi);
+                }
+                let v = ctx.tm.concat(hi, lo);
+                self.set(rd, v)
+            }
             Op::Extend {
                 signed,
                 size,
