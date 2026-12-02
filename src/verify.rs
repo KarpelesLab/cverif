@@ -5,7 +5,7 @@
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::{CEnv, CExec};
 use crate::image::{Image, SymKind};
-use crate::sym::{ArgLoc, Ctx, Event, Limits, R, Stop, WordLoc, Write, arg_locs, arg_words};
+use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -19,6 +19,9 @@ pub struct Options {
     /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
     /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
+    /// Address ranges (first, last) of memory-mapped peripherals: the binary may access them
+    /// only where the source does.
+    pub mmio: Vec<(u32, u32)>,
     /// Worker threads (0 = one per available CPU).
     pub jobs: usize,
     /// Budget per function in deterministic work units: one per term built plus one per
@@ -33,6 +36,10 @@ pub struct Options {
     pub check_solver: bool,
 }
 
+/// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
+/// and the private peripheral bus with the vendor region above it.
+pub const DEFAULT_MMIO: [(u32, u32); 2] = [(0x4000_0000, 0x5fff_ffff), (0xe000_0000, 0xffff_ffff)];
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -44,6 +51,7 @@ impl Default for Options {
             max_terms: 20_000_000,
             deadline: None,
             check_solver: false,
+            mmio: DEFAULT_MMIO.to_vec(),
         }
     }
 }
@@ -190,6 +198,9 @@ impl Report {
     }
 }
 
+/// Extent of the stack below the entry stack pointer that no pointer argument can point into.
+const FRAME_SPAN: u32 = 1 << 20;
+
 /// Strip GCC's function-clone suffixes (`.constprop.0`, `.isra.0`, `.part.0`, `.cold`).
 fn base_name(name: &str) -> &str {
     match name.find('.') {
@@ -218,6 +229,7 @@ struct Job<'a> {
     /// Caller-provided memory for a structure result.
     ret_slot: Option<T>,
     lr0: T,
+    mmio: &'a [(u32, u32)],
 }
 
 /// The frame of the caller is not the function's to modify: every store the binary makes at or
@@ -364,7 +376,7 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
                     "{what}: depends on the unspecified magnitude of a string comparison result"
                 )));
             }
-            if ctx.mentions_private(c) || ctx.mentions_private(b) {
+            if ctx.mentions_unbound_private(c) || ctx.mentions_unbound_private(b) {
                 return Err(Stop::Unsupported(format!(
                     "{what}: the address of a local object escapes"
                 )));
@@ -407,7 +419,21 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
 }
 
 /// Prove that world memory is the same on both sides for every location either side wrote.
-fn compare_world(ctx: &mut Ctx, job: &Job, c_log: &[Write], c_epoch: u32, m: &Machine, what: &str) -> R<()> {
+///
+/// `exposed` lists the source's local objects that pointers of unknown origin may point into:
+/// a store through such a pointer that lands in one of them is not a store to world memory
+/// (the object's contents are compared separately).
+#[allow(clippy::too_many_arguments)]
+fn compare_world(
+    ctx: &mut Ctx,
+    job: &Job,
+    c_log: &[Write],
+    c_epoch: u32,
+    exposed: &[Exposed],
+    m: &Machine,
+    what: &str,
+    eq: &mut dyn FnMut(&mut Ctx, T, T, &str) -> R<()>,
+) -> R<()> {
     let mut seen: HashSet<(T, u8)> = HashSet::new();
     let entries: Vec<(T, u8)> = c_log
         .iter()
@@ -422,12 +448,29 @@ fn compare_world(ctx: &mut Ctx, job: &Job, c_log: &[Write], c_epoch: u32, m: &Ma
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
         let cv = ctx.read_world(c_log, addr, size, &mut c_init);
         let mut b_init = image_init(job.image, m.mem.epoch, None);
-        let bv = ctx.mem_read(&m.mem, addr, size, &mut b_init);
+        let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
         }
         let at = ctx.tm.show(addr);
-        prove_eq(ctx, cv, bv, &format!("{what}: {size}-byte value stored at {at}"))?;
+        let what = format!("{what}: {size}-byte value stored at {at}");
+        let mut elsewhere = ctx.tm.fals();
+        for e in exposed {
+            if ctx.may_point_into(addr, e) {
+                let inside = ctx.inside(addr, e);
+                elsewhere = ctx.tm.or(elsewhere, inside);
+            }
+        }
+        if ctx.tm.is_false(elsewhere) {
+            eq(ctx, cv, bv, &what)?;
+        } else if cv != bv {
+            // Only required when the store did not land in an exposed local.
+            let outside = ctx.tm.not(elsewhere);
+            ctx.pc.push(outside);
+            let r = eq(ctx, cv, bv, &what);
+            ctx.pc.pop();
+            r?;
+        }
     }
     Ok(())
 }
@@ -547,6 +590,11 @@ fn match_value(
                 ));
             }
             esc.map.insert(base, (bb, d, obj.size));
+            // From here on the source's object and the binary's stack slot are the same memory.
+            let same = ctx.tm.eq(base, bb);
+            ctx.pc.push(same);
+            ctx.bound.insert(base);
+            ctx.bound.insert(sp0);
             bb
         }
     };
@@ -589,8 +637,26 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             }
         };
         let what = format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name);
+        let (expect, got) = match ev.arg_masks.iter().find(|m| m.0 == i) {
+            Some(&(_, mask)) => {
+                let km = ctx.tm.konst(ctx.tm.width(expect), mask);
+                (ctx.tm.and(expect, km), ctx.tm.and(got, km))
+            }
+            None => (expect, got),
+        };
         match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
     }
+    // World memory first: a pointer to a local stored there tells where the binary keeps the local.
+    compare_world(
+        ctx,
+        job,
+        &ev.writes,
+        ev.epoch,
+        &ev.exposed,
+        m,
+        &format!("memory at call #{} to {}", k + 1, ev.name),
+        &mut |ctx, c, b, what| match_value(ctx, job, cx, esc, ev, (c, b), what),
+    )?;
     // Locals the callee can reach must hold the same contents on both sides.
     for obj in &ev.escaped {
         let name = obj.name.trim_start_matches('&');
@@ -623,14 +689,7 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             match_value(ctx, job, cx, esc, ev, (v, bv), &what)?;
         }
     }
-    compare_world(
-        ctx,
-        job,
-        &ev.writes,
-        ev.epoch,
-        m,
-        &format!("memory at call #{} to {}", k + 1, ev.name),
-    )
+    Ok(())
 }
 
 /// Effects of an external call that returned, on the binary's private memory: the callee may have
@@ -1025,6 +1084,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.vol = cx.volatile.clone();
+    m.mmio = job.mmio.to_vec();
+    m.plain = cx.plain_accesses(ctx);
+    m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
     for &(off, v) in &job.stack_args {
         let a = ctx.tm.add_const(job.regs[13], off as u64);
         ctx.mem_write(&mut m.mem, a, 4, v);
@@ -1071,6 +1133,18 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
                 m.mem.world.clear();
                 m.mem.epoch = ev.epoch + 1;
+                // The binary's copies of the locals the outside world can now reach.
+                m.mem.exposed = ev
+                    .exposed
+                    .iter()
+                    .filter_map(|e| {
+                        esc.map.get(&e.base).map(|&(bb, _, size)| Exposed {
+                            base: bb,
+                            size,
+                            since: e.since,
+                        })
+                    })
+                    .collect();
                 k += 1;
                 if ev.noreturn {
                     break;
@@ -1103,7 +1177,16 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
-                compare_world(ctx, job, &ev.writes, ev.epoch, &m, "memory at trap")?;
+                compare_world(
+                    ctx,
+                    job,
+                    &ev.writes,
+                    ev.epoch,
+                    &ev.exposed,
+                    &m,
+                    "memory at trap",
+                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                )?;
                 k += 1;
                 break;
             }
@@ -1181,9 +1264,30 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         }
                     }
                 }
-                compare_world(ctx, job, &cx.mem.world, cx.mem.epoch, &m, "memory at return")?;
+                compare_world(
+                    ctx,
+                    job,
+                    &cx.mem.world,
+                    cx.mem.epoch,
+                    &cx.mem.exposed,
+                    &m,
+                    "memory at return",
+                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                )?;
                 for r in (4..=11).chain([13]) {
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };
+                    if r == 13
+                        && let Some(d) = ctx.tm.const_diff(m.regs[13], job.regs[13])
+                        && d != 0
+                    {
+                        return Err(Stop::Mismatch(
+                            format!(
+                                "stack pointer at return: the binary leaves it {} bytes from its value at entry",
+                                d as u32 as i32
+                            ),
+                            None,
+                        ));
+                    }
                     prove_eq(
                         ctx,
                         job.regs[r],
@@ -1256,6 +1360,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         .filter(|s| !s.writable)
         .map(|s| (s.addr, s.data.clone()))
         .collect();
+    // Objects nothing can modify hold their initial contents on the binary side as well.
+    ctx.prover.rom.extend(env.frozen.iter().cloned());
     // Signature check.
     let scalar = |t| prog.is_scalar(t);
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
@@ -1347,6 +1453,13 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                 pre.push(ctx.tm.ult(v, two));
             }
         }
+        if prog.is_ptr(ty) {
+            // A pointer the caller passes cannot point into stack the function has yet to allocate.
+            let below = ctx.tm.add_const(regs[13], (FRAME_SPAN as u64).wrapping_neg());
+            let d = ctx.tm.sub(v, below);
+            let span = ctx.tm.konst(32, FRAME_SPAN as u64);
+            pre.push(ctx.tm.ule(span, d));
+        }
         args.push(v);
     }
     let job = Job {
@@ -1361,6 +1474,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         struct_args,
         ret_slot,
         lr0,
+        mmio: &opts.mmio,
     };
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;
@@ -1488,6 +1602,10 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         };
         let Some(got) = image.read(addr, expect.len() as u32) else {
+            if env.is_synthetic(addr) {
+                // The compiler folded every use of the object: it has no storage to compare.
+                continue;
+            }
             if image.segments.iter().all(|s| !s.writable) {
                 // Raw image: RAM contents are not part of the file.
                 continue;
