@@ -382,17 +382,14 @@ impl Program {
         }
         let mut param: Option<u32> = None;
         for b in &body.blocks {
-            match &b.term {
-                Term::Ret(Some(e)) => {
-                    let k = strip(self, e)?;
-                    if param.is_some_and(|q| q != k) {
-                        return None;
-                    }
-                    param = Some(k);
+            // Flowing off the end of a function whose value the caller uses is undefined
+            // (C11 6.9.1p12): only the returns that give a value count.
+            if let Term::Ret(Some(e)) = &b.term {
+                let k = strip(self, e)?;
+                if param.is_some_and(|q| q != k) {
+                    return None;
                 }
-                // Flowing off the end of a function whose value the caller uses is undefined
-                // (C11 6.9.1p12): only the returns that give a value count.
-                _ => {}
+                param = Some(k);
             }
         }
         let k = param.filter(|&k| (k as usize) < f.nparams)?;

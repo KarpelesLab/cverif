@@ -648,6 +648,8 @@ fn explore(
     depths: &[usize],
 ) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    // (score, branch decisions, targets of backward jumps, block boundaries passed)
+    #[allow(clippy::type_complexity)]
     let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>)> = None;
     'search: for &depth in depths {
         ctx.limits.max_depth = depth;
