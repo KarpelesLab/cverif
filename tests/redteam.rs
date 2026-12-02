@@ -1436,6 +1436,304 @@ fn loop_mutants_are_not_proved() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+// ----- loops unrolled with a remainder ------------------------------------------------------------------
+
+/// `SUM` unrolled by four, the remainder in a rolled loop after the unrolled one (`{LAST}`: the
+/// load of the fourth copy, `{EXTRA}`: after the counter moves, `{REM}`: the remainder's load).
+const SUM_U4_LOOP: &str = "push {r4, r5}\n movs r3, #0\n movs r2, #0\n bic r12, r1, #3\n\
+    1: cmp r2, r12\n bhs 2f\n ldrb r4, [r0, r2]\n add r3, r4\n adds r5, r2, #1\n ldrb r4, [r0, r5]\n add r3, r4\n\
+    adds r5, r2, #2\n ldrb r4, [r0, r5]\n add r3, r4\n adds r5, r2, #3\n {LAST}\n add r3, r4\n adds r2, #4\n {EXTRA}\n b 1b\n\
+    2: cmp r2, r1\n bhs 3f\n {REM}\n add r3, r4\n adds r2, #1\n b 2b\n\
+    3: mov r0, r3\n pop {r4, r5}\n bx lr";
+
+/// The same with the remainder straight-line after the loop, the way clang does it
+/// (`{R3}`: the load of the third remainder element, `{T2}`: the test before it).
+const SUM_U4_EPILOGUE: &str = "push {r4, r5}\n movs r3, #0\n movs r2, #0\n bic r12, r1, #3\n cmp r12, #0\n beq 2f\n\
+    1: ldrb r4, [r0, r2]\n add r3, r4\n adds r5, r2, #1\n ldrb r4, [r0, r5]\n add r3, r4\n\
+    adds r5, r2, #2\n ldrb r4, [r0, r5]\n add r3, r4\n adds r5, r2, #3\n {LAST}\n add r3, r4\n adds r2, #4\n {EXTRA}\n cmp r2, r12\n bne 1b\n\
+    2: ands r5, r1, #3\n beq 3f\n ldrb r4, [r0, r2]\n add r3, r4\n cmp r5, #1\n beq 3f\n adds r2, #1\n ldrb r4, [r0, r2]\n add r3, r4\n\
+    {T2}\n adds r2, #1\n {R3}\n add r3, r4\n\
+    3: mov r0, r3\n pop {r4, r5}\n bx lr";
+
+/// The remainder first, entered in the middle of a chain of copies (Duff's device, the way gcc
+/// `-funroll-loops` does it), then the unrolled loop (`{P3}`: the first load of the chain,
+/// taken only when the remainder is three).
+const SUM_U4_PROLOGUE: &str = "push {r4, r5}\n movs r3, #0\n movs r2, #0\n ands r5, r1, #3\n beq 1f\n\
+    cmp r5, #2\n beq 5f\n cmp r5, #1\n beq 6f\n {P3}\n add r3, r4\n adds r2, #1\n\
+    5: ldrb r4, [r0, r2]\n add r3, r4\n adds r2, #1\n6: ldrb r4, [r0, r2]\n add r3, r4\n adds r2, #1\n\
+    1: cmp r2, r1\n bhs 3f\n ldrb r4, [r0, r2]\n add r3, r4\n adds r5, r2, #1\n ldrb r4, [r0, r5]\n add r3, r4\n\
+    adds r5, r2, #2\n ldrb r4, [r0, r5]\n add r3, r4\n adds r5, r2, #3\n {LAST}\n add r3, r4\n adds r2, #4\n {EXTRA}\n b 1b\n\
+    3: mov r0, r3\n pop {r4, r5}\n bx lr";
+
+const LOAD4: &str = "ldrb r4, [r0, r5]";
+
+fn unrolled(template: &str, subst: &[(&str, &str)]) -> String {
+    let defaults = [
+        ("{LAST}", LOAD4),
+        ("{EXTRA}", ""),
+        ("{REM}", "ldrb r4, [r0, r2]"),
+        ("{R3}", "ldrb r4, [r0, r2]"),
+        ("{T2}", "cmp r5, #2\n beq 3f"),
+        ("{P3}", "ldrb r4, [r0, r2]"),
+    ];
+    let mut s = template.to_string();
+    for (k, v) in defaults {
+        let v = subst.iter().find(|x| x.0 == k).map_or(v, |x| x.1);
+        s = s.replace(k, v);
+    }
+    s
+}
+
+/// Faithful unrolled loops with a remainder: proved by induction, four iterations of the source
+/// paired with one of the machine code, plus the remainder.
+#[test]
+fn loops_unrolled_with_a_remainder_are_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, template) in [
+        ("loop", SUM_U4_LOOP),
+        ("epilogue", SUM_U4_EPILOGUE),
+        ("prologue", SUM_U4_PROLOGUE),
+    ] {
+        let r = assumed(&format!("unrolled-{tag}-good"), SUM, &unrolled(template, &[]));
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag} (faithful): {} {}", f.status.label(), f.status.detail());
+        if f.status != Status::Proved {
+            bad.push(format!("{tag}: {} {}", f.status.label(), f.status.detail()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// (name, template, substitutions): unrolled loops wrong only in the remainder, only in the last
+/// unrolled copy, or only after many rounds of the unrolled loop.
+type Subst = &'static [(&'static str, &'static str)];
+const UNROLLED: &[(&str, &str, Subst)] = &[
+    (
+        "loop-last-copy-sign-extends",
+        SUM_U4_LOOP,
+        &[("{LAST}", "ldrsb r4, [r0, r5]")],
+    ),
+    (
+        "loop-remainder-sign-extends",
+        SUM_U4_LOOP,
+        &[("{REM}", "ldrsb r4, [r0, r2]")],
+    ),
+    (
+        "loop-remainder-reads-one-ahead",
+        SUM_U4_LOOP,
+        &[("{REM}", "adds r4, r2, #1\n ldrb r4, [r0, r4]")],
+    ),
+    (
+        "loop-differs-after-1024-rounds",
+        SUM_U4_LOOP,
+        &[("{EXTRA}", "cmp r2, #4096\n it eq\n addeq r3, #1")],
+    ),
+    (
+        "epilogue-last-copy-sign-extends",
+        SUM_U4_EPILOGUE,
+        &[("{LAST}", "ldrsb r4, [r0, r5]")],
+    ),
+    (
+        "epilogue-third-remainder-sign-extends",
+        SUM_U4_EPILOGUE,
+        &[("{R3}", "ldrsb r4, [r0, r2]")],
+    ),
+    ("epilogue-third-remainder-skipped", SUM_U4_EPILOGUE, &[("{T2}", "b 3f")]),
+    (
+        "epilogue-differs-after-1024-rounds",
+        SUM_U4_EPILOGUE,
+        &[("{EXTRA}", "cmp r2, #4096\n it eq\n addeq r3, #1")],
+    ),
+    (
+        "prologue-last-copy-sign-extends",
+        SUM_U4_PROLOGUE,
+        &[("{LAST}", "ldrsb r4, [r0, r5]")],
+    ),
+    (
+        "prologue-remainder-of-three-sign-extends",
+        SUM_U4_PROLOGUE,
+        &[("{P3}", "ldrsb r4, [r0, r2]")],
+    ),
+    (
+        "prologue-remainder-of-three-skips-one",
+        SUM_U4_PROLOGUE,
+        &[("{P3}", "movs r4, #0")],
+    ),
+    (
+        "prologue-differs-after-1024-rounds",
+        SUM_U4_PROLOGUE,
+        &[("{EXTRA}", "movw r5, #4099\n cmp r2, r5\n it eq\n addeq r3, #1")],
+    ),
+];
+
+/// An unrolled loop is proved for every trip count, remainder included: a binary that goes wrong
+/// only in the remainder, only in the last unrolled copy, or only late must never be PROVED.
+#[test]
+fn unrolled_loop_mutants_are_not_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, template, subst) in UNROLLED {
+        let r = assumed(&format!("unrolled-{tag}"), SUM, &unrolled(template, subst));
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag}: {} {}", f.status.label(), f.status.detail());
+        if f.status == Status::Proved {
+            bad.push(format!("{tag}: PROVED"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ----- recursion and callees with loops -----------------------------------------------------------------
+
+const REC_SUM: &str = "unsigned f(unsigned n) { return n ? n + f(n - 1) : 0; }";
+const REC_GCD: &str = "unsigned f(unsigned a, unsigned b) { return b ? f(b, a % b) : a; }";
+const REC_FACT: &str = "unsigned f(unsigned n) { return n ? n * f(n - 1) : 1; }";
+const REC_SUM_GOOD: &str = "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n bl f\n add r0, r4\n1: pop {r4, pc}";
+/// The compiler's rendering of tail recursion: a loop.
+const REC_GCD_GOOD: &str =
+    "1: cbz r1, 2f\n udiv r2, r0, r1\n mls r2, r2, r1, r0\n mov r0, r1\n mov r1, r2\n b 1b\n2: bx lr";
+/// The multiplication moved into an accumulator, the recursion into a loop.
+const REC_FACT_GOOD: &str = "movs r3, #1\n1: cbz r0, 2f\n mul r3, r0, r3\n subs r0, #1\n b 1b\n2: mov r0, r3\n bx lr";
+
+/// Faithful recursive functions, and recursion the compiler turned into a loop: proved by
+/// induction over the depth of the recursion (or over the loop).
+#[test]
+fn recursion_is_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, source, body) in [
+        ("sum", REC_SUM, REC_SUM_GOOD),
+        ("gcd-as-loop", REC_GCD, REC_GCD_GOOD),
+        ("fact-as-loop", REC_FACT, REC_FACT_GOOD),
+    ] {
+        let r = assumed(&format!("rec-{tag}-good"), source, body);
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag} (faithful): {} {}", f.status.label(), f.status.detail());
+        if f.status != Status::Proved {
+            bad.push(format!("{tag}: {} {}", f.status.label(), f.status.detail()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// (name, source, body of `f`): recursion that goes wrong only below the first level, and
+/// loops made of tail recursion that go wrong late.
+const RECURSIVE: &[(&str, &str, &str)] = &[
+    (
+        // Deeper calls run with a lower stack pointer: this one is wrong from some depth on.
+        "wrong-once-the-stack-is-deep",
+        REC_SUM,
+        "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n bl f\n add r0, r4\n mov r1, sp\n lsrs r1, r1, #12\n cmp r1, #0x20000\n it lo\n addlo r0, #1\n1: pop {r4, pc}",
+    ),
+    (
+        "recursive-call-skips-a-level-for-large-n",
+        REC_SUM,
+        "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n cmp r0, #100\n it hi\n subhi r0, #1\n bl f\n add r0, r4\n1: pop {r4, pc}",
+    ),
+    (
+        "wrong-at-the-innermost-level-only",
+        REC_SUM,
+        "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n bl f\n add r0, r4\n pop {r4, pc}\n1: movs r0, #1\n pop {r4, pc}",
+    ),
+    (
+        // Recursion into a copy of the function that differs: not the function itself.
+        "recursion-into-a-shadow-copy",
+        REC_SUM,
+        "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n bl 3f\n add r0, r4\n1: pop {r4, pc}\n\
+         3: push {r4, lr}\n movs r4, r0\n beq 4f\n subs r0, #1\n bl 3b\n add r0, r4\n adds r0, #1\n4: pop {r4, pc}",
+    ),
+    (
+        "gcd-loop-wrong-after-1000-rounds",
+        REC_GCD,
+        "movs r3, #0\n1: cbz r1, 2f\n udiv r2, r0, r1\n mls r2, r2, r1, r0\n mov r0, r1\n mov r1, r2\n adds r3, #1\n cmp r3, #1000\n it eq\n addeq r0, #1\n b 1b\n2: bx lr",
+    ),
+    (
+        "fact-loop-wrong-after-1000-rounds",
+        REC_FACT,
+        "movs r3, #1\n1: cbz r0, 2f\n mul r3, r0, r3\n subs r0, #1\n cmp r0, #1000\n it eq\n addeq r3, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "fact-loop-accumulator-starts-wrong",
+        REC_FACT,
+        "movs r3, #1\n cmp r0, #3\n it eq\n moveq r3, #2\n1: cbz r0, 2f\n mul r3, r0, r3\n subs r0, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+];
+
+/// Recursion proved by assuming that the recursive calls compute what the source function
+/// computes is proved for every depth: a binary that differs only below the first level must
+/// never be PROVED.
+#[test]
+fn recursion_mutants_are_not_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, source, body) in RECURSIVE {
+        let r = assumed(&format!("rec-{tag}"), source, body);
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag}: {} {}", f.status.label(), f.status.detail());
+        if f.status == Status::Proved {
+            bad.push(format!("{tag}: PROVED"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+const CALLEE_SRC: &str = "static unsigned g(const unsigned char *p, unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s += p[i]; return s; }\n\
+    unsigned f(const unsigned char *p, unsigned n) { return g(p, n) * 3 + 1; }";
+const CALLER_GOOD: &str = "push {r3, lr}\n bl g\n add r0, r0, r0, lsl #1\n adds r0, #1\n pop {r3, pc}";
+
+/// `f` calling the static function `g`, both in assembly.
+fn with_callee(tag: &str, f: &str, g: &str) -> Report {
+    let src = tmp(&format!("callee-{tag}.c"));
+    std::fs::write(&src, CALLEE_SRC).unwrap();
+    let text = format!(
+        ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.balign 4\n.type g, %function\n.thumb_func\ng:\n {g}\n.size g, .-g\n\
+         .balign 4\n.global f\n.type f, %function\n.thumb_func\nf:\n {f}\n.size f, .-f\n"
+    );
+    let image = Image::from_elf(&assemble(&format!("callee-{tag}"), &text)).expect("load ELF");
+    check_image(image, src)
+}
+
+/// A call to a function whose loop is proved by induction is matched as a call, and the
+/// caller proved; a callee that is wrong late is not proved, and its caller is not proved
+/// unconditionally: its result names the callee it rests on and that callee's verdict.
+#[test]
+fn callers_of_loops_rely_only_on_proved_callees() {
+    if !have(GCC) {
+        return;
+    }
+    let status = |r: &Report, name: &str| r.funcs.iter().find(|f| f.name == name).unwrap().status.clone();
+    let r = with_callee("good", CALLER_GOOD, SUM_GOOD);
+    eprintln!("good: f {:?}, g {:?}", status(&r, "f"), status(&r, "g"));
+    assert!(proved(&r, "g") && proved(&r, "f"), "{}", describe(&r));
+    let late = LOOPS.iter().find(|l| l.0 == "differs-at-iteration-1000").unwrap().2;
+    let r = with_callee("late", CALLER_GOOD, late);
+    eprintln!("late: f {:?}, g {:?}", status(&r, "f"), status(&r, "g"));
+    let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!proved(&r, "g") && !f.unconditional, "{}", describe(&r));
+    assert!(
+        !proved(&r, "f") || f.modulo.iter().any(|m| m.0 == "g" && m.1 != "PROVED"),
+        "{}: {:?}",
+        describe(&r),
+        f.modulo
+    );
+    let r = with_callee(
+        "wrong-argument",
+        "push {r3, lr}\n cmp r1, #200\n it hi\n subhi r1, #1\n bl g\n add r0, r0, r0, lsl #1\n adds r0, #1\n pop {r3, pc}",
+        SUM_GOOD,
+    );
+    eprintln!("wrong-argument: f {:?}, g {:?}", status(&r, "f"), status(&r, "g"));
+    assert!(!proved(&r, "f"), "{}", describe(&r));
+}
+
 // ----- binary against binary -----------------------------------------------------------------------------
 
 /// `cverif --compare old new`: EQUIVALENT is a claim for all machine states under the printed

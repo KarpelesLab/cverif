@@ -1146,7 +1146,8 @@ pub struct CExec<'a> {
     /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
     pub indirect: Vec<(usize, T)>,
     /// Functions (by index) whose calls are observable events although the source defines
-    /// them: the binary calls their code, which is verified on its own.
+    /// them: the binary calls their code, which is verified on its own (and, in a proof by
+    /// induction over recursion, the function itself).
     pub opaque: std::sync::Arc<Vec<bool>>,
     /// A call through a pointer that is not pinned to one function is an event (with the
     /// pointer as its target) instead of a case split over every function of the program.
@@ -1181,6 +1182,8 @@ pub struct CExec<'a> {
     pub last_br: Option<(usize, bool)>,
     /// `asm` statements executed on this path.
     asm_runs: u32,
+    /// Live `restrict` pointers when the outermost activation started.
+    seg_restricts: usize,
 }
 
 /// The C-side state when control reached a cut block.
@@ -1268,6 +1271,7 @@ impl<'a> CExec<'a> {
             cut_snaps: Vec::new(),
             last_br: None,
             asm_runs: 0,
+            seg_restricts: 0,
         }
     }
 
@@ -3506,11 +3510,31 @@ impl<'a> CExec<'a> {
                 ctx.pc.push(c);
             }
         }
+        if self.frames.len() == 1 {
+            self.seg_restricts = live_restricts;
+        }
         let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none());
+        self.end_frame(r, live_restricts)
+    }
+
+    /// Continue a segment that stopped at cut block `block` (see `run_segment`), until it
+    /// returns or arrives at a cut block for the `cut_stop`-th time (counting all arrivals so
+    /// far).  The arrival it stopped at is not counted again.
+    pub fn resume(&mut self, ctx: &mut Ctx, block: usize) -> R<BodyEnd> {
+        let p = self.prog();
+        let fid = self.frames.last().expect("a live frame").func;
+        let f = &p.funcs[fid as usize];
+        let body = f.body.as_ref().expect("a function with a body");
+        let r = self.run_body(ctx, body, f.ty.ret, block, true);
+        self.end_frame(r, self.seg_restricts)
+    }
+
+    fn end_frame(&mut self, r: R<BodyEnd>, live_restricts: usize) -> R<BodyEnd> {
         if let Ok(BodyEnd::Cut(_)) = r {
             // Stopped at a cut point: the frame stays live for the state to be examined.
             return r;
         }
+        let va = self.frames.last().and_then(|f| f.va);
         self.restricts.truncate(live_restricts);
         if let Some(base) = va {
             self.mem.private.remove(&base);

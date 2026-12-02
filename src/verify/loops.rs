@@ -54,6 +54,31 @@ enum Cand {
     Lin(usize, View, u64, T),
 }
 
+/// A 32-bit location of the relation: of the source (`C`) or of the machine code (`M`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VRef {
+    C(usize),
+    M(usize),
+}
+
+/// A fact about the values of locations at the cut point, believed to hold on every arrival.
+/// Unrolled loops need them: the machine code tests its exit once per several iterations of
+/// the source, which is only right because the counter stays a multiple of the unrolling
+/// factor and below the bound rounded down to one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VFact {
+    /// `a < b`, unsigned.
+    Ult(VRef, VRef),
+    /// `a <= b`, unsigned.
+    Ule(VRef, VRef),
+    /// `a & mask == c`.
+    Low(VRef, u64, u64),
+    /// `(b - a) & mask == c`.
+    DiffLow(VRef, VRef, u64, u64),
+    /// `b - a >= d`, unsigned: at least one more round of an unrolled loop to go.
+    Gap(VRef, VRef, u64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     Reg(u8),
@@ -105,6 +130,12 @@ struct Cut {
     /// Comparisons between variables of the source believed to hold on every arrival.
     facts: Vec<(Expr, bool)>,
     fail_facts: BTreeSet<usize>,
+    /// Facts about the values of the locations (see `VFact`).
+    vfacts: Vec<VFact>,
+    fail_vfacts: BTreeSet<usize>,
+    /// The base case stops the source at the first of its arrivals that agrees with the
+    /// machine's first arrival in the value of an induction variable, not after `lead` arrivals.
+    sync: bool,
     /// World memory is not modified by the loop: both sides keep the write log of the first arrival.
     world_same: bool,
     c_world: Vec<Write>,
@@ -124,6 +155,7 @@ impl Cut {
         !self.fail_c.is_empty()
             || !self.fail_m.is_empty()
             || !self.fail_facts.is_empty()
+            || !self.fail_vfacts.is_empty()
             || self.fail_pred
             || self.fail_world
             || self.grew
@@ -432,11 +464,14 @@ struct Pair {
     pc: u32,
     lead: usize,
     ratio: usize,
+    sync: bool,
 }
 
 struct Explored {
     c: Vec<CutSnap>,
     m: Vec<MachSnap>,
+    /// A model of the path's condition.
+    env: Option<Box<crate::term::Env>>,
 }
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -448,6 +483,7 @@ fn explore(
     loops: &[CLoop],
     range: (u32, u32),
     depths: &[usize],
+    long: bool,
 ) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let mut best: Option<(usize, Vec<bool>, Vec<u32>)> = None;
@@ -458,6 +494,7 @@ fn explore(
             ctx.restart(pre);
             let ctl = SegCtl {
                 c_cuts: &watch,
+                visits: long,
                 ..Default::default()
             };
             match run_seg(ctx, job, &ctl) {
@@ -473,10 +510,21 @@ fn explore(
                         .copied()
                         .filter(|&a| a >= range.0 && a < range.1)
                         .collect();
-                    // Prefer a path on which the machine code looped too.
-                    let score = twice * 2 + usize::from(!targets.is_empty());
+                    // Prefer a path on which the machine code looped too; on a long path, one on
+                    // which it went round a loop more than once (an unrolled loop entered in the
+                    // middle jumps backwards once before it loops).
+                    let rounds = targets
+                        .iter()
+                        .map(|t| end.m.visits.as_ref().and_then(|v| v.get(t)).map_or(0, |&n| n as usize))
+                        .max()
+                        .unwrap_or(0);
+                    let score = if long {
+                        twice * 3 + rounds.min(3)
+                    } else {
+                        twice * 2 + usize::from(!targets.is_empty())
+                    };
                     if twice > 0 && best.as_ref().is_none_or(|b| score > b.0) {
-                        let done = twice == loops.len() && !targets.is_empty();
+                        let done = twice == loops.len() && if long { rounds >= 3 } else { !targets.is_empty() };
                         best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets));
                         if done {
                             break 'search;
@@ -496,6 +544,10 @@ fn explore(
                 }
             }
             if !ctx.next_path() {
+                // Every path within this depth was seen: a long path may still need more.
+                if long {
+                    break;
+                }
                 break 'search;
             }
         }
@@ -517,10 +569,94 @@ fn explore(
         ..Default::default()
     };
     let end = run_seg(ctx, job, &ctl).ok()?;
+    let f = ctx.tm.fals();
+    let env = match ctx.check(f) {
+        Err(Some(env)) => Some(env),
+        _ => None,
+    };
     Some(Explored {
         c: end.cx.cut_snaps,
         m: end.m.cut_snaps,
+        env,
     })
+}
+
+/// The arrivals of the source at `block` that correspond to the first two arrivals of the
+/// machine code at `pc` on the explored path: those at which the most variables of the source
+/// that change in the loop have their value in a register.
+fn align(ctx: &mut Ctx, job: &Job, ex: &Explored, block: usize, pc: u32) -> Option<(usize, usize)> {
+    let p = job.prog;
+    let f = &p.funcs[job.fid as usize];
+    let cs: Vec<&CutSnap> = ex.c.iter().filter(|s| s.block == block).collect();
+    let ms: Vec<&MachSnap> = ex.m.iter().filter(|s| s.pc == pc).take(2).collect();
+    if ms.len() < 2 || cs.len() < 3 {
+        return None;
+    }
+    let mut places = Vec::new();
+    for (i, l) in f.locals.iter().enumerate() {
+        let size = p.size_of(l.ty).unwrap_or(0);
+        if matches!(size, 1 | 2 | 4) && p.is_scalar(l.ty) {
+            let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, l.name));
+            places.push(Place::Mem {
+                base,
+                off: 0,
+                size: size as u8,
+            });
+        }
+    }
+    // Values of the variables at each arrival, seen as 32-bit values both ways.
+    let vals: Vec<Vec<[T; 2]>> = cs
+        .iter()
+        .map(|c| {
+            places
+                .iter()
+                .map(|&pl| {
+                    let v = c_read(ctx, job, &c.mem, pl);
+                    let w = ctx.tm.width(v);
+                    if w == 32 {
+                        [v, v]
+                    } else {
+                        [ctx.tm.resize(v, 32, false), ctx.tm.resize(v, 32, true)]
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let variant: Vec<usize> = (0..places.len())
+        .filter(|&k| vals.iter().any(|v| v[k][0] != vals[0][k][0]))
+        .collect();
+    // The registers holding each variable at the machine's first arrival must hold it at the
+    // second too.
+    let regs_of = |m: &MachSnap, a: usize, k: usize| -> Vec<usize> {
+        (0..13).filter(|&r| vals[a][k].contains(&m.regs[r])).collect()
+    };
+    let pick = |scores: Vec<usize>| -> Option<usize> {
+        let top = *scores.iter().max()?;
+        let hits: Vec<usize> = (0..scores.len()).filter(|&a| scores[a] == top).collect();
+        (top > 0 && hits.len() == 1).then(|| hits[0])
+    };
+    // As many writes to memory outside the frame so far, on both sides.
+    let writes = |m: &MachSnap, a: usize| usize::from(m.mem.world.len() == cs[a].mem.world.len());
+    let a1 = pick(
+        (0..cs.len())
+            .map(|a| variant.iter().filter(|&&k| !regs_of(ms[0], a, k).is_empty()).count() + writes(ms[0], a))
+            .collect(),
+    )?;
+    let held: Vec<(usize, Vec<usize>)> = variant.iter().map(|&k| (k, regs_of(ms[0], a1, k))).collect();
+    let a2 = pick(
+        (0..cs.len())
+            .map(|a| {
+                held.iter()
+                    .filter(|(k, rs)| rs.iter().any(|&r| vals[a][*k].contains(&ms[1].regs[r])))
+                    .count()
+                    + writes(ms[1], a)
+            })
+            .collect(),
+    )?;
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        eprintln!("align ({block}, {pc:#x}): {a1} {a2}");
+    }
+    Some((a1, a2))
 }
 
 /// Build the cut point (block, address) with the facts suggested by the explored path.
@@ -700,6 +836,12 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     } else {
         pred_exprs.clear();
     }
+    let vfacts = match (&cv2, &mv2, &ex.env) {
+        (Some(cv2), Some(mv2), Some(env)) if plan.ratio > 1 || plan.sync => {
+            guess_vfacts(ctx, job, &c_locs, &m_locs, (&cv1, cv2), (&mv1, mv2), env)
+        }
+        _ => Vec::new(),
+    };
     let world_same = second.is_none_or(|(c2, m2)| {
         same_log(&c1.mem.world, &c2.mem.world)
             && same_log(&m1.mem.world, &m2.mem.world)
@@ -719,6 +861,9 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         pred_exprs,
         facts: simple_facts(p, f.body.as_ref()?),
         fail_facts: BTreeSet::new(),
+        vfacts,
+        fail_vfacts: BTreeSet::new(),
+        sync: plan.sync,
         world_same,
         c_world: c1.mem.world.clone(),
         c_epoch: c1.mem.epoch,
@@ -730,6 +875,125 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         fail_world: false,
         grew: false,
     })
+}
+
+/// The condition a fact states about the given values of the locations.
+fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
+    let val = |r: VRef| match r {
+        VRef::C(i) => cvals[i],
+        VRef::M(i) => mvals[i],
+    };
+    match f {
+        VFact::Ult(a, b) => ctx.tm.ult(val(a), val(b)),
+        VFact::Ule(a, b) => ctx.tm.ule(val(a), val(b)),
+        VFact::Low(a, mask, c) => {
+            let m = ctx.tm.konst(32, mask);
+            let x = ctx.tm.and(val(a), m);
+            let k = ctx.tm.konst(32, c);
+            ctx.tm.eq(x, k)
+        }
+        VFact::Gap(a, b, d) => {
+            let x = ctx.tm.sub(val(b), val(a));
+            let k = ctx.tm.konst(32, d);
+            ctx.tm.ule(k, x)
+        }
+        VFact::DiffLow(a, b, mask, c) => {
+            let d = ctx.tm.sub(val(b), val(a));
+            let m = ctx.tm.konst(32, mask);
+            let x = ctx.tm.and(d, m);
+            let k = ctx.tm.konst(32, c);
+            ctx.tm.eq(x, k)
+        }
+    }
+}
+
+/// Facts about the values of 32-bit locations that hold at both arrivals of the explored path
+/// (`env` is a model of it): orders between a location that changes and one that does not, and
+/// the low bits of a location that changes by a multiple of a power of two (alone, or its
+/// distance to one that does not change).
+#[allow(clippy::too_many_arguments)]
+fn guess_vfacts(
+    ctx: &mut Ctx,
+    job: &Job,
+    c_locs: &[Loc],
+    m_locs: &[Loc],
+    (cv1, cv2): (&[T], &[T]),
+    (mv1, mv2): (&[T], &[T]),
+    env: &crate::term::Env,
+) -> Vec<VFact> {
+    let mut out = Vec::new();
+    for side in 0..2 {
+        type Side<'x> = (&'x [Loc], &'x [T], &'x [T], fn(usize) -> VRef);
+        let (locs, v1, v2, mk): Side = if side == 0 {
+            (c_locs, cv1, cv2, VRef::C)
+        } else {
+            (m_locs, mv1, mv2, VRef::M)
+        };
+        let idx: Vec<usize> = (0..locs.len())
+            .filter(|&i| ctx.tm.width(v1[i]) == 32 && ctx.tm.width(v2[i]) == 32)
+            .filter(|&i| match locs[i].place {
+                // Registers that keep the caller's value say nothing about the loop.
+                Place::Reg(r) => !(v1[i] == job.regs[r as usize] && v2[i] == v1[i]) && r != 13 && r != 14,
+                Place::Mem { .. } => true,
+                // Floating-point values are not counters.
+                Place::FReg(_) => false,
+            })
+            .collect();
+        let mut memo = HashMap::new();
+        let ev = |ctx: &mut Ctx, t: T, memo: &mut HashMap<T, u64>| ctx.tm.eval(t, env, memo) & 0xffff_ffff;
+        let vals: Vec<(u64, u64)> = idx
+            .iter()
+            .map(|&i| (ev(ctx, v1[i], &mut memo), ev(ctx, v2[i], &mut memo)))
+            .collect();
+        for (a, &x) in idx.iter().enumerate() {
+            if v1[x] == v2[x] {
+                continue;
+            }
+            let Some(d) = ctx.tm.const_diff(v2[x], v1[x]) else {
+                continue;
+            };
+            let d = d & 0xffff_ffff;
+            if d == 0 {
+                continue;
+            }
+            let mask = (1u64 << d.trailing_zeros().min(16)) - 1;
+            let (x1, x2) = vals[a];
+            if mask != 0 && x1 & mask == x2 & mask {
+                out.push(VFact::Low(mk(x), mask, x1 & mask));
+            }
+            for (b, &y) in idx.iter().enumerate() {
+                if v1[y] != v2[y] {
+                    continue;
+                }
+                let (y1, y2) = vals[b];
+                if mask != 0 && y1.wrapping_sub(x1) & mask == y2.wrapping_sub(x2) & mask {
+                    let c = y1.wrapping_sub(x1) & mask;
+                    out.push(VFact::DiffLow(mk(x), mk(y), mask, c));
+                }
+                let step = d.min(d.wrapping_neg() & 0xffff_ffff);
+                if x1 < y1 && x2 < y2 && y1 - x1 >= step && y2 - x2 >= step {
+                    out.push(VFact::Gap(mk(x), mk(y), step));
+                }
+                if y1 < x1 && y2 < x2 && x1 - y1 >= step && x2 - y2 >= step {
+                    out.push(VFact::Gap(mk(y), mk(x), step));
+                }
+                if x1 < y1 && x2 < y2 {
+                    out.push(VFact::Ult(mk(x), mk(y)));
+                }
+                if x1 <= y1 && x2 <= y2 {
+                    out.push(VFact::Ule(mk(x), mk(y)));
+                }
+                if y1 < x1 && y2 < x2 {
+                    out.push(VFact::Ult(mk(y), mk(x)));
+                }
+                if y1 <= x1 && y2 <= x2 {
+                    out.push(VFact::Ule(mk(y), mk(x)));
+                }
+            }
+        }
+    }
+    out.truncate(64);
+    out
 }
 
 fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], w: u8) -> Option<T> {
@@ -820,9 +1084,11 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
         }
     }
+    let mut mvals = Vec::with_capacity(cut.m_locs.len());
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
         let got = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, l.place);
+        mvals.push(got);
         match l.cands.get(l.active) {
             Some(cand) => {
                 let ok = match expected(ctx, cand, &cvals, l.width()) {
@@ -907,6 +1173,12 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.fail_facts.insert(k);
         }
     }
+    for (k, &f) in cut.vfacts.iter().enumerate() {
+        let c = vfact_cond(ctx, f, &cvals, &mvals);
+        if !(ctx.tm.is_true(c) || ctx.implied(c)) {
+            cut.fail_vfacts.insert(k);
+        }
+    }
     if cut.pred.is_some() && end.cx.last_br != cut.pred {
         cut.fail_pred = true;
     }
@@ -933,8 +1205,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     Ok(())
 }
 
-/// An arbitrary state satisfying the relation of `cut`.
-fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
+/// An arbitrary state satisfying the relation of `cut`, and the conditions on it that the
+/// relation's facts about values state.
+fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<(SegInit, Vec<T>)> {
     let tag = format!("hv{}", cut.id);
     let fresh_epoch = 0x4000_0000 + ((cut.id as u32) << 16);
     let mut c_mem = Mem::default();
@@ -963,12 +1236,14 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
     }
     let mut regs = [ctx.tm.konst(32, 0); 16];
     let mut fregs = [ctx.tm.konst(32, 0); 32];
+    let mut mvals = Vec::with_capacity(cut.m_locs.len());
     for (i, l) in cut.m_locs.iter().enumerate() {
         let w = l.width();
         let v = match l.cands.get(l.active) {
             Some(cand) => expected(ctx, cand, &cvals, w)?,
             None => ctx.named_sym(&format!("{tag}.m{i}.{w}"), w),
         };
+        mvals.push(v);
         match l.place {
             Place::Reg(r) => regs[r as usize] = v,
             Place::FReg(r) => fregs[r as usize] = v,
@@ -978,15 +1253,41 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
             }
         }
     }
-    Some(SegInit {
-        c_block: cut.c_block,
-        c_mem,
-        m_pc: cut.m_pc,
-        m_regs: regs,
-        m_fregs: fregs,
-        m_mem,
-        tag,
-    })
+    let conds = cut.vfacts.iter().map(|&f| vfact_cond(ctx, f, &cvals, &mvals)).collect();
+    Some((
+        SegInit {
+            c_block: cut.c_block,
+            c_mem,
+            m_pc: cut.m_pc,
+            m_regs: regs,
+            m_fregs: fregs,
+            m_mem,
+            tag,
+        },
+        conds,
+    ))
+}
+
+/// The induction variable a synchronised base case goes by: a machine location whose fact
+/// relates it to a source location that changes from one iteration to the next.
+/// (machine place, source location, fact, source place)
+fn sync_key(ctx: &mut Ctx, cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
+    let _ = ctx;
+    for l in &cut.m_locs {
+        let Some(cand) = l.cands.get(l.active) else {
+            continue;
+        };
+        let j = match cand {
+            Cand::Rel(j, _) | Cand::Lin(j, ..) => *j,
+            Cand::Inv(_) => continue,
+        };
+        let cl = &cut.c_locs[j];
+        if matches!(cl.cands.get(cl.active), Some(Cand::Inv(_))) {
+            continue;
+        }
+        return Some((l.place, j, cand.clone(), cl.place));
+    }
+    None
 }
 
 /// Try to prove the function with the given cut points.  Err: the attempt failed.
@@ -998,10 +1299,31 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
         let mut proof = Proof::default();
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
-            let init = match start {
-                Some(j) => Some(start_state(ctx, &cuts[j]).ok_or_else(|| fail("no start state"))?),
-                None => None,
+            let (init, conds) = match start {
+                Some(j) => {
+                    let (init, conds) = start_state(ctx, &cuts[j]).ok_or_else(|| fail("no start state"))?;
+                    (Some(init), conds)
+                }
+                None => (None, Vec::new()),
             };
+            // Which iteration of the source the machine code's first arrival corresponds to,
+            // when that is not a fixed number: the value of an induction variable says.
+            let key = match start {
+                None if cuts[0].sync => sync_key(ctx, &cuts[0]),
+                _ => None,
+            };
+            if start.is_none() && cuts[0].sync && key.is_none() {
+                return Err(fail("no induction variable to synchronise on"));
+            }
+            let key_fn = key.as_ref().map(|(m_place, j, cand, c_place)| {
+                move |ctx: &mut Ctx, cx: &CExec, m: &Machine| -> Option<T> {
+                    let c = c_read(ctx, job, &cx.mem, *c_place);
+                    let got = m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, *m_place);
+                    let vals = vec![c; *j + 1];
+                    let want = expected(ctx, cand, &vals, ctx.tm.width(got))?;
+                    Some(ctx.tm.eq(got, want))
+                }
+            });
             let mut exprs: Vec<(Expr, bool)> = Vec::new();
             if let Some(j) = start {
                 // Once the base case has refuted something, the step would start from a
@@ -1018,16 +1340,25 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
             let mut n = 0;
             loop {
                 ctx.restart(pre);
+                for &c in &conds {
+                    if !ctx.pc.contains(&c) {
+                        ctx.pc.push(c);
+                    }
+                }
                 let ctl = SegCtl {
                     init: init.as_ref(),
                     assume: exprs.iter().map(|(e, w)| (e, *w)).collect(),
                     c_cuts: &blocks,
                     m_cuts: &pcs,
                     stop: match start {
+                        None if cuts[0].sync => 1,
                         None => cuts[0].lead,
                         Some(j) => cuts[j].ratio,
                     },
                     m_stop: 1,
+                    finish: true,
+                    sync: key_fn.as_ref().map(|f| f as &SyncKey),
+                    visits: false,
                 };
                 match run_seg(ctx, job, &ctl) {
                     Ok(mut end) => {
@@ -1060,12 +1391,14 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             for cut in cuts.iter() {
                 eprintln!(
-                    "  round {_round} cut ({}, {:#x}): refuted source {:?} machine {:?} facts {:?} pred {} world {} grew {}",
+                    "  round {_round} cut ({}, {:#x}): refuted source {:?} machine {:?} facts {:?} vfacts {:?}/{} pred {} world {} grew {}",
                     cut.c_block,
                     cut.m_pc,
                     cut.fail_c,
                     cut.fail_m,
                     cut.fail_facts,
+                    cut.fail_vfacts,
+                    cut.vfacts.len(),
                     cut.fail_pred,
                     cut.fail_world,
                     cut.grew
@@ -1079,6 +1412,15 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
             }
             for i in std::mem::take(&mut cut.fail_m) {
                 cut.m_locs[i].active += 1;
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_vfacts);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.vfacts.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
                 changed = true;
             }
             let dead = std::mem::take(&mut cut.fail_facts);
@@ -1121,7 +1463,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
         // loops only show their period after several iterations).
         let mut short = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            let Some(ex) = explore(ctx, job, pre, &loops, range, depths) else {
+            let Some(ex) = explore(ctx, job, pre, &loops, range, depths, stage == 1) else {
                 continue;
             };
             let plain = !short;
@@ -1147,8 +1489,29 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                                 pc,
                                 lead: 1,
                                 ratio: 1,
+                                sync: false,
                             };
                             pairs.push((nc.abs_diff(nm) * 4 + order, pair));
+                        }
+                        if stage == 1
+                            && nm >= 2
+                            && nc > nm
+                            && let Some((a1, a2)) = align(ctx, job, &ex, block, pc)
+                            && a2 > a1 + 1
+                        {
+                            // Unrolled, possibly with a remainder loop before or after: the
+                            // iterations of the source the machine's arrivals correspond to,
+                            // found by value.
+                            for sync in [false, true] {
+                                let pair = Pair {
+                                    block,
+                                    pc,
+                                    lead: a1 + 1,
+                                    ratio: a2 - a1,
+                                    sync,
+                                };
+                                pairs.push((60 + order + usize::from(sync), pair));
+                            }
                         }
                         if stage == 1 && nm >= 2 && nc > nm {
                             // `ratio` source iterations per machine iteration, after `lead` of them.
@@ -1157,7 +1520,13 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                                 let span = (nm - 1) * ratio;
                                 for lead in 1..=ratio {
                                     if lead + span <= nc {
-                                        let pair = Pair { block, pc, lead, ratio };
+                                        let pair = Pair {
+                                            block,
+                                            pc,
+                                            lead,
+                                            ratio,
+                                            sync: false,
+                                        };
                                         pairs.push((100 + order + 2 * lead, pair));
                                     }
                                 }

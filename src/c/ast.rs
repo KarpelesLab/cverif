@@ -316,7 +316,7 @@ pub enum Term {
     Unreachable,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Program {
     pub types: Vec<Type>,
     type_map: HashMap<Type, TypeId>,

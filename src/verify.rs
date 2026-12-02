@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod loops;
+mod recursion;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -1836,6 +1837,32 @@ struct SegCtl<'s> {
     stop: usize,
     /// The same for the machine code.
     m_stop: usize,
+    /// The source may run on past the cut point at which it stopped when the machine code goes
+    /// on to make a call the source has not made yet, or leaves the function: the segment then
+    /// ends at the return of both sides (a remainder loop, after the unrolled loop is left).
+    finish: bool,
+    /// When the machine code arrives at its cut point, the source moves on to the first of its
+    /// arrivals at which this condition holds (the iteration of the source that corresponds
+    /// to the machine's is found by value, not by count: a remainder loop run first).
+    sync: Option<&'s SyncKey<'s>>,
+    /// Count how often each instruction of the machine code is executed.
+    visits: bool,
+}
+
+/// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
+type SyncKey<'s> = dyn Fn(&mut Ctx, &CExec, &Machine) -> Option<T> + 's;
+
+/// Let the source, stopped at cut block `b`, run on until its next arrival at a cut block (if
+/// `one`) or its return: (return value, halted, cut block).
+fn c_resume(ctx: &mut Ctx, cx: &mut CExec, b: usize, one: bool) -> R<(Option<T>, bool, Option<usize>)> {
+    use crate::c::exec::BodyEnd;
+    cx.cut_stop = if one { cx.cut_snaps.len() + 1 } else { usize::MAX };
+    match cx.resume(ctx, b) {
+        Ok(BodyEnd::Ret(r)) => Ok((r, false, None)),
+        Ok(BodyEnd::Cut(b)) => Ok((None, false, Some(b))),
+        Err(Stop::Halt) => Ok((None, true, None)),
+        Err(e) => Err(e),
+    }
 }
 
 struct SegEnd<'a> {
@@ -1880,7 +1907,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
-    let (ret, halted, c_cut) = match c_end {
+    let (mut ret, mut halted, mut c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
         Err(Stop::Halt) => (None, true, None),
@@ -1947,6 +1974,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     };
     m.set_fpu(job.image);
     m.cuts = ctl.m_cuts.to_vec();
+    if ctl.visits {
+        m.visits = Some(HashMap::new());
+    }
     m.cut_stop = m_stop;
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
@@ -2115,6 +2145,16 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                     continue;
                 }
+                // The call belongs to an iteration of the source beyond the cut point.
+                while ctl.finish
+                    && cx.events.len() <= k
+                    && let Some(b) = c_cut
+                {
+                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, true)?;
+                    m.vol = cx.volatile.clone();
+                    m.plain = cx.plain_accesses(ctx);
+                    m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
+                }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
                 let Some(ev) = cx.events.get(k) else {
                     job.stray.set(job.opaque_names.get(name.as_str()).copied());
@@ -2245,11 +2285,30 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
             }
             Exit::Cut(pc) => {
-                let Some(b) = c_cut else {
+                let Some(mut b) = c_cut else {
                     return Err(cut_error(
                         "the binary reaches a loop head where the source leaves the function",
                     ));
                 };
+                if let Some(key) = ctl.sync {
+                    loop {
+                        let Some(cond) = key(ctx, &cx, &m) else {
+                            return Err(cut_error(
+                                "no way to tell which iteration of the source the binary is in",
+                            ));
+                        };
+                        if ctx.branch(cond)? {
+                            break;
+                        }
+                        let (_, _, next) = c_resume(ctx, &mut cx, b, true)?;
+                        let Some(next) = next else {
+                            return Err(cut_error(
+                                "the binary reaches a loop head where the source leaves the function",
+                            ));
+                        };
+                        b = next;
+                    }
+                }
                 if k != cx.events.len() {
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
                 }
@@ -2268,6 +2327,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Trap => {
                 check_result_slot(ctx, job, &m)?;
+                if ctl.finish
+                    && let Some(b) = c_cut
+                {
+                    c_cut = c_resume(ctx, &mut cx, b, false)?.2;
+                }
                 if c_cut.is_some() {
                     return Err(cut_error("the binary traps where the source reaches a loop head"));
                 }
@@ -2299,6 +2363,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Return => {
                 check_result_slot(ctx, job, &m)?;
+                if ctl.finish
+                    && let Some(b) = c_cut
+                {
+                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, false)?;
+                }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
@@ -2461,11 +2530,39 @@ struct FuncOutcome {
     bytes: BTreeSet<u32>,
 }
 
+/// Verify one function.  See [`verify_modular`]; a function that calls itself and is not
+/// proved that way is also tried with its tail calls to itself turned into the loop the
+/// binary may have made of them (see [`recursion::tail_calls_as_loop`]).
+fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let o = verify_modular(prog, image, env, fid, opts);
+    let f = &prog.funcs[fid as usize];
+    if o.report.status == Status::Proved || f.opaque || !direct_callees(prog, fid).contains(&fid) {
+        return o;
+    }
+    if let Some(p2) = recursion::tail_calls_as_loop(prog, fid) {
+        let mut env2 = env.clone();
+        env2.prog = &p2;
+        let mut o2 = verify_modular(&p2, image, &env2, fid, opts);
+        if o2.report.status == Status::Proved {
+            o2.report.millis += o.report.millis;
+            o2.report.sat_calls += o.report.sat_calls;
+            o2.report.conflicts += o.report.conflicts;
+            o2.report.work += o.report.work;
+            return o2;
+        }
+    }
+    o
+}
+
 /// Verify one function.  Calls to functions that are verified on their own are first
 /// compared as events; where that fails because the compiler did not treat a callee as a
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
-fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+///
+/// A function that calls itself is proved by induction over the depth of recursion in the
+/// same way: its recursive calls are events, assumed to compute what the source function
+/// computes, which is what the proof establishes (partial correctness, as for loops).
+fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // Callees followed on both sides when comparing their calls does not do: all but those
     // the linker may replace.
     let pinned = |f: usize| env.replaceable.get(f).copied().unwrap_or(false);
@@ -2478,6 +2575,10 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
+    // The induction hypothesis: the binary's recursive calls go to the code being verified.
+    if !prog.funcs[fid as usize].opaque && direct_callees(prog, fid).contains(&fid) {
+        opaque[fid as usize] = true;
+    }
     let mut spent = (0u64, 0u64, 0u64);
     let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
         o.report.millis = start.elapsed().as_millis();
@@ -3575,7 +3676,8 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
         .map(|(fid, _)| fid as u32)
         .collect();
-    for o in run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts)) {
+    let outs = run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts));
+    for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
@@ -3743,4 +3845,74 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     report
+}
+
+/// Functions called directly from the body of `fid`.
+pub(crate) fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
+    use crate::c::ast::{EK, Expr, OpKind, Term};
+    fn walk(e: &Expr, out: &mut BTreeSet<u32>) {
+        if let EK::Call(callee, args) = &e.kind {
+            if let EK::Addr(f) = &callee.kind
+                && let EK::Func(id) = f.kind
+            {
+                out.insert(id);
+            }
+            walk(callee, out);
+            for a in args {
+                walk(a, out);
+            }
+            return;
+        }
+        match &e.kind {
+            EK::Deref(x)
+            | EK::Member(x, _)
+            | EK::BitField(x, ..)
+            | EK::Bits(x, ..)
+            | EK::Addr(x)
+            | EK::Load(x)
+            | EK::Cast(x)
+            | EK::Neg(x)
+            | EK::BitNot(x)
+            | EK::LogNot(x)
+            | EK::VaStart(x)
+            | EK::VaArg(x)
+            | EK::Alloca(x, ..) => walk(x, out),
+            EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| walk(&o.expr, out)),
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            EK::Cond(a, b, c) => {
+                walk(a, out);
+                walk(b, out);
+                walk(c, out);
+            }
+            EK::Compound { items, .. } => items.iter().for_each(|i| walk(&i.1, out)),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    let Some(body) = &prog.funcs[fid as usize].body else {
+        return out;
+    };
+    for b in &body.blocks {
+        for op in &b.ops {
+            match &op.kind {
+                OpKind::Eval(e) => walk(e, &mut out),
+                OpKind::Init { items, .. } => items.iter().for_each(|i| walk(&i.1, &mut out)),
+            }
+        }
+        match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(e, &mut out),
+            _ => {}
+        }
+    }
+    out
 }

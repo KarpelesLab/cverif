@@ -127,6 +127,8 @@ pub struct Machine {
     /// The machine runs the text of an `asm` statement for the source side: an access to a
     /// peripheral register there has no meaning (rather than being a difference).
     pub asm_text: bool,
+    /// How often each instruction was executed, when counted.
+    pub visits: Option<std::collections::HashMap<u32, u32>>,
 }
 
 /// One access to the stack frame.
@@ -265,6 +267,7 @@ impl Machine {
             sp_store: false,
             trace: None,
             call_addr: None,
+            visits: None,
         }
     }
 
@@ -1856,6 +1859,9 @@ impl Machine {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
             let in_it = self.itstate & 0xf != 0;
+            if let Some(v) = &mut self.visits {
+                *v.entry(pc).or_default() += 1;
+            }
             if !self.cuts.is_empty() {
                 if !self.at_start && !in_it && self.cuts.contains(&pc) {
                     self.cut_snaps.push(MachSnap {
