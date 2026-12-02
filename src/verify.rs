@@ -135,6 +135,9 @@ pub struct Report {
     pub src_points: Vec<SrcPoint>,
     /// The executable segments as maximal address ranges of one state, in address order.
     pub bin_ranges: Vec<BinRange>,
+    /// Source files the front end could not parse, with the error: their functions were
+    /// not verified (filled in by the caller that parsed the sources).
+    pub skipped_sources: Vec<(String, String)>,
 }
 
 /// One source coverage point and whether a proved path goes through it.

@@ -349,6 +349,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
             if copts.short_enums.is_none() {
                 copts.short_enums = image.short_enums;
             }
+            copts.target = cverif::c::target::Target::for_image(image);
             progs.push(cverif::c::parse_files(&files, &copts)?);
         }
     } else if a.sources.len() > 1 {
@@ -423,8 +424,16 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if copts.short_enums.is_none() {
         copts.short_enums = image.short_enums;
     }
-    let prog = cverif::c::parse_files(&files, &copts)?;
-    let report = verify(&prog, &image, &a.opts);
+    copts.target = cverif::c::target::Target::for_image(&image);
+    let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts)?;
+    for (file, why) in &skipped {
+        eprintln!("cverif: warning: skipping {}: {why}", file.display());
+    }
+    if skipped.len() == files.len() {
+        return Err("none of the C source files could be parsed".into());
+    }
+    let mut report = verify(&prog, &image, &a.opts);
+    report.skipped_sources = skipped.iter().map(|(f, e)| (f.display().to_string(), e.clone())).collect();
     print_report(&report, &image, a.verbose, a.explain_flags);
     print_details(&report, &image, &prog, &a, style);
     if a.list_unsupported {
@@ -505,6 +514,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     }
     for d in &r.data_issues {
         println!("{:<12} {d}", "DATA");
+    }
+    for (file, why) in &r.skipped_sources {
+        println!("{:<12} {file}: {why}", "SKIPPED");
     }
     let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
     println!();

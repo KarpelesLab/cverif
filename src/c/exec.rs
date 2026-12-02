@@ -572,8 +572,11 @@ impl<'a> CEnv<'a> {
         let Some(init) = &gl.init else {
             return Some(vec![0; size]);
         };
+        // Longer than the type when a flexible array member is initialised.
         let mut bytes = init.bytes.clone();
-        bytes.resize(size, 0);
+        if bytes.len() < size {
+            bytes.resize(size, 0);
+        }
         for (off, sym, add) in &init.relocs {
             let base = match sym {
                 SymRef::Global(i) => self.global_addr[*i as usize]?,

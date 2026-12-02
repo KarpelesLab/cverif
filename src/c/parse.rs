@@ -56,6 +56,8 @@ pub struct Parser<'a> {
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
     noreturn_seen: bool,
+    /// `__attribute__((gnu_inline))` seen in the current declaration.
+    gnu_inline_seen: bool,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
     /// Parameter types declared between the declarator and the body of an old-style definition.
@@ -146,6 +148,7 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
+        gnu_inline_seen: false,
         aligned: 0,
         knr_types: HashMap::new(),
     };
@@ -290,6 +293,8 @@ impl<'a> Parser<'a> {
                         self.aligned = self.aligned.max(a);
                     } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
                         self.noreturn_seen = true;
+                    } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
+                        self.gnu_inline_seen = true;
                     }
                     self.pos += 1;
                 }
@@ -847,6 +852,7 @@ impl<'a> Parser<'a> {
             return self.static_assert();
         }
         self.noreturn_seen = false;
+        self.gnu_inline_seen = false;
         let (base, spec) = self.declspec()?;
         if self.eat(";") {
             return Ok(());
@@ -954,7 +960,25 @@ impl<'a> Parser<'a> {
     }
 
     fn declare_func(&mut self, name: &Rc<str>, ft: Rc<FuncType>, spec: &Spec, loc: Loc) -> u32 {
+        // An inline definition never provides the external function, and every translation
+        // unit may have its own: it is a function local to this unit that takes the place of
+        // the external one here.  That is `extern inline __attribute__((gnu_inline))`, and in
+        // C99 a function whose declarations in the unit all say `inline` without `extern`.
+        let declared_plain = matches!(self.lookup(name), Some(Sym::Func(id))
+            if !self.prog.funcs[*id as usize].is_static);
+        let local_inline = spec.is_inline
+            && !spec.is_static
+            && if self.gnu_inline_seen {
+                spec.is_extern
+            } else {
+                !spec.is_extern && !declared_plain
+            };
+        let spec = &Spec {
+            is_static: spec.is_static || local_inline,
+            ..*spec
+        };
         let existing = match self.lookup(name) {
+            Some(Sym::Func(id)) if local_inline && !self.prog.funcs[*id as usize].is_static => None,
             Some(Sym::Func(id)) => Some(*id),
             _ if !spec.is_static => match self.externs.get(name) {
                 Some(Sym::Func(id)) => Some(*id),
@@ -1049,8 +1073,14 @@ impl<'a> Parser<'a> {
         let Some(size) = self.prog.size_of(ty) else {
             return err(loc, "initializer for incomplete type");
         };
+        // The initializer of a flexible array member extends the object past its type's size.
+        let extent = items
+            .iter()
+            .filter(|(_, e)| !matches!(e.kind, EK::Bits(..)))
+            .map(|(off, e)| off + self.prog.size_of(e.ty).unwrap_or(4))
+            .fold(size, u32::max);
         let mut init = Init {
-            bytes: vec![0; size as usize],
+            bytes: vec![0; extent as usize],
             relocs: Vec::new(),
         };
         for (off, e) in items {

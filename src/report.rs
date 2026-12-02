@@ -255,6 +255,19 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         o.push('}');
     }
     o.push_str("\n  ],\n");
+    if !r.skipped_sources.is_empty() {
+        o.push_str("  \"skipped_sources\": [");
+        for (i, (file, why)) in r.skipped_sources.iter().enumerate() {
+            let _ = write!(
+                o,
+                "{}\n    {{\"path\":{},\"error\":{}}}",
+                if i > 0 { "," } else { "" },
+                json_str(file),
+                json_str(why)
+            );
+        }
+        o.push_str("\n  ],\n");
+    }
 
     // Source side: per file, runs of lines in one state.
     let _ = write!(

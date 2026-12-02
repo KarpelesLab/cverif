@@ -332,10 +332,10 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     (
         "stdint.h",
         "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t;\n\
-         typedef int int32_t; typedef unsigned int uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t;\n\
+         typedef __INT32_TYPE__ int32_t; typedef __UINT32_TYPE__ uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t;\n\
          typedef int intptr_t; typedef unsigned int uintptr_t; typedef long long intmax_t; typedef unsigned long long uintmax_t;\n\
          typedef signed char int_least8_t; typedef unsigned char uint_least8_t; typedef short int_least16_t; typedef unsigned short uint_least16_t;\n\
-         typedef int int_least32_t; typedef unsigned int uint_least32_t; typedef long long int_least64_t; typedef unsigned long long uint_least64_t;\n\
+         typedef __INT_LEAST32_TYPE__ int_least32_t; typedef __UINT_LEAST32_TYPE__ uint_least32_t; typedef long long int_least64_t; typedef unsigned long long uint_least64_t;\n\
          typedef int int_fast8_t; typedef unsigned int uint_fast8_t; typedef int int_fast16_t; typedef unsigned int uint_fast16_t;\n\
          typedef int int_fast32_t; typedef unsigned int uint_fast32_t; typedef long long int_fast64_t; typedef unsigned long long uint_fast64_t;\n\
          #define INT8_MIN (-128)\n#define INT8_MAX 127\n#define UINT8_MAX 255\n#define INT16_MIN (-32768)\n#define INT16_MAX 32767\n#define UINT16_MAX 65535\n\
@@ -430,7 +430,8 @@ const PREDEFINED: &str = "\
 
 impl Preprocessor {
     /// `defines` holds `-D` and `-U` options in command-line order; a `None` value undefines.
-    pub fn new(include_dirs: Vec<PathBuf>, defines: &[(String, Option<String>)]) -> Res<Preprocessor> {
+    /// `target` is preprocessor text with the predefined macros of the compiler and target.
+    pub fn new(include_dirs: Vec<PathBuf>, target: &str, defines: &[(String, Option<String>)]) -> Res<Preprocessor> {
         let mut pp = Preprocessor {
             files: Vec::new(),
             macros: HashMap::new(),
@@ -441,6 +442,7 @@ impl Preprocessor {
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
+        text.push_str(target);
         for (k, v) in defines {
             match v {
                 Some(v) => text.push_str(&format!("#define {k} {v}\n")),

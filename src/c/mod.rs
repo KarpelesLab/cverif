@@ -5,6 +5,7 @@ pub mod exec;
 pub mod lex;
 pub mod lower;
 pub mod parse;
+pub mod target;
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ pub struct Options {
     /// Size of enumerated types: `Some(true)` the smallest type that fits (`-fshort-enums`),
     /// `Some(false)` at least `int`.  `None` means GCC's bare-metal ARM default, short enums.
     pub short_enums: Option<bool>,
+    /// The compiler and architecture whose predefined macros the preprocessor provides.
+    pub target: target::Target,
 }
 
 impl Options {
@@ -27,6 +30,7 @@ impl Options {
     pub fn for_image(image: &crate::image::Image) -> Options {
         Options {
             short_enums: image.short_enums,
+            target: target::Target::for_image(image),
             ..Default::default()
         }
     }
@@ -34,22 +38,45 @@ impl Options {
 
 /// Parse a set of C translation units into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
+    parse_units(paths, opts).map_err(|(_, e)| e)
+}
+
+/// Like [`parse_files`], but a translation unit the front end cannot parse is left out
+/// instead of failing the whole run: its functions simply have no source.  Returns the
+/// program and every file left out with its error.  Nothing of a failed unit is kept (the
+/// remaining files are parsed afresh), so no half-read declaration can influence a proof.
+pub fn parse_files_lenient(paths: &[PathBuf], opts: &Options) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
+    let mut paths = paths.to_vec();
+    let mut skipped = Vec::new();
+    loop {
+        match parse_units(&paths, opts) {
+            Ok(prog) => return Ok((prog, skipped)),
+            Err((Some(i), e)) => skipped.push((paths.remove(i), e)),
+            Err((None, e)) => return Err(e),
+        }
+    }
+}
+
+/// On failure, the index of the file at fault (none when the options themselves are wrong).
+fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Option<usize>, String)> {
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
     let mut externs = parse::Externs::default();
-    for path in paths {
+    let target = opts.target.predefines();
+    for (index, path) in paths.iter().enumerate() {
+        let at = Some(index);
         let defs: Vec<(String, Option<String>)> = opts
             .defines
             .iter()
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .chain(opts.undefines.iter().map(|k| (k.clone(), None)))
             .collect();
-        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &defs).map_err(|e| fmt_err(&[], &e))?;
+        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &target, &defs).map_err(|e| (None, fmt_err(&[], &e)))?;
         // File ids are per translation unit; rebase them onto the program-wide table.
         let base = prog.files.len() as u16;
         let toks = pp
             .preprocess_file(path, &opts.forced_includes)
-            .map_err(|e| fmt_err(&pp.files, &e))?;
+            .map_err(|e| (at, fmt_err(&pp.files, &e)))?;
         let files: Vec<PathBuf> = pp.files.clone();
         let toks = toks
             .into_iter()
@@ -61,7 +88,7 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
         prog.files.extend(files.iter().map(|f| f.display().to_string()));
         parse::parse_unit(&mut prog, &mut externs, toks).map_err(|mut e| {
             e.loc.file -= base;
-            fmt_err(&files, &e)
+            (at, fmt_err(&files, &e))
         })?;
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;

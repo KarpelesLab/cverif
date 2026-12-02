@@ -1,0 +1,437 @@
+//! What the compiler that built the binary predefines.
+//!
+//! Real headers (the toolchain's own `stdint.h`, newlib, vendor SDKs) are written against
+//! the compiler's predefined macros: the types behind `int32_t`, the limits, the compiler
+//! family and version, the architecture.  The source must be read the way the compiler read
+//! it, so these follow what the binary records about its build; `-D` and `-U` override them.
+
+use crate::image::Image;
+
+/// The compiler family and version (major, minor, patch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Compiler {
+    #[default]
+    Unknown,
+    Gcc(u32, u32, u32),
+    Clang(u32, u32, u32),
+}
+
+/// Target description for the preprocessor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    pub compiler: Compiler,
+    /// ARMv6-M or ARMv8-M Baseline: Thumb-1 only.
+    pub thumb1: bool,
+    /// `Tag_CPU_arch` of the build attributes, e.g. "v7E-M", when recorded.
+    pub arch: Option<String>,
+    /// Optimisation recorded in debug info: `Some(false)` for `-O0`.
+    pub optimize: Option<bool>,
+    pub optimize_size: bool,
+    /// `-std=` recorded in debug info, as a `__STDC_VERSION__` value.
+    pub stdc_version: Option<u32>,
+    /// A hosted implementation (no `-ffreestanding` recorded).
+    pub hosted: Option<bool>,
+    pub hard_float: bool,
+}
+
+/// Macros every ARM bare-metal compiler defines the same way, with GCC's choice of types.
+const COMMON: &str = "\
+#define __APCS_32__ 1\n\
+#define __ARM_32BIT_STATE 1\n\
+#define __ARM_SIZEOF_WCHAR_T 4\n\
+#define __ATOMIC_ACQUIRE 2\n\
+#define __ATOMIC_ACQ_REL 4\n\
+#define __ATOMIC_CONSUME 1\n\
+#define __ATOMIC_RELAXED 0\n\
+#define __ATOMIC_RELEASE 3\n\
+#define __ATOMIC_SEQ_CST 5\n\
+#define __BIGGEST_ALIGNMENT__ 8\n\
+#define __CHAR16_TYPE__ short unsigned int\n\
+#define __CHAR32_TYPE__ long unsigned int\n\
+#define __CHAR8_TYPE__ unsigned char\n\
+#define __DBL_DECIMAL_DIG__ 17\n\
+#define __DBL_DENORM_MIN__ ((double)4.9406564584124654e-324L)\n\
+#define __DBL_DIG__ 15\n\
+#define __DBL_EPSILON__ ((double)2.2204460492503131e-16L)\n\
+#define __DBL_MANT_DIG__ 53\n\
+#define __DBL_MAX_10_EXP__ 308\n\
+#define __DBL_MAX_EXP__ 1024\n\
+#define __DBL_MAX__ ((double)1.7976931348623157e+308L)\n\
+#define __DBL_MIN_10_EXP__ (-307)\n\
+#define __DBL_MIN_EXP__ (-1021)\n\
+#define __DBL_MIN__ ((double)2.2250738585072014e-308L)\n\
+#define __DBL_NORM_MAX__ ((double)1.7976931348623157e+308L)\n\
+#define __DECIMAL_DIG__ 17\n\
+#define __ELF__ 1\n\
+#define __FINITE_MATH_ONLY__ 0\n\
+#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__\n\
+#define __FLT_DECIMAL_DIG__ 9\n\
+#define __FLT_DENORM_MIN__ 1.4012984643248171e-45F\n\
+#define __FLT_DIG__ 6\n\
+#define __FLT_EPSILON__ 1.1920928955078125e-7F\n\
+#define __FLT_EVAL_METHOD_TS_18661_3__ 0\n\
+#define __FLT_EVAL_METHOD__ 0\n\
+#define __FLT_MANT_DIG__ 24\n\
+#define __FLT_MAX_10_EXP__ 38\n\
+#define __FLT_MAX_EXP__ 128\n\
+#define __FLT_MAX__ 3.4028234663852886e+38F\n\
+#define __FLT_MIN_10_EXP__ (-37)\n\
+#define __FLT_MIN_EXP__ (-125)\n\
+#define __FLT_MIN__ 1.1754943508222875e-38F\n\
+#define __FLT_NORM_MAX__ 3.4028234663852886e+38F\n\
+#define __FLT_RADIX__ 2\n\
+#define __GCC_ATOMIC_BOOL_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_CHAR_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_INT_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_LLONG_LOCK_FREE 1\n\
+#define __GCC_ATOMIC_LONG_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_POINTER_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_SHORT_LOCK_FREE 2\n\
+#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n\
+#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2\n\
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1\n\
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1\n\
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1\n\
+#define __GCC_IEC_559 0\n\
+#define __GCC_IEC_559_COMPLEX 0\n\
+#define __GXX_ABI_VERSION 1021\n\
+#define __INT16_C(c) c\n\
+#define __INT16_MAX__ 0x7fff\n\
+#define __INT16_TYPE__ short int\n\
+#define __INT32_C(c) c ## L\n\
+#define __INT32_MAX__ 0x7fffffffL\n\
+#define __INT64_C(c) c ## LL\n\
+#define __INT64_MAX__ 0x7fffffffffffffffLL\n\
+#define __INT64_TYPE__ long long int\n\
+#define __INT8_C(c) c\n\
+#define __INT8_MAX__ 0x7f\n\
+#define __INT8_TYPE__ signed char\n\
+#define __INTMAX_C(c) c ## LL\n\
+#define __INTMAX_MAX__ 0x7fffffffffffffffLL\n\
+#define __INTMAX_TYPE__ long long int\n\
+#define __INTMAX_WIDTH__ 64\n\
+#define __INTPTR_MAX__ 0x7fffffff\n\
+#define __INTPTR_WIDTH__ 32\n\
+#define __INT_FAST16_MAX__ 0x7fffffff\n\
+#define __INT_FAST16_TYPE__ int\n\
+#define __INT_FAST16_WIDTH__ 32\n\
+#define __INT_FAST32_MAX__ 0x7fffffff\n\
+#define __INT_FAST32_TYPE__ int\n\
+#define __INT_FAST32_WIDTH__ 32\n\
+#define __INT_FAST64_MAX__ 0x7fffffffffffffffLL\n\
+#define __INT_FAST64_TYPE__ long long int\n\
+#define __INT_FAST64_WIDTH__ 64\n\
+#define __INT_FAST8_MAX__ 0x7fffffff\n\
+#define __INT_FAST8_TYPE__ int\n\
+#define __INT_FAST8_WIDTH__ 32\n\
+#define __INT_LEAST16_MAX__ 0x7fff\n\
+#define __INT_LEAST16_TYPE__ short int\n\
+#define __INT_LEAST16_WIDTH__ 16\n\
+#define __INT_LEAST32_MAX__ 0x7fffffffL\n\
+#define __INT_LEAST32_TYPE__ long int\n\
+#define __INT_LEAST32_WIDTH__ 32\n\
+#define __INT_LEAST64_MAX__ 0x7fffffffffffffffLL\n\
+#define __INT_LEAST64_TYPE__ long long int\n\
+#define __INT_LEAST64_WIDTH__ 64\n\
+#define __INT_LEAST8_MAX__ 0x7f\n\
+#define __INT_LEAST8_TYPE__ signed char\n\
+#define __INT_LEAST8_WIDTH__ 8\n\
+#define __INT_WIDTH__ 32\n\
+#define __LDBL_DECIMAL_DIG__ 17\n\
+#define __LDBL_DENORM_MIN__ 4.9406564584124654e-324L\n\
+#define __LDBL_DIG__ 15\n\
+#define __LDBL_EPSILON__ 2.2204460492503131e-16L\n\
+#define __LDBL_MANT_DIG__ 53\n\
+#define __LDBL_MAX_10_EXP__ 308\n\
+#define __LDBL_MAX_EXP__ 1024\n\
+#define __LDBL_MAX__ 1.7976931348623157e+308L\n\
+#define __LDBL_MIN_10_EXP__ (-307)\n\
+#define __LDBL_MIN_EXP__ (-1021)\n\
+#define __LDBL_MIN__ 2.2250738585072014e-308L\n\
+#define __LDBL_NORM_MAX__ 1.7976931348623157e+308L\n\
+#define __LONG_LONG_WIDTH__ 64\n\
+#define __LONG_WIDTH__ 32\n\
+#define __ORDER_PDP_ENDIAN__ 3412\n\
+#define __PTRDIFF_MAX__ 0x7fffffff\n\
+#define __PTRDIFF_WIDTH__ 32\n\
+#define __REGISTER_PREFIX__ \n\
+#define __SCHAR_MAX__ 0x7f\n\
+#define __SCHAR_WIDTH__ 8\n\
+#define __SHRT_MAX__ 0x7fff\n\
+#define __SHRT_WIDTH__ 16\n\
+#define __SIG_ATOMIC_MAX__ 0x7fffffff\n\
+#define __SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)\n\
+#define __SIG_ATOMIC_TYPE__ int\n\
+#define __SIG_ATOMIC_WIDTH__ 32\n\
+#define __SIZEOF_DOUBLE__ 8\n\
+#define __SIZEOF_FLOAT__ 4\n\
+#define __SIZEOF_LONG_DOUBLE__ 8\n\
+#define __SIZEOF_PTRDIFF_T__ 4\n\
+#define __SIZEOF_WCHAR_T__ 4\n\
+#define __SIZEOF_WINT_T__ 4\n\
+#define __SIZE_MAX__ 0xffffffffU\n\
+#define __SIZE_WIDTH__ 32\n\
+#define __THUMBEL__ 1\n\
+#define __UINT16_C(c) c\n\
+#define __UINT16_MAX__ 0xffff\n\
+#define __UINT16_TYPE__ short unsigned int\n\
+#define __UINT32_C(c) c ## UL\n\
+#define __UINT32_MAX__ 0xffffffffUL\n\
+#define __UINT64_C(c) c ## ULL\n\
+#define __UINT64_MAX__ 0xffffffffffffffffULL\n\
+#define __UINT64_TYPE__ long long unsigned int\n\
+#define __UINT8_C(c) c\n\
+#define __UINT8_MAX__ 0xff\n\
+#define __UINT8_TYPE__ unsigned char\n\
+#define __UINTMAX_C(c) c ## ULL\n\
+#define __UINTMAX_MAX__ 0xffffffffffffffffULL\n\
+#define __UINTMAX_TYPE__ long long unsigned int\n\
+#define __UINTPTR_MAX__ 0xffffffffU\n\
+#define __UINT_FAST16_MAX__ 0xffffffffU\n\
+#define __UINT_FAST16_TYPE__ unsigned int\n\
+#define __UINT_FAST32_MAX__ 0xffffffffU\n\
+#define __UINT_FAST32_TYPE__ unsigned int\n\
+#define __UINT_FAST64_MAX__ 0xffffffffffffffffULL\n\
+#define __UINT_FAST64_TYPE__ long long unsigned int\n\
+#define __UINT_FAST8_MAX__ 0xffffffffU\n\
+#define __UINT_FAST8_TYPE__ unsigned int\n\
+#define __UINT_LEAST16_MAX__ 0xffff\n\
+#define __UINT_LEAST16_TYPE__ short unsigned int\n\
+#define __UINT_LEAST32_MAX__ 0xffffffffUL\n\
+#define __UINT_LEAST32_TYPE__ long unsigned int\n\
+#define __UINT_LEAST64_MAX__ 0xffffffffffffffffULL\n\
+#define __UINT_LEAST64_TYPE__ long long unsigned int\n\
+#define __UINT_LEAST8_MAX__ 0xff\n\
+#define __UINT_LEAST8_TYPE__ unsigned char\n\
+#define __USER_LABEL_PREFIX__ \n\
+#define __VFP_FP__ 1\n\
+#define __WCHAR_MAX__ 0xffffffffU\n\
+#define __WCHAR_MIN__ 0U\n\
+#define __WCHAR_TYPE__ unsigned int\n\
+#define __WCHAR_WIDTH__ 32\n\
+#define __WINT_MAX__ 0xffffffffU\n\
+#define __WINT_MIN__ 0U\n\
+#define __WINT_TYPE__ unsigned int\n\
+#define __WINT_WIDTH__ 32\n\
+";
+
+/// Where clang's choices differ from GCC's (also used when the compiler is unknown, as the
+/// built-in headers always did: `int32_t` is `int`).
+const CLANG_TYPES: &str = "\
+#define __INT32_TYPE__ int\n\
+#define __UINT32_TYPE__ unsigned int\n\
+#define __INT_LEAST32_TYPE__ int\n\
+#define __UINT_LEAST32_TYPE__ unsigned int\n\
+#define __INT32_MAX__ 2147483647\n\
+#define __UINT32_MAX__ 4294967295U\n\
+#define __INT_LEAST32_MAX__ 2147483647\n\
+#define __UINT_LEAST32_MAX__ 4294967295U\n\
+#define __INT32_C(c) c\n\
+#define __UINT32_C(c) c ## U\n\
+#define __INT_FAST8_TYPE__ signed char\n\
+#define __UINT_FAST8_TYPE__ unsigned char\n\
+#define __INT_FAST8_MAX__ 127\n\
+#define __UINT_FAST8_MAX__ 255\n\
+#define __INT_FAST8_WIDTH__ 8\n\
+#define __INT_FAST16_TYPE__ short\n\
+#define __UINT_FAST16_TYPE__ unsigned short\n\
+#define __INT_FAST16_MAX__ 32767\n\
+#define __UINT_FAST16_MAX__ 65535\n\
+#define __INT_FAST16_WIDTH__ 16\n\
+#define __CHAR32_TYPE__ unsigned int\n\
+#define __WINT_TYPE__ int\n\
+#define __WINT_MAX__ 2147483647\n\
+#define __WINT_MIN__ (-__WINT_MAX__ - 1)\n";
+
+/// The first `a.b.c` version number in `s`.
+fn version(s: &str) -> Option<(u32, u32, u32)> {
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
+        let mut it = w.split('.');
+        let v = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        it.next().is_none().then_some(v)
+    })
+}
+
+fn compiler_of(text: &str) -> Compiler {
+    if let Some(i) = text.find("clang version ") {
+        return match version(&text[i..]) {
+            Some((a, b, c)) => Compiler::Clang(a, b, c),
+            None => Compiler::Unknown,
+        };
+    }
+    // ".comment": "GCC: (vendor text) 13.2.1 20231009"; producer: "GNU C17 13.2.1 20231009 -mcpu=...".
+    let rest = if let Some(i) = text.find("GCC: (") {
+        text[i..].split_once(')').map(|x| x.1)
+    } else if let Some(i) = text.find("GNU C") {
+        text[i + 5..].split_once(' ').map(|x| x.1)
+    } else {
+        None
+    };
+    match rest.and_then(version) {
+        Some((a, b, c)) => Compiler::Gcc(a, b, c),
+        None => Compiler::Unknown,
+    }
+}
+
+impl Target {
+    /// What the binary records about the compiler and options that built it.
+    pub fn for_image(image: &Image) -> Target {
+        let mut t = Target {
+            hard_float: image.hard_float,
+            ..Target::default()
+        };
+        // Debug info describes the compilation of the user's code; `.comment` may also name
+        // the compiler of a library that was linked in.
+        let texts = image
+            .producer
+            .iter()
+            .chain(&image.meta.producers)
+            .chain(&image.comment);
+        for text in texts {
+            if t.compiler == Compiler::Unknown {
+                t.compiler = compiler_of(text);
+            }
+        }
+        let flags: Vec<&str> = image
+            .producer
+            .iter()
+            .chain(&image.meta.producers)
+            .filter(|p| p.contains(" -"))
+            .flat_map(|p| p.split_whitespace())
+            .collect();
+        for f in &flags {
+            match *f {
+                "-O0" => t.optimize = Some(false),
+                "-Os" | "-Oz" => (t.optimize, t.optimize_size) = (Some(true), true),
+                "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => (t.optimize, t.optimize_size) = (Some(true), false),
+                "-ffreestanding" => t.hosted = Some(false),
+                _ => {}
+            }
+            if let Some(std) = f.strip_prefix("-std=") {
+                t.stdc_version = stdc_version(std.trim_start_matches("gnu").trim_start_matches('c'));
+            }
+        }
+        if !flags.is_empty() && t.hosted.is_none() {
+            t.hosted = Some(true);
+        }
+        // GCC names the language in the producer string even without -std: "GNU C99 ...".
+        if t.stdc_version.is_none() {
+            t.stdc_version = image
+                .producer
+                .iter()
+                .chain(&image.meta.producers)
+                .find_map(|p| p.strip_prefix("GNU C"))
+                .and_then(|r| stdc_version(r.split(' ').next().unwrap_or("")));
+        }
+        let attrs = crate::detect::build_attributes(&image.meta.attributes);
+        t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
+        t.thumb1 = matches!(t.arch.as_deref(), Some("v6-M" | "v6S-M" | "v8-M.baseline"));
+        t
+    }
+
+    /// The predefined macros of this target, as preprocessor text.
+    pub fn predefines(&self) -> String {
+        use std::fmt::Write;
+        let mut o = String::from(COMMON);
+        let mut def = |name: &str, value: &dyn std::fmt::Display| {
+            let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
+        };
+        match self.compiler {
+            Compiler::Gcc(a, b, c) => {
+                def("__GNUC__", &a);
+                def("__GNUC_MINOR__", &b);
+                def("__GNUC_PATCHLEVEL__", &c);
+                def("__VERSION__", &format_args!("\"{a}.{b}.{c}\""));
+                def("__GNUC_STDC_INLINE__", &1);
+                def("__INT32_TYPE__", &"long int");
+                def("__UINT32_TYPE__", &"long unsigned int");
+            }
+            Compiler::Clang(a, b, c) => {
+                def("__clang__", &1);
+                def("__clang_major__", &a);
+                def("__clang_minor__", &b);
+                def("__clang_patchlevel__", &c);
+                def("__clang_version__", &format_args!("\"{a}.{b}.{c} \""));
+                def("__VERSION__", &format_args!("\"Clang {a}.{b}.{c}\""));
+                def("__GNUC__", &4);
+                def("__GNUC_MINOR__", &2);
+                def("__GNUC_PATCHLEVEL__", &1);
+                def("__GNUC_STDC_INLINE__", &1);
+            }
+            Compiler::Unknown => {}
+        }
+        if !matches!(self.compiler, Compiler::Gcc(..)) {
+            for line in CLANG_TYPES.lines() {
+                let name = line["#define ".len()..].split([' ', '(']).next().unwrap_or("");
+                let _ = writeln!(o, "#undef {name}\n{line}");
+            }
+        }
+        let mut def = |name: &str, value: &dyn std::fmt::Display| {
+            let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
+        };
+        if self.optimize != Some(false) && self.compiler != Compiler::Unknown {
+            def("__OPTIMIZE__", &1);
+            if self.optimize_size {
+                def("__OPTIMIZE_SIZE__", &1);
+            }
+        }
+        if let Some(v) = self.stdc_version {
+            def("__STDC_VERSION__", &format_args!("{v}L"));
+        }
+        if let Some(h) = self.hosted {
+            def("__STDC_HOSTED__", &(h as u32));
+        }
+        if self.hard_float {
+            def("__ARM_PCS_VFP", &1);
+        } else {
+            def("__SOFTFP__", &1);
+            def("__ARM_PCS", &1);
+        }
+        def("__ARM_ARCH_PROFILE", &77);
+        if self.thumb1 {
+            let _ = writeln!(o, "#undef __thumb2__");
+        }
+        let mut def = |name: &str, value: &dyn std::fmt::Display| {
+            let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
+        };
+        def("__ARM_ARCH_ISA_THUMB", &(if self.thumb1 { 1 } else { 2 }));
+        match self.arch.as_deref() {
+            Some("v6-M" | "v6S-M") => {
+                def("__ARM_ARCH", &6);
+                def("__ARM_ARCH_6M__", &1);
+            }
+            Some("v7") => {
+                def("__ARM_ARCH", &7);
+                def("__ARM_ARCH_7M__", &1);
+            }
+            Some("v7E-M") => {
+                def("__ARM_ARCH", &7);
+                def("__ARM_ARCH_7EM__", &1);
+            }
+            Some("v8-M.baseline") => {
+                def("__ARM_ARCH", &8);
+                def("__ARM_ARCH_8M_BASE__", &1);
+            }
+            Some("v8-M.mainline" | "v8.1-M.mainline") => {
+                def("__ARM_ARCH", &8);
+                def("__ARM_ARCH_8M_MAIN__", &1);
+            }
+            _ => {}
+        }
+        o
+    }
+}
+
+fn stdc_version(std: &str) -> Option<u32> {
+    Some(match std {
+        "89" | "90" => return None,
+        "99" | "9x" => 199901,
+        "11" | "1x" => 201112,
+        "17" | "18" => 201710,
+        "23" | "2x" => 202311,
+        _ => return None,
+    })
+}
