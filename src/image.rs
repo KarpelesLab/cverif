@@ -44,6 +44,9 @@ pub struct Image {
     /// Value of the static base register (r9) for code built with read-write position
     /// independence (`-frwpi`): the address its data offsets are relative to.
     pub static_base: Option<u32>,
+    /// ELF metadata that does not affect verification (build attributes, section names,
+    /// relocation statistics); used to identify how the binary was built.
+    pub meta: ElfMeta,
     /// Built for the hard-float variant of the procedure call standard: floating-point
     /// arguments and results travel in VFP registers.
     pub hard_float: bool,
@@ -346,6 +349,7 @@ impl Image {
                 }
             }
         }
+        img.meta = ElfMeta::parse(bytes);
         img.finish();
         Ok(img)
     }
@@ -554,4 +558,188 @@ fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Resu
         other => return Err(format!("unsupported relocation type {other}")),
     }
     Ok(())
+}
+
+/// What a relocation refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocTarget {
+    Code,
+    ReadOnlyData,
+    WritableData,
+    Undefined,
+    Other,
+}
+
+/// One relocation of a relocatable object, reduced to what build identification needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocInfo {
+    /// ARM ELF relocation type (R_ARM_*).
+    pub rtype: u32,
+    /// The relocated place is in an executable section.
+    pub in_code: bool,
+    pub target: RelocTarget,
+    /// Name of the symbol referred to (empty for section symbols).
+    pub symbol: String,
+}
+
+/// ELF metadata collected independently of the loader proper.  Everything here is a
+/// *claim* recorded by the toolchain or an incidental property of the file; nothing in
+/// the equivalence proof depends on it.
+#[derive(Clone, Debug, Default)]
+pub struct ElfMeta {
+    /// The file is an ELF file (false for raw binaries: all other fields are empty).
+    pub present: bool,
+    pub relocatable: bool,
+    pub e_flags: u32,
+    /// Raw contents of `.ARM.attributes`.
+    pub attributes: Vec<u8>,
+    /// Every section: (name, type, flags, size).
+    pub sections: Vec<(String, u32, u32, u32)>,
+    pub relocs: Vec<RelocInfo>,
+    /// Names of undefined symbols.
+    pub undefined: Vec<String>,
+    /// Producer strings found in debug info or `.comment` (`clang version ...`, `GNU C17 ...`).
+    pub producers: Vec<String>,
+    /// A recorded command line (`.GCC.command.line`, from `-frecord-command-line`).
+    pub command_line: Option<String>,
+}
+
+impl ElfMeta {
+    /// Parse the metadata of a 32-bit little-endian ELF file; never fails (returns what it could read).
+    pub fn parse(b: &[u8]) -> ElfMeta {
+        let mut m = ElfMeta::default();
+        if b.len() < 52 || !b.starts_with(b"\x7fELF") || b[4] != 1 || b[5] != 1 {
+            return m;
+        }
+        m.present = true;
+        m.relocatable = u16le(b, 16) == 1;
+        m.e_flags = u32le(b, 36);
+        let (shoff, shentsize, shnum, shstrndx) = (
+            u32le(b, 32) as usize,
+            u16le(b, 46) as usize,
+            u16le(b, 48) as usize,
+            u16le(b, 50) as usize,
+        );
+        if shoff == 0 || shentsize < 40 || shoff.saturating_add(shnum * shentsize) > b.len() {
+            return m;
+        }
+        // (name offset, type, flags, offset, size, link, info)
+        let hdr = |i: usize| {
+            let o = shoff + i * shentsize;
+            (
+                u32le(b, o) as usize,
+                u32le(b, o + 4),
+                u32le(b, o + 8),
+                u32le(b, o + 16) as usize,
+                u32le(b, o + 20) as usize,
+                u32le(b, o + 24) as usize,
+                u32le(b, o + 28) as usize,
+            )
+        };
+        let data = |i: usize| -> &[u8] {
+            let h = hdr(i);
+            if h.1 == 8 || h.3.saturating_add(h.4) > b.len() {
+                &[]
+            } else {
+                &b[h.3..h.3 + h.4]
+            }
+        };
+        let stroff = if shstrndx < shnum { hdr(shstrndx).3 } else { 0 };
+        let names: Vec<String> = (0..shnum).map(|i| cstr(b, stroff + hdr(i).0)).collect();
+        for (i, name) in names.iter().enumerate() {
+            let h = hdr(i);
+            m.sections.push((name.clone(), h.1, h.2, h.4 as u32));
+            let d = data(i);
+            match names[i].as_str() {
+                ".ARM.attributes" => m.attributes = d.to_vec(),
+                ".GCC.command.line" => {
+                    let parts: Vec<String> = d
+                        .split(|&c| c == 0)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect();
+                    m.command_line = Some(parts.join(" "));
+                }
+                ".debug_str" | ".debug_info" | ".debug_line_str" | ".comment" => {
+                    for pat in [&b"clang version"[..], b"GNU C", b"GNU GIMPLE", b"GCC: "] {
+                        let mut from = 0;
+                        while let Some(p) = d[from..].windows(pat.len()).position(|w| w == pat) {
+                            let at = from + p;
+                            // Only at the start of a string (debug_info may embed it after a form byte).
+                            if at == 0 || d[at - 1] == 0 || name == ".debug_info" {
+                                let s = cstr(d, at);
+                                if !m.producers.contains(&s) {
+                                    m.producers.push(s);
+                                }
+                            }
+                            from = at + pat.len();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Symbols and relocations.
+        let Some(symtab) = (0..shnum).find(|&i| hdr(i).1 == 2) else {
+            return m;
+        };
+        let st = data(symtab);
+        let sym_str = hdr(hdr(symtab).5.min(shnum - 1)).3;
+        // (name, section index, type)
+        let syms: Vec<(String, usize, u8)> = (0..st.len() / 16)
+            .map(|i| {
+                let o = i * 16;
+                (
+                    cstr(b, sym_str + u32le(st, o) as usize),
+                    u16le(st, o + 14) as usize,
+                    st[o + 12] & 0xf,
+                )
+            })
+            .collect();
+        for (i, (name, shndx, ty)) in syms.iter().enumerate() {
+            if i != 0 && *shndx == 0 && *ty != 3 && !name.is_empty() {
+                m.undefined.push(name.clone());
+            }
+        }
+        if !m.relocatable {
+            return m;
+        }
+        for i in 0..shnum {
+            let h = hdr(i);
+            if h.1 != 9 || h.6 >= shnum || hdr(h.6).2 & SHF_ALLOC == 0 {
+                continue;
+            }
+            let in_code = hdr(h.6).2 & SHF_EXEC != 0;
+            let d = data(i);
+            for r in 0..d.len() / 8 {
+                let info = u32le(d, r * 8 + 4);
+                let Some((name, shndx, _)) = syms.get((info >> 8) as usize) else {
+                    continue;
+                };
+                let target = if *shndx == 0 {
+                    RelocTarget::Undefined
+                } else if *shndx >= shnum {
+                    RelocTarget::Other
+                } else {
+                    let f = hdr(*shndx).2;
+                    if f & SHF_EXEC != 0 {
+                        RelocTarget::Code
+                    } else if f & SHF_WRITE != 0 {
+                        RelocTarget::WritableData
+                    } else if f & SHF_ALLOC != 0 {
+                        RelocTarget::ReadOnlyData
+                    } else {
+                        RelocTarget::Other
+                    }
+                };
+                m.relocs.push(RelocInfo {
+                    rtype: info & 0xff,
+                    in_code,
+                    target,
+                    symbol: name.clone(),
+                });
+            }
+        }
+        m
+    }
 }

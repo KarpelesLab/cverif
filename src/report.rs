@@ -195,6 +195,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         json_str(verdict),
         r.score()
     );
+    let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");
     }
