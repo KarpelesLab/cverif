@@ -355,6 +355,12 @@ impl Job<'_> {
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
     fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
+        // An attempt that is not to be retried has no culprit: its failures are the result.
+        // (Without this an attempt with callees the linker may replace, run to its end,
+        // stopped at the first failure and was read as having proved the function.)
+        if !self.modular {
+            return None;
+        }
         if let Some(f) = self.stray.get() {
             return Some(f);
         }
@@ -3139,8 +3145,25 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
             .collect();
     }
+    // A function the source defines and this image only refers to (an object of the program
+    // that is not part of it): the code the call reaches is not here, and the call is
+    // compared as a call, like one to a function that is only declared.
+    let elsewhere: Vec<bool> = (prog.funcs.iter().enumerate())
+        .map(|(i, f)| {
+            f.body.is_some()
+                && !f.is_static
+                && env.func_addr[i].is_none()
+                && image.meta.undefined.iter().any(|u| **u == *f.name)
+        })
+        .collect();
+    if elsewhere.contains(&true) {
+        env.replaceable.resize(prog.funcs.len(), false);
+        for (r, e) in env.replaceable.iter_mut().zip(&elsewhere) {
+            *r |= *e;
+        }
+    }
     if opts.modular {
-        env.callable = events;
+        env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
     }
     env.aliasing = opts.aliasing;
     env.callers = crate::c::callers::callers(prog);

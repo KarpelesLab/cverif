@@ -469,6 +469,42 @@ fn internal_functions_fitted_to_their_callers() {
     }
 }
 
+/// A function the source defines in an object that is not in the image (MicroPython's
+/// `main.c` left out of a partial link), and one the linker may replace: calls to them are
+/// compared as calls, the missing functions are listed, and a caller that differs after
+/// such a call is reported.
+#[test]
+fn callees_whose_code_is_not_relied_upon() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-O2"] {
+            for modular in [true, false] {
+                let opts = || Options { modular, ..budget() };
+                for (file, srcs) in [
+                    ("absent_lib.c", &["absent_lib.c", "absent_app.c"][..]),
+                    ("weak_callee.c", &["weak_callee.c"][..]),
+                ] {
+                    let ctx = format!("{file} {} {level} modular={modular}", tc.name);
+                    let r = check(&tc.compile(file, level), srcs, opts());
+                    all_proved(&r, &ctx, &[]);
+                    if file == "absent_lib.c" {
+                        for f in ["probe", "startup"] {
+                            assert!(r.absent.iter().any(|a| a == f), "{ctx}: {f} not listed as absent");
+                        }
+                    }
+                    let r = check(&tc.compile_with(file, level, "MUTANT=1"), srcs, opts());
+                    for f in ["exists", "either"] {
+                        assert!(
+                            matches!(status(&r, f), Status::Mismatch(_)),
+                            "{ctx}: mutant not detected in {f}\n{}",
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A program with its own `memcpy` and `memset`, whose callers the compiler built against
 /// the C library's meaning of those names.
 #[test]

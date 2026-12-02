@@ -751,6 +751,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             "no difference found"
         }
     );
+    if !r.absent.is_empty() && !verbose {
+        println!(
+            "not in binary:   {} source functions have no code in this image and were not verified (-v lists them)",
+            r.absent.len()
+        );
+    }
     if verbose && !explain_flags {
         for e in &flags.evidence {
             println!("  flag evidence: {e}");
