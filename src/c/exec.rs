@@ -685,6 +685,28 @@ fn expr_range(p: &Program, e: &Expr) -> Option<(i128, i128)> {
     Some(if fits(r) { r } else { full })
 }
 
+/// Is `v`, the new value of a read-modify-write, the old value shifted right (`x >>= n`)?  The
+/// result lies between 0 and the old value, so a range that holds the old value and 0 also
+/// holds the new one (and converting it back to the object's type keeps it).  The old value may
+/// be converted before the shift, but only to a type that holds every value of its own.
+fn shifted_right(p: &Program, v: &Expr) -> bool {
+    let v = match &v.kind {
+        EK::Cast(x) => x,
+        _ => v,
+    };
+    let EK::Bin(BinOp::Shr, x, _) = &v.kind else {
+        return false;
+    };
+    let mut x: &Expr = x;
+    while let EK::Cast(inner) = &x.kind {
+        match (type_range(p, inner.ty), type_range(p, x.ty)) {
+            (Some(a), Some(b)) if b.0 <= a.0 && a.1 <= b.1 => x = inner,
+            _ => return false,
+        }
+    }
+    matches!(x.kind, EK::Prev)
+}
+
 /// Statics that only stores by name write (their address does not escape and no local pointer
 /// holds it), with the range of values those stores and the initial value span: at the entry
 /// of every function the object holds a value in that range.  Compilers rely on it (clang
@@ -709,9 +731,9 @@ fn static_ranges(
                     note(g, expr_range(p, b));
                 }
             }
-            EK::AssignOp(a, ..) => {
+            EK::AssignOp(a, b, _) => {
                 if let EK::Global(g) = a.kind {
-                    note(g, None);
+                    note(g, shifted_right(p, b).then_some((0, 0)));
                 }
             }
             _ => {}

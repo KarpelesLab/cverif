@@ -582,6 +582,7 @@ fn corpus_regressions() {
         ("member_path.c", &[], &[]),
         ("bitfield_alias.c", &[], &[]),
         ("static_range.c", &[], &[]),
+        ("static_shift.c", &[], &[]),
         ("local_holder.c", &[], &["bump", "peek"]),
         ("folded_const.c", &[], &[]),
         ("shrunk_static.c", &[], &["set_mode", "get_mode"]),
