@@ -2385,9 +2385,24 @@ impl<'a> CExec<'a> {
         }
         .and_then(|fmt| self.literal(ctx, fmt.0))
         .map(printf_min_len);
+        // These return their first argument.
+        let returns_dest = (self.env.hosted && !opaque)
+            .then(|| match (&*f.name, vals.len()) {
+                ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2) => {
+                    Some(vals[0].0)
+                }
+                _ => None,
+            })
+            .flatten();
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
             return Err(Stop::Halt);
+        }
+        if let (Some(dest), Some(r)) = (returns_dest, r)
+            && ctx.tm.width(r) == 32
+        {
+            let same = ctx.tm.eq(r, dest);
+            ctx.assume(same)?;
         }
         if let (Some(n), Some(r)) = (at_least, r)
             && ctx.tm.width(r) == 32

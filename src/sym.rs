@@ -437,9 +437,26 @@ impl Ctx {
                     continue;
                 }
                 let Some(r) = self.region(e.base) else { continue };
-                let log = mem.private.get(&r).unwrap_or(&EMPTY);
-                let inner = self.read_log(log, log.len(), addr, size, init);
                 let inside = self.inside(addr, e);
+                // Settled by the path (or by what the language guarantees about it): the
+                // access does not touch this object.
+                let outside = self.tm.not(inside);
+                if self.implied(outside) {
+                    continue;
+                }
+                // Only what was stored in the object itself matters: the region may hold
+                // much else (the whole stack frame, on the machine side).
+                let log: Vec<Write> = (mem.private.get(&r).unwrap_or(&EMPTY).iter())
+                    .filter(|w| match self.tm.const_diff(w.addr, e.base) {
+                        Some(d) => {
+                            let d = d as u32 as i32 as i64;
+                            d < e.size as i64 + size as i64 - 1 && d + w.size as i64 > 0
+                        }
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                let inner = self.read_log(&log, log.len(), addr, size, init);
                 v = self.tm.ite(inside, inner, v);
             }
             return v;

@@ -261,6 +261,42 @@ struct Job<'a> {
     /// An opaque function the binary called where the source calls something else or nothing
     /// (a loop back to the function's own entry, a callee inlined in the source's callee).
     stray: std::cell::Cell<Option<u32>>,
+    /// The call being matched is to another entry point of the library function the source
+    /// calls: how the two relate.
+    call_map: std::cell::RefCell<Option<CallMap>>,
+}
+
+/// A library entry point the binary calls in place of the function the source calls.
+#[derive(Clone, Debug)]
+struct CallMap {
+    /// For each argument of the source's call, its position among the binary's arguments
+    /// (which are all single words).
+    pos: Vec<usize>,
+    /// The entry point returns nothing: the binary cannot use the function's result.
+    void: bool,
+}
+
+impl CallMap {
+    /// The entry point `name` when the source calls `plain` with `n` arguments.
+    fn of(name: &str, plain: &str, n: usize) -> Option<CallMap> {
+        let aeabi = |stem: &str| {
+            name.strip_prefix(stem)
+                .is_some_and(|rest| matches!(rest, "" | "4" | "8"))
+        };
+        let (pos, void): (Vec<usize>, bool) = match plain {
+            "memcpy" if n == 3 && aeabi("__aeabi_memcpy") => (vec![0, 1, 2], true),
+            "memmove" if n == 3 && aeabi("__aeabi_memmove") => (vec![0, 1, 2], true),
+            // `__aeabi_memset(dest, n, c)`.
+            "memset" if n == 3 && aeabi("__aeabi_memset") => (vec![0, 2, 1], true),
+            _ => {
+                // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
+                let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
+                let &(_, at) = FORTIFIED_PRINTF.iter().find(|f| f.0 == plain && fortified == Some(plain))?;
+                ((0..n).map(|i| if i < at { i } else { i + 2 }).collect(), false)
+            }
+        };
+        Some(CallMap { pos, void })
+    }
 }
 
 impl Job<'_> {
@@ -642,10 +678,26 @@ fn match_value(
     }
 }
 
-fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
+/// Where the binary passes each argument of the source's call.
+fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
+    match map {
+        Some(map) if map.pos.len() == widths.len() => {
+            let mut theirs = vec![32u8; map.pos.iter().max().map_or(0, |m| m + 1)];
+            for (&p, &w) in map.pos.iter().zip(&widths) {
+                theirs[p] = w;
+            }
+            let locs = arg_locs(&theirs);
+            map.pos.iter().map(|&p| locs[p]).collect()
+        }
+        _ => arg_locs(&widths),
+    }
+}
+
+fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let sp = m.regs[13];
-    for (i, (&(val, signed), loc)) in ev.args.iter().zip(arg_locs(&widths)).enumerate() {
+    let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
+    for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
         let (expect, got) = match loc {
             ArgLoc::Reg(n) => (ctx.tm.resize(val, 32, signed), m.regs[n as usize]),
             ArgLoc::RegPair(n) => (val, ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize])),
@@ -720,7 +772,7 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
 /// Effects of an external call that returned, on the binary's private memory: the callee may have
 /// written to every local it can reach (both sides continue with the same fresh contents) and to
 /// its own stack arguments.
-fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
+fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
     for obj in &ev.escaped {
         let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
             continue;
@@ -730,9 +782,8 @@ fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usiz
             ctx.mem_write(&mut m.mem, a, size, v);
         }
     }
-    let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     let sp = m.regs[13];
-    for loc in arg_locs(&widths) {
+    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
         let (off, n) = match loc {
             ArgLoc::Stack(off) => (off, 1),
             ArgLoc::Stack64(off) => (off, 2),
@@ -1216,14 +1267,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
-                let name = match name
-                    .strip_prefix("__")
-                    .and_then(|n| n.strip_suffix("_chk"))
-                    .filter(|n| FORTIFIED.contains(n))
-                {
-                    Some(plain) if cx.events.get(k).is_none_or(|ev| ev.name != name) => plain.to_string(),
+                let differs = cx.events.get(k).filter(|ev| ev.name != name);
+                let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
+                let plain = name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"));
+                let name = match (differs, &map, plain) {
+                    (Some(ev), Some(_), _) => ev.name.clone(),
+                    (_, _, Some(plain)) if cx.events.get(k).is_none_or(|ev| ev.name != name) && FORTIFIED.contains(&plain) => {
+                        plain.to_string()
+                    }
                     _ => name,
                 };
+                let void = map.as_ref().is_some_and(|m| m.void);
+                *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
@@ -1300,6 +1355,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 let (lo, hi) = match ev.ret {
                     None => (None, None),
+                    // The entry point the binary called returns nothing in r0.
+                    Some(_) if void => (None, None),
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {
                             (Some(ctx.tm.extract(sym, 0, 32)), Some(ctx.tm.extract(sym, 32, 32)))
@@ -1308,7 +1365,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         }
                     }
                 };
-                after_call(ctx, &esc, &mut m, ev, k - 1);
+                after_call(ctx, job, &esc, &mut m, ev, k - 1);
                 m.finish_call(ctx, k - 1, lo, hi);
             }
             Exit::Cut(pc) => {
@@ -1540,6 +1597,10 @@ const FORTIFIED: [&str; 10] = [
     "memcpy", "memmove", "mempcpy", "memset", "strcpy", "stpcpy", "strcat", "strncpy", "stpncpy", "strncat",
 ];
 
+/// `printf` functions with a fortified variant, and where it takes a flag and the size of
+/// the destination.
+const FORTIFIED_PRINTF: [(&str, usize); 4] = [("sprintf", 1), ("vsprintf", 1), ("snprintf", 2), ("vsnprintf", 2)];
+
 /// Callees followed one after the other before every callee is followed.
 const MODULAR_RETRIES: usize = 6;
 
@@ -1747,6 +1808,7 @@ fn verify_attempt(
         modular,
         trace: Default::default(),
         stray: Default::default(),
+        call_map: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;

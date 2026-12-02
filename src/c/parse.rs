@@ -58,6 +58,9 @@ pub struct Parser<'a> {
     noreturn_seen: bool,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
     gnu_inline_seen: bool,
+    /// Inline definitions of this unit standing in for an external function: function ->
+    /// whether it is the GNU kind (`extern inline`), which a later definition replaces.
+    local_inlines: HashMap<u32, bool>,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
     /// Parameter types declared between the declarator and the body of an old-style definition.
@@ -171,6 +174,7 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         last_const: false,
         noreturn_seen: false,
         gnu_inline_seen: false,
+        local_inlines: HashMap::new(),
         aligned: 0,
         knr_types: HashMap::new(),
     };
@@ -999,6 +1003,27 @@ impl<'a> Parser<'a> {
             is_static: spec.is_static || local_inline,
             ..*spec
         };
+        let in_scope = match self.lookup(name) {
+            Some(Sym::Func(id)) => Some(*id),
+            _ => None,
+        };
+        // A later declaration that is not an inline definition itself.
+        if let Some(id) = in_scope
+            && !local_inline
+            && !spec.is_static
+            && let Some(&gnu) = self.local_inlines.get(&id)
+        {
+            self.local_inlines.remove(&id);
+            if gnu {
+                // The real definition (or declaration) of the function: the external one.
+                self.scopes[0].remove(name);
+            } else if spec.is_extern || !spec.is_inline {
+                // C99: the unit provides the external definition after all.
+                self.prog.funcs[id as usize].is_static = false;
+            } else {
+                self.local_inlines.insert(id, gnu);
+            }
+        }
         let existing = match self.lookup(name) {
             Some(Sym::Func(id)) if local_inline && !self.prog.funcs[*id as usize].is_static => None,
             Some(Sym::Func(id)) => Some(*id),
@@ -1034,6 +1059,9 @@ impl<'a> Parser<'a> {
                 id
             }
         };
+        if local_inline {
+            self.local_inlines.insert(id, self.gnu_inline_seen);
+        }
         self.scopes[0].insert(name.clone(), Sym::Func(id));
         if !self.prog.funcs[id as usize].is_static {
             self.externs.insert(name.clone(), Sym::Func(id));

@@ -1,0 +1,474 @@
+//! What verifying MicroPython taught: reduced cases of everything that went wrong on the
+//! first real firmware, built with the gcc and clang firmware command lines, and an
+//! opt-in run on MicroPython itself.
+//!
+//! The reduced cases are original code (`tests/corpus/upy_regress`), written to show the
+//! same construct; none of it is copied from MicroPython.  They skip themselves when the
+//! cross compilers are not installed.
+//!
+//! `micropython_minimal` needs a checkout of MicroPython v1.29.0 with `ports/minimal` built
+//! for Cortex-M (see `scripts/micropython.sh`) and its path in `CVERIF_MICROPYTHON`:
+//!
+//! ```text
+//! CVERIF_MICROPYTHON=/path/to/micropython cargo test --release --test upy -- --ignored
+//! ```
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const GCC: &str = "arm-none-eabi-gcc";
+const CLANG: &str = "clang";
+
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+/// The command line typical firmware for small Cortex-M0+ parts is built with (clang).
+const CLANG_FW: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: CLANG,
+    flags: &[
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "--target=armv6m-none-eabi",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+
+/// The closest gcc equivalent.
+const GCC_FW: Toolchain = Toolchain {
+    name: "gcc-m0plus",
+    cc: GCC,
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+
+/// What MicroPython's minimal port is built with.
+const GCC_M4: Toolchain = Toolchain {
+    name: "gcc-m4",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m4", "-msoft-float"],
+};
+
+const PROFILES: &[Toolchain] = &[GCC_FW, CLANG_FW, GCC_M4];
+const LEVELS: &[&str] = &["-Os", "-O2"];
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/upy_regress")
+        .join(name)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("upy");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+/// Run a tool that writes `out`: to a name of its own first, so that tests running in
+/// parallel never see a half-written file.
+fn build(cmd: &mut Command, out: &Path) -> Result<(), String> {
+    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = out.with_extension(format!("{}-{n}.part", std::process::id()));
+    let o = cmd.arg("-o").arg(&part).output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+    }
+    std::fs::rename(&part, out).map_err(|e| e.to_string())
+}
+
+impl Toolchain {
+    fn try_compile(&self, src: &Path, level: &str) -> Result<PathBuf, String> {
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let obj = tmp(&format!("{stem}-{}{level}.o", self.name));
+        build(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-std=gnu99", "-g", "-c", level])
+                .arg(src),
+            &obj,
+        )?;
+        Ok(obj)
+    }
+
+    fn compile(&self, file: &str, level: &str) -> PathBuf {
+        self.try_compile(&corpus(file), level)
+            .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
+    }
+
+    /// Is the compiler installed and able to generate code for this target?
+    fn available(&self) -> bool {
+        let ok = self.try_compile(&corpus("slots.c"), "-Os").is_ok();
+        if !ok {
+            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
+        }
+        ok
+    }
+}
+
+fn check(obj: &Path, sources: &[&str], opts: Options) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let files: Vec<PathBuf> = sources.iter().map(|s| corpus(s)).collect();
+    // Term construction recurses deeply; use a generous stack like the CLI does.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let copts = cverif::c::Options::for_image(&image);
+            let prog = cverif::c::parse_files(&files, &copts).expect("parse C");
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn budget() -> Options {
+    Options {
+        work_limit: 30_000,
+        time_limit: Duration::from_secs(900),
+        ..Default::default()
+    }
+}
+
+fn describe(r: &Report) -> String {
+    let mut s = String::new();
+    for f in &r.funcs {
+        s.push_str(&format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()));
+    }
+    for d in &r.data_issues {
+        s.push_str(&format!("  DATA {d}\n"));
+    }
+    s
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} was not verified\n{}", describe(r)))
+        .status
+}
+
+/// Every function is proved except those listed, which must not be worse than bounded.
+fn all_proved(r: &Report, ctx: &str, bounded: &[&str]) {
+    assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
+    for f in &r.funcs {
+        let ok = match &f.status {
+            Status::Proved => true,
+            Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+            _ => false,
+        };
+        assert!(ok, "{ctx}: unexpected results\n{}", describe(r));
+    }
+    assert!(r.data_issues.is_empty(), "{ctx}:\n{}", describe(r));
+}
+
+/// A call through a table of constant descriptors.  The path on which the pointer is none
+/// of the program's functions is infeasible and must not be reported as a difference.
+#[test]
+fn calls_through_constant_tables() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let r = check(&tc.compile("slots.c", level), &["slots.c"], budget());
+            all_proved(&r, &format!("slots.c {} {level}", tc.name), &[]);
+            // The same when every callee is followed instead of compared as a call.
+            let inline = Options {
+                modular: false,
+                ..budget()
+            };
+            let r = check(&tc.compile("slots.c", level), &["slots.c"], inline);
+            assert!(!r.has_mismatch(), "slots.c {} {level}\n{}", tc.name, describe(&r));
+        }
+    }
+}
+
+/// Functions that call each other: recursion, a loop back to the function's entry, a
+/// callee the front end cannot model, a callee the compiler inlined, a callee that gets
+/// the address of a local.
+#[test]
+fn calls_are_compared_as_calls() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("modular.c {} {level}", tc.name);
+            let r = check(&tc.compile("modular.c", level), &["modular.c"], budget());
+            assert!(!r.has_mismatch(), "{ctx}\n{}", describe(&r));
+            for name in [
+                "skip_varint",
+                "sum_pair",
+                "blend",
+                "name_len",
+                "name_str",
+                "checked_add",
+            ] {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // Recursion is proved outright where the compiler kept the calls (at -O2 GCC
+            // unrolls the recursion into itself).
+            if *level == "-Os" {
+                assert_eq!(*status(&r, "tree_depth"), Status::Proved, "{ctx}\n{}", describe(&r));
+            }
+            // Loops that depend on the input, in the function itself or (clang inlines
+            // skip_varint into skip_two) in a callee that has to be followed; and a
+            // multiplication, which the prover may give up on.
+            for name in ["skip_two", "tree_depth", "find_pool", "checked_mul"] {
+                assert!(
+                    matches!(status(&r, name), Status::Proved | Status::Bounded(_) | Status::Inconclusive(_)),
+                    "{ctx}: {name}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// Fortified library calls and what the compiler knows about `snprintf`.
+#[test]
+fn fortified_library_calls() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let r = check(&tc.compile("fortify.c", level), &["fortify.c"], budget());
+            all_proved(&r, &format!("fortify.c {} {level}", tc.name), &[]);
+        }
+    }
+}
+
+/// Two translation units sharing a header with inline definitions, a statically
+/// initialised flexible array member, a structure initialised from a call into the other
+/// unit, directives inside macro arguments, an attribute statement and the compiler's
+/// predefined macros.
+#[test]
+fn headers_shared_between_units() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let objs = [tc.compile("frontend_a.c", level), tc.compile("frontend_b.c", level)];
+            let linked = tmp(&format!("frontend-{}{level}.o", tc.name));
+            if let Err(e) = build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked) {
+                eprintln!("skipping: arm-none-eabi-ld -r failed: {e}");
+                return;
+            }
+            let r = check(&linked, &["frontend_a.c", "frontend_b.c"], budget());
+            let ctx = format!("frontend {} {level}", tc.name);
+            all_proved(&r, &ctx, &[]);
+            for name in [
+                "use_inlines_a",
+                "use_inlines_b",
+                "table_cell",
+                "span_len",
+                "pick",
+                "classify",
+                "add32",
+            ] {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}");
+            }
+            assert!(r.data_checked > 0, "{ctx}: no initialised object was compared");
+        }
+    }
+}
+
+/// A source file the front end cannot parse is left out; the others are still verified.
+#[test]
+fn unparsable_file_does_not_stop_the_run() {
+    let bad = tmp("unparsable.c");
+    std::fs::write(&bad, "int fine(void) { return 1; }\nint broken(int x) { return x; }\nint 5x;\n").unwrap();
+    let files = [corpus("slots.c"), bad.clone(), corpus("modular.c")];
+    let (prog, skipped) = cverif::c::parse_files_lenient(&files, &Default::default()).expect("parse");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, bad);
+    assert!(skipped[0].1.contains("unparsable.c:3"), "{}", skipped[0].1);
+    // Nothing of the failed unit is kept, not even what came before the error.
+    assert!(!prog.funcs.iter().any(|f| &*f.name == "fine"));
+    for name in ["measure", "tree_depth"] {
+        assert!(prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()), "{name}");
+    }
+    assert_eq!(prog.units.len(), 2);
+}
+
+/// The compiler's predefined macros follow the compiler that built the binary: `int32_t`
+/// is `long` for arm-none-eabi-gcc and `int` for clang.
+#[test]
+fn predefined_macros_follow_the_compiler() {
+    use cverif::c::target::{Compiler, Target};
+    for tc in [GCC_FW, CLANG_FW].iter().filter(|tc| tc.available()) {
+        let obj = tc.compile("frontend_b.c", "-Os");
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+        let t = Target::for_image(&image);
+        let text = t.predefines();
+        let last = |name: &str| {
+            let key = format!("#define {name} ");
+            text.lines()
+                .rev()
+                .find_map(|l| l.strip_prefix(&key))
+                .map(str::to_string)
+        };
+        match t.compiler {
+            Compiler::Gcc(major, ..) => {
+                assert_eq!(tc.cc, GCC);
+                assert_eq!(last("__GNUC__"), Some(major.to_string()));
+                assert_eq!(last("__INT32_TYPE__").as_deref(), Some("long int"));
+            }
+            Compiler::Clang(major, ..) => {
+                assert_eq!(tc.cc, CLANG);
+                assert_eq!(last("__clang_major__"), Some(major.to_string()));
+                assert_eq!(last("__INT32_TYPE__").as_deref(), Some("int"));
+            }
+            Compiler::Unknown => panic!("{}: compiler not recognised", tc.name),
+        }
+        assert!(t.thumb1, "{}: Cortex-M0+ is Thumb-1 only", tc.name);
+        assert!(!text.lines().any(|l| l == "#define __thumb2__ 1"));
+        // GCC records its command line in the debug information; clang only its version.
+        if tc.cc == GCC {
+            assert_eq!(t.optimize, Some(true), "{}", tc.name);
+            assert!(t.optimize_size, "{}", tc.name);
+            assert_eq!(t.stdc_version, Some(199901), "{}", tc.name);
+        }
+        assert!(text.contains("#define __OPTIMIZE__ 1"), "{}", tc.name);
+    }
+}
+
+// ----- MicroPython itself -------------------------------------------------------------
+
+/// The sources of `ports/minimal` as its Makefile compiles them, from the dependency
+/// files the build leaves behind (`*.P`).
+fn micropython_sources(port: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![port.join("build")];
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "P" || e == "d") {
+                // "build/py/gc.o: ../../py/gc.c ../../py/gc.h ..." (continued lines).
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                if let Some(src) = text
+                    .split_whitespace()
+                    .skip(1)
+                    .find(|w| w.ends_with(".c"))
+                {
+                    out.push(port.join(src));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// MicroPython's minimal port for Cortex-M4 (`make CROSS=1`), with the build's own flags.
+/// Asserts the floor reached so far: nothing differs, and no less is proved than before.
+#[test]
+#[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
+fn micropython_minimal() {
+    let Some(root) = std::env::var_os("CVERIF_MICROPYTHON").map(PathBuf::from) else {
+        eprintln!("skipping: CVERIF_MICROPYTHON is not set");
+        return;
+    };
+    let port = root.join("ports/minimal");
+    let elf = port.join("build/firmware.elf");
+    let image = Image::from_elf(&std::fs::read(&elf).expect("build/firmware.elf")).expect("load ELF");
+    let files = micropython_sources(&port);
+    assert!(files.len() > 100, "only {} sources found under {}", files.len(), port.display());
+    // The compiler's own header directories, as the build used them.
+    let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
+    let fortify = cc_fortify_level();
+    if let Ok(o) = Command::new(GCC).args(["-E", "-Wp,-v", "-xc", "/dev/null"]).output() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        include_dirs.extend(
+            err.lines()
+                .skip_while(|l| !l.starts_with("#include <...>"))
+                .skip(1)
+                .take_while(|l| l.starts_with(' '))
+                .map(|l| PathBuf::from(l.trim())),
+        );
+    }
+    let mut defines = vec![
+        ("NDEBUG".to_string(), "1".to_string()),
+        ("MICROPY_ROM_TEXT_COMPRESSION".to_string(), "1".to_string()),
+    ];
+    if let Some(level) = fortify {
+        defines.push(("_FORTIFY_SOURCE".into(), level));
+    }
+    let r = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let copts = cverif::c::Options {
+                include_dirs,
+                defines,
+                ..cverif::c::Options::for_image(&image)
+            };
+            let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
+            assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
+            let opts = Options {
+                jobs: 8,
+                ..budget()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
+    let proved = count(|s| matches!(s, Status::Proved));
+    eprintln!(
+        "micropython minimal: {} functions, {proved} proved, {} bounded, {} inconclusive, {} unsupported; \
+         source {:.1}%, binary {:.1}%",
+        r.funcs.len(),
+        count(|s| matches!(s, Status::Bounded(_))),
+        count(|s| matches!(s, Status::Inconclusive(_))),
+        count(|s| matches!(s, Status::Unsupported(_))),
+        100.0 * r.src_coverage(),
+        100.0 * r.bin_coverage(),
+    );
+    let mismatches: Vec<String> = r
+        .funcs
+        .iter()
+        .filter(|f| matches!(f.status, Status::Mismatch(_)))
+        .map(|f| format!("{}: {}", f.name, f.status.detail()))
+        .collect();
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    assert!(r.data_issues.is_empty(), "{:#?}", r.data_issues);
+    assert!(r.funcs.len() >= 600, "{} functions", r.funcs.len());
+    assert!(proved >= MICROPYTHON_PROVED, "{proved} functions proved");
+    assert!(r.bin_coverage() >= MICROPYTHON_BINARY, "binary coverage {:.3}", r.bin_coverage());
+    assert!(r.src_coverage() >= MICROPYTHON_SOURCE, "source coverage {:.3}", r.src_coverage());
+}
+
+/// The floor `micropython_minimal` holds (gcc 16, `-Os`, Cortex-M4, work limit 30000),
+/// a little below what was measured so that compiler versions do not matter.
+const MICROPYTHON_PROVED: usize = 460;
+const MICROPYTHON_BINARY: f64 = 0.45;
+const MICROPYTHON_SOURCE: f64 = 0.12;
+
+/// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
+/// distributions build their compilers that way), which is then part of how the firmware
+/// was built.
+fn cc_fortify_level() -> Option<String> {
+    let o = Command::new(GCC)
+        .args(["-Os", "-dM", "-E", "-xc", "/dev/null"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("#define _FORTIFY_SOURCE "))
+        .map(|v| v.trim().to_string())
+}
