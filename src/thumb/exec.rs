@@ -202,11 +202,15 @@ impl Machine {
     /// A callee (or an interrupt) may overwrite the stack below the stack pointer: what the
     /// binary stored there before a call is gone when the call returns.
     fn forget_below_sp(&mut self, ctx: &mut Ctx) {
-        let Some(sp) = ctx.tm.const_diff(self.regs[13], self.sp0) else { return };
+        let Some(sp) = ctx.tm.const_diff(self.regs[13], self.sp0) else {
+            return;
+        };
         let sp = sp as u32 as i32 as i64;
         let sp0 = self.sp0;
         let Some(key) = ctx.region(sp0) else { return };
-        let Some(log) = self.mem.private.get_mut(&key) else { return };
+        let Some(log) = self.mem.private.get_mut(&key) else {
+            return;
+        };
         for w in log.iter_mut() {
             if w.guard.is_none()
                 && let Some(d) = ctx.tm.const_diff(w.addr, sp0)
@@ -237,7 +241,9 @@ impl Machine {
         if self.vol_err.is_some() {
             return;
         }
-        let Some((base, off)) = ctx.private_split(addr) else { return };
+        let Some((base, off)) = ctx.private_split(addr) else {
+            return;
+        };
         if base != self.sp0 {
             return;
         }
@@ -690,7 +696,10 @@ impl Machine {
         if let Some(a) = ctx.tm.as_const(addr) {
             let (a, end) = (a as u32, (a as u32).wrapping_add(size as u32 - 1));
             if self.mmio.iter().any(|&(lo, hi)| a <= hi && end >= lo)
-                && !self.plain.iter().any(|&(pa, ps)| a >= pa && end <= pa.wrapping_add(ps - 1))
+                && !self
+                    .plain
+                    .iter()
+                    .any(|&(pa, ps)| a >= pa && end <= pa.wrapping_add(ps - 1))
             {
                 let what = if write { "writes" } else { "reads" };
                 self.vol_err.get_or_insert(Stop::Mismatch(
