@@ -190,6 +190,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         env.mem.insert((UNINIT_EPOCH, a as u64), b);
     }
     let mut regs = [0 as T; 16];
+    #[allow(clippy::needless_range_loop)]
     for i in 0..15 {
         let k = ctx.tm.konst(32, st.r[i] as u64);
         regs[i] = match mode {
@@ -262,6 +263,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
     }
     let mut memo = HashMap::new();
     let mut r = [0u32; 15];
+    #[allow(clippy::needless_range_loop)]
     for i in 0..15 {
         r[i] = ctx.tm.eval(m.regs[i], &env, &mut memo) as u32;
     }
