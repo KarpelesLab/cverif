@@ -70,6 +70,9 @@ pub struct CEnv<'a> {
     /// Local pointers that hold addresses of sealed objects, by (function, local): an access
     /// through one of them may reach those objects (see `escapes`).
     pub holders: HashMap<(u32, u32), Vec<u32>>,
+    /// Invariants of statics written by name only (see `static_ranges`): (address, size,
+    /// signed, least value, greatest value).  They hold at the entry of every function.
+    pub ranges: Vec<(u32, u8, bool, i128, i128)>,
     /// Source functions that a relocatable object does not contain at all (inlined everywhere
     /// and removed), by id: an address of their own in `GHOST_FUNCS`, so that a constant table
     /// pointing to them has contents and a call through it runs their source.
@@ -636,6 +639,138 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// Least and greatest value of integer type `t`.
+fn type_range(p: &Program, t: TypeId) -> Option<(i128, i128)> {
+    let bits = match p.ty(p.unqual(t)) {
+        Type::Int { size, .. } => *size as u32 * 8,
+        Type::Bool => return Some((0, 1)),
+        _ => return None,
+    };
+    Some(if p.is_signed(t) {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    })
+}
+
+/// The values an expression of integer type can take, as far as its form says.
+fn expr_range(p: &Program, e: &Expr) -> Option<(i128, i128)> {
+    let full = type_range(p, e.ty)?;
+    let fits = |r: (i128, i128)| r.0 >= full.0 && r.1 <= full.1;
+    let r = match &e.kind {
+        EK::Const(c) => {
+            let bits = p.bits(e.ty) as u32;
+            let v = if bits >= 64 {
+                *c as i64 as i128
+            } else {
+                (*c & ((1u64 << bits) - 1)) as i128
+            };
+            let v = if p.is_signed(e.ty) && bits < 128 && v >= 1i128 << (bits - 1) {
+                v - (1i128 << bits)
+            } else {
+                v
+            };
+            (v, v)
+        }
+        EK::Cast(x) => expr_range(p, x).filter(|&r| fits(r)).unwrap_or(full),
+        EK::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le, ..) | EK::LogAnd(..) | EK::LogOr(..) | EK::LogNot(_) => {
+            (0, 1)
+        }
+        EK::Cond(_, a, b) => match (expr_range(p, a), expr_range(p, b)) {
+            (Some(x), Some(y)) => (x.0.min(y.0), x.1.max(y.1)),
+            _ => full,
+        },
+        _ => full,
+    };
+    Some(if fits(r) { r } else { full })
+}
+
+/// Statics that only stores by name write (their address does not escape and no local pointer
+/// holds it), with the range of values those stores and the initial value span: at the entry
+/// of every function the object holds a value in that range.  Compilers rely on it (clang
+/// tracks the values stored to an internal global, then for instance computes a signed
+/// remainder of a static that is never negative as an unsigned one).
+fn static_ranges(
+    prog: &Program,
+    escaping: &HashSet<u32>,
+    holders: &HashMap<(u32, u32), Vec<u32>>,
+) -> HashMap<u32, (i128, i128)> {
+    fn walk(p: &Program, e: &Expr, seen: &mut HashMap<u32, Option<(i128, i128)>>) {
+        let mut note = |g: u32, r: Option<(i128, i128)>| {
+            let e = seen.entry(g).or_insert(r);
+            *e = match (*e, r) {
+                (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+                _ => None,
+            };
+        };
+        match &e.kind {
+            EK::Assign(a, b) => {
+                if let EK::Global(g) = a.kind {
+                    note(g, expr_range(p, b));
+                }
+            }
+            EK::AssignOp(a, ..) => {
+                if let EK::Global(g) = a.kind {
+                    note(g, None);
+                }
+            }
+            _ => {}
+        }
+        for x in subexprs(e) {
+            walk(p, x, seen);
+        }
+    }
+    let held: HashSet<u32> = holders.values().flatten().copied().collect();
+    let mut seen: HashMap<u32, Option<(i128, i128)>> = HashMap::new();
+    for f in &prog.funcs {
+        let Some(body) = &f.body else { continue };
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => walk(prog, e, &mut seen),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| walk(prog, x, &mut seen)),
+                }
+            }
+            if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
+                walk(prog, e, &mut seen);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (i, g) in prog.globals.iter().enumerate() {
+        let gi = i as u32;
+        if !g.is_static || !g.defined || g.is_volatile || escaping.contains(&gi) || held.contains(&gi) {
+            continue;
+        }
+        let Some(full) = type_range(prog, g.ty) else { continue };
+        let Some(size) = prog.size_of(g.ty).filter(|&s| (1..=8).contains(&s)) else {
+            continue;
+        };
+        // The initial value, little-endian, sign-extended for a signed type.
+        let mut bytes = g.init.as_ref().map(|i| i.bytes.clone()).unwrap_or_default();
+        if g.init.as_ref().is_some_and(|i| !i.relocs.is_empty()) {
+            continue;
+        }
+        bytes.resize(size as usize, 0);
+        let raw = bytes.iter().rev().fold(0u128, |v, &b| v << 8 | b as u128) as i128;
+        let bits = size * 8;
+        let init = if prog.is_signed(g.ty) && raw >= 1i128 << (bits - 1) {
+            raw - (1i128 << bits)
+        } else {
+            raw
+        };
+        let r = match seen.get(&gi) {
+            None => (init, init),
+            Some(None) => continue,
+            Some(Some(r)) => (r.0.min(init), r.1.max(init)),
+        };
+        if r != full {
+            out.insert(gi, r);
+        }
+    }
+    out
+}
+
 /// A local pointer that may hold addresses of sealed objects: (function, local).
 type Holder = Option<(u32, u32)>;
 
@@ -976,6 +1111,19 @@ impl<'a> CEnv<'a> {
         } else {
             HashSet::new()
         };
+        let ranges = static_ranges(prog, &escaping, &holders)
+            .into_iter()
+            .filter_map(|(g, (lo, hi))| {
+                let gl = &prog.globals[g as usize];
+                Some((
+                    global_addr[g as usize]?,
+                    prog.size_of(gl.ty)? as u8,
+                    prog.is_signed(gl.ty),
+                    lo,
+                    hi,
+                ))
+            })
+            .collect();
         let sealed: HashMap<u32, (u32, u32)> = (0..prog.globals.len())
             .filter_map(|i| {
                 let g = &prog.globals[i];
@@ -989,6 +1137,7 @@ impl<'a> CEnv<'a> {
             ghosts,
             sealed,
             holders,
+            ranges,
             global_addr,
             func_addr,
             str_addr,

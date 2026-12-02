@@ -3076,6 +3076,23 @@ fn verify_attempt(
     let ceil = ctx.tm.konst(32, (FRAME_SPAN as u64).wrapping_neg() & 0xffff_ffff);
     pre.push(ctx.tm.ule(floor, regs[13]));
     pre.push(ctx.tm.ule(regs[13], ceil));
+    // What every store to a static written by name only leaves in it (see `CEnv::ranges`).
+    for &(addr, size, signed, lo, hi) in &env.ranges {
+        if crate::c::exec::NO_BINARY_ADDRESS.contains(&addr) {
+            continue;
+        }
+        let a = ctx.tm.konst(32, addr as u64);
+        let v = ctx.tm.load(0, a, size);
+        let w = size * 8;
+        let m = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let (l, h) = (ctx.tm.konst(w, lo as u64 & m), ctx.tm.konst(w, hi as u64 & m));
+        let (c1, c2) = if signed {
+            (ctx.tm.sle(l, v), ctx.tm.sle(v, h))
+        } else {
+            (ctx.tm.ule(l, v), ctx.tm.ule(v, h))
+        };
+        pre.push(ctx.tm.and(c1, c2));
+    }
     ctx.tm.set_aligned(regs[13], 3);
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
