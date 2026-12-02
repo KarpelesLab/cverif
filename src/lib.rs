@@ -3,6 +3,7 @@
 pub mod bv;
 pub mod c;
 pub mod detect;
+pub mod explain;
 pub mod fp;
 pub mod image;
 pub mod inputs;

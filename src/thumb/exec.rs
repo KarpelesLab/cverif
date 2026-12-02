@@ -1450,6 +1450,7 @@ impl Machine {
                 }
             }
             self.covered.push((pc, insn.len));
+            crate::explain::report::at_bin(ctx.pc.len(), pc);
             let next = pc.wrapping_add(insn.len as u32);
             if in_it {
                 let cond = Cond::from_bits(self.itstate >> 4);

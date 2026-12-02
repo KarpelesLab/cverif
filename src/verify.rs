@@ -32,6 +32,8 @@ pub struct Options {
     pub work_limit: u64,
     /// Cap on the number of terms per function (memory guard).
     pub max_terms: usize,
+    /// Summarise up to this many paths of every verified function (see `FuncReport::detail`).
+    pub dump: usize,
     /// Give up on everything still running or not yet started at this instant.
     pub deadline: Option<Instant>,
     /// Have the SAT solver double-check each of its answers (slow; for tests).
@@ -51,6 +53,7 @@ impl Default for Options {
             jobs: 0,
             work_limit: 500_000,
             max_terms: 20_000_000,
+            dump: 0,
             deadline: None,
             check_solver: false,
             mmio: DEFAULT_MMIO.to_vec(),
@@ -107,6 +110,8 @@ pub struct FuncReport {
     pub conflicts: u64,
     /// Deterministic work units spent (see `Options::work_limit`).
     pub work: u64,
+    /// Why the function is not proved, and the path summaries that were asked for.
+    pub detail: Option<Box<crate::explain::FuncDetail>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -356,6 +361,7 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
                     "{what}: uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
                 )));
             }
+            crate::explain::report::note_goal(c, b);
             let mut memo = Default::default();
             let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
             Err(Stop::Mismatch(
@@ -374,6 +380,7 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
                     ctx.tm.show(b)
                 );
             }
+            crate::explain::report::note_goal(c, b);
             Err(Stop::Inconclusive(format!("{what}: prover gave up")))
         }
     }
@@ -413,6 +420,7 @@ fn compare_world(
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
         }
+        crate::explain::report::note_addr(addr);
         let at = ctx.tm.show(addr);
         let what = format!("{what}: {size}-byte value stored at {at}");
         let mut elsewhere = ctx.tm.fals();
@@ -1074,6 +1082,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         Err(Stop::Halt) => (None, true, None),
         Err(e) => return Err(e),
     };
+    crate::explain::report::note_source(&cx, ret, halted);
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         if let Some(name) = job.image.externals.get(&addr) {
@@ -1138,6 +1147,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 {
                     continue;
                 }
+                crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
                 let Some(ev) = cx.events.get(k) else {
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),
@@ -1247,6 +1257,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Return => {
                 check_result_slot(ctx, job, &m)?;
+                crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)));
                 if c_cut.is_some() {
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }
@@ -1404,11 +1415,17 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             sat_calls: 0,
             conflicts: 0,
             work: 0,
+            detail: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
     let mut ctx = Ctx::new(opts.limits);
+    crate::explain::report::begin_function(opts.dump);
+    // Explanations of the first path that failed in each way.
+    let mut why_inconclusive: Option<crate::explain::Explanation> = None;
+    let mut why_bounded: Option<crate::explain::Explanation> = None;
+    let mut why_mismatch: Option<crate::explain::Explanation> = None;
     if opts.check_solver {
         ctx.prover = crate::bv::Prover::new_checked();
     }
@@ -1586,12 +1603,17 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         ctx.decisions.clear();
         let mut depth_hit = false;
         inconclusive = None;
+        why_inconclusive = None;
+        crate::explain::report::begin_round();
         out.report.paths = 0;
         out.report.undefined_paths = 0;
         loop {
             ctx.restart(&pre);
+            crate::explain::report::begin_path(pre.len());
             explored += 1;
-            match run_path(&mut ctx, &job) {
+            let res = run_path(&mut ctx, &job);
+            crate::explain::report::end_path(&ctx, Some(prog), fid, &res);
+            match res {
                 Ok(r) => {
                     out.report.paths += 1;
                     out.cov.extend(r.cov);
@@ -1604,7 +1626,28 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                 Err(Stop::Truncated(why)) => {
                     if why == "branch depth limit" {
                         depth_hit = true;
+                        if round + 1 == schedule.len() && why_bounded.is_none() && bounded.is_none() {
+                            // Where the exploration gave up: usually inside the loop it cannot bound.
+                            why_bounded = Some(crate::explain::report::capture(
+                                &ctx,
+                                Some(prog),
+                                fid,
+                                "bounded",
+                                &why,
+                                None,
+                            ));
+                        }
                     } else {
+                        if bounded.is_none() {
+                            why_bounded = Some(crate::explain::report::capture(
+                                &ctx,
+                                Some(prog),
+                                fid,
+                                "bounded",
+                                &why,
+                                None,
+                            ));
+                        }
                         bounded.get_or_insert(why);
                     }
                 }
@@ -1613,14 +1656,39 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                     // limit, not a hard obligation.
                     match ctx.check_deadline() {
                         Err(Stop::Truncated(limit)) => {
+                            if bounded.is_none() {
+                                // The goal the prover was working on when the budget ran out.
+                                let mut e =
+                                    crate::explain::report::capture(&ctx, Some(prog), fid, "inconclusive", &why, None);
+                                e.outcome = "bounded".into();
+                                why_bounded = Some(e);
+                            }
                             bounded.get_or_insert(limit);
                         }
                         _ => {
+                            if inconclusive.is_none() {
+                                why_inconclusive = Some(crate::explain::report::capture(
+                                    &ctx,
+                                    Some(prog),
+                                    fid,
+                                    "inconclusive",
+                                    &why,
+                                    None,
+                                ));
+                            }
                             inconclusive.get_or_insert(why);
                         }
                     }
                 }
-                Err(Stop::Mismatch(why, _)) => {
+                Err(Stop::Mismatch(why, model)) => {
+                    why_mismatch = Some(crate::explain::report::capture(
+                        &ctx,
+                        Some(prog),
+                        fid,
+                        "mismatch",
+                        &why,
+                        model.as_deref(),
+                    ));
                     // A difference found while an object or function the source uses could not be
                     // located in the image (its address was a free symbol on the source side)
                     // says nothing about the code.
@@ -1702,6 +1770,26 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         // Nothing about this function counts as verified.
         out.cov.clear();
         out.bytes.clear();
+    }
+    let explanation = match &out.report.status {
+        Status::Mismatch(_) => why_mismatch,
+        Status::Inconclusive(_) => why_inconclusive,
+        Status::Bounded(why) => {
+            let limit = why.split(';').next().unwrap_or(why);
+            let mut e = why_bounded.unwrap_or_else(|| crate::explain::report::limit_only(limit));
+            e.reason = limit.to_string();
+            e.induction = Some(tried_induction);
+            Some(e)
+        }
+        _ => None,
+    };
+    let (paths, skipped_paths) = crate::explain::report::take_paths();
+    if explanation.is_some() || !paths.is_empty() {
+        out.report.detail = Some(Box::new(crate::explain::FuncDetail {
+            explanation,
+            paths,
+            skipped_paths,
+        }));
     }
     out.report.millis = start.elapsed().as_millis();
     let (_, sat_calls, conflicts, props) = ctx.prover.counters();
