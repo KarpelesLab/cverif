@@ -885,10 +885,12 @@ impl Gen {
         if r.union {
             // Initialise the widest member: in an automatic union the bytes outside the member
             // named by the initialiser would have unspecified values.
-            let fd = match r.fields.iter().find(|f| f.name == "d") {
-                Some(d) => d,
-                None => &r.fields[self.rng.below(r.fields.len() as u64) as usize],
+            // Every member but `sb` (1 byte) and `d` (8 bytes, the widest when present) has 4.
+            let wide: Vec<&Field> = match r.fields.iter().find(|f| f.name == "d") {
+                Some(d) => vec![d],
+                None => r.fields.iter().filter(|f| f.name != "sb").collect(),
             };
+            let fd = wide[self.rng.below(wide.len() as u64) as usize];
             let v = match fd.kind {
                 FieldKind::Array(n) => self.array_init(n),
                 _ => self.rand_literal(),
