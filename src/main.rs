@@ -734,6 +734,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         "source read as:  {} (taken from the image's records; -D and -U override)",
         cverif::c::target::Target::for_image(image).describe()
     );
+    println!(
+        "aliasing:        {}",
+        match r.aliasing {
+            "standard" => "ISO C effective types only (--standard-aliasing)",
+            "off" => "no type-based assumption (-fno-strict-aliasing)",
+            _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
+        }
+    );
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",

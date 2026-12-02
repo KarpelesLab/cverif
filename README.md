@@ -493,26 +493,55 @@ budget of 500000 proves a few percent more in ten times the time):
 | GCC `-O2` | 598 | 386 | 174 | 38 | 0 | 49.8% | 47 s, 1.1 GB |
 | clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 509 | 169 | 38 | 5 | 57.3% | 64 s, 1.7 GB |
 
-No run reports a difference that is one. Every `MISMATCH` met on the way was
-looked into and was a false alarm, now fixed with a reduced test, with two
-classes left under clang:
+No run reports a difference. Every `MISMATCH` met on the way was looked into
+and was a false alarm, now fixed with a reduced test. Two things clang does
+shaped how the source is read:
 
-- clang reorders two *stores* through pointers of different types (for
-  example `items[len++] = x`, where the element and the counter could be the
-  same memory as far as C is concerned: C lets a store give allocated memory
-  a new type). `--typed-memory` assumes what clang assumes, that memory is
-  never reused with another type, and four of the five reports go away.
-  It is off by default because the C standard does not grant it.  The same
-  goes for structures: by default only a store *followed* by a load through
-  an unrelated structure type is assumed not to hit the same memory (what GCC
-  relies on, members of character type included); that two structures of
-  unrelated types never overlap at all is assumed with `--typed-memory` only,
-  since a load followed by a store that gives the storage its new type is
-  defined, and a binary that exchanges the two is wrong.
-- clang narrows a `static` function to the argument values its callers pass
-  (`stream_readinto_write_generic` is only called with flags 0 to 3).
-  cverif verifies each function for every argument, so the function is
-  reported although the program as a whole is right.
+- **Strict aliasing.** clang moves a store past a load or another store when
+  the two go through incompatible types (a counter and a pointer; members of
+  unrelated structure types). By the letter of C that is not always allowed:
+  allocated storage takes the type of the last store, so storing a `float`
+  where an `int` was just read is defined, and the two may be the same
+  memory. GCC and clang do not track that; under `-fstrict-aliasing` (the
+  default from `-O2` and `-Os`) *accesses through incompatible types, one of
+  them a store, never overlap*. cverif reads the source the same way by
+  default, in two tiers:
+  1. what C11 6.5p6-7 states (a declared object has its declared type; memory
+     is not read with a type incompatible with the one it was last stored
+     with; character types, unions and compatible types excepted) is assumed
+     like any other "no undefined behaviour" condition;
+  2. the rest of the compilers' model (store after load, store after store,
+     structures of unrelated types are distinct objects) is tried last, never
+     on a path where the source provably accesses one object with both
+     types, and every result that needed it says `(assuming strict-aliasing)`
+     (`"assumes"` in the JSON, and a count in the summary).
+
+  A binary that exchanges accesses of the *same* type, of a character type,
+  or of members of one union differs in every mode. `--standard-aliasing`
+  keeps tier 1 only (a correct clang build may then be reported as different),
+  and `-fno-strict-aliasing`, for code built with that option, assumes nothing
+  about types. A program that declares any type `may_alias` gets no
+  type-based assumption about distinct lvalue types.
+- **Internal functions fitted to their callers.** A `static` function whose
+  address is never taken can only be entered from the calls in its translation
+  unit, and clang compiles it for those: `flags & 2` becomes `flags >= 2` when
+  every caller passes 0 to 3, an argument the function ignores is not passed,
+  a result no caller uses is not computed. Such a function is verified for
+  the values its callers pass (constants, also handed on through other such
+  functions), reported as `PROVED (for flags in 0..3: all callers)`; its
+  result is not compared when every call is an expression statement (the
+  binary's callers then get an unknown value where the result would be); and
+  when it still differs on its own it is verified again through its callers
+  with its code followed on both sides (`as called from ...`). This is sound
+  because each caller is itself verified to pass what the source passes, and
+  nothing else can reach the function. Nothing of the kind is done for a
+  function with external linkage, one whose address is taken, or one in a
+  unit with a function the front end could not read.
+
+A program that defines `memcpy`, `memmove` or `memset` itself and is not built
+`-ffreestanding` still has its calls to them compiled as C library calls
+(`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
+are compared as library calls first and as calls to the program's code second.
 
 What the numbers say:
 
@@ -770,9 +799,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see the MicroPython
   section. Termination is not proved, for loops or for recursion.
-- A `static` function that the compiler specialised for the arguments its
-  callers pass, without renaming it, is verified for all arguments and may be
-  reported as a `MISMATCH` (seen with clang).
+- A `static` function fitted to its callers is only recognised when the
+  arguments are constants in the source (also passed on unchanged by another
+  such function, up to 16 values); a compiler that derives a range from
+  computed arguments still gets a `MISMATCH`, or `INCONCLUSIVE` when the
+  function could not be proved through its callers either.
+- Results marked `(assuming strict-aliasing)` hold for the semantics GCC and
+  clang implement, which is stricter on the program than ISO C for allocated
+  storage; `--standard-aliasing` shows what remains without it.
 - Variadic function definitions and volatile bit-fields.
 - Inline assembly other than the system instructions listed above; functions
   written in assembly are not verified, only called.

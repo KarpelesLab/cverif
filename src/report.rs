@@ -241,6 +241,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         r.score()
     );
     let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
+    let _ = writeln!(o, "  \"aliasing\": {},", json_str(r.aliasing));
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");
     }

@@ -138,6 +138,8 @@ pub struct FuncReport {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub funcs: Vec<FuncReport>,
+    /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
+    pub aliasing: &'static str,
     /// Source coverage points: (proved, total).
     pub src: (usize, usize),
     /// Code bytes of the binary: (proved, total).
@@ -3143,7 +3145,14 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     env.aliasing = opts.aliasing;
     env.callers = crate::c::callers::callers(prog);
     let env = env;
-    let mut report = Report::default();
+    let mut report = Report {
+        aliasing: match opts.aliasing {
+            crate::c::exec::Aliasing::Compiler => "compiler",
+            crate::c::exec::Aliasing::Standard => "standard",
+            crate::c::exec::Aliasing::Off => "off",
+        },
+        ..Default::default()
+    };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
     let todo: Vec<u32> = prog
