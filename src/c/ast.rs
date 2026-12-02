@@ -2,7 +2,7 @@
 
 use super::lex::Loc;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc as Rc; // shared read-only between verification threads
 
 pub type TypeId = u32;
 
@@ -271,6 +271,12 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub strings: Vec<Rc<[u8]>>,
     pub files: Vec<String>,
+    /// Translation units, in the order they were parsed: the path of each main file.
+    pub units: Vec<String>,
+    /// For each function / global, the translation unit that first declared it.  For objects
+    /// with internal linkage this is the unit that owns them.
+    pub func_unit: Vec<u16>,
+    pub global_unit: Vec<u16>,
     /// Number of coverage points allocated.
     pub ncov: u32,
     /// Coverage point -> (function index, location).
