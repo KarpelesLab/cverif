@@ -402,7 +402,7 @@ fn run_symbolic(image: &Image, entry: u32, input: &[u32; IN_WORDS], pinned: bool
     let lr0 = ctx.named_sym("LR0", 32);
     regs[14] = lr0;
     let mut m = Machine::new(&mut ctx, entry, regs);
-    m.set_fpu(image);
+    m.set_profile(image);
     for (i, &w) in input.iter().enumerate() {
         let k = ctx.tm.konst(32, w as u64);
         let v = if pinned {

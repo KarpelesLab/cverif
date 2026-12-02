@@ -117,11 +117,17 @@ fn scratch(path: &Path) -> PathBuf {
 }
 
 fn assemble(tag: &str, text: &str) -> Vec<u8> {
+    assemble_for(tag, text, &["-mcpu=cortex-m3"])
+}
+
+/// Assemble for the core `cpu` names (gcc options); the build attributes record it.
+fn assemble_for(tag: &str, text: &str, cpu: &[&str]) -> Vec<u8> {
     let (src, to) = (scratch(&tmp(&format!("{tag}.S"))), tmp(&format!("{tag}.o")));
     let obj = scratch(&to);
     std::fs::write(&src, text).unwrap();
     let out = Command::new(GCC)
-        .args(["-mthumb", "-mcpu=cortex-m3", "-c"])
+        .args(["-mthumb", "-c"])
+        .args(cpu)
         .arg(&src)
         .arg("-o")
         .arg(&obj)
@@ -1751,6 +1757,169 @@ fn callers_of_loops_rely_only_on_proved_callees() {
     );
     eprintln!("wrong-argument: f {:?}, g {:?}", status(&r, "f"), status(&r, "g"));
     assert!(!proved(&r, "f"), "{}", describe(&r));
+}
+
+// ----- instructions the core does not have ---------------------------------------------------------------
+
+/// The build attributes of each object name its core; `.inst` slips in an instruction the
+/// assembler would refuse for it.
+const M0: &[&str] = &["-mcpu=cortex-m0"];
+const M3: &[&str] = &["-mcpu=cortex-m3"];
+const M4: &[&str] = &["-mcpu=cortex-m4"];
+const M4F: &[&str] = &["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=softfp"];
+const M4_SOFT: &[&str] = &["-mcpu=cortex-m4", "-mfloat-abi=soft"];
+const M7D: &[&str] = &["-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=softfp"];
+const M33: &[&str] = &["-mcpu=cortex-m33"];
+const M33_NODSP: &[&str] = &["-mcpu=cortex-m33+nodsp"];
+
+const ADD: &str = "int f(int a, int b) { return (int)((unsigned)a + (unsigned)b); }";
+const NONZERO: &str = "int f(int a) { return a != 0; }";
+const MULH: &str = "int f(short a, short b) { return a * b; }";
+const ADDH: &str = "int f(int a, int b) { return a + (short)b; }";
+const IDENT: &str = "unsigned f(unsigned a) { return a; }";
+
+/// (tag, core, source, body of `f`, proved): each body computes what the source says, using
+/// an instruction the core may lack.  On a core without it the instruction faults, so the
+/// function must not be proved; on a core with it, it must be.
+const CORE: &[(&str, &[&str], &str, &str, bool)] = &[
+    ("m0-thumb1", M0, ADD, "adds r0, r0, r1\n bx lr", true),
+    // add.w r0, r0, r1
+    ("m0-add.w", M0, ADD, ".inst.w 0xeb000001\n bx lr", false),
+    // cbz r0, 1f
+    ("m0-cbz", M0, NONZERO, ".inst.n 0xb100\n movs r0, #1\n1: bx lr", false),
+    // it ne; movne r0, #1
+    (
+        "m0-it",
+        M0,
+        NONZERO,
+        "cmp r0, #0\n .inst.n 0xbf18\n movs r0, #1\n bx lr",
+        false,
+    ),
+    // smulbb r0, r0, r1
+    ("m4-smulbb", M4, MULH, ".inst.w 0xfb10f001\n bx lr", true),
+    ("m3-smulbb", M3, MULH, ".inst.w 0xfb10f001\n bx lr", false),
+    ("m33-smulbb", M33, MULH, ".inst.w 0xfb10f001\n bx lr", true),
+    ("m33nodsp-smulbb", M33_NODSP, MULH, ".inst.w 0xfb10f001\n bx lr", false),
+    // sxtah r0, r0, r1
+    ("m4-sxtah", M4, ADDH, ".inst.w 0xfa00f081\n bx lr", true),
+    ("m3-sxtah", M3, ADDH, ".inst.w 0xfa00f081\n bx lr", false),
+    // vmov s0, r0; vmov r0, s0
+    (
+        "m4f-vmov",
+        M4F,
+        IDENT,
+        ".inst.w 0xee000a10\n .inst.w 0xee100a10\n bx lr",
+        true,
+    ),
+    (
+        "m3-vmov",
+        M3,
+        IDENT,
+        ".inst.w 0xee000a10\n .inst.w 0xee100a10\n bx lr",
+        false,
+    ),
+    (
+        "m4soft-vmov",
+        M4_SOFT,
+        IDENT,
+        ".inst.w 0xee000a10\n .inst.w 0xee100a10\n bx lr",
+        false,
+    ),
+    // vmov s0, r0; vmov.f64 d1, d0; vmov r0, s2
+    (
+        "m7d-vmov.f64",
+        M7D,
+        IDENT,
+        ".inst.w 0xee000a10\n .inst.w 0xeeb01b40\n .inst.w 0xee110a10\n bx lr",
+        true,
+    ),
+    (
+        "m4f-vmov.f64",
+        M4F,
+        IDENT,
+        ".inst.w 0xee000a10\n .inst.w 0xeeb01b40\n .inst.w 0xee110a10\n bx lr",
+        false,
+    ),
+];
+
+fn on_core(tag: &str, cpu: &[&str], source: &str, body: &str) -> (Image, PathBuf) {
+    let src = tmp(&format!("core-{tag}.c"));
+    std::fs::write(&src, source).unwrap();
+    let text = format!(
+        ".syntax unified\n.thumb\n.text\n.balign 4\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n"
+    );
+    let image = Image::from_elf(&assemble_for(&format!("core-{tag}"), &text, cpu)).expect("load ELF");
+    (image, src)
+}
+
+fn status_of(r: &Report) -> String {
+    r.funcs
+        .iter()
+        .find(|f| f.name == "f")
+        .map_or("-".into(), |f| format!("{} {}", f.status.label(), f.status.detail()))
+}
+
+/// A path through an instruction the core does not have ends in a fault on the real core:
+/// never PROVED, whatever the instruction would compute on a larger core.
+#[test]
+fn instructions_the_core_lacks_are_not_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, cpu, source, body, ok) in CORE {
+        let (image, src) = on_core(tag, cpu, source, body);
+        let profile = image.profile;
+        let r = check_image(image, src);
+        let status = status_of(&r);
+        eprintln!("{tag} ({profile}): {status}");
+        if proved(&r, "f") != *ok {
+            bad.push(format!("{tag} ({profile}): {status}"));
+        }
+        // A trap the source does not make is a difference, not a refusal.
+        if !ok && !mismatched(&r, "f") {
+            bad.push(format!("{tag}: expected a mismatch: {status}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Without build attributes (a raw image) nothing says which core runs the code: Thumb-2 is
+/// UNSUPPORTED until `--cpu` names one.
+#[test]
+fn unknown_core_executes_only_armv6m() {
+    if !have(GCC) {
+        return;
+    }
+    use cverif::thumb::arch::Profile;
+    let check = |tag: &str, body: &str, p: Profile| {
+        let (mut image, src) = on_core(tag, M3, ADD, body);
+        image.profile = p;
+        check_image(image, src)
+    };
+    let wide = "add.w r0, r0, r1\n bx lr";
+    let r = check("unknown", wide, Profile::UNKNOWN);
+    let status = status_of(&r);
+    assert!(
+        r.funcs
+            .iter()
+            .any(|f| f.name == "f" && matches!(f.status, Status::Unsupported(_)))
+            && status.contains("--cpu"),
+        "{status}"
+    );
+    assert!(proved(
+        &check("given-m3", wide, Profile::from_cpu("cortex-m3").unwrap()),
+        "f"
+    ));
+    assert!(mismatched(
+        &check("given-m0", wide, Profile::from_cpu("cortex-m0").unwrap()),
+        "f"
+    ));
+    // ARMv6-M code needs no --cpu.
+    assert!(proved(
+        &check("unknown-v6m", "adds r0, r0, r1\n bx lr", Profile::UNKNOWN),
+        "f"
+    ));
 }
 
 // ----- binary against binary -----------------------------------------------------------------------------

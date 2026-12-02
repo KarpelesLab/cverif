@@ -72,12 +72,9 @@ pub struct Image {
     pub soft_bounds: bool,
     /// Address ranges taken to be data without proof, with who says so: (start, end, why).
     pub set_aside: Vec<(u32, u32, String)>,
-    /// The build attributes declare a floating-point unit without double precision
-    /// (Tag_ABI_HardFP_use: SP only).
-    pub fp_sp_only: bool,
-    /// The build attributes declare a floating-point unit older than ARMv8 (Tag_FP_arch up to
-    /// VFPv4), which lacks VSEL, VMAXNM, VRINT and the directed conversions.
-    pub fp_pre_v8: bool,
+    /// The instructions the core has: from the build attributes, or given by the user
+    /// (`--cpu`, `--fpu`); unknown for images without attributes.
+    pub profile: crate::thumb::arch::Profile,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -343,8 +340,7 @@ impl Image {
                 // SHT_ARM_ATTRIBUTES: Tag_ABI_PCS_RW_data = 2 means SB-relative data.
                 img.rwpi = aeabi_attribute(raw(), 15) == Some(2);
                 img.hard_float |= crate::fp::vfp_args(raw());
-                img.fp_sp_only |= aeabi_attribute(raw(), 27) == Some(1);
-                img.fp_pre_v8 |= aeabi_attribute(raw(), 10).is_some_and(|a| (1..=6).contains(&a));
+                img.profile = crate::thumb::arch::Profile::from_attributes(raw());
                 img.short_enums = match aeabi_attribute(raw(), 26) {
                     Some(1) => Some(true),
                     Some(2) => Some(false),
@@ -675,18 +671,13 @@ impl Image {
         self.symbols.iter().find(|s| s.kind != SymKind::Func && s.name == name)
     }
 
-    /// `Tag_CPU_arch` of the ARM build attributes (11: ARMv6-M, 10: ARMv7, 13: ARMv7E-M, ...).
-    pub fn cpu_arch(&self) -> Option<u32> {
-        aeabi_attribute(&self.meta.attributes, 6)
-    }
-
     pub fn is_data_in_code(&self, addr: u32) -> bool {
         self.data_ranges.iter().any(|&(a, b)| addr >= a && addr < b)
     }
 }
 
 /// Value of an integer-valued tag in the file scope of the "aeabi" build attributes.
-fn aeabi_attribute(d: &[u8], want: u32) -> Option<u32> {
+pub(crate) fn aeabi_attribute(d: &[u8], want: u32) -> Option<u32> {
     fn uleb(d: &[u8], p: &mut usize) -> Option<u32> {
         let (mut v, mut shift) = (0u32, 0);
         loop {

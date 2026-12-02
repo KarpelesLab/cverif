@@ -109,6 +109,51 @@ declares a range to be data; it is then left out of the total and listed as
 *declared*, with the number of bytes that rest on that declaration alone.
 When the table itself is missing or not to be trusted, see
 [Images without a usable symbol table](#images-without-a-usable-symbol-table).
+### The core
+
+Machine code is verified for the core it runs on: an instruction that core does not
+have faults there (UsageFault UNDEFINSTR, NOCP for the floating-point unit, HardFault on
+ARMv6-M), so cverif executes it as a trap, like a `udf`. A path through it is then a
+`MISMATCH` unless the source traps at the same point, however right the result the
+instruction would compute on a larger core. Concretely: Thumb-2 (any 32-bit instruction but
+`bl`, `mrs`, `msr` and the barriers) and `cbz`/`cbnz`/`it` on ARMv6-M (Cortex-M0, M0+); all
+of Thumb-2 but `b.w`, `movw`/`movt`, `sdiv`/`udiv` and the exclusives on ARMv8-M Baseline
+(Cortex-M23); the DSP extension (`smulbb`, `smlad`, `sxtah`, `sadd16`, `qadd`, `ssat16`,
+`pkhbt`, ...) on ARMv7-M (Cortex-M3) and on ARMv8-M Mainline without DSP
+(`cortex-m33+nodsp`); every floating-point instruction without a unit, double precision on
+a single-precision unit, and the ARMv8 additions on FPv4. Inside an IT block this happens
+only when the condition passes (a failing UNDEFINED instruction is a NOP).
+
+The core comes from the ELF build attributes (`Tag_CPU_arch`, `Tag_CPU_arch_profile`,
+`Tag_DSP_extension`, `Tag_FP_arch`, `Tag_ABI_HardFP_use`), as GCC and clang record them:
+
+| compiler options | core |
+|---|---|
+| `-mcpu=cortex-m0`, `cortex-m0plus`, `--target=armv6m-none-eabi` | ARMv6-M |
+| `-mcpu=cortex-m23` | ARMv8-M Baseline |
+| `-mcpu=cortex-m3`, `--target=armv7m-none-eabi` | ARMv7-M, no FPU |
+| `-mcpu=cortex-m4`, `cortex-m7` (GCC without `-mfpu`, clang with `-mfloat-abi=soft`) | ARMv7E-M, no FPU |
+| `-mcpu=cortex-m4 -mfpu=fpv4-sp-d16` (clang: the default) | ARMv7E-M, FPv4-SP |
+| `-mcpu=cortex-m7 -mfpu=fpv5-d16` / `fpv5-sp-d16` | ARMv7E-M, FPv5 double / single |
+| `-mcpu=cortex-m33` (clang adds FPv5-SP unless `-mfloat-abi=soft`) | ARMv8-M Mainline with DSP |
+| `-mcpu=cortex-m33+nodsp`, `cortex-m35p+nodsp`, `-march=armv8-m.main` | ARMv8-M Mainline, no DSP |
+
+The attributes describe what the compiler was told, which is taken to be the core: an
+ARMv6-M binary run on a Cortex-M3, or a soft-float binary on a core whose unit startup code
+enables, is outside what is verified. A unit that the attributes declare is assumed to be
+enabled (CPACR).
+
+An image without attributes (raw binary, Intel HEX, S-records, ELF without
+`.ARM.attributes`) says nothing about its core. cverif then executes only the ARMv6-M
+instructions, which every Cortex-M core has; any other instruction makes the function
+`UNSUPPORTED` with a request to name the core, never `PROVED` or `MISMATCH`. Name it with
+`--cpu` in GCC's `-mcpu` or `-march` spelling (`cortex-m0`, `cortex-m0plus`, `cortex-m3`,
+`cortex-m4`, `cortex-m7`, `cortex-m23`, `cortex-m33`, `cortex-m35p`, with `+nodsp` or
+`+nofp`; `armv6-m`, `armv7-m`, `armv7e-m`, `armv8-m.base`, `armv8-m.main`, with `+dsp`) and
+the floating-point unit with `--fpu` (`none`, `fpv4-sp-d16`, `fpv5-sp-d16`, `fpv5-d16`);
+until `--fpu` is given, floating-point instructions on a core whose unit is optional are
+`UNSUPPORTED`. Given for an ELF file, `--cpu` and `--fpu` replace what its attributes say.
+The report names the core it used (`core:` line).
 
 ### Coverage output
 
@@ -283,10 +328,11 @@ cverif --compare --old-symbols old.map --old-base 8000000 \
                  --new-symbols new.nm  --new-base 8000000 old.bin new.hex
 ```
 
-Both inputs can be anything the normal mode accepts.  `--symbols`, `--map`, `--base`, `--load`
-and `--static-base` apply to both images; with the prefix `--old-` or `--new-` they apply to
-one.  `--only`, `--json`, the limits and `-j` work as usual; the JSON document has
-`"type": "compare"`.
+Both inputs can be anything the normal mode accepts.  `--symbols`, `--map`, `--base`, `--load`,
+`--static-base`, `--cpu` and `--fpu` apply to both images; with the prefix `--old-` or
+`--new-` they apply to one.  Each image runs on its own core (see *The core*): the same code
+declared for a smaller core traps where it uses what that core lacks.  `--only`, `--json`,
+the limits and `-j` work as usual; the JSON document has `"type": "compare"`.
 
 Every function the two images define under the same name is run symbolically on both sides
 from the same machine state (r0-r12, s0-s31, the stack and all of memory are unknown inputs):
@@ -476,6 +522,11 @@ the equivalence proof succeeds. Objects are located the same way, as the
 addresses under which the proofs of the functions using them succeed. The
 report lists source functions that were matched, those not found (`-v`: with
 the result of the best attempt) and functions of the binary without source.
+
+A raw image records no core: name it with `--cpu` (see [The core](#the-core))
+when its code goes beyond ARMv6-M. Discovery finds such code without it, but
+the proofs that name functions and the verification that follows leave every
+function that uses Thumb-2 `UNSUPPORTED`.
 
 On the firmware corpus without any symbols (`tests/discover.rs`, six builds,
 gcc and clang, `-Os` and `-O2`) every byte called code is code, 95–96% of the
@@ -741,8 +792,8 @@ comparison flags (`VMRS APSR_nzcv, FPSCR`) makes the function `UNSUPPORTED`,
 since it may change the rounding of all that follows. Start-up code that sets
 `FZ` in FPDSCR changes what every proof is about: it is outside what cverif
 sees. Half-precision conversions (`VCVTB`, `VCVTT`) are not modelled. The
-build attributes say whether the unit has double precision and the ARMv8
-additions; an instruction the declared unit lacks is `UNSUPPORTED`.
+build attributes (or `--fpu`) say whether the unit has double precision and the ARMv8
+additions; an instruction the declared unit lacks traps (see *The core*).
 
 Under the hard-float calling convention (`-mfloat-abi=hard`, recognised from
 the build attribute `Tag_ABI_VFP_args`) floating-point arguments, results and
@@ -1026,6 +1077,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   different multiplier circuits equal is hard for the SAT solver.
 - Targets other than Thumb (Cortex-M0, M3, M4, M4F, M7, M33 and M35P are
   tested).
+- The core is the one the build attributes (or `--cpu`/`--fpu`) name: code run
+  on a larger core, or with a unit the attributes do not declare, may execute
+  what cverif reports as a trap; a declared unit is assumed to be enabled.
+  Images without attributes need `--cpu` for anything beyond ARMv6-M
+  (`UNSUPPORTED` otherwise). ARMv8.1-M (Cortex-M55, M85) is not known: its
+  images are treated as having no attributes, and `--cpu` does not accept it.
+  Misaligned halfword and word accesses, which fault on ARMv6-M, are not
+  detected (only those of `ldm`/`stm`/`ldrd`/`strd` at constant addresses).
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see above) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with
@@ -1102,8 +1161,14 @@ of the whole suite.
 `tests/qemu_diff.rs` runs random Thumb
 instructions, IT blocks and short sequences on QEMU's Cortex-M0, M3, M4 and M33
 boards (`qemu-system-arm`) and compares registers, flags, memory and faults with
-the symbolic executor; `CVERIF_QEMU_CASES=<n>` sets the cases per core (default
-10000).
+the symbolic executor, which is given each board's core (instructions the core
+lacks must trap on both sides; the M4 and M33 harnesses enable the floating-point
+unit, so floating-point instructions are compared there too);
+`CVERIF_QEMU_CASES=<n>` sets the cases per core (default 10000).
+`tests/redteam.rs` (`instructions_the_core_lacks_are_not_proved`) patches
+instructions a core lacks into otherwise correct functions (Thumb-2 on Cortex-M0,
+DSP on Cortex-M3 and `cortex-m33+nodsp`, floating point on Cortex-M3 and soft-float
+Cortex-M4, double precision on FPv4-SP): none may be proved.
 
 ## License
 

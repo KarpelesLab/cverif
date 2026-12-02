@@ -440,6 +440,7 @@ fn trial_image(base: &Image, d: &Discovery, helpers: &[(u32, &'static str, usize
         short_enums: base.short_enums,
         hard_float: base.hard_float,
         soft_bounds: base.soft_bounds,
+        profile: base.profile,
         ..Default::default()
     };
     let mut at: BTreeSet<u32> = BTreeSet::new();

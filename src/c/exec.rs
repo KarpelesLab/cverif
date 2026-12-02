@@ -54,6 +54,8 @@ pub struct CEnv<'a> {
     pub typed_memory: bool,
     /// How the compiler had the text of `asm` statements assembled.
     pub asm_target: crate::thumb::asm::Target,
+    /// The core the binary runs on (the text of `asm` statements runs on it too).
+    pub profile: crate::thumb::arch::Profile,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -545,6 +547,7 @@ impl<'a> CEnv<'a> {
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             typed_memory: false,
             asm_target: asm::asm_target(image),
+            profile: image.profile,
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {

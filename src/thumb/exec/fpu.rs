@@ -10,11 +10,12 @@
 //! unsupported, since it may change the rounding of everything that follows or observe the
 //! cumulative exception flags, neither of which is modelled.
 
-use super::{Flags, Flow, Machine};
+use super::{Exit, Flags, Flow, Machine};
 use crate::fp::{self, FpOp};
 use crate::image::Image;
 use crate::sym::{Ctx, R, Stop};
 use crate::term::T;
+use crate::thumb::arch::Fpu;
 use crate::thumb::decode::Cond;
 use crate::thumb::vfp::{Arith, Round, Unary, VReg, VfpOp};
 
@@ -117,19 +118,31 @@ impl Machine {
     }
 
     pub(super) fn exec_vfp(&mut self, ctx: &mut Ctx, image: &Image, op: VfpOp) -> R<Flow> {
-        if op.uses_double() && !self.fp_double {
-            return Err(self.fp_unsupported(&format!(
-                "double-precision instruction `{op}` for a single-precision floating-point unit"
-            )));
-        }
-        if op.is_v8() && !self.fp_v8 {
-            return Err(self.fp_unsupported(&format!(
-                "ARMv8 floating-point instruction `{op}` for an FPv4 floating-point unit"
-            )));
+        // What the unit lacks is UNDEFINED (UsageFault): a trap.
+        if let Fpu::Present { double, v8 } = self.profile.fpu {
+            let lacks = if op.uses_double() && !double {
+                Some("double precision")
+            } else if op.is_v8() && !v8 {
+                Some("the ARMv8 additions (FPv5)")
+            } else {
+                None
+            };
+            if let Some(what) = lacks {
+                self.trap_why = Some(format!(
+                    "instruction `{op}` at {:#x} needs {what}, which the core ({}) does not have",
+                    self.pc, self.profile
+                ));
+                return Ok(Flow::Exit(Exit::Trap));
+            }
         }
         match op {
+            // Floating-point loads and stores are word accesses that fault at a misaligned
+            // address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1), like LDM / STM.
             VfpOp::Ldr { vd, addr } => {
                 let (a, _) = self.address(ctx, addr);
+                if self.misaligned_word(ctx, a) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let lo = self.rd_mem(ctx, image, a, 4);
                 let v = if vd.is_double() {
                     let a2 = ctx.tm.add_const(a, 4);
@@ -142,6 +155,9 @@ impl Machine {
             }
             VfpOp::Str { vd, addr } => {
                 let (a, _) = self.address(ctx, addr);
+                if self.misaligned_word(ctx, a) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let s = vd.first_single() as usize;
                 let lo = self.fregs[s];
                 self.wr_mem(ctx, a, 4, lo);
@@ -173,6 +189,9 @@ impl Machine {
                 } else {
                     base
                 };
+                if self.misaligned_word(ctx, start) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let s0 = first.first_single() as usize;
                 // A `vpush` stores and moves the stack pointer at once (see `check_above_sp`).
                 self.sp_store = !load && rn == 13 && wback;

@@ -370,6 +370,22 @@ impl Target {
         }
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
+        // A core the user named (`--cpu`) replaces what the attributes say.
+        if image.profile.source != "build attributes"
+            && let Some(a) = image.profile.arch
+        {
+            use crate::thumb::arch::Arch;
+            t.arch = Some(
+                match a {
+                    Arch::V6M => "v6-M",
+                    Arch::V8MBase => "v8-M.baseline",
+                    Arch::V7M => "v7",
+                    Arch::V7EM => "v7E-M",
+                    Arch::V8MMain => "v8-M.mainline",
+                }
+                .to_string(),
+            );
+        }
         t.thumb1 = matches!(t.arch.as_deref(), Some("v6-M" | "v6S-M" | "v8-M.baseline"));
         t
     }

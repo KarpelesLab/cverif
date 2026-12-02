@@ -22,6 +22,8 @@ struct Toolchain {
     flags: &'static [&'static str],
     /// What the GNU linker driver needs to pick the matching libgcc.
     link: &'static [&'static str],
+    /// The core, as a user names it for a raw image (`--cpu`), which records none.
+    cpu: &'static str,
 }
 
 const GCC_M0: Toolchain = Toolchain {
@@ -35,12 +37,14 @@ const GCC_M0: Toolchain = Toolchain {
         "-fno-jump-tables",
     ],
     link: &["-mthumb", "-mcpu=cortex-m0plus"],
+    cpu: "cortex-m0plus",
 };
 const GCC_M3: Toolchain = Toolchain {
     name: "gcc-m3",
     cc: "arm-none-eabi-gcc",
     flags: &["-fomit-frame-pointer", "-mcpu=cortex-m3", "-mthumb"],
     link: &["-mthumb", "-mcpu=cortex-m3"],
+    cpu: "cortex-m3",
 };
 /// The firmware command line of `tests/e2e.rs` (clang, Cortex-M0+, ROPI).
 const CLANG_M0: Toolchain = Toolchain {
@@ -59,6 +63,7 @@ const CLANG_M0: Toolchain = Toolchain {
         "-fno-jump-tables",
     ],
     link: &["-mthumb", "-mcpu=cortex-m0plus"],
+    cpu: "cortex-m0plus",
 };
 
 fn have(tool: &str) -> bool {
@@ -223,6 +228,13 @@ struct Outcome {
 
 /// Discovery on a raw image, with the sources (and then the verification) or without.
 fn analyse(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: bool) -> Outcome {
+    analyse_on(bin, symtabs, sources, no_vectors, None)
+}
+
+/// [`analyse`] with the core named (`--cpu`): a raw image records none, and without it only
+/// ARMv6-M code is verified.
+fn analyse_on(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: bool, cpu: Option<&str>) -> Outcome {
+    let cpu = cpu.map(str::to_string);
     let bin = bin.to_vec();
     let symtabs = symtabs.to_vec();
     let sources = sources.to_vec();
@@ -233,7 +245,8 @@ fn analyse(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: bool
                 no_vectors,
                 ..Default::default()
             };
-            let image = discover::open(&bin, FLASH, &[], &symtabs, &mut dopts).expect("image");
+            let mut image = discover::open(&bin, FLASH, &[], &symtabs, &mut dopts).expect("image");
+            image.profile = image.profile.declared(cpu.as_deref(), None).expect("--cpu");
             if sources.is_empty() {
                 let Analysis { discovery, image } = discover::discover(&image, &dopts);
                 return Outcome {
@@ -425,7 +438,7 @@ fn stripped_firmware_is_rediscovered() {
     for tc in [GCC_M0, GCC_M3, CLANG_M0] {
         for level in ["-Os", "-O2"] {
             let Some(b) = fw(tc, level, "stripped") else { continue };
-            let o = analyse(&b.bin, &[], &[corpus().join("link/fw")], false);
+            let o = analyse_on(&b.bin, &[], &[corpus().join("link/fw")], false, Some(tc.cpu));
             let s = score(&b, &o);
             let name = format!("fw {}{level}", tc.name);
             table.push(row(&name, &s));
@@ -466,7 +479,7 @@ fn stripped_single_objects_are_rediscovered() {
                 let Some(b) = build(tc, level, unit, std::slice::from_ref(&src), None) else {
                     continue;
                 };
-                let o = analyse(&b.bin, &[], std::slice::from_ref(&src), true);
+                let o = analyse_on(&b.bin, &[], std::slice::from_ref(&src), true, Some(tc.cpu));
                 let s = score(&b, &o);
                 let name = format!("{unit} {}{level}", tc.name);
                 table.push(row(&name, &s));

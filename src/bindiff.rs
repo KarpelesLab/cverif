@@ -1948,7 +1948,7 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
             data: sp.data(side).clone(),
         });
         m.mmio = sp.mmio.clone();
-        m.set_fpu(sp.image(side));
+        m.set_profile(sp.image(side));
         m.stack_top = job.stack.iter().map(|a| a.0 + 4).max().unwrap_or(0);
         // The garbage one machine finds below its stack pointer is not the other's.
         m.clobbers = (side as u32) << 20;

@@ -62,6 +62,14 @@ OPTIONS:
                            source does (may be repeated; replaces the default 40000000-5fffffff
                            and e0000000-ffffffff)
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
+    --cpu <NAME>           The core the binary runs on, as for gcc -mcpu or -march: cortex-m0,
+                           cortex-m0plus, cortex-m3, cortex-m4, cortex-m7, cortex-m23,
+                           cortex-m33, cortex-m35p (+nodsp, +nofp), armv6-m, armv7-m, armv7e-m,
+                           armv8-m.base, armv8-m.main (+dsp).  Default: the ELF build
+                           attributes; without them only ARMv6-M instructions are executed and
+                           any other makes the function UNSUPPORTED
+    --fpu <NAME>           Its floating-point unit, as for gcc -mfpu: none, fpv4-sp-d16,
+                           fpv5-sp-d16, fpv5-d16 (default: the build attributes)
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
@@ -96,8 +104,8 @@ OPTIONS:
                            observably equivalent to the old?  With sources, both are first
                            verified against the source (three-way)
     --old-<OPT>, --new-<OPT>
-                           In --compare mode, --symbols, --map, --base, --load and --static-base
-                           for one of the two binaries only (unprefixed: for both)
+                           In --compare mode, --symbols, --map, --base, --load, --static-base,
+                           --cpu and --fpu for one of the two binaries only (unprefixed: for both)
     --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ret32,
     --no-assume <NAME>     caller-stack (on by default), ext-arity, void-r0 (off by default);
                            the report lists them.
@@ -118,6 +126,8 @@ struct Args {
     loads: Vec<(PathBuf, u32)>,
     base: u32,
     static_base: Option<u32>,
+    cpu: Option<String>,
+    fpu: Option<String>,
     lcov: Option<PathBuf>,
     drcov: Option<PathBuf>,
     json: Option<PathBuf>,
@@ -147,6 +157,14 @@ struct Side {
     loads: Vec<(PathBuf, u32)>,
     base: Option<u32>,
     static_base: Option<u32>,
+    cpu: Option<String>,
+    fpu: Option<String>,
+}
+
+/// The image's core, as `--cpu` / `--fpu` override its build attributes.
+fn set_core(image: &mut Image, cpu: Option<&str>, fpu: Option<&str>) -> Result<(), String> {
+    image.profile = image.profile.declared(cpu, fpu)?;
+    Ok(())
 }
 
 fn hex_arg(v: Option<String>, what: &str) -> Result<u32, String> {
@@ -177,6 +195,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         loads: Vec::new(),
         base: 0,
         static_base: None,
+        cpu: None,
+        fpu: None,
         lcov: None,
         drcov: None,
         json: None,
@@ -227,6 +247,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.loads.push((file.into(), addr));
             }
             "--explain-flags" => a.explain_flags = true,
+            "--cpu" => a.cpu = Some(it.next().ok_or("--cpu needs a core name")?),
+            "--fpu" => a.fpu = Some(it.next().ok_or("--fpu needs a unit name")?),
             "--compare" => a.compare = true,
             "--assume" => a.assume.set(&it.next().ok_or("--assume needs a name")?, true)?,
             "--no-assume" => a.assume.set(&it.next().ok_or("--no-assume needs a name")?, false)?,
@@ -238,6 +260,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                         .push(it.next().ok_or_else(|| format!("{s} needs a file"))?.into()),
                     "base" => side.base = Some(hex_arg(it.next(), s)?),
                     "static-base" => side.static_base = Some(hex_arg(it.next(), s)?),
+                    "cpu" => side.cpu = Some(it.next().ok_or_else(|| format!("{s} needs a core name"))?),
+                    "fpu" => side.fpu = Some(it.next().ok_or_else(|| format!("{s} needs a unit name"))?),
                     "load" => side.loads.push(load_arg(it.next(), s)?),
                     _ => return Err(format!("unknown option {s}")),
                 }
@@ -374,7 +398,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
         for p in a.symbols.iter().chain(&side.symbols) {
             symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
         }
-        let image = cverif::inputs::load(
+        let mut image = cverif::inputs::load(
             &bytes,
             side.base.unwrap_or(a.base),
             &extra,
@@ -382,6 +406,11 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
             side.static_base.or(a.static_base),
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        set_core(
+            &mut image,
+            side.cpu.as_deref().or(a.cpu.as_deref()),
+            side.fpu.as_deref().or(a.fpu.as_deref()),
+        )?;
         images.push(image);
     }
     let mut files = Vec::new();
@@ -440,6 +469,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
             .map_err(|e| format!("{}: {e}", a.binary.display()))?
     };
+    set_core(&mut image, a.cpu.as_deref(), a.fpu.as_deref())?;
     for &(lo, hi) in &a.data {
         image.set_aside.push((lo, hi, "declared by the user (--data)".into()));
     }
@@ -733,6 +763,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             100.0 * c.time.as_secs_f64() / (total.max(1) as f64 / 1000.0)
         );
     }
+    println!("core:            {}", image.profile);
     let flags = cverif::detect::detect(image);
     print!("{}", flags.render(explain_flags));
     println!(

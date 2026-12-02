@@ -254,7 +254,9 @@ fn raw_binary_and_linked_elf() {
         .expect("nm");
     assert!(nm.status.success());
     let symtab = String::from_utf8_lossy(&nm.stdout).into_owned();
-    let image = Image::from_raw(&std::fs::read(&bin).unwrap(), 0x0800_0000, &symtab).expect("load raw");
+    let mut image = Image::from_raw(&std::fs::read(&bin).unwrap(), 0x0800_0000, &symtab).expect("load raw");
+    // A raw binary records no core: `--cpu cortex-m3`.
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
     let r = check(image, &src);
     assert!(
         r.funcs.iter().all(|f| f.status == Status::Proved) && r.funcs.len() >= 50,

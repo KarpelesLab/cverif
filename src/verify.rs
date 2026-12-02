@@ -439,6 +439,7 @@ fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
     let mut m = Machine::new(&mut ctx, addr, regs);
+    m.set_profile(image);
     let classify = |_: u32| Callee::External("?".into());
     match m.run(&mut ctx, image, regs[14], &classify) {
         Ok(Exit::Return) if ctx.decisions.is_empty() && m.regs[13] == regs[13] => [0usize, 1, 2, 3, 12]
@@ -1836,6 +1837,7 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
         }
     };
     let mut m = Machine::new(ctx, entry, regs);
+    m.set_profile(image);
     // Nothing is passed in the floating-point registers (the arguments are integers): they
     // hold unknown values, not those the function itself was entered with.
     for (i, f) in m.fregs.iter_mut().enumerate() {
@@ -2039,7 +2041,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             m
         }
     };
-    m.set_fpu(job.image);
+    m.set_profile(job.image);
     m.cuts = ctl.m_cuts.to_vec();
     if ctl.visits {
         m.visits = Some(HashMap::new());
@@ -2408,15 +2410,20 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if c_cut.is_some() {
                     return Err(cut_error("the binary traps where the source reaches a loop head"));
                 }
+                // A UDF, or an instruction the core does not have.
+                let how = match &m.trap_why {
+                    Some(w) => format!(" ({w})"),
+                    None => " (udf)".into(),
+                };
                 let Some(ev) = cx.events.get(k) else {
                     return Err(Stop::Mismatch(
-                        "binary traps (udf) where the source does not".into(),
+                        format!("binary traps{how} where the source does not"),
                         None,
                     ));
                 };
                 if ev.name != "<trap>" {
                     return Err(Stop::Mismatch(
-                        format!("binary traps (udf) where the source is {}", doing(ev)),
+                        format!("binary traps{how} where the source is {}", doing(ev)),
                         None,
                     ));
                 }

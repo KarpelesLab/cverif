@@ -10,6 +10,7 @@
 
 use cverif::image::Image;
 use cverif::inputs;
+use cverif::thumb::arch::{Arch, Profile};
 use cverif::verify::{Options, Report, Status, verify};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -129,6 +130,8 @@ fn stdout(cmd: &mut Command) -> String {
 struct Build {
     dir: PathBuf,
     static_base: Option<u32>,
+    /// The core, for images without build attributes (`--cpu`).
+    cpu: &'static str,
 }
 
 impl Build {
@@ -192,6 +195,7 @@ fn build(tc: Toolchain, level: &str, extra: &[&str], tag: &str) -> Build {
     Build {
         dir,
         static_base: tc.static_base,
+        cpu: tc.cpu,
     }
 }
 
@@ -279,7 +283,21 @@ fn expect_clean(r: &Report, what: &str, must: &[&str]) {
     );
 }
 
+/// Load an image as the CLI does with `--cpu <the build's core>`: the ELF file's build
+/// attributes are checked to name that core; the other forms have none.
 fn load(b: &Build, file: &str, base: u32, tables: &[String]) -> Image {
+    let mut img = load_bare(b, file, base, tables);
+    let given = Profile::from_cpu(b.cpu).unwrap();
+    if img.profile.arch.is_some() {
+        assert_eq!(img.profile.arch, given.arch, "{file}: build attributes");
+    } else {
+        img.profile = img.profile.declared(Some(b.cpu), None).unwrap();
+    }
+    img
+}
+
+/// Load an image without `--cpu`.
+fn load_bare(b: &Build, file: &str, base: u32, tables: &[String]) -> Image {
     inputs::load(&b.bytes(file), base, &[], tables, b.static_base).unwrap_or_else(|e| panic!("{file}: {e}"))
 }
 
@@ -303,6 +321,22 @@ fn all_forms(tc: Toolchain, level: &str, local_statics_in_nm: bool) {
     let bsd = b.nm(&["-S"]);
     let r = check(load(&b, "fw.bin", FLASH, std::slice::from_ref(&bsd)));
     expect_clean(&r, &what("bin+nm"), bare);
+    // Without --cpu, only ARMv6-M code can be followed: Thumb-2 functions are UNSUPPORTED (and
+    // say why), never mismatched.
+    let r = check(load_bare(&b, "fw.bin", FLASH, std::slice::from_ref(&bsd)));
+    if Profile::from_cpu(tc.cpu).unwrap().arch == Some(Arch::V6M) {
+        expect_clean(&r, &what("bin+nm, no --cpu"), bare);
+    } else {
+        assert!(mismatched(&r).is_empty(), "{}: {}", what("no --cpu"), describe(&r));
+        assert!(
+            r.funcs
+                .iter()
+                .any(|f| matches!(&f.status, Status::Unsupported(w) if w.contains("--cpu"))),
+            "{}: {}",
+            what("no --cpu"),
+            describe(&r)
+        );
+    }
     let r = check(load(&b, "fw.srec", 0, &[b.nm(&["-S", "-f", "posix"])]));
     expect_clean(&r, &what("srec+nm(posix)"), bare);
     let r = check(load(&b, "fw.hex", 0, &[b.nm(&["-f", "sysv"])]));
@@ -571,7 +605,7 @@ fn split_images() {
     let b = build(GCC_M3, "-Os", &[], "split");
     let bin = b.bytes("fw.bin");
     let cut = 0x100;
-    let img = inputs::load(
+    let mut img = inputs::load(
         &bin[..cut],
         FLASH,
         &[(bin[cut..].to_vec(), FLASH + cut as u32)],
@@ -579,10 +613,12 @@ fn split_images() {
         None,
     )
     .expect("load");
+    img.profile = Profile::from_cpu(b.cpu).unwrap();
     expect_clean(&check(img), "two --load pieces", MUST);
 
     // No sizes: extents come from the next symbol.
-    let img = inputs::load(&bin, FLASH, &[], &[b.nm(&[])], None).expect("load");
+    let mut img = inputs::load(&bin, FLASH, &[], &[b.nm(&[])], None).expect("load");
+    img.profile = Profile::from_cpu(b.cpu).unwrap();
     let r = check(img);
     assert!(
         mismatched(&r).is_empty() && r.data_issues.is_empty(),

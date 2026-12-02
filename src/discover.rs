@@ -1947,6 +1947,7 @@ fn exec_view(img: &Image, scan: &Scan, bodies: &BTreeMap<u32, Body>) -> Image {
         segments: img.segments.clone(),
         static_base: img.static_base,
         soft_bounds: img.soft_bounds,
+        profile: img.profile,
         ..Default::default()
     };
     for e in scan.entries.keys() {

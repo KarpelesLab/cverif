@@ -4,6 +4,7 @@
 //! decided through [`Ctx::branch`], so a path forks exactly where the path
 //! condition does not determine the outcome.
 
+use super::arch::{Need, Profile};
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
@@ -63,9 +64,11 @@ pub struct Machine {
     /// Floating-point registers s0-s31; d<n> is s<2n+1>:s<2n>.
     pub fregs: [T; 32],
     fpflags: fpu::FpFlags,
-    /// The floating-point unit implements double precision / the ARMv8 additions.
-    pub fp_double: bool,
-    pub fp_v8: bool,
+    /// The instructions the core has (see [`super::arch`]); an instruction it lacks traps.
+    /// [`Profile::ANY`] unless set (see [`Machine::set_profile`]).
+    pub profile: Profile,
+    /// Why the last [`Exit::Trap`] happened when it was not a UDF: an instruction the core lacks.
+    pub trap_why: Option<String>,
     pub mem: Mem,
     /// Executed instructions (address, length) on this path.
     pub covered: Vec<(u32, u8)>,
@@ -234,8 +237,8 @@ impl Machine {
             regs,
             fregs,
             fpflags,
-            fp_double: true,
-            fp_v8: true,
+            profile: Profile::ANY,
+            trap_why: None,
             mem: Mem::default(),
             covered: Vec::new(),
             data_covered: Vec::new(),
@@ -293,10 +296,22 @@ impl Machine {
         self.fpflags = fpu::FpFlags::Nzcv(f("n"), f("z"), f("c"), f("v"));
     }
 
-    /// Take the floating-point features from the image's build attributes.
-    pub fn set_fpu(&mut self, image: &Image) {
-        self.fp_double = !image.fp_sp_only;
-        self.fp_v8 = !image.fp_pre_v8;
+    /// Execute for the core the image is for (its build attributes, or `--cpu` / `--fpu`).
+    pub fn set_profile(&mut self, image: &Image) {
+        self.profile = image.profile;
+    }
+
+    /// An instruction the core lacks, whose condition passed: the core faults (UsageFault
+    /// UNDEFINSTR or NOCP; HardFault on ARMv6-M), which is a trap.  When it is not known
+    /// whether the core has the instruction, the path cannot be followed.
+    fn lacking(&mut self, need: Need, what: &str) -> R<Exit> {
+        let why = format!("instruction `{what}` at {:#x} {}", self.pc, self.profile.refusal(need));
+        if self.profile.allows(need) == Some(false) {
+            self.trap_why = Some(why);
+            Ok(Exit::Trap)
+        } else {
+            Err(Stop::Unsupported(why))
+        }
     }
 
     pub fn read32(&mut self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
@@ -1880,9 +1895,15 @@ impl Machine {
             let Some(insn) = bytes.and_then(|b| decode(b, pc, in_it)) else {
                 return Err(Stop::Unsupported(format!("truncated instruction at {pc:#x}")));
             };
+            let mut need = Need::V6M;
             if let Some(b) = bytes {
                 let hw = |o: usize| b.get(o + 1).map_or(0, |&h| u32::from(u16::from_le_bytes([b[o], h])));
-                if super::strict::unpredictable(hw(0), if insn.len == 4 { hw(2) } else { 0 }, self.itstate) {
+                need = super::arch::need(hw(0), (insn.len == 4).then(|| hw(2)));
+                // On a core without the instruction the encoding is UNDEFINED, whatever a
+                // larger core would make of it.
+                if self.profile.allows(need) == Some(true)
+                    && super::strict::unpredictable(hw(0), if insn.len == 4 { hw(2) } else { 0 }, self.itstate)
+                {
                     return Err(Stop::Unsupported(format!(
                         "instruction at {pc:#x} is architecturally unpredictable"
                     )));
@@ -1903,6 +1924,12 @@ impl Machine {
                     self.pc = next;
                     continue;
                 }
+            }
+            // Decided once the condition has passed: an UNDEFINED instruction that fails its
+            // condition in an IT block is a NOP (ARMv7-M A7.3.2), and NOCP is raised only by
+            // instructions that pass theirs.
+            if self.profile.allows(need) != Some(true) {
+                return self.lacking(need, &insn.to_string());
             }
             let sp_before = self.regs[13];
             let flow = self.exec(ctx, image, insn)?;

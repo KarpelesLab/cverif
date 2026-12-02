@@ -842,13 +842,30 @@ fn linked_firmware() {
                 describe(&c)
             );
             // The same from raw binaries, each with its own symbol table and load address.
-            let raw = |d: &Path| {
+            // A raw binary records no core: each side gets its own `--old-cpu` / `--new-cpu`.
+            let raw = |d: &Path, cpu: &str| {
                 let nm = std::fs::read_to_string(d.join("fw.nm")).unwrap();
-                cverif::inputs::load(&std::fs::read(d.join("fw.bin")).unwrap(), 0x0800_0000, &[], &[nm], None)
-                    .expect("raw image")
+                let mut img =
+                    cverif::inputs::load(&std::fs::read(d.join("fw.bin")).unwrap(), 0x0800_0000, &[], &[nm], None)
+                        .expect("raw image");
+                img.profile = cverif::thumb::arch::Profile::from_cpu(cpu).unwrap();
+                img
             };
-            let r = run_images(raw(&base), raw(&dir), None, Assumptions::default());
+            let r = run_images(
+                raw(&base, "cortex-m3"),
+                raw(&dir, "cortex-m3"),
+                None,
+                Assumptions::default(),
+            );
             assert_eq!(flagged(&r), ["crc8_byte"], "{what} (raw)\n{}", describe(&r));
+            // The same Cortex-M3 code on a Cortex-M0 faults wherever it uses Thumb-2.
+            let r = run_images(
+                raw(&base, "cortex-m3"),
+                raw(&base, "cortex-m0"),
+                None,
+                Assumptions::default(),
+            );
+            assert!(r.differs(), "{what} (raw, new image on an M0)\n{}", describe(&r));
             assert!(r.data.is_empty(), "{what} (raw)\n{}", describe(&r));
         }
     }

@@ -84,7 +84,8 @@ const ASM_BASE: u32 = 0xfff0_0000;
 /// How the compiler that built `image` had inline assembly assembled: GCC writes it in divided
 /// syntax for Thumb-1 targets, clang always in unified syntax.
 pub(super) fn asm_target(image: &Image) -> Target {
-    let thumb1 = matches!(image.cpu_arch(), Some(11 | 12 | 16));
+    use crate::thumb::arch::Arch;
+    let thumb1 = matches!(image.profile.arch, Some(Arch::V6M | Arch::V8MBase));
     let clang = image
         .comment
         .as_deref()
@@ -382,6 +383,8 @@ impl<'a> CExec<'a> {
         // Tied inputs start in the output's register.
         let mut m = Machine::new(ctx, ASM_BASE, regs);
         m.asm_text = true;
+        // The text runs on the binary's core: what that core lacks traps there too.
+        m.profile = self.env.profile;
         // The flags hold whatever the code before the statement left: unknown.
         m.havoc_flags(ctx, &format!("asm{run}~{}", self.events.len()));
         m.cuts = vec![end];

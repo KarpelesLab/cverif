@@ -231,6 +231,7 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
         report::begin_path(pre.len());
         explored += 1;
         let mut m = Machine::new(&mut ctx, start, regs);
+        m.set_profile(image);
         // Nothing says which addresses are peripherals: every access is a plain one.
         m.mmio = Vec::new();
         let mut k = 0usize;
@@ -261,7 +262,12 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
                     report::note_return(&m, Some(32), false);
                     break "returns".to_string();
                 }
-                Ok(Exit::Trap) => break "traps (udf)".to_string(),
+                Ok(Exit::Trap) => {
+                    break match m.trap_why.take() {
+                        Some(w) => format!("traps: {w}"),
+                        None => "traps (udf)".to_string(),
+                    };
+                }
                 Ok(Exit::Cut(_)) => break "stopped at a cut point".to_string(),
                 Err(Stop::Truncated(why)) => {
                     partial = true;
