@@ -2511,7 +2511,14 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
-                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit(&mut ctx).is_some() => {
+                Err(e @ (Stop::Mismatch(..) | Stop::Unsupported(_))) if job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        let why = match &e {
+                            Stop::Mismatch(w, _) | Stop::Unsupported(w) => w.as_str(),
+                            _ => "",
+                        };
+                        eprintln!("a callee is to be followed because: {why}");
+                    }
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
@@ -2666,6 +2673,18 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!(
+            "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",
+            out.report.status,
+            out.report.millis,
+            ctx.tm.len(),
+            props / 1000,
+            sat_calls,
+            explored,
+            retry.map(|f| &*prog.funcs[f as usize].name)
+        );
+    }
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();

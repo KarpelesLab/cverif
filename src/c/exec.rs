@@ -1742,7 +1742,18 @@ impl<'a> CExec<'a> {
             }
         }
         if zero {
-            self.zero(ctx, base, p.size_of(ty).unwrap_or(0));
+            // The members an initialiser list does not name are zero; the padding between
+            // members is not given a value by it (C11 6.7.9p10 speaks of static objects only,
+            // and compilers leave the padding of an automatic object as it was).
+            let size = p.size_of(ty).unwrap_or(0);
+            let mut at = 0;
+            for (off, len) in p.padding(ty).into_iter().chain([(size, 0)]) {
+                if off > at {
+                    let a = ctx.tm.add_const(base, at as u64);
+                    self.zero(ctx, a, off - at);
+                }
+                at = off + len;
+            }
         }
         for ((off, e), v) in items.iter().zip(vals) {
             let a = ctx.tm.add_const(base, *off as u64);
@@ -2603,6 +2614,24 @@ impl<'a> CExec<'a> {
                 }
                 vals.push(self.eval(ctx, a)?);
             }
+            // The program's own `strcmp` applied to two string literals, followed because the
+            // binary makes no such call: a compiler for a hosted implementation evaluates the
+            // library function itself.
+            if self.env.hosted
+                && &*f.name == "strcmp"
+                && vals.len() == 2
+                && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
+                && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
+            {
+                let (a, b) = (&a[..na], &b[..nb]);
+                if a == b {
+                    return Ok(void);
+                }
+                // Any value of the right sign is a correct result; the proof accepts one of
+                // them (the one compilers produce), which can only make it stricter.
+                let r = ctx.tm.konst(32, if a < b { u32::MAX as u64 } else { 1 });
+                return Ok(r);
+            }
             let r = self.run_function(ctx, fid, &vals)?;
             return Ok(r.unwrap_or(void));
         }
@@ -2782,7 +2811,13 @@ impl<'a> CExec<'a> {
                 }
                 _ => None,
             })
-            .flatten();
+            .flatten()
+            // A function of the program that is compared as a call returns what its source
+            // says: where that is plainly one of its parameters, the caller's compiler knew.
+            .or_else(|| {
+                let k = opaque.then(|| p.returns_param(fid)).flatten()?;
+                vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
+            });
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
         if twice && self.frames.len() > 1 {
             // The frame that would be re-entered is the binary's, and which function of the

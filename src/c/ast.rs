@@ -226,6 +226,193 @@ pub enum EK {
     Asm(Box<AsmInsn>),
 }
 
+impl Expr {
+    /// The operands of this expression, in no particular order.
+    pub fn children(&self) -> Vec<&Expr> {
+        match &self.kind {
+            EK::Const(_)
+            | EK::FConst(_)
+            | EK::Str(_)
+            | EK::Local(_)
+            | EK::Global(_)
+            | EK::Func(_)
+            | EK::Prev
+            | EK::VlaLive(_) => Vec::new(),
+            EK::Asm(a) => a.input.iter().collect(),
+            EK::Alloca(a, ..)
+            | EK::Deref(a)
+            | EK::Member(a, _)
+            | EK::BitField(a, ..)
+            | EK::Bits(a, ..)
+            | EK::Addr(a)
+            | EK::Load(a)
+            | EK::Cast(a)
+            | EK::Neg(a)
+            | EK::BitNot(a)
+            | EK::LogNot(a)
+            | EK::VaStart(a)
+            | EK::VaArg(a) => vec![a],
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => vec![a, b],
+            EK::Cond(a, b, c) => vec![a, b, c],
+            EK::Compound { items, .. } => items.iter().map(|x| &x.1).collect(),
+            EK::Call(f, args) => std::iter::once(&**f).chain(args.iter()).collect(),
+        }
+    }
+}
+
+impl Body {
+    /// Every expression the body evaluates (the roots, not their operands).
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.blocks.iter().flat_map(|b| {
+            let ops = b.ops.iter().flat_map(|op| -> Vec<&Expr> {
+                match &op.kind {
+                    OpKind::Eval(e) => vec![e],
+                    OpKind::Init { items, .. } => items.iter().map(|x| &x.1).collect(),
+                }
+            });
+            let term = match &b.term {
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => Some(e),
+                Term::Jump(_) | Term::Ret(None) | Term::Unreachable => None,
+            };
+            ops.chain(term)
+        })
+    }
+}
+
+impl Program {
+    /// Mark the bytes of an object of type `t` at `off` that hold (part of) a member; what
+    /// stays unmarked in `out` is padding.  False if the layout is not known well enough, in
+    /// which case every byte counts as data.
+    fn mark_data(&self, t: TypeId, off: u32, out: &mut [bool]) -> bool {
+        match self.ty(t) {
+            Type::Record(r) => {
+                let rec = &self.records[*r as usize];
+                if !rec.complete {
+                    return false;
+                }
+                if rec.is_union {
+                    // Which member is live is not known: no byte is known to be padding.
+                    let end = (off + rec.size).min(out.len() as u32);
+                    out[off as usize..end as usize].fill(true);
+                    return true;
+                }
+                rec.fields.iter().all(|f| match f.bits {
+                    Some(_) => {
+                        // The whole storage unit of a bit-field counts.
+                        let n = self.size_of(f.ty).unwrap_or(4);
+                        let end = (off + f.offset + n).min(out.len() as u32);
+                        out[(off + f.offset) as usize..end as usize].fill(true);
+                        true
+                    }
+                    None => self.mark_data(f.ty, off + f.offset, out),
+                })
+            }
+            Type::Array(e, Some(n)) => {
+                let Some(size) = self.size_of(*e) else { return false };
+                (0..*n).all(|i| self.mark_data(*e, off + i * size, out))
+            }
+            Type::Array(_, None) => false,
+            _ => match self.size_of(t) {
+                Some(n) if (off + n) as usize <= out.len() => {
+                    out[off as usize..(off + n) as usize].fill(true);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// The padding of an object of type `t`: (offset, length) of each run of bytes that
+    /// belong to no member.  Empty when there is none or the layout is not fully known.
+    pub fn padding(&self, t: TypeId) -> Vec<(u32, u32)> {
+        let Some(size) = self.size_of(t).filter(|&s| s <= 4096) else {
+            return Vec::new();
+        };
+        let mut data = vec![false; size as usize];
+        if !self.mark_data(t, 0, &mut data) {
+            return Vec::new();
+        }
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for (i, _) in data.iter().enumerate().filter(|x| !*x.1) {
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == i as u32 => last.1 += 1,
+                _ => out.push((i as u32, 1)),
+            }
+        }
+        out
+    }
+
+    /// The parameter of function `fid` that the function returns unchanged on every return,
+    /// as its source shows: every `return` gives the value of that parameter, and nothing
+    /// else in the body refers to the parameter except to read it (so it is never assigned
+    /// and its address is never taken).  This is a fact about the source function alone; a
+    /// caller's proof may use it because the function is verified against that source.
+    pub fn returns_param(&self, fid: u32) -> Option<usize> {
+        let f = &self.funcs[fid as usize];
+        let body = f.body.as_ref()?;
+        if f.opaque || f.unsupported.is_some() || f.variadic_def || !self.is_scalar(f.ty.ret) || self.bits(f.ty.ret) != 32 {
+            return None;
+        }
+        fn strip(p: &Program, e: &Expr) -> Option<u32> {
+            match &e.kind {
+                EK::Load(x) => match x.kind {
+                    EK::Local(k) => Some(k),
+                    _ => None,
+                },
+                // A conversion between 32-bit integers and pointers keeps the value.
+                EK::Cast(x) if p.is_scalar(e.ty) && p.is_scalar(x.ty) && !p.is_float(e.ty) && !p.is_float(x.ty) => {
+                    (p.bits(e.ty) == 32 && p.bits(x.ty) == 32 && !matches!(p.ty(e.ty), Type::Bool))
+                        .then(|| strip(p, x))
+                        .flatten()
+                }
+                _ => None,
+            }
+        }
+        let mut param: Option<u32> = None;
+        for b in &body.blocks {
+            match &b.term {
+                Term::Ret(Some(e)) => {
+                    let k = strip(self, e)?;
+                    if param.is_some_and(|q| q != k) {
+                        return None;
+                    }
+                    param = Some(k);
+                }
+                // Flowing off the end of a function whose value the caller uses is undefined
+                // (C11 6.9.1p12): only the returns that give a value count.
+                _ => {}
+            }
+        }
+        let k = param.filter(|&k| (k as usize) < f.nparams)?;
+        let l = &f.locals[k as usize];
+        if !self.is_scalar(l.ty) || self.is_float(l.ty) || self.bits(l.ty) != 32 || self.is_volatile(l.ty) {
+            return None;
+        }
+        // Any mention of the parameter other than reading its value disqualifies it.
+        fn only_read(e: &Expr, k: u32) -> bool {
+            match &e.kind {
+                EK::Local(j) => *j != k,
+                EK::Load(x) if matches!(x.kind, EK::Local(_)) => true,
+                EK::Compound { var, .. } if *var == k => false,
+                EK::Alloca(_, _, Some(v)) if *v == k => false,
+                _ => e.children().into_iter().all(|c| only_read(c, k)),
+            }
+        }
+        let inits = body.blocks.iter().flat_map(|b| b.ops.iter()).any(|op| match &op.kind {
+            OpKind::Init { var, .. } => *var == k,
+            OpKind::Eval(_) => false,
+        });
+        (!inits && body.exprs().all(|e| only_read(e, k))).then_some(k as usize)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Stmt {
     pub kind: SK,
