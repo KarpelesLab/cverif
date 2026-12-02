@@ -56,7 +56,27 @@ pub struct CEnv<'a> {
     pub asm_target: crate::thumb::asm::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
     pub profile: crate::thumb::arch::Profile,
+    /// Modifiable objects with internal linkage that a relocatable object does not contain at
+    /// all: the compiler removed every access (a static only ever written, or one whose value it
+    /// worked out).  The binary cannot reach them, so the source keeps them in private memory
+    /// with arbitrary contents at entry, and its stores to them are not compared.  Should the
+    /// source's results depend on those contents, the difference is reported as unsupported
+    /// (the object could not be located), never as a mismatch.
+    pub ghosts: HashSet<u32>,
+    /// Objects with internal linkage whose address the program never takes, by global id:
+    /// (address, size).  No valid pointer to them can exist, so an access through a pointer of
+    /// unknown origin does not touch them (compilers rely on it).
+    pub sealed: HashMap<u32, (u32, u32)>,
+    /// Source functions that a relocatable object does not contain at all (inlined everywhere
+    /// and removed), by id: an address of their own in `GHOST_FUNCS`, so that a constant table
+    /// pointing to them has contents and a call through it runs their source.
+    pub ghost_funcs: HashMap<u32, u32>,
 }
+
+/// Addresses given to source functions the binary does not contain.  A value in this range
+/// reaching a comparison means the binary would need the function: unsupported, never a
+/// mismatch.
+pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..0xf7f0_0000;
 
 /// Which symbol of the image each source function and object is.
 pub struct Binding {
@@ -320,18 +340,30 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
 /// Globals that some expression of the program may modify or take the address of: every use
 /// other than reading the object, one of its members or one of its elements.
 fn touched_globals(prog: &Program) -> HashSet<u32> {
-    fn lv(e: &Expr, out: &mut HashSet<u32>) {
+    globals_used(prog, true)
+}
+
+/// Globals whose address the program takes (and may therefore be reached through a pointer):
+/// every use other than reading or writing the object, one of its members or one of its
+/// elements by name.
+pub fn escaping_globals(prog: &Program) -> HashSet<u32> {
+    globals_used(prog, false)
+}
+
+/// Uses of globals other than access by name: reads only, or also writes when `writes`.
+fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
+    fn lv(e: &Expr, out: &mut HashSet<u32>, w: bool) {
         // `e` is an lvalue that is only read.
         match &e.kind {
             EK::Global(_) => {}
-            EK::Member(b, _) | EK::BitField(b, ..) => lv(b, out),
+            EK::Member(b, _) | EK::BitField(b, ..) => lv(b, out, w),
             EK::Deref(ptr) => {
                 // Element of an array: `*(&array + index)`.
                 let mut q: &Expr = ptr;
                 loop {
                     match &q.kind {
                         EK::PtrAdd(inner, idx, _) => {
-                            rv(idx, out);
+                            rv(idx, out, w);
                             q = inner;
                         }
                         EK::Cast(inner) => q = inner,
@@ -339,19 +371,19 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
                     }
                 }
                 match &q.kind {
-                    EK::Addr(inner) => lv(inner, out),
-                    _ => rv(q, out),
+                    EK::Addr(inner) => lv(inner, out, w),
+                    _ => rv(q, out, w),
                 }
             }
-            _ => rv(e, out),
+            _ => rv(e, out, w),
         }
     }
-    fn rv(e: &Expr, out: &mut HashSet<u32>) {
+    fn rv(e: &Expr, out: &mut HashSet<u32>, w: bool) {
         match &e.kind {
             EK::Global(g) => {
                 out.insert(*g);
             }
-            EK::Load(l) => lv(l, out),
+            EK::Load(l) => lv(l, out, w),
             EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Func(_) | EK::Prev | EK::VlaLive(_) => {}
             EK::Deref(a)
             | EK::Member(a, _)
@@ -364,29 +396,35 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
             | EK::VaStart(a)
             | EK::VaArg(a)
             | EK::Alloca(a, ..)
-            | EK::LogNot(a) => rv(a, out),
+            | EK::LogNot(a) => rv(a, out, w),
             EK::Bin(_, a, b)
             | EK::PtrAdd(a, b, _)
             | EK::PtrDiff(a, b, _)
             | EK::LogAnd(a, b)
             | EK::LogOr(a, b)
-            | EK::Comma(a, b)
-            | EK::Assign(a, b)
-            | EK::AssignOp(a, b, _) => {
-                rv(a, out);
-                rv(b, out);
+            | EK::Comma(a, b) => {
+                rv(a, out, w);
+                rv(b, out, w);
+            }
+            EK::Assign(a, b) | EK::AssignOp(a, b, _) => {
+                if w {
+                    rv(a, out, w);
+                } else {
+                    lv(a, out, w);
+                }
+                rv(b, out, w);
             }
             EK::Cond(a, b, c) => {
-                rv(a, out);
-                rv(b, out);
-                rv(c, out);
+                rv(a, out, w);
+                rv(b, out, w);
+                rv(c, out, w);
             }
-            EK::Compound { items, .. } => items.iter().for_each(|(_, x)| rv(x, out)),
+            EK::Compound { items, .. } => items.iter().for_each(|(_, x)| rv(x, out, w)),
             EK::Call(f, args) => {
-                rv(f, out);
-                args.iter().for_each(|x| rv(x, out));
+                rv(f, out, w);
+                args.iter().for_each(|x| rv(x, out, w));
             }
-            EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| rv(&o.expr, out)),
+            EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| rv(&o.expr, out, w)),
         }
     }
     let mut out = HashSet::new();
@@ -404,17 +442,43 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
         for b in &body.blocks {
             for op in &b.ops {
                 match &op.kind {
-                    OpKind::Eval(e) => rv(e, &mut out),
-                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| rv(x, &mut out)),
+                    OpKind::Eval(e) => rv(e, &mut out, writes),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| rv(x, &mut out, writes)),
                 }
             }
             match &b.term {
-                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => rv(e, &mut out),
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => rv(e, &mut out, writes),
                 _ => {}
             }
         }
     }
     out
+}
+
+/// An access of `n` bytes at `a` through a pointer of unknown origin, and an object of `size`
+/// bytes at `base` that the source accesses by name: an access lies within one object, so the
+/// source has defined behaviour only if the access lies inside the object or entirely outside
+/// it, and only outside if the object is sealed (no pointer to it can exist).
+fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool) {
+    if n <= 1 && !sealed {
+        return;
+    }
+    let d1 = ctx.tm.sub(a, base);
+    let s1 = ctx.tm.konst(32, size as u64);
+    let in1 = ctx.tm.ult(d1, s1);
+    let d2 = ctx.tm.sub(base, a);
+    let s2 = ctx.tm.konst(32, n as u64);
+    let in2 = ctx.tm.ult(d2, s2);
+    let any = ctx.tm.or(in1, in2);
+    let mut ok = ctx.tm.not(any);
+    if !sealed && size >= n {
+        let room = ctx.tm.konst(32, (size - n) as u64);
+        let inside = ctx.tm.ule(d1, room);
+        ok = ctx.tm.or(ok, inside);
+    }
+    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+        ctx.ub.push(ok);
+    }
 }
 
 /// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
@@ -459,6 +523,23 @@ impl<'a> CEnv<'a> {
         }
         let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
         targets.sort_unstable();
+        let mut ghost_funcs = HashMap::new();
+        if image.relocatable {
+            for (i, f) in prog.funcs.iter().enumerate() {
+                let named = |s: &crate::image::Symbol| s.name == *f.name || strip_unique(&s.name, true) == &*f.name;
+                if f.body.is_some()
+                    && func_addr[i].is_none()
+                    && !binding.ambiguous.iter().any(|(j, _)| *j as usize == i)
+                    && !image.symbols.iter().any(named)
+                {
+                    let a = GHOST_FUNCS.start + 16 * ghost_funcs.len() as u32;
+                    if GHOST_FUNCS.contains(&a) {
+                        ghost_funcs.insert(i as u32, a);
+                        addr_to_func.insert(a, i as u32);
+                    }
+                }
+            }
+        }
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
@@ -527,8 +608,44 @@ impl<'a> CEnv<'a> {
                 next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
             }
         }
+        // A symbol that may be this object, under its own name or a compiler-made variant of it
+        // (`name.N`, `function.name`).
+        let may_name = |sym: &str, name: &str| {
+            sym == name
+                || sym.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
+                || sym.strip_suffix(name).is_some_and(|r| r.ends_with('.'))
+                || sym.contains(&format!(".{name}."))
+        };
+        let ghosts: HashSet<u32> = if image.relocatable {
+            (0..prog.globals.len())
+                .filter(|&i| {
+                    let g = &prog.globals[i];
+                    g.is_static
+                        && g.defined
+                        && !g.is_volatile
+                        && !g.is_const
+                        && global_addr[i].is_none()
+                        && prog.size_of(g.ty).is_some_and(|s| s > 0 && s <= 4096)
+                        && !image.symbols.iter().any(|s| may_name(&s.name, &g.name))
+                })
+                .map(|i| i as u32)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let escaping = escaping_globals(prog);
+        let sealed: HashMap<u32, (u32, u32)> = (0..prog.globals.len())
+            .filter_map(|i| {
+                let g = &prog.globals[i];
+                let size = prog.size_of(g.ty).filter(|&s| s > 0)?;
+                (g.is_static && g.defined && !escaping.contains(&(i as u32)))
+                    .then_some((i as u32, (global_addr[i]?, size)))
+            })
+            .collect();
         let mut env = CEnv {
             prog,
+            ghosts,
+            sealed,
             global_addr,
             func_addr,
             str_addr,
@@ -541,6 +658,7 @@ impl<'a> CEnv<'a> {
             targets,
             frozen: Vec::new(),
             ambiguous: binding.ambiguous,
+            ghost_funcs,
             data_notes,
             callable: Vec::new(),
             replaceable: Vec::new(),
@@ -716,7 +834,7 @@ impl<'a> CEnv<'a> {
         for (off, sym, add) in &init.relocs {
             let base = match sym {
                 SymRef::Global(i) => self.global_addr[*i as usize]?,
-                SymRef::Func(i) => self.func_addr[*i as usize]? | 1,
+                SymRef::Func(i) => self.func_addr[*i as usize].or_else(|| self.ghost_funcs.get(i).copied())? | 1,
                 SymRef::Str(i) => self.str_addr[*i as usize]?,
             };
             let v = base.wrapping_add(*add as u32);
@@ -1162,6 +1280,10 @@ pub struct CExec<'a> {
     claims: Vec<(T, TypeId)>,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
+    /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`).
+    named: Vec<(T, u32, bool)>,
+    /// Accesses through pointers of unknown origin on this path: (address, size).
+    unknown_derefs: Vec<(T, u32)>,
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
@@ -1271,6 +1393,8 @@ impl<'a> CExec<'a> {
             temps: 0,
             claims: Vec::new(),
             touched: Vec::new(),
+            named: Vec::new(),
+            unknown_derefs: Vec::new(),
             deref_roots: Vec::new(),
             accesses: Vec::new(),
             pending_masks: Vec::new(),
@@ -1978,13 +2102,34 @@ impl<'a> CExec<'a> {
                     }
                     return base;
                 }
+                if self.env.ghosts.contains(&g) {
+                    // Initial contents: inputs of their own, named after the object so that a
+                    // difference depending on them is recognised as such.
+                    let base = ctx.private_base(&format!("&{}#g{g}", gl.name));
+                    if self.consts_ready.insert(g) {
+                        let size = self.prog().size_of(gl.ty).unwrap_or(0);
+                        let mut off = 0u32;
+                        while off < size {
+                            let n: u8 = match size - off {
+                                4.. => 4,
+                                2 | 3 => 2,
+                                _ => 1,
+                            };
+                            let v = ctx.named_sym(&format!("&{}#g{g}@{off}", gl.name), n * 8);
+                            let a = ctx.tm.add_const(base, off as u64);
+                            ctx.mem_write(&mut self.mem, a, n, v);
+                            off += n as u32;
+                        }
+                    }
+                    return base;
+                }
                 ctx.named_sym(&format!("&{}#g{g}", gl.name), 32)
             }
         }
     }
 
     fn func_addr(&mut self, ctx: &mut Ctx, f: u32) -> T {
-        match self.env.func_addr[f as usize] {
+        match self.env.func_addr[f as usize].or_else(|| self.env.ghost_funcs.get(&f).copied()) {
             Some(a) => ctx.tm.konst(32, (a | 1) as u64),
             None => ctx.named_sym(&format!("&{}#f{f}", self.prog().funcs[f as usize].name), 32),
         }
@@ -2023,6 +2168,18 @@ impl<'a> CExec<'a> {
                         self.not_inside_global(ctx, a, ty, *g, base);
                     }
                 }
+                if let Some(size) = p.size_of(p.globals[*g as usize].ty).filter(|&s| s > 0)
+                    && ctx.region(base).is_none()
+                    && !self.named.iter().any(|x| x.0 == base)
+                    && self.named.len() < 64
+                {
+                    let sealed = self.env.sealed.contains_key(g);
+                    self.named.push((base, size, sealed));
+                    for i in 0..self.unknown_derefs.len() {
+                        let (a, n) = self.unknown_derefs[i];
+                        inside_or_apart(ctx, a, n, base, size, sealed);
+                    }
+                }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
             }
             EK::Str(s) => {
@@ -2032,6 +2189,19 @@ impl<'a> CExec<'a> {
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
             EK::Deref(ptr) => {
                 let (a, bounds) = self.pointer(ctx, ptr)?;
+                // A pointer of unknown origin does not point into an object whose address the
+                // program never takes, nor partly into an object.
+                if bounds.is_none()
+                    && let Some(n) = p.size_of(e.ty).filter(|&s| s > 0)
+                    && !self.unknown_derefs.contains(&(a, n))
+                    && self.unknown_derefs.len() < 64
+                {
+                    self.unknown_derefs.push((a, n));
+                    for i in 0..self.named.len() {
+                        let (base, size, sealed) = self.named[i];
+                        inside_or_apart(ctx, a, n, base, size, sealed);
+                    }
+                }
                 // Accessing an object through a pointer that is not suitably aligned for its
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
                 let align = p.align_of(e.ty);

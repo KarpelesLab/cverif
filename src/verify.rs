@@ -722,11 +722,6 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                     "{what}: depends on the unspecified magnitude of a string comparison result"
                 )));
             }
-            if ctx.mentions_unbound_private(c) || ctx.mentions_unbound_private(b) {
-                return Err(Stop::Unsupported(format!(
-                    "{what}: the address of a local object escapes"
-                )));
-            }
             // An object or function the source uses could not be located in the image: its
             // address is a free symbol on the source side, and no comparison involving it means anything.
             if let Some(name) = env
@@ -741,12 +736,26 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                     "{what}: uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
                 )));
             }
+            if ctx.mentions_unbound_private(c) || ctx.mentions_unbound_private(b) {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: the address of a local object escapes"
+                )));
+            }
             crate::explain::report::note_goal(c, b);
             let mut memo = Default::default();
             let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
             if float && ctx.tm.eval(e, &env, &mut memo) != 0 {
                 // Never report what the relaxed equality accepts (a different NaN).
                 return Err(Stop::Inconclusive(format!("{what}: counterexample not confirmed")));
+            }
+            // The address the source gives a function the binary does not contain.
+            if [cv, bv]
+                .iter()
+                .any(|&v| ctx.tm.width(c) == 32 && crate::c::exec::GHOST_FUNCS.contains(&((v as u32) & !1)))
+            {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: uses the address of a function that the binary does not contain"
+                )));
             }
             Err(Stop::Mismatch(
                 format!(
