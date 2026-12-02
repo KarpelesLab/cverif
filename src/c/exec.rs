@@ -359,9 +359,39 @@ impl<'a> CExec<'a> {
         ctx.assume(ok)
     }
 
+    /// An access through a pointer of unknown target either lies wholly inside an exposed local
+    /// or does not touch it: a pointer into the object cannot be used to reach beyond it.
+    fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32) -> R<()> {
+        if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
+            return Ok(());
+        }
+        for i in 0..self.mem.exposed.len() {
+            let e = self.mem.exposed[i].clone();
+            if !ctx.may_point_into(addr, &e) {
+                continue;
+            }
+            if size > e.size {
+                continue;
+            }
+            let off = ctx.tm.sub(addr, e.base);
+            let lim = ctx.tm.konst(32, (e.size - size) as u64 + 1);
+            let within = ctx.tm.ult(off, lim);
+            let osize = ctx.tm.konst(32, e.size as u64);
+            let after = ctx.tm.ule(osize, off);
+            let back = ctx.tm.sub(e.base, addr);
+            let n = ctx.tm.konst(32, size as u64);
+            let before = ctx.tm.ule(n, back);
+            let apart = ctx.tm.and(after, before);
+            let ok = ctx.tm.or(within, apart);
+            ctx.assume(ok)?;
+        }
+        Ok(())
+    }
+
     fn load(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds) -> R<T> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.whole_object_access(ctx, addr, size)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().unqual(ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
@@ -374,6 +404,7 @@ impl<'a> CExec<'a> {
     fn store(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds, v: T) -> R<()> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.whole_object_access(ctx, addr, size)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
         Ok(())
     }
@@ -1193,6 +1224,7 @@ impl<'a> CExec<'a> {
             ret,
             noreturn,
             escaped,
+            exposed: self.mem.exposed.clone(),
         });
         // The callee may have changed any world memory.
         self.mem.epoch += 1;
@@ -1236,6 +1268,11 @@ impl<'a> CExec<'a> {
         for &(v, _) in args {
             self.note_escape(ctx, v);
         }
+        // A pointer to a local stored in memory the callee can read hands the local over as well.
+        let stored: Vec<T> = self.mem.world.iter().filter(|w| w.size == 4).map(|w| w.val).collect();
+        for v in stored {
+            self.note_escape(ctx, v);
+        }
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.escaped.len() {
@@ -1268,6 +1305,16 @@ impl<'a> CExec<'a> {
                 pre,
                 post: Vec::new(),
             });
+        }
+        // From the callee's return on, pointers of unknown origin may point into these objects.
+        for e in &out {
+            if !self.mem.exposed.iter().any(|x| x.base == e.base) {
+                self.mem.exposed.push(crate::sym::Exposed {
+                    base: e.base,
+                    size: e.size,
+                    since: self.mem.epoch + 1,
+                });
+            }
         }
         if !noreturn {
             for e in &mut out {
@@ -1330,6 +1377,7 @@ impl<'a> CExec<'a> {
             self.mem.private.remove(&l);
             self.objs.remove(&l);
             self.escaped.retain(|&e| e != l);
+            self.mem.exposed.retain(|e| e.base != l);
         }
         let _ = frame.func;
         r
