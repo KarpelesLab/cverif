@@ -97,6 +97,9 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_ctz", INT, &[UINT]),
     ("__builtin_popcount", INT, &[UINT]),
     ("__builtin_abs", INT, &[INT]),
+    ("__builtin_fabsf", FLOAT, &[FLOAT]),
+    ("__builtin_fabs", DOUBLE, &[DOUBLE]),
+    ("__builtin_fabsl", DOUBLE, &[DOUBLE]),
     ("__builtin_unreachable", VOID, &[]),
     ("__builtin_trap", VOID, &[]),
 ];
@@ -2037,17 +2040,31 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(self.konst(v, ty, loc));
                 }
-                let txt = s.trim_end_matches(['f', 'F', 'l', 'L']);
-                match txt.parse::<f64>() {
-                    Ok(f) => {
-                        let ty = if s.ends_with(['f', 'F']) { FLOAT } else { DOUBLE };
-                        Ok(Expr {
-                            kind: EK::FConst(f),
-                            ty,
-                            loc,
-                        })
-                    }
-                    Err(_) => err(loc, format!("bad number {s}")),
+                // A floating constant; `f` is a suffix only where it cannot be a hexadecimal digit.
+                let hex = s.starts_with("0x") || s.starts_with("0X");
+                let single = s.ends_with(['f', 'F']) && (!hex || s.contains(['p', 'P']));
+                let txt = if single {
+                    &s[..s.len() - 1]
+                } else {
+                    s.trim_end_matches(['l', 'L'])
+                };
+                let (ty, fmt) = if single {
+                    (FLOAT, crate::fp::F32)
+                } else {
+                    (DOUBLE, crate::fp::F64)
+                };
+                match crate::fp::parse_literal(fmt, txt) {
+                    // Kept as a double; a single-precision value widens exactly.
+                    Some(bits) => Ok(Expr {
+                        kind: EK::FConst(if single {
+                            f32::from_bits(bits as u32) as f64
+                        } else {
+                            f64::from_bits(bits)
+                        }),
+                        ty,
+                        loc,
+                    }),
+                    None => err(loc, format!("bad number {s}")),
                 }
             }
             Tok::Char(c) => {
@@ -2192,22 +2209,77 @@ impl<'a> Parser<'a> {
 
     /// Evaluate an integer constant expression.  Values are kept sign- or zero-extended
     /// to 64 bits according to the expression type.
+    /// Floating-point values are folded to their IEEE bit patterns.
     fn fold(&self, e: &Expr) -> Option<u64> {
+        use crate::fp::{self, Fmt, FpOp};
         let p = &self.prog;
-        if p.is_float(e.ty) {
-            return None;
-        }
+        let fmt = |t: TypeId| Fmt::of(p.bits(t));
+        // The truth value of a folded scalar.
+        let truth = |v: u64, t: TypeId| {
+            if p.is_float(t) {
+                v & !fmt(t).sign_bit() != 0
+            } else {
+                v != 0
+            }
+        };
         let v = match &e.kind {
             EK::Const(v) => *v,
-            EK::Cast(x) => {
-                if p.is_float(x.ty) {
-                    return None;
+            EK::FConst(f) => {
+                if e.ty == FLOAT {
+                    (*f as f32).to_bits() as u64
+                } else {
+                    f.to_bits()
                 }
-                self.fold(x)?
             }
+            EK::Cast(x) => {
+                let v = self.fold(x)?;
+                match (p.is_float(x.ty), p.is_float(e.ty)) {
+                    (false, false) => v,
+                    (true, true) => fmt(e.ty).convert(fmt(x.ty), v),
+                    (false, true) => {
+                        if !p.is_integer(x.ty) && x.ty != BOOL {
+                            return None;
+                        }
+                        let op = if p.is_signed(x.ty) { FpOp::SToF } else { FpOp::UToF };
+                        fp::apply(op, p.bits(e.ty), 64, v, v)
+                    }
+                    (true, false) => {
+                        if e.ty == BOOL {
+                            truth(v, x.ty) as u64
+                        } else if p.is_integer(e.ty) {
+                            // Out of range is undefined: not a constant.
+                            let (signed, w) = (p.is_signed(e.ty), p.bits(e.ty));
+                            if !fp::int_in_range(fmt(x.ty), v, signed, w) {
+                                return None;
+                            }
+                            let op = if signed { FpOp::FToS } else { FpOp::FToU };
+                            fp::apply(op, w, p.bits(x.ty), v, v)
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            EK::Neg(x) if p.is_float(x.ty) => self.fold(x)? ^ fmt(x.ty).sign_bit(),
             EK::Neg(x) => self.fold(x)?.wrapping_neg(),
             EK::BitNot(x) => !self.fold(x)?,
-            EK::LogNot(x) => (self.fold(x)? == 0) as u64,
+            EK::LogNot(x) => !truth(self.fold(x)?, x.ty) as u64,
+            EK::Bin(op, a, b) if p.is_float(a.ty) => {
+                let f = fmt(a.ty);
+                let (x, y) = (self.fold(a)?, self.fold(b)?);
+                let ord = fp::compare(f, x, y);
+                match op {
+                    BinOp::Add => f.add(x, y),
+                    BinOp::Sub => f.add(x, y ^ f.sign_bit()),
+                    BinOp::Mul => f.mul(x, y),
+                    BinOp::Div => f.div(x, y),
+                    BinOp::Eq => (ord == Some(std::cmp::Ordering::Equal)) as u64,
+                    BinOp::Ne => (ord != Some(std::cmp::Ordering::Equal)) as u64,
+                    BinOp::Lt => (ord == Some(std::cmp::Ordering::Less)) as u64,
+                    BinOp::Le => ord.is_some_and(|o| o != std::cmp::Ordering::Greater) as u64,
+                    _ => return None,
+                }
+            }
             EK::Bin(op, a, b) => {
                 let signed = p.is_signed(a.ty);
                 let (x, y) = (self.fold(a)?, self.fold(b)?);
@@ -2255,10 +2327,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            EK::LogAnd(a, b) => (self.fold(a)? != 0 && self.fold(b)? != 0) as u64,
-            EK::LogOr(a, b) => (self.fold(a)? != 0 || self.fold(b)? != 0) as u64,
+            EK::LogAnd(a, b) => (truth(self.fold(a)?, a.ty) && truth(self.fold(b)?, b.ty)) as u64,
+            EK::LogOr(a, b) => (truth(self.fold(a)?, a.ty) || truth(self.fold(b)?, b.ty)) as u64,
             EK::Cond(c, a, b) => {
-                if self.fold(c)? != 0 {
+                if truth(self.fold(c)?, c.ty) {
                     self.fold(a)?
                 } else {
                     self.fold(b)?
