@@ -575,7 +575,19 @@ impl<'a> Scan<'a> {
                         if is_load && rt == 15 {
                             // ldr pc, ...: a return (pop), or a jump through a table.
                             let pop = matches!(addr, Addr::Base { rn: 13, .. });
-                            if !pop {
+                            // `adr rn, table; ldr pc, [rn, rm, lsl #2]`: a jump through a
+                            // table of addresses.
+                            let table = match addr {
+                                Addr::Base {
+                                    rn,
+                                    offset: Offset::Reg { .. },
+                                    ..
+                                } if rn != 13 && rn != 15 => regs[rn as usize],
+                                _ => None,
+                            };
+                            let resolved =
+                                table.is_some_and(|t| self.table_at(&mut b, pc, t, entry, limit, &mut work));
+                            if !pop && !resolved {
                                 b.unresolved.push(pc);
                             }
                             b.returns = true;
@@ -649,7 +661,15 @@ impl<'a> Scan<'a> {
                         }
                     }
                     Op::Bx { rm } => {
-                        if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
+                        // (Leaving through another register after the frame is gone is a tail
+                        // call through a pointer, not a jump inside the function.)
+                        let frame_gone = recent.iter().rev().take(3).any(|(_, o)| match o {
+                            Op::LoadMulti { rn: 13, regs: mask, .. } => mask & 0x4000 != 0,
+                            _ => false,
+                        });
+                        if frame_gone {
+                            b.indirect_calls += 1;
+                        } else if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
                             // A jump through a register this block did not just load: unknown target.
                             b.unresolved.push(pc);
                         }
@@ -806,6 +826,11 @@ impl<'a> Scan<'a> {
             _ => None,
         });
         let Some(table) = table else { return false };
+        self.table_at(b, site, table, entry, limit, work)
+    }
+
+    /// The targets of a computed jump through the table of code addresses at `table`.
+    fn table_at(&self, b: &mut Body, site: u32, table: u32, entry: u32, limit: u32, work: &mut Vec<u32>) -> bool {
         let mut n = 0u32;
         let mut targets = Vec::new();
         while n < 1024 {
@@ -1274,10 +1299,19 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
 
     // 3. Addresses taken: odd words in the literal pools of reached code, and odd words in
     // pointer tables this code refers to, that hold up as function entries.
+    // (A table that a function with an unresolved computed jump refers to is in all
+    // likelihood its jump table: step 4 resolves the jump first, then this step runs again.)
+    for _outer in 0..4 {
     for _ in 0..16 {
         let mut cands: Vec<(u32, String)> = Vec::new();
+        // Words of data that hold an address inside the image: certainly not code.
+        let mut pointers: BTreeSet<u32> = BTreeSet::new();
+        let text_at = |v: u32| {
+            img.read_const(v, 6)
+                .is_some_and(|x| x[..4].iter().all(|c| printable(*c)) && x[4..].iter().all(|c| *c == 0 || printable(*c)))
+        };
         for (e, b) in &bodies {
-            if !scan.entries[e].1 {
+            if !scan.entries[e].1 || !b.unresolved.is_empty() {
                 continue;
             }
             for &(v, at) in &b.consts {
@@ -1318,7 +1352,48 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
                 }
             }
         }
+        // Data that reached code refers to, and the data that data points to in turn: the
+        // objects of a program built around tables of function pointers.  An odd word there
+        // that is an address inside the image is a candidate entry, held to the same test as
+        // the others (it has to be well-formed code on its own, outside known code).
+        {
+            let code: BTreeSet<u32> = bodies
+                .values()
+                .flat_map(|b| {
+                    let pools = b.pools.iter().flat_map(|(a, n, _)| *a..*a + *n);
+                    b.insns.iter().flat_map(|(a, n)| *a..*a + *n as u32).chain(pools)
+                })
+                .collect();
+            let vectors = d.vectors.map_or(0..0, |(at, n)| at..at + 4 * n as u32);
+            let mut seen: BTreeSet<u32> = BTreeSet::new();
+            let mut queue: Vec<(u32, u32)> = bodies
+                .iter()
+                .filter(|(e, b)| scan.entries[*e].1 && b.unresolved.is_empty())
+                .flat_map(|(_, b)| b.consts.iter().map(|c| (c.0 & !3, c.1)))
+                .collect();
+            while let Some((from, loaded_at)) = queue.pop() {
+                let mut a = from;
+                while in_code_space(img, a) && !code.contains(&a) && !vectors.contains(&a) && seen.insert(a) {
+                    let Some(w) = word(img, a) else { break };
+                    let t = w & !1;
+                    if in_code_space(img, t) {
+                        pointers.insert(a);
+                    }
+                    if w & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text_at(w) {
+                        cands.push((
+                            t,
+                            format!("pointer at {a:#x}, in data reached from the address loaded at {loaded_at:#x}"),
+                        ));
+                    } else if w & 3 == 0 && in_code_space(img, w) && !code.contains(&w) && !seen.contains(&w) {
+                        queue.push((w, loaded_at));
+                    }
+                    a += 4;
+                }
+            }
+        }
         let mut added = false;
+        cands.sort();
+        cands.dedup_by_key(|c| c.0);
         for (t, why) in cands {
             if scan.entries.contains_key(&t) {
                 continue;
@@ -1333,7 +1408,15 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
             scan.entries.insert(t, (why.clone(), false));
             let b = scan.explore(t, true);
             scan.entries.remove(&t);
-            if b.bad.is_none() && !b.insns.is_empty() {
+            let in_data = b
+                .insns
+                .iter()
+                .any(|(a, n)| pointers.range(a.saturating_sub(3)..a + *n as u32).next().is_some());
+            if in_data {
+                d.notes.push(format!(
+                    "{why}: not taken as a function entry (the code there would run into words that hold addresses)"
+                ));
+            } else if b.bad.is_none() && !b.insns.is_empty() {
                 d.roots.push(Root {
                     addr: t,
                     why: why.clone(),
@@ -1357,9 +1440,9 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
         .filter(|(_, b)| !b.unresolved.is_empty())
         .map(|(e, _)| *e)
         .collect();
+    let mut any = false;
     if !unresolved.is_empty() {
         let view = exec_view(img, &scan, &bodies);
-        let mut any = false;
         for e in unresolved {
             let limit = scan.limit(e);
             let (insns, data, complete) = matcher::trace(&view, e, limit);
@@ -1386,6 +1469,10 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
         if any {
             bodies = scan.fixpoint();
         }
+    }
+    if !any {
+        break;
+    }
     }
 
     // 5. Functions, with their extents.

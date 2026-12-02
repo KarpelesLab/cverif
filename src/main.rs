@@ -420,6 +420,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if a.compare {
         return run_compare(a);
     }
+    cverif::timing::mark("start");
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut extra = Vec::new();
     for (p, addr) in &a.loads {
@@ -482,6 +483,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             a.opts.only.extend(a.dump.iter().cloned());
         }
     }
+    cverif::timing::mark("load image");
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
@@ -501,6 +503,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
+    cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();
     if a.discover {
         let (found, p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
@@ -515,7 +518,9 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         preset = p;
     }
     let image = image;
+    cverif::timing::mark("discover");
     let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
+    cverif::timing::mark("coverage accounting");
     report.skipped_sources = skipped
         .iter()
         .map(|(f, e)| (f.display().to_string(), e.clone()))
@@ -542,6 +547,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         json = format!("{},\n  \"discovery\": {}\n}}\n", json.trim_end(), d.json());
     }
     write(&a.json, json.into_bytes())?;
+    cverif::timing::mark("reports");
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else {

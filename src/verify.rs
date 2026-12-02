@@ -2857,10 +2857,13 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             env.set_func(f, Some(a));
         }
     }
+    crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
+    crate::timing::mark("resolve ambiguous");
     if opts.modular {
         env.callable = callable(prog, image, &env);
     }
+    crate::timing::mark("callable");
     env.typed_memory = opts.typed_memory;
     let env = env;
     let mut report = Report::default();
@@ -2879,6 +2882,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
+    crate::timing::mark("verify functions");
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))
@@ -2910,6 +2914,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         f.unconditional = solid.contains(&f.name);
     }
     check_data(prog, image, &env, &mut report);
+    crate::timing::mark("check data");
 
     // Source coverage.
     report.src = (cov.len(), prog.ncov as usize);

@@ -14,4 +14,5 @@ pub mod sat;
 pub mod sym;
 pub mod term;
 pub mod thumb;
+pub mod timing;
 pub mod verify;
