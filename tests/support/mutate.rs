@@ -563,6 +563,11 @@ pub fn input(seed: u64) -> Input {
 
 /// Run `func` of `image` on `inp`.
 pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &Input) -> Run {
+    simulate_steps(image, func, sigs, inp, 200_000)
+}
+
+/// As `simulate`, giving up after `steps` instructions.
+pub fn simulate_steps(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &Input, steps: u32) -> Run {
     let unknown = |s: String| Run {
         end: End::Unknown(s),
         events: vec![],
@@ -642,7 +647,7 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
         world: w.visible(),
         preserved: cpu.r[4..12] == entry[..] && cpu.r[13] == STACK_TOP,
     };
-    for _ in 0..200_000 {
+    for _ in 0..steps {
         if cpu.pc == RET & !1 {
             return finish(End::Returned, &cpu, &w, events);
         }
@@ -968,7 +973,8 @@ pub fn concrete_diff(
         if !matches!(a.end, End::Returned | End::Trap | End::NoReturn) || !a.preserved {
             continue; // undefined in the source, too long, or beyond the interpreter
         }
-        let b = simulate(mutant, func, sigs, &inp);
+        // (a mutant may take a few more instructions per iteration than the original)
+        let b = simulate_steps(mutant, func, sigs, &inp, 2_000_000);
         if a == b {
             continue;
         }

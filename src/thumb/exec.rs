@@ -65,7 +65,7 @@ pub struct Machine {
     vol_err: Option<Stop>,
     /// Stack pointer at entry and the size of the incoming stack arguments above it: the
     /// function owns the stack below `sp0 + stack_top` and nothing above.
-    sp0: T,
+    pub sp0: T,
     clobbers: u32,
     pub stack_top: u32,
     /// Address ranges (first, last) of memory-mapped peripherals, where every access is observable.

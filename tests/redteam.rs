@@ -1350,6 +1350,13 @@ const LOOPS: &[(&str, &str, &str)] = &[
         "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n adds r3, #1\n cmp r3, #4096\n it eq\n strbeq r2, [r0, r1]\n b 1b\n2: bx lr",
     ),
     (
+        // Found by the mutation campaign (loops.c, l_crc8): paths that start at a loop head
+        // measured the frame from the stack pointer there, and missed this store.
+        "store-into-the-callers-frame-inside-the-loop",
+        FILL,
+        "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n cmp r3, #5\n it eq\n streq r2, [sp, #64]\n adds r3, #1\n b 1b\n2: bx lr",
+    ),
+    (
         "stored-value-changes-late",
         FILL,
         "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n adds r3, #1\n tst r3, #0x800\n it ne\n addne r2, #1\n b 1b\n2: bx lr",

@@ -1117,6 +1117,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         Some(init) => {
             let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
             m.mem = init.m_mem.clone();
+            // The frame is measured from the stack pointer at function entry, not from the
+            // one at the loop head this path starts at.
+            m.sp0 = job.regs[13];
             m.havoc_flags(ctx, &init.tag);
             m.at_start = true;
             m
