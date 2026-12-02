@@ -502,7 +502,13 @@ classes left under clang:
   same memory as far as C is concerned: C lets a store give allocated memory
   a new type). `--typed-memory` assumes what clang assumes, that memory is
   never reused with another type, and four of the five reports go away.
-  It is off by default because the C standard does not grant it.
+  It is off by default because the C standard does not grant it.  The same
+  goes for structures: by default only a store *followed* by a load through
+  an unrelated structure type is assumed not to hit the same memory (what GCC
+  relies on, members of character type included); that two structures of
+  unrelated types never overlap at all is assumed with `--typed-memory` only,
+  since a load followed by a store that gives the storage its new type is
+  defined, and a binary that exchanges the two is wrong.
 - clang narrows a `static` function to the argument values its callers pass
   (`stream_readinto_write_generic` is only called with flags 0 to 3).
   cverif verifies each function for every argument, so the function is
@@ -539,9 +545,17 @@ What the numbers say:
   binary. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
   has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
   compiler); fortified calls (`__memcpy_chk`, `__snprintf_chk`) are matched
-  with their plain counterparts, trusting the object size the compiler passes.
+  with their plain counterparts when the size the binary passes cannot stop
+  a call the source defines: it is "unknown", provably at least the length,
+  or at least what is left of the static or local object the destination
+  points into.  Any other size makes the function `UNSUPPORTED`.  The report
+  says what the source was read as (`source read as:`): these records of the
+  binary are not authenticated, and a binary that lies about its compiler
+  selects other `#ifdef` branches of the source.
 - A source file the front end cannot parse is skipped with a warning and
-  listed (`SKIPPED`, `"skipped_sources"`); the rest is verified.
+  listed (`SKIPPED`, `"skipped_sources"`); the rest is verified.  What the
+  file defines is in no coverage figure on the source side; its code in the
+  binary counts as unproved.
 
 ## What the output means
 
@@ -730,8 +744,10 @@ and with non-volatile locals that C leaves indeterminate if they were modified
 in between. What is *not* the same is the binary's stack frame, which the jump
 back does not restore. The proof therefore carries over to the second return
 only if no path of the function stores, after the call, to a frame slot that
-the code following a possibly non-zero return reads before writing it; cverif
-checks that over all paths and reports the function `INCONCLUSIVE` otherwise
+the code following a possibly non-zero return reads before writing it, nor
+releases that slot (raises the stack pointer above it) before a later call,
+which may then use it; cverif checks that over all paths and reports the
+function `INCONCLUSIVE` otherwise, with none of its paths counted as coverage
 (typically a `volatile` local updated before the jump and read after it). Such
 a call in an inlined callee or inside a loop proved by induction is
 `UNSUPPORTED`.

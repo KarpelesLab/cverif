@@ -1056,10 +1056,19 @@ impl Summary {
 fn parse(src: &Path, include: &[PathBuf], elf: &[u8]) -> Program {
     // (the ABI variant, such as the size of enumerated types, is the one the binary records)
     let image = Image::from_elf(elf).expect("load ELF");
-    let opts = cverif::c::Options {
+    let mut opts = cverif::c::Options {
         include_dirs: include.to_vec(),
         ..cverif::c::Options::for_image(&image)
     };
+    // Macros for sources that need their build's configuration: `CVERIF_MUTATE_DEFINES`
+    // holds `NAME` or `NAME=VALUE` items separated by spaces.
+    for d in std::env::var("CVERIF_MUTATE_DEFINES")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        let (name, value) = d.split_once('=').unwrap_or((d, "1"));
+        opts.defines.push((name.to_string(), value.to_string()));
+    }
     cverif::c::parse_files(&[src.to_path_buf()], &opts).expect("parse C")
 }
 
