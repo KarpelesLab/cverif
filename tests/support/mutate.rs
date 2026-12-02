@@ -1047,20 +1047,22 @@ impl Summary {
     }
 }
 
-fn parse(src: &Path, include: &[PathBuf]) -> Program {
+fn parse(src: &Path, include: &[PathBuf], elf: &[u8]) -> Program {
+    // (the ABI variant, such as the size of enumerated types, is the one the binary records)
+    let image = Image::from_elf(elf).expect("load ELF");
     let opts = cverif::c::Options {
         include_dirs: include.to_vec(),
-        ..Default::default()
+        ..cverif::c::Options::for_image(&image)
     };
     cverif::c::parse_files(&[src.to_path_buf()], &opts).expect("parse C")
 }
 
-/// Mutate every instruction of every function the verifier proves in `elf`, keeping one mutant
-/// in `stride` (deterministically).  `samples` concrete inputs are tried on each survivor.
 /// Worker threads a campaign may use: each holds a verifier with its own term store, so the
 /// count bounds the memory needed.
 pub const MAX_JOBS: usize = 8;
 
+/// Mutate every instruction of every function the verifier proves in `elf`, keeping one mutant
+/// in `stride` (deterministically).  `samples` concrete inputs are tried on each survivor.
 pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs: usize, samples: u64) -> Summary {
     let jobs = jobs.clamp(1, MAX_JOBS);
     let trace = std::env::var_os("CVERIF_MUTATE_TRACE").is_some();
@@ -1075,7 +1077,7 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
         let h = std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(move || {
-                let prog = parse(&src, &include);
+                let prog = parse(&src, &include, &elf);
                 let image = Image::from_elf(&elf).expect("load ELF");
                 let opts = Options {
                     time_limit: Duration::from_secs(20),
@@ -1125,7 +1127,7 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
         let (list, next, total) = (list.clone(), next.clone(), total.clone());
         let (elf, src, include) = (elf.clone(), src.clone(), include.clone());
         handles.push(big(Box::new(move || {
-            let prog = parse(&src, &include);
+            let prog = parse(&src, &include, &elf);
             let sigs = signatures(&prog);
             let orig = Image::from_elf(&elf).expect("load ELF");
             let mut local = Summary::default();

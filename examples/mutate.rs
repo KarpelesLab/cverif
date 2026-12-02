@@ -52,7 +52,9 @@ fn main() -> ExitCode {
     }
     let elf = std::fs::read(&pos[0]).expect("read object");
     // The verifier's panics are caught and reported per mutant.
-    std::panic::set_hook(Box::new(|_| {}));
+    if std::env::var_os("CVERIF_MUTATE_TRACE").is_none() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     let s = support::mutate::campaign(&elf, &pos[1], &include, stride, jobs, samples);
     let suspects = s.suspects();
     println!(
