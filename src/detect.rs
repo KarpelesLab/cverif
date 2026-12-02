@@ -1473,7 +1473,8 @@ fn looks_unoptimised(f: &Features) -> bool {
 }
 
 fn is_thumb2(f: &Features) -> bool {
-    f.wide_mainline > 0 || f.it_blocks > 0
+    // Only Mainline profiles have a floating-point extension.
+    f.wide_mainline > 0 || f.it_blocks > 0 || f.fp_insns > 0
 }
 
 fn identify_compiler(f: &Features, image: &Image, r: &mut FlagReport) {

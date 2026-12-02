@@ -379,3 +379,88 @@ impl Machine {
         Ok(Flow::Next)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sym::Limits;
+    use crate::term::{Env, Node};
+
+    /// Each condition after `VCMP; VMRS APSR_nzcv, FPSCR` means what the NZCV flags the
+    /// architecture defines for the comparison make it mean (unordered 0011, equal 0110,
+    /// less 1000, greater 0010).
+    #[test]
+    fn comparison_conditions_follow_the_flags() {
+        let mut ctx = Ctx::new(Limits::default());
+        let (a, b) = (ctx.tm.sym("a", 32), ctx.tm.sym("b", 32));
+        let id = |ctx: &Ctx, t: T| match *ctx.tm.node(t) {
+            Node::Sym(id) => id,
+            _ => unreachable!(),
+        };
+        let (ia, ib) = (id(&ctx, a), id(&ctx, b));
+        let conds = [
+            Cond::Eq,
+            Cond::Ne,
+            Cond::Cs,
+            Cond::Cc,
+            Cond::Mi,
+            Cond::Pl,
+            Cond::Vs,
+            Cond::Vc,
+            Cond::Hi,
+            Cond::Ls,
+            Cond::Ge,
+            Cond::Lt,
+            Cond::Gt,
+            Cond::Le,
+        ];
+        let terms: Vec<T> = conds.iter().map(|&c| Machine::fcmp_cond(&mut ctx, a, b, c)).collect();
+        let vals = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.5,
+            1e-45,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for x in vals {
+            for y in vals {
+                let (n, z, c, v) = if x.is_nan() || y.is_nan() {
+                    (false, false, true, true)
+                } else if x == y {
+                    (false, true, true, false)
+                } else if x < y {
+                    (true, false, false, false)
+                } else {
+                    (false, false, true, false)
+                };
+                let mut env = Env::default();
+                env.syms.insert(ia, x.to_bits() as u64);
+                env.syms.insert(ib, y.to_bits() as u64);
+                for (&cond, &t) in conds.iter().zip(&terms) {
+                    let want = match cond {
+                        Cond::Eq => z,
+                        Cond::Ne => !z,
+                        Cond::Cs => c,
+                        Cond::Cc => !c,
+                        Cond::Mi => n,
+                        Cond::Pl => !n,
+                        Cond::Vs => v,
+                        Cond::Vc => !v,
+                        Cond::Hi => c && !z,
+                        Cond::Ls => !c || z,
+                        Cond::Ge => n == v,
+                        Cond::Lt => n != v,
+                        Cond::Gt => !z && n == v,
+                        Cond::Le => z || n != v,
+                        Cond::Al => true,
+                    };
+                    let got = ctx.tm.eval(t, &env, &mut Default::default()) != 0;
+                    assert_eq!(got, want, "{x} {y} {cond:?}");
+                }
+            }
+        }
+    }
+}

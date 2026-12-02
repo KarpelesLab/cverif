@@ -240,3 +240,11 @@ double decay_n(unsigned n, double x) {
         s = s * 0.5 + x;
     return s;
 }
+struct dwrap {
+    double d;
+};
+struct dwrap dwrap_make(double d) {
+    struct dwrap w = {d * 2};
+    return w;
+}
+double dwrap_get(struct dwrap w) { return w.d + 1; }

@@ -20,9 +20,12 @@ It answers two questions at once:
   lowers the binary coverage or is reported as a mismatch.
 
 cverif does not contain or invoke a compiler and does not trust one. The first
-supported target is ARM Thumb (Cortex-M0/M0+/M3/M4/M35P), as produced by GCC
+supported target is ARM Thumb (Cortex-M0/M0+/M3/M4/M7/M33/M35P), as produced by GCC
 (`arm-none-eabi-gcc -mthumb`) or clang (`--target=arm*-none-eabi`), including
-position-independent code built with `-fropi` and `-frwpi`.
+position-independent code built with `-fropi` and `-frwpi`, and floating-point code
+for software floating point or for the floating-point units of the Cortex-M4F, M7 and M33
+(`-mfpu=fpv4-sp-d16`, `fpv5-d16`, `fpv5-sp-d16`) with either calling convention
+(`-mfloat-abi=hard` or `softfp`).
 
 ```
 $ arm-none-eabi-gcc -mthumb -mcpu=cortex-m3 -O2 -c control.c
@@ -265,11 +268,11 @@ one.  `--only`, `--json`, the limits and `-j` work as usual; the JSON document h
 `"type": "compare"`.
 
 Every function the two images define under the same name is run symbolically on both sides
-from the same machine state (r0-r12, the stack and all of memory are unknown inputs): the
-paths of the old code are explored and the new code runs under the same path condition.  At
-every call to code outside the images, at a trap and at the return, the two must agree on the
-memory the caller can reach, the calls made and their arguments, the accesses to peripheral
-registers (order, size and values written), r0, r4-r11 and sp.
+from the same machine state (r0-r12, s0-s31, the stack and all of memory are unknown inputs):
+the paths of the old code are explored and the new code runs under the same path condition.
+At every call to code outside the images, at a trap and at the return, the two must agree on
+the memory the caller can reach, the calls made and their arguments, the accesses to
+peripheral registers (order, size and values written), r0, r4-r11, s0, s16-s31 and sp.
 
 | status | meaning |
 |---|---|
@@ -306,6 +309,14 @@ difference.
   unless the function returns nothing.  It becomes `DIFFERENT` when a caller in the images
   reads the result.  r1 differing is a printed condition (*if it does not return a 64-bit
   value*), or `DIFFERENT` when a caller reads r1.
+* Under the hard-float calling convention a floating-point result is in s0 (s0-s7 for a
+  `double` or a structure of floating-point members): s0 differing at return is `MAY-DIFFER`
+  (*unless it returns a floating-point value*), s1-s7 differing a printed condition like r1
+  (`ret32`), and s0-s15 differing at a call is `MAY-DIFFER` (*if the callee takes no
+  floating-point argument there*) unless either side passes garbage in that register.  Both
+  sides continue after a call with the same s0-s7.  Comparing a soft-float build with a
+  hard-float one needs the source: without it, every floating-point argument and result
+  travels in different registers.
 * An argument register or stack word that differs at a call is no difference if the callee
   is shown not to read it: a function of the images whose behaviour does not depend on it, or
   any function that some call site calls with garbage there (a register an earlier call
@@ -329,8 +340,8 @@ prints the set in force:
 | `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
 | `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
 
-The model itself assumes, always: results in r0/r1 and nothing observable in r2, r3, r12 and
-the flags; pointers received from the caller do not point into the callee's own frame;
+The model itself assumes, always: results in r0/r1 (or s0-s7) and nothing observable in r2,
+r3, r12, s8-s15 and the flags; floating-point code runs with the default FPSCR (see below); pointers received from the caller do not point into the callee's own frame;
 behaviour does not depend on the numeric value of addresses; only constant addresses in the
 `--mmio` ranges are volatile (other memory is compared by content at each call and at
 return, so a dropped duplicate store to RAM is not a difference); a call that is the last
@@ -637,17 +648,57 @@ reciprocal is recognised and turned back into a division only when the exact
 Granlund–Montgomery condition holds.
 
 Floating point is supported for code built for software floating point (the
-default for Cortex-M0/M3, `-msoft-float` elsewhere). Values are IEEE bit
-patterns; comparisons, negation and `fabs` are exact bit-level formulas, while
-addition, multiplication, division and conversions are functions the prover
-knows nothing about except that equal operands give equal results. The
-runtime routines the binary calls (`__aeabi_fadd`, `__aeabi_dcmplt`,
-`__aeabi_f2iz`, … and their libgcc names) denote the same functions. A proof
-therefore never relies on reassociation, on a reciprocal, or on any other
+default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
+units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
+(FPv5-SP). Values are IEEE bit patterns; comparisons, negation and `fabs` are
+exact bit-level formulas, while addition, multiplication, division, square
+root, fused multiply-add, rounding to an integral value, `fmin`/`fmax` and the
+conversions are functions the prover knows nothing about except that equal
+operands give equal results. The runtime routines a soft-float binary calls
+(`__aeabi_fadd`, `__aeabi_dcmplt`, `__aeabi_f2iz`, … and their libgcc names) and
+the instructions of the floating-point unit (`VADD`, `VCMP` + `VMRS`, `VCVT`,
+`VSQRT`, `VFMA`, `VRINTZ`, `VMAXNM`, `VSEL`, …) denote the same functions, so a
+soft-float build, a hard-float build and the source meet on the same terms. A
+proof therefore never relies on reassociation, on a reciprocal, or on any other
 "fast-math" identity, and a counterexample is confirmed with exact IEEE
 arithmetic before it is reported. Which NaN (sign, payload) an operation
 returns is left open, as in C; whether a value is a NaN is exact. Converting an
 out-of-range value to an integer is undefined behaviour.
+
+A fused multiply-add (`VFMA`, `fma()`) rounds once and is a function of its own,
+never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/
+`VNMLA`/`VNMLS` are exactly those two operations, each rounded. A source
+`a * b + c` is therefore two roundings, and code that the compiler contracted
+into a fused multiply-add is reported as a mismatch (with an input whose result
+differs): build with `-ffp-contract=off`, which GCC needs explicitly (its
+default for GNU C is `fast`, which fuses even across statements) and clang too
+(its default fuses within an expression). `sqrt`, `fma`, `fmin`, `fmax`,
+`trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint` (and their `float`
+versions and `__builtin_` forms) are the correctly rounded IEEE operations on
+both sides, whether the binary computes them with an instruction or calls the
+library; the `errno` they may set with `-fmath-errno` is not modelled.
+
+The floating-point status register is assumed to hold its reset value, the
+environment C programs run in: round to nearest, and in particular no
+flush-to-zero (`FZ`), which would make the unit's arithmetic differ from IEEE on
+subnormal numbers, and no default-NaN mode (which only changes NaN payloads).
+An instruction that writes FPSCR (`VMSR`) or reads it other than to copy the
+comparison flags (`VMRS APSR_nzcv, FPSCR`) makes the function `UNSUPPORTED`,
+since it may change the rounding of all that follows. Start-up code that sets
+`FZ` in FPDSCR changes what every proof is about: it is outside what cverif
+sees. Half-precision conversions (`VCVTB`, `VCVTT`) are not modelled. The
+build attributes say whether the unit has double precision and the ARMv8
+additions; an instruction the declared unit lacks is `UNSUPPORTED`.
+
+Under the hard-float calling convention (`-mfloat-abi=hard`, recognised from
+the build attribute `Tag_ABI_VFP_args`) floating-point arguments, results and
+homogeneous aggregates (structures and arrays of one to four `float`s or
+`double`s) travel in s0-s15 / d0-d7, with single-precision arguments
+back-filling the registers left free by doubles and the rest going to the
+stack; s16-s31 must be preserved; variadic functions use the base convention.
+This holds for the functions verified and for their calls to external
+functions. Calls to the run-time helpers use the base convention as the ABI
+requires.
 
 Volatile bit-fields are accessed as the AAPCS requires ("Volatile bit-fields –
 preserving number and width of container accesses"): the container is the
@@ -818,10 +869,20 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   memory they return is not known.
 - Some compiler arithmetic is beyond the prover, for example 64-bit division
   by a constant expanded inline.
-- Targets other than Thumb (Cortex-M0, M3 and M4 are tested). Floating-point
-  instructions (VFP) are not decoded, and functions passing floating-point
-  values under the hard-float calling convention are unsupported.
-- `<math.h>` functions other than `fabs` are ordinary external calls.
+- Targets other than Thumb (Cortex-M0, M3, M4, M4F, M7, M33 and M35P are
+  tested).
+- Floating point: FPSCR is assumed to hold its reset value (round to nearest,
+  no flush-to-zero; see above) and is never checked; code that reads or writes
+  it is `UNSUPPORTED`, as are half-precision conversions, unions with
+  floating-point members passed by value under the hard-float convention, and
+  calls to external functions returning a structure of floating-point members
+  larger than four bytes under that convention. Floating-point exceptions (the cumulative
+  flags, traps) and the `errno` of math functions are not modelled. Lazy
+  stacking of the floating-point context and FPCCR are out of scope. Contracted
+  `a * b + c` is a mismatch (build with `-ffp-contract=off`).
+- `<math.h>` functions other than `fabs`, `sqrt`, `fma`, `fmin`, `fmax`,
+  `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` are ordinary
+  external calls.
 - Whole firmware: link-time optimisation removes most of what identifies a
   function (file symbols, names, boundaries), so little beyond exported entry
   points is proved for LTO builds. Function-local statics of the same name in
@@ -844,6 +905,12 @@ The crate has no dependencies. The end-to-end tests compile the corpus in
 proved, and require deliberately altered builds to be rejected. They cover:
 
 - GCC for Cortex-M3, M0 and M4 at `-O0 -O1 -O2 -O3 -Os -Og`;
+- the floating-point corpora (`float.c`, `hardfp.c`, mutants in `mutants_f.c`
+  and `mutants_hf.c`) with GCC for `-mcpu=cortex-m4 -mfpu=fpv4-sp-d16` and
+  `-mcpu=cortex-m7 -mfpu=fpv5-d16` with `-mfloat-abi=hard` and `softfp`,
+  `-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard`, and the same three
+  hard-float targets with clang, at every level (`-ffp-contract=off`); the
+  floating-point decoder is cross-checked against `arm-none-eabi-objdump`;
 - clang and GCC with a size-optimised Cortex-M0+ firmware command line
   (`-mcpu=cortex-m0plus -fropi -fno-jump-tables -mno-unaligned-access ...`),
   clang for `-mcpu=cortex-m3 -frwpi` and

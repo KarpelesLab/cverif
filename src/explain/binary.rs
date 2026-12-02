@@ -258,7 +258,7 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
                     }
                 }
                 Ok(Exit::Return) => {
-                    report::note_return(&m, Some(32));
+                    report::note_return(&m, Some(32), false);
                     break "returns".to_string();
                 }
                 Ok(Exit::Trap) => break "traps (udf)".to_string(),

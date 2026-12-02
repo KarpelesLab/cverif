@@ -230,8 +230,9 @@ pub(crate) fn note_call(m: &Machine, name: &str, nargs: Option<usize>) {
     });
 }
 
-/// The machine code returns to its caller; the result has `width` bits (None: no result).
-pub(crate) fn note_return(m: &Machine, width: Option<u8>) {
+/// The machine code returns to its caller; the result has `width` bits (None: no result) and
+/// is in s0 / d0 (`fp`, the hard-float convention) or in r0 / r1:r0.
+pub(crate) fn note_return(m: &Machine, width: Option<u8>, fp: bool) {
     if !dumping() {
         return;
     }
@@ -241,6 +242,11 @@ pub(crate) fn note_return(m: &Machine, width: Option<u8>) {
         b.returned = true;
         match width {
             None => {}
+            Some(64) if fp => {
+                b.ret.push(("s0".into(), m.fregs[0]));
+                b.ret.push(("s1".into(), m.fregs[1]));
+            }
+            Some(_) if fp => b.ret.push(("s0".into(), m.fregs[0])),
             Some(64) => {
                 b.ret.push(("r0".into(), m.regs[0]));
                 b.ret.push(("r1".into(), m.regs[1]));

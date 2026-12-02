@@ -1178,7 +1178,9 @@ fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>
     if ev.fp.unmodelled {
         return unsupported("union with floating-point members under the hard-float calling convention");
     }
-    if ev.fp.ret.is_some_and(|(_, count)| count > 1) {
+    // A structure larger than four bytes comes back through memory under the base convention
+    // (the source passes its address), in floating-point registers under this one.
+    if ev.fp.ret.is_some() && ev.ret.is_none() && !ev.noreturn {
         return unsupported("homogeneous floating-point aggregate returned under the hard-float calling convention");
     }
     if ev.fp.groups.iter().map(|g| g.0).sum::<usize>() != ev.args.len() {
@@ -2223,7 +2225,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Return => {
                 check_result_slot(ctx, job, &m)?;
-                crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)));
+                crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }
