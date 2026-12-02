@@ -1,0 +1,11 @@
+[package]
+name = "cverif"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Verifies that compiled machine code faithfully matches its C source"
+license = "MIT"
+repository = "https://github.com/KarpelesLab/cverif"
+readme = "README.md"
+
+[dependencies]
