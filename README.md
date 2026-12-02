@@ -146,8 +146,10 @@ behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
 accesses to known objects). The machine code only has to match on inputs that
 satisfy them, which is precisely the freedom the C standard gives a compiler.
 
-A reported counterexample is always a real model from the solver; cverif never
-samples inputs or runs the code.
+A proof never rests on sampled inputs or on running the code. A reported
+counterexample is a concrete input on which the two sides evaluate differently;
+for floating-point code the search for one also tries inputs near the solver's
+candidate, and each is checked with exact arithmetic before it is reported.
 
 Some arithmetic that compilers produce is out of reach for a SAT solver. For
 those the normaliser carries rewrite rules that are theorems checked on each
