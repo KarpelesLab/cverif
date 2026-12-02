@@ -282,6 +282,29 @@ pub struct CExec<'a> {
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
+    /// Blocks of the outermost function at which a proof segment may end (loop cut points).
+    pub cut_blocks: Vec<usize>,
+    /// Number of arrivals at cut blocks after which execution stops.
+    pub cut_stop: usize,
+    /// State at each arrival at a cut block.
+    pub cut_snaps: Vec<CutSnap>,
+    /// The conditional branch that led directly into the current block: (block, taken).
+    pub last_br: Option<(usize, bool)>,
+}
+
+/// The C-side state when control reached a cut block.
+#[derive(Clone, Debug)]
+pub struct CutSnap {
+    pub block: usize,
+    pub mem: Mem,
+    pub last_br: Option<(usize, bool)>,
+}
+
+/// How the execution of a function body ended.
+pub enum BodyEnd {
+    Ret(Option<T>),
+    /// Stopped on arrival at a cut block; the frame is still live.
+    Cut(usize),
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -327,6 +350,10 @@ impl<'a> CExec<'a> {
             indirect: Vec::new(),
             volatile: Vec::new(),
             temps: 0,
+            cut_blocks: Vec::new(),
+            cut_stop: usize::MAX,
+            cut_snaps: Vec::new(),
+            last_br: None,
         }
     }
 
@@ -386,7 +413,7 @@ impl<'a> CExec<'a> {
     /// A fresh private object for a temporary (structure results, compound literals).
     fn temp(&mut self, ctx: &mut Ctx, what: &str) -> T {
         self.temps += 1;
-        ctx.private_base(&format!("&tmp.{what}#{}", self.temps))
+        ctx.private_base(&format!("&tmp.{what}#{}~{}", self.temps, ctx.seg))
     }
 
     /// Is an access through `lv` at `addr` an access to a volatile object that the outside
@@ -406,7 +433,7 @@ impl<'a> CExec<'a> {
 
     fn volatile_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T) -> R<T> {
         let size = self.volatile_size(lv)?;
-        let val = ctx.named_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
+        let val = ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
         self.volatile.push(VolAccess {
             write: false,
             addr,
@@ -1183,7 +1210,7 @@ impl<'a> CExec<'a> {
         noreturn: bool,
     ) -> Option<T> {
         let k = self.events.len();
-        let ret = ret.map(|(w, signed)| (ctx.named_sym(&format!("ret{k}:{name}"), w), signed));
+        let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.events.push(Event {
             name: name.to_string(),
@@ -1274,7 +1301,7 @@ impl<'a> CExec<'a> {
                 let mut off = 0;
                 while off < e.size {
                     let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
-                    let v = ctx.named_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                    let v = ctx.event_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
                     let a = ctx.tm.add_const(e.base, off as u64);
                     ctx.mem_write(&mut self.mem, a, n, v);
                     e.post.push((off, n, v));
@@ -1323,7 +1350,11 @@ impl<'a> CExec<'a> {
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
         self.frames.push(Frame { func: fid, locals });
-        let r = self.run_body(ctx, body, f.ty.ret);
+        let r = match self.run_body(ctx, body, f.ty.ret, 0, false) {
+            Ok(BodyEnd::Ret(v)) => Ok(v),
+            Ok(BodyEnd::Cut(_)) => unreachable!("cut points are honoured in the outermost frame only"),
+            Err(e) => Err(e),
+        };
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
         for l in frame.locals {
@@ -1335,11 +1366,99 @@ impl<'a> CExec<'a> {
         r
     }
 
-    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId) -> R<Option<T>> {
+    /// Run the outermost function as one proof segment: from its entry (with `args`) or from
+    /// block `start` with the memory already in `self.mem`, until it returns or reaches a cut
+    /// block for the `cut_stop`-th time.  `assume` lists branch conditions known to hold at
+    /// `start` (expression, truth value); they join the path condition.
+    pub fn run_segment(
+        &mut self,
+        ctx: &mut Ctx,
+        fid: u32,
+        args: Option<&[T]>,
+        start: usize,
+        assume: &[(&Expr, bool)],
+    ) -> R<BodyEnd> {
         let p = self.prog();
-        let mut b = 0usize;
+        let f = &p.funcs[fid as usize];
+        let Some(body) = &f.body else {
+            return Err(Stop::Unsupported(format!("function {} has no body", f.name)));
+        };
+        self.activations += 1;
+        let act = self.activations;
+        let mut locals = Vec::with_capacity(f.locals.len());
+        for (i, l) in f.locals.iter().enumerate() {
+            let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
+            let base = ctx.private_base(&name);
+            self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
+            locals.push(base);
+        }
+        if let Some(args) = args {
+            for (i, &v) in args.iter().enumerate().take(f.nparams) {
+                let ty = f.locals[i].ty;
+                if let Type::Record(_) = p.ty(ty) {
+                    self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
+                    continue;
+                }
+                if !p.is_scalar(ty) || p.is_float(ty) {
+                    return Err(Stop::Unsupported(format!(
+                        "parameter {} of {} is not an integer or pointer",
+                        i + 1,
+                        f.name
+                    )));
+                }
+                let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
+                ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
+            }
+        }
+        self.frames.push(Frame { func: fid, locals });
+        for &(e, want) in assume {
+            let v = self.eval(ctx, e)?;
+            let nz = ctx.tm.nonzero(v);
+            let c = if want { nz } else { ctx.tm.not(nz) };
+            if ctx.tm.is_false(c) {
+                return Err(Stop::Undefined);
+            }
+            if !ctx.tm.is_true(c) && !ctx.pc.contains(&c) {
+                ctx.pc.push(c);
+            }
+        }
+        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none());
+        if let Ok(BodyEnd::Cut(_)) = r {
+            return r;
+        }
+        let frame = self.frames.pop().unwrap();
+        for l in frame.locals {
+            self.mem.private.remove(&l);
+            self.objs.remove(&l);
+            self.escaped.retain(|&e| e != l);
+        }
+        r
+    }
+
+    /// Are there local objects whose address an external function has seen?
+    pub fn has_escaped(&self) -> bool {
+        !self.escaped.is_empty()
+    }
+
+    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId, start: usize, mut skip_cut: bool) -> R<BodyEnd> {
+        let p = self.prog();
+        let mut b = start;
         loop {
             ctx.step()?;
+            if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
+                if !skip_cut && self.cut_blocks.contains(&b) {
+                    self.cut_snaps.push(CutSnap {
+                        block: b,
+                        mem: self.mem.clone(),
+                        last_br: self.last_br,
+                    });
+                    if self.cut_snaps.len() >= self.cut_stop {
+                        return Ok(BodyEnd::Cut(b));
+                    }
+                }
+                self.last_br = None;
+            }
+            skip_cut = false;
             let blk = &body.blocks[b];
             for op in &blk.ops {
                 self.cov.push(op.cov);
@@ -1365,7 +1484,11 @@ impl<'a> CExec<'a> {
                     }
                     let v = self.eval(ctx, c)?;
                     let nz = ctx.tm.nonzero(v);
-                    b = if ctx.branch(nz)? { *t } else { *f };
+                    let taken = ctx.branch(nz)?;
+                    if self.frames.len() == 1 {
+                        self.last_br = Some((b, taken));
+                    }
+                    b = if taken { *t } else { *f };
                 }
                 Term::Switch(e, cases, default) => {
                     let v = self.eval(ctx, e)?;
@@ -1388,19 +1511,19 @@ impl<'a> CExec<'a> {
                     }
                     b = target;
                 }
-                Term::Ret(None) => return Ok(None),
+                Term::Ret(None) => return Ok(BodyEnd::Ret(None)),
                 Term::Ret(Some(e)) if matches!(p.ty(ret_ty), Type::Record(_)) => {
                     // The result outlives the locals: copy it to a temporary.
                     let v = self.eval(ctx, e)?;
                     let t = self.temp(ctx, "ret");
                     self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));
-                    return Ok(Some(t));
+                    return Ok(BodyEnd::Ret(Some(t)));
                 }
                 Term::Ret(Some(e)) => {
                     if !p.is_scalar(ret_ty) || p.is_float(ret_ty) {
                         return self.unsupported("returning a non-integer value", e);
                     }
-                    return Ok(Some(self.eval(ctx, e)?));
+                    return Ok(BodyEnd::Ret(Some(self.eval(ctx, e)?)));
                 }
                 Term::Unreachable => return Err(Stop::Undefined),
             }

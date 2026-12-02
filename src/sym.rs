@@ -87,6 +87,10 @@ pub struct Ctx {
     /// magnitude of a `strcmp` result): a proof may rely on the constraint but a refutation that
     /// depends on the symbol is not a real difference.
     pub unspecified: HashSet<T>,
+    /// Tag of the proof segment being executed (0: a path from the function entry).  Symbols
+    /// that stand for run-time events are named after it, so that the events of an arbitrary
+    /// loop iteration are distinct from those that happened before the loop.
+    pub seg: u32,
     named: HashMap<String, T>,
 }
 
@@ -104,6 +108,7 @@ impl Ctx {
             private_bases: HashSet::new(),
             deadline: None,
             unspecified: HashSet::new(),
+            seg: 0,
             named: HashMap::new(),
         }
     }
@@ -117,6 +122,16 @@ impl Ctx {
         let t = self.tm.sym(name, w);
         self.named.insert(name.to_string(), t);
         t
+    }
+
+    /// A symbol for a run-time event (a value read or returned), distinct per proof segment.
+    pub fn event_sym(&mut self, name: &str, w: u8) -> T {
+        if self.seg == 0 {
+            self.named_sym(name, w)
+        } else {
+            let n = format!("{name}~{}", self.seg);
+            self.named_sym(&n, w)
+        }
     }
 
     pub fn private_base(&mut self, name: &str) -> T {

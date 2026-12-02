@@ -5,11 +5,13 @@
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::{CEnv, CExec};
 use crate::image::{Image, SymKind};
-use crate::sym::{ArgLoc, Ctx, Event, Limits, R, Stop, WordLoc, Write, arg_locs, arg_words};
+use crate::sym::{ArgLoc, Ctx, Event, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+mod loops;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -498,7 +500,7 @@ fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usiz
         };
         for i in 0..n {
             let off = off + 4 * i;
-            let v = ctx.named_sym(&format!("clob{k}.stk{off}"), 32);
+            let v = ctx.event_sym(&format!("clob{k}.stk{off}"), 32);
             let a = ctx.tm.add_const(sp, off as u64);
             ctx.mem_write(&mut m.mem, a, 4, v);
         }
@@ -770,19 +772,75 @@ fn check_volatile(ctx: &Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
 }
 
 fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
+    run_seg(ctx, job, &SegCtl::default()).map(|e| e.res)
+}
+
+/// State both sides start a proof segment from, when that is not the function entry.
+struct SegInit {
+    c_block: usize,
+    c_mem: Mem,
+    m_pc: u32,
+    m_regs: [T; 16],
+    m_mem: Mem,
+    /// Prefix of the symbols standing for unknown flags.
+    tag: String,
+}
+
+/// What a proof segment is: where it starts and where it may end besides the function's return.
+#[derive(Default)]
+struct SegCtl<'s> {
+    init: Option<&'s SegInit>,
+    /// Branch conditions of the source known to hold at the start: (expression, truth value).
+    assume: Vec<(&'s crate::c::ast::Expr, bool)>,
+    c_cuts: &'s [usize],
+    m_cuts: &'s [u32],
+    /// Arrivals at cut points after which the source stops (0: never, the cut points are only watched).
+    stop: usize,
+    /// The same for the machine code.
+    m_stop: usize,
+}
+
+struct SegEnd<'a> {
+    res: PathResult,
+    /// Both sides stopped at cut points: (source block, machine address).
+    cut: Option<(usize, u32)>,
+    cx: CExec<'a>,
+    m: Machine,
+}
+
+fn cut_error(what: &str) -> Stop {
+    Stop::Unsupported(format!("loop proof: {what}"))
+}
+
+fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
+    use crate::c::exec::BodyEnd;
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
+    let stop = if ctl.stop == 0 { usize::MAX } else { ctl.stop };
+    let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
-    for (base, words) in &job.struct_args {
-        for (i, &w) in words.iter().enumerate() {
-            let a = ctx.tm.add_const(*base, 4 * i as u64);
-            ctx.mem_write(&mut cx.mem, a, 4, w);
+    cx.cut_blocks = ctl.c_cuts.to_vec();
+    cx.cut_stop = stop;
+    let c_end = match ctl.init {
+        None => {
+            for (base, words) in &job.struct_args {
+                for (i, &w) in words.iter().enumerate() {
+                    let a = ctx.tm.add_const(*base, 4 * i as u64);
+                    ctx.mem_write(&mut cx.mem, a, 4, w);
+                }
+            }
+            cx.run_segment(ctx, job.fid, Some(&job.args), 0, &[])
         }
-    }
-    let (ret, halted) = match cx.run_function(ctx, job.fid, &job.args) {
-        Ok(r) => (r, false),
-        Err(Stop::Halt) => (None, true),
+        Some(init) => {
+            cx.mem = init.c_mem.clone();
+            cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
+        }
+    };
+    let (ret, halted, c_cut) = match c_end {
+        Ok(BodyEnd::Ret(r)) => (r, false, None),
+        Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
+        Err(Stop::Halt) => (None, true, None),
         Err(e) => return Err(e),
     };
     // --- binary side ---
@@ -807,14 +865,28 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
             None => Callee::Internal,
         }
     };
-    let mut m = Machine::new(ctx, job.entry, job.regs);
+    let mut m = match ctl.init {
+        None => {
+            let mut m = Machine::new(ctx, job.entry, job.regs);
+            for &(off, v) in &job.stack_args {
+                let a = ctx.tm.add_const(job.regs[13], off as u64);
+                ctx.mem_write(&mut m.mem, a, 4, v);
+            }
+            m
+        }
+        Some(init) => {
+            let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
+            m.mem = init.m_mem.clone();
+            m.havoc_flags(ctx, &init.tag);
+            m.at_start = true;
+            m
+        }
+    };
+    m.cuts = ctl.m_cuts.to_vec();
+    m.cut_stop = m_stop;
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.vol = cx.volatile.clone();
-    for &(off, v) in &job.stack_args {
-        let a = ctx.tm.add_const(job.regs[13], off as u64);
-        ctx.mem_write(&mut m.mem, a, 4, v);
-    }
     let mut k = 0usize;
     let mut helper_calls = 0usize;
     let mut esc = Escapes::default();
@@ -873,7 +945,30 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 after_call(ctx, &esc, &mut m, ev, k - 1);
                 m.finish_call(ctx, k - 1, lo, hi);
             }
+            Exit::Cut(pc) => {
+                let Some(b) = c_cut else {
+                    return Err(cut_error("the binary reaches a loop head where the source leaves the function"));
+                };
+                if k != cx.events.len() {
+                    return Err(cut_error("the binary reaches a loop head before the source's calls"));
+                }
+                check_volatile(ctx, &cx, &m, usize::MAX)?;
+                let res = PathResult {
+                    cov: cx.cov.clone(),
+                    insns: m.covered.clone(),
+                    data: m.data_covered.clone(),
+                };
+                return Ok(SegEnd {
+                    res,
+                    cut: Some((b, pc)),
+                    cx,
+                    m,
+                });
+            }
             Exit::Trap => {
+                if c_cut.is_some() {
+                    return Err(cut_error("the binary traps where the source reaches a loop head"));
+                }
                 let Some(ev) = cx.events.get(k) else {
                     return Err(Stop::Mismatch(
                         "binary traps (udf) where the source does not".into(),
@@ -892,6 +987,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 break;
             }
             Exit::Return => {
+                if c_cut.is_some() {
+                    return Err(cut_error("the binary returns where the source reaches a loop head"));
+                }
                 if let Some(ev) = cx.events.get(k) {
                     return Err(Stop::Mismatch(
                         format!("binary returns without calling {}", ev.name),
@@ -958,26 +1056,31 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         &format!("callee-saved register {name} at return"),
                     )?;
                 }
-                return Ok(PathResult {
-                    cov: cx.cov,
-                    insns: m.covered,
-                    data: m.data_covered,
-                });
+                let res = PathResult {
+                    cov: cx.cov.clone(),
+                    insns: m.covered.clone(),
+                    data: m.data_covered.clone(),
+                };
+                return Ok(SegEnd { res, cut: None, cx, m });
             }
         }
     }
     // The path ended in a call that does not return.
+    if c_cut.is_some() {
+        return Err(cut_error("the binary stops where the source reaches a loop head"));
+    }
     if k != cx.events.len() {
         return Err(Stop::Mismatch(
             "binary stops before the source's remaining calls".into(),
             None,
         ));
     }
-    Ok(PathResult {
-        cov: cx.cov,
-        insns: m.covered,
-        data: m.data_covered,
-    })
+    let res = PathResult {
+        cov: cx.cov.clone(),
+        insns: m.covered.clone(),
+        data: m.data_covered.clone(),
+    };
+    Ok(SegEnd { res, cut: None, cx, m })
 }
 
 struct FuncOutcome {
@@ -1125,6 +1228,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         .collect();
     schedule.push(max_depth);
     let mut best_paths = 0usize;
+    let mut tried_induction = false;
     'rounds: for (round, &depth) in schedule.iter().enumerate() {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
@@ -1180,7 +1284,29 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         if !depth_hit {
             break;
         }
-        if round + 1 == schedule.len() {
+        // A loop whose trip count depends on the input: try a proof by induction once the
+        // shallow paths have shown no difference.
+        let last = round + 1 == schedule.len();
+        if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= 3 || last) {
+            tried_induction = true;
+            let saved = ctx.deadline;
+            let now = Instant::now();
+            let whole = start + opts.time_limit;
+            if whole > now {
+                ctx.deadline = Some(now + (whole - now) / 2);
+            }
+            let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+            ctx.deadline = saved;
+            if let Some(proof) = proof {
+                out.report.paths += proof.paths;
+                out.cov.extend(proof.cov);
+                for (a, n) in proof.bytes {
+                    out.bytes.extend(a..a + n as u32);
+                }
+                break;
+            }
+        }
+        if last {
             bounded.get_or_insert_with(|| format!("loop bound ({depth} branches per path)"));
         }
     }
