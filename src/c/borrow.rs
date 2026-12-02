@@ -30,11 +30,23 @@ const ONLY_ACCESS: [&str; 5] = ["memcmp", "strlen", "strcmp", "strncmp", "strnle
 
 /// For every function, for every parameter: is it a pointer the function only borrows?
 pub fn borrowed_params(prog: &Program) -> Vec<Vec<bool>> {
+    borrowed_params_except(prog, &[])
+}
+
+/// The same, with nothing assumed about the functions marked in `unknown` (those whose
+/// definition in the source may not be the one that runs).
+pub fn borrowed_params_except(prog: &Program, unknown: &[bool]) -> Vec<Vec<bool>> {
     let mut res: Vec<Vec<bool>> = prog
         .funcs
         .iter()
-        .map(|f| {
-            let ok = f.body.is_some() && f.unsupported.is_none() && !f.opaque && !f.variadic_def && f.ty.proto;
+        .enumerate()
+        .map(|(fid, f)| {
+            let ok = !unknown.get(fid).copied().unwrap_or(false)
+                && f.body.is_some()
+                && f.unsupported.is_none()
+                && !f.opaque
+                && !f.variadic_def
+                && f.ty.proto;
             (0..f.nparams)
                 .map(|i| {
                     ok && f.ty.params.len() == f.nparams && matches!(prog.ty(prog.unqual(f.locals[i].ty)), Type::Ptr(_))

@@ -115,6 +115,8 @@ pub struct Machine {
     sp_store: bool,
     /// Accesses to the function's stack since tracing was switched on.
     pub trace: Option<Vec<StackAcc>>,
+    /// Address of the code the pending `Exit::Call` calls; None through a pointer to unknown code.
+    pub call_addr: Option<u32>,
 }
 
 /// One access to the stack frame.
@@ -239,6 +241,7 @@ impl Machine {
             nev: 0,
             sp_store: false,
             trace: None,
+            call_addr: None,
         }
     }
 
@@ -1732,6 +1735,7 @@ impl Machine {
                     None => {
                         // A pointer to unknown code: the call is an observable event.
                         self.indirect = Some(target);
+                        self.call_addr = None;
                         match ret_to {
                             Some(next) => self.pc = next,
                             None => self.resume_jump = Some(self.regs[14]),
@@ -1764,6 +1768,7 @@ impl Machine {
                     // Tail call: when the callee returns, control goes to the current LR.
                     None => self.resume_jump = Some(self.regs[14]),
                 }
+                self.call_addr = Some(addr);
                 Ok(Some(Exit::Call { name }))
             }
         }
