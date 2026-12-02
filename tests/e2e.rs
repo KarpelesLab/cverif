@@ -470,3 +470,249 @@ fn call_mutants_are_rejected() {
     expect_mutants_rejected("cortex-m3", "mutants_x.c", LEVELS, CALL_MUTANTS);
     expect_mutants_rejected("cortex-m0", "mutants_x.c", &["-O1", "-Os"], CALL_MUTANTS);
 }
+
+// ----- size-optimised Cortex-M0+ firmware profile, clang and gcc --------------------------------
+
+const CLANG: &str = "clang";
+
+/// The command line typical firmware for small Cortex-M0+ parts is built with (clang).
+const CLANG_FIRMWARE: &[&str] = &[
+    "-fomit-frame-pointer",
+    "-momit-leaf-frame-pointer",
+    "-mcpu=cortex-m0plus",
+    "-mthumb",
+    "-mtune=cortex-m0plus",
+    "-mlittle-endian",
+    "-mno-unaligned-access",
+    "--target=armv6m-none-eabi",
+    "-fropi",
+    "-fno-jump-tables",
+];
+
+/// The closest gcc equivalent (gcc has no `-fropi` or `-momit-leaf-frame-pointer` for ARM).
+const GCC_FIRMWARE: &[&str] = &[
+    "-fomit-frame-pointer",
+    "-mcpu=cortex-m0plus",
+    "-mthumb",
+    "-mtune=cortex-m0plus",
+    "-mlittle-endian",
+    "-mno-unaligned-access",
+    "-fno-jump-tables",
+];
+
+#[derive(Clone, Copy)]
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const CLANG_FW: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: CLANG,
+    flags: CLANG_FIRMWARE,
+};
+const GCC_FW: Toolchain = Toolchain {
+    name: "gcc-m0plus",
+    cc: GCC,
+    flags: GCC_FIRMWARE,
+};
+/// Cortex-M3 with read-write position independence: data is addressed through r9.
+const CLANG_M3_RWPI: Toolchain = Toolchain {
+    name: "clang-m3-rwpi",
+    cc: CLANG,
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+};
+/// ARMv8-M Mainline without the DSP extension, software floating point, RWPI.
+const CLANG_M35P_RWPI: Toolchain = Toolchain {
+    name: "clang-m35p-rwpi",
+    cc: CLANG,
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mcpu=cortex-m35p+nodsp",
+        "-mthumb",
+        "-msoft-float",
+        "-frwpi",
+    ],
+};
+const GCC_M35P: Toolchain = Toolchain {
+    name: "gcc-m35p",
+    cc: GCC,
+    flags: &["-mcpu=cortex-m35p+nodsp", "-mthumb", "-msoft-float"],
+};
+
+/// The whole range of optimisation levels.
+const ALL_LEVELS: &[&str] = &["-Oz", "-Os", "-O0", "-O1", "-O2", "-O3"];
+
+impl Toolchain {
+    fn try_compile(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let tag: String = extra
+            .iter()
+            .flat_map(|e| e.chars())
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let obj = tmp(&format!("{stem}-{}{level}{tag}.o", self.name));
+        let out = Command::new(self.cc)
+            .args(self.flags)
+            .args(["-ffreestanding", "-c", level, "-I"])
+            .arg(corpus("include"))
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(obj)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    fn compile(&self, src: &Path, level: &str, extra: &[&str]) -> PathBuf {
+        self.try_compile(src, level, extra)
+            .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
+    }
+
+    /// Is the compiler installed and able to generate code for this target?
+    fn available(&self) -> bool {
+        let ok = self.try_compile(&corpus("arith.c"), "-Os", &["-DCVERIF_PROBE"]).is_ok();
+        if !ok {
+            eprintln!("skipping: {} cannot build for this profile", self.cc);
+        }
+        ok
+    }
+
+    fn expect_equivalent(&self, levels: &[&str], file: &str, bounded: &[&str]) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus(file);
+        for level in levels {
+            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            let ctx = format!("{file} {} {level}", self.name);
+            assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
+            for f in &r.funcs {
+                let ok = match &f.status {
+                    Status::Proved => true,
+                    Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+                    _ => false,
+                };
+                assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
+            }
+            assert!(r.data_issues.is_empty(), "{ctx}:\n{}", describe(&r));
+            assert!(r.score() > 50.0, "{ctx}: score {}", r.score());
+        }
+    }
+
+    fn expect_rejected(&self, levels: &[&str], file: &str, mutants: &[(u32, &str)]) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus(file);
+        for level in levels {
+            for &(n, func) in mutants {
+                let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let ctx = format!("{file} mutant {n} ({func}) with {} at {level}", self.name);
+                assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
+                assert_eq!(r.score(), 0.0, "{ctx}");
+                for f in &r.funcs {
+                    if f.name == func {
+                        let data = !r.data_issues.is_empty();
+                        assert!(matches!(f.status, Status::Mismatch(_)) || data, "{ctx}: {:?}", f.status);
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const CFEATURE_MUTANTS: &[(u32, &str)] = &[
+    (1, "mc_fp_table"),
+    (2, "mc_fp_target"),
+    (3, "mc_fp_args"),
+    (4, "mc_sv_ret"),
+    (5, "mc_sv_stack"),
+    (6, "mc_sv_big"),
+    (7, "mc_bf_set"),
+    (8, "mc_bf_signed"),
+    (9, "mc_range"),
+    (10, "mc_vol_twice"),
+    (11, "mc_vol_dup"),
+    (12, "mc_vol_order"),
+    (13, "mc_vol_value"),
+    (14, "mc_bf_global"),
+    (15, "mc_vol_extra"),
+];
+
+/// Every corpus file with the firmware command line.
+fn firmware_equivalent(tc: Toolchain, levels: &[&str]) {
+    tc.expect_equivalent(levels, "arith.c", &[]);
+    tc.expect_equivalent(levels, "control.c", &["sum_n", "gcd"]);
+    tc.expect_equivalent(levels, "memory.c", &[]);
+    tc.expect_equivalent(levels, "calls.c", &["fact"]);
+    tc.expect_equivalent(levels, "cfeatures.c", &["vol_putc"]);
+    tc.expect_equivalent(levels, "extcalls.c", &[]);
+    tc.expect_equivalent(levels, "mutants.c", &[]);
+    tc.expect_equivalent(levels, "mutants_c.c", &[]);
+    tc.expect_equivalent(levels, "mutants_x.c", &[]);
+}
+
+fn firmware_rejected(tc: Toolchain, levels: &[&str]) {
+    tc.expect_rejected(levels, "mutants.c", MUTANTS);
+    tc.expect_rejected(levels, "mutants_c.c", CFEATURE_MUTANTS);
+    tc.expect_rejected(levels, "mutants_x.c", CALL_MUTANTS);
+}
+
+#[test]
+fn clang_m0plus_ropi_all_levels() {
+    firmware_equivalent(CLANG_FW, ALL_LEVELS);
+}
+
+#[test]
+fn clang_m0plus_ropi_mutants_are_rejected() {
+    firmware_rejected(CLANG_FW, &["-Os", "-Oz"]);
+}
+
+#[test]
+fn clang_m3_rwpi_all_levels() {
+    firmware_equivalent(CLANG_M3_RWPI, ALL_LEVELS);
+}
+
+#[test]
+fn clang_m3_rwpi_mutants_are_rejected() {
+    firmware_rejected(CLANG_M3_RWPI, &["-Os", "-Oz"]);
+}
+
+#[test]
+fn clang_m35p_rwpi_all_levels() {
+    firmware_equivalent(CLANG_M35P_RWPI, ALL_LEVELS);
+}
+
+#[test]
+fn clang_m35p_rwpi_mutants_are_rejected() {
+    firmware_rejected(CLANG_M35P_RWPI, &["-Os", "-O2"]);
+}
+
+#[test]
+fn gcc_m0plus_all_levels() {
+    firmware_equivalent(GCC_FW, ALL_LEVELS);
+}
+
+#[test]
+fn gcc_m0plus_mutants_are_rejected() {
+    firmware_rejected(GCC_FW, &["-Os", "-Oz"]);
+}
+
+#[test]
+fn gcc_m35p_all_levels() {
+    firmware_equivalent(GCC_M35P, ALL_LEVELS);
+}
+
+#[test]
+fn gcc_m35p_mutants_are_rejected() {
+    firmware_rejected(GCC_M35P, &["-Os"]);
+}

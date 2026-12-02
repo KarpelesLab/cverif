@@ -497,11 +497,39 @@ impl Terms {
                 _ => return None,
             };
             let n = self.width(x);
-            // The product must not overflow the width of the sum.
-            if wa <= n || c >= 1u64 << (wa - n).min(63) {
+            if wa <= n {
                 return None;
             }
-            let d = Self::magic_divisor(c as u128, lo as u32, n as u32, signed)?;
+            // A negative reciprocal (division by a negative constant): with P = |M| * x,
+            //   floor(-P / 2^s) = -floor(P / 2^s) - (x != 0)
+            // provided P / 2^s is an integer only for x = 0.
+            let neg_c = c.wrapping_neg() & mask(wa);
+            if signed && c >> (wa - 1) == 1 && neg_c < 1u64 << (wa - n).min(63) {
+                let d = Self::magic_divisor(neg_c as u128, lo as u32, n as u32, true)?;
+                // At the very edge of the theorem's range P / 2^s is also an integer for
+                // x = INT_MIN; leave that case alone.
+                let e = (neg_c as u128 * d as u128).checked_sub(1u128 << lo)?;
+                if e >= 1u128 << (lo as u32 + 1 - n as u32) {
+                    return None;
+                }
+                let pos = self.magic_result(x, d, true, n);
+                let zero = self.konst(n, 0);
+                let nz = self.ne(x, zero);
+                let nz = self.zext(nz, n);
+                let r = self.mk_sum(n, vec![(pos, u64::MAX), (nz, u64::MAX)], 0);
+                return Some(self.resize(r, w, true));
+            }
+            // The product must not overflow the width of the sum.
+            if c >= 1u64 << (wa - n).min(63) {
+                return None;
+            }
+            // An unsigned operand known to be small behaves like a narrower one.
+            let bits = if signed {
+                n as u32
+            } else {
+                (64 - self.ubound(x, 0).leading_zeros()).clamp(1, n as u32)
+            };
+            let d = Self::magic_divisor(c as u128, lo as u32, bits, signed)?;
             return Some(self.magic_result(x, d, signed, w));
         }
         // Two-step form for reciprocals one bit too wide:

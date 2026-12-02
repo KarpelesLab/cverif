@@ -21,6 +21,7 @@ OPTIONS:
     -D <NAME>[=<VALUE>]    Define a preprocessor macro
     --symbols <FILE>       Symbol table for a raw binary, in `nm` format: address [size] type name
     --base <HEX>           Load address of a raw binary (default 0)
+    --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
@@ -39,6 +40,7 @@ struct Args {
     copts: cverif::c::Options,
     symbols: Option<PathBuf>,
     base: u32,
+    static_base: Option<u32>,
     opts: Options,
     verbose: bool,
 }
@@ -52,6 +54,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         copts: Default::default(),
         symbols: None,
         base: 0,
+        static_base: None,
         opts: Options::default(),
         verbose: false,
     };
@@ -71,6 +74,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "-v" | "--verbose" => a.verbose = true,
             "--symbols" => a.symbols = Some(it.next().ok_or("--symbols needs a file")?.into()),
+            "--static-base" => {
+                let v = it.next().ok_or("--static-base needs an address")?;
+                a.static_base = Some(
+                    u32::from_str_radix(v.trim_start_matches("0x"), 16)
+                        .map_err(|_| "--static-base needs a hex address")?,
+                );
+            }
             "--base" => {
                 let v = it.next().ok_or("--base needs an address")?;
                 a.base =
@@ -123,6 +133,10 @@ fn run(a: Args) -> Result<ExitCode, String> {
         let text = std::fs::read_to_string(st).map_err(|e| format!("{}: {e}", st.display()))?;
         Image::from_raw(&bytes, a.base, &text)?
     };
+    let mut image = image;
+    if a.static_base.is_some() {
+        image.static_base = a.static_base;
+    }
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);

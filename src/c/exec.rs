@@ -211,6 +211,26 @@ pub fn c_str(s: &[u8]) -> Option<&[u8]> {
     s.iter().position(|&b| b == 0).map(|n| &s[..n])
 }
 
+/// Assigning an object to one that partly overlaps it is undefined (C11 6.5.16.1p3), as is
+/// memcpy between overlapping objects: record that the two are identical or disjoint.
+fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
+    if dst == src || size == 0 {
+        return;
+    }
+    let n = ctx.tm.konst(32, size as u64);
+    let d1 = ctx.tm.sub(dst, src);
+    let d2 = ctx.tm.sub(src, dst);
+    let a = ctx.tm.ult(d1, n);
+    let b = ctx.tm.ult(d2, n);
+    let same = ctx.tm.eq(dst, src);
+    let far = ctx.tm.or(a, b);
+    let far = ctx.tm.not(far);
+    let ok = ctx.tm.or(same, far);
+    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+        ctx.ub.push(ok);
+    }
+}
+
 /// Longest memset/memcpy that is modelled as individual memory writes.
 pub const MAX_MEM_INLINE: u64 = 1024;
 
@@ -783,6 +803,7 @@ impl<'a> CExec<'a> {
                 }
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
+                    no_partial_overlap(ctx, addr, v, size);
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
@@ -969,6 +990,9 @@ impl<'a> CExec<'a> {
                         let byte = ctx.tm.trunc(vals[1].0, 8);
                         mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
                     } else {
+                        if &*f.name == "memcpy" {
+                            no_partial_overlap(ctx, dst, vals[1].0, n as u32);
+                        }
                         self.copy(ctx, dst, vals[1].0, n as u32);
                     }
                     return Ok(dst);

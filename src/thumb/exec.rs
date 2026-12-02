@@ -868,37 +868,80 @@ impl Machine {
                     )));
                 };
                 let idx = self.reg(ctx, rm);
-                let mut found = None;
-                for i in 0..1024u32 {
-                    let k = ctx.tm.konst(32, i as u64);
-                    let e = ctx.tm.eq(idx, k);
-                    if ctx.branch(e)? {
-                        found = Some(i);
-                        break;
-                    }
+                // Number of entries: the smallest bound the path condition puts on the index.
+                let bounded = |ctx: &mut Ctx, n: u32| {
+                    let k = ctx.tm.konst(32, n as u64);
+                    let c = ctx.tm.ult(idx, k);
+                    ctx.implied(c)
+                };
+                let mut hi = 1u32;
+                while hi <= 1024 && !bounded(ctx, hi) {
+                    hi *= 2;
                 }
-                let Some(i) = found else {
+                if hi > 1024 {
                     return Err(Stop::Unsupported(format!(
                         "table branch with more than 1024 entries at {:#x}",
                         self.pc
                     )));
-                };
-                let (esize, eaddr) = if half {
-                    (2u32, base as u32 + 2 * i)
-                } else {
-                    (1, base as u32 + i)
-                };
-                let Some(bytes) = image.read(eaddr, esize) else {
-                    return Err(Stop::Unsupported(format!(
-                        "branch table outside the image at {eaddr:#x}"
+                }
+                let mut lo = hi / 2; // not a bound (or zero)
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2;
+                    if bounded(ctx, mid) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                // Group the entries by target, so that a path forks once per target and not once per entry.
+                let esize = if half { 2u32 } else { 1 };
+                let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+                for i in 0..hi {
+                    let eaddr = (base as u32).wrapping_add(esize * i);
+                    let Some(bytes) = image.read(eaddr, esize) else {
+                        return Err(Stop::Unsupported(format!(
+                            "branch table outside the image at {eaddr:#x}"
+                        )));
+                    };
+                    let entry = if half {
+                        u16::from_le_bytes([bytes[0], bytes[1]]) as u32
+                    } else {
+                        bytes[0] as u32
+                    };
+                    groups.entry(entry).or_default().push(i);
+                }
+                let mut found = None;
+                for (&entry, members) in &groups {
+                    // Disjunction over runs of consecutive indices.
+                    let mut cond = ctx.tm.konst(1, 0);
+                    let mut j = 0;
+                    while j < members.len() {
+                        let start = members[j];
+                        let mut len = 1u32;
+                        while j + (len as usize) < members.len() && members[j + len as usize] == start + len {
+                            len += 1;
+                        }
+                        let off = ctx.tm.add_const(idx, (start as u64).wrapping_neg());
+                        let k = ctx.tm.konst(32, len as u64);
+                        let c = ctx.tm.ult(off, k);
+                        cond = ctx.tm.or(cond, c);
+                        j += len as usize;
+                    }
+                    if ctx.branch(cond)? {
+                        found = Some((entry, members));
+                        break;
+                    }
+                }
+                let Some((entry, members)) = found else {
+                    return Err(Stop::Inconclusive(format!(
+                        "table branch at {:#x}: no entry selected",
+                        self.pc
                     )));
                 };
-                let entry = if half {
-                    u16::from_le_bytes([bytes[0], bytes[1]]) as u32
-                } else {
-                    bytes[0] as u32
-                };
-                self.data_covered.push((eaddr, esize as u8));
+                for &i in members {
+                    self.data_covered
+                        .push(((base as u32).wrapping_add(esize * i), esize as u8));
+                }
                 Flow::Jump(ctx.tm.konst(32, self.pc.wrapping_add(4).wrapping_add(2 * entry) as u64))
             }
             Op::It { cond, mask } => {

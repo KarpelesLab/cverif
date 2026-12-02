@@ -755,7 +755,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                     .funcs
                     .iter()
                     .any(|f| f.body.is_some() && *f.name == *base_name(&s.name));
-                if has_body {
+                // Code the compiler factored out of several functions (machine outliner) has
+                // no counterpart in the source: follow it like any other part of the caller.
+                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
@@ -893,9 +895,8 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         )?;
                         off += n;
                     }
-                    if let Some(slot) = job.ret_slot {
-                        prove_eq(ctx, slot, m.regs[0], "address of the returned structure in r0")?;
-                    }
+                    // The AAPCS does not require the callee to hand the result address back in r0
+                    // (GCC does, clang does not), so r0 is not compared here.
                 } else if let Some(v) = ret {
                     let w = ctx.tm.width(v);
                     if w == 64 {
@@ -981,6 +982,10 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let mut regs = [0 as T; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
         *r = ctx.named_sym(&format!("r{i}"), 32);
+    }
+    if let Some(sb) = image.static_base {
+        // Read-write position independence: r9 holds the base of the data area.
+        regs[9] = ctx.tm.konst(32, sb as u64);
     }
     regs[13] = ctx.private_base("SP0");
     regs[14] = ctx.named_sym("LR0", 32);

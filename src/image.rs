@@ -41,7 +41,13 @@ pub struct Image {
     pub comment: Option<String>,
     /// DW_AT_producer string if debug info is present (records the command-line flags).
     pub producer: Option<String>,
+    /// Value of the static base register (r9) for code built with read-write position
+    /// independence (`-frwpi`): the address its data offsets are relative to.
+    pub static_base: Option<u32>,
 }
+
+/// Static base used when laying out a relocatable object that has SB-relative relocations.
+pub const OBJECT_STATIC_BASE: u32 = 0x2000_0000;
 
 fn u16le(b: &[u8], o: usize) -> u32 {
     u16::from_le_bytes([b[o], b[o + 1]]) as u32
@@ -305,11 +311,31 @@ impl Image {
                     let t = if is_func { sv & 1 } else { 0 };
                     let s_addr = sv & !t;
                     let p = target.addr + off;
-                    let data = &mut img.segments[seg].data;
                     let o = off as usize;
+                    let data = &img.segments[seg].data;
                     if o + 4 > data.len() {
                         return Err("relocation outside its section".into());
                     }
+                    // SB-relative relocations: the symbol's offset from the static base.
+                    let (rty, s_addr, t) = match rty {
+                        9 | 87..=89 => {
+                            img.static_base = Some(OBJECT_STATIC_BASE);
+                            let rel = s_addr.wrapping_sub(OBJECT_STATIC_BASE);
+                            (
+                                if rty == 9 {
+                                    2
+                                } else if rty == 88 {
+                                    48
+                                } else {
+                                    47
+                                },
+                                rel,
+                                0,
+                            )
+                        }
+                        _ => (rty, s_addr, t),
+                    };
+                    let data = &mut img.segments[seg].data;
                     apply_reloc(data, o, rty, s_addr, t, p).map_err(|e| format!("{e} (symbol {})", rs.name))?;
                 }
             }

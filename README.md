@@ -15,8 +15,9 @@ It answers two questions at once:
   lowers the binary coverage or is reported as a mismatch.
 
 cverif does not contain or invoke a compiler and does not trust one. The first
-supported target is ARM Thumb (Cortex-M0/M3/M4, as produced by
-`arm-none-eabi-gcc -mthumb`).
+supported target is ARM Thumb (Cortex-M0/M0+/M3/M4/M35P), as produced by GCC
+(`arm-none-eabi-gcc -mthumb`) or clang (`--target=arm*-none-eabi`), including
+position-independent code built with `-fropi` and `-frwpi`.
 
 ```
 $ arm-none-eabi-gcc -mthumb -mcpu=cortex-m3 -O2 -c control.c
@@ -65,7 +66,9 @@ executable — or a raw binary together with `--symbols <file>` (the output of
 `nm -S`: `address [size] type name` per line) and `--base <hex>`.
 `<SOURCE>` is any number of C files or directories. `-I` and `-D` work as they
 do for a compiler. `-v` lists the source lines and binary functions that no
-proof covers. `cverif --help` shows the remaining options.
+proof covers. For linked or raw code built with `-frwpi`, give the data base address the
+firmware loads into r9 with `--static-base <hex>` (relocatable objects need
+nothing). `cverif --help` shows the remaining options.
 
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
@@ -168,10 +171,17 @@ cargo test --release
 ```
 
 The crate has no dependencies. The end-to-end tests compile the corpus in
-`tests/corpus` with `arm-none-eabi-gcc` at `-O0`, `-O1`, `-O2`, `-O3`, `-Os`
-and `-Og` for Cortex-M3 (and again for Cortex-M0 and M4), require every
-function to be proved at every level, and require deliberately altered builds
-to be rejected. They skip themselves when the cross compiler is not installed.
+`tests/corpus` at every optimisation level, require every function to be
+proved, and require deliberately altered builds to be rejected. They cover:
+
+- GCC for Cortex-M3, M0 and M4 at `-O0 -O1 -O2 -O3 -Os -Og`;
+- clang and GCC with a size-optimised Cortex-M0+ firmware command line
+  (`-mcpu=cortex-m0plus -fropi -fno-jump-tables -mno-unaligned-access ...`),
+  clang for `-mcpu=cortex-m3 -frwpi` and
+  `-mcpu=cortex-m35p+nodsp -msoft-float -frwpi`, and GCC for
+  `cortex-m35p+nodsp`, each at `-Oz -Os -O0 -O1 -O2 -O3`.
+
+Tests skip themselves when the compiler they need is not installed.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
 independent reference evaluator.
 
