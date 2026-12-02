@@ -1093,7 +1093,7 @@ struct Facts {
     ret1_diff: bool,
     /// Argument words that differ at a call: callee -> mask of words it must not read, and
     /// the first such difference.
-    needs: BTreeMap<String, (u8, String)>,
+    needs: BTreeMap<String, (u8, BTreeMap<u8, String>)>,
     /// Argument words some call leaves holding garbage: the callee does not read them.
     dead: BTreeSet<(String, u8)>,
     /// A frame slot a callee can reach holds different values.
@@ -1625,15 +1625,14 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
         }
         let word = if i < 4 { format!("r{i}") } else { format!("sp[{}]", 4 * (i - 4)) };
         let known = facts.needs.get(name).is_some_and(|n| n.0 >> i & 1 != 0);
-        let why = if known {
-            None
-        } else {
-            let what = format!("{word} at the call to {name}");
-            difference(ctx, sp, ta, tb, &what)?.map(|how| format!("{what}: {how}"))
-        };
-        if let Some(why) = why {
-            let n = facts.needs.entry(name.to_string()).or_insert((0, why));
+        if known {
+            continue;
+        }
+        let what = format!("{word} at the call to {name}");
+        if let Some(how) = difference(ctx, sp, ta, tb, &what)? {
+            let n = facts.needs.entry(name.to_string()).or_default();
             n.0 |= 1 << i;
+            n.1.insert(i as u8, format!("{what}: {how}"));
         }
     }
     if let Some(from) = p.escaped {
@@ -2032,6 +2031,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     // Functions the source has that match it on both sides as far as they were explored, or
     // on which the source check said nothing: (no mismatch, some bound).
     let mut in_source: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
     if let Some((pa, pb)) = src {
         let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
@@ -2043,14 +2043,28 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             };
             let r = match (&fa.status, &fb.status) {
                 (Status::Proved, Status::Proved) => (Verdict::Equivalent, "both match the source".to_string()),
-                (Status::Proved, Status::Mismatch(why)) => (
-                    Verdict::Different(format!("the new image does not match the source: {why}")),
-                    "old matches the source".to_string(),
-                ),
-                (Status::Mismatch(why), Status::Proved) => (
-                    Verdict::Different(format!("the old image does not match the source: {why}")),
-                    "new matches the source".to_string(),
-                ),
+                // One side does not match the source.  The source side follows calls, so the
+                // difference may lie in a callee: the machine code is compared as well.
+                (Status::Proved, Status::Mismatch(why)) => {
+                    src_diff.insert(
+                        fa.name.clone(),
+                        (
+                            format!("the new image does not match the source: {why}"),
+                            "old matches the source",
+                        ),
+                    );
+                    continue;
+                }
+                (Status::Mismatch(why), Status::Proved) => {
+                    src_diff.insert(
+                        fa.name.clone(),
+                        (
+                            format!("the old image does not match the source: {why}"),
+                            "new matches the source",
+                        ),
+                    );
+                    continue;
+                }
                 (x, y) => {
                     let mismatch = matches!(x, Status::Mismatch(_)) || matches!(y, Status::Mismatch(_));
                     let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
@@ -2180,10 +2194,21 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let (mut uses, mut read) = solve(&raw);
     // Argument words some call site shows the callee does not read.
     let dead_of = |raw: &[Raw], callee: &str| -> u8 {
-        raw.iter()
+        let m = raw
+            .iter()
             .flat_map(|r| r.facts.dead.iter())
             .filter(|d| d.0 == callee)
-            .fold(0u8, |m, d| m | 1 << d.1)
+            .fold(0u8, |m, d| m | 1 << d.1);
+        // Arguments fill r0-r3 before the stack, and only r1 or r3 can be skipped (to align
+        // a 64-bit argument): a callee that does not read r0 reads nothing, one that does
+        // not read r2 reads no stack word.
+        if m & 1 != 0 {
+            0xff
+        } else if m & 4 != 0 {
+            m | 0xf8
+        } else {
+            m
+        }
     };
     // Words of a call to `callee` that differ and that it may read.
     let live = |raw: &[Raw], uses: &[u8], callee: &str, mask: u8| -> u8 {
@@ -2242,11 +2267,12 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let f = &r.facts;
             let mut hard: Option<String> = None;
             let mut weak: Vec<String> = Vec::new();
-            for (callee, (mask, why)) in &f.needs {
+            for (callee, (mask, whys)) in &f.needs {
                 let mask = live(&raw, &uses, callee, *mask);
                 if mask == 0 {
                     continue;
                 }
+                let why = &whys[&(mask.trailing_zeros() as u8)];
                 let words: Vec<String> = (0..ARG_WORDS)
                     .filter(|w| mask >> w & 1 != 0)
                     .map(|w| if w < 4 { format!("r{w}") } else { format!("sp[{}]", 4 * (w - 4)) })
@@ -2336,6 +2362,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 },
             )
         }))
+        .chain(src_diff.keys().map(|n| (n.clone(), "DIFFERENT")))
         .collect();
     for (i, d) in diffs.iter_mut().enumerate() {
         let f = &raw[i].facts;
@@ -2360,6 +2387,19 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 Some("MAY-DIFFER") if r0_only.contains(callee) && !forwarded.contains(callee.as_str()) => {}
                 Some(s) => d.modulo.push((callee.clone(), s.to_string())),
             }
+        }
+    }
+    for d in diffs.iter_mut() {
+        let Some((why, how)) = src_diff.get(&d.name) else {
+            continue;
+        };
+        if d.verdict == Verdict::Equivalent && d.modulo.iter().any(|m| m.1 == "DIFFERENT") {
+            d.via_source = Some("differs from the source only through what it calls".into());
+        } else {
+            d.verdict = Verdict::Different(why.clone());
+            d.via_source = Some(how.to_string());
+            d.modulo.clear();
+            d.conditions.clear();
         }
     }
     for (n, (v, how)) in by_source {
