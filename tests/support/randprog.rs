@@ -988,7 +988,14 @@ impl Gen {
                     konst,
                 });
             } else if r == 6 && self.on("volatile") {
-                let (spell, t) = self.int_spelling();
+                // At most 32 bits: a wider volatile access is not one access on this target, and
+                // cverif does not model how it is split (README, "Current limits").
+                let (spell, t) = loop {
+                    let s = self.int_spelling();
+                    if s.1.bits <= 32 {
+                        break s;
+                    }
+                };
                 writeln!(self.top, "{stat}volatile {spell} {name};").unwrap();
                 self.vol_globals.push((name, t));
             } else if r == 8 && self.rng.chance(40) {

@@ -559,23 +559,32 @@ fn generator_is_deterministic_and_clean() {
 
 /// Reduced programs of the bugs random testing found (`tests/corpus/randprog`), under every
 /// build: every function proved, except those listed, which may be inconclusive (a static
-/// function the compiler specialised to its callers is verified through them).
+/// function the compiler specialised to its callers is verified through them; `*`: any
+/// function may also stop at a limit) or unsupported because an object could not be located
+/// (one the compiler stored in its own representation).
 #[test]
 fn corpus_regressions() {
-    let cases: &[(&str, &[&str])] = &[
-        ("static_specialised.c", &["safe_add", "side_effect"]),
-        ("extern_objects.c", &[]),
-        ("ghost_static.c", &[]),
-        ("q31_dsp.c", &[]),
-        ("sealed_static.c", &[]),
-        ("aligned_frame.c", &[]),
-        ("object_bounds.c", &[]),
-        ("folded_table.c", &[]),
-        ("int_long_alias.c", &[]),
+    type Case = (&'static str, &'static [&'static str], &'static [&'static str]);
+    let cases: &[Case] = &[
+        ("static_specialised.c", &["safe_add", "side_effect"], &[]),
+        ("extern_objects.c", &[], &[]),
+        ("ghost_static.c", &[], &[]),
+        ("q31_dsp.c", &[], &[]),
+        ("sealed_static.c", &[], &[]),
+        ("aligned_frame.c", &[], &[]),
+        ("object_bounds.c", &[], &[]),
+        ("folded_table.c", &[], &[]),
+        ("int_long_alias.c", &[], &[]),
+        ("declared_type.c", &[], &[]),
+        ("folded_const.c", &[], &[]),
+        ("shrunk_static.c", &[], &["set_mode", "get_mode"]),
+        ("ghost_pointer.c", &[], &["f1"]),
+        ("static_garbage_result.c", &["*"], &[]),
+        ("rem_index.c", &["*"], &[]),
     ];
     let dir = tmpdir("randprog-corpus");
     let mut bad = Vec::new();
-    for (file, inconclusive) in cases {
+    for (file, inconclusive, unlocated) in cases {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/randprog")
             .join(file);
@@ -591,7 +600,13 @@ fn corpus_regressions() {
                     for f in &r.funcs {
                         let ok = match &f.status {
                             Status::Proved => true,
-                            Status::Inconclusive(_) => inconclusive.contains(&f.name.as_str()),
+                            Status::Inconclusive(_) => {
+                                inconclusive.contains(&f.name.as_str()) || inconclusive.contains(&"*")
+                            }
+                            Status::Bounded(_) => inconclusive.contains(&"*"),
+                            Status::Unsupported(d) => {
+                                unlocated.contains(&f.name.as_str()) && d.contains("could not be located")
+                            }
                             _ => false,
                         };
                         if !ok {

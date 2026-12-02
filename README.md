@@ -1316,6 +1316,8 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   its own.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see above).
+- Volatile objects wider than 32 bits (an access to one is not a single access
+  on this target).
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a
@@ -1367,8 +1369,11 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   external calls.
 - An object with internal linkage that the compiler removed after working out
   its contents across functions (a static written only in dead code, or only
-  with the value it already holds) cannot be located in the binary: functions
-  whose results depend on it are `UNSUPPORTED`.
+  with the value it already holds), or stored in a representation of its own
+  (LLVM keeps a static that only ever holds its initial value or one other
+  constant as a one-byte flag; its symbol is smaller than the object), cannot be
+  located in the binary: functions whose results depend on it, or that store to
+  it, are `UNSUPPORTED`.
 - Whole firmware: link-time optimisation removes most of what identifies a
   function (file symbols, names, boundaries), so little beyond exported entry
   points is proved for LTO builds. Function-local statics of the same name in
