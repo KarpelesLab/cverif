@@ -1171,17 +1171,20 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                 }
             } else if hw1 == 0xf3ef && hw2 & 0xf000 == 0x8000 {
                 let rd = ((hw2 >> 8) & 15) as Reg;
-                (rd != 13 && rd != 15).then_some(Op::Sys(SysOp::Mrs {
+                // (special registers this model has no name for are not decoded)
+                (rd != 13 && rd != 15 && sysm_name((hw2 & 0xff) as u8).is_some()).then_some(Op::Sys(SysOp::Mrs {
                     rd,
                     sysm: (hw2 & 0xff) as u8,
                 }))
             } else if hw1 & 0xfff0 == 0xf380 && hw2 & 0xf300 == 0x8000 {
                 // MSR: the mask field (bits 11:10) selects APSR bits and is `10` for the others.
                 let rn = (hw1 & 15) as Reg;
-                (rn != 13 && rn != 15 && hw2 & 0x0c00 == 0x0800).then_some(Op::Sys(SysOp::Msr {
-                    rn,
-                    sysm: (hw2 & 0xff) as u8,
-                }))
+                (rn != 13 && rn != 15 && hw2 & 0x0c00 == 0x0800 && sysm_name((hw2 & 0xff) as u8).is_some()).then_some(
+                    Op::Sys(SysOp::Msr {
+                        rn,
+                        sysm: (hw2 & 0xff) as u8,
+                    }),
+                )
             } else {
                 None // other hints, CLREX
             }
@@ -1782,13 +1785,16 @@ impl fmt::Display for Op {
             Op::Udf => f.write_str("udf"),
             Op::Sys(op) => match op {
                 SysOp::Mrs { rd, sysm } => match sysm_name(sysm) {
-                    Some(n) => write!(f, "mrs {}, {n}", R(rd)),
+                    Some(n) => write!(f, "mrs {}, {}", R(rd), n.to_uppercase()),
                     None => write!(f, "mrs {}, sysm{sysm}", R(rd)),
                 },
                 SysOp::Msr { rn, sysm } => match sysm_name(sysm) {
-                    Some(n) => write!(f, "msr {n}, {}", R(rn)),
+                    Some(n) => write!(f, "msr {}, {}", n.to_uppercase(), R(rn)),
                     None => write!(f, "msr sysm{sysm}, {}", R(rn)),
                 },
+                SysOp::Dsb | SysOp::Dmb | SysOp::Isb => {
+                    write!(f, "{} sy", op.event_name().unwrap_or_default())
+                }
                 other => f.write_str(&other.event_name().unwrap_or_default()),
             },
             Op::Unsupported(raw) => write!(f, ".unsupported {raw:#x}"),
