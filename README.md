@@ -1,5 +1,10 @@
 # cverif
 
+[![CI](https://github.com/KarpelesLab/cverif/actions/workflows/ci.yml/badge.svg)](https://github.com/KarpelesLab/cverif/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/cverif.svg)](https://crates.io/crates/cverif)
+[![docs.rs](https://img.shields.io/docsrs/cverif)](https://docs.rs/cverif)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 cverif checks the work of a C compiler. Given a C source tree and a compiled
 binary, it **proves** that the machine code computes exactly what the source
 says — for every input, not for a sample of inputs — and reports how much of
