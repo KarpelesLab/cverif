@@ -107,6 +107,11 @@ pub struct Func {
     pub locals: Vec<Local>,
     pub body: Option<Body>,
     pub loc: Loc,
+    /// The body uses something the front end cannot model ("line N: reason"); the function
+    /// has an empty stand-in body and must be reported as unsupported, as must its callers.
+    pub unsupported: Option<String>,
+    /// Number of fixed parameters is `nparams`; this one also takes variable arguments.
+    pub variadic_def: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +189,10 @@ pub enum EK {
     Prev,
     /// Callee is a pointer-to-function rvalue.
     Call(Box<Expr>, Vec<Expr>),
+    /// `va_start(ap, last)`: the operand is the `va_list` lvalue.
+    VaStart(Box<Expr>),
+    /// `va_arg(ap, type)`: the operand is the `va_list` lvalue, the expression type is `type`.
+    VaArg(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +290,9 @@ pub struct Program {
     pub ncov: u32,
     /// Coverage point -> (function index, location).
     pub cov_info: Vec<(u32, Loc)>,
+    /// Enumerated types are at least as wide as `int` (`-fno-short-enums`, the AAPCS variant
+    /// clang uses) instead of the smallest type that fits (`-fshort-enums`, GCC's bare-metal default).
+    pub int_enums: bool,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// `restrict`-qualified pointer parameters of function definitions: (function, parameter).

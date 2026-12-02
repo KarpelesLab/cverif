@@ -16,6 +16,8 @@ pub struct CEnv<'a> {
     pub str_addr: Vec<Option<u32>>,
     /// Read-only data as the *source* defines it: (address, bytes).
     pub rom: Vec<(u32, Vec<u8>)>,
+    /// The address ranges `rom` covers, merged: [start, end).
+    pub rom_ranges: Vec<(u32, u32)>,
     pub addr_to_func: HashMap<u32, u32>,
     /// Functions without a body, by the (odd) address the binary uses for them.
     pub ext_funcs: HashMap<u32, u32>,
@@ -335,6 +337,8 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
             | EK::Cast(a)
             | EK::Neg(a)
             | EK::BitNot(a)
+            | EK::VaStart(a)
+            | EK::VaArg(a)
             | EK::LogNot(a) => rv(a, out),
             EK::Bin(_, a, b)
             | EK::PtrAdd(a, b, _)
@@ -503,6 +507,7 @@ impl<'a> CEnv<'a> {
             func_addr,
             str_addr,
             rom: Vec::new(),
+            rom_ranges: Vec::new(),
             addr_to_func,
             ext_funcs,
             targets,
@@ -528,6 +533,20 @@ impl<'a> CEnv<'a> {
             let Some(addr) = env.global_addr[i] else { continue };
             if let Some(bytes) = env.init_bytes(i as u32) {
                 env.rom.push((addr, bytes));
+            }
+        }
+        let mut ranges: Vec<(u32, u32)> = env
+            .rom
+            .iter()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(a, b)| (*a, a + b.len() as u32))
+            .collect();
+        ranges.sort_unstable();
+        for (lo, hi) in ranges {
+            match env.rom_ranges.last_mut() {
+                // Alignment gaps between constants are not objects either: merge across small gaps.
+                Some(last) if lo <= last.1 + 8 => last.1 = last.1.max(hi),
+                _ => env.rom_ranges.push((lo, hi)),
             }
         }
         env
@@ -635,8 +654,62 @@ pub fn c_str(s: &[u8]) -> Option<&[u8]> {
     s.iter().position(|&b| b == 0).map(|n| &s[..n])
 }
 
+/// Leading zeros of a 64-bit value as a 32-bit count.
+fn clz64(ctx: &mut Ctx, v: T) -> T {
+    let hi = ctx.tm.extract(v, 32, 32);
+    let lo = ctx.tm.extract(v, 0, 32);
+    let hz = ctx.tm.nonzero(hi);
+    let a = ctx.tm.clz(hi);
+    let b = ctx.tm.clz(lo);
+    let b = ctx.tm.add_const(b, 32);
+    ctx.tm.ite(hz, a, b)
+}
+
+/// Trailing zeros (of a non-zero 32- or 64-bit value) as a 32-bit count: the lowest set bit
+/// `v & -v` has `width - 1 - ctz` leading zeros.
+fn ctz(ctx: &mut Ctx, v: T) -> T {
+    let w = ctx.tm.width(v);
+    let n = ctx.tm.neg(v);
+    let low = ctx.tm.and(v, n);
+    let lz = if w == 64 { clz64(ctx, low) } else { ctx.tm.clz(low) };
+    let k = ctx.tm.konst(32, w as u64 - 1);
+    ctx.tm.sub(k, lz)
+}
+
+/// Number of set bits as a 32-bit count.
+fn popcount(ctx: &mut Ctx, v: T) -> T {
+    let w = ctx.tm.width(v);
+    let mut terms = Vec::with_capacity(w as usize);
+    for i in 0..w {
+        let b = ctx.tm.extract(v, i, 1);
+        terms.push((ctx.tm.zext(b, 32), 1u64));
+    }
+    ctx.tm.mk_sum(32, terms, 0)
+}
+
 /// Assigning an object to one that partly overlaps it is undefined (C11 6.5.16.1p3), as is
 /// memcpy between overlapping objects: record that the two are identical or disjoint.
+/// Whether an object of type `outer` may hold an object of type `inner`: the same type, an
+/// array or structure with such a member, or a large enough character array or a union,
+/// which are routinely reused as storage for anything.
+fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
+    let outer = p.unqual(outer);
+    if outer == inner {
+        return true;
+    }
+    match p.ty(outer) {
+        Type::Array(el, _) if matches!(p.ty(p.unqual(*el)), Type::Int { size: 1, .. }) => {
+            p.size_of(outer).is_none_or(|n| n >= p.size_of(inner).unwrap_or(0))
+        }
+        Type::Array(el, _) => may_contain(p, *el, inner),
+        Type::Record(r) => {
+            let r = &p.records[*r as usize];
+            r.is_union || r.fields.iter().any(|f| may_contain(p, f.ty, inner))
+        }
+        _ => false,
+    }
+}
+
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if dst == src || size == 0 {
         return;
@@ -680,6 +753,23 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
 struct Frame {
     func: u32,
     locals: Vec<T>,
+    /// Base of the variable-argument area of a variadic function.
+    va: Option<T>,
+}
+
+/// Position, in the AAPCS argument word sequence (r0-r3 are words 0-3, the stack follows), of
+/// the first variable argument of a function whose named parameters have the given shapes.
+pub fn va_start_word(shapes: &[(u32, bool)], first_reg: u8) -> u32 {
+    let mut next = first_reg as u32;
+    for locs in crate::sym::arg_words(shapes, first_reg) {
+        for l in locs {
+            next = next.max(match l {
+                crate::sym::WordLoc::Reg(n) => n as u32 + 1,
+                crate::sym::WordLoc::Stack(off) => 4 + off / 4 + 1,
+            });
+        }
+    }
+    next
 }
 
 /// One access to world memory through a typed lvalue (or an untyped copy), for the aliasing
@@ -804,6 +894,10 @@ pub struct CExec<'a> {
     prev: Vec<T>,
     activations: u32,
     strs_ready: HashSet<u32>,
+    /// Live variable-argument areas: base -> (position of the first word, number of words).
+    va_areas: HashMap<T, (u32, u32)>,
+    /// Constants without storage in the binary whose private copy has been initialised.
+    consts_ready: HashSet<u32>,
     /// Private objects holding string literals that were not located in the image: base -> string index.
     pub str_bases: HashMap<T, u32>,
     /// Live local objects: base -> (size, name).
@@ -815,6 +909,10 @@ pub struct CExec<'a> {
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
+    /// Structure objects accessed through pointers on this path: (address, type).
+    claims: Vec<(T, TypeId)>,
+    /// Global variables accessed by name on this path.
+    touched: Vec<u32>,
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
@@ -865,12 +963,16 @@ impl<'a> CExec<'a> {
             prev: Vec::new(),
             activations: 0,
             strs_ready: HashSet::new(),
+            va_areas: HashMap::new(),
+            consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             escaped: Vec::new(),
             indirect: Vec::new(),
             volatile: Vec::new(),
             temps: 0,
+            claims: Vec::new(),
+            touched: Vec::new(),
             deref_roots: Vec::new(),
             accesses: Vec::new(),
             pending_masks: Vec::new(),
@@ -882,6 +984,31 @@ impl<'a> CExec<'a> {
 
     fn prog(&self) -> &'a Program {
         self.env.prog
+    }
+
+    /// A structure of type `ty` at `a` (implied by a member access through a pointer) does not
+    /// overlap a declared object that cannot contain one: a variable's effective type is its
+    /// declared type (C11 6.5p6), and compilers rely on it.
+    fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
+        let p = self.prog();
+        let gty = p.globals[g as usize].ty;
+        let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
+            return;
+        };
+        if gsize == 0 || size == 0 || (gsize >= size && may_contain(p, gty, p.unqual(ty))) {
+            return;
+        }
+        let d1 = ctx.tm.sub(a, base);
+        let n1 = ctx.tm.konst(32, gsize as u64);
+        let in1 = ctx.tm.ult(d1, n1);
+        let d2 = ctx.tm.sub(base, a);
+        let n2 = ctx.tm.konst(32, size as u64);
+        let in2 = ctx.tm.ult(d2, n2);
+        let any = ctx.tm.or(in1, in2);
+        let ok = ctx.tm.not(any);
+        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            ctx.ub.push(ok);
+        }
     }
 
     fn unsupported<V>(&self, what: &str, e: &Expr) -> R<V> {
@@ -1074,9 +1201,38 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.not_const_object(ctx, addr, size);
         self.whole_object_access(ctx, addr, size)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
         Ok(())
+    }
+
+    /// Modifying an object defined `const`, or a string literal, is undefined (C11 6.7.3p6,
+    /// 6.4.5p7): record that a store through a pointer does not land in one.  Compilers rely
+    /// on it when they keep or reorder loads from constant tables across stores.
+    fn not_const_object(&mut self, ctx: &mut Ctx, addr: T, size: u32) {
+        if ctx.region(addr).is_some() || size == 0 {
+            return;
+        }
+        let env = self.env;
+        if let Some(a) = ctx.tm.as_const(addr) {
+            // A constant address is either fine or wrong on every path; nothing to assume.
+            let _ = a;
+            return;
+        }
+        for &(lo, hi) in &env.rom_ranges {
+            // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
+            let span = (hi - lo) as u64 + size as u64 - 1;
+            let off = ctx
+                .tm
+                .add_const(addr, (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1));
+            let k = ctx.tm.konst(32, span);
+            let inside = ctx.tm.ult(off, k);
+            let ok = ctx.tm.not(inside);
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+        }
     }
 
     /// Read memory as the C program sees it at this point.
@@ -1262,7 +1418,31 @@ impl<'a> CExec<'a> {
     fn global_addr(&mut self, ctx: &mut Ctx, g: u32) -> T {
         match self.env.global_addr[g as usize] {
             Some(a) => ctx.tm.konst(32, a as u64),
-            None => ctx.named_sym(&format!("&{}#g{g}", self.prog().globals[g as usize].name), 32),
+            None => {
+                let gl = &self.prog().globals[g as usize];
+                // A constant the compiler folded into the code has no storage in the binary:
+                // give the source its own copy with the contents the source defines.
+                if gl.is_const
+                    && gl.defined
+                    && !gl.is_volatile
+                    && let Some(bytes) = self.env.init_bytes(g)
+                {
+                    let base = ctx.private_base(&format!("&{}#g{g}", gl.name));
+                    if self.consts_ready.insert(g) {
+                        let mut off = 0usize;
+                        while off < bytes.len() {
+                            let n = (bytes.len() - off).min(4);
+                            let v = bytes[off..off + n].iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+                            let a = ctx.tm.add_const(base, off as u64);
+                            let v = ctx.tm.konst(n as u8 * 8, v);
+                            ctx.mem_write(&mut self.mem, a, n as u8, v);
+                            off += n;
+                        }
+                    }
+                    return base;
+                }
+                ctx.named_sym(&format!("&{}#g{g}", gl.name), 32)
+            }
         }
     }
 
@@ -1299,6 +1479,13 @@ impl<'a> CExec<'a> {
             }
             EK::Global(g) => {
                 let base = self.global_addr(ctx, *g);
+                if !self.touched.contains(g) && self.touched.len() < 32 && ctx.region(base).is_none() {
+                    self.touched.push(*g);
+                    for i in 0..self.claims.len() {
+                        let (a, ty) = self.claims[i];
+                        self.not_inside_global(ctx, a, ty, *g, base);
+                    }
+                }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
             }
             EK::Str(s) => {
@@ -1307,11 +1494,58 @@ impl<'a> CExec<'a> {
             }
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
             EK::Deref(ptr) => {
-                let r = self.pointer(ctx, ptr)?;
-                if ctx.tm.as_const(r.0).is_none() && ctx.region(r.0).is_none() {
-                    self.deref_roots.push(r.0);
+                let (a, bounds) = self.pointer(ctx, ptr)?;
+                // Accessing an object through a pointer that is not suitably aligned for its
+                // type is undefined (C11 6.3.2.3p7); compilers rely on it.
+                let align = p.align_of(e.ty);
+                if align > 1 && align.is_power_of_two() {
+                    let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
+                    let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
+                    let ok = ctx.tm.eq(low, zero);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
                 }
-                Ok(r)
+                // Two objects of the same structure type are the same object or do not overlap:
+                // a member access through `p->m` implies such an object at `p`.
+                if let Type::Record(_) = p.ty(e.ty)
+                    && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
+                    && !self.claims.contains(&(a, e.ty))
+                {
+                    for &(other, ty) in &self.claims {
+                        if ty == e.ty {
+                            no_partial_overlap(ctx, a, other, size);
+                        } else if let Some(osize) = p.size_of(ty)
+                            && !may_contain(p, ty, p.unqual(e.ty))
+                            && !may_contain(p, e.ty, p.unqual(ty))
+                        {
+                            // Structures of unrelated types are distinct objects.
+                            let d1 = ctx.tm.sub(a, other);
+                            let n1 = ctx.tm.konst(32, osize as u64);
+                            let in1 = ctx.tm.ult(d1, n1);
+                            let d2 = ctx.tm.sub(other, a);
+                            let n2 = ctx.tm.konst(32, size as u64);
+                            let in2 = ctx.tm.ult(d2, n2);
+                            let any = ctx.tm.or(in1, in2);
+                            let ok = ctx.tm.not(any);
+                            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                                ctx.ub.push(ok);
+                            }
+                        }
+                    }
+                    if self.claims.len() < 64 {
+                        self.claims.push((a, e.ty));
+                        for i in 0..self.touched.len() {
+                            let g = self.touched[i];
+                            let base = self.global_addr(ctx, g);
+                            self.not_inside_global(ctx, a, e.ty, g, base);
+                        }
+                    }
+                }
+                if ctx.tm.as_const(a).is_none() && ctx.region(a).is_none() {
+                    self.deref_roots.push(a);
+                }
+                Ok((a, bounds))
             }
             EK::Member(b, off) => {
                 let (a, bounds) = self.lvalue(ctx, b)?;
@@ -1506,7 +1740,18 @@ impl<'a> CExec<'a> {
                 for _ in 0..5 {
                     inv = inv.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inv)));
                 }
-                Ok(ctx.tm.scale(q, inv as u64))
+                let r = ctx.tm.scale(q, inv as u64);
+                // Exact means the quotient is small enough that `r * es` does not wrap.
+                let k = (i32::MAX as u32 / es) as u64;
+                let hi = ctx.tm.konst(32, k);
+                let lo = ctx.tm.konst(32, (k as u32).wrapping_neg() as u64);
+                let a = ctx.tm.sle(r, hi);
+                let b = ctx.tm.sle(lo, r);
+                let ok = ctx.tm.and(a, b);
+                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
+                Ok(r)
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
@@ -1594,6 +1839,47 @@ impl<'a> CExec<'a> {
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
             EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::VaStart(ap) => {
+                let (a, _) = self.lvalue(ctx, ap)?;
+                let Some(base) = self.frames.last().and_then(|f| f.va) else {
+                    return self.unsupported("va_start outside a variadic function", e);
+                };
+                ctx.mem_write(&mut self.mem, a, 4, base);
+                Ok(ctx.tm.konst(32, 0))
+            }
+            EK::VaArg(ap) => {
+                let (a, _) = self.lvalue(ctx, ap)?;
+                let cur = self.read(ctx, a, 4);
+                let size = p.size_of(e.ty).unwrap_or(4);
+                let wide = size == 8;
+                let slot = if wide { 8 } else { 4 };
+                let area = ctx.region(cur).and_then(|b| self.va_areas.get(&b).map(|&v| (b, v)));
+                let at = if let Some((base, (start, words))) = area {
+                    let (ts, c) = ctx.tm.linear(cur);
+                    if ts.len() != 1 {
+                        return self.unsupported("va_list position is not a constant", e);
+                    }
+                    let mut off = c as u32;
+                    if wide && !(start + off / 4).is_multiple_of(2) {
+                        off += 4;
+                    }
+                    if off + slot > 4 * words {
+                        return Err(Stop::Truncated("variable arguments beyond the modelled area".into()));
+                    }
+                    ctx.tm.add_const(base, off as u64)
+                } else if wide {
+                    // A va_list from the caller: 64-bit arguments sit at 8-byte boundaries.
+                    let up = ctx.tm.add_const(cur, 7);
+                    let mask = ctx.tm.konst(32, 0xffff_fff8);
+                    ctx.tm.and(up, mask)
+                } else {
+                    cur
+                };
+                let raw = self.read(ctx, at, slot as u8);
+                let next = ctx.tm.add_const(at, slot as u64);
+                ctx.mem_write(&mut self.mem, a, 4, next);
+                Ok(ctx.tm.trunc(raw, p.bits(e.ty)))
+            }
         }
     }
 
@@ -1797,8 +2083,9 @@ impl<'a> CExec<'a> {
             "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let n = ctx.tm.width(v) / 8;
-                let mut acc = ctx.tm.extract(v, (n - 1) * 8, 8);
-                for i in (0..n - 1).rev() {
+                // The lowest byte becomes the highest.
+                let mut acc = ctx.tm.extract(v, 0, 8);
+                for i in 1..n {
                     let b = ctx.tm.extract(v, i * 8, 8);
                     acc = ctx.tm.concat(acc, b);
                 }
@@ -1845,18 +2132,50 @@ impl<'a> CExec<'a> {
                     return Ok(compare_result(ctx, a, b));
                 }
             }
-            "__builtin_clz" if vals.len() == 1 => {
+            "__builtin_clz" | "__builtin_clzl" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let nz = ctx.tm.nonzero(v);
                 ctx.assume(nz)?;
                 return Ok(ctx.tm.clz(v));
+            }
+            "__builtin_clzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                return Ok(clz64(ctx, v));
+            }
+            "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                return Ok(ctz(ctx, v));
+            }
+            "__builtin_ffs" | "__builtin_ffsl" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                let t = ctz(ctx, v);
+                let t1 = ctx.tm.add_const(t, 1);
+                let zero = ctx.tm.konst(32, 0);
+                return Ok(ctx.tm.ite(nz, t1, zero));
+            }
+            "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
+                return Ok(popcount(ctx, vals[0].0));
+            }
+            "__builtin_parity" | "__builtin_parityl" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let mut acc = ctx.tm.extract(v, 0, 1);
+                for i in 1..ctx.tm.width(v) {
+                    let b = ctx.tm.extract(v, i, 1);
+                    acc = ctx.tm.xor(acc, b);
+                }
+                return Ok(ctx.tm.zext(acc, 32));
             }
             "__builtin_fabsf" | "__builtin_fabs" | "__builtin_fabsl" | "fabsf" | "fabs" | "fabsl"
                 if vals.len() == 1 && p.is_float(ret_ty) && ctx.tm.width(vals[0].0) == p.bits(ret_ty) =>
             {
                 return Ok(crate::fp::fabs(&mut ctx.tm, vals[0].0));
             }
-            "__builtin_abs" | "abs" if vals.len() == 1 => {
+            "__builtin_abs" | "__builtin_labs" | "abs" | "labs" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(32, 1 << 31);
                 let ok = ctx.tm.ne(v, min);
@@ -2150,6 +2469,13 @@ impl<'a> CExec<'a> {
         let Some(body) = &f.body else {
             return Err(Stop::Unsupported(format!("function {} has no body", f.name)));
         };
+        if let Some(why) = &f.unsupported {
+            return Err(Stop::Unsupported(if self.frames.is_empty() {
+                why.clone()
+            } else {
+                format!("calls {}: {why}", f.name)
+            }));
+        }
         if self.frames.len() >= ctx.limits.max_call_depth {
             return Err(Stop::Truncated("call depth limit".into()));
         }
@@ -2179,6 +2505,40 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
+        let mut va = None;
+        if f.variadic_def {
+            // Variable arguments follow the named ones in the AAPCS argument sequence: the
+            // rest of r0-r3, then the stack.  The source sees them as one array of words
+            // (what the binary builds by pushing the remaining registers below the stack
+            // arguments).  `start` is the position of its first word in that sequence.
+            let shapes: Vec<(u32, bool)> = f.locals[..f.nparams]
+                .iter()
+                .map(|l| (p.size_of(l.ty).unwrap_or(4), p.align_of(l.ty) == 8))
+                .collect();
+            let first = (matches!(p.ty(f.ty.ret), Type::Record(_)) && p.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
+            let start = va_start_word(&shapes, first);
+            let mut words = Vec::new();
+            for &v in args.iter().skip(f.nparams) {
+                if self.frames.is_empty() || ctx.tm.width(v) <= 32 {
+                    words.push(ctx.tm.resize(v, 32, false));
+                } else {
+                    if !(start as usize + words.len()).is_multiple_of(2) {
+                        words.push(ctx.tm.konst(32, 0));
+                    }
+                    words.push(ctx.tm.extract(v, 0, 32));
+                    words.push(ctx.tm.extract(v, 32, 32));
+                }
+            }
+            let name = format!("&{}.<va>@{act}", f.name);
+            let base = ctx.private_base(&name);
+            self.objs.insert(base, (4 * words.len() as u32, name));
+            for (i, &w) in words.iter().enumerate() {
+                let a = ctx.tm.add_const(base, 4 * i as u64);
+                ctx.mem_write(&mut self.mem, a, 4, w);
+            }
+            self.va_areas.insert(base, (start, words.len() as u32));
+            va = Some(base);
+        }
         let live_restricts = self.restricts.len();
         for (i, &v) in args.iter().enumerate().take(f.nparams) {
             // Only a pointer whose value is an input symbol can be recognised in addresses derived from it.
@@ -2186,9 +2546,14 @@ impl<'a> CExec<'a> {
                 self.restricts.push((v, self.access_seq + 1));
             }
         }
-        self.frames.push(Frame { func: fid, locals });
+        self.frames.push(Frame { func: fid, locals, va });
         let r = self.run_body(ctx, body, f.ty.ret);
         self.restricts.truncate(live_restricts);
+        if let Some(base) = va {
+            self.mem.private.remove(&base);
+            self.objs.remove(&base);
+            self.va_areas.remove(&base);
+        }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
         for l in frame.locals {

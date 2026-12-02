@@ -28,6 +28,8 @@ pub enum Tok {
     /// Preprocessing number, converted by the parser.
     Num(Rc<str>),
     Str(Rc<[u8]>),
+    /// Wide string literal: little-endian code units of the given size, no terminator.
+    WStr(Rc<[u8]>, u8),
     Char(u32),
     Punct(&'static str),
     Eof,
@@ -79,6 +81,7 @@ impl Token {
                 s.push('"');
                 s
             }
+            Tok::WStr(..) => "L\"...\"".into(),
             Tok::Char(c) => format!("{c}"),
             Tok::Punct(p) => p.to_string(),
             Tok::Eof => String::new(),
@@ -90,6 +93,15 @@ const PUNCTS: &[&str] = &[
     "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=",
     "-=", "&=", "^=", "|=", "##", "[", "]", "(", ")", "{", "}", ".", "&", "*", "+", "-", "~", "!", "/", "%", "<", ">",
     "^", "|", "?", ":", ";", "=", ",", "#",
+];
+
+const DIGRAPHS: &[(&str, &str)] = &[
+    ("%:%:", "##"),
+    ("<:", "["),
+    (":>", "]"),
+    ("<%", "{"),
+    ("%>", "}"),
+    ("%:", "#"),
 ];
 
 fn read_escape(b: &[u8], i: &mut usize) -> u32 {
@@ -210,10 +222,16 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             while b[i] != b'"' && b[i] != b'\'' {
                 i += 1;
             }
+            // Code-unit size of a prefixed literal (u8 strings are plain byte strings).
+            let unit: u8 = match c {
+                b'L' | b'U' => 4,
+                b'u' if b[start + 1] != b'8' => 2,
+                _ => 1,
+            };
             let q = b[i];
             i += 1;
             let mut bytes = Vec::new();
-            let mut first = None;
+            let mut chars: Vec<u32> = Vec::new();
             loop {
                 if i >= b.len() || b[i] == b'\n' {
                     return err(loc, "unterminated literal");
@@ -228,24 +246,41 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                         return err(loc, "unterminated literal");
                     }
                     read_escape(b, &mut i)
+                } else if unit > 1 && b[i] >= 0x80 {
+                    // A wide literal holds code points, not the bytes of their UTF-8 form.
+                    let ch = src[i..].chars().next().unwrap_or('?');
+                    i += ch.len_utf8();
+                    ch as u32
                 } else {
                     i += 1;
                     b[i - 1] as u32
                 };
-                first.get_or_insert(v);
+                chars.push(v);
                 bytes.push(v as u8);
             }
-            if q == b'"' {
+            if q == b'"' && unit == 1 {
                 Tok::Str(bytes.into())
+            } else if q == b'"' {
+                let enc: Vec<u8> = chars
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes().into_iter().take(unit as usize))
+                    .collect();
+                Tok::WStr(enc.into(), unit)
+            } else if unit > 1 {
+                Tok::Char(chars.first().copied().unwrap_or(0))
             } else {
-                // Multi-character constants are not supported; plain char is unsigned on ARM.
-                Tok::Char(first.unwrap_or(0) & 0xff)
+                // Plain char is unsigned on ARM; a multi-character constant packs its
+                // characters big-end first, as GCC and Clang do.
+                Tok::Char(chars.iter().fold(0u32, |v, c| v << 8 | (c & 0xff)))
             }
         } else if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
             Tok::Ident(src[start..i].into())
+        } else if let Some((d, p)) = DIGRAPHS.iter().find(|(d, _)| src[i..].starts_with(*d)) {
+            i += d.len();
+            Tok::Punct(p)
         } else if let Some(p) = PUNCTS.iter().find(|p| src[i..].starts_with(**p)) {
             i += p.len();
             Tok::Punct(p)
@@ -270,6 +305,8 @@ struct Macro {
     func: bool,
     params: Vec<Rc<str>>,
     variadic: bool,
+    /// GNU named variable arguments (`args...`).
+    va_name: Option<Rc<str>>,
     body: Vec<Token>,
 }
 
@@ -279,6 +316,7 @@ pub struct Preprocessor {
     include_dirs: Vec<PathBuf>,
     once: Vec<PathBuf>,
     depth: u32,
+    counter: u32,
 }
 
 struct Cond {
@@ -310,7 +348,8 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ),
     (
         "stddef.h",
-        "typedef unsigned int size_t; typedef int ptrdiff_t; typedef unsigned int wchar_t;\n#define NULL ((void*)0)\n\
+        "typedef unsigned int size_t; typedef int ptrdiff_t; typedef unsigned int wchar_t;\n\
+         typedef struct { long long __max_align_ll; long double __max_align_ld; } max_align_t;\n#define NULL ((void*)0)\n\
          #define offsetof(t, m) __builtin_offsetof(t, m)\n",
     ),
     ("stdbool.h", "#define bool _Bool\n#define true 1\n#define false 0\n"),
@@ -363,6 +402,18 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
         "void __assert_fail(const char *, const char *, int);\n#define assert(x) ((x) ? (void)0 : __assert_fail(#x, __FILE__, __LINE__))\n",
     ),
     ("inttypes.h", "#include <stdint.h>\n"),
+    (
+        "stdarg.h",
+        "typedef __builtin_va_list va_list; typedef __builtin_va_list __gnuc_va_list;\n\
+         #define va_start(ap, last) __builtin_va_start(ap, last)\n#define va_end(ap) __builtin_va_end(ap)\n\
+         #define va_arg(ap, type) __builtin_va_arg(ap, type)\n#define va_copy(d, s) __builtin_va_copy(d, s)\n",
+    ),
+    ("stdalign.h", "#define alignas _Alignas\n#define alignof _Alignof\n"),
+    ("stdnoreturn.h", "#define noreturn _Noreturn\n"),
+    (
+        "iso646.h",
+        "#define and &&\n#define or ||\n#define not !\n#define xor ^\n#define bitand &\n#define bitor |\n#define compl ~\n#define not_eq !=\n#define and_eq &=\n#define or_eq |=\n#define xor_eq ^=\n",
+    ),
 ];
 
 const PREDEFINED: &str = "\
@@ -378,18 +429,23 @@ const PREDEFINED: &str = "\
 #define __alignof__ _Alignof\n#define __typeof__ typeof\n#define __asm__ asm\n#define __attribute __attribute__\n";
 
 impl Preprocessor {
-    pub fn new(include_dirs: Vec<PathBuf>, defines: &[(String, String)]) -> Res<Preprocessor> {
+    /// `defines` holds `-D` and `-U` options in command-line order; a `None` value undefines.
+    pub fn new(include_dirs: Vec<PathBuf>, defines: &[(String, Option<String>)]) -> Res<Preprocessor> {
         let mut pp = Preprocessor {
             files: Vec::new(),
             macros: HashMap::new(),
             include_dirs,
             once: Vec::new(),
             depth: 0,
+            counter: 0,
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
         for (k, v) in defines {
-            text.push_str(&format!("#define {k} {v}\n"));
+            match v {
+                Some(v) => text.push_str(&format!("#define {k} {v}\n")),
+                None => text.push_str(&format!("#undef {k}\n")),
+            }
         }
         let toks = tokenize(&text, 0)?;
         pp.run(toks.into(), true, None)?;
@@ -404,9 +460,14 @@ impl Preprocessor {
     }
 
     /// Preprocess a source file into a token list terminated by `Tok::Eof`.
-    pub fn preprocess_file(&mut self, path: &Path) -> Res<Vec<Token>> {
+    pub fn preprocess_file(&mut self, path: &Path, forced: &[PathBuf]) -> Res<Vec<Token>> {
+        let mut out = Vec::new();
+        for f in forced {
+            let toks = self.load(f, Loc::default())?;
+            out.extend(self.sub_run(toks, Some(f.clone()), Loc::default())?);
+        }
         let toks = self.load(path, Loc::default())?;
-        let mut out = self.run(toks.into(), true, Some(path.to_path_buf()))?;
+        out.extend(self.run(toks.into(), true, Some(path.to_path_buf()))?);
         let loc = out.last().map(|t| t.loc).unwrap_or_default();
         out.push(Token {
             tok: Tok::Eof,
@@ -432,15 +493,36 @@ impl Preprocessor {
         tokenize(src, id)
     }
 
-    fn include(&mut self, name: &str, angled: bool, cur: Option<&Path>, loc: Loc) -> Res<Vec<Token>> {
+    /// Files an `#include` of `name` may designate, in search order.  With `next`
+    /// (`#include_next`), only directories after the one holding the current file.
+    fn include_candidates(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> Vec<PathBuf> {
         let mut cands = Vec::new();
-        if !angled && let Some(dir) = cur.and_then(|c| c.parent()) {
+        let dir = cur.and_then(|c| c.parent());
+        if !angled
+            && !next
+            && let Some(dir) = dir
+        {
             cands.push(dir.join(name));
         }
-        for d in &self.include_dirs {
+        let skip = match (next, dir) {
+            (true, Some(dir)) => self.include_dirs.iter().position(|d| d == dir).map_or(0, |i| i + 1),
+            _ => 0,
+        };
+        for d in self.include_dirs.iter().skip(skip) {
             cands.push(d.join(name));
         }
-        for c in cands {
+        cands
+    }
+
+    fn has_include(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> bool {
+        self.include_candidates(name, angled, next, cur)
+            .iter()
+            .any(|c| c.is_file())
+            || BUILTIN_HEADERS.iter().any(|(n, _)| *n == name)
+    }
+
+    fn include(&mut self, name: &str, angled: bool, next: bool, cur: Option<&Path>, loc: Loc) -> Res<Vec<Token>> {
+        for c in self.include_candidates(name, angled, next, cur) {
             if c.is_file() {
                 if self.once.contains(&c) {
                     return Ok(Vec::new());
@@ -496,6 +578,23 @@ impl Preprocessor {
                     });
                     continue;
                 }
+                if &**name == "__COUNTER__" {
+                    self.counter += 1;
+                    out.push(Token {
+                        tok: Tok::Num((self.counter - 1).to_string().into()),
+                        ..t
+                    });
+                    continue;
+                }
+                if &**name == "_Pragma" && input.front().is_some_and(|n| n.is_punct("(")) {
+                    // `_Pragma("...")`: like the directive, nothing here depends on it.
+                    while let Some(n) = input.pop_front() {
+                        if n.is_punct(")") {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if &**name == "__FILE__" {
                     let f = self.file_name(t.loc);
                     out.push(Token {
@@ -544,7 +643,7 @@ impl Preprocessor {
                         break;
                     }
                     depth -= 1;
-                } else if a.is_punct(",") && depth == 0 && (args.len() < m.params.len() || !m.variadic) {
+                } else if a.is_punct(",") && depth == 0 && (args.len() <= m.params.len() || !m.variadic) {
                     args.push(Vec::new());
                     continue;
                 }
@@ -565,17 +664,77 @@ impl Preprocessor {
             }
             let param_index = |tk: &Token| -> Option<usize> {
                 let id = tk.ident()?;
-                if m.variadic && &**id == "__VA_ARGS__" {
+                if m.variadic && (&**id == "__VA_ARGS__" || m.va_name.as_ref() == Some(id)) {
                     return Some(m.params.len());
                 }
                 m.params.iter().position(|p| p == id)
             };
+            // `__VA_OPT__(tokens)` stands for its tokens when variable arguments are present.
+            let mut mb = std::borrow::Cow::Borrowed(&m.body);
+            if m.variadic && m.body.iter().any(|b| b.ident().is_some_and(|i| &**i == "__VA_OPT__")) {
+                let present = !args[m.params.len()].is_empty();
+                let mut nb = Vec::new();
+                let mut k = 0;
+                while k < m.body.len() {
+                    let b = &m.body[k];
+                    if b.ident().is_some_and(|i| &**i == "__VA_OPT__")
+                        && m.body.get(k + 1).is_some_and(|n| n.is_punct("("))
+                    {
+                        let mut depth = 0;
+                        let mut j = k + 2;
+                        let n0 = nb.len();
+                        while j < m.body.len() {
+                            let c = &m.body[j];
+                            if c.is_punct("(") {
+                                depth += 1;
+                            } else if c.is_punct(")") {
+                                if depth == 0 {
+                                    break;
+                                }
+                                depth -= 1;
+                            }
+                            if present {
+                                nb.push(c.clone());
+                            }
+                            j += 1;
+                        }
+                        if nb.len() == n0 {
+                            nb.push(Token {
+                                tok: Tok::Ident("".into()),
+                                loc: t.loc,
+                                bol: false,
+                                space: false,
+                                hide: None,
+                            });
+                        }
+                        k = j + 1;
+                    } else {
+                        nb.push(b.clone());
+                        k += 1;
+                    }
+                }
+                mb = std::borrow::Cow::Owned(nb);
+            }
+            let mbody: &[Token] = &mb;
             body = Vec::new();
             let mut i = 0;
-            while i < m.body.len() {
-                let bt = &m.body[i];
+            while i < mbody.len() {
+                let bt = &mbody[i];
+                // GNU `, ## __VA_ARGS__`: the comma disappears along with empty variable arguments.
+                if m.variadic
+                    && bt.is_punct(",")
+                    && mbody.get(i + 1).is_some_and(|n| n.is_punct("##"))
+                    && mbody.get(i + 2).and_then(&param_index) == Some(m.params.len())
+                {
+                    if !args[m.params.len()].is_empty() {
+                        body.push(bt.clone());
+                        body.extend(self.run(args[m.params.len()].clone().into(), false, None)?);
+                    }
+                    i += 3;
+                    continue;
+                }
                 if bt.is_punct("#")
-                    && let Some(pi) = m.body.get(i + 1).and_then(&param_index)
+                    && let Some(pi) = mbody.get(i + 1).and_then(&param_index)
                 {
                     let mut s = String::new();
                     for (k, a) in args[pi].iter().enumerate() {
@@ -595,7 +754,7 @@ impl Preprocessor {
                     continue;
                 }
                 let pasting =
-                    m.body.get(i + 1).is_some_and(|n| n.is_punct("##")) || (i > 0 && m.body[i - 1].is_punct("##"));
+                    mbody.get(i + 1).is_some_and(|n| n.is_punct("##")) || (i > 0 && mbody[i - 1].is_punct("##"));
                 if let Some(pi) = param_index(bt) {
                     let mut arg = if pasting {
                         args[pi].clone()
@@ -693,12 +852,12 @@ impl Preprocessor {
                 let v = if !active {
                     false
                 } else if &*name == "if" {
-                    self.eval_if(loc, rest)?
+                    self.eval_if(loc, rest, cur)?
                 } else {
                     let Some(id) = rest.first().and_then(|t| t.ident()) else {
                         return err(loc, "macro name expected");
                     };
-                    self.macros.contains_key(id) == (&*name == "ifdef")
+                    self.is_defined(id) == (&*name == "ifdef")
                 };
                 conds.push(Cond {
                     taken: v,
@@ -711,7 +870,7 @@ impl Preprocessor {
                     return err(loc, "#elif without #if");
                 };
                 let (taken, parent) = (c.taken, c.parent);
-                let v = parent && !taken && self.eval_if(loc, rest)?;
+                let v = parent && !taken && self.eval_if(loc, rest, cur)?;
                 let c = conds.last_mut().unwrap();
                 c.active = v;
                 c.taken |= v;
@@ -737,6 +896,7 @@ impl Preprocessor {
                     func: false,
                     params: Vec::new(),
                     variadic: false,
+                    va_name: None,
                     body: Vec::new(),
                 };
                 let mut i = 1;
@@ -754,7 +914,10 @@ impl Preprocessor {
                             m.variadic = true;
                         } else if let Some(p) = t.ident() {
                             if rest.get(i).is_some_and(|n| n.is_punct("...")) {
-                                return err(loc, "named variadic macro parameters are not supported");
+                                m.variadic = true;
+                                m.va_name = Some(p.clone());
+                                i += 1;
+                                continue;
                             }
                             m.params.push(p.clone());
                         } else if !t.is_punct(",") {
@@ -770,7 +933,7 @@ impl Preprocessor {
                     self.macros.remove(id);
                 }
             }
-            "include" => {
+            "include" | "include_next" | "import" => {
                 let mut toks = rest.to_vec();
                 if !matches!(toks.first().map(|t| &t.tok), Some(Tok::Str(_)))
                     && !toks.first().is_some_and(|t| t.is_punct("<"))
@@ -794,7 +957,7 @@ impl Preprocessor {
                     }
                     _ => return err(loc, "bad #include"),
                 };
-                let toks = self.include(&fname, angled, cur, loc)?;
+                let toks = self.include(&fname, angled, &*name == "include_next", cur, loc)?;
                 out.extend(toks);
                 let _ = input;
             }
@@ -809,13 +972,45 @@ impl Preprocessor {
                 let msg: Vec<String> = rest.iter().map(|t| t.text()).collect();
                 return err(loc, format!("#error {}", msg.join(" ")));
             }
-            "warning" | "line" | "ident" => {}
+            "line" => {
+                // Renumber the rest of the file (and rename it), as __LINE__ and __FILE__ see it.
+                let toks = self.run(rest.to_vec().into(), false, None)?;
+                let Some(n) = toks.first().and_then(|t| match &t.tok {
+                    Tok::Num(s) => s.parse::<u32>().ok(),
+                    _ => None,
+                }) else {
+                    return err(loc, "#line needs a line number");
+                };
+                let file = match toks.get(1).map(|t| &t.tok) {
+                    Some(Tok::Str(s)) => {
+                        self.files.push(PathBuf::from(String::from_utf8_lossy(s).into_owned()));
+                        Some(self.files.len() as u16 - 1)
+                    }
+                    _ => None,
+                };
+                let delta = n.wrapping_sub(loc.line + 1);
+                for t in input.iter_mut().filter(|t| t.loc.file == loc.file) {
+                    t.loc.line = t.loc.line.wrapping_add(delta);
+                    if let Some(f) = file {
+                        t.loc.file = f;
+                    }
+                }
+            }
+            "warning" | "ident" | "sccs" | "assert" | "unassert" => {}
             other => return err(loc, format!("unknown directive #{other}")),
         }
         Ok(())
     }
 
-    fn eval_if(&mut self, loc: Loc, toks: &[Token]) -> Res<bool> {
+    fn is_defined(&self, id: &str) -> bool {
+        self.macros.contains_key(id)
+            || matches!(
+                id,
+                "__has_include" | "__has_include_next" | "__COUNTER__" | "__FILE__" | "__LINE__"
+            )
+    }
+
+    fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<bool> {
         // Replace defined(X) before expansion.
         let mut pre = Vec::new();
         let mut i = 0;
@@ -834,8 +1029,47 @@ impl Preprocessor {
                 let Some(id) = id else {
                     return err(loc, "bad defined()");
                 };
-                pre.push(num(self.macros.contains_key(id), t));
+                pre.push(num(self.is_defined(id), t));
                 i += n;
+            } else if let Some(which) = t
+                .ident()
+                .filter(|s| matches!(&***s, "__has_include" | "__has_include_next"))
+                && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
+            {
+                let end = toks[i..]
+                    .iter()
+                    .position(|p| p.is_punct(")"))
+                    .map_or(toks.len(), |e| i + e);
+                let inner = &toks[i + 2..end];
+                let (fname, angled) = match inner.first().map(|t| &t.tok) {
+                    Some(Tok::Str(s)) => (String::from_utf8_lossy(s).into_owned(), false),
+                    Some(Tok::Punct("<")) => (
+                        inner[1..]
+                            .iter()
+                            .take_while(|t| !t.is_punct(">"))
+                            .map(|t| t.text())
+                            .collect::<String>(),
+                        true,
+                    ),
+                    _ => return err(loc, "bad __has_include"),
+                };
+                pre.push(num(
+                    self.has_include(&fname, angled, &**which == "__has_include_next", cur),
+                    t,
+                ));
+                i = (end + 1).min(toks.len());
+            } else if t
+                .ident()
+                .is_some_and(|s| s.starts_with("__has_") && !self.macros.contains_key(s))
+                && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
+            {
+                // __has_attribute, __has_builtin, ...: nothing is promised.
+                let end = toks[i..]
+                    .iter()
+                    .position(|p| p.is_punct(")"))
+                    .map_or(toks.len(), |e| i + e);
+                pre.push(num(false, t));
+                i = (end + 1).min(toks.len());
             } else {
                 pre.push(t.clone());
                 i += 1;
@@ -846,6 +1080,7 @@ impl Preprocessor {
             toks: &exp,
             pos: 0,
             loc,
+            uns: false,
         };
         let v = e.ternary()?;
         if e.pos != exp.len() {
@@ -859,6 +1094,9 @@ struct IfEval<'a> {
     toks: &'a [Token],
     pos: usize,
     loc: Loc,
+    /// The value last computed has an unsigned type (`#if` arithmetic is in intmax_t or
+    /// uintmax_t, by the usual conversions).
+    uns: bool,
 }
 
 impl IfEval<'_> {
@@ -879,10 +1117,12 @@ impl IfEval<'_> {
         let c = self.binary(0)?;
         if self.eat("?") {
             let a = self.ternary()?;
+            let au = self.uns;
             if !self.eat(":") {
                 return err(self.loc, "expected ':' in #if");
             }
             let b = self.ternary()?;
+            self.uns |= au;
             return Ok(if c != 0 { a } else { b });
         }
         Ok(c)
@@ -910,13 +1150,29 @@ impl IfEval<'_> {
             ("%", 10),
         ];
         let mut l = self.unary()?;
+        let mut lu = self.uns;
         loop {
             let Some(&(op, prec)) = OPS.iter().find(|(o, p)| *p >= min && self.peek(o)) else {
+                self.uns = lu;
                 return Ok(l);
             };
             self.pos += 1;
             let r = self.binary(prec + 1)?;
+            let u = lu || self.uns;
+            let (ul, ur) = (l as u64, r as u64);
+            let res_u = match op {
+                "||" | "&&" | "==" | "!=" | "<=" | ">=" | "<" | ">" => false,
+                "<<" | ">>" => lu,
+                _ => u,
+            };
             l = match op {
+                "<=" if u => (ul <= ur) as i64,
+                ">=" if u => (ul >= ur) as i64,
+                "<" if u => (ul < ur) as i64,
+                ">" if u => (ul > ur) as i64,
+                ">>" if lu => ul.wrapping_shr(r as u32) as i64,
+                "/" if u && r != 0 => (ul / ur) as i64,
+                "%" if u && r != 0 => (ul % ur) as i64,
                 "||" => (l != 0 || r != 0) as i64,
                 "&&" => (l != 0 && r != 0) as i64,
                 "|" => l | r,
@@ -945,12 +1201,15 @@ impl IfEval<'_> {
                 }
                 _ => unreachable!(),
             };
+            lu = res_u;
         }
     }
 
     fn unary(&mut self) -> Res<i64> {
         if self.eat("!") {
-            return Ok((self.unary()? == 0) as i64);
+            let v = self.unary()?;
+            self.uns = false;
+            return Ok((v == 0) as i64);
         }
         if self.eat("-") {
             return Ok(self.unary()?.wrapping_neg());
@@ -974,11 +1233,20 @@ impl IfEval<'_> {
         self.pos += 1;
         match &t.tok {
             Tok::Num(s) => match parse_int(s) {
-                Some((v, _, _)) => Ok(v as i64),
+                Some((v, u, _)) => {
+                    self.uns = u || v > i64::MAX as u64;
+                    Ok(v as i64)
+                }
                 None => err(self.loc, format!("bad number in #if: {s}")),
             },
-            Tok::Char(c) => Ok(*c as i64),
-            Tok::Ident(_) => Ok(0),
+            Tok::Char(c) => {
+                self.uns = false;
+                Ok(*c as i64)
+            }
+            Tok::Ident(_) => {
+                self.uns = false;
+                Ok(0)
+            }
             _ => err(self.loc, "bad token in #if"),
         }
     }

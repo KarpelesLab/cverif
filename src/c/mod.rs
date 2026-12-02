@@ -13,17 +13,43 @@ use std::path::{Path, PathBuf};
 pub struct Options {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, String)>,
+    /// Macros undefined with `-U` (applied after `defines`).
+    pub undefines: Vec<String>,
+    /// Files included before each source file (`-include`).
+    pub forced_includes: Vec<PathBuf>,
+    /// Size of enumerated types: `Some(true)` the smallest type that fits (`-fshort-enums`),
+    /// `Some(false)` at least `int`.  `None` means GCC's bare-metal ARM default, short enums.
+    pub short_enums: Option<bool>,
+}
+
+impl Options {
+    /// Options matching the ABI variant the binary records in its build attributes.
+    pub fn for_image(image: &crate::image::Image) -> Options {
+        Options {
+            short_enums: image.short_enums,
+            ..Default::default()
+        }
+    }
 }
 
 /// Parse a set of C translation units into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
     let mut prog = ast::Program::new();
+    prog.int_enums = opts.short_enums == Some(false);
     let mut externs = parse::Externs::default();
     for path in paths {
-        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &opts.defines).map_err(|e| fmt_err(&[], &e))?;
+        let defs: Vec<(String, Option<String>)> = opts
+            .defines
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .chain(opts.undefines.iter().map(|k| (k.clone(), None)))
+            .collect();
+        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &defs).map_err(|e| fmt_err(&[], &e))?;
         // File ids are per translation unit; rebase them onto the program-wide table.
         let base = prog.files.len() as u16;
-        let toks = pp.preprocess_file(path).map_err(|e| fmt_err(&pp.files, &e))?;
+        let toks = pp
+            .preprocess_file(path, &opts.forced_includes)
+            .map_err(|e| fmt_err(&pp.files, &e))?;
         let files: Vec<PathBuf> = pp.files.clone();
         let toks = toks
             .into_iter()
