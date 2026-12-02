@@ -67,6 +67,9 @@ pub struct CEnv<'a> {
     /// (address, size).  No valid pointer to them can exist, so an access through a pointer of
     /// unknown origin does not touch them (compilers rely on it).
     pub sealed: HashMap<u32, (u32, u32)>,
+    /// Local pointers that hold addresses of sealed objects, by (function, local): an access
+    /// through one of them may reach those objects (see `escapes`).
+    pub holders: HashMap<(u32, u32), Vec<u32>>,
     /// Source functions that a relocatable object does not contain at all (inlined everywhere
     /// and removed), by id: an address of their own in `GHOST_FUNCS`, so that a constant table
     /// pointing to them has contents and a call through it runs their source.
@@ -346,11 +349,309 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
     globals_used(prog, true)
 }
 
-/// Globals whose address the program takes (and may therefore be reached through a pointer):
-/// every use other than reading or writing the object, one of its members or one of its
-/// elements by name.
-fn escaping_globals(prog: &Program) -> HashSet<u32> {
-    globals_used(prog, false)
+/// Where the addresses of globals go.  Returns the globals whose address escapes (may reach a
+/// pointer of unknown origin: stored in memory, passed to a function, returned, in an
+/// initialiser...), and the local pointers that hold the address of others: a local assigned
+/// `&g` (or `&g.m`, `&g[i]`) and used only to access memory through it or to be assigned again
+/// keeps the address to itself.  Holders are keyed by (function, local).
+#[allow(clippy::type_complexity)]
+fn escapes(prog: &Program) -> (HashSet<u32>, HashMap<(u32, u32), Vec<u32>>) {
+    /// The global whose address `e` is (through casts and pointer arithmetic), if any.
+    fn addr_global(e: &Expr) -> Option<u32> {
+        let mut q = e;
+        while let EK::Cast(x) | EK::PtrAdd(x, ..) = &q.kind {
+            q = x;
+        }
+        match &q.kind {
+            EK::Addr(inner) => lv_base(inner),
+            _ => None,
+        }
+    }
+    fn lv_base(e: &Expr) -> Option<u32> {
+        match &e.kind {
+            EK::Global(g) => Some(*g),
+            EK::Member(b, _) | EK::BitField(b, ..) => lv_base(b),
+            EK::Deref(p) => addr_global(p),
+            _ => None,
+        }
+    }
+    struct W<'a> {
+        f: u32,
+        out: &'a mut HashSet<u32>,
+        cand: &'a mut HashMap<(u32, u32), Vec<u32>>,
+        dirty: &'a mut HashSet<(u32, u32)>,
+    }
+    impl W<'_> {
+        /// `e` is an lvalue accessed by name.
+        fn lv(&mut self, e: &Expr) {
+            match &e.kind {
+                EK::Global(_) => {}
+                EK::Local(l) => {
+                    // Its value is read as a value, or its address taken.
+                    self.dirty.insert((self.f, *l));
+                }
+                EK::Member(b, _) | EK::BitField(b, ..) => self.lv(b),
+                EK::Deref(ptr) => {
+                    let mut q: &Expr = ptr;
+                    loop {
+                        match &q.kind {
+                            EK::PtrAdd(inner, idx, _) => {
+                                self.rv(idx);
+                                q = inner;
+                            }
+                            EK::Cast(inner) => q = inner,
+                            _ => break,
+                        }
+                    }
+                    match &q.kind {
+                        EK::Addr(inner) => self.lv(inner),
+                        // An access through a local pointer.
+                        EK::Load(l) if matches!(l.kind, EK::Local(_)) => {}
+                        _ => self.rv(q),
+                    }
+                }
+                _ => self.rv(e),
+            }
+        }
+        /// `e` is the address of a global going into a local: only its indices are values.
+        fn held(&mut self, e: &Expr) {
+            match &e.kind {
+                EK::Cast(x) => self.held(x),
+                EK::PtrAdd(x, idx, _) => {
+                    self.rv(idx);
+                    self.held(x);
+                }
+                EK::Addr(inner) => self.lv(inner),
+                _ => self.rv(e),
+            }
+        }
+        fn hold(&mut self, l: u32, x: &Expr) {
+            match addr_global(x) {
+                Some(g) => {
+                    self.cand.entry((self.f, l)).or_default().push(g);
+                    self.held(x);
+                }
+                None => self.rv(x),
+            }
+        }
+        fn rv(&mut self, e: &Expr) {
+            match &e.kind {
+                EK::Global(g) => {
+                    self.out.insert(*g);
+                }
+                // Whatever an `asm` statement gets (an lvalue, a value, a memory operand) is
+                // out of sight: its objects and pointers escape.
+                EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| self.rv(&o.expr)),
+                EK::Load(l) => self.lv(l),
+                EK::Local(l) => {
+                    self.dirty.insert((self.f, *l));
+                }
+                EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Func(_) | EK::Prev | EK::VlaLive(_) => {}
+                EK::Alloca(n, ..) => self.rv(n),
+                EK::Assign(a, b) => match a.kind {
+                    EK::Local(l) => self.hold(l, b),
+                    _ => {
+                        self.lv(a);
+                        self.rv(b);
+                    }
+                },
+                EK::AssignOp(a, b, _) => {
+                    if !matches!(a.kind, EK::Local(_)) {
+                        self.lv(a);
+                    }
+                    self.rv(b);
+                }
+                EK::Deref(a)
+                | EK::Member(a, _)
+                | EK::BitField(a, ..)
+                | EK::Bits(a, ..)
+                | EK::Addr(a)
+                | EK::Cast(a)
+                | EK::Neg(a)
+                | EK::BitNot(a)
+                | EK::VaStart(a)
+                | EK::VaArg(a)
+                | EK::LogNot(a) => self.rv(a),
+                EK::Bin(_, a, b)
+                | EK::PtrAdd(a, b, _)
+                | EK::PtrDiff(a, b, _)
+                | EK::LogAnd(a, b)
+                | EK::LogOr(a, b)
+                | EK::Comma(a, b) => {
+                    self.rv(a);
+                    self.rv(b);
+                }
+                EK::Cond(a, b, c) => {
+                    self.rv(a);
+                    self.rv(b);
+                    self.rv(c);
+                }
+                EK::Compound { items, .. } => items.iter().for_each(|(_, x)| self.rv(x)),
+                EK::Call(f, args) => {
+                    self.rv(f);
+                    args.iter().for_each(|x| self.rv(x));
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    let mut cand: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut dirty = HashSet::new();
+    for g in &prog.globals {
+        if let Some(init) = &g.init {
+            for (_, sym, _) in &init.relocs {
+                if let SymRef::Global(i) = sym {
+                    out.insert(*i);
+                }
+            }
+        }
+    }
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        let Some(body) = &f.body else { continue };
+        let mut w = W {
+            f: fid as u32,
+            out: &mut out,
+            cand: &mut cand,
+            dirty: &mut dirty,
+        };
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => w.rv(e),
+                    OpKind::Init { var, items, .. } => match &items[..] {
+                        [(0, x)] => w.hold(*var, x),
+                        _ => items.iter().for_each(|(_, x)| w.rv(x)),
+                    },
+                }
+            }
+            match &b.term {
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => w.rv(e),
+                _ => {}
+            }
+        }
+    }
+    let mut holders = HashMap::new();
+    for (k, gs) in cand {
+        if dirty.contains(&k) {
+            out.extend(gs);
+        } else {
+            holders.insert(k, gs);
+        }
+    }
+    (out, holders)
+}
+
+/// Globals that the program writes by name only, always with the same integer constant: global
+/// -> that constant.  (A global also written otherwise is absent.)
+fn single_constant_stores(prog: &Program) -> HashMap<u32, u64> {
+    fn walk(e: &Expr, seen: &mut HashMap<u32, Option<u64>>) {
+        let mut note = |g: u32, v: Option<u64>| {
+            let e = seen.entry(g).or_insert(v);
+            if *e != v {
+                *e = None;
+            }
+        };
+        match &e.kind {
+            EK::Assign(a, b) => {
+                if let EK::Global(g) = a.kind {
+                    let mut r: &Expr = b;
+                    while let EK::Cast(x) = &r.kind {
+                        r = x;
+                    }
+                    note(
+                        g,
+                        if let EK::Const(c) = r.kind {
+                            Some(c & 0xff)
+                        } else {
+                            None
+                        },
+                    );
+                }
+            }
+            EK::AssignOp(a, ..) => {
+                if let EK::Global(g) = a.kind {
+                    note(g, None);
+                }
+            }
+            _ => {}
+        }
+        for x in subexprs(e) {
+            walk(x, seen);
+        }
+    }
+    let mut seen: HashMap<u32, Option<u64>> = HashMap::new();
+    for f in &prog.funcs {
+        let Some(body) = &f.body else { continue };
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => walk(e, &mut seen),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| walk(x, &mut seen)),
+                }
+            }
+            if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
+                walk(e, &mut seen);
+            }
+        }
+    }
+    seen.into_iter().filter_map(|(g, v)| Some((g, v?))).collect()
+}
+
+/// The direct operands of an expression.
+fn subexprs(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        EK::Const(_)
+        | EK::FConst(_)
+        | EK::Str(_)
+        | EK::Local(_)
+        | EK::Global(_)
+        | EK::Func(_)
+        | EK::Prev
+        | EK::VlaLive(_) => vec![],
+        EK::Alloca(a, ..) => vec![a],
+        EK::Deref(a)
+        | EK::Member(a, _)
+        | EK::BitField(a, ..)
+        | EK::Bits(a, ..)
+        | EK::Addr(a)
+        | EK::Load(a)
+        | EK::Cast(a)
+        | EK::Neg(a)
+        | EK::BitNot(a)
+        | EK::VaStart(a)
+        | EK::VaArg(a)
+        | EK::LogNot(a) => vec![a],
+        EK::Bin(_, a, b)
+        | EK::PtrAdd(a, b, _)
+        | EK::PtrDiff(a, b, _)
+        | EK::LogAnd(a, b)
+        | EK::LogOr(a, b)
+        | EK::Comma(a, b)
+        | EK::Assign(a, b)
+        | EK::AssignOp(a, b, _) => vec![a, b],
+        EK::Cond(a, b, c) => vec![a, b, c],
+        EK::Compound { items, .. } => items.iter().map(|(_, x)| x).collect(),
+        EK::Call(f, args) => std::iter::once(&**f).chain(args.iter()).collect(),
+        EK::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|o| &o.expr).collect(),
+    }
+}
+
+/// A local pointer that may hold addresses of sealed objects: (function, local).
+type Holder = Option<(u32, u32)>;
+
+/// The local pointer an access path dereferences, if its pointer is one: `l->m`, `l[i]`.
+fn root_local(ptr: &Expr) -> Option<u32> {
+    let mut q = ptr;
+    while let EK::Cast(x) | EK::PtrAdd(x, ..) = &q.kind {
+        q = x;
+    }
+    match &q.kind {
+        EK::Load(l) => match l.kind {
+            EK::Local(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Uses of globals other than access by name: reads only, or also writes when `writes`.
@@ -599,13 +900,25 @@ impl<'a> CEnv<'a> {
         // An object whose symbol is smaller than the source's object is stored in a
         // representation of the compiler's own (LLVM shrinks a static that only ever holds its
         // initial value and one other constant to a flag): its bytes cannot be compared.
+        // For a one-byte object the flag has the object's size; it shows by its initial value
+        // (the flag starts clear) or by the stores (one constant, which the flag cannot hold).
+        let (escaping, holders) = escapes(prog);
+        let flag_stores = single_constant_stores(prog);
         for (i, g) in prog.globals.iter().enumerate() {
-            if let (Some(a), Some(size)) = (global_addr[i], prog.size_of(g.ty))
-                && image
-                    .symbols
-                    .iter()
-                    .any(|s| s.addr == a && s.kind == SymKind::Object && s.size > 0 && s.size < size)
-            {
+            let Some(a) = global_addr[i] else { continue };
+            let Some(size) = prog.size_of(g.ty) else { continue };
+            let smaller = image
+                .symbols
+                .iter()
+                .any(|s| s.addr == a && s.kind == SymKind::Object && s.size > 0 && s.size < size);
+            let init = g.init.as_ref().and_then(|i| i.bytes.first().copied()).unwrap_or(0);
+            let byte_flag = g.is_static
+                && size == 1
+                && !g.is_volatile
+                && !escaping.contains(&(i as u32))
+                && ((init != 0 && image.read(a, 1) == Some(&[0][..]))
+                    || flag_stores.get(&(i as u32)).is_some_and(|&c| c > 1 && c != init as u64));
+            if smaller || byte_flag {
                 global_addr[i] = None;
             }
         }
@@ -663,7 +976,6 @@ impl<'a> CEnv<'a> {
         } else {
             HashSet::new()
         };
-        let escaping = escaping_globals(prog);
         let sealed: HashMap<u32, (u32, u32)> = (0..prog.globals.len())
             .filter_map(|i| {
                 let g = &prog.globals[i];
@@ -676,6 +988,7 @@ impl<'a> CEnv<'a> {
             prog,
             ghosts,
             sealed,
+            holders,
             global_addr,
             func_addr,
             str_addr,
@@ -1221,7 +1534,18 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     {
         return false;
     }
-    if rx == Class::Char || ry == Class::Char || rx == Class::Other || ry == Class::Other {
+    if rx == Class::Other || ry == Class::Other {
+        return true;
+    }
+    // A member accessed through a structure (`p->c`) implies an object of that structure type,
+    // also when the member is a character: an access of another scalar type overlaps it only if
+    // the structure has a member of that type (GCC's alias sets and clang's TBAA agree).
+    match (record_of(p, x.base), record_of(p, y.base)) {
+        (Some(a), None) if rx == Class::Char && ry != Class::Char => return member_of_class(p, a, ry, 0),
+        (None, Some(b)) if ry == Class::Char && rx != Class::Char => return member_of_class(p, b, rx, 0),
+        _ => {}
+    }
+    if rx == Class::Char || ry == Class::Char {
         return true;
     }
     match (record_of(p, x.base), record_of(p, y.base)) {
@@ -1233,17 +1557,30 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     }
 }
 
+/// Does record `r` have a member (at any depth) of class `c`?  Unlike `record_contains_class`,
+/// a character member does not stand for every class.
+fn member_of_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
+    p.records[r as usize].fields.iter().any(|f| match record_of(p, f.ty) {
+        Some(inner) => depth >= 16 || member_of_class(p, inner, c, depth + 1),
+        None => {
+            let fc = class(p, strip_arrays(p, f.ty));
+            fc == c || fc == Class::Other
+        }
+    })
+}
+
 /// May an object declared with type `obj` be accessed, in whole or in part, through an lvalue
 /// of type `lv` (C11 6.5p7, the effective type of a declared object being its declared type)?
-/// Character lvalues may access anything; an object containing a character array may hold
-/// anything as far as cverif assumes.
+/// Character lvalues may access anything; a structure or union may be accessed through the
+/// type of one of its members (a character member does not make every type allowed: the bytes
+/// of the other members keep their own types).
 fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
     let c = class(p, strip_arrays(p, lv));
     if matches!(c, Class::Char | Class::Other) {
         return true;
     }
     match record_of(p, obj) {
-        Some(r) => record_contains_class(p, r, c, 0),
+        Some(r) => member_of_class(p, r, c, 0),
         None => {
             let oc = class(p, strip_arrays(p, obj));
             oc == c || oc == Class::Other
@@ -1322,10 +1659,11 @@ pub struct CExec<'a> {
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
     /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
-    /// declared type).
-    named: Vec<(T, u32, bool, TypeId)>,
+    /// declared type, global id).
+    named: Vec<(T, u32, bool, TypeId, u32)>,
     /// Accesses through pointers of unknown origin on this path: (address, size).
-    unknown_derefs: Vec<(T, u32, TypeId)>,
+    /// With the sealed objects the pointer may hold (`CEnv::holders`), if any.
+    unknown_derefs: Vec<(T, u32, TypeId, Holder)>,
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
@@ -1461,6 +1799,11 @@ impl<'a> CExec<'a> {
     /// A structure of type `ty` at `a` (implied by a member access through a pointer) does not
     /// overlap a declared object that cannot contain one: a variable's effective type is its
     /// declared type (C11 6.5p6), and compilers rely on it.
+    /// May the local pointer `holder` point into global `g`?
+    fn holds(&self, holder: Holder, g: u32) -> bool {
+        holder.is_some_and(|k| self.env.holders.get(&k).is_some_and(|gs| gs.contains(&g)))
+    }
+
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
         let gty = p.globals[g as usize].ty;
@@ -2216,9 +2559,10 @@ impl<'a> CExec<'a> {
                     && self.named.len() < 64
                 {
                     let sealed = self.env.sealed.contains_key(g);
-                    self.named.push((base, size, sealed, gty));
+                    self.named.push((base, size, sealed, gty, *g));
                     for i in 0..self.unknown_derefs.len() {
-                        let (a, n, lty) = self.unknown_derefs[i];
+                        let (a, n, lty, holder) = self.unknown_derefs[i];
+                        let sealed = sealed && !self.holds(holder, *g);
                         inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, lty));
                     }
                 }
@@ -2233,14 +2577,16 @@ impl<'a> CExec<'a> {
                 let (a, bounds) = self.pointer(ctx, ptr)?;
                 // A pointer of unknown origin does not point into an object whose address the
                 // program never takes, nor partly into an object.
+                let holder = root_local(ptr).map(|l| (self.frames.last().map_or(0, |f| f.func), l));
                 if bounds.is_none()
                     && let Some(n) = p.size_of(e.ty).filter(|&s| s > 0)
-                    && !self.unknown_derefs.contains(&(a, n, e.ty))
+                    && !self.unknown_derefs.contains(&(a, n, e.ty, holder))
                     && self.unknown_derefs.len() < 64
                 {
-                    self.unknown_derefs.push((a, n, e.ty));
+                    self.unknown_derefs.push((a, n, e.ty, holder));
                     for i in 0..self.named.len() {
-                        let (base, size, sealed, gty) = self.named[i];
+                        let (base, size, sealed, gty, g) = self.named[i];
+                        let sealed = sealed && !self.holds(holder, g);
                         inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, e.ty));
                     }
                 }
