@@ -67,8 +67,26 @@ cverif [OPTIONS] <BINARY> <SOURCE>...
 ```
 
 `<BINARY>` is an ELF file with symbols — a relocatable object or a linked
-executable — or a raw binary together with `--symbols <file>` (the output of
-`nm -S`: `address [size] type name` per line) and `--base <hex>`.
+executable — or a memory image without symbols: a raw binary (placed with
+`--base <hex>`), Intel HEX or Motorola S-records (recognised by content;
+`--load <file>@<hex>` adds further pieces). An image without symbols needs
+`--symbols <file>`, which may be repeated and takes `nm` output (BSD, POSIX or
+SysV format, sizes optional) and GNU ld link maps (`-Map`). A map also works
+alongside an ELF file, and gives binary coverage per object file, with
+library code that has no source counted as unverified.
+
+In a linked image, `.data` is compared where its initial values are stored
+(the load address), the vector table is compared as the array of function
+addresses it is in the source, and symbols defined by the linker script are
+constants. Static functions and objects with the same name in several source
+files are told apart by the file the symbol belongs to (ELF `FILE` symbols, or
+the object named in the map; build with `-ffunction-sections -fdata-sections`
+for a map to name statics at all). With a bare `nm` listing, objects are told
+apart by their initial contents and functions by proving which candidate is
+which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
+String literals are compared by content: a pointer to a literal is correct if
+it points to read-only bytes equal to the literal, wherever the linker put
+or merged them.
 `<SOURCE>` is any number of C files or directories. `-I` and `-D` work as they
 do for a compiler. `-v` lists the source lines and binary functions that no
 proof covers. For linked or raw code built with `-frwpi`, give the data base address the
@@ -196,6 +214,13 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   instructions (VFP) are not decoded, and functions passing floating-point
   values under the hard-float calling convention are unsupported.
 - `<math.h>` functions other than `fabs` are ordinary external calls.
+- Whole firmware: link-time optimisation removes most of what identifies a
+  function (file symbols, names, boundaries), so little beyond exported entry
+  points is proved for LTO builds. Function-local statics of the same name in
+  several files (GCC's `name.N`) cannot be told apart from an `nm` listing
+  alone. Initialised data is compared object by object; code that reads
+  constant data is proved against the image's bytes, so a changed table shows
+  up as a `DATA` difference, not in each function reading it.
 - The C front end is its own implementation and uses built-in versions of the
   common standard headers; unusual GNU extensions may not parse.
 
