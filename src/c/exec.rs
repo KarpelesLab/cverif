@@ -967,33 +967,6 @@ fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
     }
 }
 
-/// How a scalar type takes part in type-based aliasing: None for character types (they may
-/// access anything) and for aggregates.  Integers of one size are one class whatever their
-/// signedness, and so are all pointers: nothing a compiler distinguishes is merged.
-fn alias_class(p: &Program, ty: TypeId) -> Option<(u8, u8)> {
-    match p.ty(p.unqual(ty)) {
-        Type::Int { size: 1, .. } => None,
-        Type::Int { size, .. } => Some((0, *size)),
-        Type::Ptr(_) => Some((1, 4)),
-        Type::Float { size } => Some((2, *size)),
-        Type::Bool => Some((3, 1)),
-        _ => None,
-    }
-}
-
-/// Can an object declared with type `decl` hold a scalar of the given aliasing class?
-fn may_hold(p: &Program, decl: TypeId, class: (u8, u8)) -> bool {
-    match p.ty(p.unqual(decl)) {
-        Type::Array(el, _) => may_hold(p, *el, class),
-        Type::Record(r) => {
-            let r = &p.records[*r as usize];
-            r.is_union || r.fields.iter().any(|f| f.bits.is_some() || may_hold(p, f.ty, class))
-        }
-        Type::Void | Type::Func(_) => true,
-        _ => alias_class(p, decl).is_none_or(|c| c == class),
-    }
-}
-
 /// The least number of characters `printf` produces for a format: the literal characters
 /// plus what each conversion cannot go below.  Anything not understood counts as nothing.
 fn printf_min_len(fmt: &[u8]) -> u32 {
@@ -1211,6 +1184,24 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     }
 }
 
+/// May an object declared with type `obj` be accessed, in whole or in part, through an lvalue
+/// of type `lv` (C11 6.5p7, the effective type of a declared object being its declared type)?
+/// Character lvalues may access anything; an object containing a character array may hold
+/// anything as far as cverif assumes.
+fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
+    let c = class(p, strip_arrays(p, lv));
+    if matches!(c, Class::Char | Class::Other) {
+        return true;
+    }
+    match record_of(p, obj) {
+        Some(r) => record_contains_class(p, r, c, 0),
+        None => {
+            let oc = class(p, strip_arrays(p, obj));
+            oc == c || oc == Class::Other
+        }
+    }
+}
+
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
 fn access_base(e: &Expr) -> TypeId {
@@ -1281,10 +1272,11 @@ pub struct CExec<'a> {
     claims: Vec<(T, TypeId)>,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
-    /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`).
-    named: Vec<(T, u32, bool)>,
+    /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
+    /// declared type).
+    named: Vec<(T, u32, bool, TypeId)>,
     /// Accesses through pointers of unknown origin on this path: (address, size).
-    unknown_derefs: Vec<(T, u32)>,
+    unknown_derefs: Vec<(T, u32, TypeId)>,
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
@@ -1476,13 +1468,12 @@ impl<'a> CExec<'a> {
         if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
             return Ok(());
         }
-        let class = alias_class(self.prog(), ty);
         for e in self.mem.exposed.clone() {
             if !ctx.may_point_into(addr, &e) {
                 continue;
             }
-            if let (Some(class), Some(&decl)) = (class, self.obj_types.get(&e.base))
-                && !may_hold(self.prog(), decl, class)
+            if let Some(&decl) = self.obj_types.get(&e.base)
+                && !may_hold(self.prog(), decl, ty)
             {
                 self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
                 continue;
@@ -2169,16 +2160,17 @@ impl<'a> CExec<'a> {
                         self.not_inside_global(ctx, a, ty, *g, base);
                     }
                 }
-                if let Some(size) = p.size_of(p.globals[*g as usize].ty).filter(|&s| s > 0)
+                let gty = p.globals[*g as usize].ty;
+                if let Some(size) = p.size_of(gty).filter(|&s| s > 0)
                     && ctx.region(base).is_none()
                     && !self.named.iter().any(|x| x.0 == base)
                     && self.named.len() < 64
                 {
                     let sealed = self.env.sealed.contains_key(g);
-                    self.named.push((base, size, sealed));
+                    self.named.push((base, size, sealed, gty));
                     for i in 0..self.unknown_derefs.len() {
-                        let (a, n) = self.unknown_derefs[i];
-                        inside_or_apart(ctx, a, n, base, size, sealed);
+                        let (a, n, lty) = self.unknown_derefs[i];
+                        inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, lty));
                     }
                 }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
@@ -2194,13 +2186,13 @@ impl<'a> CExec<'a> {
                 // program never takes, nor partly into an object.
                 if bounds.is_none()
                     && let Some(n) = p.size_of(e.ty).filter(|&s| s > 0)
-                    && !self.unknown_derefs.contains(&(a, n))
+                    && !self.unknown_derefs.contains(&(a, n, e.ty))
                     && self.unknown_derefs.len() < 64
                 {
-                    self.unknown_derefs.push((a, n));
+                    self.unknown_derefs.push((a, n, e.ty));
                     for i in 0..self.named.len() {
-                        let (base, size, sealed) = self.named[i];
-                        inside_or_apart(ctx, a, n, base, size, sealed);
+                        let (base, size, sealed, gty) = self.named[i];
+                        inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, e.ty));
                     }
                 }
                 // Accessing an object through a pointer that is not suitably aligned for its
