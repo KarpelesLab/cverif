@@ -208,6 +208,16 @@ pub enum Op {
         rm: Reg,
         ra: Reg,
     },
+    /// SMULxy / SMLAxy: rd = [ra +] signed 16-bit half of rn * signed 16-bit half of rm (top halves if the flag is set).
+    MulHalves {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        /// SMLAxy: accumulator added to the product.
+        ra: Option<Reg>,
+        n_top: bool,
+        m_top: bool,
+    },
     /// rd = ra - rn*rm
     Mls {
         rd: Reg,
@@ -1288,7 +1298,15 @@ fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
             (0, 0) if ra == 15 => Some(Op::Mul { s: false, rd, rn, rm }),
             (0, 0) => Some(Op::Mla { rd, rn, rm, ra }),
             (0, 1) => Some(Op::Mls { rd, rn, rm, ra }),
-            _ => None, // DSP multiplies
+            (1, 0..=3) => Some(Op::MulHalves {
+                rd,
+                rn,
+                rm,
+                ra: (ra != 15).then_some(ra),
+                n_top: op2 & 2 != 0,
+                m_top: op2 & 1 != 0,
+            }),
+            _ => None, // other DSP multiplies
         };
     }
     let long = |signed: bool, accumulate: bool| {
@@ -1465,6 +1483,20 @@ impl fmt::Display for Op {
             }
             Op::Mls { rd, rn, rm, ra } => {
                 write!(f, "mls {}, {}, {}, {}", R(rd), R(rn), R(rm), R(ra))
+            }
+            Op::MulHalves {
+                rd,
+                rn,
+                rm,
+                ra,
+                n_top,
+                m_top,
+            } => {
+                let (x, y) = (if n_top { "t" } else { "b" }, if m_top { "t" } else { "b" });
+                match ra {
+                    None => write!(f, "smul{x}{y} {}, {}, {}", R(rd), R(rn), R(rm)),
+                    Some(ra) => write!(f, "smla{x}{y} {}, {}, {}, {}", R(rd), R(rn), R(rm), R(ra)),
+                }
             }
             Op::MulLong {
                 signed,
@@ -1870,6 +1902,9 @@ mod tests {
         assert_eq!(text(&[0xfb01, 0x3012], 0), "mls r0, r1, r2, r3");
         assert_eq!(text(&[0xfbe2, 0x0103], 0), "umlal r0, r1, r2, r3");
         assert_eq!(text(&[0xfb91, 0xf0f2], 0), "sdiv r0, r1, r2");
+        assert_eq!(text(&[0xfb13, 0xf301], 0), "smulbb r3, r3, r1");
+        assert_eq!(text(&[0xfb12, 0xf031], 0), "smultt r0, r2, r1");
+        assert_eq!(text(&[0xfb13, 0x2301], 0), "smlabb r3, r3, r1, r2");
         assert_eq!(text(&[0xf3c1, 0x0000], 0), "ubfx r0, r1, #0, #1");
         assert_eq!(text(&[0xf36f, 0x001f], 0), "bfc r0, #0, #32");
         assert_eq!(text(&[0xf301, 0x0000], 0), "ssat r0, #1, r1");

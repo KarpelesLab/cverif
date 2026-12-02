@@ -145,6 +145,27 @@ impl Machine {
         load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
     }
 
+    /// Address at which execution continues after the current exit.
+    pub fn resume_pc(&self) -> u32 {
+        self.pc
+    }
+
+    /// Continue at `addr` after a helper routine that preserves every register except LR and the flags.
+    pub fn resume_at(&mut self, ctx: &mut Ctx, k: usize, addr: u32) {
+        let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
+        self.regs[14] = clob(ctx, "lr", 32);
+        self.regs[12] = clob(ctx, "r12", 32);
+        let (n, z, c, v) = (
+            clob(ctx, "n", 1),
+            clob(ctx, "z", 1),
+            clob(ctx, "c", 1),
+            clob(ctx, "v", 1),
+        );
+        self.flags = Flags::Nzcv(n, z, c, v);
+        self.resume_jump = None;
+        self.pc = addr;
+    }
+
     pub fn finish_call(&mut self, ctx: &mut Ctx, k: usize, lo: Option<T>, hi: Option<T>) {
         let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.named_sym(&format!("clob{k}.{what}"), w);
         self.regs[0] = lo.unwrap_or_else(|| clob(ctx, "r0", 32));
@@ -657,6 +678,26 @@ impl Machine {
                 } else {
                     ctx.tm.sub(acc, p)
                 };
+                self.set(rd, v)
+            }
+            Op::MulHalves {
+                rd,
+                rn,
+                rm,
+                ra,
+                n_top,
+                m_top,
+            } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let a = ctx.tm.extract(a, if n_top { 16 } else { 0 }, 16);
+                let b = ctx.tm.extract(b, if m_top { 16 } else { 0 }, 16);
+                let (a, b) = (ctx.tm.sext(a, 32), ctx.tm.sext(b, 32));
+                let mut v = ctx.tm.mul(a, b);
+                if let Some(ra) = ra {
+                    // The Q flag an overflowing accumulation sets is not observable from C.
+                    let acc = self.reg(ctx, ra);
+                    v = ctx.tm.add(v, acc);
+                }
                 self.set(rd, v)
             }
             Op::MulLong {

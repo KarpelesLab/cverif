@@ -31,15 +31,19 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn compile(src: &Path, level: &str, extra: &[&str]) -> PathBuf {
+    compile_for(src, "cortex-m3", level, extra)
+}
+
+fn compile_for(src: &Path, cpu: &str, level: &str, extra: &[&str]) -> PathBuf {
     let stem = src.file_stem().unwrap().to_string_lossy();
     let tag: String = extra
         .iter()
         .flat_map(|e| e.chars())
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    let obj = tmp(&format!("{stem}{level}{tag}.o"));
+    let obj = tmp(&format!("{stem}-{cpu}{level}{tag}.o"));
     let out = Command::new(GCC)
-        .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
+        .args(["-mthumb", &format!("-mcpu={cpu}"), "-ffreestanding", "-c", level])
         .args(extra)
         .arg(src)
         .arg("-o")
@@ -329,4 +333,140 @@ fn cfeature_mutants_are_rejected() {
         ],
         &[1, 14],
     );
+}
+
+// ----- other CPUs, external calls -------------------------------------------------------------
+
+/// Like `expect_equivalent`, for another CPU.
+fn expect_equivalent_on(cpu: &str, file: &str, bounded: &[&str]) {
+    if !have_gcc() {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    let src = corpus(file);
+    for level in LEVELS {
+        let r = check_obj(&compile_for(&src, cpu, level, &[]), &src);
+        assert!(!r.funcs.is_empty(), "{file} {cpu} {level}: nothing verified");
+        for f in &r.funcs {
+            let ok = match &f.status {
+                Status::Proved => true,
+                Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+                _ => false,
+            };
+            assert!(ok, "{file} {cpu} {level}: unexpected results\n{}", describe(&r));
+        }
+        assert!(r.data_issues.is_empty(), "{file} {cpu} {level}:\n{}", describe(&r));
+        assert!(r.score() > 50.0, "{file} {cpu} {level}: score {}", r.score());
+    }
+}
+
+/// Every mutant must be reported as a mismatch in exactly the function it changes.
+fn expect_mutants_rejected(cpu: &str, file: &str, levels: &[&str], mutants: &[(u32, &str)]) {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus(file);
+    for level in levels {
+        for &(n, func) in mutants {
+            let obj = compile_for(&src, cpu, level, &[&format!("-DMUTANT={n}")]);
+            let r = check_obj(&obj, &src);
+            let ctx = format!("{file} mutant {n} ({func}) on {cpu} at {level}");
+            assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
+            for f in &r.funcs {
+                if f.name == func {
+                    let data = !r.data_issues.is_empty();
+                    assert!(matches!(f.status, Status::Mismatch(_)) || data, "{ctx}: {:?}", f.status);
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                }
+            }
+        }
+    }
+}
+
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "m_add"),
+    (2, "m_cmp"),
+    (3, "m_const"),
+    (4, "m_loop"),
+    (5, "m_store"),
+    (6, "m_call"),
+    (7, "m_backdoor"),
+    (8, "m_table"),
+    (9, "m_order"),
+    (10, "m_shift"),
+];
+
+const CALL_MUTANTS: &[(u32, &str)] = &[
+    (1, "x_out"),
+    (2, "x_which"),
+    (3, "x_buf"),
+    (4, "x_nested"),
+    (5, "x_div64"),
+    (6, "x_str"),
+    (7, "x_stackarg"),
+    (8, "x_strlen"),
+    (9, "x_shift64"),
+    (10, "x_stale_store"),
+];
+
+/// Thumb-1 only: no IT blocks, no wide instructions, library calls for division and switches.
+#[test]
+fn cortex_m0() {
+    expect_equivalent_on("cortex-m0", "arith.c", &[]);
+    expect_equivalent_on("cortex-m0", "memory.c", &[]);
+    expect_equivalent_on("cortex-m0", "calls.c", &["fact"]);
+    expect_equivalent_on("cortex-m0", "mutants.c", &[]);
+}
+
+#[test]
+fn cortex_m0_control() {
+    expect_equivalent_on("cortex-m0", "control.c", &["sum_n", "gcd"]);
+}
+
+#[test]
+fn cortex_m0_mutants() {
+    expect_mutants_rejected("cortex-m0", "mutants.c", &["-O1", "-Os"], MUTANTS);
+}
+
+#[test]
+fn cortex_m4() {
+    expect_equivalent_on("cortex-m4", "arith.c", &[]);
+    expect_equivalent_on("cortex-m4", "memory.c", &[]);
+    expect_equivalent_on("cortex-m4", "calls.c", &["fact"]);
+    expect_equivalent_on("cortex-m4", "mutants.c", &[]);
+}
+
+#[test]
+fn cortex_m4_control() {
+    expect_equivalent_on("cortex-m4", "control.c", &["sum_n", "gcd"]);
+}
+
+#[test]
+fn cortex_m4_mutants() {
+    expect_mutants_rejected("cortex-m4", "mutants.c", &["-O2"], MUTANTS);
+}
+
+/// Out-parameters and buffers on the stack, runtime helpers, argument passing, string literals.
+#[test]
+fn extcalls() {
+    expect_equivalent("extcalls.c", &[]);
+}
+
+#[test]
+fn extcalls_other_cpus() {
+    expect_equivalent_on("cortex-m0", "extcalls.c", &[]);
+    expect_equivalent_on("cortex-m4", "extcalls.c", &[]);
+}
+
+#[test]
+fn unmodified_call_mutant_source_is_proved() {
+    expect_equivalent("mutants_x.c", &[]);
+    expect_equivalent_on("cortex-m0", "mutants_x.c", &[]);
+}
+
+#[test]
+fn call_mutants_are_rejected() {
+    expect_mutants_rejected("cortex-m3", "mutants_x.c", LEVELS, CALL_MUTANTS);
+    expect_mutants_rejected("cortex-m0", "mutants_x.c", &["-O1", "-Os"], CALL_MUTANTS);
 }

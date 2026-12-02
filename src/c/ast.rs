@@ -275,6 +275,8 @@ pub struct Program {
     pub ncov: u32,
     /// Coverage point -> (function index, location).
     pub cov_info: Vec<(u32, Loc)>,
+    /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
+    pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,

@@ -83,6 +83,10 @@ pub struct Ctx {
     pub private_bases: HashSet<T>,
     /// Wall-clock deadline for the current function.
     pub deadline: Option<std::time::Instant>,
+    /// Symbols standing for values the C standard leaves unspecified beyond a constraint (the
+    /// magnitude of a `strcmp` result): a proof may rely on the constraint but a refutation that
+    /// depends on the symbol is not a real difference.
+    pub unspecified: HashSet<T>,
     named: HashMap<String, T>,
 }
 
@@ -99,6 +103,7 @@ impl Ctx {
             limits,
             private_bases: HashSet::new(),
             deadline: None,
+            unspecified: HashSet::new(),
             named: HashMap::new(),
         }
     }
@@ -372,6 +377,64 @@ impl Ctx {
         self.tm.and(a, b)
     }
 
+    /// Split a pointer into a private object's base and the offset from it.  None if `t` is not
+    /// exactly one private base plus a term free of private addresses.
+    pub fn private_split(&mut self, t: T) -> Option<(T, T)> {
+        let base = if self.private_bases.contains(&t) {
+            t
+        } else {
+            let (ts, _) = self.tm.linear(t);
+            let mut it = ts.iter().filter(|x| self.private_bases.contains(&x.0));
+            match (it.next(), it.next()) {
+                (Some(&(b, 1)), None) => b,
+                _ => return None,
+            }
+        };
+        let off = self.tm.sub(t, base);
+        if self.mentions_private(off) {
+            None
+        } else {
+            Some((base, off))
+        }
+    }
+
+    /// Does `t` depend on the contents of never-written private memory (an indeterminate value)?
+    pub fn mentions_uninit(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if let crate::term::Node::Load(m, _) = self.tm.node(x)
+                && *m >= UNINIT_EPOCH
+            {
+                return true;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+        }
+        false
+    }
+
+    /// Does `t` depend on a value the C standard leaves unspecified?
+    pub fn mentions_unspecified(&self, t: T) -> bool {
+        if self.unspecified.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.unspecified.contains(&x) {
+                return true;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+        }
+        false
+    }
+
     /// Does `t` mention the address of a private object?
     pub fn mentions_private(&self, t: T) -> bool {
         let mut seen = HashSet::new();
@@ -387,6 +450,27 @@ impl Ctx {
         }
         false
     }
+}
+
+/// 64-bit product in the shape 32-bit code computes it: from the halves of the operands.  Both
+/// executors build products through this function so that they arrive at the same term.
+pub fn mul64(tm: &mut Terms, a: T, b: T) -> T {
+    use crate::term::Node;
+    let widened = |tm: &Terms, t: T| matches!(tm.node(t), Node::ZExt(_) | Node::SExt(_) | Node::Const(_));
+    if tm.width(a) != 64 || (widened(tm, a) && widened(tm, b)) {
+        return tm.mul(a, b);
+    }
+    let (al, ah) = (tm.extract(a, 0, 32), tm.extract(a, 32, 32));
+    let (bl, bh) = (tm.extract(b, 0, 32), tm.extract(b, 32, 32));
+    let (za, zb) = (tm.zext(al, 64), tm.zext(bl, 64));
+    let full = tm.mul(za, zb);
+    let lo = tm.extract(full, 0, 32);
+    let carry = tm.extract(full, 32, 32);
+    let x1 = tm.mul(ah, bl);
+    let x2 = tm.mul(al, bh);
+    let hi = tm.add(x1, x2);
+    let hi = tm.add(hi, carry);
+    tm.concat(hi, lo)
 }
 
 /// Where the AAPCS places an argument.
@@ -428,6 +512,21 @@ pub fn arg_locs(widths: &[u8]) -> Vec<ArgLoc> {
             }
         })
         .collect()
+}
+
+/// A local object of the C program whose address has been handed to an external function.
+/// From then on every external call may read and modify it.
+#[derive(Clone, Debug)]
+pub struct Escaped {
+    /// The object's private base address on the C side.
+    pub base: T,
+    pub size: u32,
+    pub name: String,
+    /// Contents at the call: (offset, size in bytes, value).  The value is None where the C
+    /// program left the bytes indeterminate (never written, padding): the binary may hold anything there.
+    pub pre: Vec<(u32, u8, Option<T>)>,
+    /// Contents after the call: fresh symbols shared by both sides.  Empty if the call does not return.
+    pub post: Vec<(u32, u8, T)>,
 }
 
 /// Where one 32-bit word of an argument is passed.
@@ -489,4 +588,6 @@ pub struct Event {
     /// Symbol standing for the returned value, and its signedness.
     pub ret: Option<(T, bool)>,
     pub noreturn: bool,
+    /// Local objects reachable by the callee, in discovery order.
+    pub escaped: Vec<Escaped>,
 }
