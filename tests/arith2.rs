@@ -1,0 +1,264 @@
+//! The arithmetic corpus: division and remainder by constants in every width, widening and
+//! high multiplies, double-word arithmetic and the usual bit tricks, compiled by gcc and
+//! clang for every supported target at every optimisation level and proved equivalent to
+//! the source; and a set of arithmetic miscompilations that must all be rejected.
+//!
+//! The tests skip themselves when a compiler is not installed.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const GCC: &str = "arm-none-eabi-gcc";
+const CLANG: &str = "clang";
+const ALL_LEVELS: &[&str] = &["-Oz", "-Os", "-O0", "-O1", "-O2", "-O3"];
+
+#[derive(Clone, Copy)]
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC_M3: Toolchain = Toolchain {
+    name: "gcc-m3",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
+const GCC_M0: Toolchain = Toolchain {
+    name: "gcc-m0",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m0"],
+};
+const GCC_M4: Toolchain = Toolchain {
+    name: "gcc-m4",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m4"],
+};
+const GCC_M35P: Toolchain = Toolchain {
+    name: "gcc-m35p",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m35p+nodsp", "-msoft-float"],
+};
+const CLANG_M0PLUS: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: CLANG,
+    flags: &[
+        "--target=armv6m-none-eabi",
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+const CLANG_M3: Toolchain = Toolchain {
+    name: "clang-m3-rwpi",
+    cc: CLANG,
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+};
+const CLANG_M35P: Toolchain = Toolchain {
+    name: "clang-m35p-rwpi",
+    cc: CLANG,
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mcpu=cortex-m35p+nodsp",
+        "-mthumb",
+        "-msoft-float",
+        "-frwpi",
+    ],
+};
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+fn check_obj(obj: &Path, src: &Path) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let src = src.to_path_buf();
+    // Term construction recurses deeply; use a generous stack like the CLI does.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            // A work budget, not a time limit, so that the outcome does not depend on the machine.
+            let opts = Options {
+                work_limit: 30_000,
+                time_limit: Duration::from_secs(900),
+                ..Default::default()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn describe(r: &Report) -> String {
+    let mut s = String::new();
+    for f in &r.funcs {
+        if f.status != Status::Proved {
+            s.push_str(&format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()));
+        }
+    }
+    s
+}
+
+/// Functions known not to be decided for some compilers.  They are never allowed to be
+/// reported as different, only as undecided.
+///
+/// * `ud64_10`, `um64_10`: gcc divides the double word by 5 and then halves the quotient,
+///   where the normal form halves first; relating the two needs a division circuit.
+/// * `mulhi64`: clang's carry chain for the high half of a 64x64 product is left to the
+///   SAT solver, which does not always finish within the budget.
+fn known_gap(tc: &Toolchain, name: &str) -> bool {
+    match name {
+        "ud64_10" | "um64_10" => tc.cc == GCC,
+        "mulhi64" => tc.cc == CLANG,
+        _ => false,
+    }
+}
+
+impl Toolchain {
+    fn try_compile(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("arith2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let tag: String = extra
+            .iter()
+            .flat_map(|e| e.chars())
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let obj = dir.join(format!("{stem}-{}{level}{tag}.o", self.name));
+        let out = Command::new(self.cc)
+            .args(self.flags)
+            .args(["-ffreestanding", "-c", level, "-I"])
+            .arg(corpus("include"))
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(obj)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    fn compile(&self, src: &Path, level: &str, extra: &[&str]) -> PathBuf {
+        self.try_compile(src, level, extra)
+            .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
+    }
+
+    fn available(&self) -> bool {
+        let ok = self
+            .try_compile(&corpus("mutants_a.c"), "-Os", &["-DCVERIF_PROBE"])
+            .is_ok();
+        if !ok {
+            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
+        }
+        ok
+    }
+
+    /// Everything in `arith2.c` is proved at every level, bar the known gaps.
+    fn expect_proved(&self) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus("arith2.c");
+        for level in ALL_LEVELS {
+            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            let ctx = format!("arith2.c {} {level}", self.name);
+            assert!(r.funcs.len() > 200, "{ctx}: only {} functions", r.funcs.len());
+            assert!(!r.has_mismatch(), "{ctx}:\n{}", describe(&r));
+            for f in &r.funcs {
+                let ok = match &f.status {
+                    Status::Proved => true,
+                    Status::Inconclusive(_) | Status::Bounded(_) => known_gap(self, &f.name),
+                    _ => false,
+                };
+                assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
+            }
+        }
+    }
+
+    /// Each mutant is found, in the function it changes and nowhere else.
+    fn expect_rejected(&self) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus("mutants_a.c");
+        for level in ["-Os", "-O2"] {
+            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            assert!(
+                r.funcs.iter().all(|f| f.status == Status::Proved),
+                "mutants_a.c unmodified, {} {level}:\n{}",
+                self.name,
+                describe(&r)
+            );
+            for &(n, func) in MUTANTS {
+                let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let ctx = format!("mutant {n} ({func}) with {} at {level}", self.name);
+                assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
+                for f in &r.funcs {
+                    if f.name == func {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{ctx}: {:?}", f.status);
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "a_div10"),      // wrong reciprocal
+    (2, "a_div7"),       // shift off by one
+    (3, "a_sdiv8"),      // rounding of negative dividends (shift)
+    (4, "a_sdiv10"),     // rounding of negative dividends (floor)
+    (5, "a_add64"),      // missing carry
+    (6, "a_sub"),        // swapped operands
+    (7, "a_below"),      // signed instead of unsigned compare
+    (8, "a_divisible3"), // wrong bound in a remainder test
+    (9, "a_mulhi"),      // unsigned instead of signed high multiply
+    (10, "a_rotl5"),     // wrong rotate amount
+    (11, "a_lt64"),      // double-word compare ignoring the low words
+    (12, "a_clamp"),     // saturation limit off by one
+    (13, "a_smod7"),     // unsigned remainder of a signed value
+    (14, "a_ptrdiff"),   // wrong element size
+    (15, "a_clz"),       // count off by one
+    (16, "a_mul100"),    // multiplication by a nearby constant
+];
+
+macro_rules! matrix {
+    ($($proved:ident, $rejected:ident => $tc:expr;)*) => {$(
+        #[test]
+        fn $proved() {
+            $tc.expect_proved();
+        }
+
+        #[test]
+        fn $rejected() {
+            $tc.expect_rejected();
+        }
+    )*};
+}
+
+matrix! {
+    gcc_m3_proved, gcc_m3_mutants => GCC_M3;
+    gcc_m0_proved, gcc_m0_mutants => GCC_M0;
+    gcc_m4_proved, gcc_m4_mutants => GCC_M4;
+    gcc_m35p_proved, gcc_m35p_mutants => GCC_M35P;
+    clang_m0plus_proved, clang_m0plus_mutants => CLANG_M0PLUS;
+    clang_m3_proved, clang_m3_mutants => CLANG_M3;
+    clang_m35p_proved, clang_m35p_mutants => CLANG_M35P;
+}
