@@ -562,8 +562,15 @@ impl Terms {
             return self.resize(q, w, false);
         }
         // floor(M*x / 2^s) = trunc(x / d) + (x >> (n-1))
-        let q = if d > mask(n) >> 1 {
+        let smin = (mask(n) >> 1) + 1;
+        let q = if d > smin {
             self.konst(n, 0)
+        } else if d == smin {
+            // 2^(n-1) is not a positive n-bit number, but INT_MIN / 2^(n-1) is -1:
+            // divide by the bit pattern (which reads as -2^(n-1)) and negate.
+            let k = self.konst(n, d);
+            let q = self.sdiv(x, k);
+            self.neg(q)
         } else {
             let k = self.konst(n, d);
             self.sdiv(x, k)
@@ -756,22 +763,37 @@ impl Terms {
         self.intern(Node::AShr(a, b), w)
     }
 
+    // The constant-amount shifts take the amount as a number, not as a term of the operand's
+    // width: an amount that does not fit in that width must not wrap around.
+
     pub fn shl_c(&mut self, a: T, c: u32) -> T {
         let w = self.width(a);
-        let k = self.konst(w, c as u64);
-        self.shl(a, k)
+        if c >= w as u32 {
+            return self.konst(w, 0);
+        }
+        self.scale(a, 1u64 << c)
     }
 
     pub fn lshr_c(&mut self, a: T, c: u32) -> T {
         let w = self.width(a);
-        let k = self.konst(w, c as u64);
-        self.lshr(a, k)
+        if c >= w as u32 {
+            return self.konst(w, 0);
+        }
+        if c == 0 {
+            return a;
+        }
+        let hi = self.extract(a, c as u8, w - c as u8);
+        self.zext(hi, w)
     }
 
     pub fn ashr_c(&mut self, a: T, c: u32) -> T {
         let w = self.width(a);
-        let k = self.konst(w, c as u64);
-        self.ashr(a, k)
+        let c = c.min(w as u32 - 1) as u8;
+        if c == 0 {
+            return a;
+        }
+        let hi = self.extract(a, c, w - c);
+        self.sext(hi, w)
     }
 
     pub fn clz(&mut self, a: T) -> T {
