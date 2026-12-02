@@ -210,7 +210,7 @@ impl Rng {
             _ => (r >> 16) as u32 & 0x7fff_ffff,
         };
         // Low words of doubles are mostly zero, so that the special high words mean something.
-        if k % 2 == 0 && k < 16 && r % 3 == 0 {
+        if k.is_multiple_of(2) && k < 16 && r.is_multiple_of(3) {
             0
         } else {
             v | sign
