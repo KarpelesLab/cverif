@@ -1283,6 +1283,109 @@ fn peak_kb() -> Option<u64> {
     status_kb("VmHWM:")
 }
 
+// ----- loops proved by induction ------------------------------------------------------------------------
+
+const SUM: &str = "unsigned f(const unsigned char *p, unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s += p[i]; return s; }";
+const FILL: &str =
+    "void f(unsigned char *p, unsigned n, int v) { for (unsigned i = 0; i < n; i++) p[i] = (unsigned char)v; }";
+const SUM_GOOD: &str = "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr";
+const FILL_GOOD: &str = "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n adds r3, #1\n b 1b\n2: bx lr";
+
+/// (name, source, body of `f`): loops that match the source for the first iterations, or in
+/// every iteration but one.
+const LOOPS: &[(&str, &str, &str)] = &[
+    (
+        "differs-at-iteration-1000",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n cmp r2, #1000\n it eq\n addeq r3, #1\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "differs-at-iteration-131072",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n cmp r2, #0x20000\n it eq\n eoreq r3, r3, #0x80000000\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "exit-test-off-by-one",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhi 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "signed-exit-test",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bge 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "induction-variable-wraps-at-16-bits",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n uxth r2, r2\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "accumulator-truncated",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n bic r3, r3, #0x40000000\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "unrolled-copy-differs",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n cmp r2, r1\n bhs 2f\n ldrsb.w r12, [r0, r2]\n add r3, r12\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "peeled-first-iteration-right-loop-wrong",
+        SUM,
+        "movs r3, #0\n movs r2, #0\n cbz r1, 2f\n ldrb r3, [r0]\n movs r2, #1\n1: cmp r2, r1\n bhs 2f\n ldrb.w r12, [r0, r2]\n add r3, r3, r12, lsl #1\n adds r2, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "store-before-the-exit-test",
+        FILL,
+        "movs r3, #0\n1: strb r2, [r0, r3]\n adds r3, #1\n cmp r3, r1\n blo 1b\n bx lr",
+    ),
+    (
+        "store-moved-past-the-increment",
+        FILL,
+        "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n adds r3, #1\n strb r2, [r0, r3]\n b 1b\n2: bx lr",
+    ),
+    (
+        "extra-store-on-one-iteration",
+        FILL,
+        "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n adds r3, #1\n cmp r3, #4096\n it eq\n strbeq r2, [r0, r1]\n b 1b\n2: bx lr",
+    ),
+    (
+        "stored-value-changes-late",
+        FILL,
+        "movs r3, #0\n1: cmp r3, r1\n bhs 2f\n strb r2, [r0, r3]\n adds r3, #1\n tst r3, #0x800\n it ne\n addne r2, #1\n b 1b\n2: bx lr",
+    ),
+];
+
+/// A loop proved by induction is proved for every iteration count: a binary whose loop goes
+/// wrong late, or in one unrolled copy, or one step past the exit, must never be PROVED.
+/// (BOUNDED is an honest answer: the report says the proof stops at the exploration bound.)
+#[test]
+fn loop_mutants_are_not_proved() {
+    if !have(GCC) {
+        return;
+    }
+    for (tag, source, good) in [("sum", SUM, SUM_GOOD), ("fill", FILL, FILL_GOOD)] {
+        let r = assumed(&format!("loop-{tag}-good"), source, good);
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag} (faithful): {} {}", f.status.label(), f.status.detail());
+        assert!(
+            matches!(f.status, Status::Proved | Status::Bounded(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+    let mut bad = Vec::new();
+    for (tag, source, wrong) in LOOPS {
+        let r = assumed(&format!("loop-{tag}"), source, wrong);
+        let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
+        eprintln!("{tag}: {} {}", f.status.label(), f.status.detail());
+        if f.status == Status::Proved {
+            bad.push(format!("{tag}: PROVED"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 // ----- coverage and score arithmetic ---------------------------------------------------------------
 
 #[test]
