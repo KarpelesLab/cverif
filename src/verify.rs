@@ -651,10 +651,23 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
 }
 
 fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
+    prove_eq_as(ctx, c, b, what, false)
+}
+
+/// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
+/// floating-point type (`float`) they are when the bits are the same or both are NaN: which NaN
+/// an operation returns is left open.  The relaxed equality is the prover's goal, so a
+/// counterexample is one for which it is false under exact arithmetic.
+fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     if c == b {
         return Ok(());
     }
-    let e = ctx.tm.eq(c, b);
+    let float = float && matches!(ctx.tm.width(c), 32 | 64) && ctx.tm.width(c) == ctx.tm.width(b);
+    let e = if float {
+        crate::fp::same_value(&mut ctx.tm, c, b)
+    } else {
+        ctx.tm.eq(c, b)
+    };
     if std::env::var("CVERIF_DEBUG").is_ok_and(|v| v == "2") {
         eprintln!(
             "solver {what}:\n  source: {}\n  binary: {}",
@@ -697,6 +710,10 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
             crate::explain::report::note_goal(c, b);
             let mut memo = Default::default();
             let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
+            if float && ctx.tm.eval(e, &env, &mut memo) != 0 {
+                // Never report what the relaxed equality accepts (a different NaN).
+                return Err(Stop::Inconclusive(format!("{what}: counterexample not confirmed")));
+            }
             Err(Stop::Mismatch(
                 format!(
                     "{what}: source gives {cv:#x}, binary gives {bv:#x} for {}",
@@ -716,6 +733,28 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
             crate::explain::report::note_goal(c, b);
             Err(Stop::Inconclusive(format!("{what}: prover gave up")))
         }
+    }
+}
+
+/// Is there a `float` (a 4-byte floating-point member) at byte `off` of a value of type `t`?
+fn float_member_at(prog: &Program, t: crate::c::ast::TypeId, off: u32) -> bool {
+    match prog.ty(t) {
+        Type::Float { size: 4 } => off == 0,
+        Type::Array(e, Some(n)) => {
+            let es = prog.size_of(*e).unwrap_or(0);
+            es > 0 && off / es < *n && float_member_at(prog, *e, off % es)
+        }
+        Type::Record(r) => {
+            let rec = &prog.records[*r as usize];
+            !rec.is_union
+                && rec.fields.iter().any(|f| {
+                    f.bits.is_none()
+                        && off >= f.offset
+                        && off - f.offset < prog.size_of(f.ty).unwrap_or(0)
+                        && float_member_at(prog, f.ty, off - f.offset)
+                })
+        }
+        _ => false,
     }
 }
 
@@ -753,6 +792,26 @@ fn compare_world(
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
         }
+        // The source's last store there was through a floating-point lvalue (and nothing it
+        // stored since overlaps it): compared modulo NaN.
+        let float = c_log
+            .iter()
+            .rev()
+            .find(|w| match ctx.tm.const_diff(w.addr, addr) {
+                Some(d) => {
+                    let d = d as u32 as i32 as i64;
+                    d < size as i64 && d + w.size as i64 > 0
+                }
+                None => true,
+            })
+            .is_some_and(|w| w.float && w.addr == addr && w.size == size);
+        let mut eq = |ctx: &mut Ctx, c: T, b: T, what: &str| {
+            if float {
+                prove_eq_as(ctx, c, b, what, true)
+            } else {
+                eq(ctx, c, b, what)
+            }
+        };
         crate::explain::report::note_addr(addr);
         let at = ctx.tm.show(addr);
         let what = format!("{what}: {size}-byte value stored at {at}");
@@ -1268,6 +1327,19 @@ fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>
     Ok(Some(out))
 }
 
+/// Is entry `i` of `ev.args` a whole floating-point value (a `float` or `double` argument, or
+/// an element of a homogeneous floating-point aggregate passed as such)?
+fn float_arg(ctx: &Ctx, ev: &Event, i: usize) -> bool {
+    let mut k = 0;
+    for &(n, class) in &ev.fp.groups {
+        if i < k + n {
+            return class.is_some_and(|(elem, _)| ctx.tm.width(ev.args[i].0) == elem);
+        }
+        k += n;
+    }
+    false
+}
+
 /// The value of an argument passed in the given words.
 fn read_words(ctx: &mut Ctx, image: &Image, m: &mut Machine, words: &[Word]) -> T {
     let sp = m.regs[13];
@@ -1337,7 +1409,12 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             }
             None => (expect, got),
         };
-        match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
+        if float_arg(ctx, ev, i) && ctx.tm.width(expect) == ctx.tm.width(val) {
+            // A floating-point argument: which NaN is passed is left open.
+            prove_eq_as(ctx, expect, got, &what, true)?;
+        } else {
+            match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
+        }
     }
     match_memory(ctx, job, cx, esc, m, ev, k)
 }
@@ -2489,11 +2566,12 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         };
                         let k = ctx.tm.konst(n as u8 * 8, bits);
                         let (want, got) = (ctx.tm.and(want, k), ctx.tm.and(got, k));
-                        prove_eq(
+                        prove_eq_as(
                             ctx,
                             want,
                             got,
                             &format!("bytes {off}..{} of the returned structure", off + n),
+                            n == 4 && float_member_at(p, f.ty.ret, off),
                         )?;
                         off += n;
                     }
@@ -2509,12 +2587,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     } else {
                         m.fregs[0]
                     };
-                    prove_eq(ctx, v, got, "return value")?;
+                    prove_eq_as(ctx, v, got, "return value", true)?;
                 } else if let Some(v) = ret {
                     let w = ctx.tm.width(v);
+                    let float = p.is_float(f.ty.ret);
                     if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
-                        prove_eq(ctx, v, got, "return value")?;
+                        prove_eq_as(ctx, v, got, "return value", float)?;
                     } else {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
                         if let Some((base, off)) = ctx.private_split(expect)
@@ -2532,7 +2611,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                                 ));
                             }
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
-                            prove_eq(ctx, expect, m.regs[0], "return value")?;
+                            prove_eq_as(ctx, expect, m.regs[0], "return value", float)?;
                         }
                     }
                 }

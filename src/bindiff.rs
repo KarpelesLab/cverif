@@ -1143,6 +1143,13 @@ struct Facts {
     fret_hi_diff: bool,
     /// A floating-point argument register differs at a call: the first such difference.
     fcall_diff: Option<String>,
+    /// Two values differ only in which NaN they are, read as floating-point values of their
+    /// width (a stored word, an argument): the first such difference.
+    nan_only: Option<String>,
+    /// The result in r0 (r1:r0) / s0 (d0) differs only in which NaN it is, read as a value of
+    /// this many bits.  The source, when there is one, says whether that is a difference.
+    nan_ret_r: Option<(String, u8)>,
+    nan_ret_s: Option<(String, u8)>,
     /// Argument words that differ at a call: callee -> mask of words it must not read, and
     /// the first such difference.
     needs: BTreeMap<String, (u8, BTreeMap<u8, String>)>,
@@ -1345,6 +1352,35 @@ fn explain_terms(ctx: &Ctx, sp: &Space, va: T, vb: T, env: &Env) -> String {
 }
 
 /// Prove two observable values equal, or report the input that tells them apart.
+/// Do `va` and `vb` differ only in which NaN they are, as floating-point values of their
+/// width?  Machine code says nothing about types, so such a difference is a possible one only.
+fn nan_only(ctx: &mut Ctx, va: T, vb: T) -> bool {
+    let w = ctx.tm.width(va);
+    if !matches!(w, 32 | 64) || ctx.tm.width(vb) != w {
+        return false;
+    }
+    // Equal on this path is no difference at all, NaN or not.
+    let exact = ctx.tm.eq(va, vb);
+    if ctx.implied(exact) {
+        return false;
+    }
+    let e = crate::fp::same_value(&mut ctx.tm, va, vb);
+    ctx.implied(e)
+}
+
+/// [`prove_same`] for a value that may be a floating-point one: a difference only in which NaN
+/// is recorded as a possible difference instead.
+fn prove_same_or_nan(ctx: &mut Ctx, sp: &Space, facts: &mut Facts, va: T, vb: T, what: &str) -> R<()> {
+    match difference(ctx, sp, va, vb, what)? {
+        None => Ok(()),
+        Some(how) if nan_only(ctx, va, vb) => {
+            facts.nan_only.get_or_insert(format!("{what}: {how}"));
+            Ok(())
+        }
+        Some(how) => Err(Stop::Mismatch(format!("{what}: {how}"), None)),
+    }
+}
+
 fn prove_same(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<()> {
     match difference(ctx, sp, va, vb, what)? {
         None => Ok(()),
@@ -1576,9 +1612,10 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
                 }
                 if x.write {
                     let at = ctx.tm.show(x.addr);
-                    prove_same(
+                    prove_same_or_nan(
                         ctx,
                         sp,
+                        facts,
                         x.val,
                         y.val,
                         &format!("value written to the peripheral register at {at} {what}"),
@@ -1625,7 +1662,14 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
                 "{what}: a stack address is stored at {at} (the extent of stack objects is unknown without the source)"
             )));
         }
-        prove_same(ctx, sp, va, vb, &format!("{what}: {size}-byte value stored at {at}"))?;
+        prove_same_or_nan(
+            ctx,
+            sp,
+            facts,
+            va,
+            vb,
+            &format!("{what}: {size}-byte value stored at {at}"),
+        )?;
         for t in [addr, va, vb] {
             facts.always(ctx, t);
         }
@@ -1708,17 +1752,44 @@ fn garbage(ctx: &Ctx, t: T) -> bool {
 fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name: &str) -> R<()> {
     let sp = job.sp;
     let sp0 = job.regs[0][13];
+    let words: Vec<(T, T)> = (0..ARG_WORDS)
+        .map(|i| {
+            if i < 4 {
+                (p.m[0].regs[i], p.m[1].regs[i])
+            } else {
+                let off = 4 * (i as u64 - 4);
+                let (aa, ab) = (
+                    ctx.tm.add_const(p.m[0].regs[13], off),
+                    ctx.tm.add_const(p.m[1].regs[13], off),
+                );
+                (frame_read(ctx, job, p, 0, aa, 4), frame_read(ctx, job, p, 1, ab, 4))
+            }
+        })
+        .collect();
+    // Pairs of words that hold the same double up to which NaN (the base convention passes a
+    // double in an even register pair or 8-byte aligned stack slot).
+    let mut nan_pair = [false; ARG_WORDS];
+    for i in (0..ARG_WORDS).step_by(2) {
+        let ((a0, b0), (a1, b1)) = (words[i], words[i + 1]);
+        if a0 == b0 && a1 == b1 {
+            continue;
+        }
+        let (da, db) = (ctx.tm.concat(a1, a0), ctx.tm.concat(b1, b0));
+        if nan_only(ctx, da, db) {
+            let what = if i < 4 {
+                format!("r{}:r{i} at the call to {name}", i + 1)
+            } else {
+                format!("sp[{}] at the call to {name}", 4 * (i - 4))
+            };
+            facts
+                .nan_only
+                .get_or_insert(format!("{what}: the same double up to which NaN"));
+            nan_pair[i] = true;
+            nan_pair[i + 1] = true;
+        }
+    }
     for i in 0..ARG_WORDS {
-        let (ta, tb) = if i < 4 {
-            (p.m[0].regs[i], p.m[1].regs[i])
-        } else {
-            let off = 4 * (i as u64 - 4);
-            let (aa, ab) = (
-                ctx.tm.add_const(p.m[0].regs[13], off),
-                ctx.tm.add_const(p.m[1].regs[13], off),
-            );
-            (frame_read(ctx, job, p, 0, aa, 4), frame_read(ctx, job, p, 1, ab, 4))
-        };
+        let (ta, tb) = words[i];
         for t in [ta, tb] {
             let (m, s) = facts.deps(ctx, t);
             if m != 0 {
@@ -1727,6 +1798,9 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
             for &id in s.iter() {
                 facts.ret_arg.insert((name.to_string(), i as u8, id));
             }
+        }
+        if nan_pair[i] {
+            continue;
         }
         if i < 4 && (ctx.region(ta).is_some() || ctx.region(tb).is_some()) {
             if ta == tb {
@@ -1764,6 +1838,10 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
         }
         let what = format!("{word} at the call to {name}");
         if let Some(how) = difference(ctx, sp, ta, tb, &what)? {
+            if nan_only(ctx, ta, tb) {
+                facts.nan_only.get_or_insert(format!("{what}: {how}"));
+                continue;
+            }
             let n = facts.needs.entry(name.to_string()).or_default();
             n.0 |= 1 << i;
             n.1.insert(i as u8, format!("{what}: {how}"));
@@ -1779,6 +1857,10 @@ fn compare_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name:
         }
         let what = format!("s{i} at the call to {name}");
         if let Some(how) = difference(ctx, sp, ta, tb, &what)? {
+            if nan_only(ctx, ta, tb) {
+                facts.nan_only.get_or_insert(format!("{what}: {how}"));
+                continue;
+            }
             facts.fcall_diff = Some(format!(
                 "{what}: {how} (not a difference if {name} takes no floating-point argument there)"
             ));
@@ -1997,19 +2079,67 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
                         continue;
                     }
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };
-                    prove_same(ctx, sp, fa, fb, &format!("callee-saved register {name} at return"))?;
+                    prove_same_or_nan(
+                        ctx,
+                        sp,
+                        facts,
+                        fa,
+                        fb,
+                        &format!("callee-saved register {name} at return"),
+                    )?;
                 }
                 // A register both sides leave holding what a call clobbered is no result.
                 let garbage = |ctx: &Ctx, t: T| matches!(ctx.tm.node(t), Node::Sym(id) if ctx.tm.sym_name(*id).starts_with("clob"));
                 for r in 16..32 {
                     let (fa, fb) = (p.m[0].fregs[r], p.m[1].fregs[r]);
                     if fa != fb {
-                        prove_same(ctx, sp, fa, fb, &format!("callee-saved register s{r} at return"))?;
+                        prove_same_or_nan(ctx, sp, facts, fa, fb, &format!("callee-saved register s{r} at return"))?;
                     }
+                }
+                // A result that differs only in which NaN it is (a float in s0 or r0, a double in
+                // d0 or r1:r0): a possible difference, none if the source says it is one.
+                let nan_ret = |ctx: &mut Ctx, (a0, a1): (T, T), (b0, b1): (T, T)| -> Option<u8> {
+                    let (da, db) = (ctx.tm.concat(a1, a0), ctx.tm.concat(b1, b0));
+                    if da == db || a0 == b0 {
+                        None
+                    } else if nan_only(ctx, da, db) {
+                        Some(64)
+                    } else if nan_only(ctx, a0, b0) {
+                        Some(32)
+                    } else {
+                        None
+                    }
+                };
+                let fpair = |m: &Machine| (m.fregs[0], m.fregs[1]);
+                let rpair = |m: &Machine| (m.regs[0], m.regs[1]);
+                let fnan = nan_ret(ctx, fpair(&p.m[0]), fpair(&p.m[1]));
+                let rnan = nan_ret(ctx, rpair(&p.m[0]), rpair(&p.m[1]));
+                let note = |w: u8, reg: &str| {
+                    let what = if w == 64 {
+                        format!("{reg} and the next register")
+                    } else {
+                        reg.into()
+                    };
+                    (format!("{what} at return differ only in which NaN they hold"), w)
+                };
+                if let Some(w) = fnan
+                    && facts.nan_ret_s.is_none()
+                {
+                    facts.nan_ret_s = Some(note(w, "s0"));
+                }
+                if let Some(w) = rnan
+                    && facts.nan_ret_r.is_none()
+                {
+                    facts.nan_ret_r = Some(note(w, "r0"));
                 }
                 // A floating-point result: s0, and s1-s7 for a double or an aggregate.
                 let (a0, b0) = (p.m[0].fregs[0], p.m[1].fregs[0]);
-                if facts.fret0_diff.is_none()
+                if let Some(w) = fnan {
+                    facts
+                        .fret0_diff
+                        .get_or_insert_with(|| "s0 at return: only which NaN differs".into());
+                    facts.fret_hi_diff |= w == 64;
+                } else if facts.fret0_diff.is_none()
                     && !(garbage(ctx, a0) && garbage(ctx, b0))
                     && let Some(how) = difference(ctx, sp, a0, b0, "s0 at return")?
                 {
@@ -2023,14 +2153,23 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
                     }
                 }
                 let (a0, b0) = (p.m[0].regs[0], p.m[1].regs[0]);
-                if facts.ret0_diff.is_none()
+                if let Some(w) = rnan {
+                    facts
+                        .ret0_diff
+                        .get_or_insert_with(|| "r0 at return: only which NaN differs".into());
+                    facts.ret1_diff |= w == 64;
+                } else if facts.ret0_diff.is_none()
                     && !(garbage(ctx, a0) && garbage(ctx, b0))
                     && let Some(how) = difference(ctx, sp, a0, b0, "r0 at return")?
                 {
                     facts.ret0_diff = Some(format!("r0 at return: {how}"));
                 }
                 let (a1, b1) = (p.m[0].regs[1], p.m[1].regs[1]);
-                if !facts.ret1_diff && !(garbage(ctx, a1) && garbage(ctx, b1)) && !sp.corr(ctx, a1, b1) {
+                if rnan.is_none()
+                    && !facts.ret1_diff
+                    && !(garbage(ctx, a1) && garbage(ctx, b1))
+                    && !sp.corr(ctx, a1, b1)
+                {
                     let e = ctx.tm.eq(a1, b1);
                     facts.ret1_diff = !ctx.implied(e);
                 }
@@ -2402,6 +2541,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     // Three-way: both images against the source.
     let mut by_source: HashMap<String, (Verdict, String)> = HashMap::new();
     let mut voids: HashMap<String, bool> = HashMap::new();
+    // Functions the source says return a floating-point value.
+    let mut float_rets: HashMap<String, u8> = HashMap::new();
     // Functions the source has that match it on both sides as far as they were explored, or
     // on which the source check said nothing: (no mismatch, some bound).
     let mut in_source: HashMap<String, (bool, bool)> = HashMap::new();
@@ -2413,6 +2554,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         }
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
             voids.insert(f.name.to_string(), f.ty.ret == VOID);
+            if pa.is_float(f.ty.ret) {
+                float_rets.insert(f.name.to_string(), pa.bits(f.ty.ret));
+            }
         }
         for fa in &ra.funcs {
             let Some(fb) = rb.funcs.iter().find(|f| f.name == fa.name) else {
@@ -2683,7 +2827,33 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             if let Some(why) = &f.slot_diff {
                 weak.push(format!("{why} (not a difference outside the object it was given)"));
             }
-            if let Some(why) = &f.ret0_diff {
+            // A result that differs only in which NaN it is: no difference where the source says
+            // the function returns a floating-point value of that width; a possible one, never
+            // more, without the source; where the source says it returns something else, as
+            // any other difference.
+            let float_ret = float_rets.get(n.as_str()).copied();
+            let with_source = voids.contains_key(n.as_str());
+            let nan_side = |nan: &Option<(String, u8)>| -> (bool, Option<String>) {
+                match nan {
+                    Some((_, w)) if float_ret == Some(*w) => (true, None),
+                    Some((why, _)) if !with_source => (
+                        true,
+                        Some(format!(
+                            "{why} (not a difference if it returns a floating-point value: which NaN is left open)"
+                        )),
+                    ),
+                    _ => (false, None),
+                }
+            };
+            let (r_nan, r_why) = nan_side(&f.nan_ret_r);
+            let (s_nan, s_why) = nan_side(&f.nan_ret_s);
+            let r64 = r_nan && f.nan_ret_r.as_ref().is_some_and(|n| n.1 == 64);
+            let s64 = s_nan && f.nan_ret_s.as_ref().is_some_and(|n| n.1 == 64);
+            weak.extend(r_why);
+            weak.extend(s_why);
+            if let Some(why) = &f.ret0_diff
+                && !r_nan
+            {
                 let known = voids.get(n.as_str()).copied();
                 if read[i][0] {
                     hard = Some(format!("{why} (callers read the result)"));
@@ -2703,14 +2873,20 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             if let Some(why) = &f.fcall_diff {
                 weak.push(why.clone());
             }
+            if let Some(why) = &f.nan_only {
+                weak.push(format!(
+                    "{why} (only which NaN differs: not a difference where the value is a floating-point one)"
+                ));
+            }
             if let Some(why) = &f.fret0_diff
+                && !s_nan
                 && voids.get(n.as_str()) != Some(&true)
             {
                 weak.push(format!(
                     "{why} (not a difference unless it returns a floating-point value)"
                 ));
             }
-            if f.fret_hi_diff && voids.get(n.as_str()) != Some(&true) {
+            if f.fret_hi_diff && !s64 && voids.get(n.as_str()) != Some(&true) {
                 if opts.assume.ret32 {
                     d.conditions.push(
                         "it does not return a double or a floating-point aggregate (s1-s7 differ at return)".into(),
@@ -2722,7 +2898,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     );
                 }
             }
-            if f.ret1_diff && hard.is_none() {
+            if f.ret1_diff && !r64 && hard.is_none() {
                 if read[i][1] {
                     hard = Some("r1 differs at return and callers read it".into());
                 } else if !opts.assume.ret32 {

@@ -182,3 +182,21 @@ float mh_loop(unsigned n, float r) {
         s *= r;
     return s;
 }
+
+/* a number where the source gives a NaN (x - x is NaN for infinities and NaNs) */
+float mh_nan_lost(float x) {
+#if MUTANT == 20
+    return 0.0f;
+#else
+    return x - x;
+#endif
+}
+
+/* a NaN where the source gives a number */
+float mh_nan_made(float x) {
+#if MUTANT == 21
+    return x < 1.0f ? x * 2.0f : __builtin_nanf("");
+#else
+    return x < 1.0f ? x * 2.0f : 1.0f;
+#endif
+}

@@ -712,6 +712,43 @@ impl Prover {
                 }
             }
         }
+        self.fp_lemmas(op, &a, &b, &c, &val);
+        // Signs factor out of products and quotients: operands equal up to sign give results
+        // equal up to the product of those signs, or both NaN.
+        let w = val.len();
+        if matches!(op, FpOp::Mul | FpOp::Div) && matches!(w, 32 | 64) && a.len() == w && b.len() == w {
+            let n = w - 1;
+            let nan_val = self.is_nan_bits(&val);
+            for i in 0..self.fps.len() {
+                let o = &self.fps[i];
+                if o.op != op || o.val.len() != w || o.a.len() != w {
+                    continue;
+                }
+                let (oa, ob, oval) = (o.a.clone(), o.b.clone(), o.val.clone());
+                let mut orders = vec![(oa.clone(), ob.clone())];
+                if op == FpOp::Mul {
+                    orders.push((ob, oa));
+                }
+                for (x, y) in orders {
+                    let ma = self.eq(&a[..n], &x[..n]);
+                    let mb = self.eq(&b[..n], &y[..n]);
+                    let mags = self.and(ma, mb);
+                    if mags == !self.tt {
+                        continue;
+                    }
+                    let fa = self.xor(a[n], x[n]);
+                    let fb = self.xor(b[n], y[n]);
+                    let flip = self.xor(fa, fb);
+                    let mag_eq = self.eq(&val[..n], &oval[..n]);
+                    let s = self.xor(oval[n], flip);
+                    let ds = self.xor(val[n], s);
+                    let same = self.and(mag_eq, !ds);
+                    let nan_o = self.is_nan_bits(&oval);
+                    let both = self.and(nan_val, nan_o);
+                    self.sat.add_clause(&[!mags, same, both]);
+                }
+            }
+        }
         self.fps.push(FpApp {
             op,
             a,
@@ -720,6 +757,89 @@ impl Prover {
             val: val.clone(),
         });
         val
+    }
+
+    /// Is this bit-vector (an IEEE binary32 or binary64 pattern) a NaN?
+    fn is_nan_bits(&mut self, x: &[Lit]) -> Lit {
+        let mbits = if x.len() == 64 { 52 } else { 23 };
+        let n = x.len() - 1;
+        let mut exp = self.tt;
+        for &l in &x[mbits..n] {
+            exp = self.and(exp, l);
+        }
+        let mut mant = !self.tt;
+        for &l in &x[..mbits] {
+            mant = self.or(mant, l);
+        }
+        self.and(exp, mant)
+    }
+
+    fn const_bits(&self, v: u64, w: usize) -> Vec<Lit> {
+        (0..w).map(|i| self.konst(v >> i & 1 == 1)).collect()
+    }
+
+    /// Facts every floating-point operation satisfies, for all operands (they hold of
+    /// `fp::apply`, the semantics counterexamples are checked against): a NaN operand gives a
+    /// NaN, and multiplying by one or minus one, dividing by one, adding minus zero give the
+    /// other operand (negated for minus one), or a NaN when it is a NaN.  They let the prover
+    /// show that two results differ at most in which NaN they are when one side applied such
+    /// an identity and the other could not.
+    fn fp_lemmas(&mut self, op: FpOp, a: &[Lit], b: &[Lit], c: &[Lit], val: &[Lit]) {
+        let w = val.len();
+        if !matches!(w, 32 | 64) {
+            return;
+        }
+        let nan_val = self.is_nan_bits(val);
+        // NaN in, NaN out.
+        let ins: Vec<&[Lit]> = match op {
+            FpOp::Add | FpOp::Mul | FpOp::Div => vec![a, b],
+            FpOp::Fma => vec![a, b, c],
+            FpOp::Sqrt
+            | FpOp::RintEven
+            | FpOp::RintAway
+            | FpOp::RintZero
+            | FpOp::RintPlus
+            | FpOp::RintMinus
+            | FpOp::Ext
+            | FpOp::Trunc => vec![a],
+            _ => vec![],
+        };
+        for x in ins {
+            if matches!(x.len(), 32 | 64) {
+                let n = self.is_nan_bits(x);
+                self.sat.add_clause(&[!n, nan_val]);
+            }
+        }
+        // Identities modulo NaN: (operand that is the constant, the other one, negate).
+        let f = crate::fp::Fmt::of(w as u8);
+        let (one, sign) = (f.one(), f.sign_bit());
+        let cases: Vec<(&[Lit], &[Lit], u64, bool)> = match op {
+            FpOp::Mul => vec![
+                (b, a, one, false),
+                (a, b, one, false),
+                (b, a, one | sign, true),
+                (a, b, one | sign, true),
+            ],
+            FpOp::Div => vec![(b, a, one, false)],
+            FpOp::Add => vec![(b, a, sign, false), (a, b, sign, false)],
+            _ => vec![],
+        };
+        for (k, x, v, neg) in cases {
+            if k.len() != w || x.len() != w {
+                continue;
+            }
+            let kv = self.const_bits(v, w);
+            let is_k = self.eq(k, &kv);
+            let mut want = x.to_vec();
+            if neg {
+                want[w - 1] = !want[w - 1];
+            }
+            let same = self.eq(val, &want);
+            let nan_x = self.is_nan_bits(x);
+            let both = self.and(nan_x, nan_val);
+            // is_k -> same | both
+            self.sat.add_clause(&[!is_k, same, both]);
+        }
     }
 
     /// Pin every floating-point application whose value in the current model is not what the
@@ -1516,6 +1636,40 @@ mod tests {
         let rhs = tm.add(x, y);
         let g = tm.eq(lhs, rhs);
         p.prove(tm, &[], g)
+    }
+
+    /// Results that differ at most in which NaN they are, because one side applied an
+    /// identity (x * 1 = x, signs out of products) on a path where the other could not.
+    #[test]
+    fn floating_point_identities_modulo_nan() {
+        use crate::fp;
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, true);
+        let (s0, s1, r0) = (tm.sym("s0", 32), tm.sym("s1", 32), tm.sym("r0", 32));
+        let one = tm.konst(32, 1);
+        let is1 = tm.eq(r0, one);
+        let k = fp::from_int(&mut tm, r0, false, 32);
+        let p1 = fp::fmul(&mut tm, s1, k);
+        let p2 = fp::fmul(&mut tm, s0, p1);
+        let src = fp::fneg(&mut tm, p2);
+        let ns0 = fp::fneg(&mut tm, s0);
+        let x = tm.ite(is1, ns0, s0);
+        let bin = fp::fmul(&mut tm, s1, x);
+        let g = fp::same_value(&mut tm, src, bin);
+        let v = p.prove(&mut tm, &[is1], g);
+        if let Verdict::Refuted(env) = &v {
+            let mut memo = Default::default();
+            panic!(
+                "refuted: src {:#x} bin {:#x} {:?}",
+                tm.eval(src, env, &mut memo),
+                tm.eval(bin, env, &mut memo),
+                env.syms
+            );
+        }
+        assert!(matches!(v, Verdict::Proved), "{v:?}");
+        // Bit-exact, the same goal is not provable (a signalling NaN is quieted).
+        let e = tm.eq(src, bin);
+        assert!(!matches!(p.prove(&mut tm, &[is1], e), Verdict::Proved));
     }
 
     #[test]

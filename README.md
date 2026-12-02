@@ -384,6 +384,10 @@ difference.
   sides continue after a call with the same s0-s7.  Comparing a soft-float build with a
   hard-float one needs the source: without it, every floating-point argument and result
   travels in different registers.
+* Values that differ only in which NaN they are, read as `float` or `double` (a stored
+  word, an argument, the result), are at most `MAY-DIFFER`, with that explanation: machine
+  code has no types.  With the source, a result the source declares floating-point is no
+  difference at all.
 * An argument register or stack word that differs at a call is no difference if the callee
   is shown not to read it: a function of the images whose behaviour does not depend on it, or
   any function that some call site calls with garbage there (a register an earlier call
@@ -766,9 +770,29 @@ the instructions of the floating-point unit (`VADD`, `VCMP` + `VMRS`, `VCVT`,
 soft-float build, a hard-float build and the source meet on the same terms. A
 proof therefore never relies on reassociation, on a reciprocal, or on any other
 "fast-math" identity, and a counterexample is confirmed with exact IEEE
-arithmetic before it is reported. Which NaN (sign, payload) an operation
-returns is left open, as in C; whether a value is a NaN is exact. Converting an
-out-of-range value to an integer is undefined behaviour.
+arithmetic before it is reported. Converting an out-of-range value to an
+integer is undefined behaviour.
+
+Which NaN (sign, payload) an operation returns is left open, as in C, and
+compilers rely on it: GCC turns `x * 1.0f` into `x`, which keeps a signalling
+NaN that the multiplication would have quieted. So values of a floating-point
+type are compared modulo NaN wherever the program observes them as that type:
+two values are the same when their bits are equal or both are NaNs (an exact
+bit-level test; whether a value is a NaN is never left open). This applies to
+the result of a `float` or `double` function (in r0, r1:r0, s0 or d0), to
+floating-point members of a returned structure, to `float` and `double`
+arguments of external calls (in core or floating-point registers or on the
+stack), to the last value stored through a floating-point lvalue at a location
+compared in memory, and to values written to volatile floating-point objects.
+Everywhere else the comparison is bit-exact. The prover knows, of every
+operation, that a NaN operand gives a NaN, that multiplying by ±1, dividing by 1
+and adding -0 give the other operand up to which NaN, and that signs factor out
+of products and quotients; these hold of the exact arithmetic counterexamples
+are checked against, and a counterexample is one for which the relaxed equality
+is false. The limit: a program that reads the bits of a floating-point value as
+an integer (through a union, `memcpy` or a pointer cast) observes the payload,
+and there the comparison is bit-exact, so a compiler that applied one of these
+identities on one side only shows up as a mismatch for a NaN input.
 
 A fused multiply-add (`VFMA`, `fma()`) rounds once and is a function of its own,
 never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/

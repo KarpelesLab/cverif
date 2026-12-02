@@ -1074,6 +1074,19 @@ pub fn eq(tm: &mut Terms, a: T, b: T) -> T {
     tm.and(o, c)
 }
 
+/// Equality of two values of a floating-point type as a C program observes them through that
+/// type: the same bits, or both NaN (which NaN an operation returns is left open, see the
+/// module documentation).  Exact bit-level formula.
+pub fn same_value(tm: &mut Terms, a: T, b: T) -> T {
+    if a == b {
+        return tm.tru();
+    }
+    let e = tm.eq(a, b);
+    let (na, nb) = (is_nan(tm, a), is_nan(tm, b));
+    let both = tm.and(na, nb);
+    tm.or(e, both)
+}
+
 pub fn unordered(tm: &mut Terms, a: T, b: T) -> T {
     let (a, b) = narrow_pair(tm, a, b);
     let o = ordered(tm, a, b);
@@ -1528,6 +1541,55 @@ mod tests {
         assert!(F32.is_nan(F32.max_min(true, snan, one)));
         assert_eq!(F32.max_min(true, 0x8000_0000, 0), 0);
         assert_eq!(F32.max_min(false, 0, 0x8000_0000), 0x8000_0000);
+    }
+
+    /// The facts `bv::Prover` assumes of every floating-point application hold of `apply`.
+    #[test]
+    fn prover_lemmas_hold() {
+        let mut r = Rng(0x5bd1e995_2545f491);
+        for _ in 0..300_000 {
+            for f in [F32, F64] {
+                let w = f.width();
+                let (a, b, c) = (r.float(f), r.float(f), r.float(f));
+                let same = |v: u64, x: u64| v == x || (f.is_nan(v) && f.is_nan(x));
+                for op in [FpOp::Add, FpOp::Mul, FpOp::Div] {
+                    let v = apply(op, w, w, a, b);
+                    if f.is_nan(a) || f.is_nan(b) {
+                        assert!(f.is_nan(v), "{op:?} {a:#x} {b:#x}");
+                    }
+                }
+                assert!(!(f.is_nan(a) || f.is_nan(b) || f.is_nan(c)) || f.is_nan(f.fma(a, b, c)));
+                for op in [
+                    FpOp::Sqrt,
+                    FpOp::RintEven,
+                    FpOp::RintAway,
+                    FpOp::RintZero,
+                    FpOp::RintPlus,
+                    FpOp::RintMinus,
+                ] {
+                    assert!(!f.is_nan(a) || f.is_nan(apply(op, w, w, a, a)));
+                }
+                let (one, s) = (f.one(), f.sign_bit());
+                assert!(same(apply(FpOp::Mul, w, w, a, one), a));
+                assert!(same(apply(FpOp::Mul, w, w, one, a), a));
+                assert!(same(apply(FpOp::Mul, w, w, a, one | s), a ^ s));
+                assert!(same(apply(FpOp::Mul, w, w, one | s, a), a ^ s));
+                assert!(same(apply(FpOp::Div, w, w, a, one), a));
+                assert!(same(apply(FpOp::Add, w, w, a, s), a));
+                assert!(same(apply(FpOp::Add, w, w, s, a), a));
+                // Signs factor out of products and quotients.
+                for op in [FpOp::Mul, FpOp::Div] {
+                    let v = apply(op, w, w, a, b);
+                    for (x, y, flip) in [(a ^ s, b, s), (a, b ^ s, s), (a ^ s, b ^ s, 0)] {
+                        assert!(same(apply(op, w, w, x, y), v ^ flip), "{op:?} {a:#x} {b:#x}");
+                    }
+                }
+            }
+            let a = r.float(F32);
+            assert!(!F32.is_nan(a) || F64.is_nan(apply(FpOp::Ext, 64, 32, a, a)));
+            let d = r.float(F64);
+            assert!(!F64.is_nan(d) || F32.is_nan(apply(FpOp::Trunc, 32, 64, d, d)));
+        }
     }
 
     #[test]

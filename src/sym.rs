@@ -37,6 +37,9 @@ pub struct Write {
     /// Not a store but the replacement of a whole range by unknown contents (`size` and `val`
     /// are unused): the object at `addr` was handed to code that may have written all of it.
     pub havoc: Option<Havoc>,
+    /// Stored through an lvalue of a floating-point type: observed as that type, the value is
+    /// compared modulo NaN (see [`crate::fp::same_value`]).
+    pub float: bool,
 }
 
 /// Unknown contents of an object of `size` bytes: the byte at offset `o` is the byte at
@@ -250,6 +253,7 @@ impl Ctx {
             val: size,
             guard: None,
             havoc: Some(Havoc { size, mem: id, canon }),
+            float: false,
         });
     }
 
@@ -441,6 +445,11 @@ impl Ctx {
     }
 
     pub fn mem_write(&mut self, mem: &mut Mem, addr: T, size: u8, val: T) {
+        self.mem_write_typed(mem, addr, size, val, false)
+    }
+
+    /// [`Ctx::mem_write`] for a store through an lvalue of a floating-point type (`float`).
+    pub fn mem_write_typed(&mut self, mem: &mut Mem, addr: T, size: u8, val: T, float: bool) {
         debug_assert_eq!(self.tm.width(val), size * 8);
         let region = self.region(addr);
         if region.is_none() {
@@ -457,6 +466,7 @@ impl Ctx {
                         val,
                         guard: Some((e.base, if e.dyn_size.is_some() { DYN_GUARD } else { e.size })),
                         havoc: None,
+                        float,
                     });
                 }
             }
@@ -483,6 +493,7 @@ impl Ctx {
             val,
             guard: None,
             havoc: None,
+            float,
         });
     }
 

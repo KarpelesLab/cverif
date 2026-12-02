@@ -1222,6 +1222,8 @@ pub struct VolAccess {
     pub val: T,
     /// Number of external-call events that precede the access.
     pub event: usize,
+    /// An access to a floating-point object: the value written is compared modulo NaN.
+    pub float: bool,
 }
 
 /// Functions that may return a second time, besides those declared `returns_twice`: the
@@ -1556,7 +1558,8 @@ impl<'a> CExec<'a> {
         self.dyn_bounds(ctx, addr, size)?;
         self.not_const_object(ctx, addr, size);
         self.whole_object_access(ctx, addr, size, ty)?;
-        ctx.mem_write(&mut self.mem, addr, size as u8, v);
+        let float = self.prog().is_float(ty);
+        ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
     }
 
@@ -1696,6 +1699,7 @@ impl<'a> CExec<'a> {
             size,
             val,
             event: self.events.len(),
+            float: false,
         });
         if self.prog().unqual(lv.ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
@@ -1714,6 +1718,7 @@ impl<'a> CExec<'a> {
             size,
             val,
             event: self.events.len(),
+            float: self.prog().is_float(lv.ty),
         });
         Ok(())
     }
@@ -1783,6 +1788,7 @@ impl<'a> CExec<'a> {
             size,
             val,
             event: self.events.len(),
+            float: false,
         });
         val
     }

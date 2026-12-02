@@ -1134,6 +1134,7 @@ impl Machine {
                     size,
                     val,
                     event,
+                    float: false,
                 });
                 return val;
             }
@@ -1160,6 +1161,7 @@ impl Machine {
                     size,
                     val,
                     event,
+                    float: false,
                 });
                 return;
             }
@@ -1168,9 +1170,15 @@ impl Machine {
         if self.volatile_access(ctx, addr, size, true) == Some(true) {
             // The value written is observable: it must be the one the source writes.
             let want = self.vol[self.vol_pos].val;
+            let float = self.vol[self.vol_pos].float;
             self.vol_pos += 1;
             if want != val {
-                let e = ctx.tm.eq(want, val);
+                // A floating-point object: which NaN is written is left open.
+                let e = if float {
+                    crate::fp::same_value(&mut ctx.tm, want, val)
+                } else {
+                    ctx.tm.eq(want, val)
+                };
                 match ctx.check(e) {
                     Ok(()) => {}
                     Err(Some(env)) => {

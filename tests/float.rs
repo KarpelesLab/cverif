@@ -208,6 +208,8 @@ const HF_MUTANTS: &[(u32, &str)] = &[
     (17, "mh_minmax"),
     (18, "mh_fixed"),
     (19, "mh_loop"),
+    (20, "mh_nan_lost"),
+    (21, "mh_nan_made"),
 ];
 
 fn corpus(name: &str) -> PathBuf {
@@ -538,4 +540,46 @@ fn contraction_is_not_proved() {
 #[test]
 fn fast_math_is_not_proved_hard_float() {
     GCC_M4F.expect_fast_math_rejected();
+}
+
+/// Which NaN an operation returns is left open: where the compiler applied `x * 1 = x`,
+/// `x + (-0) = x` or moved a sign out of a product on a path where the source could not (its
+/// operand was not a constant there), or ordered the operands of a commutative operation
+/// differently, the two sides hold different NaNs for a NaN input.  That is no mismatch, for
+/// results, stores, arguments and volatile writes, with either calling convention.
+#[test]
+fn which_nan_is_left_open() {
+    let src = corpus("nan.c");
+    for t in [GCC_M4F, GCC_M3, CLANG_M7] {
+        if !t.available() {
+            continue;
+        }
+        for level in ["-O0", "-O2"] {
+            let r = check_obj(&t.compile(&src, level, &[]), &src);
+            let ctx = format!("nan.c {} {level}", t.name);
+            assert!(r.funcs.len() >= 11, "{ctx}: {} functions", r.funcs.len());
+            for f in &r.funcs {
+                // The reproducer follows a loop in its callee: explored to a bound, or out of
+                // time, but never a mismatch.
+                let looped = matches!(f.name.as_str(), "count_pos" | "scaled_count");
+                assert!(
+                    f.status == Status::Proved || (looped && !matches!(f.status, Status::Mismatch(_))),
+                    "{ctx}: {} is {:?}",
+                    f.name,
+                    f.status
+                );
+            }
+        }
+    }
+}
+
+/// A number where the source gives a NaN, and a NaN where it gives a number, are still
+/// mismatches without a floating-point unit (the hard-float builds are covered above).
+#[test]
+fn nan_mutants_are_rejected_soft_float() {
+    GCC_M3.expect_mutants_rejected_in(
+        "mutants_hf.c",
+        &[(20, "mh_nan_lost"), (21, "mh_nan_made")],
+        &["-O0", "-O2"],
+    );
 }

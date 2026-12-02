@@ -725,6 +725,8 @@ const HF_MUTANTS: &[(u32, &str)] = &[
     (17, "mh_minmax"),
     (18, "mh_fixed"),
     (19, "mh_loop"),
+    (20, "mh_nan_lost"),
+    (21, "mh_nan_made"),
 ];
 
 /// Changed floating-point code compared as machine code (floating-point registers are state
@@ -735,6 +737,34 @@ fn hard_float_mutants() {
     expect_mutants_found_with(GCC_M7, "mutants_hf.c", "-Os", HF_MUTANTS);
     expect_mutants_different_with(GCC_M7, "mutants_hf.c", "-O2", HF_MUTANTS);
     expect_mutants_different_with(CLANG_M33, "mutants_hf.c", "-Os", HF_MUTANTS);
+}
+
+/// Builds that hold different NaNs (one applied `x * 1 = x` where the other multiplied):
+/// without the source at most MAY-DIFFER, never DIFFERENT; with it, equivalent.
+#[test]
+fn nan_only_differences() {
+    for t in [GCC_M4F, GCC_M3] {
+        if !t.available() {
+            continue;
+        }
+        let src = corpus("nan.c");
+        let c = run(&t.build(&src, "-O0", &[]), &t.build(&src, "-O2", &[]), None);
+        assert!(
+            !c.differs(),
+            "{}: a NaN-only difference called DIFFERENT\n{}",
+            t.name,
+            describe(&c)
+        );
+        let f = c.func("mul_known_one").expect("paired");
+        assert!(
+            matches!(&f.verdict, Verdict::MayDiffer(why) if why.contains("NaN")),
+            "{}: {:?}",
+            t.name,
+            f.verdict
+        );
+    }
+    expect_same_with_source((GCC_M4F, "-O0"), (GCC_M4F, "-O2"), &["nan.c"]);
+    expect_same_with_source((GCC_M3, "-O0"), (GCC_M3, "-O2"), &["nan.c"]);
 }
 
 // ----- linked firmware ---------------------------------------------------------------------
