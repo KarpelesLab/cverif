@@ -37,7 +37,9 @@ static inline __attribute__((always_inline)) void wait_for_interrupt(void) {
 /* --- events -------------------------------------------------------------------------- */
 
 void as_disable(void) {
+#if MUTANT != 8
     irq_disable();
+#endif
 }
 
 void as_enable(void) {
@@ -50,18 +52,33 @@ void as_nop(void) {
 
 void as_wfi(void) {
     wait_for_interrupt();
+#if MUTANT == 7
+    wait_for_interrupt();
+#endif
 }
 
 void as_wfe_sev(void) {
+#if MUTANT == 9
+    __asm volatile("wfe\n\tsev\n\twfe");
+#else
     __asm volatile("sev\n\twfe\n\twfe");
+#endif
 }
 
 void as_bkpt(void) {
+#if MUTANT == 4
+    __asm__("bkpt #4");
+#else
     __asm__("bkpt #3");
+#endif
 }
 
 void as_barriers(void) {
+#if MUTANT == 10
+    __asm volatile("dmb");
+#else
     __asm volatile("dsb");
+#endif
     __asm volatile("isb");
 }
 
@@ -71,9 +88,19 @@ u32 as_primask(void) {
 
 /* A critical section: the store happens between the two events. */
 void as_critical(u32 v) {
+#if MUTANT == 1
+    irq_disable();
+    irq_enable();
+    g_shared = v;
+#elif MUTANT == 2
+    irq_enable();
+    g_shared = v;
+    irq_disable();
+#else
     irq_disable();
     g_shared = v;
     irq_enable();
+#endif
 }
 
 /* Save the interrupt state, mask, work, restore. */
@@ -81,12 +108,18 @@ void as_save_restore(u32 v) {
     u32 saved = primask_get();
     irq_disable();
     g_shared += v;
+#if MUTANT == 3
+    primask_set(saved ^ 1);
+#else
     primask_set(saved);
+#endif
 }
 
 u32 as_inc_atomic(void) {
     u32 saved = primask_get();
+#if MUTANT != 11
     irq_disable();
+#endif
     u32 n = ++g_ticks;
     primask_set(saved);
     return n;
@@ -95,8 +128,13 @@ u32 as_inc_atomic(void) {
 /* Events ordered with calls and with volatile accesses. */
 void as_around_call(u32 x) {
     irq_disable();
+#if MUTANT == 6
+    irq_enable();
+    ext_work(x);
+#else
     ext_work(x);
     irq_enable();
+#endif
     ext_work(x + 1);
 }
 
@@ -108,7 +146,11 @@ void as_wait_flag(void) {
 
 u32 as_cond(u32 x) {
     if (x & 1) {
+#if MUTANT == 12
+        __asm volatile("cpsid f" : : : "memory");
+#else
         irq_disable();
+#endif
         g_shared = x;
         irq_enable();
         return 1;
@@ -117,11 +159,19 @@ u32 as_cond(u32 x) {
 }
 
 void as_set_primask(u32 v) {
+#if MUTANT == 13
+    primask_set(v & 3);
+#else
     primask_set(v & 1);
+#endif
 }
 
 u32 as_svc(u32 x) {
+#if MUTANT == 5
+    __asm volatile("svc 6");
+#else
     __asm volatile("svc 5");
+#endif
     return x + 1;
 }
 
@@ -164,7 +214,9 @@ u32 as_try(u32 x) {
     jb_t b;
     if (my_push(&b) == 0) {
         ext_work(x);
+#if MUTANT != 14
         my_pop();
+#endif
         return 0;
     }
     return b.ret;
@@ -179,7 +231,11 @@ u32 as_try_keep(u32 x) {
         my_pop();
         return y;
     }
+#if MUTANT == 15
+    return x + b.ret;
+#else
     return y + b.ret;
+#endif
 }
 
 /* The handler calls out as well. */

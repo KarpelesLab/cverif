@@ -1321,13 +1321,6 @@ impl<'a> CExec<'a> {
         let fname = &self.prog().funcs[self.frames.last().unwrap().func as usize].name;
         let name = format!("&{fname}.<alloca>#{}@{}~{}", self.temps, self.activations, ctx.seg);
         let base = ctx.private_base(&name);
-        // What the binary allocates is aligned for any object.
-        let low = ctx.tm.extract(base, 0, 3);
-        let z3 = ctx.tm.konst(3, 0);
-        let aligned = ctx.tm.eq(low, z3);
-        if !ctx.ub.contains(&aligned) {
-            ctx.ub.push(aligned);
-        }
         match ctx.unique_value(n) {
             Some(c) if c <= MAX_DYN as u64 => {
                 self.objs.insert(base, (c as u32, name));
@@ -2107,6 +2100,14 @@ impl<'a> CExec<'a> {
         if self.prog().is_float(ty) {
             crate::fp::nonzero(&mut ctx.tm, v)
         } else {
+            // The address of a live object, or of a place in it, is not null.
+            if let Some((base, off)) = ctx.private_split(v)
+                && let Some(&(size, _)) = self.objs.get(&base)
+                && let Some(d) = ctx.tm.as_const(off)
+                && d <= if self.dyn_objs.contains_key(&base) { MAX_DYN } else { size } as u64
+            {
+                return ctx.tm.tru();
+            }
             ctx.tm.nonzero(v)
         }
     }

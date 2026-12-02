@@ -580,6 +580,28 @@ fn frame_rule(ctx: &mut Ctx, cond: T, what: impl Fn() -> String) -> R<()> {
     }
 }
 
+/// The source's object at `base` is about to be identified with the binary's storage at `bb`.
+/// What the source run assumed about the object's address (it is aligned for the accesses
+/// made through pointers, it differs from other pointers) must be able to hold there:
+/// otherwise the identification would make the path condition contradictory and everything
+/// after it provable.
+fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
+    let differ = ctx.tm.ne(base, bb);
+    if ctx.check(differ).is_err() {
+        return Ok(());
+    }
+    // They cannot be equal.  (Unless nothing can: a path on which the source's behaviour is
+    // undefined whatever the inputs are, which says nothing about this object.)
+    let never = ctx.tm.fals();
+    if ctx.check(never).is_ok() {
+        return Ok(());
+    }
+    Err(Stop::Unsupported(format!(
+        "{what}: the binary keeps {name} at {}, which contradicts what the source assumes about that address (its alignment, or that other pointers differ from it)",
+        ctx.tm.show(bb)
+    )))
+}
+
 /// `[a, a + an)` and `[b, b + bn)` do not overlap, for frame positions.
 fn apart(ctx: &mut Ctx, a: T, an: T, b: T, bn: T) -> T {
     let ae = ctx.tm.add(a, an);
@@ -625,12 +647,6 @@ fn bind_dynamic(
             frame_rule(ctx, inside, || {
                 format!("{what}: source passes the address of {name}, binary passes a stack address outside its frame")
             })?;
-            let low = ctx.tm.extract(bb, 0, 3);
-            let z3 = ctx.tm.konst(3, 0);
-            let aligned = ctx.tm.eq(low, z3);
-            frame_rule(ctx, aligned, || {
-                format!("{what}: the binary's storage for {name} is not aligned to 8 bytes")
-            })?;
             // Objects the callee can reach at the same time must not share storage.
             let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
             let mut others: Vec<(T, T)> = Vec::new();
@@ -651,6 +667,7 @@ fn bind_dynamic(
             }
             esc.dynamic.insert(obj.base, (bb, size));
             // From here on the source's object and the binary's stack block are the same memory.
+            can_bind(ctx, obj.base, bb, name, what)?;
             let same = ctx.tm.eq(obj.base, bb);
             ctx.pc.push(same);
             ctx.bound.insert(obj.base);
@@ -924,6 +941,7 @@ fn match_value(
             };
             esc.map.insert(base, (bb, d, obj.size));
             // From here on the source's object and the binary's stack slot are the same memory.
+            can_bind(ctx, base, bb, name, what)?;
             let same = ctx.tm.eq(base, bb);
             ctx.pc.push(same);
             ctx.bound.insert(base);
@@ -1951,6 +1969,12 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let low = ctx.tm.extract(regs[13], 0, 3);
     let z3 = ctx.tm.konst(3, 0);
     pre.push(ctx.tm.eq(low, z3));
+    // The stack is not at the very bottom or top of the address space: no address in the
+    // function's frame or in its incoming arguments is null or wraps around.
+    let floor = ctx.tm.konst(32, 2 * FRAME_SPAN as u64);
+    let ceil = ctx.tm.konst(32, (FRAME_SPAN as u64).wrapping_neg() & 0xffff_ffff);
+    pre.push(ctx.tm.ule(floor, regs[13]));
+    pre.push(ctx.tm.ule(regs[13], ceil));
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
