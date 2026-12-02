@@ -743,67 +743,10 @@ pub fn unordered(tm: &mut Terms, a: T, b: T) -> T {
 /// Do these ELF build attributes (`.ARM.attributes`) declare the hard-float calling convention
 /// (Tag_ABI_VFP_args other than "base AAPCS")?
 pub fn vfp_args(attrs: &[u8]) -> bool {
-    fn uleb(b: &[u8], p: &mut usize) -> Option<u64> {
-        let (mut v, mut shift) = (0u64, 0);
-        loop {
-            let c = *b.get(*p)?;
-            *p += 1;
-            if shift < 64 {
-                v |= ((c & 0x7f) as u64) << shift;
-            }
-            shift += 7;
-            if c & 0x80 == 0 {
-                return Some(v);
-            }
-        }
-    }
-    fn string(b: &[u8], p: &mut usize) -> Option<()> {
-        *p += b.get(*p..)?.iter().position(|&c| c == 0)? + 1;
-        Some(())
-    }
-    let scan = || -> Option<bool> {
-        if attrs.first() != Some(&b'A') {
-            return Some(false);
-        }
-        let mut p = 1;
-        while p + 4 <= attrs.len() {
-            let len = u32::from_le_bytes(attrs[p..p + 4].try_into().ok()?) as usize;
-            let sub = attrs.get(p..p + len.max(4))?;
-            p += len.max(4);
-            let mut q = 4;
-            let vendor = q;
-            string(sub, &mut q)?;
-            if &sub[vendor..q] != b"aeabi\0" {
-                continue;
-            }
-            while q + 5 <= sub.len() {
-                let (tag, n) = (sub[q], u32::from_le_bytes(sub[q + 1..q + 5].try_into().ok()?) as usize);
-                let body = sub.get(q..q + n.max(5))?;
-                q += n.max(5);
-                if tag != 1 {
-                    continue;
-                }
-                let mut r = 5;
-                while r < body.len() {
-                    let t = uleb(body, &mut r)?;
-                    match t {
-                        28 => return Some(uleb(body, &mut r)? != 0),
-                        4 | 5 | 67 => string(body, &mut r)?,
-                        32 => {
-                            uleb(body, &mut r)?;
-                            string(body, &mut r)?
-                        }
-                        t if t > 32 && t % 2 == 1 => string(body, &mut r)?,
-                        _ => {
-                            uleb(body, &mut r)?;
-                        }
-                    }
-                }
-            }
-        }
-        Some(false)
-    };
-    scan().unwrap_or(false)
+    // One parser for build attributes: the one that names every tag for the build report.
+    crate::detect::build_attributes(attrs)
+        .iter()
+        .any(|a| a.0 == "Tag_ABI_VFP_args" && a.1 != "soft")
 }
 
 // ----- run-time library ---------------------------------------------------------------------------
