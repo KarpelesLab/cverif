@@ -1265,6 +1265,34 @@ fn pathological_mutant_stays_within_memory() {
     }
 }
 
+/// Found by the mutation campaign: loops.c built with gcc -Os for cortex-m0, one bit of
+/// `l_crc8` flipped (`uxtb r0, r0` becomes `str r2, [sp, #768]`, inside the inner loop).  The
+/// store lands in the caller's frame on a path that starts at a loop head.
+#[test]
+fn store_into_the_callers_frame_from_a_loop_step() {
+    let elf = std::fs::read(corpus("redteam/crc8_frame.o")).unwrap();
+    let r = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let image = Image::from_elf(&elf).unwrap();
+            let prog =
+                cverif::c::parse_files(&[corpus("loops.c")], &cverif::c::Options::for_image(&image)).expect("parse C");
+            verify(
+                &prog,
+                &image,
+                &Options {
+                    only: vec!["l_crc8".into()],
+                    jobs: 1,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(mismatched(&r, "l_crc8"), "{}", describe(&r));
+}
+
 fn status_kb(key: &str) -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     s.lines()
