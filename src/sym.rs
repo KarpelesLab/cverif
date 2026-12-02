@@ -756,6 +756,9 @@ pub struct Event {
     pub name: String,
     /// Argument values and whether each is signed (for extension to register width).
     pub args: Vec<(T, bool)>,
+    /// Arguments of which only some bits carry a value (words of a structure with padding):
+    /// (argument index, mask of the value bits).
+    pub arg_masks: Vec<(usize, u64)>,
     /// World memory at the time of the call.
     pub writes: Vec<Write>,
     pub epoch: u32,

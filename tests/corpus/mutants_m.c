@@ -190,3 +190,218 @@ int mm_escape_via_global(void) {
     return r;
 #endif
 }
+
+/* ---- Wrong binaries written in assembly: the source is the C function, the mutant replaces
+ * its code.  Thumb-1 instructions only, so that every profile assembles them. ---- */
+#define ASM_FN(name, body) \
+    __asm__(".syntax unified\n.text\n.thumb\n.align 1\n.thumb_func\n.global " #name "\n.type " #name ",%function\n" #name ":\n" body "\n.size " #name ", .-" #name "\n")
+
+/* 16: stores into the caller's frame (above the entry stack pointer). */
+#if MUTANT == 16
+ASM_FN(mm_above_frame, "str r0, [sp, #0]\n adds r0, #1\n bx lr");
+#else
+int mm_above_frame(int a) { return a + 1; }
+#endif
+
+/* 17: clobbers a callee-saved register. */
+#if MUTANT == 17
+ASM_FN(mm_clobber_r4, "movs r4, #0\n adds r0, #1\n bx lr");
+#else
+int mm_clobber_r4(int a) { return a + 1; }
+#endif
+
+/* 18: clobbers r9 (callee-saved, and the static base under RWPI). */
+#if MUTANT == 18
+ASM_FN(mm_clobber_r9, "mov r9, r0\n adds r0, #1\n bx lr");
+#else
+int mm_clobber_r9(int a) { return a + 1; }
+#endif
+
+/* 19: an extra read of a peripheral register (reads can have side effects). */
+#if MUTANT == 19
+ASM_FN(mm_mmio_read, "movs r3, #1\n lsls r3, r3, #30\n ldr r3, [r3, #0]\n adds r0, #1\n bx lr");
+#else
+int mm_mmio_read(int a) { return a + 1; }
+#endif
+
+/* 20: an extra write to a peripheral register. */
+#if MUTANT == 20
+ASM_FN(mm_mmio_write, "movs r3, #1\n lsls r3, r3, #30\n str r0, [r3, #4]\n adds r0, #1\n bx lr");
+#else
+int mm_mmio_write(int a) { return a + 1; }
+#endif
+
+/* 21: returns with the stack pointer moved. */
+#if MUTANT == 21
+ASM_FN(mm_sp_shift, "sub sp, #8\n adds r0, #1\n bx lr");
+#else
+int mm_sp_shift(int a) { return a + 1; }
+#endif
+
+/* 22: keeps a value below the stack pointer across a call (the callee may overwrite it). */
+#if MUTANT == 22
+ASM_FN(mm_below_sp, "push {r4, lr}\n mov r3, sp\n subs r3, #8\n str r0, [r3, #0]\n bl ext_void\n mov r3, sp\n subs r3, #8\n ldr r0, [r3, #0]\n pop {r4, pc}");
+#else
+int mm_below_sp(int a) {
+    ext_void();
+    return a;
+}
+#endif
+
+/* 23: the result depends on an uninitialised stack slot. */
+#if MUTANT == 23
+ASM_FN(mm_uninit_stack, "sub sp, #8\n ldr r3, [sp, #0]\n add sp, #8\n cmp r3, #0\n bne 1f\n adds r0, #1\n1: bx lr");
+#else
+int mm_uninit_stack(int a) { return a; }
+#endif
+
+/* 24: returns to an address other than the return address. */
+#if MUTANT == 24
+ASM_FN(mm_wrong_return, "bx r1");
+#else
+int mm_wrong_return(int a, int b) {
+    (void)b;
+    return a;
+}
+#endif
+
+/* 25: reads a peripheral register twice where the source reads it once. */
+unsigned mm_double_read(void) {
+    volatile unsigned *reg = (volatile unsigned *)0x40001000;
+#if MUTANT == 25
+    (void)*reg;
+#endif
+    return *reg;
+}
+
+/* 26: keeps a value in the caller's frame across a call instead of its own. */
+#if MUTANT == 26
+ASM_FN(mm_borrow_caller_slot, "push {r4, lr}\n str r0, [sp, #8]\n bl ext_void\n ldr r0, [sp, #8]\n pop {r4, pc}");
+#else
+int mm_borrow_caller_slot(int a) {
+    ext_void();
+    return a;
+}
+#endif
+
+/* 27: reads a peripheral register the source reads, at a different time (after the call). */
+unsigned mm_read_order(void) {
+    volatile unsigned *reg = (volatile unsigned *)0x40001000;
+#if MUTANT == 27
+    ext_void();
+    return *reg;
+#else
+    unsigned v = *reg;
+    ext_void();
+    return v;
+#endif
+}
+
+/* 28: returns with a caller-visible flag-independent register (r5) holding a stale value on one path only. */
+#if MUTANT == 28
+ASM_FN(mm_clobber_on_path, "cmp r0, #7\n bne 1f\n movs r5, #1\n1: adds r0, #1\n bx lr");
+#else
+int mm_clobber_on_path(int a) { return a + 1; }
+#endif
+
+/* 29: a static object that nothing writes holds its initial value. */
+static int mm_frozen = 42;
+int mm_frozen_get(int a) {
+#if MUTANT == 29
+    return mm_frozen + a + 1;
+#else
+    return mm_frozen + a;
+#endif
+}
+
+/* 30: a static object that some function writes does not. */
+static int mm_thawed = 42;
+void mm_thawed_set(int v) { mm_thawed = v; }
+int mm_thawed_get(void) {
+#if MUTANT == 30
+    return 42;
+#else
+    return mm_thawed;
+#endif
+}
+
+/* 31: a structure with padding passed by value: the value bytes still count. */
+struct mm_pad {
+    char c;
+    int i;
+    short s;
+};
+extern void ext_padded(struct mm_pad);
+void mm_pass_padded(int a) {
+    struct mm_pad p;
+    p.c = (char)a;
+    p.i = a;
+#if MUTANT == 31
+    p.s = (short)(a + 1);
+#else
+    p.s = (short)a;
+#endif
+    ext_padded(p);
+}
+
+/* 32: a null check that precedes the dereference cannot be dropped. */
+int mm_null_check(int *p) {
+#if MUTANT != 32
+    if (!p)
+        return -1;
+#endif
+    return *p;
+}
+
+/* 33: a pointer obtained after a local escaped may be that local's address. */
+int mm_compare_escaped(void) {
+    int v = 1;
+    ext_take(&v);
+    int *q = ext_ptr(0);
+#if MUTANT == 33
+    return 0;
+#else
+    return q == &v;
+#endif
+}
+
+/* 34: two pointers to the same type may alias even when a third is restrict-qualified. */
+int mm_restrict_other(int *restrict r, int *p, int *q) {
+    *r = 0;
+    *p = 1;
+#if MUTANT == 34
+    *q = 2;
+    return 1 + *r;
+#else
+    *q = 2;
+    return *p + *r;
+#endif
+}
+
+/* 35: a pointer derived from a restrict pointer aliases it. */
+int mm_restrict_derived(int *restrict r, unsigned i) {
+    int *d = r + (i & 1);
+    *r = 1;
+#if MUTANT == 35
+    *d = 2;
+    return 1;
+#else
+    *d = 2;
+    return *r;
+#endif
+}
+
+/* 36: a member access and a plain access of the member's type may alias. */
+struct mm_rec {
+    short tag;
+    int val;
+};
+int mm_member_alias(struct mm_rec *s, int *p) {
+    s->val = 1;
+    *p = 2;
+#if MUTANT == 36
+    return 1;
+#else
+    return s->val;
+#endif
+}

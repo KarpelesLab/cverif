@@ -58,6 +58,15 @@ pub struct Machine {
     pub vol: Vec<VolAccess>,
     pub vol_pos: usize,
     vol_err: Option<Stop>,
+    /// Stack pointer at entry and the size of the incoming stack arguments above it: the
+    /// function owns the stack below `sp0 + stack_top` and nothing above.
+    sp0: T,
+    clobbers: u32,
+    pub stack_top: u32,
+    /// Address ranges (first, last) of memory-mapped peripherals, where every access is observable.
+    pub mmio: Vec<(u32, u32)>,
+    /// Constant addresses (address, size) the source accesses through ordinary lvalues.
+    pub plain: Vec<(u32, u32)>,
     /// Pointer values the source calls as unknown code (none of `targets`).
     pub known_indirect: Vec<T>,
     /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
@@ -136,6 +145,11 @@ impl Machine {
             vol: Vec::new(),
             vol_pos: 0,
             vol_err: None,
+            sp0: regs[13],
+            clobbers: 0,
+            stack_top: 0,
+            mmio: Vec::new(),
+            plain: Vec::new(),
             known_indirect: Vec::new(),
             indirect: None,
         }
@@ -164,6 +178,7 @@ impl Machine {
         self.flags = Flags::Nzcv(n, z, c, v);
         self.resume_jump = None;
         self.pc = addr;
+        self.forget_below_sp(ctx);
     }
 
     pub fn finish_call(&mut self, ctx: &mut Ctx, k: usize, lo: Option<T>, hi: Option<T>) {
@@ -181,6 +196,88 @@ impl Machine {
             clob(ctx, "v", 1),
         );
         self.flags = Flags::Nzcv(n, z, c, v);
+        self.forget_below_sp(ctx);
+    }
+
+    /// A callee (or an interrupt) may overwrite the stack below the stack pointer: what the
+    /// binary stored there before a call is gone when the call returns.
+    fn forget_below_sp(&mut self, ctx: &mut Ctx) {
+        let Some(sp) = ctx.tm.const_diff(self.regs[13], self.sp0) else { return };
+        let sp = sp as u32 as i32 as i64;
+        let sp0 = self.sp0;
+        let Some(key) = ctx.region(sp0) else { return };
+        let Some(log) = self.mem.private.get_mut(&key) else { return };
+        for w in log.iter_mut() {
+            if w.guard.is_none()
+                && let Some(d) = ctx.tm.const_diff(w.addr, sp0)
+                && (d as u32 as i32 as i64) < sp
+            {
+                self.clobbers += 1;
+                let k = ctx.named_sym(&format!("clob.stack{}", self.clobbers), 8);
+                // Bytes of the entry still above the stack pointer keep their value.
+                let d = d as u32 as i32 as i64;
+                let keep = (d + w.size as i64 - sp).clamp(0, w.size as i64) as u8;
+                let dead = w.size - keep;
+                let mut v = k;
+                for _ in 1..dead {
+                    v = ctx.tm.concat(k, v);
+                }
+                if keep > 0 {
+                    let hi = ctx.tm.extract(w.val, dead * 8, keep * 8);
+                    v = ctx.tm.concat(hi, v);
+                }
+                w.val = v;
+            }
+        }
+    }
+
+    /// A store into the stack must stay inside what the function owns: its own frame and its
+    /// incoming stack arguments.
+    fn check_stack_write(&mut self, ctx: &mut Ctx, addr: T, size: u8) {
+        if self.vol_err.is_some() {
+            return;
+        }
+        let Some((base, off)) = ctx.private_split(addr) else { return };
+        if base != self.sp0 {
+            return;
+        }
+        let top = self.stack_top as i64;
+        let err = match ctx.tm.as_const(off) {
+            Some(d) => {
+                let d = d as u32 as i32 as i64;
+                (d + size as i64 > top).then(|| Stop::Mismatch(
+                    format!(
+                        "binary stores {size} byte(s) at offset {d} from its entry stack pointer, in its caller's frame (instruction at {:#x})",
+                        self.pc
+                    ),
+                    None,
+                ))
+            }
+            None => {
+                // off + FRAME < FRAME + top - size + 1, unsigned: within [-FRAME, top - size].
+                const FRAME: u64 = 1 << 20;
+                let lhs = ctx.tm.add_const(off, FRAME);
+                let lim = ctx.tm.konst(32, (FRAME as i64 + top - size as i64 + 1) as u64);
+                let ok = ctx.tm.ult(lhs, lim);
+                match ctx.check(ok) {
+                    Ok(()) => None,
+                    Err(Some(env)) => Some(Stop::Mismatch(
+                        format!(
+                            "binary stores {size} byte(s) at {} which may lie in its caller's frame (instruction at {:#x})",
+                            ctx.tm.show(addr),
+                            self.pc
+                        ),
+                        Some(env),
+                    )),
+                    Err(None) => Some(Stop::Inconclusive(
+                        "store through a computed stack address: prover gave up".into(),
+                    )),
+                }
+            }
+        };
+        if let Some(e) = err {
+            self.vol_err = Some(e);
+        }
     }
 
     /// Overwrite the Z and C flags (a run-time routine that reports through them).
@@ -577,7 +674,36 @@ impl Machine {
     /// access the source makes, of the same kind and size.  Some(false): it touches a volatile
     /// object in some other way (recorded as an error).  None: ordinary memory.
     fn volatile_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> Option<bool> {
-        if self.vol.is_empty() || ctx.region(addr).is_some() {
+        if ctx.region(addr).is_some() {
+            return None;
+        }
+        if let Some(next) = self.vol.get(self.vol_pos)
+            && next.addr == addr
+            && next.size == size
+            && next.write == write
+        {
+            return Some(true);
+        }
+        // A peripheral register: every access is observable, so the binary may make only those
+        // the source makes.  (An address the source accesses through an ordinary lvalue is
+        // ordinary memory as far as the source is concerned.)
+        if let Some(a) = ctx.tm.as_const(addr) {
+            let (a, end) = (a as u32, (a as u32).wrapping_add(size as u32 - 1));
+            if self.mmio.iter().any(|&(lo, hi)| a <= hi && end >= lo)
+                && !self.plain.iter().any(|&(pa, ps)| a >= pa && end <= pa.wrapping_add(ps - 1))
+            {
+                let what = if write { "writes" } else { "reads" };
+                self.vol_err.get_or_insert(Stop::Mismatch(
+                    format!(
+                        "binary {what} {size} byte(s) of the peripheral register at {a:#x} (instruction at {:#x}) where the source makes no such access",
+                        self.pc
+                    ),
+                    None,
+                ));
+                return Some(false);
+            }
+        }
+        if self.vol.is_empty() {
             return None;
         }
         let touches = |ctx: &mut Ctx, a: &VolAccess| match ctx.tm.const_diff(addr, a.addr) {
@@ -647,6 +773,7 @@ impl Machine {
             }
             return;
         }
+        self.check_stack_write(ctx, addr, size);
         ctx.mem_write(&mut self.mem, addr, size, val);
     }
 

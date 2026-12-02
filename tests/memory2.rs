@@ -1,0 +1,277 @@
+//! The memory model: aliasing guarantees of the language that optimised code relies on
+//! (`alias.c` must be proved at every level) and binaries that break the rules of memory
+//! and of the calling convention (`mutants_m.c`: every mutant must be rejected at every level).
+//!
+//! The tests skip themselves when a compiler is not installed.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const GCC: &str = "arm-none-eabi-gcc";
+const CLANG: &str = "clang";
+
+#[derive(Clone, Copy)]
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC_M3: Toolchain = Toolchain {
+    name: "gcc-m3",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
+const GCC_FW: Toolchain = Toolchain {
+    name: "gcc-m0plus",
+    cc: GCC,
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+const CLANG_FW: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: CLANG,
+    flags: &[
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mtune=cortex-m0plus",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "--target=armv6m-none-eabi",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+const CLANG_M3_RWPI: Toolchain = Toolchain {
+    name: "clang-m3-rwpi",
+    cc: CLANG,
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+};
+const CLANG_M35P_RWPI: Toolchain = Toolchain {
+    name: "clang-m35p-rwpi",
+    cc: CLANG,
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mcpu=cortex-m35p+nodsp",
+        "-mthumb",
+        "-msoft-float",
+        "-frwpi",
+    ],
+};
+
+const ALL_LEVELS: &[&str] = &["-Oz", "-Os", "-O0", "-O1", "-O2", "-O3"];
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("memory2");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn check_obj(obj: &Path, src: &Path) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let src = src.to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let copts = cverif::c::Options {
+                include_dirs: vec![corpus("include")],
+                ..Default::default()
+            };
+            let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
+            let opts = Options {
+                time_limit: Duration::from_secs(20),
+                ..Default::default()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn describe(r: &Report) -> String {
+    let mut s = String::new();
+    for f in &r.funcs {
+        if f.status != Status::Proved {
+            s.push_str(&format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()));
+        }
+    }
+    for d in &r.data_issues {
+        s.push_str(&format!("  DATA {d}\n"));
+    }
+    s
+}
+
+impl Toolchain {
+    fn try_compile(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let tag: String = extra
+            .iter()
+            .flat_map(|e| e.chars())
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let obj = tmp(&format!("{stem}-{}{level}{tag}.o", self.name));
+        let out = Command::new(self.cc)
+            .args(self.flags)
+            .args(["-ffreestanding", "-c", level, "-I"])
+            .arg(corpus("include"))
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(obj)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    fn compile(&self, src: &Path, level: &str, extra: &[&str]) -> PathBuf {
+        self.try_compile(src, level, extra)
+            .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
+    }
+
+    fn available(&self) -> bool {
+        let ok = self
+            .try_compile(&corpus("alias.c"), "-Os", &["-DCVERIF_PROBE"])
+            .is_ok();
+        if !ok {
+            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
+        }
+        ok
+    }
+
+    /// Every function of `file` is proved at every level, also with `extra` compiler flags.
+    fn expect_proved(&self, file: &str, extra: &[&str]) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus(file);
+        for level in ALL_LEVELS {
+            let r = check_obj(&self.compile(&src, level, extra), &src);
+            let ctx = format!("{file} {} {level} {extra:?}", self.name);
+            assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{ctx}: unexpected results\n{}", describe(&r));
+            }
+            assert!(r.data_issues.is_empty(), "{ctx}:\n{}", describe(&r));
+        }
+    }
+
+    /// Every mutant of `mutants_m.c` is rejected at every level: its function is reported as
+    /// a mismatch and never as proved.
+    fn expect_rejected(&self) {
+        if !self.available() {
+            return;
+        }
+        let src = corpus("mutants_m.c");
+        for level in ALL_LEVELS {
+            for &(n, func) in MUTANTS {
+                let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let ctx = format!("mutants_m.c mutant {n} ({func}) with {} at {level}", self.name);
+                assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
+                let f = r
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == func)
+                    .unwrap_or_else(|| panic!("{ctx}: {func} not verified"));
+                assert!(
+                    matches!(f.status, Status::Mismatch(_)),
+                    "{ctx}: {:?}\n{}",
+                    f.status,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// (value of MUTANT, the function whose binary is wrong).
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "mm_stale_after_escape"),
+    (2, "mm_stale_across_call"),
+    (3, "mm_read_back"),
+    (4, "mm_hidden_write"),
+    (5, "mm_hidden_before_noreturn"),
+    (6, "mm_wild_write"),
+    (7, "mm_global_reload"),
+    (8, "mm_store_before_call"),
+    (9, "mm_partial_init"),
+    (10, "mm_may_alias"),
+    (11, "mm_no_forward"),
+    (12, "mm_char_alias"),
+    (13, "mm_static_counter"),
+    (14, "mm_two_locals"),
+    (15, "mm_escape_via_global"),
+    (16, "mm_above_frame"),
+    (17, "mm_clobber_r4"),
+    (18, "mm_clobber_r9"),
+    (19, "mm_mmio_read"),
+    (20, "mm_mmio_write"),
+    (21, "mm_sp_shift"),
+    (22, "mm_below_sp"),
+    (23, "mm_uninit_stack"),
+    (24, "mm_wrong_return"),
+    (25, "mm_double_read"),
+    (26, "mm_borrow_caller_slot"),
+    (27, "mm_read_order"),
+    (28, "mm_clobber_on_path"),
+    (29, "mm_frozen_get"),
+    (30, "mm_thawed_get"),
+    (31, "mm_pass_padded"),
+    (32, "mm_null_check"),
+    (33, "mm_compare_escaped"),
+    (34, "mm_restrict_other"),
+    (35, "mm_restrict_derived"),
+    (36, "mm_member_alias"),
+];
+
+fn all(tc: Toolchain) {
+    tc.expect_proved("alias.c", &[]);
+    tc.expect_proved("alias.c", &["-fno-strict-aliasing"]);
+    tc.expect_proved("mutants_m.c", &[]);
+    tc.expect_rejected();
+}
+
+#[test]
+fn memory_model_gcc_m3() {
+    all(GCC_M3);
+}
+
+#[test]
+fn memory_model_gcc_m0plus() {
+    all(GCC_FW);
+}
+
+#[test]
+fn memory_model_clang_m0plus_ropi() {
+    all(CLANG_FW);
+}
+
+#[test]
+fn memory_model_clang_m3_rwpi() {
+    all(CLANG_M3_RWPI);
+}
+
+#[test]
+fn memory_model_clang_m35p_rwpi() {
+    all(CLANG_M35P_RWPI);
+}

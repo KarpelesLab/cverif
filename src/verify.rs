@@ -18,7 +18,14 @@ pub struct Options {
     pub only: Vec<String>,
     /// Wall-clock budget per function.
     pub time_limit: Duration,
+    /// Address ranges (first, last) of memory-mapped peripherals: the binary may access them
+    /// only where the source does.
+    pub mmio: Vec<(u32, u32)>,
 }
+
+/// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
+/// and the private peripheral bus with the vendor region above it.
+pub const DEFAULT_MMIO: [(u32, u32); 2] = [(0x4000_0000, 0x5fff_ffff), (0xe000_0000, 0xffff_ffff)];
 
 impl Default for Options {
     fn default() -> Self {
@@ -26,6 +33,7 @@ impl Default for Options {
             limits: Limits::default(),
             only: Vec::new(),
             time_limit: Duration::from_secs(60),
+            mmio: DEFAULT_MMIO.to_vec(),
         }
     }
 }
@@ -198,6 +206,7 @@ struct Job<'a> {
     /// Caller-provided memory for a structure result.
     ret_slot: Option<T>,
     lr0: T,
+    mmio: &'a [(u32, u32)],
 }
 
 fn witness(ctx: &Ctx, env: &Env) -> String {
@@ -469,6 +478,13 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             }
         };
         let what = format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name);
+        let (expect, got) = match ev.arg_masks.iter().find(|m| m.0 == i) {
+            Some(&(_, mask)) => {
+                let km = ctx.tm.konst(ctx.tm.width(expect), mask);
+                (ctx.tm.and(expect, km), ctx.tm.and(got, km))
+            }
+            None => (expect, got),
+        };
         match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
     }
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
@@ -871,6 +887,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.vol = cx.volatile.clone();
+    m.mmio = job.mmio.to_vec();
+    m.plain = cx.plain_accesses(ctx);
+    m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
     for &(off, v) in &job.stack_args {
         let a = ctx.tm.add_const(job.regs[13], off as u64);
         ctx.mem_write(&mut m.mem, a, 4, v);
@@ -1026,13 +1045,6 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         prove_eq(ctx, v, got, "return value")?;
                     } else {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
-                        if std::env::var_os("CVERIF_TRACE").is_some() {
-                            eprintln!(
-                                "return: source {}\n        binary {}",
-                                ctx.tm.show(expect),
-                                ctx.tm.show(m.regs[0])
-                            );
-                        }
                         prove_eq(ctx, expect, m.regs[0], "return value")?;
                     }
                 }
@@ -1048,6 +1060,18 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                 )?;
                 for r in (4..=11).chain([13]) {
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };
+                    if r == 13
+                        && let Some(d) = ctx.tm.const_diff(m.regs[13], job.regs[13])
+                        && d != 0
+                    {
+                        return Err(Stop::Mismatch(
+                            format!(
+                                "stack pointer at return: the binary leaves it {} bytes from its value at entry",
+                                d as u32 as i32
+                            ),
+                            None,
+                        ));
+                    }
                     prove_eq(
                         ctx,
                         job.regs[r],
@@ -1222,6 +1246,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         struct_args,
         ret_slot,
         lr0,
+        mmio: &opts.mmio,
     };
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;

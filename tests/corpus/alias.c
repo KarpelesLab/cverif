@@ -159,7 +159,7 @@ int es_buffer(unsigned i) {
     ext_take(buf);
     int *q = ext_ptr(buf);
     q[1] = 7;
-    return buf[i & 3];
+    return buf[1] + buf[(i & 1) + 2];
 }
 int es_unrelated_local(void) {
     int v = 1, w = 2;

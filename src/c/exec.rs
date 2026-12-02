@@ -527,6 +527,9 @@ pub struct CExec<'a> {
     deref_roots: Vec<T>,
     /// Earlier accesses to world memory on this path.
     accesses: Vec<Access>,
+    /// Value-bit masks of the arguments collected for the call being made.
+    pending_masks: Vec<(usize, u64)>,
+    plain: Vec<(T, u32)>,
     access_seq: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
@@ -577,6 +580,8 @@ impl<'a> CExec<'a> {
             temps: 0,
             deref_roots: Vec::new(),
             accesses: Vec::new(),
+            pending_masks: Vec::new(),
+            plain: Vec::new(),
             access_seq: 0,
             restricts: Vec::new(),
         }
@@ -664,6 +669,9 @@ impl<'a> CExec<'a> {
         if ctx.region(addr).is_some() || size == 0 {
             return Ok(());
         }
+        if ctx.tm.as_const(addr).is_some() && !self.plain.contains(&(addr, size)) {
+            self.plain.push((addr, size));
+        }
         let p = self.prog();
         self.access_seq += 1;
         let x = Access {
@@ -732,6 +740,11 @@ impl<'a> CExec<'a> {
             self.accesses.push(x);
         }
         Ok(())
+    }
+
+    /// Constant addresses (address, size) accessed through ordinary (non-volatile) lvalues on this path.
+    pub fn plain_accesses(&self, ctx: &Ctx) -> Vec<(u32, u32)> {
+        self.plain.iter().filter_map(|&(a, n)| Some((ctx.tm.as_const(a)? as u32, n))).collect()
     }
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
@@ -1572,6 +1585,7 @@ impl<'a> CExec<'a> {
             self.objs.insert(t, (size, format!("&tmp.ret#{}", self.temps)));
             let mut vals = vals;
             vals.insert(0, (t, false));
+            self.pending_masks.iter_mut().for_each(|m| m.0 += 1);
             self.event(ctx, &f.name, vals, None, false);
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);
@@ -1589,23 +1603,33 @@ impl<'a> CExec<'a> {
     fn event_args(&mut self, ctx: &mut Ctx, args: &[Expr]) -> R<Vec<(T, bool)>> {
         let p = self.prog();
         let mut vals = Vec::with_capacity(args.len());
+        self.pending_masks.clear();
         for a in args {
             if let Type::Record(_) = p.ty(a.ty) {
                 let addr = self.eval(ctx, a)?;
                 // A structure is passed as its words; one that needs 8-byte alignment starts like a 64-bit integer.
                 let size = p.size_of(a.ty).unwrap_or(0);
-                if size == 0 || !size.is_multiple_of(4) || p.value_mask(a.ty).iter().any(|&m| m != 0xff) {
-                    return self.unsupported("structure with padding passed by value to an external function", a);
+                if size == 0 {
+                    return self.unsupported("empty structure passed by value to an external function", a);
                 }
+                // Padding (inside the structure and up to the next word) holds unspecified
+                // bits: only the value bits of each word are compared with what the binary passes.
+                let vm = p.value_mask(a.ty);
                 let mut off = 0;
-                if p.align_of(a.ty) == 8 {
-                    vals.push((self.read(ctx, addr, 8), false));
-                    off = 8;
-                }
                 while off < size {
+                    let n = if off == 0 && p.align_of(a.ty) == 8 { 8 } else { 4 };
+                    let have = n.min(size - off);
                     let w = ctx.tm.add_const(addr, off as u64);
-                    vals.push((self.read(ctx, w, 4), false));
-                    off += 4;
+                    let v = self.read(ctx, w, have as u8);
+                    let v = ctx.tm.zext(v, (n * 8) as u8);
+                    let m = (0..n).fold(0u64, |m, i| {
+                        m | (vm.get((off + i) as usize).copied().unwrap_or(0) as u64) << (8 * i)
+                    });
+                    if m != mask((n * 8) as u8) {
+                        self.pending_masks.push((vals.len(), m));
+                    }
+                    vals.push((v, false));
+                    off += n;
                 }
                 continue;
             }
@@ -1709,6 +1733,7 @@ impl<'a> CExec<'a> {
         self.events.push(Event {
             name: name.to_string(),
             args,
+            arg_masks: std::mem::take(&mut self.pending_masks),
             writes: std::mem::take(&mut self.mem.world),
             epoch: self.mem.epoch,
             ret,
