@@ -724,6 +724,7 @@ const HF_MUTANTS: &[(u32, &str)] = &[
     (16, "mh_keep"),
     (17, "mh_minmax"),
     (18, "mh_fixed"),
+    (19, "mh_loop"),
 ];
 
 /// Changed floating-point code compared as machine code (floating-point registers are state

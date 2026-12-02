@@ -221,3 +221,22 @@ float many_locals(float a, float b, float c, float d) {
         t[i] = a * i + b;
     return t[1] + t[7] * c - d;
 }
+/* Input-dependent trip counts: proved by induction, floating-point registers included. */
+float sum_bytes_n(const unsigned char *p, unsigned n) {
+    float s = 0;
+    for (unsigned i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+float power_n(unsigned n, float r) {
+    float s = 1.0f;
+    for (unsigned i = 0; i < n; i++)
+        s *= r;
+    return s;
+}
+double decay_n(unsigned n, double x) {
+    double s = 0;
+    for (unsigned i = 0; i < n; i++)
+        s = s * 0.5 + x;
+    return s;
+}

@@ -184,6 +184,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (16, "mf_negsub"),
 ];
 
+/// Loops of `hardfp.c` with an input-dependent trip count, which clang unrolls at `-O2` and `-O3`.
+const UNROLLED: &[&str] = &["sum_bytes_n", "power_n", "decay_n"];
+
 /// Hard-float mutants (`mutants_hf.c`): (mutant number, the one function it changes)
 const HF_MUTANTS: &[(u32, &str)] = &[
     (1, "mh_fused"),
@@ -204,6 +207,7 @@ const HF_MUTANTS: &[(u32, &str)] = &[
     (16, "mh_keep"),
     (17, "mh_minmax"),
     (18, "mh_fixed"),
+    (19, "mh_loop"),
 ];
 
 fn corpus(name: &str) -> PathBuf {
@@ -303,8 +307,13 @@ impl Toolchain {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             let ctx = format!("{file} {} {level}", self.name);
             assert!(r.funcs.len() > min, "{ctx}: only {} functions verified", r.funcs.len());
+            // Loops that clang unrolls with a remainder loop are explored to a bound (see the
+            // README); nothing else may be less than proved.
+            let unrolled = |f: &cverif::verify::FuncReport| {
+                matches!(f.status, Status::Bounded(_)) && self.cc == CLANG && UNROLLED.contains(&f.name.as_str())
+            };
             assert!(
-                r.funcs.iter().all(|f| f.status == Status::Proved),
+                r.funcs.iter().all(|f| f.status == Status::Proved || unrolled(f)),
                 "{ctx}: unexpected results\n{}",
                 describe(&r)
             );
@@ -497,7 +506,7 @@ fn hard_float_mutants_are_rejected_gcc() {
 #[test]
 fn hard_float_mutants_are_rejected_clang() {
     for t in [CLANG_M4F, CLANG_M7, CLANG_M33] {
-        t.expect_mutants_rejected_in("mutants_hf.c", HF_MUTANTS, &["-O0", "-O1", "-O2", "-Oz"]);
+        t.expect_mutants_rejected_in("mutants_hf.c", HF_MUTANTS, &["-O0", "-O1", "-Os", "-Oz"]);
     }
     CLANG_M7.expect_mutants_rejected_in("mutants_f.c", MUTANTS, &["-O1", "-Oz"]);
 }

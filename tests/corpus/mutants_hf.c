@@ -170,3 +170,15 @@ int mh_fixed(float x) {
     return (int)(x * 65536.0f);
 #endif
 }
+
+/* a loop accumulating in double precision */
+float mh_loop(unsigned n, float r) {
+#if MUTANT == 19
+    double s = 1.0;
+#else
+    float s = 1.0f;
+#endif
+    for (unsigned i = 0; i < n; i++)
+        s *= r;
+    return s;
+}
