@@ -47,6 +47,9 @@ pub struct Image {
     /// ELF metadata that does not affect verification (build attributes, section names,
     /// relocation statistics); used to identify how the binary was built.
     pub meta: ElfMeta,
+    /// Built for the hard-float variant of the procedure call standard: floating-point
+    /// arguments and results travel in VFP registers.
+    pub hard_float: bool,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -178,6 +181,9 @@ impl Image {
                 });
             }
             let raw = || &bytes[s.offset..s.offset + s.size];
+            if s.name == ".ARM.attributes" && s.offset + s.size <= bytes.len() {
+                img.hard_float |= crate::fp::vfp_args(raw());
+            }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()
                     .split(|&c| c == 0)
