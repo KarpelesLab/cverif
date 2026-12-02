@@ -35,7 +35,7 @@ pub struct Segment {
     pub load_addr: Option<u32>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Image {
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,

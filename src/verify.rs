@@ -1107,7 +1107,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     .any(|f| f.body.is_some() && *f.name == *base_name(&s.name));
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
-                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") {
+                // The same goes for code that discovery found and nothing names.
+                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
@@ -1968,8 +1969,36 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
         .collect()
 }
 
+/// Where source functions and objects are in the image, decided outside the symbol table
+/// (by discovery): (index in `Program::funcs` / `Program::globals`, address).
+#[derive(Clone, Debug, Default)]
+pub struct Preset {
+    pub funcs: Vec<(u32, u32)>,
+    pub globals: Vec<(u32, u32)>,
+}
+
+/// One equivalence proof of source function `fid` against the code `env` places it at, for
+/// discovery to try candidates with: the status and the number of paths proved.
+pub(crate) fn trial(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> (Status, usize) {
+    let o = verify_function(prog, image, env, fid, opts);
+    (o.report.status, o.report.paths)
+}
+
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
+    verify_with(prog, image, opts, &Preset::default())
+}
+
+/// [`verify`] with some functions and objects placed by `preset` instead of by their symbols.
+pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     let mut env = CEnv::new(prog, image);
+    for &(g, a) in &preset.globals {
+        env.set_global(image, g, a);
+    }
+    for &(f, a) in &preset.funcs {
+        if image.func_at(a).is_some() {
+            env.set_func(f, Some(a));
+        }
+    }
     resolve_ambiguous(prog, image, &mut env, opts);
     let env = env;
     let mut report = Report::default();
