@@ -680,6 +680,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.src.0,
         r.src.1
     );
+    if !r.skipped_sources.is_empty() {
+        println!(
+            "  {} source file(s) could not be read: what they define is not in these figures",
+            r.skipped_sources.len()
+        );
+    }
     println!(
         "binary coverage: {:5.1}%  ({} of {} code bytes proved)",
         100.0 * r.bin_coverage(),
@@ -736,6 +742,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     );
     let flags = cverif::detect::detect(image);
     print!("{}", flags.render(explain_flags));
+    println!(
+        "source read as:  {} (taken from the image's records; -D and -U override)",
+        cverif::c::target::Target::for_image(image).describe()
+    );
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
