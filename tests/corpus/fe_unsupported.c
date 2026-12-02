@@ -5,15 +5,20 @@
 
 unsigned before_unsupported(unsigned x) { return x ^ 0x55; }
 
+/* Two variable bounds (one is modelled, see vla.c). */
 int vla_sum(unsigned n) {
     n = (n & 3) + 1;
-    int buf[n];
+    int buf[n][n];
     for (unsigned i = 0; i < n; i++)
-        buf[i] = (int)i;
-    return buf[n - 1];
+        buf[i][0] = (int)i;
+    return buf[n - 1][0];
 }
 
-void asm_nop(void) { __asm__ volatile("nop"); }
+/* An instruction that is not a system event (those are modelled, see asm.c). */
+unsigned asm_nop(unsigned x) {
+    __asm__ volatile("mov r3, r3" : : : "r3");
+    return x;
+}
 unsigned asm_after(unsigned x) { return x + 1; }
 
 int computed_goto(unsigned i) {
@@ -29,7 +34,7 @@ int stmt_expr_loop(int n) {
     return ({ int s = 0; for (int i = 0; i < (n & 3); i++) s += i; s; });
 }
 
-void *use_alloca(unsigned n) { return __builtin_alloca(n); }
+void *use_alloca(unsigned n) { return __builtin_alloca_with_align(n, 256); }
 
 /* Calls a function that is unsupported: this one is unsupported too, and says why. */
 int calls_vla(unsigned n) { return vla_sum(n) + 1; }

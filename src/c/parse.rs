@@ -1529,7 +1529,9 @@ impl<'a> Parser<'a> {
                 let Type::Array(elem, None) = self.prog.ty(d.ty).clone() else {
                     return err(
                         d.loc,
-                        format!("{name}: a pointer to (or function returning) a variable-length array type is not modelled"),
+                        format!(
+                            "{name}: a pointer to (or function returning) a variable-length array type is not modelled"
+                        ),
                     );
                 };
                 let es = self.prog.size_of(elem).unwrap_or(0);
@@ -1656,10 +1658,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if self.prog.size_of(self.locals[var as usize].ty).is_none() {
-                    return err(
-                        d.loc,
-                        format!("variable {name} has incomplete type"),
-                    );
+                    return err(d.loc, format!("variable {name} has incomplete type"));
                 }
                 self.declare(name, Sym::Local(var));
             }
@@ -1675,7 +1674,10 @@ impl<'a> Parser<'a> {
     /// reached from anywhere, so the same is said there.
     fn stmt(&mut self) -> Res<Stmt> {
         let loc = self.loc();
-        let is_label = self.tok().ident().is_some_and(|id| !matches!(&**id, "default" | "case"))
+        let is_label = self
+            .tok()
+            .ident()
+            .is_some_and(|id| !matches!(&**id, "default" | "case"))
             && self.peek_at(1).is_punct(":");
         let (live, total) = (self.vla_live.len(), self.vla_total);
         let s = self.stmt_inner()?;
@@ -1958,7 +1960,9 @@ impl<'a> Parser<'a> {
             err(loc, format!("inline assembly is not modelled: `{shown}`{why}"))
         };
         // Operand lists: outputs, inputs, clobbers.  `::` is not a token of its own here.
-        let mut lists: [Vec<(Option<Rc<str>>, String, Option<Expr>)>; 3] = Default::default();
+        // (symbolic name, constraint, expression) of the outputs, inputs and clobbers
+        type Operand = (Option<Rc<str>>, String, Option<Expr>);
+        let mut lists: [Vec<Operand>; 3] = Default::default();
         for (k, list) in lists.iter_mut().enumerate() {
             if !self.eat(":") {
                 break;
@@ -1996,10 +2000,7 @@ impl<'a> Parser<'a> {
         let operand = |r: &str| -> Option<usize> {
             let r = r.strip_prefix('%')?;
             if let Some(n) = r.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-                return outs
-                    .iter()
-                    .chain(ins.iter())
-                    .position(|o| o.0.as_deref() == Some(n));
+                return outs.iter().chain(ins.iter()).position(|o| o.0.as_deref() == Some(n));
             }
             r.parse::<usize>().ok().filter(|&i| i < outs.len() + ins.len())
         };
@@ -2092,10 +2093,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => return refuse(""),
             };
-            stmts.push(Stmt {
-                kind: SK::Expr(e),
-                loc,
-            });
+            stmts.push(Stmt { kind: SK::Expr(e), loc });
         }
         // Operands no instruction refers to are simply unused.
         Ok(Stmt {

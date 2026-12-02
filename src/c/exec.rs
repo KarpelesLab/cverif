@@ -2104,7 +2104,11 @@ impl<'a> CExec<'a> {
             if let Some((base, off)) = ctx.private_split(v)
                 && let Some(&(size, _)) = self.objs.get(&base)
                 && let Some(d) = ctx.tm.as_const(off)
-                && d <= if self.dyn_objs.contains_key(&base) { MAX_DYN } else { size } as u64
+                && d <= if self.dyn_objs.contains_key(&base) {
+                    MAX_DYN
+                } else {
+                    size
+                } as u64
             {
                 return ctx.tm.tru();
             }
@@ -2737,7 +2741,10 @@ impl<'a> CExec<'a> {
             for (j, e) in out.iter_mut().enumerate() {
                 if let Some(d) = &mut e.dynamic {
                     // The callee may have written all of it: unknown contents from here on.
-                    let id = crate::sym::HAVOC_BASE + ((ctx.seg & 0xff) << 20) + ((k as u32 & 0x3fff) << 6) + (j as u32 & 63);
+                    let id = crate::sym::HAVOC_BASE
+                        + ((ctx.seg & 0xff) << 20)
+                        + ((k as u32 & 0x3fff) << 6)
+                        + (j as u32 & 63);
                     d.havoc = Some(id);
                     ctx.mem_havoc(&mut self.mem, e.base, d.size, id, e.base);
                     continue;

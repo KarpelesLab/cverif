@@ -242,6 +242,36 @@ struct Job<'a> {
     mmio: &'a [(u32, u32)],
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
+    /// Routines written in assembly: the caller-saved registers each provably leaves alone.
+    asm_keeps: std::cell::RefCell<HashMap<String, u16>>,
+}
+
+/// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
+/// found them, as a bit mask.
+///
+/// A compiler that sees the routine in the same translation unit knows from the clobber lists
+/// of its assembly statements which registers survive a call to it, and its callers rely on
+/// that (gcc's `-fipa-ra`).  The registers counted here are those the routine's actual code
+/// leaves unchanged on its one path from entry to return; a routine that branches on its
+/// inputs, calls out or cannot be followed keeps nothing.
+fn asm_keeps(image: &Image, addr: u32) -> u16 {
+    let mut ctx = Ctx::new(Limits::default());
+    let mut regs = [0 as T; 16];
+    for (i, r) in regs.iter_mut().enumerate().take(13) {
+        *r = ctx.named_sym(&format!("r{i}"), 32);
+    }
+    regs[13] = ctx.private_base("SP0");
+    regs[14] = ctx.named_sym("LR0", 32);
+    regs[15] = ctx.tm.konst(32, 0);
+    let mut m = Machine::new(&mut ctx, addr, regs);
+    let classify = |_: u32| Callee::External("?".into());
+    match m.run(&mut ctx, image, regs[14], &classify) {
+        Ok(Exit::Return) if ctx.decisions.is_empty() && m.regs[13] == regs[13] => [0usize, 1, 2, 3, 12]
+            .into_iter()
+            .filter(|&i| m.regs[i] == regs[i])
+            .fold(0, |mask, i| mask | 1 << i),
+        _ => 0,
+    }
 }
 
 /// Calls that may return a second time (`setjmp`, MicroPython's `nlr_push`).
@@ -282,7 +312,14 @@ struct RtPath {
 }
 
 /// Record what a finished path did to the frame after each call that may return twice.
-fn record_rt(ctx: &mut Ctx, job: &Job, m: &Machine, esc: &Escapes, sites: &[(u32, usize, String, Option<T>)], k: usize) {
+fn record_rt(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &Machine,
+    esc: &Escapes,
+    sites: &[(u32, usize, String, Option<T>)],
+    k: usize,
+) {
     let Some(trace) = &m.trace else { return };
     for (site, start, name, ret) in sites {
         let reader = match ret {
@@ -704,8 +741,7 @@ fn match_dynamic(
     esc: &mut Escapes,
     m: &mut Machine,
     ev: &Event,
-    obj: &crate::sym::Escaped,
-    k: usize,
+    (obj, k): (&crate::sym::Escaped, usize),
 ) -> R<()> {
     let name = obj.name.trim_start_matches('&');
     let dy = obj.dynamic.as_ref().expect("dynamic object");
@@ -721,11 +757,7 @@ fn match_dynamic(
     let (psp, pbb) = (frame_pos(ctx, job, sp), frame_pos(ctx, job, bb));
     let live = ctx.tm.ule(psp, pbb);
     frame_rule(ctx, live, || {
-        format!(
-            "call #{} to {}: {name} lies below the stack pointer",
-            k + 1,
-            ev.name
-        )
+        format!("call #{} to {}: {name} lies below the stack pointer", k + 1, ev.name)
     })?;
     // Where to look: (offset in the object, size, whether the location is known to be inside).
     let mut locs: Vec<(T, u8, bool)> = Vec::new();
@@ -739,7 +771,12 @@ fn match_dynamic(
     let stack: Vec<(T, u8)> = ctx
         .region(bb)
         .and_then(|r| m.mem.private.get(&r))
-        .map(|log| log.iter().filter(|w| w.havoc.is_none()).map(|w| (w.addr, w.size)).collect())
+        .map(|log| {
+            log.iter()
+                .filter(|w| w.havoc.is_none())
+                .map(|w| (w.addr, w.size))
+                .collect()
+        })
         .unwrap_or_default();
     for (addr, n) in stack {
         let off = ctx.tm.sub(addr, bb);
@@ -786,12 +823,7 @@ fn match_dynamic(
             if cv == bv {
                 continue;
             }
-            let what = format!(
-                "{name} (offset {}) at call #{} to {}",
-                ctx.tm.show(off),
-                k + 1,
-                ev.name
-            );
+            let what = format!("{name} (offset {}) at call #{} to {}", ctx.tm.show(off), k + 1, ev.name);
             if known {
                 match_value(ctx, job, cx, esc, ev, (cv, bv), &what)?;
             } else {
@@ -809,7 +841,6 @@ fn match_dynamic(
     }
     Ok(())
 }
-
 
 /// The bytes of the string literal a constant C-side pointer points into, from that pointer on.
 fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
@@ -1009,7 +1040,15 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
 }
 
 /// Memory as the callee of event `k` sees it must be the same on both sides.
-fn match_memory(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
+fn match_memory(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    esc: &mut Escapes,
+    m: &mut Machine,
+    ev: &Event,
+    k: usize,
+) -> R<()> {
     let sp = m.regs[13];
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
     compare_world(
@@ -1025,7 +1064,7 @@ fn match_memory(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut
     // Locals the callee can reach must hold the same contents on both sides.
     for obj in &ev.escaped {
         if obj.dynamic.is_some() {
-            match_dynamic(ctx, job, cx, esc, m, ev, obj, k)?;
+            match_dynamic(ctx, job, cx, esc, m, ev, (obj, k))?;
             continue;
         }
         let name = obj.name.trim_start_matches('&');
@@ -1691,7 +1730,27 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                 };
                 after_call(ctx, &esc, &mut m, ev, k - 1);
+                // A routine written in assembly in this program: its callers may rely on the
+                // registers its code does not touch.
+                let keeps = match p.funcs.iter().find(|f| f.opaque && *f.name == *base_name(&name)) {
+                    Some(_) => *job.asm_keeps.borrow_mut().entry(name.clone()).or_insert_with(|| {
+                        let sym = job
+                            .image
+                            .symbols
+                            .iter()
+                            .find(|s| s.kind == SymKind::Func && s.name == name);
+                        sym.map_or(0, |s| asm_keeps(job.image, s.addr))
+                    }),
+                    None => 0,
+                };
+                let before = m.regs;
                 m.finish_call(ctx, k - 1, lo, hi);
+                for i in [0usize, 1, 2, 3, 12] {
+                    let result = (i == 0 && lo.is_some()) || (i == 1 && hi.is_some());
+                    if keeps >> i & 1 == 1 && !result {
+                        m.regs[i] = before[i];
+                    }
+                }
                 if ev.returns_twice {
                     if ctl.init.is_some() || !ctl.c_cuts.is_empty() || !ctl.m_cuts.is_empty() {
                         return Err(cut_error("the loop calls a function that may return twice"));
@@ -2088,6 +2147,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         lr0,
         mmio: &opts.mmio,
         rt: Default::default(),
+        asm_keeps: Default::default(),
     };
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;

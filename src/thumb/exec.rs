@@ -499,12 +499,36 @@ impl Machine {
             self.vol_err = Some(e);
             return;
         }
-        // With a frame of computed size the store must also be proved to land in its live
-        // part, at or above the stack pointer: below it an interrupt may overwrite the value
-        // at any time.  (With constant offsets the same mistake shows at the next call, which
-        // forgets what lies below; a store that moves the stack pointer itself is exempt.)
+        self.check_above_sp(ctx, addr, size, true);
+    }
+
+    /// An access to the stack must be at or above the stack pointer: the procedure call
+    /// standard gives a function nothing below it, and an interrupt may overwrite what is
+    /// there at any time.  (An instruction that stores and moves the stack pointer at once, a
+    /// push, is exempt.)
+    fn check_above_sp(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
+        if self.vol_err.is_some() || self.sp_store {
+            return;
+        }
+        let Some((base, off)) = ctx.private_split(addr) else {
+            return;
+        };
+        if base != self.sp0 {
+            return;
+        }
         let sp = self.regs[13];
-        if self.sp_store || (ctx.tm.as_const(off).is_some() && ctx.tm.const_diff(sp, self.sp0).is_some()) {
+        let verb = if write { "stores" } else { "reads" };
+        if let (Some(d), Some(spd)) = (ctx.tm.as_const(off), ctx.tm.const_diff(sp, self.sp0)) {
+            let (d, spd) = (d as u32 as i32, spd as u32 as i32);
+            if d < spd {
+                self.vol_err = Some(Stop::Mismatch(
+                    format!(
+                        "binary {verb} {size} byte(s) at offset {d} from its entry stack pointer, below its stack pointer (at offset {spd}; instruction at {:#x})",
+                        self.pc
+                    ),
+                    None,
+                ));
+            }
             return;
         }
         let (psp, pa) = (self.frame_pos(ctx, sp), self.frame_pos(ctx, addr));
@@ -514,7 +538,7 @@ impl Machine {
             Err(Some(env)) => {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(
-                        "binary stores {size} byte(s) at {} which may lie below its stack pointer {} (instruction at {:#x})",
+                        "binary {verb} {size} byte(s) at {} which may lie below its stack pointer {} (instruction at {:#x})",
                         ctx.tm.show(addr),
                         ctx.tm.show(sp),
                         self.pc
@@ -524,7 +548,7 @@ impl Machine {
             }
             Err(None) => {
                 self.vol_err = Some(Stop::Inconclusive(
-                    "store relative to a computed stack pointer: prover gave up".into(),
+                    "access relative to a computed stack pointer: prover gave up".into(),
                 ));
             }
         }
@@ -1043,6 +1067,7 @@ impl Machine {
             self.vol_pos += 1;
             return self.vol[self.vol_pos - 1].val;
         }
+        self.check_above_sp(ctx, addr, size, false);
         self.trace_stack(ctx, addr, size, false);
         load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
     }

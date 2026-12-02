@@ -169,7 +169,11 @@ pub enum Addr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysOp {
     /// CPSIE (`enable`) / CPSID on PRIMASK (`i`) and FAULTMASK (`f`).
-    Cps { enable: bool, i: bool, f: bool },
+    Cps {
+        enable: bool,
+        i: bool,
+        f: bool,
+    },
     Wfi,
     Wfe,
     Sev,
@@ -179,9 +183,15 @@ pub enum SysOp {
     Dmb,
     Isb,
     /// rd = special register `sysm`.
-    Mrs { rd: Reg, sysm: u8 },
+    Mrs {
+        rd: Reg,
+        sysm: u8,
+    },
     /// Special register `sysm` = rn.
-    Msr { rn: Reg, sysm: u8 },
+    Msr {
+        rn: Reg,
+        sysm: u8,
+    },
 }
 
 /// Name of the special register an MRS / MSR selects, for those that are modelled.
@@ -2187,9 +2197,18 @@ mod tests {
         assert_eq!(d(&[0xf3bf, 0x8f4f], 0, false).op, Op::Sys(SysOp::Dsb));
         assert_eq!(d(&[0xf3bf, 0x8f6f], 0, false).op, Op::Sys(SysOp::Isb));
         assert_eq!(d(&[0xf3bf, 0x8f2f], 0, false).op, Op::Unsupported(0xf3bf_8f2f)); // clrex
-        assert_eq!(d(&[0xf3ef, 0x8010], 0, false).op, Op::Sys(SysOp::Mrs { rd: 0, sysm: 16 }));
-        assert_eq!(d(&[0xf383, 0x8810], 0, false).op, Op::Sys(SysOp::Msr { rn: 3, sysm: 16 }));
-        assert_eq!(d(&[0xf383, 0x8811], 0, false).op, Op::Sys(SysOp::Msr { rn: 3, sysm: 17 }));
+        assert_eq!(
+            d(&[0xf3ef, 0x8010], 0, false).op,
+            Op::Sys(SysOp::Mrs { rd: 0, sysm: 16 })
+        );
+        assert_eq!(
+            d(&[0xf383, 0x8810], 0, false).op,
+            Op::Sys(SysOp::Msr { rn: 3, sysm: 16 })
+        );
+        assert_eq!(
+            d(&[0xf383, 0x8811], 0, false).op,
+            Op::Sys(SysOp::Msr { rn: 3, sysm: 17 })
+        );
         assert_eq!(d(&[0xee07, 0x0a90], 0, false).len, 4); // vmov
     }
 
