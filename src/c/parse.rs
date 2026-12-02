@@ -128,6 +128,17 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_trap", VOID, &[]),
 ];
 
+/// The plain function behind `__builtin___NAME_chk`, for those whose extra argument (the
+/// size of the destination object) comes last.
+fn fortified(name: &str) -> Option<&'static str> {
+    let plain = name.strip_prefix("__builtin___")?.strip_suffix("_chk")?;
+    [
+        "memcpy", "memmove", "mempcpy", "memset", "strcpy", "stpcpy", "strcat", "strncpy", "stpncpy", "strncat",
+    ]
+    .into_iter()
+    .find(|p| *p == plain)
+}
+
 /// Symbols with external linkage, shared between translation units.
 #[derive(Default)]
 pub struct Externs(HashMap<Rc<str>, Sym>);
@@ -1208,7 +1219,7 @@ impl<'a> Parser<'a> {
                     // Either a struct-valued expression (locals) or brace elision.
                     let save = self.pos;
                     let e = self.assign()?;
-                    if self.prog.unqual(e.ty) == self.prog.unqual(ty) {
+                    if self.same_record(e.ty, ty) {
                         let e = self.rval(e);
                         items.push((off, e));
                         return Ok(ty);
@@ -1300,6 +1311,26 @@ impl<'a> Parser<'a> {
                 Ok(ty)
             }
         }
+    }
+
+    /// The same structure type, or the same structure as another translation unit declared
+    /// it (each unit reads the headers afresh; a function defined in one unit keeps the
+    /// types of that unit).
+    fn same_record(&self, a: TypeId, b: TypeId) -> bool {
+        let (a, b) = (self.prog.unqual(a), self.prog.unqual(b));
+        if a == b {
+            return true;
+        }
+        let (Type::Record(ra), Type::Record(rb)) = (self.prog.ty(a), self.prog.ty(b)) else {
+            return false;
+        };
+        let (ra, rb) = (&self.prog.records[*ra as usize], &self.prog.records[*rb as usize]);
+        ra.name.is_some()
+            && ra.name == rb.name
+            && ra.is_union == rb.is_union
+            && ra.size == rb.size
+            && ra.fields.len() == rb.fields.len()
+            && ra.fields.iter().zip(&rb.fields).all(|(x, y)| x.name == y.name && x.offset == y.offset)
     }
 
     /// The rest of a designation after its first designator: more designators, then `=` and
@@ -1398,6 +1429,15 @@ impl<'a> Parser<'a> {
         let is_label = self.tok().ident().is_some() && self.peek_at(1).is_punct(":");
         if self.is_kw("_Static_assert") {
             return self.static_assert();
+        }
+        // An attribute on its own is a statement: `__attribute__((fallthrough));`.
+        if self.is_kw("__attribute__") {
+            let save = self.pos;
+            self.attrs()?;
+            if self.eat(";") {
+                return Ok(());
+            }
+            self.pos = save;
         }
         if self.is_typename() && !is_label {
             return self.local_decl(out);
@@ -2640,6 +2680,46 @@ impl<'a> Parser<'a> {
                             Some(e) => Ok(e),
                             None => err(loc, "_Generic: no association matches the controlling type"),
                         };
+                    }
+                    // What the compiler knows about the size of the object: "unknown" is
+                    // always a valid answer (it is what an unoptimised build gives).
+                    "__builtin_object_size" | "__builtin_dynamic_object_size" => {
+                        self.expect("(")?;
+                        self.assign()?;
+                        self.expect(",")?;
+                        let kind = self.const_expr()?;
+                        self.expect(")")?;
+                        return Ok(self.konst(if kind & 2 == 0 { 0xffff_ffff } else { 0 }, UINT, loc));
+                    }
+                    // Fortified library calls: the plain function, given the size of the
+                    // destination object as a last argument.  The function may refuse to
+                    // run where the plain one would overflow the object, which is undefined
+                    // in the first place: it is the plain call.
+                    n if self.is("(") && fortified(n).is_some() => {
+                        let plain = fortified(n).unwrap_or(n);
+                        let (mut depth, mut i, mut comma) = (0usize, self.pos, None);
+                        loop {
+                            match &self.toks[i].tok {
+                                Tok::Punct("(" | "[" | "{") => depth += 1,
+                                Tok::Punct(")" | "]" | "}") => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                Tok::Punct(",") if depth == 1 => comma = Some(i),
+                                Tok::Eof => return err(loc, "unterminated call"),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        let Some(comma) = comma else {
+                            return err(loc, format!("{n}: size argument expected"));
+                        };
+                        self.toks.drain(comma..i);
+                        self.pos -= 1;
+                        self.toks[self.pos].tok = Tok::Ident(plain.into());
+                        return self.primary();
                     }
                     "__builtin_constant_p" => {
                         self.expect("(")?;

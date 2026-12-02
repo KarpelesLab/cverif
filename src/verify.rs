@@ -7,6 +7,7 @@ use crate::c::exec::{CEnv, CExec};
 use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
+use crate::c::exec::INDIRECT;
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -38,6 +39,9 @@ pub struct Options {
     pub deadline: Option<Instant>,
     /// Have the SAT solver double-check each of its answers (slow; for tests).
     pub check_solver: bool,
+    /// Compare calls to functions that are verified on their own as events before falling
+    /// back to following the callee on both sides.
+    pub modular: bool,
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -55,6 +59,7 @@ impl Default for Options {
             max_terms: 20_000_000,
             dump: 0,
             deadline: None,
+            modular: true,
             check_solver: false,
             mmio: DEFAULT_MMIO.to_vec(),
         }
@@ -243,6 +248,54 @@ struct Job<'a> {
     ret_slot: Option<T>,
     lr0: T,
     mmio: &'a [(u32, u32)],
+    /// Source-defined functions whose calls are events on both sides (see `callable`).
+    opaque: std::sync::Arc<Vec<bool>>,
+    /// The same by name (the names are unique among the functions of the image).
+    opaque_names: HashMap<String, u32>,
+    /// Calls are compared as events wherever possible, instead of following every callee.
+    modular: bool,
+    /// The opaque function (if any) behind each event of the source on the current path,
+    /// and how many events the binary has matched: says which callee to follow instead
+    /// when the comparison fails.
+    trace: std::cell::RefCell<(Vec<Option<u32>>, usize)>,
+    /// An opaque function the binary called where the source calls something else or nothing
+    /// (a loop back to the function's own entry, a callee inlined in the source's callee).
+    stray: std::cell::Cell<Option<u32>>,
+}
+
+impl Job<'_> {
+    /// The opaque callee whose treatment as an event most likely made the current path
+    /// fail: the one the binary was expected to call next, or else the last one it called.
+    fn culprit(&self) -> Option<u32> {
+        if let Some(f) = self.stray.get() {
+            return Some(f);
+        }
+        let t = self.trace.borrow();
+        t.0.iter().take(t.1 + 1).rev().find_map(|f| *f)
+    }
+}
+
+/// Functions a caller may treat as an observable call instead of following their code: the
+/// source defines them, the binary has their code under a symbol of exactly that name (not
+/// a clone the compiler specialised, whose interface differs), and no other function symbol
+/// shares the name.  Each is verified on its own against the standard calling convention.
+fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
+    let mut count: HashMap<&str, u32> = HashMap::new();
+    let mut at: HashMap<u32, &str> = HashMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        *count.entry(s.name.as_str()).or_default() += 1;
+        at.entry(s.addr).or_insert(s.name.as_str());
+    }
+    prog.funcs
+        .iter()
+        .enumerate()
+        .map(|(fid, f)| {
+            f.body.is_some()
+                && f.ty.proto
+                && env.func_addr[fid].is_some_and(|a| at.get(&a) == Some(&&*f.name))
+                && count.get(&*f.name) == Some(&1)
+        })
+        .collect()
 }
 
 /// The memory the caller provides for a structure result ends with the structure: the binary
@@ -1064,6 +1117,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    cx.opaque = job.opaque.clone();
+    cx.modular = job.modular;
+    *job.trace.borrow_mut() = (Vec::new(), 0);
+    job.stray.set(None);
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_stop = stop;
     let c_end = match ctl.init {
@@ -1088,10 +1145,20 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         Err(e) => return Err(e),
     };
     crate::explain::report::note_source(&cx, ret, halted);
+    if job.modular {
+        job.trace.borrow_mut().0 = (cx.events.iter())
+            .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
+            .collect();
+    }
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         if let Some(name) = job.image.externals.get(&addr) {
             return Callee::External(name.clone());
+        }
+        if let Some(&fid) = job.env.addr_to_func.get(&addr)
+            && job.opaque[fid as usize]
+        {
+            return Callee::External(p.funcs[fid as usize].name.to_string());
         }
         match job.image.func_at(addr) {
             Some(s) => {
@@ -1134,6 +1201,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     m.cut_stop = m_stop;
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
+    m.modular = job.modular;
     m.vol = cx.volatile.clone();
     m.mmio = job.mmio.to_vec();
     m.plain = cx.plain_accesses(ctx);
@@ -1142,8 +1210,20 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut helper_calls = 0usize;
     let mut esc = Escapes::default();
     loop {
+        job.trace.borrow_mut().1 = k;
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Call { name } => {
+                // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
+                // call the source makes: it differs only where the plain one would overflow
+                // the destination, which is undefined.  The size is the compiler's knowledge.
+                let name = match name
+                    .strip_prefix("__")
+                    .and_then(|n| n.strip_suffix("_chk"))
+                    .filter(|n| FORTIFIED.contains(n))
+                {
+                    Some(plain) if cx.events.get(k).is_none_or(|ev| ev.name != name) => plain.to_string(),
+                    _ => name,
+                };
                 check_result_slot(ctx, job, &m)?;
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
@@ -1157,12 +1237,27 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
                 let Some(ev) = cx.events.get(k) else {
+                    job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),
                         None,
                     ));
                 };
-                if ev.name != name {
+                // The source calls through a pointer where the binary, having narrowed the
+                // pointer down, calls a function directly: the same call if the pointer is
+                // that function on this path.
+                let direct = (ev.name == INDIRECT && name != INDIRECT && m.indirect.is_none())
+                    .then(|| job.opaque_names.get(name.as_str()))
+                    .flatten()
+                    .and_then(|&fid| job.env.func_addr[fid as usize]);
+                if let Some(addr) = direct {
+                    let want = cx.indirect.iter().find(|t| t.0 == k).expect("indirect event has a target").1;
+                    let got = ctx.tm.konst(32, (addr | 1) as u64);
+                    prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
+                } else if ev.name != name {
+                    if job.opaque_names.get(ev.name.as_str()).is_none() {
+                        job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source calls {}", ev.name),
                         None,
@@ -1405,7 +1500,53 @@ struct FuncOutcome {
     bytes: BTreeSet<u32>,
 }
 
+/// Verify one function.  Calls to functions that are verified on their own are first
+/// compared as events; where that fails because the compiler did not treat a callee as a
+/// black box (it inlined it, or relied on what it does), that callee is followed on both
+/// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let none = std::sync::Arc::new(vec![false; prog.funcs.len()]);
+    if !opts.modular || env.callable.is_empty() {
+        return verify_attempt(prog, image, env, fid, opts, (none, false)).0;
+    }
+    let start = Instant::now();
+    let mut opaque = env.callable.clone();
+    let mut spent = (0u64, 0u64, 0u64);
+    let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
+        o.report.millis = start.elapsed().as_millis();
+        o.report.sat_calls += spent.0;
+        o.report.conflicts += spent.1;
+        o.report.work += spent.2;
+        o
+    };
+    for _ in 0..MODULAR_RETRIES {
+        let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
+        let Some(c) = culprit else { return finish(o, spent) };
+        spent = (spent.0 + o.report.sat_calls, spent.1 + o.report.conflicts, spent.2 + o.report.work);
+        opaque[c as usize] = false;
+    }
+    let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
+    finish(o, spent)
+}
+
+/// Library functions with a fortified variant taking the size of the destination last.
+const FORTIFIED: [&str; 10] = [
+    "memcpy", "memmove", "mempcpy", "memset", "strcpy", "stpcpy", "strcat", "strncpy", "stpncpy", "strncat",
+];
+
+/// Callees followed one after the other before every callee is followed.
+const MODULAR_RETRIES: usize = 6;
+
+/// One attempt with the given set of opaque callees.  Also returns the callee to follow
+/// instead when the attempt failed in a way that treating it as an event could explain.
+fn verify_attempt(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    (opaque, modular): (std::sync::Arc<Vec<bool>>, bool),
+) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
     let sym = env.func_addr[fid as usize]
         .and_then(|a| image.func_at(a))
@@ -1456,11 +1597,11 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let passable = |t| scalar(t) || record(t);
     if !(f.ty.ret == VOID || passable(f.ty.ret)) || !f.ty.params.iter().all(|&t| passable(t)) {
         out.report.status = Status::Unsupported("non-integer parameter or return type".into());
-        return out;
+        return (out, None);
     }
     if image.hard_float && (has_float(prog, f.ty.ret) || f.ty.params.iter().any(|&t| has_float(prog, t))) {
         out.report.status = Status::Unsupported("hard-float calling convention".into());
-        return out;
+        return (out, None);
     }
     // Shared symbolic inputs.
     let mut regs = [0 as T; 16];
@@ -1592,7 +1733,16 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         ret_slot,
         lr0,
         mmio: &opts.mmio,
+        opaque_names: (opaque.iter().enumerate())
+            .filter(|o| *o.1)
+            .map(|(i, _)| (prog.funcs[i].name.to_string(), i as u32))
+            .collect(),
+        opaque,
+        modular,
+        trace: Default::default(),
+        stray: Default::default(),
     };
+    let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;
     let mut explored = 0usize;
@@ -1619,7 +1769,23 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             ctx.restart(&pre);
             crate::explain::report::begin_path(pre.len());
             explored += 1;
-            let res = run_path(&mut ctx, &job);
+            let res = match run_path(&mut ctx, &job) {
+                // A difference in the shape of the two executions (one side calls or returns
+                // where the other does not) comes without a witness.  Branches are followed
+                // without asking whether the path as a whole is still feasible, so make sure
+                // some input takes this path before reporting it.
+                Err(Stop::Mismatch(why, None)) => {
+                    let never = ctx.tm.fals();
+                    match ctx.check(never) {
+                        Ok(()) => Err(Stop::Undefined),
+                        Err(Some(env)) => Err(Stop::Mismatch(why, Some(env))),
+                        Err(None) => Err(Stop::Inconclusive(format!(
+                            "{why}: prover gave up on whether the path is feasible"
+                        ))),
+                    }
+                }
+                r => r,
+            };
             crate::explain::report::end_path(&ctx, Some(prog), fid, &res);
             match res {
                 Ok(r) => {
@@ -1658,6 +1824,14 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                         }
                         bounded.get_or_insert(why);
                     }
+                }
+                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit().is_some() => {
+                    retry = job.culprit();
+                    break 'rounds;
+                }
+                Err(Stop::Inconclusive(_)) if job.culprit().is_some() && ctx.check_deadline().is_ok() => {
+                    retry = job.culprit();
+                    break 'rounds;
                 }
                 Err(Stop::Inconclusive(why)) => {
                     // A prover that gave up because the function's budget ran out is a
@@ -1804,7 +1978,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
-    out
+    (out, retry)
 }
 
 /// Compare the initial contents of every source-defined object with the binary.
@@ -1965,6 +2139,9 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     let mut env = CEnv::new(prog, image);
     resolve_ambiguous(prog, image, &mut env, opts);
+    if opts.modular {
+        env.callable = callable(prog, image, &env);
+    }
     let env = env;
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();

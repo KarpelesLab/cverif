@@ -74,6 +74,9 @@ pub struct Machine {
     pub plain: Vec<(u32, u32)>,
     /// Pointer values the source calls as unknown code (none of `targets`).
     pub known_indirect: Vec<T>,
+    /// A branch to a pointer that is not pinned to one address is a call to unknown code
+    /// (the source side does the same) instead of a case split over `targets`.
+    pub modular: bool,
     /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
     pub indirect: Option<T>,
     /// Binary-to-binary comparison (see `bindiff`): data addresses are translated and data is
@@ -193,6 +196,7 @@ impl Machine {
             mmio: Vec::new(),
             plain: Vec::new(),
             known_indirect: Vec::new(),
+            modular: false,
             indirect: None,
             cuts: Vec::new(),
             cut_stop: usize::MAX,
@@ -1397,7 +1401,7 @@ impl Machine {
             return Err(Stop::Undefined);
         }
         // The source already established that this pointer designates unknown code.
-        if self.known_indirect.contains(&target) {
+        if self.modular || self.known_indirect.contains(&target) {
             return Ok(None);
         }
         for t in self.targets.clone() {

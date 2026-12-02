@@ -32,6 +32,9 @@ pub struct CEnv<'a> {
     /// takes: (address, initial bytes).  Nothing can change them, so both sides may rely on
     /// their initial contents although they are not `const`.
     pub frozen: Vec<(u32, Vec<u8>)>,
+    /// Functions whose calls may be compared as events (filled in by the verifier; empty
+    /// means none).
+    pub callable: Vec<bool>,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -514,6 +517,7 @@ impl<'a> CEnv<'a> {
             frozen: Vec::new(),
             ambiguous: binding.ambiguous,
             data_notes,
+            callable: Vec::new(),
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
@@ -713,6 +717,33 @@ fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
     }
 }
 
+/// How a scalar type takes part in type-based aliasing: None for character types (they may
+/// access anything) and for aggregates.  Integers of one size are one class whatever their
+/// signedness, and so are all pointers: nothing a compiler distinguishes is merged.
+fn alias_class(p: &Program, ty: TypeId) -> Option<(u8, u8)> {
+    match p.ty(p.unqual(ty)) {
+        Type::Int { size: 1, .. } => None,
+        Type::Int { size, .. } => Some((0, *size)),
+        Type::Ptr(_) => Some((1, 4)),
+        Type::Float { size } => Some((2, *size)),
+        Type::Bool => Some((3, 1)),
+        _ => None,
+    }
+}
+
+/// Can an object declared with type `decl` hold a scalar of the given aliasing class?
+fn may_hold(p: &Program, decl: TypeId, class: (u8, u8)) -> bool {
+    match p.ty(p.unqual(decl)) {
+        Type::Array(el, _) => may_hold(p, *el, class),
+        Type::Record(r) => {
+            let r = &p.records[*r as usize];
+            r.is_union || r.fields.iter().any(|f| f.bits.is_some() || may_hold(p, f.ty, class))
+        }
+        Type::Void | Type::Func(_) => true,
+        _ => alias_class(p, decl).is_none_or(|c| c == class),
+    }
+}
+
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if dst == src || size == 0 {
         return;
@@ -905,10 +936,18 @@ pub struct CExec<'a> {
     pub str_bases: HashMap<T, u32>,
     /// Live local objects: base -> (size, name).
     objs: HashMap<T, (u32, String)>,
+    /// Declared types of the local variables among them.
+    obj_types: HashMap<T, TypeId>,
     /// Live local objects whose address has been passed to an external function.
     escaped: Vec<T>,
     /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
     pub indirect: Vec<(usize, T)>,
+    /// Functions (by index) whose calls are observable events although the source defines
+    /// them: the binary calls their code, which is verified on its own.
+    pub opaque: std::sync::Arc<Vec<bool>>,
+    /// A call through a pointer that is not pinned to one function is an event (with the
+    /// pointer as its target) instead of a case split over every function of the program.
+    pub modular: bool,
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
@@ -993,8 +1032,11 @@ impl<'a> CExec<'a> {
             consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
+            obj_types: HashMap::new(),
             escaped: Vec::new(),
             indirect: Vec::new(),
+            opaque: Default::default(),
+            modular: false,
             volatile: Vec::new(),
             temps: 0,
             claims: Vec::new(),
@@ -1068,12 +1110,22 @@ impl<'a> CExec<'a> {
 
     /// An access through a pointer of unknown target either lies wholly inside an exposed local
     /// or does not touch it: a pointer into the object cannot be used to reach beyond it.
-    fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32) -> R<()> {
+    ///
+    /// A variable's effective type is its declared type (C11 6.5p6): an lvalue of a type the
+    /// variable cannot hold (a pointer read where an `int` lives) does not access it at all.
+    fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, ty: TypeId) -> R<()> {
         if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
             return Ok(());
         }
+        let class = alias_class(self.prog(), ty);
         for e in self.mem.exposed.clone() {
             if !ctx.may_point_into(addr, &e) {
+                continue;
+            }
+            if let (Some(class), Some(&decl)) = (class, self.obj_types.get(&e.base))
+                && !may_hold(self.prog(), decl, class)
+            {
+                self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
                 continue;
             }
             if size > e.size {
@@ -1217,7 +1269,7 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
-        self.whole_object_access(ctx, addr, size)?;
+        self.whole_object_access(ctx, addr, size, ty)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().unqual(ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
@@ -1232,7 +1284,7 @@ impl<'a> CExec<'a> {
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.not_const_object(ctx, addr, size);
-        self.whole_object_access(ctx, addr, size)?;
+        self.whole_object_access(ctx, addr, size, ty)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
         Ok(())
     }
@@ -2092,6 +2144,9 @@ impl<'a> CExec<'a> {
                     Some(Type::Func(ft)) => Some(&**ft),
                     _ => None,
                 };
+                if self.modular && ctx.unique_value(v).is_none() {
+                    return self.indirect_call(ctx, e, callee, v, args);
+                }
                 match self.resolve_callee(ctx, v, ft)? {
                     Some(id) => id,
                     None => return self.indirect_call(ctx, e, callee, v, args),
@@ -2101,7 +2156,8 @@ impl<'a> CExec<'a> {
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
-        if f.body.is_some() {
+        let opaque = f.body.is_some() && self.opaque.get(fid as usize).copied().unwrap_or(false);
+        if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -2114,8 +2170,8 @@ impl<'a> CExec<'a> {
             return Ok(r.unwrap_or(void));
         }
         let vals = self.event_args(ctx, args)?;
-        // Built-ins with known semantics.
-        match &*f.name {
+        // Built-ins with known semantics (a function the source defines is what its body says).
+        match if opaque { "" } else { &*f.name } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
@@ -2570,6 +2626,7 @@ impl<'a> CExec<'a> {
             let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
             let base = ctx.private_base(&name);
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
+            self.obj_types.insert(base, l.ty);
             locals.push(base);
         }
         for (i, &v) in args.unwrap_or(&[]).iter().enumerate().take(f.nparams) {

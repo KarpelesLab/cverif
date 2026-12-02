@@ -187,8 +187,9 @@ fn preprocessor_agrees_with_compilers() {
     }
 }
 
-/// A construct the front end cannot model makes that function, and its callers, unsupported
-/// with a reason naming the construct and its place.  Everything else is still verified.
+/// A construct the front end cannot model makes that function unsupported, with a reason
+/// naming the construct and its place.  Everything else is still verified, its callers
+/// included as long as the binary really calls it.
 #[test]
 fn unsupported_constructs_are_local() {
     let src = corpus("fe_unsupported.c");
@@ -204,7 +205,8 @@ fn unsupported_constructs_are_local() {
         ("computed_goto", Some("computed goto")),
         ("stmt_expr_loop", Some("control flow inside a statement expression")),
         ("use_alloca", Some("alloca is not modelled")),
-        ("calls_vla", Some("calls vla_sum: variable-length arrays")),
+        // The call is compared as a call: the callee's body does not matter to the caller.
+        ("calls_vla", None),
         ("after_unsupported", None),
     ];
     assert_eq!(r.funcs.len(), expect.len(), "{}", describe(&r));

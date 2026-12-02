@@ -151,8 +151,10 @@ fn term_cap_is_a_bound_not_a_failure() {
         return;
     }
     let image = compile("cap", "inner_loop.c", "-O0");
+    // Following the callee is what needs the terms: compared as a call it is cheap.
     let opts = Options {
         max_terms: 120,
+        modular: false,
         ..budgeted(0)
     };
     let r = run("inner_loop.c", &image, &opts);
