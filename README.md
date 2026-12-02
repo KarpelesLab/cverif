@@ -73,7 +73,10 @@ executable — or a raw binary together with `--symbols <file>` (the output of
 do for a compiler. `-v` lists the source lines and binary functions that no
 proof covers. For linked or raw code built with `-frwpi`, give the data base address the
 firmware loads into r9 with `--static-base <hex>` (relocatable objects need
-nothing). `cverif --help` shows the remaining options.
+nothing). `--mmio <start>-<end>` (hex, repeatable) names the address ranges of
+memory-mapped peripherals, where the binary may access memory only as the
+source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
+`cverif --help` shows the remaining options.
 
 ### Coverage output
 
@@ -139,7 +142,20 @@ and at every call to an external function — cverif proves that:
 - the return value is the same;
 - every memory location either side wrote holds the same value;
 - external calls happen in the same order with the same arguments;
-- callee-saved registers and the stack pointer are restored.
+- callee-saved registers and the stack pointer are restored;
+- the machine code stores nothing outside what the source writes: not into
+  its caller's frame, not into other objects, and it keeps nothing below the
+  stack pointer across a call.
+
+Memory is modelled with the guarantees a compiler may use and no others. A
+local whose address has not been given away aliases nothing; once it has been
+passed to an external function or stored where one can find it, any pointer
+obtained afterwards may point into it. On top of that the source side assumes
+what the C standard makes undefined otherwise: lvalues of incompatible types
+do not overlap (the character types excepted), an object modified while a
+`restrict` pointer to it is live is accessed only through that pointer, a
+dereferenced pointer is not null, and an object with internal linkage that the
+program never writes and whose address it never takes keeps its initial value.
 
 The C side records the conditions under which the program has defined
 behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
@@ -177,19 +193,15 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 
 - Loops with an input-dependent trip count are proved up to an exploration
   bound, not by induction.
-- Variadic function definitions, inline assembly, volatile
-  bit-fields, and structures with padding passed by value to external
-  functions.
-- A local variable whose address is stored in a global. (Passing the address
-  of a local to an external function is supported.)
-- Volatile objects: every access the source makes must be reproduced in order,
-  but an *extra* read by the binary of a location the source never touches is
-  not detected.
-- After a local's address has been passed to an external function, pointers
-  obtained later from unknown memory are still assumed not to alias it.
-- Type-based alias analysis and `restrict`: where a compiler relies on them,
-  cverif may report a mismatch for an aliasing input that the C standard rules
-  out.
+- Variadic function definitions, inline assembly and volatile bit-fields.
+- Peripheral registers: every access the source makes to a volatile object
+  must be reproduced in order, and the binary may make no other access to a
+  constant address in a peripheral range (`--mmio`). An extra read through a
+  *computed* address that the source never treats as volatile is not detected.
+- A local whose address was given away stays reachable, as far as the binary
+  side is concerned, until the next external call even if its scope has ended.
+- `malloc` and friends are ordinary external functions: the freshness of the
+  memory they return is not known.
 - Some compiler arithmetic is beyond the prover, for example 64-bit division
   by a constant expanded inline.
 - Targets other than Thumb (Cortex-M0, M3 and M4 are tested). Floating-point
