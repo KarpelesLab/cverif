@@ -1680,3 +1680,411 @@ fn remainder_tests() {
     }
     assert!(fired > 500, "the remainder rule fired only {fired} times");
 }
+
+// ----- arithmetic normal forms ------------------------------------------------------------
+
+fn sub(a: E, b: E) -> E {
+    bin(B::Sub, a, b)
+}
+fn add(a: E, b: E) -> E {
+    bin(B::Add, a, b)
+}
+fn zx(e: E, w: u8) -> E {
+    Ext(false, bx(e), w)
+}
+fn sxt(e: E, w: u8) -> E {
+    Ext(true, bx(e), w)
+}
+
+/// Every assignment of the n-bit symbols 0 and 1 (the 2n-bit symbol 0 covers the same bits)
+/// and of the boolean.
+fn all_pairs(n: u8) -> Vec<REnv> {
+    (0..1u64 << (2 * n))
+        .flat_map(|a| [a, a | 1 << 62])
+        .map(|a| REnv {
+            exhaustive: Some(a),
+            ..REnv::new(0)
+        })
+        .collect()
+}
+
+fn widest_div(tm: &Terms, t: T, seen: &mut std::collections::HashSet<T>) -> u8 {
+    if !seen.insert(t) {
+        return 0;
+    }
+    let n = tm.node(t).clone();
+    let here = if matches!(n, Node::UDiv(..) | Node::SDiv(..)) {
+        tm.width(t)
+    } else {
+        0
+    };
+    Prover::children_of(&n)
+        .into_iter()
+        .map(|k| widest_div(tm, k, seen))
+        .fold(here, u8::max)
+}
+
+/// The theorems behind the double-word division rules, checked on their own for every
+/// half-width up to 6 bits: with d a divisor of 2^n - 1 and x < 2^2n,
+///   s = lo + hi + carry(lo + hi)  satisfies  s mod d == x mod d   and
+///   x / d == (x - x mod d) * d^-1  (mod 2^2n).
+#[test]
+fn double_word_division_theorems() {
+    for n in 2u32..=6 {
+        let (m, mm) = ((1u64 << n) - 1, (1u64 << (2 * n)) - 1);
+        for d in (3..=m).filter(|d| m % d == 0) {
+            let inv = (0..=mm).find(|i| i * d & mm == 1).expect("odd divisor");
+            for x in 0..=mm {
+                let (lo, hi) = (x & m, x >> n);
+                let s = (lo + hi + ((lo + hi) >> n)) & m;
+                assert_eq!(s % d, x % d, "n={n} d={d} x={x}");
+                assert_eq!((x - x % d).wrapping_mul(inv) & mm, x / d, "n={n} d={d} x={x}");
+            }
+        }
+    }
+}
+
+/// Division and remainder of values wider than 32 bits by divisors of 2^32 - 1 (and their
+/// even multiples) take the double-word form; neighbouring divisors must not.
+#[test]
+fn double_word_division() {
+    const FOLD: &[u64] = &[
+        3,
+        5,
+        15,
+        17,
+        51,
+        85,
+        255,
+        257,
+        771,
+        1285,
+        4369,
+        65535,
+        65537,
+        0xFFFF_FFFF,
+    ];
+    let mut r = Rng::new(seed(21));
+    let (mut fired, mut plain) = (0u32, 0u32);
+    for i in 0..iters(400) {
+        let w = r.pick(&[33u8, 34, 40, 48, 63, 64, 64, 64]);
+        let odd = if r.below(4) == 0 {
+            r.pick(&[7u64, 9, 11, 13, 19, 253, 259, 65533, 0xFFFF_FFFD])
+        } else {
+            r.pick(FOLD)
+        };
+        let d = (odd << r.pick(&[0u32, 0, 0, 1, 2, 5])) & mk(w);
+        let x = match r.below(4) {
+            0 => Concat(bx(Sym(w - 32, 1)), bx(Sym(32, 0))),
+            1 => zx(Sym(w - 1, 0), w),
+            2 => AddConst(bx(Sym(w, 0)), r.next() & mk(w)),
+            _ => Sym(w, 0),
+        };
+        let q = bin(B::UDiv, x.clone(), Const(w, d));
+        let rem = bin(B::URem, x.clone(), Const(w, d));
+        let e = match r.below(5) {
+            0 => q,
+            1 => rem,
+            2 => bin(B::Eq, rem, Const(w, r.below(d.max(1)))),
+            3 => sub(x.clone(), Scale(bx(q), d)),
+            _ => Extract(bx(q), r.below(w as u64 - 32) as u8, 32),
+        };
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        let mut inputs = pinned(div_inputs(&mut r, d.max(1), w));
+        inputs.extend(envs(i, 40));
+        assert_sound(
+            &e,
+            &mut tm,
+            &mut sy,
+            &inputs,
+            &format!("double-word division w={w} d={d}"),
+        );
+        let t = build(&e, &mut tm, &mut sy);
+        let wide = widest_div(&tm, t, &mut Default::default()) > 32;
+        if FOLD.contains(&odd) && matches!(x, Sym(..) | Concat(..)) {
+            assert!(!wide, "w={w} d={d}: expected the double-word form, got {}", tm.show(t));
+            fired += 1;
+        } else if !FOLD.contains(&odd) {
+            plain += wide as u32;
+        }
+    }
+    assert!(fired > 50 && plain > 20, "fired {fired}, left alone {plain}");
+}
+
+/// One instance of each shape a rule of the arithmetic normaliser looks for, with the
+/// constants it depends on either right or slightly off.
+fn normal_form_shape(r: &mut Rng, n: u8) -> E {
+    let w = 2 * n;
+    let (a, b) = (Sym(n, 0), Sym(n, 1));
+    let p = Sym(w, 0);
+    let near = |r: &mut Rng, v: u64, w: u8| match r.below(4) {
+        0 => v.wrapping_add(1) & mk(w),
+        1 => r.next() & mk(w),
+        _ => v & mk(w),
+    };
+    let small = |r: &mut Rng, w: u8| -> u64 { if r.below(2) == 0 { r.below(4) } else { r.next() & mk(w) } };
+    let lin = |r: &mut Rng| match r.below(3) {
+        0 => sub(Sym(n, 0), Sym(n, 1)),
+        1 => Sum(
+            n,
+            vec![(Sym(n, 0), r.next() & mk(n)), (Sym(n, 1), r.next() & mk(n))],
+            r.next() & mk(n),
+        ),
+        _ => AddConst(bx(Sym(n, 0)), r.next() & mk(n)),
+    };
+    match r.below(22) {
+        // Borrow: c * zext(a - b) - c * 2^n * [a <u b].
+        0 => {
+            let c = small(r, w).max(1);
+            let lt = bin(B::Ult, a.clone(), b.clone());
+            let (flag, k) = if r.below(2) == 0 {
+                (lt, 0)
+            } else {
+                (Un(U::Not, bx(lt)), r.next() & mk(w))
+            };
+            let cb = near(r, (c << n).wrapping_neg(), w);
+            Sum(
+                w,
+                vec![
+                    (zx(sub(a, b), w), c),
+                    (zx(flag, w), cb),
+                    (zx(Sym(n, 2), w), small(r, w)),
+                ],
+                k,
+            )
+        }
+        // Coefficients reaching above the extended operand.
+        1 => {
+            let c = if r.below(2) == 0 {
+                r.next() & mk(w)
+            } else {
+                (r.next() & mk(n)) << n
+            };
+            Sum(w, vec![(zx(lin(r), w), c), (zx(a, w), small(r, w))], small(r, w))
+        }
+        // c * (h :: l) with c a multiple of 2^width(h), or not quite.
+        2 => {
+            let j = 1 + r.below(w as u64 - 1) as u8;
+            let odd = r.next() | 1;
+            let c = near(r, odd << j, w);
+            let cc = Concat(bx(Extract(bx(p), 0, j)), bx(Extract(bx(Sym(w, 1)), 0, w - j)));
+            Sum(w, vec![(cc, c), (zx(a, w), small(r, w))], 0)
+        }
+        // 2^j * t + zext(u).
+        3 => {
+            let j = 1 + r.below(n as u64 - 1) as u8;
+            let c = near(r, 1 << j, n);
+            Sum(
+                n,
+                vec![(a, c), (zx(Extract(bx(b), 0, j), n), 1)],
+                if r.below(4) == 0 { 1 } else { 0 },
+            )
+        }
+        // 2^j * P[o+j..] + zext(P[o..o+j]).
+        4 => {
+            let j = 1 + r.below(n as u64 - 1) as u8;
+            let o = r.below(n as u64 - j as u64 + 1) as u8;
+            let hi = match r.below(2) {
+                0 => Extract(bx(p.clone()), o + j, n),
+                _ => zx(Extract(bx(p.clone()), o + j, n - j), n),
+            };
+            Sum(
+                n,
+                vec![
+                    (hi, near(r, 1 << j, n)),
+                    (zx(Extract(bx(p), o, j), n), 1),
+                    (a, small(r, n)),
+                ],
+                0,
+            )
+        }
+        // Zero-extension of a remainder.
+        5 => {
+            let d = 2 + r.below(mk(n) - 1);
+            let q = bin(B::UDiv, a.clone(), Const(n, d));
+            zx(sub(a, Scale(bx(q), near(r, d, n))), w)
+        }
+        // The top bit of a count of leading zeros.
+        6 => {
+            let x = if r.below(2) == 0 { a } else { lin(r) };
+            let lo = r.below(n as u64) as u8;
+            Extract(bx(Un(U::Clz, bx(x))), lo, n - lo)
+        }
+        // Complement of a sum.
+        7 => add(Un(U::Not, bx(lin(r))), b),
+        // Signed division of non-negative values, and by negative constants.
+        8 => match r.below(3) {
+            0 => bin(B::SDiv, zx(a, n + 1), zx(b, n + 1)),
+            1 => bin(B::SDiv, zx(a, w), Const(w, r.next() & mk(w))),
+            _ => bin(B::SDiv, Extract(bx(p), 0, n + 1), zx(b, n + 1)),
+        },
+        9 => bin(
+            B::SDiv,
+            if r.below(2) == 0 { a } else { sxt(a, w) },
+            Const(if r.below(2) == 0 { n } else { w }, 0),
+        ),
+        // Sign extension of sums that cannot (or can) overflow.
+        10 => {
+            let k = n + r.below(2) as u8;
+            let s = add(
+                sxt(a, k),
+                if r.below(2) == 0 {
+                    sxt(b, k)
+                } else {
+                    Const(k, r.next() & mk(k))
+                },
+            );
+            sxt(s, w)
+        }
+        11 => sxt(Extract(bx(sxt(a, w)), 0, n + r.below(2) as u8), w),
+        // Widening multiplies in every signedness.
+        12 => bin(B::Mul, Ext(r.below(2) == 0, bx(a), w), Ext(r.below(2) == 0, bx(b), w)),
+        // Disjoint or overlapping bits.
+        13 => {
+            let j = 1 + r.below(n as u64 - 1) as u8;
+            let lo = zx(Extract(bx(b), 0, j + r.below(2) as u8 - r.below(2) as u8), n);
+            bin(B::Or, ShC(0, bx(a), j as u32), lo)
+        }
+        // A wide value put back together from its halves, with and without a correction.
+        14 => {
+            let s = Sum(w, vec![(p, 1), (zx(a.clone(), w), r.next() & mk(w))], r.next() & mk(w));
+            let hi = Extract(bx(s.clone()), n, n);
+            let hi = if r.below(2) == 0 { hi } else { add(hi, b) };
+            let lo = if r.below(4) == 0 { a } else { Extract(bx(s), 0, n) };
+            Concat(bx(hi), bx(lo))
+        }
+        // Extraction above the low bits of a sum.
+        15 => {
+            let lo = 1 + r.below(n as u64) as u8;
+            let odd = r.next() | 1;
+            let c = near(r, odd << lo, w);
+            let s = Sum(w, vec![(zx(a, w), c), (p, 1)], small(r, w));
+            Extract(bx(s), lo, w - lo)
+        }
+        // High half of a product plus a multiple of the operand.
+        16 => {
+            let signed = r.below(2) == 0;
+            let prod = Scale(bx(Ext(signed, bx(a.clone()), w)), r.next() & mk(w));
+            let other = if r.below(2) == 0 {
+                a
+            } else {
+                Ext(signed, bx(Extract(bx(a), 0, n - 1)), n)
+            };
+            add(Extract(bx(prod), n, n), Scale(bx(other), small(r, n)))
+        }
+        // Flipping the top bit, or another one.
+        17 => bin(B::Xor, lin(r), Const(n, near(r, 1 << (n - 1), n))),
+        // Remainder tests through a count of leading zeros.
+        18 => {
+            let d = 2 + r.below(mk(n) - 1);
+            let rem = bin(if r.below(2) == 0 { B::URem } else { B::SRem }, a, Const(n, d));
+            Extract(bx(Un(U::Clz, bx(AddConst(bx(rem), small(r, n).wrapping_neg())))), 0, n)
+        }
+        // Even divisors, and division of a shifted value.
+        19 => {
+            let d = (1 + r.below(mk(n) >> 1)) << 1;
+            bin(B::UDiv, if r.below(2) == 0 { p } else { ShC(1, bx(p), 1) }, Const(w, d))
+        }
+        // Carries written as comparisons or as the top bit of a wider sum.
+        20 => {
+            let wide = add(zx(a.clone(), n + 1), zx(b.clone(), n + 1));
+            let c = zx(Extract(bx(wide), n, 1), n);
+            let s = Sum(n, vec![(a, 1), (b, 1), (c, 1)], 0);
+            let d = 2 + r.below(mk(n) - 1);
+            sub(s.clone(), Scale(bx(bin(B::UDiv, s, Const(n, d))), d))
+        }
+        _ => {
+            let s = sub(zx(a, w), zx(b, w));
+            sxt(Extract(bx(s), 0, n + 1), w)
+        }
+    }
+}
+
+#[test]
+fn arithmetic_normal_forms_exhaustive() {
+    let mut r = Rng::new(seed(22));
+    for n in [3u8, 4, 4, 5] {
+        let all = all_pairs(n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for i in 0..iters(if n == 5 { 150 } else { 500 }) {
+            if i % 100 == 0 {
+                tm = Terms::new();
+                sy = Syms::new();
+            }
+            let e = normal_form_shape(&mut r, n);
+            // The third symbol is not enumerated: a few fixed values.
+            for third in [0u64, 1, mk(n)] {
+                let e = match &e {
+                    Sum(w, ts, k) => Sum(
+                        *w,
+                        ts.iter()
+                            .map(|(t, c)| match t {
+                                Ext(false, inner, tw) if matches!(**inner, Sym(_, 2)) => (Const(*tw, third), *c),
+                                _ => (t.clone(), *c),
+                            })
+                            .collect(),
+                        *k,
+                    ),
+                    _ => e.clone(),
+                };
+                assert_sound(&e, &mut tm, &mut sy, &all, &format!("normal form n={n}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn arithmetic_normal_forms_wide() {
+    let mut r = Rng::new(seed(23));
+    let mut tm = Terms::new();
+    let mut sy = Syms::new();
+    for i in 0..iters(6000) {
+        if i % 300 == 0 {
+            tm = Terms::new();
+            sy = Syms::new();
+        }
+        let n = r.pick(&[8u8, 16, 16, 32, 32, 32]);
+        let e = normal_form_shape(&mut r, n);
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 24), &format!("normal form n={n}"));
+    }
+}
+
+/// The bit-counting and byte-swapping constructors against the machine's own.
+#[test]
+fn bit_counting_constructors() {
+    let mut r = Rng::new(seed(24));
+    for w in [8u8, 16, 32, 64] {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", w);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let (ctz, pop, swap) = (tm.ctz(x), tm.popcount(x), tm.bswap(x));
+        let inputs: Vec<u64> = if w == 8 {
+            (0..256).collect()
+        } else {
+            (0..iters(3000))
+                .map(|i| if i < w as u64 { 1 << i } else { edge(&mut r, w) })
+                .collect()
+        };
+        for v in inputs {
+            let mut env = Env::default();
+            env.syms.insert(id, v);
+            let mut cache = HashMap::new();
+            if v != 0 {
+                assert_eq!(
+                    tm.eval(ctz, &env, &mut cache),
+                    v.trailing_zeros() as u64,
+                    "ctz {v:#x} w={w}"
+                );
+            }
+            assert_eq!(
+                tm.eval(pop, &env, &mut cache),
+                v.count_ones() as u64,
+                "popcount {v:#x} w={w}"
+            );
+            let want = v.swap_bytes() >> (64 - w as u32);
+            assert_eq!(tm.eval(swap, &env, &mut cache), want, "bswap {v:#x} w={w}");
+        }
+    }
+}

@@ -254,6 +254,13 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
         return Ok(());
     }
     let e = ctx.tm.eq(c, b);
+    if std::env::var("CVERIF_DEBUG").is_ok_and(|v| v == "2") {
+        eprintln!(
+            "solver {what}:\n  source: {}\n  binary: {}",
+            ctx.tm.show(c),
+            ctx.tm.show(b)
+        );
+    }
     match ctx.check(e) {
         Ok(()) => Ok(()),
         Err(Some(env)) => {

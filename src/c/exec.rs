@@ -1090,6 +1090,13 @@ impl<'a> CExec<'a> {
                 let dv = ctx.tm.sdiv(q, k);
                 let same = ctx.tm.eq(dv, r);
                 ctx.assume(same)?;
+                if tz > 0 {
+                    // ... or divide the whole difference by the element size.
+                    let k = ctx.tm.konst(32, *es as u64);
+                    let dv = ctx.tm.sdiv(d, k);
+                    let same = ctx.tm.eq(dv, r);
+                    ctx.assume(same)?;
+                }
                 Ok(r)
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
