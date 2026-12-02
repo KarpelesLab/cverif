@@ -937,6 +937,8 @@ fn run_exec(lay: &Layout, code: &[u8], st: &State, mode: Mode, reads: &HashMap<u
     let trace: Vec<u32> = m.covered.iter().map(|c| c.0).collect();
     let end = match exit {
         Ok(Exit::Return) => End::Return,
+        // System instructions are events (inline asm); QEMU executes them.
+        Ok(Exit::Asm { .. }) => return Err("system instruction".into()),
         Ok(Exit::Call { .. }) => End::Left,
         Ok(Exit::Trap) => End::Trap(*trace.last().unwrap_or(&0)),
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
@@ -1337,6 +1339,23 @@ fn differences(lay: &Layout, seed: u32, want: &Outcome, got: &Outcome, skip: (u3
 
 /// Does `arch` have the instruction(s)?  Used to tell "the decoder accepts an instruction this
 /// core lacks" (expected: the decoder is not core-specific) from a real disagreement.
+/// Does the code contain a coprocessor (floating-point) instruction?
+fn uses_coprocessor(code: &[u8]) -> bool {
+    let h = halfwords(code);
+    let mut i = 0;
+    while i < h.len() {
+        if is_wide(h[i]) {
+            if h[i] & 0xec00 == 0xec00 {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn arch_lacks(arch: Arch, code: &[u8]) -> bool {
     let h = halfwords(code);
     let mut i = 0;
@@ -1469,6 +1488,11 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
         let exception = !matches!(want.end, End::Return);
         if exception && lacks && (cfsr & (UNDEFINSTR | NOCP | INVSTATE) != 0 || t.arch == Arch::V6M) {
             return Some(format!("{name}: instruction not in {:?}", t.arch));
+        }
+        // The harness leaves the FPU disabled (and M0/M3 have none); the executor does not
+        // know whether the core has one, so it executes floating-point instructions.
+        if exception && cfsr & NOCP != 0 && uses_coprocessor(&c.code) {
+            return Some(format!("{name}: floating-point instruction, FPU absent or disabled"));
         }
         if exception && t.arch == Arch::V6M && unaligned_access(c) {
             return Some(format!("{name}: misaligned access (ARMv6-M) not modelled"));
