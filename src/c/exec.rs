@@ -283,6 +283,25 @@ fn popcount(ctx: &mut Ctx, v: T) -> T {
 
 /// Assigning an object to one that partly overlaps it is undefined (C11 6.5.16.1p3), as is
 /// memcpy between overlapping objects: record that the two are identical or disjoint.
+/// Whether an object of type `outer` may hold an object of type `inner`: the same type, an
+/// array or structure with such a member, or storage of character or union type, which is
+/// routinely reused for anything.
+fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
+    let outer = p.unqual(outer);
+    if outer == inner {
+        return true;
+    }
+    match p.ty(outer) {
+        Type::Int { size: 1, .. } => true,
+        Type::Array(el, _) => may_contain(p, *el, inner),
+        Type::Record(r) => {
+            let r = &p.records[*r as usize];
+            r.is_union || r.fields.iter().any(|f| may_contain(p, f.ty, inner))
+        }
+        _ => false,
+    }
+}
+
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if dst == src || size == 0 {
         return;
@@ -375,6 +394,8 @@ pub struct CExec<'a> {
     temps: u32,
     /// Structure objects accessed through pointers on this path: (address, type).
     claims: Vec<(T, TypeId)>,
+    /// Global variables accessed by name on this path.
+    touched: Vec<u32>,
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -423,11 +444,37 @@ impl<'a> CExec<'a> {
             volatile: Vec::new(),
             temps: 0,
             claims: Vec::new(),
+            touched: Vec::new(),
         }
     }
 
     fn prog(&self) -> &'a Program {
         self.env.prog
+    }
+
+    /// A structure of type `ty` at `a` (implied by a member access through a pointer) does not
+    /// overlap a declared object that cannot contain one: a variable's effective type is its
+    /// declared type (C11 6.5p6), and compilers rely on it.
+    fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
+        let p = self.prog();
+        let gty = p.globals[g as usize].ty;
+        let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
+            return;
+        };
+        if gsize == 0 || size == 0 || (gsize >= size && may_contain(p, gty, p.unqual(ty))) {
+            return;
+        }
+        let d1 = ctx.tm.sub(a, base);
+        let n1 = ctx.tm.konst(32, gsize as u64);
+        let in1 = ctx.tm.ult(d1, n1);
+        let d2 = ctx.tm.sub(base, a);
+        let n2 = ctx.tm.konst(32, size as u64);
+        let in2 = ctx.tm.ult(d2, n2);
+        let any = ctx.tm.or(in1, in2);
+        let ok = ctx.tm.not(any);
+        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            ctx.ub.push(ok);
+        }
     }
 
     fn unsupported<V>(&self, what: &str, e: &Expr) -> R<V> {
@@ -742,6 +789,13 @@ impl<'a> CExec<'a> {
             }
             EK::Global(g) => {
                 let base = self.global_addr(ctx, *g);
+                if !self.touched.contains(g) && self.touched.len() < 32 && ctx.region(base).is_none() {
+                    self.touched.push(*g);
+                    for i in 0..self.claims.len() {
+                        let (a, ty) = self.claims[i];
+                        self.not_inside_global(ctx, a, ty, *g, base);
+                    }
+                }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
             }
             EK::Str(s) => {
@@ -772,10 +826,31 @@ impl<'a> CExec<'a> {
                         let (other, ty) = self.claims[i];
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
+                        } else if let Some(osize) = p.size_of(ty)
+                            && !may_contain(p, ty, p.unqual(e.ty))
+                            && !may_contain(p, e.ty, p.unqual(ty))
+                        {
+                            // Structures of unrelated types are distinct objects.
+                            let d1 = ctx.tm.sub(a, other);
+                            let n1 = ctx.tm.konst(32, osize as u64);
+                            let in1 = ctx.tm.ult(d1, n1);
+                            let d2 = ctx.tm.sub(other, a);
+                            let n2 = ctx.tm.konst(32, size as u64);
+                            let in2 = ctx.tm.ult(d2, n2);
+                            let any = ctx.tm.or(in1, in2);
+                            let ok = ctx.tm.not(any);
+                            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                                ctx.ub.push(ok);
+                            }
                         }
                     }
                     if self.claims.len() < 64 {
                         self.claims.push((a, e.ty));
+                        for i in 0..self.touched.len() {
+                            let g = self.touched[i];
+                            let base = self.global_addr(ctx, g);
+                            self.not_inside_global(ctx, a, e.ty, g, base);
+                        }
                     }
                 }
                 Ok((a, bounds))
@@ -937,7 +1012,18 @@ impl<'a> CExec<'a> {
                 for _ in 0..5 {
                     inv = inv.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inv)));
                 }
-                Ok(ctx.tm.scale(q, inv as u64))
+                let r = ctx.tm.scale(q, inv as u64);
+                // Exact means the quotient is small enough that `r * es` does not wrap.
+                let k = (i32::MAX as u32 / es) as u64;
+                let hi = ctx.tm.konst(32, k);
+                let lo = ctx.tm.konst(32, (k as u32).wrapping_neg() as u64);
+                let a = ctx.tm.sle(r, hi);
+                let b = ctx.tm.sle(lo, r);
+                let ok = ctx.tm.and(a, b);
+                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
+                Ok(r)
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
