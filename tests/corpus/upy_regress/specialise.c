@@ -140,3 +140,24 @@ NOINLINE static int always_five(int x) {
 int const_result(int x) {
     return always_five(x) + x;
 }
+
+/* A pointer with internal linkage that is never written: the compiler uses the literal it
+ * points to directly, and the pointer is not in the binary at all. */
+static const char *words = "alph\341bet\341gamm\341";
+
+const char *nth_word(unsigned n) {
+    const char *c = words;
+    while (n--) {
+        while ((*c++ & 0x80) == 0) {
+        }
+    }
+    return c;
+}
+
+char first_of(unsigned n) {
+#if MUTANT == 9
+    return nth_word(n)[1];
+#else
+    return nth_word(n)[0];
+#endif
+}

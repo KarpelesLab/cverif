@@ -42,6 +42,9 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// Those of the program's functions that stand for C library functions (see
+    /// `is_library`) and can be compared as calls, whether or not `callable` is in use.
+    pub library: Vec<bool>,
     /// Per function and parameter, the values its callers pass when the function can only
     /// be entered from them (see `c::callers`; filled in by the verifier).
     pub callers: crate::c::callers::Callers,
@@ -49,6 +52,24 @@ pub struct CEnv<'a> {
     pub hosted: bool,
     /// Which type-based aliasing rules the source is held to.
     pub aliasing: Aliasing,
+}
+
+impl CEnv<'_> {
+    /// A function of the program that its callers were compiled to treat as the C library
+    /// function of that name.
+    ///
+    /// In a hosted program `memcpy`, `memmove` and `memset` are reserved names: the compiler
+    /// gives a call to one of them the library's meaning whether or not the program defines
+    /// the function (clang turns a call to the program's `memcpy` into `__aeabi_memcpy`, or
+    /// into loads and stores).  Such a call is therefore the library call on the source side
+    /// as well; the definition is verified against its own code like any function.
+    pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
+        self.hosted
+            && f.body.is_some()
+            && !f.is_static
+            && f.ty.params.len() == 3
+            && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+    }
 }
 
 /// How much of "an object is only accessed with its own type" the source is held to.
@@ -504,11 +525,16 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
+        // Labels the compiler made up for literals (`.L.str.12`, which clang keeps in the
+        // symbol table of position-independent objects) do not name objects of the program.
         let in_object = |a: u32| {
-            image
-                .symbols
-                .iter()
-                .any(|s| s.kind == SymKind::Object && s.size > 0 && a >= s.addr && a - s.addr < s.size)
+            (image.symbols.iter()).any(|s| {
+                s.kind == SymKind::Object
+                    && s.size > 0
+                    && a >= s.addr
+                    && a - s.addr < s.size
+                    && !s.name.starts_with(".L")
+            })
         };
         for (i, lit) in prog.strings.iter().enumerate() {
             if str_addr[i].is_some() || lit.is_empty() {
@@ -536,8 +562,10 @@ impl<'a> CEnv<'a> {
             .collect();
         // A frozen object without a symbol gets an address of its own: nothing but its contents matters.
         let mut next = FROZEN_BASE;
+        let mut made_up = Vec::new();
         for &i in &frozen_ids {
             if global_addr[i].is_none() && image.object(&prog.globals[i].name).is_none() {
+                made_up.push(i);
                 global_addr[i] = Some(next);
                 next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
             }
@@ -558,10 +586,19 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            library: Vec::new(),
             callers: Default::default(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             aliasing: Aliasing::default(),
         };
+        // An object that exists only in the source and whose contents are not known (it
+        // points to something that was not located in the binary) is not an object of the
+        // world with arbitrary contents: what uses it cannot be verified.
+        for &i in &made_up {
+            if env.init_bytes(i as u32).is_none() {
+                env.global_addr[i] = None;
+            }
+        }
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
                 env.rom.push((addr, bytes.clone()));
@@ -2683,6 +2720,9 @@ impl<'a> CExec<'a> {
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
         let opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
+        // the library function of that name; followed, it is what its body says.
+        let library = opaque && self.env.is_library(f);
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
@@ -2697,7 +2737,7 @@ impl<'a> CExec<'a> {
         }
         let vals = self.event_args(ctx, args)?;
         // Built-ins with known semantics (a function the source defines is what its body says).
-        match if opaque { "" } else { &*f.name } {
+        match if opaque && !library { "" } else { &*f.name } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
@@ -2864,7 +2904,7 @@ impl<'a> CExec<'a> {
         .and_then(|fmt| self.literal(ctx, fmt.0))
         .map(printf_min_len);
         // These return their first argument.
-        let returns_dest = (self.env.hosted && !opaque)
+        let returns_dest = (self.env.hosted && (!opaque || library))
             .then(|| match (&*f.name, vals.len()) {
                 ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2) => {
                     Some(vals[0].0)

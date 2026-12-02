@@ -303,11 +303,15 @@ struct Job<'a> {
 #[derive(Clone, Debug)]
 struct CallMap {
     /// For each argument of the source's call, its position among the binary's arguments
-    /// (which are all single words).
+    /// (which are all single words); `GONE` for an argument the entry point does not take
+    /// because it stands for one value of it, zero (`__aeabi_memclr`).
     pos: Vec<usize>,
     /// The entry point returns nothing: the binary cannot use the function's result.
     void: bool,
 }
+
+/// See `CallMap::pos`.
+const GONE: usize = usize::MAX;
 
 impl CallMap {
     /// The entry point `name` when the source calls `plain` with `n` arguments.
@@ -321,6 +325,8 @@ impl CallMap {
             "memmove" if n == 3 && aeabi("__aeabi_memmove") => (vec![0, 1, 2], true),
             // `__aeabi_memset(dest, n, c)`.
             "memset" if n == 3 && aeabi("__aeabi_memset") => (vec![0, 2, 1], true),
+            // `__aeabi_memclr(dest, n)` is `memset(dest, 0, n)`.
+            "memset" if n == 3 && aeabi("__aeabi_memclr") => (vec![0, GONE, 1], true),
             _ => {
                 // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
                 let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
@@ -1140,18 +1146,21 @@ fn doing(ev: &Event) -> String {
 }
 
 /// Where the binary passes each argument of the source's call.
-fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
+fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     match map {
         Some(map) if map.pos.len() == widths.len() => {
-            let mut theirs = vec![32u8; map.pos.iter().max().map_or(0, |m| m + 1)];
+            let n = map.pos.iter().filter(|&&p| p != GONE).max().map_or(0, |m| m + 1);
+            let mut theirs = vec![32u8; n];
             for (&p, &w) in map.pos.iter().zip(&widths) {
-                theirs[p] = w;
+                if p != GONE {
+                    theirs[p] = w;
+                }
             }
             let locs = arg_locs(&theirs);
-            map.pos.iter().map(|&p| locs[p]).collect()
+            map.pos.iter().map(|&p| (p != GONE).then(|| locs[p])).collect()
         }
-        _ => arg_locs(&widths),
+        _ => arg_locs(&widths).into_iter().map(Some).collect(),
     }
 }
 
@@ -1159,6 +1168,18 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     let sp = m.regs[13];
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
+        let Some(loc) = loc else {
+            // The entry point the binary calls stands for a zero here: a fill byte.
+            let byte = ctx.tm.trunc(val, 8);
+            let zero = ctx.tm.konst(8, 0);
+            prove_eq(
+                ctx,
+                byte,
+                zero,
+                &format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name),
+            )?;
+            continue;
+        };
         let (expect, got) = match loc {
             ArgLoc::Reg(n) => (ctx.tm.resize(val, 32, signed), m.regs[n as usize]),
             ArgLoc::RegPair(n) => (val, ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize])),
@@ -1254,7 +1275,7 @@ fn match_memory(
 fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
     after_escaped(ctx, esc, m, ev);
     let sp = m.regs[13];
-    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
+    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()).into_iter().flatten() {
         let (off, n) = match loc {
             ArgLoc::Stack(off) => (off, 1),
             ArgLoc::Stack64(off) => (off, 2),
@@ -2189,6 +2210,18 @@ fn verify_following(
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
     if !opts.modular || env.callable.is_empty() {
+        // Every callee is followed, but a call to one of the program's own `memcpy`,
+        // `memmove` or `memset` is first taken for the library call the compiler may have
+        // made of it (see `CEnv::is_library`).
+        let lib: Vec<bool> = (env.library.iter().enumerate())
+            .map(|(i, &l)| l && !follow.contains(&(i as u32)))
+            .collect();
+        if lib.iter().any(|&l| l) {
+            let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(lib), true));
+            if culprit.is_none() {
+                return o;
+            }
+        }
         return verify_attempt(prog, image, env, fid, opts, (none, false)).0;
     }
     let start = Instant::now();
@@ -2918,8 +2951,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     resolve_ambiguous(prog, image, &mut env, opts);
+    let able = callable(prog, image, &env);
+    env.library = (able.iter().enumerate())
+        .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
+        .collect();
     if opts.modular {
-        env.callable = callable(prog, image, &env);
+        env.callable = able;
     }
     env.aliasing = opts.aliasing;
     env.callers = crate::c::callers::callers(prog);
