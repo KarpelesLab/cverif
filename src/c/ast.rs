@@ -19,8 +19,16 @@ pub struct FuncType {
 pub enum Type {
     Void,
     Bool,
-    Int { size: u8, signed: bool },
-    Float { size: u8 },
+    /// `long` marks `long` / `unsigned long`, which are distinct from `int` / `unsigned int`
+    /// although they have the same size (see `Program::distinct_long`).
+    Int {
+        size: u8,
+        signed: bool,
+        long: bool,
+    },
+    Float {
+        size: u8,
+    },
     Ptr(TypeId),
     Array(TypeId, Option<u32>),
     Func(Rc<FuncType>),
@@ -39,6 +47,8 @@ pub const LLONG: TypeId = 8;
 pub const ULLONG: TypeId = 9;
 pub const FLOAT: TypeId = 10;
 pub const DOUBLE: TypeId = 11;
+pub const LONG: TypeId = 12;
+pub const ULONG: TypeId = 13;
 
 #[derive(Clone, Debug)]
 pub struct Field {
@@ -338,6 +348,10 @@ pub struct Program {
     /// Enumerated types are at least as wide as `int` (`-fno-short-enums`, the AAPCS variant
     /// clang uses) instead of the smallest type that fits (`-fshort-enums`, GCC's bare-metal default).
     pub int_enums: bool,
+    /// The compiler is known (`Options::toolchain`): `long` is a type of its own, distinct from
+    /// `int` for the aliasing rules, as both GCC and clang treat it.  Otherwise `long` is read
+    /// as `int`, which assumes less.
+    pub distinct_long: bool,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.
@@ -366,16 +380,58 @@ impl Program {
         let base = [
             Type::Void,
             Type::Bool,
-            Type::Int { size: 1, signed: false },
-            Type::Int { size: 1, signed: true },
-            Type::Int { size: 2, signed: true },
-            Type::Int { size: 2, signed: false },
-            Type::Int { size: 4, signed: true },
-            Type::Int { size: 4, signed: false },
-            Type::Int { size: 8, signed: true },
-            Type::Int { size: 8, signed: false },
+            Type::Int {
+                size: 1,
+                signed: false,
+                long: false,
+            },
+            Type::Int {
+                size: 1,
+                signed: true,
+                long: false,
+            },
+            Type::Int {
+                size: 2,
+                signed: true,
+                long: false,
+            },
+            Type::Int {
+                size: 2,
+                signed: false,
+                long: false,
+            },
+            Type::Int {
+                size: 4,
+                signed: true,
+                long: false,
+            },
+            Type::Int {
+                size: 4,
+                signed: false,
+                long: false,
+            },
+            Type::Int {
+                size: 8,
+                signed: true,
+                long: false,
+            },
+            Type::Int {
+                size: 8,
+                signed: false,
+                long: false,
+            },
             Type::Float { size: 4 },
             Type::Float { size: 8 },
+            Type::Int {
+                size: 4,
+                signed: true,
+                long: true,
+            },
+            Type::Int {
+                size: 4,
+                signed: false,
+                long: true,
+            },
         ];
         for t in base {
             p.intern(t);
@@ -600,7 +656,7 @@ impl Program {
         match self.ty(t) {
             Type::Void => "void".into(),
             Type::Bool => "_Bool".into(),
-            Type::Int { size, signed } => {
+            Type::Int { size, signed, .. } => {
                 format!("{}int{}_t", if *signed { "" } else { "u" }, size * 8)
             }
             Type::Float { size } => if *size == 4 { "float" } else { "double" }.into(),

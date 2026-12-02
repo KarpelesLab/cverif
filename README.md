@@ -1377,7 +1377,11 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   constant data is proved against the image's bytes, so a changed table shows
   up as a `DATA` difference, not in each function reading it.
 - The C front end is its own implementation and uses built-in versions of the
-  common standard headers; unusual GNU extensions may not parse.
+  common standard headers; unusual GNU extensions may not parse. When the
+  binary names its compiler, `long` is a type distinct from `int` for the
+  aliasing rules, as both GCC and clang treat it (and `int32_t` is the
+  compiler's: `long` for GCC); when it names none, `int` and `long` are
+  assumed to alias.
 - Constant time: instruction timing only (no caches, predictors, bus or power and EM side
   channels); public pointers are assumed not to point into secret memory; all of memory counts
   as secret after a call given secrets; `memcpy`/`memmove`/`memset` are trusted by name; not

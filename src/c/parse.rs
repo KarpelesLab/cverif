@@ -500,6 +500,8 @@ impl<'a> Parser<'a> {
             if unsigned { USHORT } else { SHORT }
         } else if n_long >= 2 {
             if unsigned { ULLONG } else { LLONG }
+        } else if n_long == 1 && self.prog.distinct_long {
+            if unsigned { ULONG } else { LONG }
         } else if n_long + n_int > 0 || signed || unsigned {
             if unsigned { UINT } else { INT }
         } else {
@@ -2310,8 +2312,13 @@ impl<'a> Parser<'a> {
             ULLONG
         } else if a == LLONG || b == LLONG {
             LLONG
+        } else if a == ULONG || b == ULONG || ((a == UINT || b == UINT) && (a == LONG || b == LONG)) {
+            // `long` cannot represent every `unsigned int`: their common type is `unsigned long`.
+            ULONG
         } else if a == UINT || b == UINT {
             UINT
+        } else if a == LONG || b == LONG {
+            LONG
         } else {
             INT
         }
@@ -3437,7 +3444,7 @@ impl<'a> Parser<'a> {
     fn trunc_to(&self, v: u64, ty: TypeId) -> u64 {
         match self.prog.ty(ty) {
             Type::Bool => (v != 0) as u64,
-            Type::Int { size, signed } => {
+            Type::Int { size, signed, .. } => {
                 let bits = *size as u32 * 8;
                 if bits >= 64 {
                     v

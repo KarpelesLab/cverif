@@ -77,6 +77,7 @@ pub fn parse_files_lenient(
 fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Option<usize>, String)> {
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
+    prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
     let mut externs = parse::Externs::default();
     let target = opts.target.predefines();
     for (index, path) in paths.iter().enumerate() {

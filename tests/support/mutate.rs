@@ -351,7 +351,7 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
             }
             match prog.ty(p) {
                 Type::Bool => narrow.push((ncrn, 1, false)),
-                Type::Int { size, signed } if *size < 4 => narrow.push((ncrn, *size as u32 * 8, *signed)),
+                Type::Int { size, signed, .. } if *size < 4 => narrow.push((ncrn, *size as u32 * 8, *signed)),
                 Type::Ptr(to) => pointers.push((ncrn, prog.size_of(*to).unwrap_or(1).clamp(1, 256))),
                 Type::Float { size } => floats.push((ncrn, *size == 8)),
                 _ => {}
@@ -398,7 +398,7 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
             ret_mask,
             ret_fit: match prog.ty(f.ty.ret) {
                 Type::Bool => Some((1, false)),
-                Type::Int { size, signed } if *size < 4 => Some((*size as u32 * 8, *signed)),
+                Type::Int { size, signed, .. } if *size < 4 => Some((*size as u32 * 8, *signed)),
                 _ => None,
             },
             ..sig

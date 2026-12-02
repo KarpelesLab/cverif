@@ -346,14 +346,14 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
 /// Globals whose address the program takes (and may therefore be reached through a pointer):
 /// every use other than reading or writing the object, one of its members or one of its
 /// elements by name.
-pub fn escaping_globals(prog: &Program) -> HashSet<u32> {
+fn escaping_globals(prog: &Program) -> HashSet<u32> {
     globals_used(prog, false)
 }
 
 /// Uses of globals other than access by name: reads only, or also writes when `writes`.
 fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
     fn lv(e: &Expr, out: &mut HashSet<u32>, w: bool) {
-        // `e` is an lvalue that is only read.
+        // `e` is an lvalue accessed by name: only read, or (unless `w`) also written.
         match &e.kind {
             EK::Global(_) => {}
             EK::Member(b, _) | EK::BitField(b, ..) => lv(b, out, w),
@@ -1133,7 +1133,8 @@ enum Class {
     /// Character types: may be used to access any object.
     Char,
     Bool,
-    Int(u8),
+    /// Size, and whether it is `long` (distinct from `int` of the same size).
+    Int(u8, bool),
     Float(u8),
     Ptr,
     Other,
@@ -1143,7 +1144,7 @@ fn class(p: &Program, t: TypeId) -> Class {
     match p.ty(p.unqual(t)) {
         Type::Int { size: 1, .. } => Class::Char,
         Type::Bool => Class::Bool,
-        Type::Int { size, .. } => Class::Int(*size),
+        Type::Int { size, long, .. } => Class::Int(*size, *long),
         Type::Float { size } => Class::Float(*size),
         Type::Ptr(_) => Class::Ptr,
         _ => Class::Other,
@@ -2305,7 +2306,14 @@ impl<'a> CExec<'a> {
                 {
                     count = x;
                 }
-                let counted = matches!(p.ty(p.unqual(count.ty)), Type::Int { signed: false, size: 4 });
+                let counted = matches!(
+                    p.ty(p.unqual(count.ty)),
+                    Type::Int {
+                        signed: false,
+                        size: 4,
+                        ..
+                    }
+                );
                 if counted && ctx.region(pv).is_none() && ctx.tm.as_const(iv).is_none() {
                     let ok = ctx.tm.ule(pv, sum);
                     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
