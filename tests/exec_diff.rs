@@ -250,6 +250,8 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         Ok(Exit::Trap) => End::Trap,
         Ok(Exit::Asm { name, .. }) => End::Event(name),
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
+        // A branch to itself: the reference would run until its step budget is gone.
+        Ok(Exit::Hang) => return Err("endless loop".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");
             return Err(format!("unsupported: {}", s.split(" 0x").next().unwrap_or("")));

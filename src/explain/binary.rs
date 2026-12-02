@@ -262,6 +262,7 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
                     break "returns".to_string();
                 }
                 Ok(Exit::Trap) => break "traps (udf)".to_string(),
+                Ok(Exit::Hang) => break "loops for ever (branch to itself)".to_string(),
                 Ok(Exit::Cut(_)) => break "stopped at a cut point".to_string(),
                 Err(Stop::Truncated(why)) => {
                     partial = true;

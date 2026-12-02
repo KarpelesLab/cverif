@@ -483,19 +483,21 @@ checkout.
     scripts/micropython.sh /somewhere/outside/the/repo
     OPT=-O2 scripts/micropython.sh /somewhere/outside/the/repo
 
-Results with GCC 16.2 and clang 22 (`--work-limit 30000`, 8 jobs; the default
+Results with GCC 16.2 and clang 22 (`--work-limit 30000`, 4 jobs; the default
 budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
 |---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 493 | 113 | 34 | 0 | 50.7% | 31 s, 0.7 GB |
-| the same without `_FORTIFY_SOURCE` | 639 | 490 | 109 | 40 | 0 | 50.2% (before the last merge) | 31 s, 0.6 GB |
-| GCC `-O2` | 598 | 386 | 174 | 38 | 0 | 49.8% | 47 s, 1.1 GB |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 509 | 169 | 38 | 5 | 57.3% | 64 s, 1.7 GB |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 519 | 116 | 5 | 0 | 58.5% | 69 s at 4 jobs |
+| GCC `-O2` | 598 | 406 | 186 | 6 | 0 | 57.9% | 98 s at 4 jobs |
+| GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 531 | 175 | 10 | 5 | 65.2% | 120 s at 4 jobs |
 
-No run reports a difference. Every `MISMATCH` met on the way was looked into
-and was a false alarm, now fixed with a reduced test. Two things clang does
-shaped how the source is read:
+No run reports a difference that is one. Every `MISMATCH` met on the way was
+looked into and was a false alarm, now fixed with a reduced test, with one
+left under GCC for Cortex-M0+ (`closure_call`: a value kept across a `memcpy`
+into a local, see the limits). Two things clang does shaped how the source is
+read:
 
 - **Strict aliasing.** clang moves a store past a load or another store when
   the two go through incompatible types (a counter and a pointer; members of
@@ -549,24 +551,25 @@ What the numbers say:
   binary holds under exactly its name is not followed into: the caller is
   proved to call it with the arguments, memory and order the source gives,
   and the callee is proved on its own. Without this (`--no-modular`) each
-  function drags its whole call tree along and 107 of 640 functions are
-  proved instead of 493. The price is that a caller's `PROVED` rests on its
+  function drags its whole call tree along and about a fifth of the
+  functions are proved instead of four fifths. The price is that a caller's `PROVED` rests on its
   callees: the report says so on the line (`(modulo g: UNSUPPORTED)`), in the
   JSON (`"modulo"`, `"unconditional"`) and in the summary. On this firmware
-  152 of the 493 proved functions rest only on proved functions.
+  about a third of the proved functions rest only on proved functions.
   Recursion is the usual induction: the function is right if its recursive
   calls are, which says nothing about termination.
 - **About half the code bytes are not proved**, in this order: functions that
   run out of budget, mostly on loops for which no invariant is found (the
-  parser, the compiler, the bytecode interpreter, string formatting);
-  variable array bounds in a type name (one macro in MicroPython's `obj.h`
-  accounts for 24 functions); the assembly of `nlr_jump`; the vector table and start-up code.
+  parser, the compiler, the bytecode interpreter, string formatting); the
+  assembly of `nlr_push`, `nlr_jump` and the reset handler, which is not
+  verified (their callers are, with the call compared as a call); the vector
+  table and start-up code.
 - **Initialised data**: all 223 objects the source defines are compared with
   the image, and none differs. Constant tables, string literals and the
   compressed error texts are read from the image and proved against the
   source initialisers.
-- **Cost**: 30 to 60 seconds and 0.7 to 1.7 GB for the whole firmware at this
-  budget, of which about 9 seconds are spent before the first function
+- **Cost**: one to two minutes on four cores and 0.7 to 1.7 GB for the whole
+  firmware at this budget, of which about 9 seconds are spent before the first function
   (parsing 140 translation units with their headers).
 - The compiler's own headers are used as they are (`-I` to the toolchain's
   include directories); the macros a compiler predefines (`__GNUC__`,
@@ -635,9 +638,8 @@ and at every call to an external function — cverif proves that:
 - external calls happen in the same order with the same arguments;
 - callee-saved registers and the stack pointer are restored;
 - the machine code stores nothing outside what the source writes: not into
-  its caller's frame, not into other objects, and it neither reads nor writes
-  the stack below its stack pointer (the procedure call standard gives a
-  function nothing there, and an interrupt may overwrite it at any time).
+  its caller's frame and not into other objects. An access to the stack
+  *below* the stack pointer is reported as a hazard (see "Hazards").
 
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
@@ -717,19 +719,47 @@ Limits: an array or block is assumed to be at most 64 KiB (a program that
 allocates more than its stack holds has no defined behaviour; the bound is
 what keeps a frame inside the megabyte the model gives a function), and the
 stack is assumed not to lie in the lowest or highest megabytes of the address
-space. Only the outermost bound of a local array may be variable: arrays of
-variable-length arrays, pointers to and typedefs of variable-length array
-types, and `sizeof` of such a type name make the function `UNSUPPORTED` with
-the construct named. A loop that creates such objects is explored to a bound
+space. Only the outermost bound of a local array may be variable, and the
+only type name that may have a variable bound is the operand of
+`sizeof(T[n])` (the bound is evaluated, the result is `n * sizeof(T)`; this is
+also how an assertion written `(void)sizeof(char[1 - 2 * !(cond)])` on a
+condition the compiler folds is read). Arrays of variable-length arrays,
+pointers to and typedefs of variable-length array types and casts to them
+make the function `UNSUPPORTED` with the construct named. A loop that creates such objects is explored to a bound
 (eight per path) and reported `BOUNDED`; proofs by induction are not attempted
 while one is live. Code that fills an array in a loop whose trip count is the
 array's length is `BOUNDED` for the same reason as any such loop.
 
-GCC generating Thumb-1 code (Cortex-M0/M0+) at `-Os`/`-O2` has been seen to
+### Hazards: accesses below the stack pointer
+
+The procedure call standard gives a function nothing below its stack pointer,
+and an exception taken at any instruction pushes its frame there. GCC
+generating Thumb-1 code (Cortex-M0/M0+) at `-Os`/`-O2` has been seen to
 restore the stack pointer *before* its last access to a variable-length array
-(`mov sp, r7` followed by a load from the array). Such code is reported as a
-`MISMATCH` ("binary reads ... below its stack pointer"): an interrupt arriving
-between the two instructions overwrites the array.
+(`mov sp, r7` followed by a load from the array).
+
+Such code computes what the source says as long as no exception is taken
+between the two instructions, which is the model every other result here is
+stated in. So the function is verified as usual, with the access allowed, and
+keeps the status the proof gives it; the access is reported next to it:
+
+    PROVED  vl_buf  32 bytes  1 paths  (hazard: read below the stack pointer)
+
+`-v` lists each instruction, the summary counts the functions, and the JSON
+report gives `"hazards": [{"kind": "below-sp read", "address": ..., "size": ...}]`
+per function. `--strict-stack` turns every such access into a `MISMATCH`
+(and so into a failing exit status). Whatever the option, nothing below the
+stack pointer survives a call, and an object whose address the function
+passes to a callee must lie above it.
+
+### Endless loops and functions that do not return
+
+A loop that never ends and does nothing (`for (;;) {}`, the usual body of a
+default interrupt handler or a fatal-error routine) ends the path on both
+sides: the binary must reach a branch to itself having made the same calls and
+the same accesses to volatile objects. Plain stores on the way in can no
+longer be observed by the program and are not compared (GCC removes them). A
+call to a function declared `noreturn` ends the path in the same way.
 
 ### Inline assembly
 
@@ -812,6 +842,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   written in assembly are not verified, only called.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see above).
+- A callee compared as a call that receives the address of a local is taken
+  to keep that address unless its own source shows that it only reads and
+  writes through it (a syntactic analysis that errs towards "kept"); a
+  compiler that proves more than that about a callee may release the local
+  earlier than the model allows, which shows as a false `MISMATCH`.
+- A library `memcpy`/`memset` into a local is taken to be able to change any
+  global memory, so a value the compiler keeps across it instead of loading
+  it again is a false `MISMATCH` (seen once, GCC for Cortex-M0+).
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a

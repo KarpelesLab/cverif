@@ -580,6 +580,56 @@ fn calls_compared_as_calls_catch_differences() {
     }
 }
 
+/// A callee that only borrows a pointer to a local does not make the local reachable by
+/// later callees; one that keeps it does, and then every store to the local counts.
+#[test]
+fn borrowed_and_kept_pointers() {
+    const MUTANTS: [(u32, &str); 6] = [
+        (1, "b_len"),  // wrong value taken from a borrowed local
+        (2, "b_fill"), // wrong result after a borrowed array
+        (3, "b_keep"), // wrong store to a local the callee kept a pointer to
+        (4, "b_self"), // the same, the pointer found in the borrowed object itself
+        (5, "b_same"), // the same, the pointer returned and kept by the caller
+        (6, "b_pass"), // the same, the pointer handed on to unknown code
+    ];
+    let src = corpus("borrow.c");
+    let prog = cverif::c::parse_files(&[src], &Default::default()).unwrap();
+    let borrowed = cverif::c::borrow::borrowed_params(&prog);
+    let of = |name: &str| {
+        let i = prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        borrowed[i].clone()
+    };
+    assert_eq!(of("get_data"), [true, true]);
+    assert_eq!(of("fill"), [true, false]);
+    assert_eq!(of("fill4"), [true]);
+    assert_eq!(of("grab"), [true]);
+    assert_eq!(of("keep"), [false]);
+    assert_eq!(of("same"), [false]);
+    assert_eq!(of("pass_on"), [false]);
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            for modular in [true, false] {
+                let opts = || Options { modular, ..budget() };
+                let ctx = format!("borrow.c {} {level} modular={modular}", tc.name);
+                let r = check(&tc.compile("borrow.c", level), &["borrow.c"], opts());
+                assert!(!r.has_mismatch(), "{ctx}\n{}", describe(&r));
+                if modular {
+                    all_proved(&r, &ctx, &["fill", "b_fill"]);
+                }
+                for (n, name) in MUTANTS {
+                    let obj = tc.compile_with("borrow.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["borrow.c"], opts());
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx}: mutant {n} in {name}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A function of another translation unit is a possible target of a call through a
 /// pointer even though that unit has a type of its own for the structure in its signature.
 #[test]
@@ -832,9 +882,9 @@ fn micropython_minimal() {
 
 /// The floor `micropython_minimal` holds (gcc 16, `-Os`, Cortex-M4, work limit 30000),
 /// a little below what was measured so that compiler versions do not matter.
-const MICROPYTHON_PROVED: usize = 480;
-const MICROPYTHON_BINARY: f64 = 0.48;
-const MICROPYTHON_SOURCE: f64 = 0.13;
+const MICROPYTHON_PROVED: usize = 505;
+const MICROPYTHON_BINARY: f64 = 0.55;
+const MICROPYTHON_SOURCE: f64 = 0.15;
 
 /// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
 /// distributions build their compilers that way), which is then part of how the firmware

@@ -74,6 +74,9 @@ OPTIONS:
                            what GCC and clang assume under -fstrict-aliasing (the default:
                            accesses through incompatible types do not overlap if one is a
                            store; a proof that needs this says so)
+    --strict-stack         Report an access below the stack pointer as a mismatch (by default
+                           it is a hazard noted next to the verdict: the code is right
+                           unless an exception is taken at that instruction)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -312,6 +315,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--typed-memory" | "-fstrict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Compiler,
             "-fno-strict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Off,
             "--standard-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Standard,
+            "--strict-stack" => a.opts.limits.strict_stack = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--timeout" => {
                 a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
@@ -626,7 +630,26 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
                 line.push_str(&format!("  (assuming {})", f.assumes.join(", ")));
             }
         }
+        if !f.hazards.is_empty() {
+            let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {
+                (true, true) => "read and store",
+                (false, true) => "store",
+                _ => "read",
+            };
+            line.push_str(&format!("  (hazard: {kind} below the stack pointer)"));
+        }
         println!("{line}");
+        if verbose {
+            for h in &f.hazards {
+                println!(
+                    "{:<12} {} {} byte(s) below the stack pointer at {:#x}: unsafe if an exception is taken there",
+                    "",
+                    if h.write { "stores" } else { "reads" },
+                    h.size,
+                    h.pc
+                );
+            }
+        }
     }
     for d in &r.data_issues {
         println!("{:<12} {d}", "DATA");
@@ -644,6 +667,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
+    let hazards = r.funcs.iter().filter(|f| !f.hazards.is_empty()).count();
+    if hazards > 0 {
+        println!(
+            "hazards:         {hazards} function(s) access memory below the stack pointer: unsafe if an exception is taken there (-v lists them, --strict-stack makes them mismatches)"
+        );
+    }
     let proved = count(|s| matches!(s, Status::Proved));
     let solid = r.funcs.iter().filter(|f| f.unconditional).count();
     if r.funcs.iter().any(|f| !f.modulo.is_empty()) {
