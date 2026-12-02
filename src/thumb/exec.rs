@@ -509,10 +509,17 @@ impl Machine {
         self.check_above_sp(ctx, addr, size, true);
     }
 
-    /// An access to the stack must be at or above the stack pointer: the procedure call
+    /// An access to the stack should be at or above the stack pointer: the procedure call
     /// standard gives a function nothing below it, and an interrupt may overwrite what is
     /// there at any time.  (An instruction that stores and moves the stack pointer at once, a
     /// push, is exempt.)
+    ///
+    /// Between two calls and with no exception taken, memory below the stack pointer holds
+    /// what was stored there like any other, and that is how the model runs it: such an
+    /// access does not make the binary compute anything else than the source, so it is
+    /// recorded as a hazard next to the verdict.  With `strict_stack` it is a difference.
+    /// What is below the stack pointer does not survive a call either way
+    /// (`forget_below_sp`), and what a callee must be able to reach has to be above it.
     fn check_above_sp(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
         if self.vol_err.is_some() || self.sp_store {
             return;
@@ -525,9 +532,16 @@ impl Machine {
         }
         let sp = self.regs[13];
         let verb = if write { "stores" } else { "reads" };
+        let hazard = crate::sym::Hazard {
+            pc: self.pc,
+            size,
+            write,
+        };
         if let (Some(d), Some(spd)) = (ctx.tm.as_const(off), ctx.tm.const_diff(sp, self.sp0)) {
             let (d, spd) = (d as u32 as i32, spd as u32 as i32);
-            if d < spd {
+            if d < spd && !ctx.limits.strict_stack {
+                ctx.hazards.insert(hazard);
+            } else if d < spd {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(
                         "binary {verb} {size} byte(s) at offset {d} from its entry stack pointer, below its stack pointer (at offset {spd}; instruction at {:#x})",
@@ -542,6 +556,10 @@ impl Machine {
         let ok = ctx.tm.ule(psp, pa);
         match ctx.check(ok) {
             Ok(()) => {}
+            Err(_) if !ctx.limits.strict_stack => {
+                // Not shown to be at or above the stack pointer.
+                ctx.hazards.insert(hazard);
+            }
             Err(Some(env)) => {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(

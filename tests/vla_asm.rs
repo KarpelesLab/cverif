@@ -125,18 +125,23 @@ impl Toolchain {
 }
 
 fn check(obj: &Path, src: &Path) -> Report {
+    check_with(obj, src, false)
+}
+
+fn check_with(obj: &Path, src: &Path, strict_stack: bool) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let opts = Options {
+            let mut opts = Options {
                 jobs: 2,
                 work_limit: 30_000,
                 time_limit: Duration::from_secs(900),
                 ..Default::default()
             };
+            opts.limits.strict_stack = strict_stack;
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -162,10 +167,10 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
         .status
 }
 
-/// An access below the stack pointer.  Some gcc versions, generating Thumb-1 code, restore
-/// the stack pointer before the last access to a variable-length array (an interrupt arriving
-/// in between overwrites the array); the checker is right to refuse such code, and which
-/// functions are affected depends on the compiler.
+/// An access below the stack pointer, with `strict_stack`.  Some gcc versions, generating
+/// Thumb-1 code, restore the stack pointer before the last access to a variable-length array
+/// (an interrupt arriving in between overwrites the array).  Without the option that is a
+/// hazard reported next to the verdict; which functions are affected depends on the compiler.
 fn below_sp(s: &Status) -> bool {
     matches!(s, Status::Mismatch(_)) && s.detail().contains("below its stack pointer")
 }
@@ -227,16 +232,50 @@ fn vla_and_alloca_are_proved() {
                 describe(&r)
             );
             eprintln!(
-                "vla.c {} {level}: {proved} proved, {} bounded, {} refused (access below sp)",
+                "vla.c {} {level}: {proved} proved, {} bounded, {} with an access below sp",
                 tc.name,
                 r.funcs
                     .iter()
                     .filter(|f| matches!(f.status, Status::Bounded(_)))
                     .count(),
-                r.funcs.iter().filter(|f| below_sp(&f.status)).count()
+                r.funcs.iter().filter(|f| !f.hazards.is_empty()).count()
             );
         }
     }
+}
+
+/// Code that uses memory below its stack pointer computes what the source says as long as
+/// no exception is taken: it is proved, with the hazard noted; `strict_stack` refuses it.
+#[test]
+fn accesses_below_the_stack_pointer_are_hazards() {
+    let src = corpus("vla.c");
+    let mut seen = 0;
+    for tc in TOOLCHAINS {
+        if !tc.builds("vla.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let obj = tc.compile(&src, level, &[]);
+            let r = vla_baseline(tc, level);
+            let strict = check_with(&obj, &src, true);
+            for f in &r.funcs {
+                let s = status(&strict, &f.name);
+                if f.hazards.is_empty() {
+                    assert!(!below_sp(s), "{} {level}: {} only with the option", tc.name, f.name);
+                    continue;
+                }
+                seen += 1;
+                assert!(accepted(&f.status), "{} {level}: {} {:?}", tc.name, f.name, f.status);
+                assert!(
+                    below_sp(s),
+                    "{} {level}: {} is {s:?} with strict_stack",
+                    tc.name,
+                    f.name
+                );
+            }
+        }
+    }
+    eprintln!("{seen} functions with an access below the stack pointer");
 }
 
 const VLA_MUTANTS: &[(u32, &str)] = &[
@@ -305,12 +344,14 @@ fn frame_mistakes_are_rejected() {
     let r = check(&tc.compile(&s, "-Os", &["-DMUTANT=0"]), &c);
     assert_eq!(*status(&r, "vf_fill"), Status::Proved, "{}", describe(&r));
     let expect = [
-        (1, "below its stack pointer"),
+        // (stores below the stack pointer are a hazard of their own; what makes these a
+        // difference is that the callee must find the array above it)
+        (1, "below the stack pointer"),
         (2, ""),
         (3, "stack pointer at return"),
-        (4, "below its stack pointer"),
+        (4, "below the stack pointer"),
         (5, ""),
-        (6, "below its stack pointer"),
+        (6, ""),
     ];
     for (n, why) in expect {
         let r = check(&tc.compile(&s, "-Os", &[&format!("-DMUTANT={n}")]), &c);

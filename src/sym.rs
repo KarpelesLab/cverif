@@ -91,6 +91,19 @@ pub struct Limits {
     /// Maximum number of executed C blocks / instructions per path.
     pub max_steps: u64,
     pub max_call_depth: usize,
+    /// An access below the stack pointer is a difference, not a hazard (`--strict-stack`).
+    pub strict_stack: bool,
+}
+
+/// The binary reads or stores below its stack pointer.  Without interrupts that is as good
+/// as any other memory until the next call; with them, an exception taken at that point
+/// pushes its frame over the bytes.  Reported next to the verdict, which it does not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hazard {
+    /// The instruction.
+    pub pc: u32,
+    pub size: u8,
+    pub write: bool,
 }
 
 impl Default for Limits {
@@ -100,6 +113,7 @@ impl Default for Limits {
             max_paths: 2000,
             max_steps: 20_000,
             max_call_depth: 48,
+            strict_stack: false,
         }
     }
 }
@@ -115,6 +129,8 @@ pub struct Ctx {
     pub pos: usize,
     pub steps: u64,
     pub limits: Limits,
+    /// Accesses below the stack pointer seen on any path so far.
+    pub hazards: std::collections::BTreeSet<Hazard>,
     /// Base addresses of private objects.
     pub private_bases: HashSet<T>,
     /// Wall-clock deadline for the current function.
@@ -152,6 +168,7 @@ impl Ctx {
             pos: 0,
             steps: 0,
             limits,
+            hazards: Default::default(),
             private_bases: HashSet::new(),
             deadline: None,
             work_limit: u64::MAX,

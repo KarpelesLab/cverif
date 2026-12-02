@@ -127,6 +127,8 @@ pub struct FuncReport {
     pub modulo: Vec<(String, String)>,
     /// Proved, and so is (in the same sense) everything in `modulo`.
     pub unconditional: bool,
+    /// Accesses below the stack pointer on the paths explored (see `sym::Hazard`).
+    pub hazards: Vec<crate::sym::Hazard>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2271,6 +2273,7 @@ fn verify_attempt(
             detail: None,
             modulo: Vec::new(),
             unconditional: false,
+            hazards: Vec::new(),
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -2705,6 +2708,7 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    out.report.hazards = ctx.hazards.iter().copied().collect();
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
