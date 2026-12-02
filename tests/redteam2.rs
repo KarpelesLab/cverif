@@ -275,3 +275,30 @@ fn second_return_reads_a_slot_the_function_gave_up() {
     case("rt", &["f"], &["f2"]);
     case("rt2", &["f2"], &[]);
 }
+
+/// A caller may rely on the registers an assembly routine leaves alone, as the compiler
+/// does: the routine looked at must be the one the call reaches, not another of that name.
+/// (Found in this pass: the first symbol of the name was analysed.)
+#[test]
+fn registers_kept_by_an_assembly_routine_of_the_same_name() {
+    case("keeps2", &["fb"], &["fa"]);
+}
+
+/// Narrow arguments are extended by the caller and narrow results by the callee: a callee
+/// that returns dirty upper bits and a caller that passes them are both wrong.
+#[test]
+fn narrow_arguments_and_results() {
+    case("narrow", &["h", "f"], &["g"]);
+}
+
+/// A call the binary drops on a path that few inputs take.
+#[test]
+fn call_missing_on_a_rare_path() {
+    case("feas", &["f", "f2", "f3"], &[]);
+}
+
+/// A local whose address an external function was given may be changed by any later call.
+#[test]
+fn escaped_local_across_later_calls() {
+    case("escx", &["f", "f5"], &[]);
+}

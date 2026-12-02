@@ -1062,7 +1062,10 @@ fn parse(src: &Path, include: &[PathBuf], elf: &[u8]) -> Program {
     };
     // Macros for sources that need their build's configuration: `CVERIF_MUTATE_DEFINES`
     // holds `NAME` or `NAME=VALUE` items separated by spaces.
-    for d in std::env::var("CVERIF_MUTATE_DEFINES").unwrap_or_default().split_whitespace() {
+    for d in std::env::var("CVERIF_MUTATE_DEFINES")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
         let (name, value) = d.split_once('=').unwrap_or((d, "1"));
         opts.defines.push((name.to_string(), value.to_string()));
     }

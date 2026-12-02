@@ -290,7 +290,7 @@ struct Job<'a> {
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
     /// Routines written in assembly: the caller-saved registers each provably leaves alone.
-    asm_keeps: std::cell::RefCell<HashMap<String, u16>>,
+    asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -1834,6 +1834,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 k += 1;
             }
             Exit::Call { name } => {
+                let called = m.call_addr.take();
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
@@ -1971,16 +1972,17 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 after_call(ctx, job, &esc, &mut m, ev, k - 1);
                 // A routine written in assembly in this program: its callers may rely on the
                 // registers its code does not touch.
-                let keeps = match p.funcs.iter().find(|f| f.opaque && *f.name == *base_name(&name)) {
-                    Some(_) => *job.asm_keeps.borrow_mut().entry(name.clone()).or_insert_with(|| {
-                        let sym = job
-                            .image
-                            .symbols
-                            .iter()
-                            .find(|s| s.kind == SymKind::Func && s.name == name);
-                        sym.map_or(0, |s| asm_keeps(job.image, s.addr))
-                    }),
-                    None => 0,
+                // (The code analysed is the code this call reaches: two routines may share a name.)
+                let keeps = match (
+                    p.funcs.iter().find(|f| f.opaque && *f.name == *base_name(&name)),
+                    called,
+                ) {
+                    (Some(_), Some(addr)) => *job
+                        .asm_keeps
+                        .borrow_mut()
+                        .entry(addr)
+                        .or_insert_with(|| asm_keeps(job.image, addr)),
+                    _ => 0,
                 };
                 let before = m.regs;
                 m.finish_call(ctx, k - 1, lo, hi);
