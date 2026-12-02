@@ -2336,6 +2336,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         stack.push((4 * i, s));
     }
     let bits = if opts.assume.sp_aligned { 3 } else { 2 };
+    ctx.tm.set_aligned(shared[13], bits);
     let low = ctx.tm.extract(shared[13], 0, bits);
     let z = ctx.tm.konst(bits, 0);
     let pre = vec![ctx.tm.eq(low, z)];
