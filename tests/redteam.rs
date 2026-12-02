@@ -17,7 +17,6 @@ use cverif::image::Image;
 use cverif::verify::{ByteState, Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 use support::mutate;
 
 const GCC: &str = "arm-none-eabi-gcc";
@@ -130,7 +129,7 @@ fn check_image(image: Image, src: PathBuf) -> Report {
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
             let opts = Options {
-                time_limit: Duration::from_secs(10),
+                work_limit: 30_000,
                 ..Default::default()
             };
             verify(&prog, &image, &opts)

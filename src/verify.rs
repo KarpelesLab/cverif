@@ -840,14 +840,19 @@ fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut us
             _ => None,
         }
     };
-    let unknown: Option<(T, [T; 4])> = undefined_at.map(|v| {
+    let unknown: Option<(T, [T; 4])> = undefined_at.and_then(|v| {
         let zero = ctx.tm.konst(ctx.tm.width(v), 0);
         let z = ctx.tm.eq(v, zero);
+        let nz = ctx.tm.not(z);
+        if ctx.implied(nz) {
+            // Excluded on this path (typically by the source's own division).
+            return None;
+        }
         let n = *count;
-        (
+        Some((
             z,
             std::array::from_fn(|i| ctx.named_sym(&format!("undefined.{name}.{n}.r{i}"), 32)),
-        )
+        ))
     });
     let tm = &mut ctx.tm;
     let a64 = tm.concat(r[1], r[0]);

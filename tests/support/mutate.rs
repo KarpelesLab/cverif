@@ -247,7 +247,10 @@ pub enum Verdict {
 pub fn options(func: &str) -> Options {
     Options {
         only: vec![func.to_string()],
-        time_limit: Duration::from_secs(3),
+        time_limit: Duration::from_secs(20),
+        work_limit: 30_000,
+        jobs: 1,
+        check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
         ..Default::default()
     }
 }
@@ -1035,7 +1038,10 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
                 let prog = parse(&src, &include);
                 let image = Image::from_elf(&elf).expect("load ELF");
                 let opts = Options {
-                    time_limit: Duration::from_secs(3),
+                    time_limit: Duration::from_secs(20),
+                    work_limit: 30_000,
+                    jobs: 1,
+                    check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
                     ..Default::default()
                 };
                 let r = verify(&prog, &image, &opts);
