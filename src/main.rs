@@ -26,6 +26,7 @@ cverif - prove that compiled machine code matches its C source
 
 USAGE:
     cverif [OPTIONS] <BINARY> <SOURCE>...
+    cverif --compare [OPTIONS] <OLD-BINARY> <NEW-BINARY> [<SOURCE>...]
 
 ARGS:
     <BINARY>       ELF file with symbols (object or executable), or a raw binary, Intel HEX or
@@ -61,6 +62,14 @@ OPTIONS:
     -U <NAME>              Undefine a preprocessor macro
     -include <FILE>        Process a file before each source file
     --explain-flags        Show the evidence behind every detected compiler flag
+    --compare              Compare two binaries with each other: is the new machine code
+                           observably equivalent to the old?  With sources, both are first
+                           verified against the source (three-way)
+    --old-<OPT>, --new-<OPT>
+                           In --compare mode, --symbols, --map, --base, --load and --static-base
+                           for one of the two binaries only (unprefixed: for both)
+    --assume <NAME>        Rely on an assumption in --compare mode: sp-aligned, ext-arity, ret32
+    --no-assume <NAME>     (on by default), void-r0 (off by default); the report lists them
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -83,6 +92,35 @@ struct Args {
     verbose: bool,
     explain_flags: bool,
     list_unsupported: bool,
+    compare: bool,
+    /// Per-side inputs of --compare: (symbols, loads, base, static base).
+    sides: [Side; 2],
+    assume: cverif::bindiff::Assumptions,
+}
+
+#[derive(Default)]
+struct Side {
+    symbols: Vec<PathBuf>,
+    loads: Vec<(PathBuf, u32)>,
+    base: Option<u32>,
+    static_base: Option<u32>,
+}
+
+fn hex_arg(v: Option<String>, what: &str) -> Result<u32, String> {
+    v.and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .ok_or_else(|| format!("{what} needs a hex address"))
+}
+
+fn load_arg(v: Option<String>, what: &str) -> Result<(PathBuf, u32), String> {
+    let v = v.ok_or_else(|| format!("{what} needs file@address"))?;
+    Ok(match v.rsplit_once('@') {
+        Some((f, x)) => (
+            f.into(),
+            u32::from_str_radix(x.trim_start_matches("0x"), 16)
+                .map_err(|_| format!("{what} needs file@address with a hex address"))?,
+        ),
+        None => (v.into(), 0),
+    })
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -103,6 +141,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         verbose: false,
         explain_flags: false,
         list_unsupported: false,
+        compare: false,
+        sides: Default::default(),
+        assume: Default::default(),
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -134,6 +175,21 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.loads.push((file.into(), addr));
             }
             "--explain-flags" => a.explain_flags = true,
+            "--compare" => a.compare = true,
+            "--assume" => a.assume.set(&it.next().ok_or("--assume needs a name")?, true)?,
+            "--no-assume" => a.assume.set(&it.next().ok_or("--no-assume needs a name")?, false)?,
+            s if s.starts_with("--old-") || s.starts_with("--new-") => {
+                let side = &mut a.sides[s.starts_with("--new-") as usize];
+                match &s[6..] {
+                    "symbols" | "map" => side
+                        .symbols
+                        .push(it.next().ok_or_else(|| format!("{s} needs a file"))?.into()),
+                    "base" => side.base = Some(hex_arg(it.next(), s)?),
+                    "static-base" => side.static_base = Some(hex_arg(it.next(), s)?),
+                    "load" => side.loads.push(load_arg(it.next(), s)?),
+                    _ => return Err(format!("unknown option {s}")),
+                }
+            }
             "--list-unsupported" => a.list_unsupported = true,
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
@@ -195,7 +251,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => pos.push(arg.into()),
         }
     }
-    if pos.len() < 2 {
+    if a.compare {
+        if pos.len() < 2 {
+            return Err("--compare expects two binaries".into());
+        }
+    } else if pos.len() < 2 {
         return Err("expected a binary and at least one source file or directory".into());
     }
     a.binary = pos.remove(0);
@@ -210,7 +270,68 @@ fn split_define(d: &str) -> (String, String) {
     }
 }
 
+/// `--compare`: the first source argument is the new binary.
+fn run_compare(a: Args) -> Result<ExitCode, String> {
+    let paths = [a.binary.clone(), a.sources[0].clone()];
+    let mut images = Vec::new();
+    for (path, side) in paths.iter().zip(&a.sides) {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut extra = Vec::new();
+        for (p, addr) in a.loads.iter().chain(&side.loads) {
+            extra.push((std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?, *addr));
+        }
+        let mut symtabs = Vec::new();
+        for p in a.symbols.iter().chain(&side.symbols) {
+            symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
+        }
+        let image = cverif::inputs::load(
+            &bytes,
+            side.base.unwrap_or(a.base),
+            &extra,
+            &symtabs,
+            side.static_base.or(a.static_base),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        images.push(image);
+    }
+    let mut files = Vec::new();
+    for s in &a.sources[1..] {
+        files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
+    }
+    let mut progs = Vec::new();
+    if !files.is_empty() {
+        for image in &images {
+            let mut copts = a.copts.clone();
+            if copts.short_enums.is_none() {
+                copts.short_enums = image.short_enums;
+            }
+            progs.push(cverif::c::parse_files(&files, &copts)?);
+        }
+    } else if a.sources.len() > 1 {
+        return Err("no C source files found".into());
+    }
+    let opts = cverif::bindiff::Options {
+        verify: a.opts.clone(),
+        assume: a.assume.clone(),
+    };
+    let src = (!progs.is_empty()).then(|| (&progs[0], &progs[1]));
+    let cmp = cverif::bindiff::compare(&images[0], &images[1], src, &opts);
+    print!("{}", cmp.render());
+    if let Some(p) = &a.json {
+        let (old, new) = (paths[0].display().to_string(), paths[1].display().to_string());
+        std::fs::write(p, cmp.json(&old, &new)).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(if cmp.differs() || cmp.may_differ() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 fn run(a: Args) -> Result<ExitCode, String> {
+    if a.compare {
+        return run_compare(a);
+    }
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut extra = Vec::new();
     for (p, addr) in &a.loads {
