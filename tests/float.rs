@@ -1,6 +1,8 @@
-//! Floating point, end to end: the float corpus compiled for software floating point by gcc
-//! and clang at every optimisation level must be proved; `-ffast-math` builds and the
-//! floating-point mutants must not be.
+//! Floating point, end to end: the float corpora compiled for software floating point and for
+//! the floating-point units of Cortex-M4 (FPv4-SP), Cortex-M7 (FPv5 with double precision) and
+//! Cortex-M33 (FPv5-SP), with the hard-float and the soft-float calling conventions, by gcc and
+//! clang at every optimisation level must be proved; `-ffast-math` and contracted
+//! (fused multiply-add) builds and the floating-point mutants must not be.
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -36,10 +38,98 @@ const GCC_M35P: Toolchain = Toolchain {
     cc: GCC,
     flags: &["-mcpu=cortex-m35p+nodsp", "-mthumb", "-msoft-float"],
 };
+// Builds for a floating-point unit use `-ffp-contract=off`: a source `a * b + c` is two
+// roundings (gcc fuses by default, clang within an expression).
 const GCC_M4F: Toolchain = Toolchain {
     name: "gcc-m4f-hard",
     cc: GCC,
-    flags: &["-mthumb", "-mcpu=cortex-m4", "-mfloat-abi=hard", "-mfpu=fpv4-sp-d16"],
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m4",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv4-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M4F_SOFTFP: Toolchain = Toolchain {
+    name: "gcc-m4f-softfp",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m4",
+        "-mfloat-abi=softfp",
+        "-mfpu=fpv4-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M7: Toolchain = Toolchain {
+    name: "gcc-m7-hard",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m7",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M7_SOFTFP: Toolchain = Toolchain {
+    name: "gcc-m7-softfp",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m7",
+        "-mfloat-abi=softfp",
+        "-mfpu=fpv5-d16",
+        "-ffp-contract=off",
+    ],
+};
+const GCC_M33: Toolchain = Toolchain {
+    name: "gcc-m33-hard",
+    cc: GCC,
+    flags: &[
+        "-mthumb",
+        "-mcpu=cortex-m33",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const CLANG_M4F: Toolchain = Toolchain {
+    name: "clang-m4f-hard",
+    cc: CLANG,
+    flags: &[
+        "--target=armv7em-none-eabi",
+        "-mthumb",
+        "-mcpu=cortex-m4",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv4-sp-d16",
+        "-ffp-contract=off",
+    ],
+};
+const CLANG_M7: Toolchain = Toolchain {
+    name: "clang-m7-hard",
+    cc: CLANG,
+    flags: &[
+        "--target=armv7em-none-eabi",
+        "-mthumb",
+        "-mcpu=cortex-m7",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-d16",
+        "-ffp-contract=off",
+    ],
+};
+const CLANG_M33: Toolchain = Toolchain {
+    name: "clang-m33-hard",
+    cc: CLANG,
+    flags: &[
+        "--target=armv8m.main-none-eabi",
+        "-mthumb",
+        "-mcpu=cortex-m33",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-sp-d16",
+        "-ffp-contract=off",
+    ],
 };
 const CLANG_M0PLUS_ROPI: Toolchain = Toolchain {
     name: "clang-m0plus-ropi",
@@ -92,6 +182,28 @@ const MUTANTS: &[(u32, &str)] = &[
     (14, "mf_call"),
     (15, "mf_recip"),
     (16, "mf_negsub"),
+];
+
+/// Hard-float mutants (`mutants_hf.c`): (mutant number, the one function it changes)
+const HF_MUTANTS: &[(u32, &str)] = &[
+    (1, "mh_fused"),
+    (2, "mh_unfused"),
+    (3, "mh_fms"),
+    (4, "mh_conv"),
+    (5, "mh_round"),
+    (6, "mh_floor"),
+    (7, "mh_swap_div"),
+    (8, "mh_swap_fma"),
+    (9, "mh_swap_call"),
+    (10, "mh_single"),
+    (11, "mh_double"),
+    (12, "mh_call_prec"),
+    (13, "mh_max"),
+    (14, "mh_select"),
+    (15, "mh_sqrt"),
+    (16, "mh_keep"),
+    (17, "mh_minmax"),
+    (18, "mh_fixed"),
 ];
 
 fn corpus(name: &str) -> PathBuf {
@@ -178,14 +290,19 @@ impl Toolchain {
 
     /// Every function of the float corpus is proved, at every level.
     fn expect_proved(&self) {
+        self.expect_proved_in("float.c", 100);
+    }
+
+    /// Every function of `file` (more than `min` of them) is proved, at every level.
+    fn expect_proved_in(&self, file: &str, min: usize) {
         if !self.available() {
             return;
         }
-        let src = corpus("float.c");
+        let src = corpus(file);
         for level in ALL_LEVELS {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
-            let ctx = format!("float.c {} {level}", self.name);
-            assert!(r.funcs.len() > 100, "{ctx}: only {} functions verified", r.funcs.len());
+            let ctx = format!("{file} {} {level}", self.name);
+            assert!(r.funcs.len() > min, "{ctx}: only {} functions verified", r.funcs.len());
             assert!(
                 r.funcs.iter().all(|f| f.status == Status::Proved),
                 "{ctx}: unexpected results\n{}",
@@ -198,21 +315,25 @@ impl Toolchain {
     /// Every mutant is reported as a mismatch (never merely left unproved), in the function it
     /// changes and nowhere else.
     fn expect_mutants_rejected(&self) {
+        self.expect_mutants_rejected_in("mutants_f.c", MUTANTS, ALL_LEVELS);
+    }
+
+    fn expect_mutants_rejected_in(&self, file: &str, mutants: &[(u32, &str)], levels: &[&str]) {
         if !self.available() {
             return;
         }
-        let src = corpus("mutants_f.c");
-        for level in ALL_LEVELS {
+        let src = corpus(file);
+        for level in levels {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             assert!(
                 r.funcs.iter().all(|f| f.status == Status::Proved) && r.data_issues.is_empty(),
-                "mutants_f.c {} {level}: the original is not proved\n{}",
+                "{file} {} {level}: the original is not proved\n{}",
                 self.name,
                 describe(&r)
             );
-            for &(n, func) in MUTANTS {
+            for &(n, func) in mutants {
                 let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
-                let ctx = format!("mutants_f.c mutant {n} ({func}) with {} at {level}", self.name);
+                let ctx = format!("{file} mutant {n} ({func}) with {} at {level}", self.name);
                 assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
                 for f in &r.funcs {
                     if f.name == func {
@@ -304,31 +425,108 @@ fn fast_math_is_not_proved() {
     CLANG_M3_RWPI.expect_fast_math_rejected();
 }
 
-/// The hard-float calling convention is not modelled: functions that pass floating-point
-/// values are reported as unsupported, never as proved or as differing.
+/// Every function of the float corpora is proved for the floating-point units, with the
+/// hard-float and with the soft-float calling convention.
 #[test]
-fn hard_float_is_unsupported() {
-    if !GCC_M4F.available() {
-        return;
+fn float_gcc_m4f_hard() {
+    GCC_M4F.expect_proved();
+    GCC_M4F.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_gcc_m4f_softfp() {
+    GCC_M4F_SOFTFP.expect_proved();
+    GCC_M4F_SOFTFP.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_gcc_m7_hard() {
+    GCC_M7.expect_proved();
+    GCC_M7.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_gcc_m7_softfp() {
+    GCC_M7_SOFTFP.expect_proved();
+    GCC_M7_SOFTFP.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_gcc_m33_hard() {
+    GCC_M33.expect_proved();
+    GCC_M33.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_clang_m4f_hard() {
+    CLANG_M4F.expect_proved();
+    CLANG_M4F.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_clang_m7_hard() {
+    CLANG_M7.expect_proved();
+    CLANG_M7.expect_proved_in("hardfp.c", 90);
+}
+
+#[test]
+fn float_clang_m33_hard() {
+    CLANG_M33.expect_proved();
+    CLANG_M33.expect_proved_in("hardfp.c", 90);
+}
+
+/// The hard-float corpus built without a floating-point unit: the `<math.h>` functions are
+/// library calls, modelled as the same operations.
+#[test]
+fn hardfp_corpus_soft_float() {
+    GCC_M3.expect_proved_in("hardfp.c", 90);
+    CLANG_M3_RWPI.expect_proved_in("hardfp.c", 90);
+}
+
+/// Fused against separately rounded multiply-adds, wrong rounding of conversions, swapped
+/// operands, single against double precision: rejected on every floating-point unit.
+#[test]
+fn hard_float_mutants_are_rejected_gcc() {
+    for t in [GCC_M4F, GCC_M7, GCC_M33] {
+        t.expect_mutants_rejected_in("mutants_hf.c", HF_MUTANTS, ALL_LEVELS);
     }
+    GCC_M7_SOFTFP.expect_mutants_rejected_in("mutants_hf.c", HF_MUTANTS, &["-O0", "-O2"]);
+    GCC_M4F.expect_mutants_rejected_in("mutants_f.c", MUTANTS, &["-O0", "-O2", "-Os"]);
+}
+
+#[test]
+fn hard_float_mutants_are_rejected_clang() {
+    for t in [CLANG_M4F, CLANG_M7, CLANG_M33] {
+        t.expect_mutants_rejected_in("mutants_hf.c", HF_MUTANTS, &["-O0", "-O1", "-O2", "-Oz"]);
+    }
+    CLANG_M7.expect_mutants_rejected_in("mutants_f.c", MUTANTS, &["-O1", "-Oz"]);
+}
+
+/// The compilers' default contraction of `a * b + c` into a fused multiply-add changes the
+/// result: such builds are not proved.
+#[test]
+fn contraction_is_not_proved() {
     let src = corpus("float.c");
-    for level in ["-O0", "-O2"] {
-        let r = check_obj(&GCC_M4F.compile(&src, level, &[]), &src);
-        assert!(!r.has_mismatch(), "{level}:\n{}", describe(&r));
-        for f in &r.funcs {
-            match f.name.as_str() {
-                // No floating-point value crosses the interface or is computed at run time.
-                "f_fold" => assert_eq!(f.status, Status::Proved, "{level}"),
-                "f_add" | "d_mul" | "f_lt" | "f_select" | "f_round_trip" | "vec_len2" | "call_sink" => {
-                    assert!(
-                        matches!(f.status, Status::Unsupported(_)),
-                        "{level}: {} is {:?}",
-                        f.name,
-                        f.status
-                    )
-                }
-                _ => assert!(!matches!(f.status, Status::Mismatch(_)), "{level}: {}", f.name),
-            }
+    for (t, flag) in [(GCC_M4F, "-ffp-contract=fast"), (CLANG_M7, "-ffp-contract=on")] {
+        if !t.available() {
+            continue;
         }
+        let r = check_obj(&t.compile(&src, "-O2", &[flag]), &src);
+        for name in ["lerp", "vec_len2", "f_cross", "pid_step"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{} {flag}: {name} is {:?}",
+                t.name,
+                f.status
+            );
+        }
+        let f = r.funcs.iter().find(|f| f.name == "f_add").unwrap();
+        assert_eq!(f.status, Status::Proved, "{} {flag}: f_add", t.name);
     }
+}
+
+#[test]
+fn fast_math_is_not_proved_hard_float() {
+    GCC_M4F.expect_fast_math_rejected();
 }
