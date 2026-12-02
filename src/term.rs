@@ -224,12 +224,19 @@ impl Terms {
                     Node::ZExt(x) | Node::SExt(x) => x,
                     _ => continue,
                 };
-                if self.width(x) != w {
+                // The other operand: x itself, or x extended the same way to the width of the sum.
+                let wx = self.width(x);
+                if wx > w {
                     continue;
                 }
-                let Some(j) = out.iter().position(|t| t.0 == x) else {
+                let signed = matches!(self.node(e), Node::SExt(_));
+                let xw = self.resize(x, w, signed);
+                let Some(j) = out.iter().position(|t| t.0 == xw) else {
                     continue;
                 };
+                if j == i {
+                    continue;
+                }
                 let ws = self.width(sum);
                 if lo as u32 + w as u32 > ws as u32 {
                     continue;
@@ -422,6 +429,76 @@ impl Terms {
         b.min(mask(w))
     }
 
+    /// Bounds (inclusive) on the signed value of a term.
+    pub fn srange(&self, t: T, depth: u32) -> (i64, i64) {
+        let w = self.width(t);
+        let full = if w >= 64 { (i64::MIN, i64::MAX) } else { (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1) };
+        if depth > 8 {
+            return full;
+        }
+        let fits = |lo: i128, hi: i128| lo >= full.0 as i128 && hi <= full.1 as i128;
+        let r: Option<(i128, i128)> = match self.node(t) {
+            Node::Const(v) => {
+                let v = sext64(*v, w) as i128;
+                Some((v, v))
+            }
+            Node::SExt(x) => {
+                let (a, b) = self.srange(*x, depth + 1);
+                Some((a as i128, b as i128))
+            }
+            Node::ZExt(x) => Some((0, self.ubound(*x, depth + 1) as i128)),
+            Node::SDiv(x, d) => match self.as_const(*d).map(|c| sext64(c, w)) {
+                // Truncating division by a positive constant is monotone.
+                Some(c) if c >= 1 => {
+                    let (a, b) = self.srange(*x, depth + 1);
+                    Some(((a / c) as i128, (b / c) as i128))
+                }
+                _ => None,
+            },
+            // The low bits of a value that fits in them.
+            Node::Extract(x, 0) => {
+                let (a, b) = self.srange(*x, depth + 1);
+                Some((a as i128, b as i128))
+            }
+            // The top bits: an arithmetic shift, i.e. a flooring division.
+            Node::Extract(x, lo) if *lo as u32 + w as u32 == self.width(*x) as u32 => {
+                let (a, b) = self.srange(*x, depth + 1);
+                Some(((a >> lo) as i128, (b >> lo) as i128))
+            }
+            Node::Sum(ts, k) => {
+                let k = sext64(*k, w) as i128;
+                let (mut lo, mut hi) = (k, k);
+                for &(x, c) in ts.iter() {
+                    let c = sext64(c, w) as i128;
+                    let (a, b) = self.srange(x, depth + 1);
+                    let (p, q) = (c * a as i128, c * b as i128);
+                    lo += p.min(q);
+                    hi += p.max(q);
+                }
+                Some((lo, hi))
+            }
+            Node::Ite(_, x, y) => {
+                let (a, b) = self.srange(*x, depth + 1);
+                let (c, d) = self.srange(*y, depth + 1);
+                Some((a.min(c) as i128, b.max(d) as i128))
+            }
+            _ => {
+                let ub = self.ubound(t, depth + 1);
+                (w < 64 || ub <= i64::MAX as u64).then_some((0, ub as i128))
+            }
+        };
+        match r {
+            Some((lo, hi)) if fits(lo, hi) => (lo as i64, hi as i64),
+            _ => full,
+        }
+    }
+
+    /// Does the signed value of `t` fit in `n` bits?
+    fn sfits(&self, t: T, n: u8) -> bool {
+        let (lo, hi) = self.srange(t, 0);
+        n >= 64 || (lo >= -(1i64 << (n - 1)) && hi < (1i64 << (n - 1)))
+    }
+
     pub fn sdiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
@@ -435,6 +512,13 @@ impl Terms {
             }
             if c == 0 {
                 return self.konst(w, 0);
+            }
+            // x / -d == -(x / d), also for INT_MIN (and x / -1 wraps like negation does).
+            // Not for d = INT_MIN, whose negation is itself.
+            if c >> (w - 1) == 1 && c != 1u64 << (w - 1) {
+                let k = self.konst(w, c.wrapping_neg() & mask(w));
+                let q = self.sdiv(a, k);
+                return self.neg(q);
             }
             // Narrow: sext(y) / c == sext(y / c) when c fits and is not -1 (no overflow case).
             if let Node::SExt(y) = *self.node(a) {
@@ -512,11 +596,12 @@ impl Terms {
                 if e >= 1u128 << (lo as u32 + 1 - n as u32) {
                     return None;
                 }
-                let pos = self.magic_result(x, d, true, n);
+                // floor(P / 2^s) = trunc(x / d) - (x < 0), so the result is -trunc(x / d) - (x > 0).
+                let q = self.magic_quotient(x, d);
                 let zero = self.konst(n, 0);
-                let nz = self.ne(x, zero);
-                let nz = self.zext(nz, n);
-                let r = self.mk_sum(n, vec![(pos, u64::MAX), (nz, u64::MAX)], 0);
+                let gt = self.slt(zero, x);
+                let gt = self.zext(gt, n);
+                let r = self.mk_sum(n, vec![(q, u64::MAX), (gt, u64::MAX)], 0);
                 return Some(self.resize(r, w, true));
             }
             // The product must not overflow the width of the sum.
@@ -590,8 +675,17 @@ impl Terms {
             return self.resize(q, w, false);
         }
         // floor(M*x / 2^s) = trunc(x / d) + (x >> (n-1))
+        let q = self.magic_quotient(x, d);
+        let sign = self.ashr_c(x, n as u32 - 1);
+        let r = self.add(q, sign);
+        self.resize(r, w, true)
+    }
+
+    /// trunc(x / d) for a signed `x` and a positive integer `d` that may exceed the range of `x`.
+    fn magic_quotient(&mut self, x: T, d: u64) -> T {
+        let n = self.width(x);
         let smin = (mask(n) >> 1) + 1;
-        let q = if d > smin {
+        if d > smin {
             self.konst(n, 0)
         } else if d == smin {
             // 2^(n-1) is not a positive n-bit number, but INT_MIN / 2^(n-1) is -1:
@@ -602,10 +696,7 @@ impl Terms {
         } else {
             let k = self.konst(n, d);
             self.sdiv(x, k)
-        };
-        let sign = self.ashr_c(x, n as u32 - 1);
-        let r = self.add(q, sign);
-        self.resize(r, w, true)
+        }
     }
 
     pub fn urem(&mut self, a: T, b: T) -> T {
@@ -985,8 +1076,30 @@ impl Terms {
             Node::Const(v) => self.konst(w, sext64(v, wa) as u64),
             Node::ZExt(x) => self.zext(x, w),
             Node::SExt(x) => self.sext(x, w),
+            // The truncation dropped only copies of the sign bit.
+            Node::Extract(x, 0) if self.sfits(x, wa) => self.resize(x, w, true),
+            // A sum that cannot overflow as a signed number: extend term by term.
+            Node::Sum(ts, k) if w <= 64 && self.sum_sfits(&ts, k, wa) => {
+                let ts = ts.iter().map(|&(t, c)| (self.sext(t, w), sext64(c, wa) as u64)).collect();
+                self.mk_sum(w, ts, sext64(k, wa) as u64)
+            }
             _ => self.intern(Node::SExt(a), w),
         }
+    }
+
+    /// Is `k + sum(c_i * t_i)`, with coefficients and terms read as signed `w`-bit numbers,
+    /// always within the signed `w`-bit range?
+    fn sum_sfits(&self, ts: &[(T, u64)], k: u64, w: u8) -> bool {
+        let k = sext64(k, w) as i128;
+        let (mut lo, mut hi) = (k, k);
+        for &(x, c) in ts {
+            let c = sext64(c, w) as i128;
+            let (a, b) = self.srange(x, 0);
+            let (p, q) = (c * a as i128, c * b as i128);
+            lo += p.min(q);
+            hi += p.max(q);
+        }
+        w < 64 && lo >= -(1i128 << (w - 1)) && hi < (1i128 << (w - 1))
     }
 
     /// Resize: truncate, or extend according to `signed`.
