@@ -1342,6 +1342,32 @@ impl Machine {
                 self.regs[rdhi as usize] = hi;
                 Flow::Next
             }
+            Op::MulHigh {
+                rd,
+                rn,
+                rm,
+                ra,
+                sub,
+                round,
+            } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let (a, b) = (ctx.tm.resize(a, 64, true), ctx.tm.resize(b, 64, true));
+                let p = ctx.tm.mul(a, b);
+                let mut v = match ra {
+                    Some(ra) => {
+                        let hi = self.reg(ctx, ra);
+                        let zero = ctx.tm.konst(32, 0);
+                        let acc = ctx.tm.concat(hi, zero);
+                        if sub { ctx.tm.sub(acc, p) } else { ctx.tm.add(acc, p) }
+                    }
+                    None => p,
+                };
+                if round {
+                    v = ctx.tm.add_const(v, 0x8000_0000);
+                }
+                let hi = ctx.tm.extract(v, 32, 32);
+                self.set(rd, hi)
+            }
             Op::Div { signed, rd, rn, rm } => {
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
                 if let Some(ct) = &self.ct {

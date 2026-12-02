@@ -289,6 +289,16 @@ pub enum Op {
         n_top: bool,
         m_top: bool,
     },
+    /// SMMUL / SMMLA / SMMLS: the high word of `(ra << 32) +/- rn*rm` (signed, 64-bit), rounded
+    /// when `round` (adds 0x8000_0000 first).
+    MulHigh {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Option<Reg>,
+        sub: bool,
+        round: bool,
+    },
     /// rd = ra - rn*rm
     Mls {
         rd: Reg,
@@ -1425,6 +1435,16 @@ fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
                 n_top: op2 & 2 != 0,
                 m_top: op2 & 1 != 0,
             }),
+            // SMMUL, SMMLA (op1 5), SMMLS (op1 6), with R in bit 4 of op2.  The encodings with
+            // the PC as destination, or as SMMLS accumulator, are PACG / AUTG / BXAUT in ARMv8.1-M.
+            (5 | 6, 0 | 1) if rd != 15 && !(op1 == 6 && ra == 15) => Some(Op::MulHigh {
+                rd,
+                rn,
+                rm,
+                ra: (op1 == 6 || ra != 15).then_some(ra),
+                sub: op1 == 6,
+                round: op2 == 1,
+            }),
             _ => None, // other DSP multiplies
         };
     }
@@ -1615,6 +1635,28 @@ impl fmt::Display for Op {
                 match ra {
                     None => write!(f, "smul{x}{y} {}, {}, {}", R(rd), R(rn), R(rm)),
                     Some(ra) => write!(f, "smla{x}{y} {}, {}, {}, {}", R(rd), R(rn), R(rm), R(ra)),
+                }
+            }
+            Op::MulHigh {
+                rd,
+                rn,
+                rm,
+                ra,
+                sub,
+                round,
+            } => {
+                let r = if round { "r" } else { "" };
+                match ra {
+                    None => write!(f, "smmul{r} {}, {}, {}", R(rd), R(rn), R(rm)),
+                    Some(ra) => write!(
+                        f,
+                        "smml{}{r} {}, {}, {}, {}",
+                        if sub { "s" } else { "a" },
+                        R(rd),
+                        R(rn),
+                        R(rm),
+                        R(ra)
+                    ),
                 }
             }
             Op::MulLong {

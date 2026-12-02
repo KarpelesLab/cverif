@@ -490,7 +490,7 @@ fn reg_use(op: &Op) -> (u16, u16) {
         Op::Movt { rd, .. } => (b(rd), b(rd)),
         Op::Adr { rd, .. } => (0, b(rd)),
         Op::Mla { rd, rn, rm, ra } | Op::Mls { rd, rn, rm, ra } => (b(rn) | b(rm) | b(ra), b(rd)),
-        Op::MulHalves { rd, rn, rm, ra, .. } => (b(rn) | b(rm) | o(ra), b(rd)),
+        Op::MulHalves { rd, rn, rm, ra, .. } | Op::MulHigh { rd, rn, rm, ra, .. } => (b(rn) | b(rm) | o(ra), b(rd)),
         Op::MulLong { rdlo, rdhi, rn, rm, .. } => (b(rn) | b(rm), b(rdlo) | b(rdhi)),
         Op::Load { rt, addr, .. } => (addr_reads(&addr), b(rt)),
         Op::Store { rt, addr, .. } => (addr_reads(&addr) | b(rt), 0),
@@ -568,7 +568,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             Op::Cbz { .. } => f.cbz += 1,
             Op::Div { .. } => f.hw_divides += 1,
             Op::Movt { .. } => f.movw_movt += 1,
-            Op::MulHalves { .. } => f.dsp_insns += 1,
+            Op::MulHalves { .. } | Op::MulHigh { .. } => f.dsp_insns += 1,
             Op::TableBranch { .. } => f.table_branches += 1,
             Op::Load { addr: Addr::Lit(_), .. } => f.literal_loads += 1,
             Op::Dp {

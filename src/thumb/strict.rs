@@ -153,8 +153,12 @@ fn wide(hw1: u32, hw2: u32, in_it: bool, mid_block: bool) -> bool {
                 return hw2 & 0xc0 == 0x80 && rn != rm;
             }
             if sub >> 3 == 0b0110 {
-                // multiply (accumulate): MLS needs a real accumulator
-                return rd == 15 || rn == 15 || rm == 15 || (sub & 7 == 0 && (hw2 >> 4) & 15 == 1 && rt == 15);
+                // multiply (accumulate): MLS and SMMLS need a real accumulator
+                return rd == 15
+                    || rn == 15
+                    || rm == 15
+                    || (sub & 7 == 0 && (hw2 >> 4) & 15 == 1 && rt == 15)
+                    || (sub & 7 == 6 && rt == 15);
             }
             if sub >> 3 == 0b0111 {
                 let divide = matches!(sub & 7, 1 | 3);
