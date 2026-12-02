@@ -1696,6 +1696,105 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    /// The container of a volatile bit-field `lv` of the structure at `base` (AAPCS,
+    /// "Volatile bit-fields - preserving number and width of container accesses"): the
+    /// naturally aligned unit of the field's declared type that holds it.  Returns its address,
+    /// size in bytes and the position of the field in it, or `None` when the structure is a
+    /// local object (ordinary memory, not observable).
+    ///
+    /// The ABI constrains the accesses only when the container overlaps no non-bit-field member
+    /// and no zero-length bit-field; there (and for containers that are not naturally aligned:
+    /// packed structures, fields straddling two units) it leaves the access widths to the
+    /// compiler, which cannot be modelled: such an access is unsupported.
+    fn vbf_container(&self, ctx: &mut Ctx, lv: &Expr, rec: &Expr, base: T) -> R<Option<(T, u8, u8)>> {
+        let p = self.prog();
+        let EK::BitField(_, off, bit, w) = lv.kind else {
+            unreachable!("vbf_container of a non-bit-field")
+        };
+        if ctx.region(base).is_some() {
+            return Ok(None);
+        }
+        let size = match p.size_of(lv.ty) {
+            Some(n @ (1 | 2 | 4)) => n,
+            _ => return self.unsupported("volatile bit-field with a container wider than a word", lv),
+        };
+        let Type::Record(r) = *p.ty(p.unqual(rec.ty)) else {
+            return self.unsupported("volatile bit-field outside a structure", lv);
+        };
+        let r = &p.records[r as usize];
+        let unit = 8 * size as u64;
+        let pos = off as u64 * 8 + bit as u64;
+        let cbit = pos - pos % unit;
+        let cstart = (cbit / 8) as u32;
+        if pos % unit + w as u64 > unit {
+            return self.unsupported("volatile bit-field straddling two containers of its type", lv);
+        }
+        if cstart + size > r.size {
+            return self.unsupported("volatile bit-field whose container extends past its structure", lv);
+        }
+        let overlaps =
+            r.fields.iter().any(|f| {
+                f.bits.is_none() && f.offset < cstart + size && cstart < f.offset + p.size_of(f.ty).unwrap_or(0)
+            }) || r.zero_width.iter().any(|&z| z > cbit && z < cbit + unit);
+        if overlaps {
+            return self.unsupported(
+                "volatile bit-field whose container overlaps a non-bit-field member or a zero-length bit-field (the ABI leaves the access width open)",
+                lv,
+            );
+        }
+        let addr = ctx.tm.add_const(base, cstart as u64);
+        if r.align < size && ctx.tm.as_const(addr).is_none_or(|a| !a.is_multiple_of(size as u64)) {
+            return self.unsupported("volatile bit-field in a packed structure: container not aligned", lv);
+        }
+        Ok(Some((addr, size as u8, (pos - cbit) as u8)))
+    }
+
+    /// One access to the container of a volatile bit-field; returns the value read or written.
+    fn vbf_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: Option<T>) -> T {
+        let val = match write {
+            Some(v) => v,
+            None => ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8),
+        };
+        self.volatile.push(VolAccess {
+            write: write.is_some(),
+            addr,
+            size,
+            val,
+            event: self.events.len(),
+        });
+        val
+    }
+
+    /// Read a volatile bit-field: one read of its container.
+    fn vbf_read(&mut self, ctx: &mut Ctx, c: (T, u8, u8), w: u8, ty: TypeId) -> T {
+        let p = self.prog();
+        let (addr, size, shift) = c;
+        let unit = self.vbf_access(ctx, addr, size, None);
+        let f = ctx.tm.extract(unit, shift, w);
+        ctx.tm.resize(f, p.bits(ty), p.is_signed(ty))
+    }
+
+    /// Write a volatile bit-field: one read of its container, then one write of the whole
+    /// container, even when the field fills it.  Returns the value the field then holds.
+    fn vbf_write(&mut self, ctx: &mut Ctx, c: (T, u8, u8), w: u8, ty: TypeId, v: T) -> T {
+        let p = self.prog();
+        let (addr, size, shift) = c;
+        let unit = self.vbf_access(ctx, addr, size, None);
+        let f = ctx.tm.resize(v, w, false);
+        let mut acc = f;
+        if shift > 0 {
+            let lo = ctx.tm.extract(unit, 0, shift);
+            acc = ctx.tm.concat(acc, lo);
+        }
+        let top = shift + w;
+        if top < size * 8 {
+            let hi = ctx.tm.extract(unit, top, size * 8 - top);
+            acc = ctx.tm.concat(hi, acc);
+        }
+        self.vbf_access(ctx, addr, size, Some(acc));
+        ctx.tm.resize(f, p.bits(ty), p.is_signed(ty))
+    }
+
     /// Read a bit-field: `w` bits starting at bit `bit` of the byte at `addr`, converted to type `ty`.
     fn bf_read(&mut self, ctx: &mut Ctx, addr: T, bounds: Bounds, bit: u8, w: u8, ty: TypeId) -> R<T> {
         let p = self.prog();
@@ -2073,10 +2172,12 @@ impl<'a> CExec<'a> {
             }
             EK::Load(lv) => {
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    if p.is_volatile(lv.ty) {
-                        return self.unsupported("volatile bit-field", e);
-                    }
                     let (addr, bounds) = self.lvalue(ctx, b)?;
+                    if p.is_volatile(lv.ty)
+                        && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
+                    {
+                        return Ok(self.vbf_read(ctx, c, *bw, e.ty));
+                    }
                     let addr = ctx.tm.add_const(addr, *off as u64);
                     return self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty);
                 }
@@ -2220,10 +2321,12 @@ impl<'a> CExec<'a> {
             EK::Assign(lv, rv) => {
                 let v = self.eval(ctx, rv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    if p.is_volatile(lv.ty) {
-                        return self.unsupported("volatile bit-field", e);
-                    }
                     let (addr, bounds) = self.lvalue(ctx, b)?;
+                    if p.is_volatile(lv.ty)
+                        && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
+                    {
+                        return Ok(self.vbf_write(ctx, c, *bw, e.ty, v));
+                    }
                     let addr = ctx.tm.add_const(addr, *off as u64);
                     return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
                 }
@@ -2245,10 +2348,19 @@ impl<'a> CExec<'a> {
             }
             EK::AssignOp(lv, newv, post) => {
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    if p.is_volatile(lv.ty) {
-                        return self.unsupported("volatile bit-field", e);
-                    }
                     let (addr, bounds) = self.lvalue(ctx, b)?;
+                    if p.is_volatile(lv.ty)
+                        && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
+                    {
+                        // A read for the value, then the read and write of the store: an
+                        // increment is two reads and a write (AAPCS).
+                        let old = self.vbf_read(ctx, c, *bw, e.ty);
+                        self.prev.push(old);
+                        let nv = self.eval(ctx, newv);
+                        self.prev.pop();
+                        let nv = self.vbf_write(ctx, c, *bw, e.ty, nv?);
+                        return Ok(if *post { old } else { nv });
+                    }
                     let addr = ctx.tm.add_const(addr, *off as u64);
                     let old = self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty)?;
                     self.prev.push(old);
@@ -2288,11 +2400,18 @@ impl<'a> CExec<'a> {
                 Ok(ctx.tm.konst(32, 0))
             }
             EK::VaArg(ap) => {
+                // AAPCS ("Additional Types", "Parameter Passing"): the va_list points into
+                // the argument word sequence; an argument whose type needs 8-byte alignment
+                // starts at an even word, and every argument takes a whole number of words.
                 let (a, _) = self.lvalue(ctx, ap)?;
                 let cur = self.read(ctx, a, 4);
+                let record = matches!(p.ty(e.ty), Type::Record(_));
                 let size = p.size_of(e.ty).unwrap_or(4);
-                let wide = size == 8;
-                let slot = if wide { 8 } else { 4 };
+                if size == 0 {
+                    return self.unsupported("va_arg of an empty structure", e);
+                }
+                let wide = p.align_of(e.ty) == 8;
+                let slot = size.div_ceil(4) * 4;
                 let area = ctx.region(cur).and_then(|b| self.va_areas.get(&b).map(|&v| (b, v)));
                 let at = if let Some((base, (start, words))) = area {
                     let (ts, c) = ctx.tm.linear(cur);
@@ -2308,15 +2427,35 @@ impl<'a> CExec<'a> {
                     }
                     ctx.tm.add_const(base, off as u64)
                 } else if wide {
-                    // A va_list from the caller: 64-bit arguments sit at 8-byte boundaries.
+                    // A va_list from the caller: the save area and the stacked arguments are
+                    // contiguous and 8-byte aligned, so the AAPCS rounds the pointer itself.
                     let up = ctx.tm.add_const(cur, 7);
                     let mask = ctx.tm.konst(32, 0xffff_fff8);
                     ctx.tm.and(up, mask)
                 } else {
                     cur
                 };
-                let raw = self.read(ctx, at, slot as u8);
                 let next = ctx.tm.add_const(at, slot as u64);
+                // The argument and the va_list object are distinct objects: the compiler may
+                // update the va_list before it reads the argument.
+                let d1 = ctx.tm.sub(at, a);
+                let d2 = ctx.tm.sub(a, at);
+                let n4 = ctx.tm.konst(32, 4);
+                let nsize = ctx.tm.konst(32, size as u64);
+                let after = ctx.tm.ule(n4, d1);
+                let before = ctx.tm.ule(nsize, d2);
+                let apart = ctx.tm.and(after, before);
+                if ctx.tm.as_const(apart).is_none() && !ctx.ub.contains(&apart) {
+                    ctx.ub.push(apart);
+                }
+                if record {
+                    // A structure is copied out of the argument words.
+                    let t = self.temp(ctx, "va_arg");
+                    self.copy(ctx, t, at, size);
+                    ctx.mem_write(&mut self.mem, a, 4, next);
+                    return Ok(t);
+                }
+                let raw = self.read(ctx, at, size as u8);
                 ctx.mem_write(&mut self.mem, a, 4, next);
                 Ok(ctx.tm.trunc(raw, p.bits(e.ty)))
             }
@@ -2624,11 +2763,29 @@ impl<'a> CExec<'a> {
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
-            for a in args {
+            for (i, a) in args.iter().enumerate() {
                 if !(p.is_scalar(a.ty) || matches!(p.ty(a.ty), Type::Record(_))) {
                     return self.unsupported("non-integer argument", a);
                 }
-                vals.push(self.eval(ctx, a)?);
+                let v = self.eval(ctx, a)?;
+                if i >= f.nparams && f.variadic_def && matches!(p.ty(a.ty), Type::Record(_)) {
+                    // A variable structure argument is passed as its words (AAPCS rules
+                    // C.3-C.5): a 64-bit first piece if it needs 8-byte alignment, then words.
+                    let size = p.size_of(a.ty).unwrap_or(0);
+                    let mut off = 0;
+                    while off < size {
+                        let n = if off == 0 && p.align_of(a.ty) == 8 { 8 } else { 4 };
+                        let at = ctx.tm.add_const(v, off as u64);
+                        let have = n.min(size - off);
+                        let w = self.read(ctx, at, have as u8);
+                        // A full first piece of 8 bytes stays 64-bit (aligned to an even
+                        // word); a short last piece stays short (its padding is not passed).
+                        vals.push(if have == 8 || have < 4 { w } else { ctx.tm.zext(w, 32) });
+                        off += n;
+                    }
+                    continue;
+                }
+                vals.push(v);
             }
             let r = self.run_function(ctx, fid, &vals)?;
             return Ok(r.unwrap_or(void));
@@ -3214,24 +3371,34 @@ impl<'a> CExec<'a> {
                 .collect();
             let first = (matches!(p.ty(f.ty.ret), Type::Record(_)) && p.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
             let start = va_start_word(&shapes, first);
-            let mut words = Vec::new();
+            // Padding words (before an 8-byte aligned argument) and the bytes after a
+            // structure that does not fill its last word hold whatever the caller left there:
+            // they are not written, so nothing is claimed about them.
+            let mut words: Vec<Option<T>> = Vec::new();
             for &v in args.iter().skip(f.nparams) {
-                if self.frames.is_empty() || ctx.tm.width(v) <= 32 {
-                    words.push(ctx.tm.resize(v, 32, false));
+                let w = ctx.tm.width(v);
+                if self.frames.is_empty() || w == 32 {
+                    words.push(Some(ctx.tm.resize(v, 32, false)));
+                } else if w < 32 {
+                    // The last piece of a structure argument.
+                    words.push(Some(v));
                 } else {
                     if !(start as usize + words.len()).is_multiple_of(2) {
-                        words.push(ctx.tm.konst(32, 0));
+                        words.push(None);
                     }
-                    words.push(ctx.tm.extract(v, 0, 32));
-                    words.push(ctx.tm.extract(v, 32, 32));
+                    words.push(Some(ctx.tm.extract(v, 0, 32)));
+                    words.push(Some(ctx.tm.extract(v, 32, 32)));
                 }
             }
             let name = format!("&{}.<va>@{act}", f.name);
             let base = ctx.private_base(&name);
             self.objs.insert(base, (4 * words.len() as u32, name));
-            for (i, &w) in words.iter().enumerate() {
-                let a = ctx.tm.add_const(base, 4 * i as u64);
-                ctx.mem_write(&mut self.mem, a, 4, w);
+            for (i, w) in words.iter().enumerate() {
+                if let Some(w) = *w {
+                    let a = ctx.tm.add_const(base, 4 * i as u64);
+                    let n = ctx.tm.width(w) / 8;
+                    ctx.mem_write(&mut self.mem, a, n, w);
+                }
             }
             self.va_areas.insert(base, (start, words.len() as u32));
             va = Some(base);

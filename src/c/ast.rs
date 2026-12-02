@@ -57,6 +57,9 @@ pub struct Record {
     pub size: u32,
     pub align: u32,
     pub complete: bool,
+    /// Positions (in bits from the start) of zero-width bit-fields, which end a sequence of
+    /// bit-fields and so limit the containers of volatile bit-fields (AAPCS).
+    pub zero_width: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

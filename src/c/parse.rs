@@ -493,6 +493,7 @@ impl<'a> Parser<'a> {
                     size: 0,
                     align: 1,
                     complete: false,
+                    zero_width: Vec::new(),
                 });
                 let t = self.prog.intern(Type::Record(idx));
                 if let Some(n) = &name {
@@ -508,6 +509,7 @@ impl<'a> Parser<'a> {
             return err(self.loc(), "tag is not a struct/union");
         };
         let mut fields: Vec<Field> = Vec::new();
+        let mut zero_width: Vec<u64> = Vec::new();
         // (name, type, bit-field width)
         #[allow(clippy::type_complexity)]
         let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32)> = Vec::new();
@@ -581,6 +583,9 @@ impl<'a> Parser<'a> {
                 if !packed && (name.is_some() || w == 0) {
                     align = align.max(self.prog.align_of(fty));
                 }
+                if w == 0 && !is_union {
+                    zero_width.push(start);
+                }
                 let end = start + w as u64;
                 if is_union {
                     size = size.max(end.div_ceil(8) as u32);
@@ -618,7 +623,9 @@ impl<'a> Parser<'a> {
                 None => {
                     // Flatten anonymous members.
                     if let Type::Record(inner) = *self.prog.ty(fty) {
-                        for f in self.prog.records[inner as usize].fields.clone() {
+                        let inner = &self.prog.records[inner as usize];
+                        zero_width.extend(inner.zero_width.iter().map(|z| z + off as u64 * 8));
+                        for f in inner.fields.clone() {
                             fields.push(Field {
                                 offset: off + f.offset,
                                 ..f
@@ -630,6 +637,7 @@ impl<'a> Parser<'a> {
         }
         let r = &mut self.prog.records[idx as usize];
         r.fields = fields;
+        r.zero_width = zero_width;
         r.align = align;
         r.size = size.next_multiple_of(align);
         r.complete = true;
@@ -659,6 +667,7 @@ impl<'a> Parser<'a> {
             size: 4,
             align: 4,
             complete: true,
+            zero_width: Vec::new(),
         });
         self.prog.intern(Type::Record(self.prog.records.len() as u32 - 1))
     }
@@ -3147,7 +3156,7 @@ impl<'a> Parser<'a> {
                             _ => {
                                 self.expect(",")?;
                                 let ty = self.type_name()?;
-                                if !self.prog.is_scalar(ty) {
+                                if !self.prog.is_scalar(ty) && !matches!(self.prog.ty(ty), Type::Record(_)) {
                                     return err(loc, "va_arg of a non-scalar type");
                                 }
                                 Expr {

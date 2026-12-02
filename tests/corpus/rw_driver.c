@@ -194,3 +194,41 @@ uint32_t timer_elapsed(uint32_t since) { return TIMER_COUNT - since; }
 void SysTick_Handler(void) { tick_count++; }
 uint32_t millis(void) { return tick_count; }
 bool timeout_expired(uint32_t start, uint32_t timeout) { return (uint32_t)(tick_count - start) >= timeout; }
+
+/* Registers described with bit-fields, CMSIS style: a union of the fields and the word.
+ * Volatile bit-fields are accessed through their whole container (AAPCS). */
+typedef union {
+    struct {
+        uint32_t EN : 1;
+        uint32_t DIR : 1;
+        uint32_t MODE : 2;
+        uint32_t : 4;
+        uint32_t PSC : 8;
+        uint32_t : 16;
+    } b;
+    uint32_t w;
+} pwm_cr_t;
+
+typedef struct {
+    volatile pwm_cr_t CR;
+    volatile uint32_t CNT;
+    volatile uint16_t DUTY : 12;
+    volatile uint16_t POL : 1;
+    volatile uint16_t : 3;
+} pwm_regs_t;
+
+#define PWM0 ((pwm_regs_t *)0x40005000u)
+
+void pwm_start(unsigned psc, unsigned mode) {
+    PWM0->CR.w = 0;
+    PWM0->CR.b.PSC = psc;
+    PWM0->CR.b.MODE = mode;
+    PWM0->CR.b.EN = 1;
+}
+void pwm_set_duty(pwm_regs_t *p, unsigned duty) {
+    if (duty > 0xfff)
+        duty = 0xfff;
+    p->DUTY = duty;
+}
+void pwm_toggle_dir(void) { PWM0->CR.b.DIR ^= 1; }
+bool pwm_running(const pwm_regs_t *p) { return p->CR.b.EN && p->DUTY != 0; }

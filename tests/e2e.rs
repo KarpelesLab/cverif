@@ -799,3 +799,165 @@ fn coverage_outputs() {
     });
     assert_eq!(depth, (0, 0));
 }
+
+// ----- volatile bit-fields, variadic function definitions ------------------------------------
+
+const GCC_M3: Toolchain = Toolchain {
+    name: "gcc-m3",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
+const GCC_M0: Toolchain = Toolchain {
+    name: "gcc-m0",
+    cc: GCC,
+    flags: &["-mthumb", "-mcpu=cortex-m0"],
+};
+const CLANG_M3: Toolchain = Toolchain {
+    name: "clang-m3",
+    cc: CLANG,
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"],
+};
+const CLANG_M0: Toolchain = Toolchain {
+    name: "clang-m0",
+    cc: CLANG,
+    flags: &["--target=armv6m-none-eabi", "-mcpu=cortex-m0", "-mthumb"],
+};
+
+/// A mutant `(n, function, callers)`: building with `-DMUTANT=n` must make `function` a
+/// mismatch; `callers` call it and may fail with it.
+type CallerMutant = (u32, &'static str, &'static [&'static str]);
+
+/// Every other function must stay proved (or bounded, if listed in `bounded`).
+fn expect_mutants_with_callers(tc: Toolchain, levels: &[&str], file: &str, mutants: &[CallerMutant], bounded: &[&str]) {
+    if !tc.available() {
+        return;
+    }
+    let src = corpus(file);
+    for level in levels {
+        for &(n, func, callers) in mutants {
+            let r = check_obj(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+            let ctx = format!("{file} mutant {n} ({func}) with {} at {level}", tc.name);
+            for f in &r.funcs {
+                let name = f.name.as_str();
+                let ok = if name == func {
+                    matches!(f.status, Status::Mismatch(_))
+                } else {
+                    f.status == Status::Proved
+                        || callers.contains(&name)
+                        || (bounded.contains(&name) && matches!(f.status, Status::Bounded(_)))
+                };
+                assert!(ok, "{ctx}: {name} is {}\n{}", f.status.label(), describe(&r));
+            }
+        }
+    }
+}
+
+const VB_BOUNDED: &[&str] = &["vb_wait_mode"];
+const VB_MUTANTS: &[CallerMutant] = &[
+    (1, "vb_width", &[]),
+    (2, "vb_wr_mode", &[]),
+    (3, "vb_inc_mode", &[]),
+    (4, "vb_two_fields", &[]),
+    (5, "vb_rd_level", &[]),
+    (6, "vb_poll_write", &[]),
+    (7, "vb_ptr_mode", &[]),
+];
+const VA_MUTANTS: &[CallerMutant] = &[
+    (1, "va_min", &[]),
+    (2, "va_sum_ll", &["va_call_ll"]),
+    (3, "va_w8", &["va_call_w8"]),
+    (4, "va_odd", &["va_call_odd"]),
+    (5, "va_level", &["va_call_log", "va_call_log_odd"]),
+    (6, "va_copy_twice", &[]),
+];
+
+#[test]
+fn volatile_bitfields() {
+    for tc in [GCC_M3, GCC_M0] {
+        tc.expect_equivalent(LEVELS, "mutants_vb.c", VB_BOUNDED);
+    }
+    for tc in [CLANG_M3, CLANG_M0, CLANG_FW, CLANG_M3_RWPI] {
+        tc.expect_equivalent(ALL_LEVELS, "mutants_vb.c", VB_BOUNDED);
+    }
+}
+
+#[test]
+fn volatile_bitfield_mutants_are_rejected() {
+    expect_mutants_with_callers(GCC_M3, LEVELS, "mutants_vb.c", VB_MUTANTS, VB_BOUNDED);
+    expect_mutants_with_callers(GCC_M0, &["-O0", "-Os"], "mutants_vb.c", VB_MUTANTS, VB_BOUNDED);
+    expect_mutants_with_callers(CLANG_M3, &["-O0", "-O2", "-Oz"], "mutants_vb.c", VB_MUTANTS, VB_BOUNDED);
+}
+
+#[test]
+fn variadic_definitions() {
+    for tc in [GCC_M3, GCC_M0] {
+        tc.expect_equivalent(LEVELS, "mutants_va.c", &[]);
+    }
+    for tc in [CLANG_M3, CLANG_M0, CLANG_FW, CLANG_M3_RWPI] {
+        tc.expect_equivalent(ALL_LEVELS, "mutants_va.c", &[]);
+    }
+}
+
+#[test]
+fn variadic_mutants_are_rejected() {
+    expect_mutants_with_callers(GCC_M3, LEVELS, "mutants_va.c", VA_MUTANTS, &[]);
+    expect_mutants_with_callers(GCC_M0, &["-O0", "-Os"], "mutants_va.c", VA_MUTANTS, &[]);
+    expect_mutants_with_callers(CLANG_M3, &["-O0", "-O2", "-Oz"], "mutants_va.c", VA_MUTANTS, &[]);
+}
+
+/// The edges of the AAPCS volatile bit-field rule (see `tests/corpus/vbf_abi.c`), and what the
+/// compilers do there.
+#[test]
+fn volatile_bitfield_abi() {
+    // (toolchain, extra flags, levels, whether a write of a field that fills its container
+    // reads the container first, as the ABI requires)
+    let cases: &[(Toolchain, &[&str], &[&str], bool)] = &[
+        // GCC never reads before writing a field that fills its container.
+        (GCC_M3, &[], &["-O0", "-O2", "-Os"], false),
+        (GCC_M0, &[], &["-O0", "-Os"], false),
+        // Neither does Clang by default; -faapcs-bitfield-load makes it follow the ABI.
+        (CLANG_M3, &[], &["-O0", "-O2", "-Oz"], false),
+        (CLANG_M3, &["-faapcs-bitfield-load"], &["-O0", "-O2", "-Oz"], true),
+        (CLANG_M0, &["-faapcs-bitfield-load"], &["-O0", "-Os"], true),
+    ];
+    let src = corpus("vbf_abi.c");
+    for &(tc, extra, levels, reads_full) in cases {
+        if !tc.available() {
+            continue;
+        }
+        for level in levels {
+            let r = check_obj(&tc.compile(&src, level, extra), &src);
+            let ctx = format!("vbf_abi.c with {} {extra:?} at {level}", tc.name);
+            assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
+            for f in &r.funcs {
+                let name = f.name.as_str();
+                let ok = match name.split('_').next() {
+                    Some("vf") => f.status == Status::Proved,
+                    Some("vw") if reads_full => f.status == Status::Proved,
+                    Some("vw") => matches!(f.status, Status::Mismatch(_)),
+                    Some("vu") => matches!(f.status, Status::Unsupported(_)),
+                    _ => false,
+                };
+                assert!(ok, "{ctx}: {name} is {}\n{}", f.status.label(), describe(&r));
+            }
+        }
+    }
+}
+
+/// `-fno-strict-volatile-bitfields` lets GCC access volatile bit-fields with other widths than
+/// their containers.  The binary does not record the option and the AAPCS requires the
+/// container width, so such accesses are mismatches.
+#[test]
+fn volatile_bitfields_not_strict() {
+    if !GCC_M3.available() {
+        return;
+    }
+    let src = corpus("vbf_abi.c");
+    let r = check_obj(&GCC_M3.compile(&src, "-O2", &["-fno-strict-volatile-bitfields"]), &src);
+    let status = |n: &str| &r.funcs.iter().find(|f| f.name == n).unwrap().status;
+    // Byte containers read as a word and written as a halfword, a halfword read as a word.
+    for n in ["vf_rd_b8", "vf_wr_b8", "vf_wr_c8", "vf_rd_h16"] {
+        assert!(matches!(status(n), Status::Mismatch(_)), "{n}: {:?}", status(n));
+    }
+    assert_eq!(status("vf_wr_mode"), &Status::Proved);
+}

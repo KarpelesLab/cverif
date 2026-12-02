@@ -207,3 +207,37 @@ unsigned pick_arg(unsigned which, unsigned a, ...) {
     return which == 0 ? a : which == 1 ? b : c;
 }
 int call_variadic(int a, int b) { return sum_ints(2, a, b); }
+
+/* A logging front end: the va_list goes to the formatter, the result to the console. */
+extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
+extern void console_write(const char *s, size_t n);
+static char log_buf[64];
+static unsigned log_level_min = 2;
+__attribute__((format(printf, 2, 3))) int log_msg(unsigned level, const char *fmt, ...) {
+    if (level < log_level_min)
+        return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(log_buf, sizeof log_buf, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return n;
+    if ((unsigned)n >= sizeof log_buf)
+        n = sizeof log_buf - 1;
+    console_write(log_buf, (size_t)n);
+    return n;
+}
+int log_reading(int sensor, long long ts) { return log_msg(3, "%d@%lld", sensor, ts); }
+
+/* 64-bit variable arguments start at an even argument word. */
+uint64_t sum_u64(unsigned n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    uint64_t s = 0;
+    if (n & 1)
+        s += va_arg(ap, uint64_t);
+    if (n & 2)
+        s += va_arg(ap, uint64_t);
+    va_end(ap);
+    return s;
+}

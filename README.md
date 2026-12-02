@@ -649,6 +649,30 @@ arithmetic before it is reported. Which NaN (sign, payload) an operation
 returns is left open, as in C; whether a value is a NaN is exact. Converting an
 out-of-range value to an integer is undefined behaviour.
 
+Volatile bit-fields are accessed as the AAPCS requires ("Volatile bit-fields –
+preserving number and width of container accesses"): the container is the
+naturally aligned unit of the field's declared type that holds it; reading the
+field is one read of the container, writing it is one read and one write of the
+whole container (even when the field fills it), so `r->f++` is two reads and a
+write, and accesses to several fields of one container are never merged. Where
+the ABI leaves the access width to the compiler — the container overlaps a
+non-bit-field member or a zero-length bit-field — and where no aligned container
+exists (packed structures, fields straddling two units), the function is
+`UNSUPPORTED`. The rule is not relaxed for compilers that deviate from it:
+GCC (always) and Clang (unless built with `-faapcs-bitfield-load`) write a
+field that fills its container without reading it first, and
+`-fno-strict-volatile-bitfields` makes GCC use other widths; the binary does not
+record such options, so these accesses are reported as `MISMATCH`.
+
+Variadic functions follow the base procedure call standard: the variable
+arguments continue the argument word sequence after the named parameters (the
+rest of r0-r3, then the stack), and a `va_list` points into it. `va_arg` rounds
+up to an even word for types of 8-byte alignment (`long long`, `double`,
+structures containing them) and steps over whole words, structures included.
+A `va_list` passed to another function, defined or external (`vsnprintf`), is a
+pointer to the saved arguments. The first eight stack words of variable
+arguments are modelled; reading further is `BOUNDED`.
+
 ### Variable-length arrays and `alloca`
 
 `T a[n]`, `alloca(n)`, `__builtin_alloca(n)` and
@@ -773,7 +797,13 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - A `static` function that the compiler specialised for the arguments its
   callers pass, without renaming it, is verified for all arguments and may be
   reported as a `MISMATCH` (seen with clang).
-- Variadic function definitions and volatile bit-fields.
+- Variadic function definitions: variable arguments past the first eight
+  stack words, and proofs by induction of loops in a variadic function, which
+  are explored to a bound instead.
+- Volatile bit-fields whose access width the AAPCS leaves open (see above), or
+  whose container is wider than a word, are `UNSUPPORTED`; so is one in an
+  anonymous structure inside a union with other members, which is not told apart
+  from a field overlapping them.
 - Inline assembly other than the system instructions listed above; functions
   written in assembly are not verified, only called.
 - Variable-length arrays with more than one variable bound, and pointers to
