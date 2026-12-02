@@ -1,7 +1,8 @@
 //! Thumb-2 instruction decoder.
 //!
-//! Decodes the ARMv7-M (Cortex-M3/M4, integer only) Thumb-2 instruction set into a
-//! small semantic IR ([`Op`]) that the symbolic executor consumes. Encodings that are
+//! Decodes the ARMv7-M / ARMv8-M Mainline Thumb-2 instruction set into a small semantic IR
+//! ([`Op`]) that the symbolic executor consumes; the floating-point extension is decoded by
+//! [`super::vfp`] into [`Op::Vfp`]. Encodings that are
 //! valid but not modelled decode to [`Op::Unsupported`] with the correct length.
 
 use std::fmt;
