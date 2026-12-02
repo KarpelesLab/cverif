@@ -53,11 +53,18 @@ pub struct Machine {
     resume_jump: Option<T>,
     /// Entry points (even addresses, ascending) a computed branch may reach as a known function.
     pub targets: Vec<u32>,
+    /// Accesses to volatile objects the source makes on this path, in order; `vol_pos` counts
+    /// those the machine code has reproduced so far.
+    pub vol: Vec<VolAccess>,
+    pub vol_pos: usize,
+    vol_err: Option<Stop>,
+    /// Pointer values the source calls as unknown code (none of `targets`).
+    pub known_indirect: Vec<T>,
     /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
     pub indirect: Option<T>,
 }
 
-pub use crate::c::exec::INDIRECT;
+pub use crate::c::exec::{INDIRECT, VolAccess};
 
 /// Most targets a computed jump may have (entries of a jump table).
 const MAX_JUMP_TARGETS: usize = 512;
@@ -126,6 +133,10 @@ impl Machine {
             pc: entry & !1,
             resume_jump: None,
             targets: Vec::new(),
+            vol: Vec::new(),
+            vol_pos: 0,
+            vol_err: None,
+            known_indirect: Vec::new(),
             indirect: None,
         }
     }
@@ -535,11 +546,80 @@ impl Machine {
         }
     }
 
+    /// Is this access one to a volatile object of the source?  Some(true): it is the next
+    /// access the source makes, of the same kind and size.  Some(false): it touches a volatile
+    /// object in some other way (recorded as an error).  None: ordinary memory.
+    fn volatile_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> Option<bool> {
+        if self.vol.is_empty() || ctx.region(addr).is_some() {
+            return None;
+        }
+        let touches = |ctx: &mut Ctx, a: &VolAccess| match ctx.tm.const_diff(addr, a.addr) {
+            Some(d) => {
+                let d = d as u32 as i32 as i64;
+                d < a.size as i64 && d + size as i64 > 0
+            }
+            None => false,
+        };
+        if let Some(next) = self.vol.get(self.vol_pos)
+            && next.addr == addr
+            && next.size == size
+            && next.write == write
+        {
+            return Some(true);
+        }
+        let vol = std::mem::take(&mut self.vol);
+        let hit = vol.iter().any(|a| touches(ctx, a));
+        self.vol = vol;
+        if !hit {
+            return None;
+        }
+        let at = ctx.tm.show(addr);
+        let what = if write { "writes" } else { "reads" };
+        self.vol_err.get_or_insert(Stop::Mismatch(
+            format!(
+                "binary {what} {size} byte(s) of the volatile object at {at} (instruction at {:#x}) where the source does not",
+                self.pc
+            ),
+            None,
+        ));
+        Some(false)
+    }
+
     fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+        if self.volatile_access(ctx, addr, size, false) == Some(true) {
+            self.vol_pos += 1;
+            return self.vol[self.vol_pos - 1].val;
+        }
         load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
     }
 
     fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+        if self.volatile_access(ctx, addr, size, true) == Some(true) {
+            // The value written is observable: it must be the one the source writes.
+            let want = self.vol[self.vol_pos].val;
+            self.vol_pos += 1;
+            if want != val {
+                let e = ctx.tm.eq(want, val);
+                match ctx.check(e) {
+                    Ok(()) => {}
+                    Err(Some(env)) => {
+                        let mut memo = Default::default();
+                        let (w, g) = (ctx.tm.eval(want, &env, &mut memo), ctx.tm.eval(val, &env, &mut memo));
+                        let at = ctx.tm.show(addr);
+                        self.vol_err.get_or_insert(Stop::Mismatch(
+                            format!("value written to the volatile object at {at}: source writes {w:#x}, binary writes {g:#x}"),
+                            Some(env),
+                        ));
+                    }
+                    Err(None) => {
+                        self.vol_err.get_or_insert(Stop::Inconclusive(
+                            "value written to a volatile object: prover gave up".into(),
+                        ));
+                    }
+                }
+            }
+            return;
+        }
         ctx.mem_write(&mut self.mem, addr, size, val);
     }
 
@@ -984,6 +1064,10 @@ impl Machine {
             // Every feasible value was refused: the path is infeasible.
             return Err(Stop::Undefined);
         }
+        // The source already established that this pointer designates unknown code.
+        if self.known_indirect.contains(&target) {
+            return Ok(None);
+        }
         for t in self.targets.clone() {
             let v = (t | 1) as u64;
             let k = ctx.tm.konst(32, v);
@@ -1080,7 +1164,11 @@ impl Machine {
                     continue;
                 }
             }
-            let exit = match self.exec(ctx, image, insn)? {
+            let flow = self.exec(ctx, image, insn)?;
+            if let Some(e) = self.vol_err.take() {
+                return Err(e);
+            }
+            let exit = match flow {
                 Flow::Next => {
                     self.pc = next;
                     None

@@ -430,6 +430,53 @@ pub fn arg_locs(widths: &[u8]) -> Vec<ArgLoc> {
         .collect()
 }
 
+/// Where one 32-bit word of an argument is passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordLoc {
+    Reg(u8),
+    /// Offset from the stack pointer at the call.
+    Stack(u32),
+}
+
+/// AAPCS32 locations of the words of each argument, given (size in bytes, needs 8-byte
+/// alignment) per argument.  Covers integers and composites passed by value, which may be
+/// split between registers and the stack.  `first_reg` is 1 when r0 holds the address of the
+/// result (functions returning a composite larger than four bytes).
+pub fn arg_words(args: &[(u32, bool)], first_reg: u8) -> Vec<Vec<WordLoc>> {
+    let mut ncrn = first_reg as u32;
+    let mut nsaa = 0u32;
+    args.iter()
+        .map(|&(size, align8)| {
+            let words = size.div_ceil(4).max(1);
+            if align8 {
+                ncrn = ncrn.next_multiple_of(2);
+            }
+            let mut locs = Vec::with_capacity(words as usize);
+            if ncrn < 4 && (ncrn + words <= 4 || nsaa == 0) {
+                for _ in 0..words {
+                    if ncrn < 4 {
+                        locs.push(WordLoc::Reg(ncrn as u8));
+                        ncrn += 1;
+                    } else {
+                        locs.push(WordLoc::Stack(nsaa));
+                        nsaa += 4;
+                    }
+                }
+            } else {
+                ncrn = 4;
+                if align8 {
+                    nsaa = nsaa.next_multiple_of(8);
+                }
+                for _ in 0..words {
+                    locs.push(WordLoc::Stack(nsaa));
+                    nsaa += 4;
+                }
+            }
+            locs
+        })
+        .collect()
+}
+
 /// An externally observable call made by the C side, to be matched by the binary.
 #[derive(Clone, Debug)]
 pub struct Event {

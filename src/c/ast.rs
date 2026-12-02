@@ -45,6 +45,8 @@ pub struct Field {
     pub name: Rc<str>,
     pub ty: TypeId,
     pub offset: u32,
+    /// Bit-field: (first bit within the byte at `offset`, width in bits).
+    pub bits: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +147,16 @@ pub enum EK {
     Deref(Box<Expr>),
     /// Member of the lvalue at byte offset.
     Member(Box<Expr>, u32),
+    /// Bit-field member of the lvalue: byte offset, first bit within that byte, width.
+    BitField(Box<Expr>, u32, u8, u8),
+    /// Compound literal: an unnamed local that is (re)initialised whenever the expression is evaluated.
+    Compound {
+        var: u32,
+        zero: bool,
+        items: Vec<(u32, Expr)>,
+    },
+    /// Only as an initialiser item: the value of a bit-field (first bit, width) of the unit at the item's offset.
+    Bits(Box<Expr>, u8, u8),
     // --- rvalues ---
     /// Address of an lvalue (also array and function decay).
     Addr(Box<Expr>),
@@ -195,7 +207,8 @@ pub enum SK {
     DoWhile(Box<Stmt>, Expr),
     For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
     Switch(Expr, Box<Stmt>),
-    Case(u64),
+    /// Inclusive range of values (a single value when both are equal).
+    Case(u64, u64),
     Default,
     Break,
     Continue,
@@ -242,7 +255,8 @@ pub enum OpKind {
 pub enum Term {
     Jump(usize),
     Br(Expr, usize, usize),
-    Switch(Expr, Vec<(u64, usize)>, usize),
+    /// Cases are inclusive ranges (low, high, target), compared in the type of the controlling expression.
+    Switch(Expr, Vec<(u64, u64, usize)>, usize),
     Ret(Option<Expr>),
     /// Falling off the end of a non-void function, or a block not yet terminated.
     Unreachable,
@@ -261,6 +275,9 @@ pub struct Program {
     pub ncov: u32,
     /// Coverage point -> (function index, location).
     pub cov_info: Vec<(u32, Loc)>,
+    /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
+    volatile: HashMap<TypeId, TypeId>,
+    unqualified: HashMap<TypeId, TypeId>,
 }
 
 impl Program {
@@ -294,6 +311,72 @@ impl Program {
         self.types.push(t.clone());
         self.type_map.insert(t, id);
         id
+    }
+
+    /// The volatile-qualified variant of `t`: a distinct id with the same structure.  Only lvalues
+    /// and pointees carry it; values always have the unqualified type.
+    pub fn volatile_of(&mut self, t: TypeId) -> TypeId {
+        if self.unqualified.contains_key(&t) {
+            return t;
+        }
+        if let Some(&v) = self.volatile.get(&t) {
+            return v;
+        }
+        let ty = match self.ty(t).clone() {
+            // Qualifying an array qualifies its elements.
+            Type::Array(e, n) => Type::Array(self.volatile_of(e), n),
+            other => other,
+        };
+        let id = self.types.len() as TypeId;
+        self.types.push(ty);
+        self.volatile.insert(t, id);
+        self.unqualified.insert(id, t);
+        id
+    }
+
+    pub fn is_volatile(&self, t: TypeId) -> bool {
+        self.unqualified.contains_key(&t)
+    }
+
+    pub fn unqual(&self, t: TypeId) -> TypeId {
+        self.unqualified.get(&t).copied().unwrap_or(t)
+    }
+
+    /// Bits of an object of type `t` that hold a value (as opposed to padding): bit ranges
+    /// (first bit, length) relative to the start of the object.
+    pub fn value_bits(&self, t: TypeId, base: u32, out: &mut Vec<(u32, u32)>) {
+        match self.ty(t) {
+            Type::Array(e, n) => {
+                let es = self.size_of(*e).unwrap_or(0);
+                for i in 0..n.unwrap_or(0) {
+                    self.value_bits(*e, base + i * es * 8, out);
+                }
+            }
+            Type::Record(r) => {
+                for f in &self.records[*r as usize].fields {
+                    match f.bits {
+                        Some((bit, w)) => out.push((base + f.offset * 8 + bit as u32, w as u32)),
+                        None => self.value_bits(f.ty, base + f.offset * 8, out),
+                    }
+                }
+            }
+            _ => out.push((base, self.size_of(t).unwrap_or(0) * 8)),
+        }
+    }
+
+    /// Per-byte masks of the value bits of an object of type `t`.
+    pub fn value_mask(&self, t: TypeId) -> Vec<u8> {
+        let mut m = vec![0u8; self.size_of(t).unwrap_or(0) as usize];
+        let mut ranges = Vec::new();
+        self.value_bits(t, 0, &mut ranges);
+        for (first, len) in ranges {
+            for b in first..first + len {
+                if let Some(x) = m.get_mut(b as usize / 8) {
+                    *x |= 1 << (b % 8);
+                }
+            }
+        }
+        m
     }
 
     pub fn ty(&self, id: TypeId) -> &Type {

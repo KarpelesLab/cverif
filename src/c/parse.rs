@@ -317,6 +317,11 @@ impl<'a> Parser<'a> {
         } else {
             return err(self.loc(), format!("type expected, found '{}'", self.tok().text()));
         };
+        let ty = if spec.is_volatile {
+            self.prog.volatile_of(ty)
+        } else {
+            ty
+        };
         Ok((ty, spec))
     }
 
@@ -361,7 +366,8 @@ impl<'a> Parser<'a> {
             return err(self.loc(), "tag is not a struct/union");
         };
         let mut fields: Vec<Field> = Vec::new();
-        let mut raw: Vec<(Option<Rc<str>>, TypeId)> = Vec::new();
+        // (name, type, bit-field width)
+        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>)> = Vec::new();
         while !self.eat("}") {
             if self.is_kw("_Static_assert") {
                 self.static_assert()?;
@@ -370,16 +376,37 @@ impl<'a> Parser<'a> {
             let (base, _) = self.declspec()?;
             if self.eat(";") {
                 // anonymous struct/union member
-                raw.push((None, base));
+                raw.push((None, base, None));
                 continue;
             }
             loop {
-                let d = self.declarator(base)?;
-                if self.is(":") {
-                    return err(self.loc(), "bit-fields are not supported yet");
-                }
+                let d = if self.is(":") {
+                    None
+                } else {
+                    Some(self.declarator(base)?)
+                };
+                let (name, fty) = match d {
+                    Some(d) => (d.name, d.ty),
+                    None => (None, base),
+                };
+                let width = if self.eat(":") {
+                    let loc = self.loc();
+                    let w = self.const_expr()? as u32;
+                    let max = match self.prog.ty(fty) {
+                        Type::Bool | Type::Int { .. } => self.prog.size_of(fty).unwrap_or(4) * 8,
+                        _ => return err(loc, "bit-field has a non-integer type"),
+                    };
+                    if w > max {
+                        return err(loc, "bit-field wider than its type");
+                    }
+                    Some(w)
+                } else {
+                    None
+                };
                 self.attrs()?;
-                raw.push((d.name, d.ty));
+                if width.is_some() || name.is_some() {
+                    raw.push((name, fty, width));
+                }
                 if !self.eat(",") {
                     break;
                 }
@@ -387,8 +414,41 @@ impl<'a> Parser<'a> {
             self.expect(";")?;
         }
         packed |= self.attrs()?;
-        let (mut size, mut align) = (0u32, 1u32);
-        for (name, fty) in raw {
+        // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
+        let (mut bits, mut size, mut align) = (0u64, 0u32, 1u32);
+        for (name, fty, width) in raw {
+            if let Some(w) = width {
+                let unit = self.prog.size_of(fty).unwrap_or(4) as u64 * 8;
+                let start = if is_union { 0 } else { bits };
+                let start = if w == 0 {
+                    start.next_multiple_of(unit)
+                } else if !packed && start / unit != (start + w as u64 - 1) / unit {
+                    // The field would straddle a boundary of its declared type: start a new unit.
+                    start.next_multiple_of(unit)
+                } else {
+                    start
+                };
+                // The declared type of a named bit-field contributes to the alignment of the structure.
+                if !packed && (name.is_some() || w == 0) {
+                    align = align.max(self.prog.align_of(fty));
+                }
+                let end = start + w as u64;
+                if is_union {
+                    size = size.max(end.div_ceil(8) as u32);
+                } else {
+                    bits = end;
+                    size = end.div_ceil(8) as u32;
+                }
+                if let Some(name) = name {
+                    fields.push(Field {
+                        name,
+                        ty: fty,
+                        offset: (start / 8) as u32,
+                        bits: Some(((start % 8) as u8, w as u8)),
+                    });
+                }
+                continue;
+            }
             let fsize = match self.prog.size_of(fty) {
                 Some(s) => s,
                 None if matches!(self.prog.ty(fty), Type::Array(_, None)) => 0, // flexible array member
@@ -398,11 +458,13 @@ impl<'a> Parser<'a> {
             let off = if is_union { 0 } else { size.next_multiple_of(falign) };
             align = align.max(falign);
             size = if is_union { size.max(fsize) } else { off + fsize };
+            bits = size as u64 * 8;
             match name {
                 Some(name) => fields.push(Field {
                     name,
                     ty: fty,
                     offset: off,
+                    bits: None,
                 }),
                 None => {
                     // Flatten anonymous members.
@@ -762,6 +824,21 @@ impl<'a> Parser<'a> {
             relocs: Vec::new(),
         };
         for (off, e) in items {
+            if let EK::Bits(v, bit, w) = &e.kind {
+                let Some(v) = self.fold(v) else {
+                    return err(e.loc, "initializer element is not a compile-time constant");
+                };
+                for i in 0..*w as usize {
+                    let pos = off as usize * 8 + *bit as usize + i;
+                    if let Some(b) = init.bytes.get_mut(pos / 8) {
+                        *b = *b & !(1 << (pos % 8)) | (((v >> i) & 1) as u8) << (pos % 8);
+                    }
+                }
+                continue;
+            }
+            if let Type::Record(_) = self.prog.ty(e.ty) {
+                return err(e.loc, "initializer element is not a compile-time constant");
+            }
             let sz = self.prog.size_of(e.ty).unwrap_or(4) as usize;
             if let Some(v) = self.fold(&e) {
                 let end = (off as usize + sz).min(init.bytes.len());
@@ -856,7 +933,7 @@ impl<'a> Parser<'a> {
                     // Either a struct-valued expression (locals) or brace elision.
                     let save = self.pos;
                     let e = self.assign()?;
-                    if e.ty == ty {
+                    if self.prog.unqual(e.ty) == self.prog.unqual(ty) {
                         let e = self.rval(e);
                         items.push((off, e));
                         return Ok(ty);
@@ -888,7 +965,29 @@ impl<'a> Parser<'a> {
                         }
                         break;
                     };
-                    self.initializer(f.ty, off + f.offset, items, false)?;
+                    match f.bits {
+                        Some((bit, w)) => {
+                            let braces = self.eat("{");
+                            let e = self.assign()?;
+                            let e = self.conv(e, self.prog.unqual(f.ty));
+                            if braces {
+                                self.eat(",");
+                                self.expect("}")?;
+                            }
+                            let (ty, loc) = (e.ty, e.loc);
+                            items.push((
+                                off + f.offset,
+                                Expr {
+                                    kind: EK::Bits(Box::new(e), bit, w),
+                                    ty,
+                                    loc,
+                                },
+                            ));
+                        }
+                        None => {
+                            self.initializer(f.ty, off + f.offset, items, false)?;
+                        }
+                    }
                     idx += 1;
                     if rec.is_union && !braces {
                         break;
@@ -906,7 +1005,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let braces = self.eat("{");
                 let e = self.assign()?;
-                let e = self.conv(e, ty);
+                let e = self.conv(e, self.prog.unqual(ty));
                 if braces {
                     self.eat(",");
                     self.expect("}")?;
@@ -1040,7 +1139,10 @@ impl<'a> Parser<'a> {
                     let ty = self.initializer(d.ty, 0, &mut items, true)?;
                     self.locals[var as usize].ty = ty;
                     let aggregate = matches!(self.prog.ty(ty), Type::Array(..) | Type::Record(_));
-                    let whole = items.len() == 1 && items[0].0 == 0 && items[0].1.ty == ty;
+                    let whole = items.len() == 1
+                        && items[0].0 == 0
+                        && items[0].1.ty == self.prog.unqual(ty)
+                        && !matches!(items[0].1.kind, EK::Bits(..));
                     out.push(Stmt {
                         kind: SK::Init {
                             var,
@@ -1167,11 +1269,12 @@ impl<'a> Parser<'a> {
                 "case" => {
                     self.pos += 1;
                     let v = self.const_expr()?;
-                    if self.is("...") {
-                        return err(self.loc(), "case ranges are not supported");
-                    }
+                    let hi = if self.eat("...") { self.const_expr()? } else { v };
                     self.expect(":")?;
-                    let mut items = vec![Stmt { kind: SK::Case(v), loc }];
+                    let mut items = vec![Stmt {
+                        kind: SK::Case(v, hi),
+                        loc,
+                    }];
                     if !self.is("}") {
                         self.block_item(&mut items)?;
                     }
@@ -1270,7 +1373,14 @@ impl<'a> Parser<'a> {
     fn is_lvalue(e: &Expr) -> bool {
         matches!(
             e.kind,
-            EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Func(_) | EK::Deref(_) | EK::Member(..)
+            EK::Str(_)
+                | EK::Local(_)
+                | EK::Global(_)
+                | EK::Func(_)
+                | EK::Deref(_)
+                | EK::Member(..)
+                | EK::BitField(..)
+                | EK::Compound { .. }
         )
     }
 
@@ -1298,12 +1408,23 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
-                let ty = e.ty;
-                Expr {
+                let ty = self.prog.unqual(e.ty);
+                // A bit-field narrower than int promotes to int.
+                let narrow = matches!(e.kind, EK::BitField(_, _, _, w) if w < 32)
+                    && matches!(self.prog.ty(ty), Type::Int { size: 4, .. });
+                let v = Expr {
                     kind: EK::Load(Box::new(e)),
                     ty,
                     loc,
+                };
+                if narrow && ty != INT {
+                    return Expr {
+                        kind: EK::Cast(Box::new(v)),
+                        ty: INT,
+                        loc,
+                    };
                 }
+                v
             }
         }
     }
@@ -1366,7 +1487,7 @@ impl<'a> Parser<'a> {
         if p == "=" {
             self.pos += 1;
             let rhs = self.assign()?;
-            let ty = lhs.ty;
+            let ty = self.prog.unqual(lhs.ty);
             if matches!(self.prog.ty(ty), Type::Array(..)) || !Self::is_lvalue(&lhs) {
                 return err(loc, "assignment to non-lvalue");
             }
@@ -1392,7 +1513,7 @@ impl<'a> Parser<'a> {
         };
         self.pos += 1;
         let rhs = self.assign()?;
-        let ty = lhs.ty;
+        let ty = self.prog.unqual(lhs.ty);
         if !Self::is_lvalue(&lhs) {
             return err(loc, "assignment to non-lvalue");
         }
@@ -1585,8 +1706,27 @@ impl<'a> Parser<'a> {
             let ty = self.type_name()?;
             self.expect(")")?;
             if self.is("{") {
-                return err(loc, "compound literals are not supported yet");
+                if self.scopes.len() < 2 {
+                    return err(loc, "compound literals outside functions are not supported yet");
+                }
+                let var = self.locals.len() as u32;
+                self.locals.push(Local { name: "".into(), ty });
+                let mut items = Vec::new();
+                let ty = self.initializer(ty, 0, &mut items, true)?;
+                self.locals[var as usize].ty = ty;
+                let aggregate = matches!(self.prog.ty(ty), Type::Array(..) | Type::Record(_));
+                let e = Expr {
+                    kind: EK::Compound {
+                        var,
+                        zero: aggregate,
+                        items,
+                    },
+                    ty,
+                    loc,
+                };
+                return self.postfix_ops(e);
             }
+            let ty = self.prog.unqual(ty);
             let e = self.cast()?;
             let e = self.rval(e);
             if e.ty == ty {
@@ -1643,8 +1783,8 @@ impl<'a> Parser<'a> {
                 "&" => {
                     self.pos += 1;
                     let e = self.cast()?;
-                    if !Self::is_lvalue(&e) {
-                        return err(loc, "cannot take the address of an rvalue");
+                    if !Self::is_lvalue(&e) || matches!(e.kind, EK::BitField(..)) {
+                        return err(loc, "cannot take the address of an rvalue or bit-field");
                     }
                     let ty = self.prog.ptr_to(e.ty);
                     return Ok(Expr {
@@ -1702,7 +1842,7 @@ impl<'a> Parser<'a> {
         if !Self::is_lvalue(&lv) {
             return err(loc, "increment of non-lvalue");
         }
-        let ty = lv.ty;
+        let ty = self.prog.unqual(lv.ty);
         let prev = Expr {
             kind: EK::Prev,
             ty,
@@ -1719,7 +1859,11 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self) -> Res<Expr> {
-        let mut e = self.primary()?;
+        let e = self.primary()?;
+        self.postfix_ops(e)
+    }
+
+    fn postfix_ops(&mut self, mut e: Expr) -> Res<Expr> {
         let bx = Box::new;
         loop {
             let loc = self.loc();
@@ -1778,9 +1922,8 @@ impl<'a> Parser<'a> {
                         loc,
                     }
                 } else {
-                    if !Self::is_lvalue(&e) {
-                        return err(loc, "member access on a struct rvalue is not supported yet");
-                    }
+                    // A structure rvalue (the result of a call, say) is designated by its address
+                    // just like an lvalue.
                     e
                 };
                 let Type::Record(r) = *self.prog.ty(base.ty) else {
@@ -1794,9 +1937,17 @@ impl<'a> Parser<'a> {
                 else {
                     return err(loc, format!("no member named {name}"));
                 };
+                let fty = if self.prog.is_volatile(base.ty) {
+                    self.prog.volatile_of(f.ty)
+                } else {
+                    f.ty
+                };
                 e = Expr {
-                    kind: EK::Member(bx(base), f.offset),
-                    ty: f.ty,
+                    kind: match f.bits {
+                        Some((bit, w)) => EK::BitField(bx(base), f.offset, bit, w),
+                        None => EK::Member(bx(base), f.offset),
+                    },
+                    ty: fty,
                     loc,
                 };
             } else if self.is("++") || self.is("--") {

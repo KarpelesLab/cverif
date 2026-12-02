@@ -259,7 +259,7 @@ fn raw_binary_and_linked_elf() {
 
 #[test]
 fn cfeatures() {
-    expect_equivalent("cfeatures.c", &[]);
+    expect_equivalent("cfeatures.c", &["vol_putc"]);
 }
 
 /// Mutants of `file`: `(n, function)` — building with `-DMUTANT=n` must make exactly `function`
@@ -310,7 +310,23 @@ fn unmodified_cfeature_mutant_source_is_proved() {
 fn cfeature_mutants_are_rejected() {
     expect_mutants(
         "mutants_c.c",
-        &[(1, "mc_fp_table"), (2, "mc_fp_target"), (3, "mc_fp_args")],
-        &[1],
+        &[
+            (1, "mc_fp_table"),
+            (2, "mc_fp_target"),
+            (3, "mc_fp_args"),
+            (4, "mc_sv_ret"),
+            (5, "mc_sv_stack"),
+            (6, "mc_sv_big"),
+            (7, "mc_bf_set"),
+            (8, "mc_bf_signed"),
+            (9, "mc_range"),
+            (10, "mc_vol_twice"),
+            (11, "mc_vol_dup"),
+            (12, "mc_vol_order"),
+            (13, "mc_vol_value"),
+            (14, "mc_bf_global"),
+            (15, "mc_vol_extra"),
+        ],
+        &[1, 14],
     );
 }
