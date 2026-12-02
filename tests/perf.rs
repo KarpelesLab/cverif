@@ -1,0 +1,325 @@
+//! Scheduling, limits and solver-strategy tests: parallel verification is deterministic,
+//! work budgets give machine-independent results, and the shortcuts taken before calling
+//! the SAT solver never change an answer.
+
+use cverif::bv::{Prover, Verdict};
+use cverif::image::Image;
+use cverif::term::Terms;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const GCC: &str = "arm-none-eabi-gcc";
+
+fn have_gcc() -> bool {
+    Command::new(GCC)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+fn compile(test: &str, file: &str, level: &str) -> Image {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("perf");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!("{test}-{file}{level}.o"));
+    let out = Command::new(GCC)
+        .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
+        .arg(corpus(file))
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run gcc");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF")
+}
+
+fn run(file: &str, image: &Image, opts: &Options) -> Report {
+    let prog = cverif::c::parse_files(&[corpus(file)], &Default::default()).expect("parse C");
+    verify(&prog, image, opts)
+}
+
+/// Everything in a report that must not depend on scheduling or machine speed.
+fn fingerprint(r: &Report) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .funcs
+        .iter()
+        .map(|f| {
+            format!(
+                "{} {} {} paths={} undef={} sat={} conflicts={} work={}",
+                f.name,
+                f.status.label(),
+                f.status.detail(),
+                f.paths,
+                f.undefined_paths,
+                f.sat_calls,
+                f.conflicts,
+                f.work
+            )
+        })
+        .collect();
+    v.push(format!("src {:?} bin {:?} ranges {:?}", r.src, r.bin, r.bin_ranges));
+    v
+}
+
+fn budgeted(jobs: usize) -> Options {
+    Options {
+        jobs,
+        work_limit: 20_000,
+        time_limit: Duration::from_secs(600),
+        ..Default::default()
+    }
+}
+
+/// The same input gives the same report — statuses, path counts, solver effort, coverage —
+/// whether functions are verified one at a time or on many threads, and run after run.
+#[test]
+fn parallel_runs_are_deterministic() {
+    if !have_gcc() {
+        return;
+    }
+    for (file, level) in [("control.c", "-O2"), ("memory.c", "-O1"), ("extcalls.c", "-Os")] {
+        let image = compile("par", file, level);
+        let serial = fingerprint(&run(file, &image, &budgeted(1)));
+        for jobs in [0, 3, 16] {
+            assert_eq!(
+                serial,
+                fingerprint(&run(file, &image, &budgeted(jobs))),
+                "{file} {level} jobs={jobs}"
+            );
+        }
+    }
+}
+
+/// A function that cannot be finished stops at the work limit, not at the clock, and
+/// reports how far it got.
+#[test]
+fn work_limit_bounds_open_ended_loops() {
+    if !have_gcc() {
+        return;
+    }
+    let image = compile("work", "control.c", "-O2");
+    let t = Instant::now();
+    let r = run("control.c", &image, &budgeted(0));
+    let gcd = r.funcs.iter().find(|f| f.name == "gcd").unwrap();
+    assert!(
+        matches!(&gcd.status, Status::Bounded(why) if why.starts_with("work limit")),
+        "{:?}",
+        gcd.status
+    );
+    assert!(gcd.paths >= 2, "{} paths", gcd.paths);
+    // Overshoot is at most one solver call's worth.
+    assert!(gcd.work < 4 * 20_000, "work {}", gcd.work);
+    for f in &r.funcs {
+        assert!(
+            f.name == "gcd" || f.name == "sum_n" || f.status == Status::Proved,
+            "{} {:?}",
+            f.name,
+            f.status
+        );
+    }
+    assert!(t.elapsed() < Duration::from_secs(120));
+}
+
+/// With the global deadline already passed nothing is attempted, and nothing is claimed.
+#[test]
+fn global_deadline_stops_everything() {
+    if !have_gcc() {
+        return;
+    }
+    let image = compile("deadline", "arith.c", "-O2");
+    let opts = Options {
+        deadline: Some(Instant::now()),
+        ..Default::default()
+    };
+    let r = run("arith.c", &image, &opts);
+    assert!(!r.funcs.is_empty());
+    for f in &r.funcs {
+        assert!(
+            matches!(&f.status, Status::Bounded(why) if why.starts_with("time limit")),
+            "{} {:?}",
+            f.name,
+            f.status
+        );
+        assert_eq!(f.paths, 0);
+    }
+    assert_eq!(r.src.0, 0);
+    assert_eq!(r.bin.0, 0);
+}
+
+/// A tiny term cap turns a would-be memory blow-up into a bounded result.
+#[test]
+fn term_cap_is_a_bound_not_a_failure() {
+    if !have_gcc() {
+        return;
+    }
+    let image = compile("cap", "control.c", "-O0");
+    let opts = Options {
+        max_terms: 300,
+        ..budgeted(0)
+    };
+    let r = run("control.c", &image, &opts);
+    assert!(
+        r.funcs
+            .iter()
+            .any(|f| matches!(&f.status, Status::Bounded(why) if why.starts_with("term limit")))
+    );
+    assert!(!r.has_mismatch());
+    assert!(
+        r.funcs
+            .iter()
+            .all(|f| matches!(f.status, Status::Proved | Status::Bounded(_)))
+    );
+}
+
+/// The solver's self-checking mode (models checked against every clause, UNSAT answers
+/// confirmed by an independent run) agrees with the normal mode on real proofs.
+#[test]
+fn checked_solver_agrees() {
+    if !have_gcc() {
+        return;
+    }
+    for (file, level) in [("arith.c", "-O2"), ("mutants.c", "-O1"), ("memory.c", "-Os")] {
+        let image = compile("checked", file, level);
+        let plain = run(file, &image, &budgeted(0));
+        let checked = run(
+            file,
+            &image,
+            &Options {
+                check_solver: true,
+                ..budgeted(0)
+            },
+        );
+        let status = |r: &Report| {
+            r.funcs
+                .iter()
+                .map(|f| (f.name.clone(), f.status.clone(), f.paths))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(status(&plain), status(&checked), "{file} {level}");
+    }
+}
+
+/// Candidate counterexamples must respect read-only memory: a load from ROM cannot be
+/// "refuted" with a byte the image does not contain, and what is reported is a real model.
+#[test]
+fn candidates_respect_read_only_memory() {
+    let rom: Vec<u8> = (0..64u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mut tm = Terms::new();
+    let mut p = Prover::new();
+    p.rom = vec![(0x1000, rom.clone())];
+    let i = tm.sym("i", 32);
+    let k64 = tm.konst(32, 64);
+    let in_range = tm.ult(i, k64);
+    let addr = tm.add_const(i, 0x1000);
+    let byte = tm.load(0, addr, 1);
+    // Every byte of this table is odd or even as constructed: (7i + 3) & 1 == !(i & 1).
+    let low = tm.extract(byte, 0, 1);
+    let ilow = tm.extract(i, 0, 1);
+    let goal = tm.ne(low, ilow);
+    assert!(matches!(p.prove(&mut tm, &[in_range], goal), Verdict::Proved));
+    // No byte of the table is zero ... except none: 7i + 3 == 0 mod 256 has i = 109 > 63.
+    let zero = tm.konst(8, 0);
+    let nonzero = tm.ne(byte, zero);
+    assert!(matches!(p.prove(&mut tm, &[in_range], nonzero), Verdict::Proved));
+    // A false claim is refuted with a model that reads the real table.
+    let k = tm.konst(8, 3);
+    let not3 = tm.ne(byte, k);
+    match p.prove(&mut tm, &[in_range], not3) {
+        Verdict::Refuted(env) => {
+            let iv = tm.eval(i, &env, &mut Default::default());
+            assert!(iv < 64);
+            assert_eq!(rom[iv as usize], 3);
+            assert_eq!(tm.eval(byte, &env, &mut Default::default()), 3);
+        }
+        v => panic!("expected a counterexample, got {v:?}"),
+    }
+    // Outside the table memory is unconstrained.
+    match p.prove(&mut tm, &[], nonzero) {
+        Verdict::Refuted(env) => {
+            assert_eq!(tm.eval(byte, &env, &mut Default::default()), 0);
+            let iv = tm.eval(i, &env, &mut Default::default());
+            assert!(iv >= 64, "a zero byte was placed inside the table at {iv}");
+        }
+        v => panic!("expected a counterexample, got {v:?}"),
+    }
+}
+
+/// Answers do not depend on whether a query was settled by a candidate or by the solver:
+/// random small queries are decided both ways and compared with exhaustive enumeration.
+#[test]
+fn candidate_shortcut_matches_exhaustive_truth() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..300 {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let w = 4u8;
+        let x = tm.sym("x", w);
+        let y = tm.sym("y", w);
+        let mut pool = vec![x, y];
+        for _ in 0..6 {
+            let a = pool[(rnd() % pool.len() as u64) as usize];
+            let b = pool[(rnd() % pool.len() as u64) as usize];
+            let t = match rnd() % 7 {
+                0 => tm.add(a, b),
+                1 => tm.mul(a, b),
+                2 => tm.udiv(a, b),
+                3 => tm.xor(a, b),
+                4 => tm.and(a, b),
+                5 => {
+                    let k = tm.konst(w, rnd() % 16);
+                    tm.sub(a, k)
+                }
+                _ => tm.or(a, b),
+            };
+            pool.push(t);
+        }
+        let a = pool[pool.len() - 1];
+        let b = pool[pool.len() - 2];
+        let c = pool[pool.len() - 3];
+        let assume = tm.ult(c, a);
+        let goal = tm.ule(b, a);
+        // Several queries on one prover, so that candidates from one feed the next.
+        for (assumptions, goal) in [
+            (vec![], goal),
+            (vec![assume], goal),
+            (vec![goal], assume),
+            (vec![], assume),
+        ] {
+            let mut truth = true;
+            for xv in 0..16u64 {
+                for yv in 0..16u64 {
+                    let mut env = cverif::term::Env::default();
+                    env.syms.insert(0, xv);
+                    env.syms.insert(1, yv);
+                    let mut memo = Default::default();
+                    if assumptions.iter().all(|&a| tm.eval(a, &env, &mut memo) == 1)
+                        && tm.eval(goal, &env, &mut memo) == 0
+                    {
+                        truth = false;
+                    }
+                }
+            }
+            match p.prove(&mut tm, &assumptions, goal) {
+                Verdict::Proved => assert!(truth, "proved a refutable goal: {}", tm.show(goal)),
+                Verdict::Refuted(env) => {
+                    assert!(!truth, "refuted a valid goal: {}", tm.show(goal));
+                    let mut memo = Default::default();
+                    assert!(assumptions.iter().all(|&a| tm.eval(a, &env, &mut memo) == 1));
+                    assert_eq!(tm.eval(goal, &env, &mut memo), 0);
+                }
+                Verdict::Unknown => panic!("gave up on a 4-bit query"),
+            }
+        }
+    }
+}
