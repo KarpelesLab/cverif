@@ -593,6 +593,19 @@ impl<'a> CEnv<'a> {
             });
         }
         let mut global_addr = global_addr;
+        // An object whose symbol is smaller than the source's object is stored in a
+        // representation of the compiler's own (LLVM shrinks a static that only ever holds its
+        // initial value and one other constant to a flag): its bytes cannot be compared.
+        for (i, g) in prog.globals.iter().enumerate() {
+            if let (Some(a), Some(size)) = (global_addr[i], prog.size_of(g.ty))
+                && image
+                    .symbols
+                    .iter()
+                    .any(|s| s.addr == a && s.kind == SymKind::Object && s.size > 0 && s.size < size)
+            {
+                global_addr[i] = None;
+            }
+        }
         let touched = touched_globals(prog);
         let frozen_ids: Vec<usize> = (0..prog.globals.len())
             .filter(|&i| {
