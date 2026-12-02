@@ -54,6 +54,58 @@ pub struct Prover {
     pub budget: u64,
     pub queries: u64,
     pub sat_calls: u64,
+    /// Candidate counterexamples: earlier models and a few fixed assignments.  A query that
+    /// one of them refutes needs no solver call.
+    cands: Vec<Candidate>,
+    /// Queries answered by a candidate.
+    pub cand_hits: u64,
+    probe_round: u32,
+    probe_tries: u64,
+    probe_hits: u64,
+    /// A throw-away prover for one query (never delegates further).
+    scratch: bool,
+    /// Skip the candidate shortcut (`CVERIF_NO_CANDIDATES`; for measurements).
+    no_candidates: bool,
+    checked: bool,
+    /// Limit on all propagations, scratch solvers included.
+    prop_limit: u64,
+    /// Queries decided in a scratch solver, and the effort spent there.
+    pub scratch_queries: u64,
+    extra_conflicts: u64,
+    extra_props: u64,
+}
+
+/// An assignment to try against new queries, with the values it gives to terms seen so far.
+struct Candidate {
+    env: Env,
+    memo: HashMap<T, u64>,
+    /// Fixed assignments invent values for symbols on demand; models default to zero.
+    seed: Option<u32>,
+}
+
+/// Number of fixed candidate assignments.
+const SEEDS: u32 = 8;
+/// Models kept as candidates.
+const MAX_MODELS: usize = 12;
+
+/// The value fixed assignment `seed` gives to symbol `id` of width `w`.
+fn seed_value(seed: u32, id: u32, w: u8) -> u64 {
+    let mut x = (seed as u64) << 32 | id as u64;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let v = match seed % 8 {
+        0 if seed == 0 => 0,
+        0 => x & 0x3,
+        1 => x & 0xf,
+        2 => x & 0xff,
+        3 => x,
+        4 => (x & 0x7).wrapping_neg(),
+        5 => 1u64 << (x % w.max(1) as u64),
+        6 => x & 0xffff,
+        _ => x.rotate_left(17),
+    };
+    v & crate::term::mask(w)
 }
 
 impl Default for Prover {
@@ -63,8 +115,22 @@ impl Default for Prover {
 }
 
 impl Prover {
+    /// A new prover.  With `CVERIF_CHECK_SAT` set in the environment its solver
+    /// double-checks every answer (see `Solver::enable_checking`).
     pub fn new() -> Prover {
+        Self::build(std::env::var_os("CVERIF_CHECK_SAT").is_some())
+    }
+
+    /// A prover whose solver double-checks every answer.
+    pub fn new_checked() -> Prover {
+        Self::build(true)
+    }
+
+    fn build(checked: bool) -> Prover {
         let mut sat = Solver::new();
+        if checked {
+            sat.enable_checking();
+        }
         let v = sat.new_var();
         let tt = Lit::new(v, false);
         sat.add_clause(&[tt]);
@@ -83,6 +149,24 @@ impl Prover {
             rom: Vec::new(),
             budget: 100_000,
             queries: 0,
+            cands: (0..SEEDS)
+                .map(|k| Candidate {
+                    env: Env::default(),
+                    memo: HashMap::new(),
+                    seed: Some(k),
+                })
+                .collect(),
+            cand_hits: 0,
+            probe_round: 0,
+            probe_tries: 0,
+            probe_hits: 0,
+            scratch: false,
+            no_candidates: std::env::var_os("CVERIF_NO_CANDIDATES").is_some(),
+            checked,
+            prop_limit: u64::MAX,
+            scratch_queries: 0,
+            extra_conflicts: 0,
+            extra_props: 0,
             sat_calls: 0,
         }
     }
@@ -881,12 +965,60 @@ impl Prover {
         if let Some(v) = self.cache.get(&(key.clone(), goal)) {
             return v.clone();
         }
+        let mut cone = 0usize;
+        if !self.scratch
+            && !self.no_candidates
+            && let Some(env) = self.try_candidates(tm, &key, goal, &mut cone)
+        {
+            self.cand_hits += 1;
+            let v = Verdict::Refuted(Box::new(env));
+            self.cache.insert((key, goal), v.clone());
+            return v;
+        }
+        // The solver holds the circuits of every term blasted so far, and a query pays for
+        // propagating through all of them.  When this query's cone is a small part of that,
+        // decide it in a scratch solver holding the cone alone.
+        let vars = self.sat.num_vars() as usize;
+        if !self.scratch && vars > 20_000 && cone.saturating_mul(3) < vars {
+            let mut sub = Prover::build(self.checked);
+            sub.scratch = true;
+            sub.rom = std::mem::take(&mut self.rom);
+            sub.budget = self.budget;
+            let spent = self.counters().3;
+            sub.sat.prop_limit = self.prop_limit.saturating_sub(spent);
+            sub.sat.deadline = self.sat.deadline;
+            let v = sub.prove(tm, &key, goal);
+            self.rom = std::mem::take(&mut sub.rom);
+            let (c, _, p) = sub.sat.stats();
+            self.extra_conflicts += c;
+            self.extra_props += p;
+            self.sat_calls += sub.sat_calls;
+            self.scratch_queries += 1;
+            if let Verdict::Refuted(env) = &v {
+                self.remember((**env).clone());
+            }
+            self.cache.insert((key, goal), v.clone());
+            return v;
+        }
         let mut lits = Vec::with_capacity(key.len() + 1);
         for &a in &key {
             lits.push(self.blast(tm, a)[0]);
         }
         let g = self.blast(tm, goal)[0];
         lits.push(!g);
+        let trace = std::env::var_os("CVERIF_TRACE").is_some();
+        if std::env::var_os("CVERIF_TRACE_ASSUME").is_some() {
+            for &a in &key {
+                let t = tm.show(a);
+                eprintln!("   assume[{}] {}", t.len(), t.chars().take(160).collect::<String>());
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let c0 = self.sat.stats();
+        if !self.scratch {
+            // The main solver's share of the budget is what the scratch solvers left.
+            self.sat.prop_limit = self.prop_limit.saturating_sub(self.extra_props);
+        }
         let mut rounds = 0;
         let mut fp_rounds = 0;
         let v = loop {
@@ -900,7 +1032,9 @@ impl Prover {
                     let rom = self.refine_rom();
                     let fp = self.refine_fp();
                     if rom + fp == 0 {
-                        break Verdict::Refuted(Box::new(self.model(tm)));
+                        let env = self.model(tm);
+                        self.remember(env.clone());
+                        break Verdict::Refuted(Box::new(env));
                     }
                     if fp > 0
                         && let Some(env) = self.fp_search(tm, &key, goal)
@@ -915,8 +1049,214 @@ impl Prover {
                 }
             }
         };
+        if trace {
+            let c1 = self.sat.stats();
+            eprintln!(
+                "sat {:>7} us  {}  conflicts {:>6}  props {:>9}  vars {} clauses {}  assumptions {}  goal {}",
+                t0.elapsed().as_micros(),
+                match &v {
+                    Verdict::Proved => "proved ",
+                    Verdict::Refuted(_) => "refuted",
+                    Verdict::Unknown => "unknown",
+                },
+                c1.0 - c0.0,
+                c1.2 - c0.2,
+                self.sat.num_vars(),
+                self.sat.num_clauses(),
+                key.len(),
+                {
+                    let g = tm.show(goal);
+                    g.chars().take(100).collect::<String>()
+                }
+            );
+        }
         self.cache.insert((key, goal), v.clone());
         v
+    }
+
+    /// Keep a model as a candidate for later queries.
+    /// Probing pays when queries are refutable.  Once it has mostly failed (the queries are
+    /// valid and only the solver can show that), do it for one query in eight.
+    fn probe_now(&self) -> bool {
+        self.probe_tries < 16 || self.probe_hits * 8 >= self.probe_tries || self.queries.is_multiple_of(8)
+    }
+
+    fn remember(&mut self, env: Env) {
+        self.remember_with(env, HashMap::new());
+    }
+
+    fn remember_with(&mut self, env: Env, memo: HashMap<T, u64>) {
+        let models = self.cands.iter().filter(|c| c.seed.is_none()).count();
+        if models >= MAX_MODELS {
+            // Drop the least recently useful model (they are kept most-recent-first).
+            let last = self.cands.iter().rposition(|c| c.seed.is_none()).expect("a model");
+            self.cands.remove(last);
+        }
+        self.cands.insert(0, Candidate { env, memo, seed: None });
+    }
+
+    /// Look for a candidate assignment under which every assumption holds and `goal` does
+    /// not.  Such an assignment is a genuine counterexample: terms are evaluated with their
+    /// exact semantics, memory is a function of (snapshot, address) by construction, and
+    /// bytes read from read-only memory are forced to the image's contents.
+    fn try_candidates(&mut self, tm: &Terms, assumptions: &[T], goal: T, cone: &mut usize) -> Option<Env> {
+        // Symbols and loads in the cone of the query.
+        let mut seen: std::collections::HashSet<T> = std::collections::HashSet::new();
+        let mut stack: Vec<T> = assumptions.to_vec();
+        stack.push(goal);
+        let mut syms: Vec<(u32, u8)> = Vec::new();
+        let mut loads: Vec<(T, u32, T)> = Vec::new();
+        let mut size = 0usize;
+        let mut hard = 0usize;
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            let w = tm.width(t) as usize;
+            match tm.node(t) {
+                Node::Sym(id) => syms.push((*id, tm.width(t))),
+                Node::Load(m, a) => loads.push((t, *m, *a)),
+                _ => {}
+            }
+            // Rough number of solver variables this term's circuit takes.
+            if matches!(tm.node(t), Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..)) {
+                hard += 1;
+            }
+            size += match tm.node(t) {
+                Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..) => 2 * w * w,
+                Node::Shl(..) | Node::LShr(..) | Node::AShr(..) => 6 * w,
+                Node::Sum(ts, _) => 2 * w * ts.len(),
+                Node::Load(..) => 16 * w,
+                _ => w,
+            };
+            stack.extend(Self::children_of(tm.node(t)));
+            if seen.len() > 200_000 {
+                *cone = usize::MAX;
+                return None;
+            }
+        }
+        *cone = size;
+        let rom = std::mem::take(&mut self.rom);
+        let rom_byte = |addr: u64| -> Option<u8> {
+            let addr = u32::try_from(addr).ok()?;
+            rom.iter()
+                .find_map(|(base, d)| d.get(addr.checked_sub(*base)? as usize).copied())
+        };
+        let mut found = None;
+        'cands: for (ci, c) in self.cands.iter_mut().enumerate() {
+            if let Some(seed) = c.seed {
+                for &(id, w) in &syms {
+                    c.env.syms.entry(id).or_insert_with(|| seed_value(seed, id, w));
+                }
+            }
+            // Make the bytes these loads read agree with read-only memory.  Changing a byte
+            // can move the address of another load, so repeat until nothing changes.
+            if !rom.is_empty() && !loads.is_empty() {
+                let mut stable = false;
+                for _ in 0..4 {
+                    let mut changed = false;
+                    for &(t, m, a) in &loads {
+                        if m >= crate::sym::UNINIT_EPOCH {
+                            continue;
+                        }
+                        let base = tm.eval(a, &c.env, &mut c.memo);
+                        let amask = crate::term::mask(tm.width(a));
+                        for i in 0..(tm.width(t) / 8) as u64 {
+                            let addr = base.wrapping_add(i) & amask;
+                            if let Some(actual) = rom_byte(addr)
+                                && c.env.mem.get(&(m, addr)).copied().unwrap_or(0) != actual
+                            {
+                                c.env.mem.insert((m, addr), actual);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        stable = true;
+                        break;
+                    }
+                    c.memo.clear();
+                }
+                if !stable {
+                    c.memo.clear();
+                    continue 'cands;
+                }
+            }
+            for &a in assumptions {
+                if tm.eval(a, &c.env, &mut c.memo) & 1 == 0 {
+                    continue 'cands;
+                }
+            }
+            if tm.eval(goal, &c.env, &mut c.memo) & 1 == 0 {
+                found = Some((ci, c.env.clone()));
+                break;
+            }
+        }
+        // Nothing known fits: probe a few more pseudo-random assignments, sized by the cone.
+        if found.is_none() && !syms.is_empty() && hard > 0 && self.probe_now() {
+            // Multiplications and divisions are where the solver struggles to find models and
+            // where evaluating is cheapest by comparison; elsewhere the solver is as quick.
+            let probes = (200_000 / seen.len().max(1)).min(256) as u32;
+            self.probe_tries += 1;
+            self.probe_round = self.probe_round.wrapping_add(1);
+            'probes: for k in 0..probes {
+                let seed = SEEDS + self.probe_round.wrapping_mul(64).wrapping_add(k);
+                let mut env = Env::default();
+                for &(id, w) in &syms {
+                    env.syms.insert(id, seed_value(seed, id, w));
+                }
+                let mut memo = HashMap::new();
+                if !rom.is_empty() && !loads.is_empty() {
+                    let mut stable = false;
+                    for _ in 0..4 {
+                        let mut changed = false;
+                        for &(t, m, a) in &loads {
+                            if m >= crate::sym::UNINIT_EPOCH {
+                                continue;
+                            }
+                            let base = tm.eval(a, &env, &mut memo);
+                            let amask = crate::term::mask(tm.width(a));
+                            for i in 0..(tm.width(t) / 8) as u64 {
+                                let addr = base.wrapping_add(i) & amask;
+                                if let Some(actual) = rom_byte(addr)
+                                    && env.mem.get(&(m, addr)).copied().unwrap_or(0) != actual
+                                {
+                                    env.mem.insert((m, addr), actual);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if !changed {
+                            stable = true;
+                            break;
+                        }
+                        memo.clear();
+                    }
+                    if !stable {
+                        continue 'probes;
+                    }
+                }
+                for &a in assumptions {
+                    if tm.eval(a, &env, &mut memo) & 1 == 0 {
+                        continue 'probes;
+                    }
+                }
+                if tm.eval(goal, &env, &mut memo) & 1 == 0 {
+                    self.rom = rom;
+                    // Keep it: later queries on this path are likely to accept it too.  The
+                    // symbols it does not mention read as zero from now on, consistently.
+                    self.probe_hits += 1;
+                    self.remember_with(env.clone(), memo);
+                    return Some(env);
+                }
+            }
+        }
+        self.rom = rom;
+        let (ci, env) = found?;
+        // Most recently useful first.
+        let c = self.cands.remove(ci);
+        self.cands.insert(0, c);
+        Some(env)
     }
 
     /// Can all `conds` hold at once?  None if the solver gave up.
@@ -927,6 +1267,25 @@ impl Prover {
             Verdict::Refuted(_) => Some(true),
             Verdict::Unknown => None,
         }
+    }
+
+    /// Bound the solver's total effort: `prop_limit` propagations over all queries, and a
+    /// wall-clock safety net.  Queries that run into either come back `Unknown`.
+    pub fn set_limits(&mut self, prop_limit: u64, deadline: Option<std::time::Instant>) {
+        self.prop_limit = prop_limit;
+        self.sat.prop_limit = prop_limit;
+        self.sat.deadline = deadline;
+    }
+
+    /// (queries, SAT calls, conflicts, propagations) so far.
+    pub fn counters(&self) -> (u64, u64, u64, u64) {
+        let (c, _, p) = self.sat.stats();
+        (
+            self.queries,
+            self.sat_calls,
+            c + self.extra_conflicts,
+            p + self.extra_props,
+        )
     }
 
     pub fn stats(&self) -> String {

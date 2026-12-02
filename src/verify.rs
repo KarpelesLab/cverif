@@ -16,8 +16,21 @@ pub struct Options {
     pub limits: Limits,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
-    /// Wall-clock budget per function.
+    /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
+    /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
+    /// Worker threads (0 = one per available CPU).
+    pub jobs: usize,
+    /// Budget per function in deterministic work units: one per term built plus one per
+    /// thousand solver propagations.  Unlike `time_limit` it gives the same result on a
+    /// fast and on a slow machine; `time_limit` remains as a safety net.
+    pub work_limit: u64,
+    /// Cap on the number of terms per function (memory guard).
+    pub max_terms: usize,
+    /// Give up on everything still running or not yet started at this instant.
+    pub deadline: Option<Instant>,
+    /// Have the SAT solver double-check each of its answers (slow; for tests).
+    pub check_solver: bool,
 }
 
 impl Default for Options {
@@ -25,7 +38,12 @@ impl Default for Options {
         Options {
             limits: Limits::default(),
             only: Vec::new(),
-            time_limit: Duration::from_secs(60),
+            time_limit: Duration::from_secs(300),
+            jobs: 0,
+            work_limit: 500_000,
+            max_terms: 20_000_000,
+            deadline: None,
+            check_solver: false,
         }
     }
 }
@@ -74,6 +92,11 @@ pub struct FuncReport {
     /// Paths on which the source has undefined behaviour (nothing to prove).
     pub undefined_paths: usize,
     pub millis: u128,
+    /// Solver effort: SAT calls and conflicts.
+    pub sat_calls: u64,
+    pub conflicts: u64,
+    /// Deterministic work units spent (see `Options::work_limit`).
+    pub work: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1068,12 +1091,22 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             paths: 0,
             undefined_paths: 0,
             millis: 0,
+            sat_calls: 0,
+            conflicts: 0,
+            work: 0,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
     let mut ctx = Ctx::new(opts.limits);
-    ctx.deadline = Some(start + opts.time_limit);
+    if opts.check_solver {
+        ctx.prover = crate::bv::Prover::new_checked();
+    }
+    let mut deadline = start + opts.time_limit;
+    if let Some(d) = opts.deadline {
+        deadline = deadline.min(d);
+    }
+    ctx.set_budget(opts.work_limit, opts.max_terms, Some(deadline));
     ctx.prover.rom = image
         .segments
         .iter()
@@ -1226,7 +1259,16 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                     }
                 }
                 Err(Stop::Inconclusive(why)) => {
-                    inconclusive.get_or_insert(why);
+                    // A prover that gave up because the function's budget ran out is a
+                    // limit, not a hard obligation.
+                    match ctx.check_deadline() {
+                        Err(Stop::Truncated(limit)) => {
+                            bounded.get_or_insert(limit);
+                        }
+                        _ => {
+                            inconclusive.get_or_insert(why);
+                        }
+                    }
                 }
                 Err(Stop::Mismatch(why, _)) => {
                     // A difference found while an object or function the source uses could not be
@@ -1251,8 +1293,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                 }
             }
             best_paths = best_paths.max(out.report.paths);
-            if start.elapsed() > opts.time_limit {
-                bounded.get_or_insert_with(|| "time limit".into());
+            if let Err(Stop::Truncated(limit)) = ctx.check_deadline() {
+                bounded.get_or_insert(limit);
                 break 'rounds;
             }
             if explored >= opts.limits.max_paths {
@@ -1284,6 +1326,10 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         out.bytes.clear();
     }
     out.report.millis = start.elapsed().as_millis();
+    let (_, sat_calls, conflicts, props) = ctx.prover.counters();
+    out.report.sat_calls = sat_calls;
+    out.report.conflicts = conflicts;
+    out.report.work = props / 1000 + ctx.tm.len() as u64;
     out
 }
 
@@ -1327,9 +1373,9 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         return;
     }
     let trial = Options {
-        limits: opts.limits,
         only: Vec::new(),
         time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        ..opts.clone()
     };
     let mut fits: Vec<(u32, Vec<u32>)> = Vec::new();
     for (fid, cands) in &pending {
@@ -1360,6 +1406,83 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     }
 }
 
+/// Stack size of a verification thread.  Terms are built and walked recursively and a long
+/// path nests them deeply; the stack is only reserved address space until it is used.
+const WORKER_STACK: usize = 512 << 20;
+
+/// Process-wide limit on functions being verified at once, so that several `verify` calls
+/// running concurrently (as in the test suite) share the CPUs instead of each starting one
+/// thread per CPU.
+struct Permit;
+
+static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Permit {
+    fn acquire(cap: usize) -> Permit {
+        let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= cap {
+            n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Permit
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FREED.notify_one();
+    }
+}
+
+/// Run `work` on every item, on up to `jobs` threads (0 = one per CPU), and return the results
+/// in the order of the items.  Each call is independent: it builds its own term store and
+/// solver and only reads the shared program and image.
+fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = match jobs {
+        0 => cpus,
+        n => n,
+    }
+    .min(items.len().max(1));
+    let cap = jobs.max(cpus);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..jobs)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(s, || {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&item) = items.get(i) else { break };
+                            let permit = Permit::acquire(cap);
+                            let r = work(item);
+                            drop(permit);
+                            results.lock().unwrap()[i] = Some(r);
+                        }
+                    })
+                    .expect("spawn verification thread")
+            })
+            .collect();
+        for h in handles {
+            if let Err(e) = h.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every item was processed"))
+        .collect()
+}
+
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     let mut env = CEnv::new(prog, image);
     resolve_ambiguous(prog, image, &mut env, opts);
@@ -1367,14 +1490,15 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
-    for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_none() || env.func_addr[fid].is_none() {
-            continue;
-        }
-        if !opts.only.is_empty() && !opts.only.iter().any(|n| **n == *f.name) {
-            continue;
-        }
-        let o = verify_function(prog, image, &env, fid as u32, opts);
+    let todo: Vec<u32> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(fid, f)| f.body.is_some() && env.func_addr[*fid].is_some())
+        .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
+        .map(|(fid, _)| fid as u32)
+        .collect();
+    for o in run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts)) {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
