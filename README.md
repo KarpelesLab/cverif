@@ -929,8 +929,22 @@ obtained afterwards may point into it. On top of that the source side assumes
 what the C standard makes undefined otherwise: lvalues of incompatible types
 do not overlap (the character types excepted), an object modified while a
 `restrict` pointer to it is live is accessed only through that pointer, a
-dereferenced pointer is not null, and an object with internal linkage that the
-program never writes and whose address it never takes keeps its initial value.
+dereferenced pointer is not null, an access through a pointer lies entirely
+inside one object, a pointer of unknown origin (a parameter, a value read from
+memory or returned by an external function) does not point into an object with
+internal linkage whose address the program never takes, and an object with
+internal linkage that the program never writes and whose address it never takes
+keeps its initial value.
+
+A function with internal linkage that the program only ever calls directly may
+be specialised by the compiler to its callers: argument ranges propagated into
+it, its result left undefined when no caller uses it. Its code is verified
+through its callers, which follow calls into it; on its own, a difference is
+reported as `INCONCLUSIVE`, not as a mismatch. An object with internal linkage
+that a relocatable object does not contain at all (the compiler deleted it, for
+example a static that is only ever written) is kept by the source side alone:
+its stores are not compared, and a result that depends on its contents is
+`UNSUPPORTED`.
 
 The C side records the conditions under which the program has defined
 behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
@@ -1351,6 +1365,10 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - `<math.h>` functions other than `fabs`, `sqrt`, `fma`, `fmin`, `fmax`,
   `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` are ordinary
   external calls.
+- An object with internal linkage that the compiler removed after working out
+  its contents across functions (a static written only in dead code, or only
+  with the value it already holds) cannot be located in the binary: functions
+  whose results depend on it are `UNSUPPORTED`.
 - Whole firmware: link-time optimisation removes most of what identifies a
   function (file symbols, names, boundaries), so little beyond exported entry
   points is proved for LTO builds. Function-local statics of the same name in
@@ -1414,6 +1432,22 @@ gcc `-funroll-loops`), recursion and callers of functions with loops to be prove
 induction, and `tests/redteam.rs` that loops wrong only late, in one unrolled copy, in
 the remainder, or recursion wrong only below the first level are never `PROVED` (nor
 `EQUIVALENT` in `--compare` mode).
+
+`tests/randprog.rs` is random-program differential testing in the manner of
+Csmith and YARPGen: `tests/support/randprog.rs` generates C programs without
+undefined behaviour by construction (integer arithmetic of every width with
+implicit promotions, guarded division, masked shifts, bounded loops, `switch`
+and `goto`, structures, unions, bit-fields, arrays and pointers, static and
+external functions, peripheral registers), which are built with GCC and clang
+for Cortex-M0, M3 and M4 at `-O0 -O1 -O2 -O3 -Os -Oz`. No mismatch,
+unsupported construct or data difference is allowed; bounded and inconclusive
+results are counted. A fixed set of seeds runs with the other tests, and the
+reduced programs of the bugs it found are in `tests/corpus/randprog`. A longer
+campaign runs with
+`CVERIF_RANDPROG=<seeds> cargo test --release --test randprog campaign -- --nocapture`
+and saves each failing program, with a line-by-line reduction, to
+`target/tmp/randprog-fail` (the variables it reads are listed at the top of
+`tests/randprog.rs`).
 
 Tests skip themselves when the compiler they need is not installed. A cross
 compiler without C library headers (an `arm-none-eabi-gcc` without newlib)
