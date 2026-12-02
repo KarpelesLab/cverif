@@ -642,6 +642,25 @@ impl Ctx {
         let d = self.tm.sub(addr, e.addr);
         let sz = self.tm.konst(w, e.size as u64);
         let inside = self.tm.ult(d, sz);
+        if (2..=8).contains(&e.size) {
+            // Byte j of the entry when the offset d is j, for each j < size: tests of the
+            // offset against constants, the form the byte-wise reads of the source take,
+            // rather than a shift by a variable amount.
+            let (ev, esize) = (e.val, e.size as u64);
+            let byte = |tm: &mut crate::term::Terms, j: u64| tm.extract(ev, 8 * j as u8, 8);
+            let (mut acc, top) = if self.implied(inside) {
+                (byte(&mut self.tm, esize - 1), esize - 1)
+            } else {
+                (self.read_log(log, i, addr, 1, init), esize)
+            };
+            for j in (0..top).rev() {
+                let k = self.tm.konst(w, j);
+                let at = self.tm.eq(d, k);
+                let b = byte(&mut self.tm, j);
+                acc = self.tm.ite(at, b, acc);
+            }
+            return acc;
+        }
         let sel = if e.size == 1 {
             e.val
         } else {

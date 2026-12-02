@@ -597,6 +597,17 @@ impl Terms {
             if c == 0 {
                 return self.konst(w, 0);
             }
+            // A quotient divided again: floor(floor(x / d1) / c) == floor(x / (d1 * c)).
+            if let Some((x, d1, true)) = self.as_quotient(a, 0) {
+                let wx = self.width(x);
+                let d = d1 * c as u128;
+                if d > mask(wx) as u128 {
+                    return self.konst(w, 0);
+                }
+                let k = self.konst(wx, d as u64);
+                let q = self.udiv(x, k);
+                return self.resize(q, w, false);
+            }
             // Exact division: x - x mod c is a multiple of the odd c, and dividing a multiple
             // by c is multiplying by the inverse of c modulo 2^w.  Used where the remainder has
             // a cheap form of its own (see `urem`), which is how compilers divide double words;
@@ -651,6 +662,33 @@ impl Terms {
             }
         }
         self.intern(Node::UDiv(a, b), w)
+    }
+
+    /// `t` as the exact quotient `floor(x / d)` of a term `x` by a constant `d`, through
+    /// zero-extensions and the top bits of a value (`y[lo..]` is floor(y / 2^lo) when the bits
+    /// above it are zero).  The flag says whether a division node was found, as opposed to a
+    /// shift alone.
+    fn as_quotient(&self, t: T, depth: u32) -> Option<(T, u128, bool)> {
+        if depth > 6 {
+            return None;
+        }
+        match *self.node(t) {
+            Node::UDiv(x, dv) => {
+                let c = self.as_const(dv)?;
+                (c >= 1).then_some((x, c as u128, true))
+            }
+            Node::ZExt(y) => self.as_quotient(y, depth + 1),
+            Node::Extract(y, lo) => {
+                let (w, wy) = (self.width(t) as u32, self.width(y) as u32);
+                if lo as u32 + w != wy && (self.ubound(y, 0) as u128) >> (lo as u32 + w) != 0 {
+                    return None;
+                }
+                let (x, d, div) = self.as_quotient(y, depth + 1).unwrap_or((y, 1, false));
+                let d = d << lo;
+                (d <= u64::MAX as u128).then_some((x, d, div))
+            }
+            _ => None,
+        }
     }
 
     /// An upper bound on the unsigned value of a term.
@@ -2024,6 +2062,10 @@ impl Terms {
                 let k = self.konst(wx, rv);
                 return self.eq(x, k);
             }
+            // floor(x / d) == 0  <=>  x < d  (unsigned, d a non-zero constant).
+            Node::UDiv(x, dv) if rv == 0 && self.as_const(dv).is_some_and(|d| d > 0) => {
+                return self.ult(x, dv);
+            }
             Node::Ite(c, x, y) => {
                 if let (Some(x), Some(y)) = (self.as_const(x), self.as_const(y)) {
                     return match (x == rv, y == rv) {
@@ -2075,6 +2117,19 @@ impl Terms {
                 return self.tru();
             }
             let k = self.konst(wx, c);
+            return self.ult(x, k);
+        }
+        // floor(x / d) < c  <=>  x < c * d  (unsigned, d >= 1, c >= 2 here); always true when
+        // c * d exceeds every value of x.
+        if let (Node::UDiv(x, dv), Some(c)) = (self.node(a).clone(), self.as_const(b))
+            && let Some(d) = self.as_const(dv)
+            && d >= 1
+        {
+            let cd = c as u128 * d as u128;
+            if cd > mask(w) as u128 {
+                return self.tru();
+            }
+            let k = self.konst(w, cd as u64);
             return self.ult(x, k);
         }
         if let (Node::ZExt(x), Node::ZExt(y)) = (self.node(a).clone(), self.node(b).clone())
@@ -2149,6 +2204,14 @@ impl Terms {
         if let Node::Not(nc) = *self.node(c) {
             return self.ite(nc, b, a);
         }
+        // A branch that tests the condition again (or, in the then branch, the same term
+        // against another constant) knows the outcome.
+        let (a0, b0) = (a, b);
+        let a = self.ite_under(c, a, true);
+        let b = self.ite_under(c, b, false);
+        if (a, b) != (a0, b0) {
+            return self.ite(c, a, b);
+        }
         // Tests of one term against different constants exclude each other, so a chain of them
         // (a read after stores to several fields, compiled in some order) may be put in order
         // of the constants: c1 && c2 never both hold, hence
@@ -2172,6 +2235,27 @@ impl Terms {
             }
         }
         self.intern(Node::Ite(c, a, b), w)
+    }
+
+    /// `t` where `c` is known to be `holds`: if-then-else nodes at its top whose condition that
+    /// decides are replaced by the branch taken.  Under `c`, `c` is true; under `!c`, `c` is
+    /// false; under `L == k1`, `L == k2` is false for any other constant k2.
+    fn ite_under(&self, c: T, mut t: T, holds: bool) -> T {
+        while let Node::Ite(c2, x, y) = *self.node(t) {
+            t = if c2 == c {
+                if holds { x } else { y }
+            } else if holds
+                && let (Node::Eq(l1, k1), Node::Eq(l2, k2)) = (self.node(c), self.node(c2))
+                && l1 == l2
+                && let (Some(k1), Some(k2)) = (self.as_const(*k1), self.as_const(*k2))
+                && k1 != k2
+            {
+                y
+            } else {
+                break;
+            };
+        }
+        t
     }
 
     /// `t != 0` as a boolean.
