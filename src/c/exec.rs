@@ -2815,6 +2815,18 @@ impl<'a> CExec<'a> {
         // Built-ins with known semantics (a function the source defines is what its body says).
         match if opaque { "" } else { &*f.name } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
+            // Memory barriers: the `dmb ish` compilers emit for them, ordered with memory.
+            "__sync_synchronize" => {
+                self.fence(ctx);
+                return Ok(void);
+            }
+            "__atomic_thread_fence" if vals.len() == 1 => {
+                if ctx.tm.as_const(vals[0].0) != Some(0) {
+                    self.fence(ctx);
+                }
+                return Ok(void);
+            }
+            "__atomic_signal_fence" => return Ok(void),
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
                 return Err(Stop::Halt);

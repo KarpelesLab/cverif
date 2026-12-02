@@ -1991,7 +1991,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");
                 // (an `svc` event also names the registers its handler is given and returns)
-                let Some(ev) = cx.events.get(k).filter(|ev| ev.asm.is_some() && svc_regs(&ev.name).0 == full) else {
+                let Some(ev) = cx
+                    .events
+                    .get(k)
+                    .filter(|ev| ev.asm.is_some() && svc_regs(&ev.name).0 == full)
+                else {
                     return Err(Stop::Mismatch(
                         match cx.events.get(k) {
                             Some(ev) => format!("binary executes `{name}` where the source is {}", doing(ev)),
@@ -2055,7 +2059,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 // What the handler of an `svc` hands back, the same unknowns as in the source.
                 for (j, r) in svc_out.into_iter().enumerate() {
-                    m.regs[r as usize] = ctx.event_sym(&format!("asm{k}.out{j}"), 32);
+                    m.regs[r as usize] = ctx.event_sym(&format!("clob.asm{k}.out{j}"), 32);
                 }
                 k += 1;
             }
@@ -3289,6 +3293,10 @@ fn asm_lints(prog: &Program, env: &CEnv, roots: &[u32]) -> Vec<AsmLint> {
         }
         let f = &prog.funcs[fid as usize];
         let Some(body) = &f.body else { continue };
+        if prog.naked.contains(&f.name) {
+            // The assembly of a naked function is the function: nothing to write in C.
+            continue;
+        }
         let mut exprs = Vec::new();
         for b in &body.blocks {
             for op in &b.ops {

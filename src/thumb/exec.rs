@@ -124,6 +124,9 @@ pub struct Machine {
     pub trace: Option<Vec<StackAcc>>,
     /// Address of the code the pending `Exit::Call` calls; None through a pointer to unknown code.
     pub call_addr: Option<u32>,
+    /// The machine runs the text of an `asm` statement for the source side: an access to a
+    /// peripheral register there has no meaning (rather than being a difference).
+    pub asm_text: bool,
 }
 
 /// One access to the stack frame.
@@ -225,6 +228,7 @@ impl Machine {
             ctx.named_sym("fpflag.v", 1),
         );
         Machine {
+            asm_text: false,
             regs,
             fregs,
             fpflags,
@@ -1036,6 +1040,12 @@ impl Machine {
                     .any(|&(pa, ps)| a >= pa && end <= pa.wrapping_add(ps - 1))
             {
                 let what = if write { "writes" } else { "reads" };
+                if self.asm_text {
+                    self.vol_err.get_or_insert(Stop::Unsupported(format!(
+                        "inline asm {what} the peripheral register at {a:#x}"
+                    )));
+                    return Some(false);
+                }
                 self.vol_err.get_or_insert(Stop::Mismatch(
                     format!(
                         "binary {what} {size} byte(s) of the peripheral register at {a:#x} (instruction at {:#x}) where the source makes no such access",

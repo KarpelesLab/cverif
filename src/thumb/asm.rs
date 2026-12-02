@@ -388,10 +388,8 @@ fn parse_val(s: &str) -> Option<Val> {
         0
     } else if let Some(r) = rest.strip_prefix('+') {
         eval_const(r)?
-    } else if let Some(r) = rest.strip_prefix('-') {
-        eval_const(r)?.wrapping_neg()
     } else {
-        return None;
+        eval_const(rest.strip_prefix('-')?)?.wrapping_neg()
     };
     Some(Val {
         sym: Some(name.to_string()),
@@ -506,7 +504,6 @@ fn parse_operand(s: &str) -> Result<Opnd, String> {
                             if parts.len() == 3 {
                                 return Err(format!("bad memory operand `{s}`"));
                             }
-                            MemOff::Imm(eval_const(p).ok_or(format!("bad offset in `{s}`"))?);
                             return Ok(Opnd::Mem {
                                 rn,
                                 off: MemOff::Imm(eval_const(p).unwrap_or(0)),
@@ -635,8 +632,7 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
     for st in statements(&text) {
         let mut st = st.as_str();
         // Labels (possibly several, and an instruction after them).
-        loop {
-            let Some(colon) = st.find(':') else { break };
+        while let Some(colon) = st.find(':') {
             let name = st[..colon].trim();
             let numeric = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
             if !(numeric || is_ident(name)) {
@@ -1762,6 +1758,17 @@ fn encode_dp(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
                     ]);
                 }
             }
+            if (m == "add" || m == "sub") && imm < 0 && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
+                // add rd, rn, #-k is sub rd, rn, #k (and the other way round)
+                let k = imm.unsigned_abs() as u32;
+                let (b3, b8) = if m == "add" { (0x1e00, 0x3800) } else { (0x1c00, 0x3000) };
+                if k < 8 && (three || rd != rn) {
+                    v.push(vec![(b3 | (k << 6) | (rn << 3) | rd) as u16]);
+                }
+                if rd == rn && k < 256 {
+                    v.push(vec![(b8 | (rd << 8) | k) as u16]);
+                }
+            }
             if m == "rsb" && imm == 0 && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
                 v.push(vec![(0x4240 | (rn << 3) | rd) as u16]);
             }
@@ -2154,7 +2161,7 @@ pub fn assemble(stmts: &[Stmt], base: u32, t: Target, sym: &dyn Fn(&str) -> Opti
             }
             while base + (bytes.len() as u32) < pc {
                 // alignment padding: nop
-                if (pc - base - bytes.len() as u32) >= 2 && (base + bytes.len() as u32) % 2 == 0 {
+                if (pc - base - bytes.len() as u32) >= 2 && (base + bytes.len() as u32).is_multiple_of(2) {
                     if t.thumb2 && pc - base - bytes.len() as u32 >= 4 {
                         bytes.extend_from_slice(&[0xaf, 0xf3, 0x00, 0x80]);
                     } else {
@@ -2420,10 +2427,7 @@ pub fn match_identity(
                 falls_through = in_it
                     || !matches!(
                         insn.op,
-                        Op::Bx { .. }
-                            | Op::B { cond: Cond::Al, .. }
-                            | Op::Load { rt: 15, .. }
-                            | Op::Udf
+                        Op::Bx { .. } | Op::B { cond: Cond::Al, .. } | Op::Load { rt: 15, .. } | Op::Udf
                     ) && !matches!(insn.op, Op::LoadMulti { regs, .. } if regs & 0x8000 != 0);
                 if in_it {
                     it_left -= 1;
@@ -2451,11 +2455,11 @@ pub fn match_identity(
 /// Padding from `pc` to `to`: zeros or `nop` encodings.
 fn skip_padding(mut pc: u32, to: u32, read: &dyn Fn(u32, u32) -> Option<Vec<u8>>, what: &str) -> Result<u32, String> {
     while pc < to {
-        if pc % 2 == 0 && to - pc >= 4 && read(pc, 4).as_deref() == Some(&[0xaf, 0xf3, 0x00, 0x80][..]) {
+        if pc.is_multiple_of(2) && to - pc >= 4 && read(pc, 4).as_deref() == Some(&[0xaf, 0xf3, 0x00, 0x80][..]) {
             pc += 4;
             continue;
         }
-        let n = if pc % 2 == 0 && to - pc >= 2 { 2 } else { 1 };
+        let n = if pc.is_multiple_of(2) && to - pc >= 2 { 2 } else { 1 };
         let b = read(pc, n).ok_or("function runs past the image")?;
         let ok = if n == 1 {
             b[0] == 0

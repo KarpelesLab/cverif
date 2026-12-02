@@ -172,6 +172,9 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_fmaf", FLOAT, &[FLOAT, FLOAT, FLOAT]),
     ("__builtin_fma", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]),
     ("__builtin_unreachable", VOID, &[]),
+    ("__sync_synchronize", VOID, &[]),
+    ("__atomic_thread_fence", VOID, &[INT]),
+    ("__atomic_signal_fence", VOID, &[INT]),
     ("__builtin_trap", VOID, &[]),
 ];
 
@@ -1135,8 +1138,8 @@ impl<'a> Parser<'a> {
                         let file = self.prog.files.get(e.loc.file as usize).cloned().unwrap_or_default();
                         self.prog.funcs[id as usize].unsupported = Some(if asm_body {
                             format!(
-                                "assembly: the function is written in assembly and has no C semantics ({file}:{})",
-                                e.loc.line
+                                "assembly: the function is written in assembly and has no C semantics ({file}:{}: {})",
+                                e.loc.line, e.msg
                             )
                         } else {
                             format!("{} ({file}:{})", e.msg, e.loc.line)

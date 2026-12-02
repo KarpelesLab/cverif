@@ -247,6 +247,8 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
     };
     let end = match m.run(&mut ctx, image, lr0, &classify) {
         Ok(Exit::Return) => End::Return,
+        // A system instruction is an event (see thumb::sys), which the reference does not model.
+        Ok(Exit::Call { name }) if name.starts_with("asm:") => return Err("system instruction".into()),
         Ok(Exit::Call { .. }) => End::Left,
         Ok(Exit::Trap) => End::Trap,
         Ok(Exit::Asm { name, .. }) => End::Event(name),

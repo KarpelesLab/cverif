@@ -2227,8 +2227,9 @@ mod tests {
         assert_eq!(d(&[0xbf30], 0, false).op, Op::Sys(SysOp::Wfi));
         assert_eq!(d(&[0xbf20], 0, false).op, Op::Sys(SysOp::Wfe));
         assert_eq!(d(&[0xbf40], 0, false).op, Op::Sys(SysOp::Sev));
-        assert_eq!(d(&[0xf3bf, 0x8f4f], 0, false).op, Op::Sys(SysOp::Dsb));
-        assert_eq!(d(&[0xf3bf, 0x8f6f], 0, false).op, Op::Sys(SysOp::Isb));
+        assert_eq!(d(&[0xf3bf, 0x8f4f], 0, false).op, Op::Sys(SysOp::Dsb(15)));
+        assert_eq!(d(&[0xf3bf, 0x8f5b], 0, false).op, Op::Sys(SysOp::Dmb(11))); // dmb ish
+        assert_eq!(d(&[0xf3bf, 0x8f6f], 0, false).op, Op::Sys(SysOp::Isb(15)));
         assert_eq!(d(&[0xf3bf, 0x8f2f], 0, false).op, Op::Unsupported(0xf3bf_8f2f)); // clrex
         assert_eq!(
             d(&[0xf3ef, 0x8010], 0, false).op,

@@ -112,13 +112,6 @@ uint32_t stack_info(uint32_t which)
     return __get_MSP();
 }
 
-void use_psp(uint32_t top)
-{
-    __set_PSP(top);
-    __set_CONTROL(__get_CONTROL() | 2);
-    __ISB();
-}
-
 /* A compiler barrier orders nothing at run time. */
 uint32_t barrier_only(uint32_t *p)
 {
@@ -184,4 +177,55 @@ __attribute__((naked)) void HardFault_Handler(void)
         "  mrs r0, msp\n"
         "  ldr r1, =hard_fault_c\n"
         "  bx r1\n");
+}
+
+/* Builtins instead of asm: what the lint suggests. */
+uint32_t bswap(uint32_t x)
+{
+    return __builtin_bswap32(x);
+}
+
+uint16_t bswap16(uint16_t x)
+{
+    return __builtin_bswap16(x);
+}
+
+int leading_zeros(uint32_t x)
+{
+    return x ? __builtin_clz(x) : 32;
+}
+
+int trailing_zeros(uint32_t x)
+{
+    return x ? __builtin_ctz(x) : 32;
+}
+
+int bits_set(uint32_t x)
+{
+    return __builtin_popcount(x);
+}
+
+uint32_t clz_cmsis(uint32_t x)
+{
+    return __CLZ(x);
+}
+
+/* Fences: dmb ish, ordered with memory. */
+void publish(uint32_t *slot, uint32_t v)
+{
+    *slot = v;
+#if MUTANT == 9
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#else
+    __sync_synchronize();
+#endif
+    ready = 1;
+}
+
+uint32_t consume(const uint32_t *slot)
+{
+    while (!ready)
+        ;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return *slot;
 }

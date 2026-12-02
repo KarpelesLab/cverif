@@ -371,7 +371,7 @@ impl<'a> CExec<'a> {
         }
         let mut regs = [0 as T; 16];
         for (r, slot) in regs.iter_mut().enumerate() {
-            *slot = ctx.event_sym(&format!("asm{run}.r{r}~{}", self.events.len()), 32);
+            *slot = ctx.event_sym(&format!("clob.asm{run}.r{r}~{}", self.events.len()), 32);
         }
         let garbage = regs;
         for &(k, v) in &init {
@@ -381,6 +381,9 @@ impl<'a> CExec<'a> {
         }
         // Tied inputs start in the output's register.
         let mut m = Machine::new(ctx, ASM_BASE, regs);
+        m.asm_text = true;
+        // The flags hold whatever the code before the statement left: unknown.
+        m.havoc_flags(ctx, &format!("asm{run}~{}", self.events.len()));
         m.cuts = vec![end];
         m.cut_stop = 1;
         m.mmio = crate::verify::DEFAULT_MMIO.to_vec();
@@ -418,6 +421,12 @@ impl<'a> CExec<'a> {
             self.asm_write(ctx, &o.expr, addr, bounds, v)?;
         }
         Ok(())
+    }
+
+    /// A full memory barrier (`__sync_synchronize`, `__atomic_thread_fence`): the `dmb ish`
+    /// compilers emit for it, as an event ordered with memory.
+    pub(super) fn fence(&mut self, ctx: &mut Ctx) {
+        self.sys_event(ctx, "asm:dmb".into(), Vec::new(), false, true);
     }
 
     fn asm_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, bounds: Bounds) -> R<T> {
@@ -473,9 +482,15 @@ impl<'a> CExec<'a> {
                 .collect();
             let args = ins.iter().map(|&r| (m.regs[r as usize], false)).collect();
             let k = self.events.len();
-            self.sys_event(ctx, format!("asm:{}", svc_name(&text, &ins, &outs)), args, false, memory);
+            self.sys_event(
+                ctx,
+                format!("asm:{}", svc_name(&text, &ins, &outs)),
+                args,
+                false,
+                memory,
+            );
             for (j, r) in outs.into_iter().enumerate() {
-                m.regs[r as usize] = ctx.event_sym(&format!("asm{k}.out{j}"), 32);
+                m.regs[r as usize] = ctx.event_sym(&format!("clob.asm{k}.out{j}"), 32);
             }
             return;
         }
@@ -635,7 +650,11 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
             ops[k].reg = ops.get(n).and_then(|o| o.reg);
         }
     }
-    let text = if a.basic { a.template.clone() } else { substitute(a, &ops, 0)? };
+    let text = if a.basic {
+        a.template.clone()
+    } else {
+        substitute(a, &ops, 0)?
+    };
     let stmts = tasm::parse(&text)?;
     let mut why = String::new();
     for syntax in [Syntax::Unified, Syntax::Divided] {

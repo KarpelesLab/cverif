@@ -494,7 +494,11 @@ fn unmodelled_assembly_is_refused() {
     // A naked function has no C semantics either, but it is verified by identity with its
     // text rather than refused, and its callers see an external function.
     let path = dir.join("asm_naked.c");
-    std::fs::write(&path, "__attribute__((naked)) int f(int x) { __asm volatile(\"bx lr\"); }").unwrap();
+    std::fs::write(
+        &path,
+        "__attribute__((naked)) int f(int x) { __asm volatile(\"bx lr\"); }",
+    )
+    .unwrap();
     let prog = cverif::c::parse_files(&[path], &Default::default()).expect("parse");
     let f = prog.funcs.iter().find(|f| &*f.name == "f").expect("f");
     assert!(f.opaque && f.unsupported.is_none(), "{:?}", f.unsupported);

@@ -823,35 +823,96 @@ between the two instructions overwrites the array.
 
 ### Inline assembly
 
-A function written in assembly — `__attribute__((naked))`, or a body that is
-nothing but assembly statements the front end has no meaning for — has no C
-semantics to compare with: it is `UNSUPPORTED` ("assembly: ..."), its code
-counts as unverified, and its callers treat it like any external function. A
-compiler that sees such a routine in the same translation unit may rely on the
-registers its clobber lists leave out; cverif grants a caller exactly the
-caller-saved registers the routine's code leaves unchanged on its single path
-from entry to return, and none if the routine branches or calls out.
+Firmware cannot do without some assembly — masking interrupts, barriers, special registers,
+sleeping, supervisor calls, context switches — so cverif verifies it; and since assembly
+should be used for nothing else, it says when an `asm` statement could have been C.
 
-Instructions that only act on the system are *events*, ordered with calls and
-volatile accesses, that the binary must execute in the same order:
+```
+PROVED       crit_increment        20 bytes     1 paths       1 ms
+PROVED       svc_add                4 bytes     1 paths       1 ms
+PROVED       HardFault_Handler     24 bytes     1 paths       0 ms  (by identity with the asm text)
+ASM-LINT     asm_inline.c:143 in add_carry: inline asm could be written in C (`add`): use plain C arithmetic
+ASM-LINT     asm_cmsis.h:74 in __REV16: inline asm could be written in C (`rev16`): use __builtin_bswap32(x) rotated by 16, or ((x >> 8) & 0x00ff00ff) | ((x & 0x00ff00ff) << 8)
 
-| statement | event |
+functions:       24 proved, 0 bounded, 0 mismatched, 0 inconclusive, 0 unsupported
+inline asm:      4 statements could be written in C (not counted in the score)
+```
+
+GNU basic and extended `asm` are accepted (`asm`, `__asm`, `__asm__`, `volatile`, `inline`;
+outputs, inputs and clobbers; constraints `r`, `l`, `h`, `g`, the immediate letters, `m`/`Q`,
+`=`, `+`, `&`, matching digits, `[name]` operands, the `%c`, `%n`, `%a` modifiers and `%=`;
+local register variables `register int r0 asm("r0")`), as are `__attribute__((naked))`
+functions and file-scope `asm` (accepted and ignored: the code it defines has no C source and
+counts as unproved binary). The real CMSIS `cmsis_gcc.h` parses and its intrinsics are proved:
+the compiler predefines that cverif derives from the binary (see the MicroPython section)
+include the target's `__ARM_ARCH_*` macros, so that the header selects the same intrinsics as
+the compiler did. The fence builtins (`__sync_synchronize`, `__atomic_thread_fence`,
+`__atomic_signal_fence`) and `__builtin_bswap16/32/64`, `clz`, `ctz`, `popcount`, `parity`,
+`ffs` are modelled.
+
+**Meaning of an `asm` statement.** cverif contains a small Thumb assembler. The template, with
+each operand replaced by a register cverif chooses, is assembled and executed by the same
+symbolic executor that runs the binary, on a machine whose operand registers hold the C values
+and whose other registers and flags hold unknowns; outputs are read back from it. The binary
+is compared on what it computes, so the registers the compiler picked, and the moves it placed
+around the statement, do not matter. A template that relies on a register it was not given
+shows up as a difference. The text is assembled the way the compiler had it assembled: GCC
+writes inline assembly for Thumb-1 targets (Cortex-M0) in the old *divided* syntax, where
+`add r0, r1` sets the flags; clang, and GCC for Thumb-2, use unified syntax; `.syntax`
+directives in the text are honoured. The assembler is tested against GNU as in both syntaxes.
+
+**System instructions are events**, ordered with calls and volatile accesses, that the binary
+must execute in the same order, with the same operands:
+
+| instruction | event |
 |---|---|
 | `cpsid i`, `cpsie i`, `cpsid f`, `cpsie f`, `cpsid if`, `cpsie if` | by name |
 | `wfi`, `wfe`, `sev`, `yield` | by name |
-| `dsb`, `dmb`, `isb` (full system) | by name |
-| `bkpt #n`, `svc #n` | name and number |
+| `dsb`, `dmb`, `isb`, with any option | by name (the M profile executes every option as `sy`) |
+| `bkpt #n` | name and number |
+| `svc #n` | name and number; the registers the statement sets for the handler (local register variables, registers its text writes) must hold the same values, and those it declares as outputs or clobbers come back as unknowns, the same on both sides |
 | `mrs rX, PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| CONTROL \| IPSR \| MSP \| PSP` | name; the value read is unknown, the same on both sides |
 | `msr PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK, rX` | name; the value written must be equal |
 
-`nop` is no event (and nothing is said about timing). Operands are taken from
-the statement: an `"r"` input for MSR, an `"=r"` output for MRS; a `"memory"`
-clobber makes the event a point where all memory must agree, as at a call —
-without it the compiler may move stores across the statement and so may the
-binary. Several instructions in one statement are several events. Any other
-instruction, an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
-under the running function), or operands in another shape make the containing
-function `UNSUPPORTED` with the text of the statement.
+`nop` is no event (and nothing is said about timing), and an `asm` without instructions (a
+compiler barrier) has no effect. Without a `memory` clobber an event is ordered like an access
+to a volatile object: the compiler may move ordinary stores across the statement, and so may
+the binary. With one it is ordered like a call to an external function: memory must agree at
+the instruction and is unknown after it, so a store moved out of a critical section is a
+`MISMATCH`. The binary is held to this wherever the instructions appear, including those the
+compiler emits for the fence builtins. In `--compare` mode, where no source says which
+registers a supervisor call uses, an `svc` is compared like a call to an external function.
+
+**Functions written in assembly.** A naked function (`__attribute__((naked))`) has no C
+semantics: its body must be `asm` statements only (operands may be constants), and the
+function is proved when its bytes are the assembled text — each instruction may be any
+encoding of it, a branch or a literal load that names a symbol must reach that symbol, labels
+and `.word`s must line up, and what follows the text must be padding (or, after a final
+unconditional jump, is never executed and stays unverified, like the return value GCC appends
+at `-O0`). It is reported `PROVED` with the note *by identity with the asm text* (the `"note"`
+member of the function in the JSON report) and counts in both coverages. This is how a context
+switch (`PendSV_Handler` saving r4-r11 on the process stack and returning with `bx lr`) is
+verified. A function whose body is nothing but assembly statements that have no meaning (see
+below) is `UNSUPPORTED` ("assembly: ..."), and its code counts as unverified. The callers of
+either kind treat it like any external function. A compiler that sees such a routine in the
+same translation unit may rely on the registers its clobber lists leave out; cverif grants a
+caller exactly the caller-saved registers the routine's code leaves unchanged on its single
+path from entry to return, and none if the routine branches or calls out.
+
+**The lint.** An `asm` statement of a verified function (or of a function it calls) whose
+instructions are all ordinary data processing, loads and stores is reported as `ASM-LINT`,
+with the C or builtin to use instead when the statement is a known idiom (`rev` →
+`__builtin_bswap32`, `clz`, `rbit`, `ssat`/`usat` → a clamp, `ubfx` → shifts and masks, ...).
+The summary line counts them and the JSON report lists them under `"asm_lints"` (`file`,
+`line`, `function`, `instructions`, `suggestion`). The lint does not change the score.
+
+**Not modelled** (`UNSUPPORTED`, with the text of the statement and the reason): an
+instruction that reads or writes sp, lr or pc other than a branch inside the text (in a
+function that is not naked), an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
+under the running function) or to the flags, special registers other than those listed, a
+reference to a symbol, an access to a peripheral register from the text, exclusive accesses
+(`ldrex`/`strex`), operands wider than 32 bits or in floating-point registers, `asm goto`,
+and naked functions with C statements.
 
 **Functions that return twice.** A call to `setjmp`, `_setjmp`, `sigsetjmp`,
 `vfork`, MicroPython's `nlr_push`, or any function declared
@@ -899,8 +960,11 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   whose container is wider than a word, are `UNSUPPORTED`; so is one in an
   anonymous structure inside a union with other members, which is not told apart
   from a field overlapping them.
-- Inline assembly other than the system instructions listed above; functions
-  written in assembly are not verified, only called.
+- Inline assembly that cannot be given a meaning (see *Inline assembly*: sp/lr/pc
+  outside naked functions, symbols, exclusive accesses, `asm goto`). What system
+  instructions do is not modelled, only that both sides perform the same ones, and
+  interrupts are not modelled at all: an interrupt handler is verified as a function of
+  its own.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see above).
 - Peripheral registers: every access the source makes to a volatile object
@@ -955,6 +1019,11 @@ proved, and require deliberately altered builds to be rejected. They cover:
   `-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard`, and the same three
   hard-float targets with clang, at every level (`-ffp-contract=off`); the
   floating-point decoder is cross-checked against `arm-none-eabi-objdump`;
+- inline assembly (`tests/asm.rs`): GCC for Cortex-M0, M3 and M4 at every level and
+  clang for ARMv6-M, ARMv7-M and ARMv7E-M, with mutants (a missing `cpsie`, a store
+  moved out of a critical section, a wrong or reordered barrier, a changed naked
+  handler); `tests/asm_roundtrip.rs` checks the assembler against GNU as, and
+  `CMSIS_INCLUDE=<dir>` adds a test with a real `cmsis_gcc.h`;
 - clang and GCC with a size-optimised Cortex-M0+ firmware command line
   (`-mcpu=cortex-m0plus -fropi -fno-jump-tables -mno-unaligned-access ...`),
   clang for `-mcpu=cortex-m3 -frwpi` and
