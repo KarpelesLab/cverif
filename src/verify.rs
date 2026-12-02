@@ -261,6 +261,8 @@ struct Job<'a> {
     /// An opaque function the binary called where the source calls something else or nothing
     /// (a loop back to the function's own entry, a callee inlined in the source's callee).
     stray: std::cell::Cell<Option<u32>>,
+    /// The targets of the source's calls through pointers on the current path, by event.
+    targets: std::cell::RefCell<Vec<(usize, T)>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -302,11 +304,20 @@ impl CallMap {
 impl Job<'_> {
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
-    fn culprit(&self) -> Option<u32> {
+    fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
         if let Some(f) = self.stray.get() {
             return Some(f);
         }
         let t = self.trace.borrow();
+        // The source calls through a pointer that is one function on this path: the binary,
+        // having tested for it, may have that function's code inline.
+        if let Some(&(_, target)) = self.targets.borrow().iter().find(|x| x.0 == t.1)
+            && let Some(v) = ctx.unique_value(target)
+            && let Some(f) = (0..self.opaque.len())
+                .find(|&f| self.opaque[f] && self.env.func_addr[f].is_some_and(|a| (a | 1) as u64 == v))
+        {
+            return Some(f as u32);
+        }
         t.0.iter().take(t.1 + 1).rev().find_map(|f| *f)
     }
 }
@@ -1172,6 +1183,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     cx.modular = job.modular;
     *job.trace.borrow_mut() = (Vec::new(), 0);
     job.stray.set(None);
+    job.targets.borrow_mut().clear();
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_stop = stop;
     let c_end = match ctl.init {
@@ -1197,6 +1209,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     };
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
+        *job.targets.borrow_mut() = cx.indirect.clone();
         job.trace.borrow_mut().0 = (cx.events.iter())
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
@@ -1808,6 +1821,7 @@ fn verify_attempt(
         modular,
         trace: Default::default(),
         stray: Default::default(),
+        targets: Default::default(),
         call_map: Default::default(),
     };
     let mut retry: Option<u32> = None;
@@ -1893,12 +1907,12 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
-                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit().is_some() => {
-                    retry = job.culprit();
+                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit(&mut ctx).is_some() => {
+                    retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
-                Err(Stop::Inconclusive(_)) if job.culprit().is_some() && ctx.check_deadline().is_ok() => {
-                    retry = job.culprit();
+                Err(Stop::Inconclusive(_)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
+                    retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
                 Err(Stop::Inconclusive(why)) => {

@@ -18,6 +18,10 @@ pub struct CEnv<'a> {
     pub rom: Vec<(u32, Vec<u8>)>,
     /// The address ranges `rom` covers, merged: [start, end).
     pub rom_ranges: Vec<(u32, u32)>,
+    /// Where a store through a pointer cannot land: the read-only segments of the image
+    /// that hold constants (no object of the program that may be modified lives in one),
+    /// and the constants elsewhere.
+    pub no_store: Vec<(u32, u32)>,
     pub addr_to_func: HashMap<u32, u32>,
     /// Functions without a body, by the (odd) address the binary uses for them.
     pub ext_funcs: HashMap<u32, u32>,
@@ -513,6 +517,7 @@ impl<'a> CEnv<'a> {
             str_addr,
             rom: Vec::new(),
             rom_ranges: Vec::new(),
+            no_store: Vec::new(),
             addr_to_func,
             ext_funcs,
             targets,
@@ -554,6 +559,16 @@ impl<'a> CEnv<'a> {
                 // Alignment gaps between constants are not objects either: merge across small gaps.
                 Some(last) if lo <= last.1 + 8 => last.1 = last.1.max(hi),
                 _ => env.rom_ranges.push((lo, hi)),
+            }
+        }
+        for &(lo, hi) in &env.rom_ranges {
+            let seg = image
+                .segments
+                .iter()
+                .find(|s| !s.writable && lo >= s.addr && hi <= s.addr + s.data.len() as u32);
+            let r = seg.map_or((lo, hi), |s| (s.addr, s.addr + s.data.len() as u32));
+            if !env.no_store.contains(&r) {
+                env.no_store.push(r);
             }
         }
         env
@@ -1350,7 +1365,7 @@ impl<'a> CExec<'a> {
             let _ = a;
             return;
         }
-        for &(lo, hi) in &env.rom_ranges {
+        for &(lo, hi) in &env.no_store {
             // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
             let span = (hi - lo) as u64 + size as u64 - 1;
             let off = ctx
@@ -1672,7 +1687,9 @@ impl<'a> CExec<'a> {
                         }
                     }
                 }
-                if ctx.tm.as_const(a).is_none() && ctx.region(a).is_none() {
+                // A constant address is a device register or the like, except zero: that
+                // is a null pointer however it came about.
+                if ctx.tm.as_const(a).is_none_or(|a| a == 0) && ctx.region(a).is_none() {
                     self.deref_roots.push(a);
                 }
                 Ok((a, bounds))
@@ -2193,11 +2210,32 @@ impl<'a> CExec<'a> {
                     _ => None,
                 };
                 if self.modular && ctx.unique_value(v).is_none() {
-                    return self.indirect_call(ctx, e, callee, v, args);
-                }
-                match self.resolve_callee(ctx, v, ft)? {
-                    Some(id) => id,
-                    None => return self.indirect_call(ctx, e, callee, v, args),
+                    // The binary may test the pointer against a function it has a copy of
+                    // inline (speculative devirtualisation): the source makes the same
+                    // distinction for the callees it follows.
+                    let env = self.env;
+                    let mut known = None;
+                    for (id, _) in env.callable.iter().enumerate().filter(|&(id, &c)| c && !self.opaque[id]) {
+                        let Some(addr) = env.func_addr[id] else { continue };
+                        if p.funcs[id].ty.params.len() != args.len() {
+                            continue;
+                        }
+                        let k = ctx.tm.konst(32, (addr | 1) as u64);
+                        let same = ctx.tm.eq(v, k);
+                        if ctx.branch(same)? {
+                            known = Some(id as u32);
+                            break;
+                        }
+                    }
+                    match known {
+                        Some(id) => id,
+                        None => return self.indirect_call(ctx, e, callee, v, args),
+                    }
+                } else {
+                    match self.resolve_callee(ctx, v, ft)? {
+                        Some(id) => id,
+                        None => return self.indirect_call(ctx, e, callee, v, args),
+                    }
                 }
             }
         };

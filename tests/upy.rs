@@ -251,6 +251,28 @@ fn fortified_library_calls() {
     }
 }
 
+/// A call through a pointer that the compiler guessed the target of (and runs inline after
+/// testing for it), and a path the compiler ends in a trap because the source
+/// dereferences a null pointer on it.
+#[test]
+fn guessed_targets_and_null_paths() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let r = check(&tc.compile("speculate.c", level), &["speculate.c"], budget());
+            let ctx = format!("speculate.c {} {level}", tc.name);
+            for name in ["port_put", "put_text", "put_twice", "kind_flags"] {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // The search loops on its input.
+            assert!(
+                matches!(status(&r, "init_base"), Status::Proved | Status::Bounded(_)),
+                "{ctx}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// Two translation units sharing a header with inline definitions, a statically
 /// initialised flexible array member, a structure initialised from a call into the other
 /// unit, directives inside macro arguments, an attribute statement and the compiler's
