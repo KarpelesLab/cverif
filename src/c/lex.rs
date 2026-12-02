@@ -95,7 +95,14 @@ const PUNCTS: &[&str] = &[
     "^", "|", "?", ":", ";", "=", ",", "#",
 ];
 
-const DIGRAPHS: &[(&str, &str)] = &[("%:%:", "##"), ("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}"), ("%:", "#")];
+const DIGRAPHS: &[(&str, &str)] = &[
+    ("%:%:", "##"),
+    ("<:", "["),
+    (":>", "]"),
+    ("<%", "{"),
+    ("%>", "}"),
+    ("%:", "#"),
+];
 
 fn read_escape(b: &[u8], i: &mut usize) -> u32 {
     // b[*i] is the character after the backslash.
@@ -254,8 +261,10 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             if q == b'"' && unit == 1 {
                 Tok::Str(bytes.into())
             } else if q == b'"' {
-                let enc: Vec<u8> =
-                    chars.iter().flat_map(|v| v.to_le_bytes().into_iter().take(unit as usize)).collect();
+                let enc: Vec<u8> = chars
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes().into_iter().take(unit as usize))
+                    .collect();
                 Tok::WStr(enc.into(), unit)
             } else if unit > 1 {
                 Tok::Char(chars.first().copied().unwrap_or(0))
@@ -340,7 +349,7 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     (
         "stddef.h",
         "typedef unsigned int size_t; typedef int ptrdiff_t; typedef unsigned int wchar_t;\n\
-         typedef struct { long long __max_align_ll; } max_align_t;\n#define NULL ((void*)0)\n\
+         typedef struct { long long __max_align_ll; long double __max_align_ld; } max_align_t;\n#define NULL ((void*)0)\n\
          #define offsetof(t, m) __builtin_offsetof(t, m)\n",
     ),
     ("stdbool.h", "#define bool _Bool\n#define true 1\n#define false 0\n"),
@@ -401,7 +410,10 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ),
     ("stdalign.h", "#define alignas _Alignas\n#define alignof _Alignof\n"),
     ("stdnoreturn.h", "#define noreturn _Noreturn\n"),
-    ("iso646.h", "#define and &&\n#define or ||\n#define not !\n#define xor ^\n#define bitand &\n#define bitor |\n#define compl ~\n#define not_eq !=\n#define and_eq &=\n#define or_eq |=\n#define xor_eq ^=\n"),
+    (
+        "iso646.h",
+        "#define and &&\n#define or ||\n#define not !\n#define xor ^\n#define bitand &\n#define bitor |\n#define compl ~\n#define not_eq !=\n#define and_eq &=\n#define or_eq |=\n#define xor_eq ^=\n",
+    ),
 ];
 
 const PREDEFINED: &str = "\
@@ -486,7 +498,10 @@ impl Preprocessor {
     fn include_candidates(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> Vec<PathBuf> {
         let mut cands = Vec::new();
         let dir = cur.and_then(|c| c.parent());
-        if !angled && !next && let Some(dir) = dir {
+        if !angled
+            && !next
+            && let Some(dir) = dir
+        {
             cands.push(dir.join(name));
         }
         let skip = match (next, dir) {
@@ -500,7 +515,9 @@ impl Preprocessor {
     }
 
     fn has_include(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> bool {
-        self.include_candidates(name, angled, next, cur).iter().any(|c| c.is_file())
+        self.include_candidates(name, angled, next, cur)
+            .iter()
+            .any(|c| c.is_file())
             || BUILTIN_HEADERS.iter().any(|(n, _)| *n == name)
     }
 
@@ -626,7 +643,7 @@ impl Preprocessor {
                         break;
                     }
                     depth -= 1;
-                } else if a.is_punct(",") && depth == 0 && (args.len() < m.params.len() || !m.variadic) {
+                } else if a.is_punct(",") && depth == 0 && (args.len() <= m.params.len() || !m.variadic) {
                     args.push(Vec::new());
                     continue;
                 }
@@ -660,7 +677,9 @@ impl Preprocessor {
                 let mut k = 0;
                 while k < m.body.len() {
                     let b = &m.body[k];
-                    if b.ident().is_some_and(|i| &**i == "__VA_OPT__") && m.body.get(k + 1).is_some_and(|n| n.is_punct("(")) {
+                    if b.ident().is_some_and(|i| &**i == "__VA_OPT__")
+                        && m.body.get(k + 1).is_some_and(|n| n.is_punct("("))
+                    {
                         let mut depth = 0;
                         let mut j = k + 2;
                         let n0 = nb.len();
@@ -680,7 +699,13 @@ impl Preprocessor {
                             j += 1;
                         }
                         if nb.len() == n0 {
-                            nb.push(Token { tok: Tok::Ident("".into()), loc: t.loc, bol: false, space: false, hide: None });
+                            nb.push(Token {
+                                tok: Tok::Ident("".into()),
+                                loc: t.loc,
+                                bol: false,
+                                space: false,
+                                hide: None,
+                            });
                         }
                         k = j + 1;
                     } else {
@@ -978,7 +1003,11 @@ impl Preprocessor {
     }
 
     fn is_defined(&self, id: &str) -> bool {
-        self.macros.contains_key(id) || matches!(id, "__has_include" | "__has_include_next" | "__COUNTER__" | "__FILE__" | "__LINE__")
+        self.macros.contains_key(id)
+            || matches!(
+                id,
+                "__has_include" | "__has_include_next" | "__COUNTER__" | "__FILE__" | "__LINE__"
+            )
     }
 
     fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<bool> {
@@ -1002,25 +1031,43 @@ impl Preprocessor {
                 };
                 pre.push(num(self.is_defined(id), t));
                 i += n;
-            } else if let Some(which) = t.ident().filter(|s| matches!(&***s, "__has_include" | "__has_include_next"))
+            } else if let Some(which) = t
+                .ident()
+                .filter(|s| matches!(&***s, "__has_include" | "__has_include_next"))
                 && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
-                let end = toks[i..].iter().position(|p| p.is_punct(")")).map_or(toks.len(), |e| i + e);
+                let end = toks[i..]
+                    .iter()
+                    .position(|p| p.is_punct(")"))
+                    .map_or(toks.len(), |e| i + e);
                 let inner = &toks[i + 2..end];
                 let (fname, angled) = match inner.first().map(|t| &t.tok) {
                     Some(Tok::Str(s)) => (String::from_utf8_lossy(s).into_owned(), false),
-                    Some(Tok::Punct("<")) => {
-                        (inner[1..].iter().take_while(|t| !t.is_punct(">")).map(|t| t.text()).collect::<String>(), true)
-                    }
+                    Some(Tok::Punct("<")) => (
+                        inner[1..]
+                            .iter()
+                            .take_while(|t| !t.is_punct(">"))
+                            .map(|t| t.text())
+                            .collect::<String>(),
+                        true,
+                    ),
                     _ => return err(loc, "bad __has_include"),
                 };
-                pre.push(num(self.has_include(&fname, angled, &**which == "__has_include_next", cur), t));
+                pre.push(num(
+                    self.has_include(&fname, angled, &**which == "__has_include_next", cur),
+                    t,
+                ));
                 i = (end + 1).min(toks.len());
-            } else if t.ident().is_some_and(|s| s.starts_with("__has_") && !self.macros.contains_key(s))
+            } else if t
+                .ident()
+                .is_some_and(|s| s.starts_with("__has_") && !self.macros.contains_key(s))
                 && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
                 // __has_attribute, __has_builtin, ...: nothing is promised.
-                let end = toks[i..].iter().position(|p| p.is_punct(")")).map_or(toks.len(), |e| i + e);
+                let end = toks[i..]
+                    .iter()
+                    .position(|p| p.is_punct(")"))
+                    .map_or(toks.len(), |e| i + e);
                 pre.push(num(false, t));
                 i = (end + 1).min(toks.len());
             } else {
@@ -1033,6 +1080,7 @@ impl Preprocessor {
             toks: &exp,
             pos: 0,
             loc,
+            uns: false,
         };
         let v = e.ternary()?;
         if e.pos != exp.len() {
@@ -1046,6 +1094,9 @@ struct IfEval<'a> {
     toks: &'a [Token],
     pos: usize,
     loc: Loc,
+    /// The value last computed has an unsigned type (`#if` arithmetic is in intmax_t or
+    /// uintmax_t, by the usual conversions).
+    uns: bool,
 }
 
 impl IfEval<'_> {
@@ -1066,10 +1117,12 @@ impl IfEval<'_> {
         let c = self.binary(0)?;
         if self.eat("?") {
             let a = self.ternary()?;
+            let au = self.uns;
             if !self.eat(":") {
                 return err(self.loc, "expected ':' in #if");
             }
             let b = self.ternary()?;
+            self.uns |= au;
             return Ok(if c != 0 { a } else { b });
         }
         Ok(c)
@@ -1097,13 +1150,29 @@ impl IfEval<'_> {
             ("%", 10),
         ];
         let mut l = self.unary()?;
+        let mut lu = self.uns;
         loop {
             let Some(&(op, prec)) = OPS.iter().find(|(o, p)| *p >= min && self.peek(o)) else {
+                self.uns = lu;
                 return Ok(l);
             };
             self.pos += 1;
             let r = self.binary(prec + 1)?;
+            let u = lu || self.uns;
+            let (ul, ur) = (l as u64, r as u64);
+            let res_u = match op {
+                "||" | "&&" | "==" | "!=" | "<=" | ">=" | "<" | ">" => false,
+                "<<" | ">>" => lu,
+                _ => u,
+            };
             l = match op {
+                "<=" if u => (ul <= ur) as i64,
+                ">=" if u => (ul >= ur) as i64,
+                "<" if u => (ul < ur) as i64,
+                ">" if u => (ul > ur) as i64,
+                ">>" if lu => ul.wrapping_shr(r as u32) as i64,
+                "/" if u && r != 0 => (ul / ur) as i64,
+                "%" if u && r != 0 => (ul % ur) as i64,
                 "||" => (l != 0 || r != 0) as i64,
                 "&&" => (l != 0 && r != 0) as i64,
                 "|" => l | r,
@@ -1132,12 +1201,15 @@ impl IfEval<'_> {
                 }
                 _ => unreachable!(),
             };
+            lu = res_u;
         }
     }
 
     fn unary(&mut self) -> Res<i64> {
         if self.eat("!") {
-            return Ok((self.unary()? == 0) as i64);
+            let v = self.unary()?;
+            self.uns = false;
+            return Ok((v == 0) as i64);
         }
         if self.eat("-") {
             return Ok(self.unary()?.wrapping_neg());
@@ -1161,11 +1233,20 @@ impl IfEval<'_> {
         self.pos += 1;
         match &t.tok {
             Tok::Num(s) => match parse_int(s) {
-                Some((v, _, _)) => Ok(v as i64),
+                Some((v, u, _)) => {
+                    self.uns = u || v > i64::MAX as u64;
+                    Ok(v as i64)
+                }
                 None => err(self.loc, format!("bad number in #if: {s}")),
             },
-            Tok::Char(c) => Ok(*c as i64),
-            Tok::Ident(_) => Ok(0),
+            Tok::Char(c) => {
+                self.uns = false;
+                Ok(*c as i64)
+            }
+            Tok::Ident(_) => {
+                self.uns = false;
+                Ok(0)
+            }
             _ => err(self.loc, "bad token in #if"),
         }
     }

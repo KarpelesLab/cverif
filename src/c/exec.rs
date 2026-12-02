@@ -407,8 +407,12 @@ impl<'a> CEnv<'a> {
                 env.rom.push((addr, bytes));
             }
         }
-        let mut ranges: Vec<(u32, u32)> =
-            env.rom.iter().filter(|(_, b)| !b.is_empty()).map(|(a, b)| (*a, a + b.len() as u32)).collect();
+        let mut ranges: Vec<(u32, u32)> = env
+            .rom
+            .iter()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(a, b)| (*a, a + b.len() as u32))
+            .collect();
         ranges.sort_unstable();
         for (lo, hi) in ranges {
             match env.rom_ranges.last_mut() {
@@ -809,7 +813,9 @@ impl<'a> CExec<'a> {
         for &(lo, hi) in &env.rom_ranges {
             // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
             let span = (hi - lo) as u64 + size as u64 - 1;
-            let off = ctx.tm.add_const(addr, (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1));
+            let off = ctx
+                .tm
+                .add_const(addr, (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1));
             let k = ctx.tm.konst(32, span);
             let inside = ctx.tm.ult(off, k);
             let ok = ctx.tm.not(inside);

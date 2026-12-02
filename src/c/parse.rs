@@ -344,7 +344,11 @@ impl<'a> Parser<'a> {
                         self.expr()?.ty
                     };
                     self.expect(")")?;
-                    base = Some(if &*id == "typeof_unqual" { self.prog.unqual(t) } else { t });
+                    base = Some(if &*id == "typeof_unqual" {
+                        self.prog.unqual(t)
+                    } else {
+                        t
+                    });
                     continue;
                 }
                 _ => {
@@ -567,10 +571,20 @@ impl<'a> Parser<'a> {
 
     /// `__builtin_va_list`: per the AAPCS a structure holding one pointer.
     fn va_list_type(&mut self) -> TypeId {
-        if let Some(i) = self.prog.records.iter().position(|r| r.name.as_deref() == Some(VA_LIST)) {
+        if let Some(i) = self
+            .prog
+            .records
+            .iter()
+            .position(|r| r.name.as_deref() == Some(VA_LIST))
+        {
             return self.prog.intern(Type::Record(i as u32));
         }
-        let field = Field { name: "__ap".into(), ty: self.prog.ptr_to(VOID), offset: 0, bits: None };
+        let field = Field {
+            name: "__ap".into(),
+            ty: self.prog.ptr_to(VOID),
+            offset: 0,
+            bits: None,
+        };
         self.prog.records.push(Record {
             name: Some(VA_LIST.into()),
             is_union: false,
@@ -822,7 +836,10 @@ impl<'a> Parser<'a> {
             self.last_const = spec.is_const;
             let d = self.declarator(base)?;
             let Some(name) = d.name.clone() else {
-                return err(d.loc, "declarator name expected");
+                return err(
+                    self.loc(),
+                    format!("declarator name expected, found '{}'", self.tok().text()),
+                );
             };
             if spec.typedef {
                 self.declare(name, Sym::Typedef(d.ty));
@@ -840,7 +857,9 @@ impl<'a> Parser<'a> {
                             let pty = match self.prog.ty(pd.ty).clone() {
                                 Type::Array(el, _) => self.prog.ptr_to(el),
                                 Type::Func(_) => self.prog.ptr_to(pd.ty),
-                                Type::Float { .. } => return err(pd.loc, "floating-point parameter in an old-style definition"),
+                                Type::Float { .. } => {
+                                    return err(pd.loc, "floating-point parameter in an old-style definition");
+                                }
                                 _ => pd.ty,
                             };
                             let Some(i) = d.params.iter().position(|n| n.as_ref() == Some(&pname)) else {
@@ -848,7 +867,11 @@ impl<'a> Parser<'a> {
                             };
                             self.knr_types.insert(pname, pty);
                             // The caller passes the promoted value; the function converts it.
-                            let passed = if self.prog.is_scalar(pty) && self.prog.size_of(pty).unwrap_or(4) < 4 { INT } else { pty };
+                            let passed = if self.prog.is_scalar(pty) && self.prog.size_of(pty).unwrap_or(4) < 4 {
+                                INT
+                            } else {
+                                pty
+                            };
                             let mut nft = (*ft).clone();
                             nft.params[i] = passed;
                             ft = Rc::new(nft);
@@ -1253,7 +1276,12 @@ impl<'a> Parser<'a> {
                 return err(loc, "member designator for a non-structure");
             };
             let name = self.ident()?;
-            let Some(f) = self.prog.records[r as usize].fields.iter().find(|f| f.name == name).cloned() else {
+            let Some(f) = self.prog.records[r as usize]
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .cloned()
+            else {
                 return err(loc, format!("no member named {name}"));
             };
             if f.bits.is_some() {
@@ -1336,7 +1364,10 @@ impl<'a> Parser<'a> {
             self.last_const = spec.is_const;
             let d = self.declarator(base)?;
             let Some(name) = d.name.clone() else {
-                return err(d.loc, "declarator name expected");
+                return err(
+                    self.loc(),
+                    format!("declarator name expected, found '{}'", self.tok().text()),
+                );
             };
             if spec.typedef {
                 self.declare(name, Sym::Typedef(d.ty));
@@ -1799,12 +1830,36 @@ impl<'a> Parser<'a> {
                 let ty = c.ty;
                 self.locals.push(Local { name: "".into(), ty });
                 let cloc = c.loc;
-                let lv = Expr { kind: EK::Compound { var, zero: false, items: vec![(0, c)] }, ty, loc: cloc };
+                let lv = Expr {
+                    kind: EK::Compound {
+                        var,
+                        zero: false,
+                        items: vec![(0, c)],
+                    },
+                    ty,
+                    loc: cloc,
+                };
                 let pty = self.prog.ptr_to(ty);
-                let init = Expr { kind: EK::Addr(Box::new(lv)), ty: pty, loc: cloc };
-                let local = Expr { kind: EK::Local(var), ty, loc: cloc };
-                let load = Expr { kind: EK::Load(Box::new(local)), ty, loc: cloc };
-                let first = Expr { kind: EK::Comma(Box::new(init), Box::new(load.clone())), ty, loc: cloc };
+                let init = Expr {
+                    kind: EK::Addr(Box::new(lv)),
+                    ty: pty,
+                    loc: cloc,
+                };
+                let local = Expr {
+                    kind: EK::Local(var),
+                    ty,
+                    loc: cloc,
+                };
+                let load = Expr {
+                    kind: EK::Load(Box::new(local)),
+                    ty,
+                    loc: cloc,
+                };
+                let first = Expr {
+                    kind: EK::Comma(Box::new(init), Box::new(load.clone())),
+                    ty,
+                    loc: cloc,
+                };
                 (first, load)
             } else {
                 return err(loc, "conditional with omitted operand is not modelled here");
@@ -2272,9 +2327,17 @@ impl<'a> Parser<'a> {
                             SK::Empty => continue,
                             SK::Init { var, zero, items } => {
                                 let ty = self.locals[var as usize].ty;
-                                let lv = Expr { kind: EK::Compound { var, zero, items }, ty, loc: st.loc };
+                                let lv = Expr {
+                                    kind: EK::Compound { var, zero, items },
+                                    ty,
+                                    loc: st.loc,
+                                };
                                 let pty = self.prog.ptr_to(ty);
-                                Expr { kind: EK::Addr(Box::new(lv)), ty: pty, loc: st.loc }
+                                Expr {
+                                    kind: EK::Addr(Box::new(lv)),
+                                    ty: pty,
+                                    loc: st.loc,
+                                }
                             }
                             _ => return err(st.loc, "control flow inside a statement expression is not modelled"),
                         };
@@ -2282,7 +2345,11 @@ impl<'a> Parser<'a> {
                             None => e,
                             Some(a) => {
                                 let (ty, loc) = (e.ty, e.loc);
-                                Expr { kind: EK::Comma(Box::new(a), Box::new(e)), ty, loc }
+                                Expr {
+                                    kind: EK::Comma(Box::new(a), Box::new(e)),
+                                    ty,
+                                    loc,
+                                }
                             }
                         });
                     }
@@ -2360,7 +2427,9 @@ impl<'a> Parser<'a> {
                 let n = s.len() as u32 / unit as u32;
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
-                let ty = self.prog.intern(Type::Array(if unit == 2 { USHORT } else { UINT }, Some(n)));
+                let ty = self
+                    .prog
+                    .intern(Type::Array(if unit == 2 { USHORT } else { UINT }, Some(n)));
                 Ok(Expr {
                     kind: EK::Str(id),
                     ty,
@@ -2404,6 +2473,15 @@ impl<'a> Parser<'a> {
                             };
                             off += f.offset;
                             cur = f.ty;
+                            while self.eat("[") {
+                                let i = self.const_expr()? as u32;
+                                self.expect("]")?;
+                                let Type::Array(el, _) = *self.prog.ty(cur) else {
+                                    return err(loc, "offsetof: subscript of a non-array member");
+                                };
+                                off += i * self.prog.size_of(el).unwrap_or(0);
+                                cur = el;
+                            }
                             if !self.eat(".") {
                                 break;
                             }
@@ -2430,7 +2508,11 @@ impl<'a> Parser<'a> {
                                 if self.eat(",") {
                                     self.assign()?;
                                 }
-                                Expr { kind: EK::VaStart(Box::new(ap)), ty: VOID, loc }
+                                Expr {
+                                    kind: EK::VaStart(Box::new(ap)),
+                                    ty: VOID,
+                                    loc,
+                                }
                             }
                             "__builtin_va_end" => self.konst(0, VOID, loc),
                             "__builtin_va_copy" => {
@@ -2438,7 +2520,11 @@ impl<'a> Parser<'a> {
                                 let src = self.assign()?;
                                 let src = self.rval(src);
                                 let ty = ap.ty;
-                                Expr { kind: EK::Assign(Box::new(ap), Box::new(src)), ty, loc }
+                                Expr {
+                                    kind: EK::Assign(Box::new(ap), Box::new(src)),
+                                    ty,
+                                    loc,
+                                }
                             }
                             _ => {
                                 self.expect(",")?;
@@ -2446,7 +2532,11 @@ impl<'a> Parser<'a> {
                                 if !self.prog.is_scalar(ty) {
                                     return err(loc, "va_arg of a non-scalar type");
                                 }
-                                Expr { kind: EK::VaArg(Box::new(ap)), ty, loc }
+                                Expr {
+                                    kind: EK::VaArg(Box::new(ap)),
+                                    ty,
+                                    loc,
+                                }
                             }
                         };
                         self.expect(")")?;

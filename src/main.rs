@@ -266,7 +266,11 @@ fn list_unsupported(r: &Report) {
     }
     groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     println!();
-    println!("unsupported:     {} functions, {} distinct reasons", groups.iter().map(|g| g.1.len()).sum::<usize>(), groups.len());
+    println!(
+        "unsupported:     {} functions, {} distinct reasons",
+        groups.iter().map(|g| g.1.len()).sum::<usize>(),
+        groups.len()
+    );
     for (why, names) in &groups {
         let shown: Vec<&str> = names.iter().copied().take(4).collect();
         let more = if names.len() > shown.len() { ", ..." } else { "" };

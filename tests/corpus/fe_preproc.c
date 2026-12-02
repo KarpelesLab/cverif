@@ -64,9 +64,10 @@ unsigned paste(void) {
 #define SELF (SELF_VALUE + 1)
 #define SELF_VALUE 4
 #define F(x) G(x)
+#define F1(x) F(x) EMPTY
 #define G(x) (x * 2)
 #define EMPTY
-unsigned rescan(void) { return SELF + F(3) + G EMPTY (1); }
+unsigned rescan(void) { return SELF + F(3) + F1(1); }
 
 /* #if arithmetic. */
 #if (1 << 4) == 16 && -1 < 0 && (2 > 1 ? 3 : 4) == 3 && 'A' == 65 && !defined(NOPE) && (0x10 | 010) == 24

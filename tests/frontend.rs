@@ -25,7 +25,11 @@ fn tmp(name: &str) -> PathBuf {
 
 /// Compile `src`; None when the compiler is missing.
 fn compile(cc: &[&str], src: &Path, tag: &str, extra: &[&str]) -> Option<PathBuf> {
-    let obj = tmp(&format!("{}-{}-{tag}.o", src.file_stem().unwrap().to_string_lossy(), cc[0]));
+    let obj = tmp(&format!(
+        "{}-{}-{tag}.o",
+        src.file_stem().unwrap().to_string_lossy(),
+        cc[0]
+    ));
     let out = Command::new(cc[0])
         .args(&cc[1..])
         .args(["-ffreestanding", "-w", "-c"])
@@ -40,7 +44,12 @@ fn compile(cc: &[&str], src: &Path, tag: &str, extra: &[&str]) -> Option<PathBuf
             None
         }
         Ok(o) => {
-            assert!(o.status.success(), "{} failed: {}", cc[0], String::from_utf8_lossy(&o.stderr));
+            assert!(
+                o.status.success(),
+                "{} failed: {}",
+                cc[0],
+                String::from_utf8_lossy(&o.stderr)
+            );
             Some(obj)
         }
     }
@@ -53,9 +62,16 @@ fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
         .stack_size(256 << 20)
         .spawn(move || {
             // The enum ABI comes from the binary's build attributes, as in the CLI.
-            let copts = cverif::c::Options { short_enums: image.short_enums, ..copts };
+            let copts = cverif::c::Options {
+                short_enums: image.short_enums,
+                ..copts
+            };
             let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
-            let opts = Options { work_limit: 30_000, time_limit: Duration::from_secs(900), ..Default::default() };
+            let opts = Options {
+                work_limit: 30_000,
+                time_limit: Duration::from_secs(900),
+                ..Default::default()
+            };
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -92,7 +108,11 @@ fn constants_agree_with_compilers() {
     let src = corpus("fe_consts.c");
     for cc in [GCC, CLANG] {
         // Each compiler's default enum ABI and both explicit choices.
-        for (tag, extra) in [("default", &[][..]), ("short", &["-fshort-enums"][..]), ("int", &["-fno-short-enums"][..])] {
+        for (tag, extra) in [
+            ("default", &[][..]),
+            ("short", &["-fshort-enums"][..]),
+            ("int", &["-fno-short-enums"][..]),
+        ] {
             for level in ["-O0", "-O2"] {
                 let mut flags = extra.to_vec();
                 flags.push(level);
@@ -110,9 +130,10 @@ fn constants_agree_with_compilers() {
 #[test]
 fn enum_abi_follows_the_binary() {
     let src = corpus("fe_consts.c");
-    let (Some(short), Some(int)) =
-        (compile(GCC, &src, "abi-short", &["-fshort-enums", "-O1"]), compile(GCC, &src, "abi-int", &["-fno-short-enums", "-O1"]))
-    else {
+    let (Some(short), Some(int)) = (
+        compile(GCC, &src, "abi-short", &["-fshort-enums", "-O1"]),
+        compile(GCC, &src, "abi-int", &["-fno-short-enums", "-O1"]),
+    ) else {
         return;
     };
     let img = |p: &Path| Image::from_elf(&std::fs::read(p).unwrap()).unwrap();
@@ -120,9 +141,15 @@ fn enum_abi_follows_the_binary() {
     assert_eq!(img(&int).short_enums, Some(false));
     // Reading the source with the wrong ABI must be noticed, not silently accepted.
     let image = img(&int);
-    let wrong = cverif::c::Options { short_enums: Some(true), ..Default::default() };
+    let wrong = cverif::c::Options {
+        short_enums: Some(true),
+        ..Default::default()
+    };
     let prog = cverif::c::parse_files(std::slice::from_ref(&src), &wrong).unwrap();
-    let opts = Options { only: vec!["en_sizes".into()], ..Default::default() };
+    let opts = Options {
+        only: vec!["en_sizes".into()],
+        ..Default::default()
+    };
     let r = verify(&prog, &image, &opts);
     assert!(r.has_mismatch(), "{}", describe(&r));
 }
@@ -182,7 +209,11 @@ fn unsupported_constructs_are_local() {
     ];
     assert_eq!(r.funcs.len(), expect.len(), "{}", describe(&r));
     for (name, why) in expect {
-        let f = r.funcs.iter().find(|f| f.name == *name).unwrap_or_else(|| panic!("{name} missing"));
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == *name)
+            .unwrap_or_else(|| panic!("{name} missing"));
         match why {
             None => assert_eq!(f.status, Status::Proved, "{name}"),
             Some(w) => {
@@ -201,22 +232,36 @@ fn unsupported_constructs_are_local() {
 #[test]
 fn parse_errors_are_located() {
     let cases: &[(&str, u32, &str)] = &[
-        ("int ok(void) { return 1; }\nint bad(int x) { return x; }\nint 5x;\n", 3, "5x"),
+        (
+            "int ok(void) { return 1; }\nint bad(int x) { return x; }\nint 5x;\n",
+            3,
+            "5x",
+        ),
         ("typedef int t;\nstruct s { int a; ]; };\n", 2, "]"),
         ("int a;\n\n#include \"no_such_file_here.h\"\n", 3, "no_such_file_here.h"),
-        ("#if 1\nint a;\n#else\n#error unreachable\n#endif\n#error reached on purpose\n", 6, "reached on purpose"),
+        (
+            "#if 1\nint a;\n#else\n#error unreachable\n#endif\n#error reached on purpose\n",
+            6,
+            "reached on purpose",
+        ),
         ("int f(void);\nint g(void) = 3;\n", 2, "="),
     ];
     for (i, (text, line, token)) in cases.iter().enumerate() {
         let path = tmp(&format!("err{i}.c"));
         std::fs::write(&path, text).unwrap();
-        let e = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).expect_err(text);
+        let Err(e) = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()) else {
+            panic!("accepted: {text}");
+        };
         assert!(e.contains(&format!("err{i}.c:{line}:")), "case {i}: {e}");
         assert!(e.contains(token), "case {i}: {e} does not name {token}");
     }
     // An error inside a body does not stop the file: the function is marked instead.
     let path = tmp("err_body.c");
-    std::fs::write(&path, "int a(void) { return 1; }\nint b(void) { return 1 +; }\nint c(void) { return 3; }\n").unwrap();
+    std::fs::write(
+        &path,
+        "int a(void) { return 1; }\nint b(void) { return 1 +; }\nint c(void) { return 3; }\n",
+    )
+    .unwrap();
     let prog = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap();
     let f = |n: &str| prog.funcs.iter().find(|f| &*f.name == n).unwrap();
     assert!(f("a").unsupported.is_none() && f("c").unsupported.is_none());
@@ -233,26 +278,42 @@ fn translation_units_are_independent() {
     std::fs::write(
         &a,
         "#define SCALE 3\ntypedef unsigned short width_t;\nstruct item { int v; };\nstatic int table[] = {1, 2, 3};\n\
-         static int helper(int x) { return x * SCALE + table[1]; }\nint from_a(int x) { return helper(x) + (int)sizeof(width_t) + (int)sizeof(struct item); }\n",
+         void set_a(int v) { table[1] = v; }\nstatic int helper(int x) { return x * SCALE + table[1]; }\nint from_a(int x) { return helper(x) + (int)sizeof(width_t) + (int)sizeof(struct item); }\n",
     )
     .unwrap();
     std::fs::write(
         &b,
         "#ifdef SCALE\n#error macro leaked between files\n#endif\ntypedef unsigned char width_t;\nstruct item { char v[9]; };\n\
-         static const char table[] = \"xyz\";\nstatic int helper(int x) { return x - table[2]; }\n\
+         static int table[] = {7, 8, 9, 10};\nvoid set_b(int v) { table[3] = v; }\nstatic int helper(int x) { return x - table[3]; }\n\
          int from_b(int x) { return helper(x) + (int)sizeof(width_t) + (int)sizeof(struct item); }\n",
     )
     .unwrap();
     let prog = cverif::c::parse_files(&[a.clone(), b.clone()], &Default::default()).expect("both files parse");
     assert_eq!(prog.funcs.iter().filter(|f| &*f.name == "helper").count(), 2);
-    // Verified against each object file on its own, with both sources given.
-    for (src, func) in [(&a, "from_a"), (&b, "from_b")] {
-        let Some(obj) = compile(GCC, src, "tu", &["-O1", "-fno-inline"]) else {
-            return;
-        };
-        let r = check(&obj, &[a.clone(), b.clone()], Default::default());
-        let f = r.funcs.iter().find(|f| f.name == func).unwrap_or_else(|| panic!("{func} missing\n{}", describe(&r)));
+    // Both objects combined into one relocatable file, as a static library member would be.
+    let (Some(oa), Some(ob)) = (
+        compile(GCC, &a, "tu", &["-O1", "-fno-inline"]),
+        compile(GCC, &b, "tu", &["-O1", "-fno-inline"]),
+    ) else {
+        return;
+    };
+    let both = tmp("tu_both.o");
+    let out = Command::new(GCC[0])
+        .args(["-r", "-nostdlib", "-o"])
+        .arg(&both)
+        .arg(&oa)
+        .arg(&ob)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = check(&both, &[a.clone(), b.clone()], Default::default());
+    for func in ["from_a", "from_b"] {
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == func)
+            .unwrap_or_else(|| panic!("{func} missing\n{}", describe(&r)));
         assert_eq!(f.status, Status::Proved, "{}", describe(&r));
-        assert!(!r.has_mismatch(), "{}", describe(&r));
     }
+    assert!(!r.has_mismatch(), "{}", describe(&r));
 }

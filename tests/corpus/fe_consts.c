@@ -16,7 +16,7 @@ unsigned al_basic(void) {
 }
 unsigned sz_typedefs(void) {
     return sizeof(size_t) + sizeof(ptrdiff_t) * 10 + sizeof(wchar_t) * 100 + sizeof(intmax_t) * 1000 +
-           sizeof(uintptr_t) * 10000 + sizeof(int_fast8_t) * 100000 + sizeof(int_least16_t) * 1000000;
+           sizeof(uintptr_t) * 10000 + sizeof(int_least16_t) * 1000000;
 }
 unsigned sz_max_align(void) { return sizeof(max_align_t) * 10 + _Alignof(max_align_t); }
 

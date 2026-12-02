@@ -25,7 +25,10 @@ pub struct Options {
 impl Options {
     /// Options matching the ABI variant the binary records in its build attributes.
     pub fn for_image(image: &crate::image::Image) -> Options {
-        Options { short_enums: image.short_enums, ..Default::default() }
+        Options {
+            short_enums: image.short_enums,
+            ..Default::default()
+        }
     }
 }
 
@@ -44,7 +47,9 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
         let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &defs).map_err(|e| fmt_err(&[], &e))?;
         // File ids are per translation unit; rebase them onto the program-wide table.
         let base = prog.files.len() as u16;
-        let toks = pp.preprocess_file(path, &opts.forced_includes).map_err(|e| fmt_err(&pp.files, &e))?;
+        let toks = pp
+            .preprocess_file(path, &opts.forced_includes)
+            .map_err(|e| fmt_err(&pp.files, &e))?;
         let files: Vec<PathBuf> = pp.files.clone();
         let toks = toks
             .into_iter()
