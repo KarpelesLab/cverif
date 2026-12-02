@@ -250,7 +250,11 @@ const CLANG_TYPES: &str = "\
 fn version(s: &str) -> Option<(u32, u32, u32)> {
     s.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
         let mut it = w.split('.');
-        let v = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        let v = (
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+        );
         it.next().is_none().then_some(v)
     })
 }
@@ -285,11 +289,7 @@ impl Target {
         };
         // Debug info describes the compilation of the user's code; `.comment` may also name
         // the compiler of a library that was linked in.
-        let texts = image
-            .producer
-            .iter()
-            .chain(&image.meta.producers)
-            .chain(&image.comment);
+        let texts = image.producer.iter().chain(&image.meta.producers).chain(&image.comment);
         for text in texts {
             if t.compiler == Compiler::Unknown {
                 t.compiler = compiler_of(text);

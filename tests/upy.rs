@@ -248,7 +248,10 @@ fn calls_are_compared_as_calls() {
             // multiplication, which the prover may give up on.
             for name in ["skip_two", "tree_depth", "find_pool", "checked_mul"] {
                 assert!(
-                    matches!(status(&r, name), Status::Proved | Status::Bounded(_) | Status::Inconclusive(_)),
+                    matches!(
+                        status(&r, name),
+                        Status::Proved | Status::Bounded(_) | Status::Inconclusive(_)
+                    ),
                     "{ctx}: {name}\n{}",
                     describe(&r)
                 );
@@ -295,17 +298,17 @@ fn guessed_targets_and_null_paths() {
 #[test]
 fn calls_compared_as_calls_catch_differences() {
     const MUTANTS: [(u32, &str); 11] = [
-        (1, "use_mix"),    // an argument is wrong
-        (2, "use_mix"),    // two arguments are swapped
-        (3, "use_mix"),    // another function of the same type is called
-        (4, "use_store"),  // a store the callee can see comes after the call
-        (5, "use_reload"), // memory the callee may change is not read again
-        (6, "use_tail"),   // the result is changed after the call
-        (7, "use_many"),   // an argument on the stack is wrong
-        (8, "use_wide"),   // half of a 64-bit argument is wrong
-        (9, "use_pt"),     // a structure passed by value differs
+        (1, "use_mix"),     // an argument is wrong
+        (2, "use_mix"),     // two arguments are swapped
+        (3, "use_mix"),     // another function of the same type is called
+        (4, "use_store"),   // a store the callee can see comes after the call
+        (5, "use_reload"),  // memory the callee may change is not read again
+        (6, "use_tail"),    // the result is changed after the call
+        (7, "use_many"),    // an argument on the stack is wrong
+        (8, "use_wide"),    // half of a 64-bit argument is wrong
+        (9, "use_pt"),      // a structure passed by value differs
         (10, "use_narrow"), // a narrow argument differs
-        (11, "use_twice"), // the call is missing
+        (11, "use_twice"),  // the call is missing
     ];
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for modular in [true, false] {
@@ -327,7 +330,10 @@ fn calls_compared_as_calls_catch_differences() {
                     describe(&r)
                 );
                 // Out of budget the answer may be anything but a proof.
-                let tiny = Options { work_limit: 1, ..opts() };
+                let tiny = Options {
+                    work_limit: 1,
+                    ..opts()
+                };
                 let r = check(&obj, &["calls.c"], tiny);
                 assert_ne!(*status(&r, name), Status::Proved, "{ctx}: mutant {n} with no budget");
             }
@@ -360,7 +366,10 @@ fn compatible_types_across_units() {
                     assert_eq!(*status(&r, "dispatch"), Status::Proved, "{ctx}");
                 } else {
                     // `dispatch` has the type too: following every target recurses.
-                    assert!(matches!(status(&r, "dispatch"), Status::Proved | Status::Bounded(_)), "{ctx}");
+                    assert!(
+                        matches!(status(&r, "dispatch"), Status::Proved | Status::Bounded(_)),
+                        "{ctx}"
+                    );
                 }
             }
         }
@@ -404,7 +413,11 @@ fn headers_shared_between_units() {
 #[test]
 fn unparsable_file_does_not_stop_the_run() {
     let bad = tmp("unparsable.c");
-    std::fs::write(&bad, "int fine(void) { return 1; }\nint broken(int x) { return x; }\nint 5x;\n").unwrap();
+    std::fs::write(
+        &bad,
+        "int fine(void) { return 1; }\nint broken(int x) { return x; }\nint 5x;\n",
+    )
+    .unwrap();
     let files = [corpus("slots.c"), bad.clone(), corpus("modular.c")];
     let (prog, skipped) = cverif::c::parse_files_lenient(&files, &Default::default()).expect("parse");
     assert_eq!(skipped.len(), 1);
@@ -413,7 +426,10 @@ fn unparsable_file_does_not_stop_the_run() {
     // Nothing of the failed unit is kept, not even what came before the error.
     assert!(!prog.funcs.iter().any(|f| &*f.name == "fine"));
     for name in ["measure", "tree_depth"] {
-        assert!(prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()), "{name}");
+        assert!(
+            prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()),
+            "{name}"
+        );
     }
     assert_eq!(prog.units.len(), 2);
 }
@@ -475,11 +491,7 @@ fn micropython_sources(port: &Path) -> Vec<PathBuf> {
             } else if p.extension().is_some_and(|e| e == "P" || e == "d") {
                 // "build/py/gc.o: ../../py/gc.c ../../py/gc.h ..." (continued lines).
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
-                if let Some(src) = text
-                    .split_whitespace()
-                    .skip(1)
-                    .find(|w| w.ends_with(".c"))
-                {
+                if let Some(src) = text.split_whitespace().skip(1).find(|w| w.ends_with(".c")) {
                     out.push(port.join(src));
                 }
             }
@@ -503,7 +515,12 @@ fn micropython_minimal() {
     let elf = port.join("build/firmware.elf");
     let image = Image::from_elf(&std::fs::read(&elf).expect("build/firmware.elf")).expect("load ELF");
     let files = micropython_sources(&port);
-    assert!(files.len() > 100, "only {} sources found under {}", files.len(), port.display());
+    assert!(
+        files.len() > 100,
+        "only {} sources found under {}",
+        files.len(),
+        port.display()
+    );
     // The compiler's own header directories, as the build used them.
     let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
     let fortify = cc_fortify_level();
@@ -534,10 +551,7 @@ fn micropython_minimal() {
             };
             let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
             assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
-            let opts = Options {
-                jobs: 8,
-                ..budget()
-            };
+            let opts = Options { jobs: 8, ..budget() };
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -565,15 +579,23 @@ fn micropython_minimal() {
     assert!(r.data_issues.is_empty(), "{:#?}", r.data_issues);
     assert!(r.funcs.len() >= 600, "{} functions", r.funcs.len());
     assert!(proved >= MICROPYTHON_PROVED, "{proved} functions proved");
-    assert!(r.bin_coverage() >= MICROPYTHON_BINARY, "binary coverage {:.3}", r.bin_coverage());
-    assert!(r.src_coverage() >= MICROPYTHON_SOURCE, "source coverage {:.3}", r.src_coverage());
+    assert!(
+        r.bin_coverage() >= MICROPYTHON_BINARY,
+        "binary coverage {:.3}",
+        r.bin_coverage()
+    );
+    assert!(
+        r.src_coverage() >= MICROPYTHON_SOURCE,
+        "source coverage {:.3}",
+        r.src_coverage()
+    );
 }
 
 /// The floor `micropython_minimal` holds (gcc 16, `-Os`, Cortex-M4, work limit 30000),
 /// a little below what was measured so that compiler versions do not matter.
-const MICROPYTHON_PROVED: usize = 460;
-const MICROPYTHON_BINARY: f64 = 0.45;
-const MICROPYTHON_SOURCE: f64 = 0.12;
+const MICROPYTHON_PROVED: usize = 480;
+const MICROPYTHON_BINARY: f64 = 0.48;
+const MICROPYTHON_SOURCE: f64 = 0.13;
 
 /// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
 /// distributions build their compilers that way), which is then part of how the firmware

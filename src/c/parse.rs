@@ -1369,7 +1369,11 @@ impl<'a> Parser<'a> {
             && ra.is_union == rb.is_union
             && ra.size == rb.size
             && ra.fields.len() == rb.fields.len()
-            && ra.fields.iter().zip(&rb.fields).all(|(x, y)| x.name == y.name && x.offset == y.offset)
+            && ra
+                .fields
+                .iter()
+                .zip(&rb.fields)
+                .all(|(x, y)| x.name == y.name && x.offset == y.offset)
     }
 
     /// The rest of a designation after its first designator: more designators, then `=` and
@@ -2735,7 +2739,9 @@ impl<'a> Parser<'a> {
                     // run where the plain one would overflow the object, which is undefined
                     // in the first place: it is the plain call.
                     n if self.is("(") && fortified(n).is_some() => {
-                        let Some((plain, drop)) = fortified(n) else { unreachable!() };
+                        let Some((plain, drop)) = fortified(n) else {
+                            unreachable!()
+                        };
                         // Token positions of the commas between the arguments, then of the `)`.
                         let (mut depth, mut i, mut ends) = (0usize, self.pos, Vec::new());
                         loop {

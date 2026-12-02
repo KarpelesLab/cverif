@@ -516,7 +516,10 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     let image = image;
     let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
-    report.skipped_sources = skipped.iter().map(|(f, e)| (f.display().to_string(), e.clone())).collect();
+    report.skipped_sources = skipped
+        .iter()
+        .map(|(f, e)| (f.display().to_string(), e.clone()))
+        .collect();
     print_report(&report, &image, a.verbose, a.explain_flags);
     print_details(&report, &image, &prog, &a, style);
     if a.list_unsupported {

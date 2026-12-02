@@ -444,7 +444,11 @@ impl Program {
             || !rb.complete
             || (ra.size == rb.size
                 && ra.fields.len() == rb.fields.len()
-                && ra.fields.iter().zip(&rb.fields).all(|(x, y)| x.name == y.name && x.offset == y.offset))
+                && ra
+                    .fields
+                    .iter()
+                    .zip(&rb.fields)
+                    .all(|(x, y)| x.name == y.name && x.offset == y.offset))
     }
 
     /// May `a` and `b` be compatible types?  False only for types that certainly are not:
@@ -480,7 +484,10 @@ impl Program {
                 || !b.proto
                 || (a.variadic == b.variadic
                     && a.params.len() == b.params.len()
-                    && a.params.iter().zip(&b.params).all(|(&x, &y)| self.may_be_compatible(x, y, depth))))
+                    && a.params
+                        .iter()
+                        .zip(&b.params)
+                        .all(|(&x, &y)| self.may_be_compatible(x, y, depth))))
     }
 
     pub fn is_signed(&self, t: TypeId) -> bool {

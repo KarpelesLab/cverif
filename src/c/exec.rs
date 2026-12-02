@@ -1379,9 +1379,11 @@ impl<'a> CExec<'a> {
             if x.store
                 && !y.store
                 && !types_may_alias(p, &x, y)
-                && earlier[..i].iter().rev().take_while(|z| !z.store).any(|z| {
-                    z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
-                })
+                && earlier[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|z| !z.store)
+                    .any(|z| z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base)
             {
                 result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
                 if result.is_err() {
@@ -2371,7 +2373,12 @@ impl<'a> CExec<'a> {
                     // distinction for the callees it follows.
                     let env = self.env;
                     let mut known = None;
-                    for (id, _) in env.callable.iter().enumerate().filter(|&(id, &c)| c && !self.opaque[id]) {
+                    for (id, _) in env
+                        .callable
+                        .iter()
+                        .enumerate()
+                        .filter(|&(id, &c)| c && !self.opaque[id])
+                    {
                         let Some(addr) = env.func_addr[id] else { continue };
                         if ft.is_none_or(|ft| !p.funcs_may_be_compatible(ft, &p.funcs[id].ty, 0)) {
                             continue;
@@ -2698,7 +2705,11 @@ impl<'a> CExec<'a> {
         for &(addr, id) in &self.env.targets {
             let k = ctx.tm.konst(32, (addr | 1) as u64);
             let c = ctx.tm.eq(v, k);
-            if ft.is_some_and(|ft| !self.prog().funcs_may_be_compatible(ft, &self.prog().funcs[id as usize].ty, 0)) {
+            if ft.is_some_and(|ft| {
+                !self
+                    .prog()
+                    .funcs_may_be_compatible(ft, &self.prog().funcs[id as usize].ty, 0)
+            }) {
                 // Calling a function through a pointer to an incompatible type is undefined.
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
@@ -2708,7 +2719,6 @@ impl<'a> CExec<'a> {
         }
         Ok(None)
     }
-
 
     /// A call through a pointer to unknown code: an observable event whose target (compared
     /// with the address the binary branches to) is the pointer value itself.

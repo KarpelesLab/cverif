@@ -45,7 +45,10 @@ pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, St
 /// instead of failing the whole run: its functions simply have no source.  Returns the
 /// program and every file left out with its error.  Nothing of a failed unit is kept (the
 /// remaining files are parsed afresh), so no half-read declaration can influence a proof.
-pub fn parse_files_lenient(paths: &[PathBuf], opts: &Options) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
+pub fn parse_files_lenient(
+    paths: &[PathBuf],
+    opts: &Options,
+) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
     let mut paths = paths.to_vec();
     let mut skipped = Vec::new();
     loop {
@@ -71,7 +74,8 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .chain(opts.undefines.iter().map(|k| (k.clone(), None)))
             .collect();
-        let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &target, &defs).map_err(|e| (None, fmt_err(&[], &e)))?;
+        let mut pp =
+            lex::Preprocessor::new(opts.include_dirs.clone(), &target, &defs).map_err(|e| (None, fmt_err(&[], &e)))?;
         // File ids are per translation unit; rebase them onto the program-wide table.
         let base = prog.files.len() as u16;
         let toks = pp

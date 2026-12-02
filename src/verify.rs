@@ -3,11 +3,11 @@
 //! inputs and proves that every observable effect is identical.
 
 use crate::c::ast::{Program, Type, VOID};
+use crate::c::exec::INDIRECT;
 use crate::c::exec::{CEnv, CExec};
 use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
-use crate::c::exec::INDIRECT;
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -314,7 +314,9 @@ impl CallMap {
             _ => {
                 // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
                 let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
-                let &(_, at) = FORTIFIED_PRINTF.iter().find(|f| f.0 == plain && fortified == Some(plain))?;
+                let &(_, at) = FORTIFIED_PRINTF
+                    .iter()
+                    .find(|f| f.0 == plain && fortified == Some(plain))?;
                 ((0..n).map(|i| if i < at { i } else { i + 2 }).collect(), false)
             }
         };
@@ -1231,9 +1233,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
         *job.targets.borrow_mut() = cx.indirect.clone();
-        job.used.borrow_mut().extend(
-            (cx.events.iter()).filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied()),
-        );
+        job.used
+            .borrow_mut()
+            .extend((cx.events.iter()).filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied()));
         job.trace.borrow_mut().0 = (cx.events.iter())
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
@@ -1310,7 +1312,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let plain = name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"));
                 let name = match (differs, &map, plain) {
                     (Some(ev), Some(_), _) => ev.name.clone(),
-                    (_, _, Some(plain)) if cx.events.get(k).is_none_or(|ev| ev.name != name) && FORTIFIED.contains(&plain) => {
+                    (_, _, Some(plain))
+                        if cx.events.get(k).is_none_or(|ev| ev.name != name) && FORTIFIED.contains(&plain) =>
+                    {
                         plain.to_string()
                     }
                     _ => name,
@@ -1344,11 +1348,16 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     .flatten()
                     .and_then(|&fid| job.env.func_addr[fid as usize]);
                 if let Some(addr) = direct {
-                    let want = cx.indirect.iter().find(|t| t.0 == k).expect("indirect event has a target").1;
+                    let want = cx
+                        .indirect
+                        .iter()
+                        .find(|t| t.0 == k)
+                        .expect("indirect event has a target")
+                        .1;
                     let got = ctx.tm.konst(32, (addr | 1) as u64);
                     prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
                 } else if ev.name != name {
-                    if job.opaque_names.get(ev.name.as_str()).is_none() {
+                    if !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
                     if name.starts_with("__") && name.ends_with("_chk") {
@@ -1626,7 +1635,11 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     for _ in 0..MODULAR_RETRIES {
         let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
         let Some(c) = culprit else { return finish(o, spent) };
-        spent = (spent.0 + o.report.sat_calls, spent.1 + o.report.conflicts, spent.2 + o.report.work);
+        spent = (
+            spent.0 + o.report.sat_calls,
+            spent.1 + o.report.conflicts,
+            spent.2 + o.report.work,
+        );
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
