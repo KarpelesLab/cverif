@@ -911,8 +911,8 @@ impl Explanation {
         if let (Some(s), Some(b)) = (self.source, self.binary) {
             let (st, bt) = (pr.expr(s), pr.expr(b));
             let w = st.chars().count().max(bt.chars().count()).min(60);
-            let _ = writeln!(tail, "  source:    {}{}", pad(&st, w), val(s));
-            let _ = writeln!(tail, "  binary:    {}{}", pad(&bt, w), val(b));
+            let _ = writeln!(tail, "{}", format!("  source:    {}{}", pad(&st, w), val(s)).trim_end());
+            let _ = writeln!(tail, "{}", format!("  binary:    {}{}", pad(&bt, w), val(b)).trim_end());
             let d = pr.diff(s, b);
             if !(d.holes.len() == 1 && d.skeleton == d.holes[0].label) {
                 let _ = writeln!(tail, "  differ in: {}", d.skeleton);
