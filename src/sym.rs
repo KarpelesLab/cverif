@@ -410,7 +410,8 @@ impl Ctx {
     /// certainly accesses one object with two types, compilers see it too, and assuming the
     /// opposite would prove anything.
     fn model_consistent(&mut self) -> bool {
-        let sum = (self.pc.iter().chain(&self.ub)).fold(0u64, |h, &t| h.wrapping_mul(0x100_0000_01b3).wrapping_add(t as u64));
+        let sum =
+            (self.pc.iter().chain(&self.ub)).fold(0u64, |h, &t| h.wrapping_mul(0x100_0000_01b3).wrapping_add(t as u64));
         let key = (self.pc.len(), self.ub.len(), sum);
         if let Some((a, b, c, ok)) = self.model_sat
             && (a, b, c) == key

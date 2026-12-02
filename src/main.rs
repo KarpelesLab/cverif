@@ -620,7 +620,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         }
         if matches!(f.status, Status::Proved | Status::Bounded(_)) {
             if let Some(g) = &f.given {
-                line.push_str(&format!("  (for {g}: all callers)"));
+                line.push_str(&format!("  ({g})"));
             }
             if !f.assumes.is_empty() {
                 line.push_str(&format!("  (assuming {})", f.assumes.join(", ")));
@@ -653,7 +653,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         );
     }
     let aliasing = (r.funcs.iter())
-        .filter(|f| matches!(f.status, Status::Proved | Status::Bounded(_)) && f.assumes.iter().any(|a| a == "strict-aliasing"))
+        .filter(|f| {
+            matches!(f.status, Status::Proved | Status::Bounded(_)) && f.assumes.iter().any(|a| a == "strict-aliasing")
+        })
         .count();
     if aliasing > 0 {
         println!(

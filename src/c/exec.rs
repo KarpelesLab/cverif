@@ -42,6 +42,9 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// Per function and parameter, the values its callers pass when the function can only
+    /// be entered from them (see `c::callers`; filled in by the verifier).
+    pub callers: crate::c::callers::Callers,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Which type-based aliasing rules the source is held to.
@@ -555,6 +558,7 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            callers: Default::default(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             aliasing: Aliasing::default(),
         };
@@ -1389,7 +1393,9 @@ impl<'a> CExec<'a> {
         if ctx.region(addr).is_some() {
             return Ok(());
         }
-        let Some(size) = self.prog().size_of(ty) else { return Ok(()) };
+        let Some(size) = self.prog().size_of(ty) else {
+            return Ok(());
+        };
         let sp = self.seq_points;
         let side: Vec<(T, u32)> = (self.accesses.iter())
             .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr)

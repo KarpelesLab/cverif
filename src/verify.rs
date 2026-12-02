@@ -2172,6 +2172,18 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    verify_following(prog, image, env, fid, opts, &[])
+}
+
+/// The same with the callees in `follow` never compared as calls.
+fn verify_following(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    follow: &[u32],
+) -> FuncOutcome {
     let none = std::sync::Arc::new(vec![false; prog.funcs.len()]);
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
@@ -2181,6 +2193,9 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
+    for &f in follow {
+        opaque[f as usize] = false;
+    }
     let mut spent = (0u64, 0u64, 0u64);
     let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
         o.report.millis = start.elapsed().as_millis();
@@ -2392,6 +2407,40 @@ fn verify_attempt(
             pre.push(ctx.tm.ule(span, d));
         }
         args.push(v);
+    }
+    // A function that can only be entered from the calls in its translation unit is
+    // verified for the argument values those calls pass: the compiler specialises it for
+    // them (see `c::callers` for why that is the whole truth).
+    if !sym.global
+        && let Some(given) = env.callers.given.get(fid as usize)
+    {
+        let mut said = Vec::new();
+        for (i, set) in given.iter().enumerate() {
+            let (Some(set), Some(&v)) = (set, args.get(i)) else {
+                continue;
+            };
+            let w = ctx.tm.width(v);
+            let mut any = ctx.tm.fals();
+            for &c in set {
+                let k = ctx.tm.konst(w, c);
+                let eq = ctx.tm.eq(v, k);
+                any = ctx.tm.or(any, eq);
+            }
+            pre.push(any);
+            let vals: Vec<String> = set.iter().map(|c| c.to_string()).collect();
+            let name = f
+                .locals
+                .get(i)
+                .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string());
+            said.push(match (set.first(), set.last()) {
+                (Some(&a), Some(&b)) if set.len() > 2 && b - a + 1 == set.len() as u64 => format!("{name} in {a}..{b}"),
+                _ if set.len() == 1 => format!("{name} = {}", vals[0]),
+                _ => format!("{name} in {{{}}}", vals.join(", ")),
+            });
+        }
+        if !said.is_empty() {
+            out.report.given = Some(format!("for {}: all callers", said.join(", ")));
+        }
     }
     if f.variadic_def {
         // The variable arguments: whatever the caller left in the remaining argument
@@ -2873,6 +2922,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         env.callable = callable(prog, image, &env);
     }
     env.aliasing = opts.aliasing;
+    env.callers = crate::c::callers::callers(prog);
     let env = env;
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();
@@ -2885,7 +2935,9 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
         .map(|(fid, _)| fid as u32)
         .collect();
-    for o in run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts)) {
+    let mut outs = run_jobs(&todo, opts.jobs, |fid| verify_function(prog, image, &env, fid, opts));
+    private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
@@ -3045,6 +3097,106 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     report
+}
+
+/// Functions with internal linkage that differ from their source when compared on their own.
+///
+/// How a function is called that only the calls of its translation unit can enter is the
+/// compiler's business: clang drops an argument the function does not use, or the result
+/// when every caller ignores it, and keeps the symbol's name.  Compared under the source's
+/// signature such a function differs, yet nothing is wrong.  What is meaningful is the
+/// function together with its callers, so each caller is verified again with the function
+/// followed on both sides:
+///
+/// * every caller is proved: the function does what its source says wherever it is
+///   called, and is reported proved as called;
+/// * a caller differs: the difference stands;
+/// * otherwise the function is inconclusive, since a difference in the convention and a
+///   wrong function cannot be told apart.
+fn private_conventions(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    todo: &[u32],
+    outs: &mut [FuncOutcome],
+) {
+    let info = &env.callers;
+    let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
+    for i in 0..todo.len() {
+        let fid = todo[i];
+        let Status::Mismatch(why) = &outs[i].report.status else {
+            continue;
+        };
+        let why = why.clone();
+        let local = env.func_addr[fid as usize]
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| !s.global);
+        if !local || !info.private.get(fid as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        // The callers that exist in the binary; a caller that does not (it was inlined) is
+        // part of its own callers.
+        let (mut callers, mut seen, mut stack) = (Vec::new(), HashSet::new(), info.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
+            }
+            if verified(c) {
+                callers.push(c);
+            } else {
+                stack.extend(info.callers[c as usize].iter().copied());
+            }
+        }
+        if callers.is_empty() {
+            continue;
+        }
+        callers.sort_unstable();
+        let again = run_jobs(&callers, opts.jobs, |c| {
+            verify_following(prog, image, env, c, opts, &[fid])
+        });
+        if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
+            continue;
+        }
+        let names: Vec<String> = callers
+            .iter()
+            .map(|&c| prog.funcs[c as usize].name.to_string())
+            .collect();
+        if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+            let mut modulo: Vec<(String, String)> = Vec::new();
+            let mut paths = 0;
+            for (o, &c) in again.into_iter().zip(&callers) {
+                paths += o.report.paths;
+                for m in &o.report.modulo {
+                    if !modulo.contains(m) {
+                        modulo.push(m.clone());
+                    }
+                }
+                match todo.iter().position(|&t| t == c) {
+                    Some(k) => outs[k] = o,
+                    None => {
+                        outs[i].cov.extend(o.cov);
+                        outs[i].bytes.extend(o.bytes);
+                    }
+                }
+            }
+            let r = &mut outs[i].report;
+            r.status = Status::Proved;
+            r.paths = paths;
+            r.modulo = modulo;
+            r.detail = None;
+            r.given = Some(format!(
+                "as called from {}: the compiler changed how this internal function is called",
+                names.join(", ")
+            ));
+        } else {
+            let r = &mut outs[i].report;
+            r.status = Status::Inconclusive(format!(
+                "an internal function the compiler may call in its own way: on its own it differs ({why}), and followed from its callers ({}) not all of them are proved",
+                names.join(", ")
+            ));
+        }
+    }
 }
 
 /// Does a value of this type contain a floating-point number?

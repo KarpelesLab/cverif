@@ -119,7 +119,11 @@ impl Toolchain {
     fn compile_flag(&self, file: &str, level: &str, flag: &str) -> PathBuf {
         let src = corpus(file);
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let obj = tmp(&format!("{stem}-{}{level}-{}.o", self.name, flag.trim_start_matches("-D")));
+        let obj = tmp(&format!(
+            "{stem}-{}{level}-{}.o",
+            self.name,
+            flag.trim_start_matches("-D")
+        ));
         build(
             Command::new(self.cc)
                 .args(self.flags)
@@ -352,7 +356,12 @@ fn strict_aliasing_as_compilers_implement_it() {
             for aliasing in [Aliasing::Standard, Aliasing::Off] {
                 let r = check(&obj, &["aliasing.c"], mode(aliasing));
                 for name in &FUNCS[3..] {
-                    assert_eq!(*status(&r, name), Status::Proved, "{ctx} {aliasing:?}: {name}\n{}", describe(&r));
+                    assert_eq!(
+                        *status(&r, name),
+                        Status::Proved,
+                        "{ctx} {aliasing:?}: {name}\n{}",
+                        describe(&r)
+                    );
                 }
                 assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx} {aliasing:?}");
             }
@@ -382,7 +391,69 @@ fn strict_aliasing_as_compilers_implement_it() {
         let obj = tc.compile_flag("aliasing.c", "-Os", "-fno-strict-aliasing");
         let r = check(&obj, &["aliasing.c"], mode(Aliasing::Off));
         for name in FUNCS {
-            assert_eq!(*status(&r, name), Status::Proved, "{} -fno-strict-aliasing: {name}\n{}", tc.name, describe(&r));
+            assert_eq!(
+                *status(&r, name),
+                Status::Proved,
+                "{} -fno-strict-aliasing: {name}\n{}",
+                tc.name,
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// Functions with internal linkage that the compiler fits to their callers: tests narrowed
+/// to the argument values that are passed, an unused argument or an unused result dropped.
+/// Such a function is verified for what its callers pass, or together with them, and the
+/// report says so; a function anything can call is verified for everything.
+#[test]
+fn internal_functions_fitted_to_their_callers() {
+    // (mutant, the functions one of which must be reported)
+    const MUTANTS: [(u32, &[&str]); 8] = [
+        (1, &["emit"]),
+        (2, &["emit_w1"]),
+        (3, &["scale"]),
+        (4, &["open_mode"]),
+        (5, &["any_mode"]),
+        (6, &["bumped"]),
+        (7, &["unused_arg", "drop_arg"]),
+        (8, &["always_five", "const_result"]),
+    ];
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            for modular in [true, false] {
+                let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
+                all_proved(&r, &ctx, &[]);
+                // Never a condition on a function that can be entered from elsewhere.
+                for f in &r.funcs {
+                    let fitted = ["emit", "scale", "scale_twice", "bump", "unused_arg", "always_five"];
+                    assert!(
+                        f.given.is_none() || fitted.contains(&f.name.as_str()),
+                        "{ctx}: {} is verified for some arguments only\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+                for (n, names) in MUTANTS {
+                    let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["specialise.c"], opts());
+                    let hit = (r.funcs.iter())
+                        .any(|f| matches!(f.status, Status::Mismatch(_)) && names.contains(&f.name.as_str()));
+                    assert!(hit, "{ctx}: mutant {n} not detected\n{}", describe(&r));
+                    // Where every callee is followed, its callers differ as well.
+                    for f in r.funcs.iter().filter(|_| modular) {
+                        let related = names.contains(&f.name.as_str());
+                        assert!(
+                            related || !matches!(f.status, Status::Mismatch(_)),
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
         }
     }
 }
