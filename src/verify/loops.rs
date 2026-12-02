@@ -20,7 +20,7 @@
 //! bounded exploration; nothing found here is ever reported as a difference.
 
 use super::*;
-use crate::c::ast::{BinOp, Body, EK, Expr, Term};
+use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
 use crate::c::exec::CutSnap;
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
@@ -52,6 +52,10 @@ enum Cand {
     Rel(usize, View),
     /// A machine location holds `a * view(source location) + b`.
     Lin(usize, View, u64, T),
+    /// A machine location holds the value an expression of the source has in the source's
+    /// state (the index is into `Cut::exprs`): what the compiler computed once and kept, such
+    /// as the address of the element a loop is at, or a value loaded before the loop.
+    Val(usize, View),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,6 +100,8 @@ struct Cut {
     /// The branch that leads into the cut block, known to have been taken on arrival.
     pred: Option<(usize, bool)>,
     pred_exprs: Vec<(Expr, bool)>,
+    /// Expressions of the source whose value a machine location may hold (`Cand::Val`).
+    exprs: std::rc::Rc<Vec<Expr>>,
     /// Comparisons between variables of the source believed to hold on every arrival.
     facts: Vec<(Expr, bool)>,
     fail_facts: BTreeSet<usize>,
@@ -179,7 +185,7 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
     let mut heads: Vec<usize> = back.iter().map(|e| e.1).collect();
     heads.sort_unstable();
     heads.dedup();
-    heads
+    let loops = heads
         .into_iter()
         .map(|head| {
             let mut inside: HashSet<usize> = HashSet::from([head]);
@@ -198,6 +204,34 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
                 }
             }
             cands.push(head);
+            (cands, inside)
+        })
+        .collect::<Vec<_>>();
+    // Where the compiler rotated the loop or moved its test, the machine code's loop passes
+    // its own block boundaries at other points of the source's loop: the blocks that end an
+    // iteration, and those a branch inside the loop leads to.  Blocks of an inner loop are
+    // left to that loop.
+    let sets: Vec<HashSet<usize>> = loops.iter().map(|l| l.1.clone()).collect();
+    loops
+        .into_iter()
+        .map(|(mut cands, inside)| {
+            let head = *cands.last().expect("the head");
+            let inner = |b: usize| sets.iter().any(|o| o.len() < inside.len() && o.contains(&b) && o.is_subset(&inside));
+            let mut more: Vec<usize> = Vec::new();
+            for &b in &inside {
+                if cands.contains(&b) || inner(b) {
+                    continue;
+                }
+                let latch = succ[b].contains(&head);
+                let joined = preds[b].iter().filter(|q| inside.contains(q)).count() >= 2;
+                let after_br = preds[b].iter().any(|&q| inside.contains(&q) && matches!(body.blocks[q].term, Term::Br(..)));
+                if latch || joined || after_br {
+                    more.push(b);
+                }
+            }
+            more.sort_unstable();
+            more.truncate(6);
+            cands.extend(more);
             CLoop { cands }
         })
         .collect()
@@ -283,6 +317,167 @@ fn simple_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
         }
     }
     out
+}
+
+/// The value of a side-effect-free expression of the source in a given state of its memory.
+/// This is a function of the state and nothing more: it assumes nothing about the pointers it
+/// goes through, and need not be what the C semantics would give where that is undefined.  It
+/// only serves to state candidate facts, which are proved before they are relied upon.
+fn value_of(ctx: &mut Ctx, job: &Job, mem: &Mem, e: &Expr) -> Option<T> {
+    let p = job.prog;
+    let f = &p.funcs[job.fid as usize];
+    fn addr(ctx: &mut Ctx, job: &Job, mem: &Mem, e: &Expr) -> Option<T> {
+        let p = job.prog;
+        let f = &p.funcs[job.fid as usize];
+        match &e.kind {
+            EK::Local(i) => {
+                let l = f.locals.get(*i as usize)?;
+                Some(ctx.private_base(&format!("&{}.{}#{i}@1", f.name, l.name)))
+            }
+            EK::Global(g) => job.env.global_addr[*g as usize].map(|a| ctx.tm.konst(32, a as u64)),
+            EK::Deref(x) => value_of(ctx, job, mem, x),
+            EK::Member(x, off) => {
+                let a = addr(ctx, job, mem, x)?;
+                Some(ctx.tm.add_const(a, *off as u64))
+            }
+            _ => None,
+        }
+    }
+    let _ = f;
+    if p.is_float(e.ty) {
+        return None;
+    }
+    match &e.kind {
+        EK::Const(c) => Some(ctx.tm.konst(p.bits(e.ty), *c)),
+        EK::Addr(x) => addr(ctx, job, mem, x),
+        EK::Load(x) => {
+            if p.is_volatile(x.ty) || !p.is_scalar(e.ty) {
+                return None;
+            }
+            let size = p.size_of(e.ty).filter(|s| matches!(s, 1 | 2 | 4))?;
+            let a = addr(ctx, job, mem, x)?;
+            let env = job.env;
+            let epoch = mem.epoch;
+            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+            Some(ctx.mem_read(mem, a, size as u8, &mut init))
+        }
+        EK::Cast(x) => {
+            if p.is_float(x.ty) || !p.is_scalar(e.ty) || !p.is_scalar(x.ty) || matches!(p.ty(e.ty), Type::Bool) {
+                return None;
+            }
+            let v = value_of(ctx, job, mem, x)?;
+            Some(ctx.tm.resize(v, p.bits(e.ty), p.is_signed(x.ty)))
+        }
+        EK::Bin(op, a, b) => {
+            let (x, y) = (value_of(ctx, job, mem, a)?, value_of(ctx, job, mem, b)?);
+            if ctx.tm.width(x) != ctx.tm.width(y) {
+                return None;
+            }
+            Some(match op {
+                BinOp::Add => ctx.tm.add(x, y),
+                BinOp::Sub => ctx.tm.sub(x, y),
+                BinOp::Mul => ctx.tm.mul(x, y),
+                BinOp::And => ctx.tm.and(x, y),
+                BinOp::Or => ctx.tm.or(x, y),
+                BinOp::Xor => ctx.tm.xor(x, y),
+                _ => return None,
+            })
+        }
+        EK::PtrAdd(a, i, size) => {
+            let (x, y) = (value_of(ctx, job, mem, a)?, value_of(ctx, job, mem, i)?);
+            if ctx.tm.width(x) != 32 {
+                return None;
+            }
+            let y = ctx.tm.resize(y, 32, p.is_signed(i.ty));
+            let scaled = ctx.tm.scale(y, *size as u64);
+            Some(ctx.tm.add(x, scaled))
+        }
+        _ => None,
+    }
+}
+
+/// Expressions of the function whose value the machine code may keep in a register or a stack
+/// slot across the iterations of a loop: every side-effect-free subexpression that is more than
+/// a variable or a constant, and the address of whatever is read through a pointer.
+fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
+    fn simple(p: &Program, e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
+            EK::Load(x) => !p.is_volatile(x.ty) && simple(p, x),
+            EK::Deref(x) | EK::Member(x, _) | EK::Addr(x) | EK::Cast(x) => simple(p, x),
+            EK::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
+                simple(p, a) && simple(p, b)
+            }
+            EK::PtrAdd(a, b, _) => simple(p, a) && simple(p, b),
+            _ => false,
+        }
+    }
+    fn walk(p: &Program, e: &Expr, out: &mut Vec<Expr>) {
+        let children: Vec<&Expr> = match &e.kind {
+            EK::Deref(x)
+            | EK::Member(x, _)
+            | EK::BitField(x, ..)
+            | EK::Addr(x)
+            | EK::Load(x)
+            | EK::Cast(x)
+            | EK::Neg(x)
+            | EK::BitNot(x)
+            | EK::LogNot(x) => vec![x],
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => vec![a, b],
+            EK::Cond(a, b, c) => vec![a, b, c],
+            EK::Call(f, args) => std::iter::once(&**f).chain(args.iter()).collect(),
+            _ => Vec::new(),
+        };
+        for c in children {
+            walk(p, c, out);
+        }
+        if !simple(p, e) || p.is_float(e.ty) {
+            return;
+        }
+        match &e.kind {
+            // The address of what is accessed, and what is read through a pointer.
+            EK::Deref(_) | EK::Member(..) => {
+                let mut a = e.clone();
+                a.kind = EK::Addr(Box::new(e.clone()));
+                out.push(a);
+            }
+            EK::Load(x) if !matches!(x.kind, EK::Local(_)) => out.push(e.clone()),
+            EK::Bin(..) | EK::PtrAdd(..) => out.push(e.clone()),
+            EK::Cast(x) if !matches!(x.kind, EK::Const(_)) && p.is_scalar(e.ty) && p.bits(e.ty) != p.bits(x.ty) => {
+                out.push(e.clone())
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for b in &body.blocks {
+        for op in &b.ops {
+            match &op.kind {
+                crate::c::ast::OpKind::Eval(e) => walk(p, e, &mut found),
+                crate::c::ast::OpKind::Init { items, .. } => {
+                    for (_, e) in items {
+                        walk(p, e, &mut found);
+                    }
+                }
+            }
+        }
+        match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) => walk(p, e, &mut found),
+            Term::Ret(Some(e)) => walk(p, e, &mut found),
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    found.retain(|e| seen.insert(format!("{:?}", e.kind)));
+    found.truncate(96);
+    found
 }
 
 /// Could `t` be the address of (part of) a private object?  Indeterminate contents of private
@@ -430,6 +625,11 @@ struct Pair {
 struct Explored {
     c: Vec<CutSnap>,
     m: Vec<MachSnap>,
+    /// Targets of the machine code's backward jumps.
+    back: Vec<u32>,
+    /// What held on the explored path (path condition and assumptions), to compare the values
+    /// seen along it.
+    known: Vec<T>,
 }
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -443,10 +643,12 @@ fn explore(
     depths: &[usize],
 ) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
-    let mut best: Option<(usize, Vec<bool>, Vec<u32>)> = None;
+    let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>)> = None;
     'search: for &depth in depths {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
+        // Some path was cut short by the depth: a deeper search can find more.
+        let mut deeper = false;
         for _ in 0..48 {
             ctx.restart(pre);
             let ctl = SegCtl {
@@ -459,18 +661,14 @@ fn explore(
                         .iter()
                         .filter(|l| end.cx.cut_snaps.iter().filter(|s| s.block == l.cands[0]).count() >= 2)
                         .count();
-                    let targets: Vec<u32> = end
-                        .m
-                        .back_targets
-                        .iter()
-                        .copied()
-                        .filter(|&a| a >= range.0 && a < range.1)
-                        .collect();
+                    let within = |a: &u32| *a >= range.0 && *a < range.1;
+                    let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
+                    let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
                     // Prefer a path on which the machine code looped too.
                     let score = twice * 2 + usize::from(!targets.is_empty());
                     if twice > 0 && best.as_ref().is_none_or(|b| score > b.0) {
                         let done = twice == loops.len() && !targets.is_empty();
-                        best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets));
+                        best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets, leaders));
                         if done {
                             break 'search;
                         }
@@ -483,12 +681,16 @@ fn explore(
                     return None;
                 }
                 Err(e) => {
+                    deeper |= matches!(&e, Stop::Truncated(_));
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!("explore path: {e:?}");
                     }
                 }
             }
             if !ctx.next_path() {
+                if deeper {
+                    break;
+                }
                 break 'search;
             }
         }
@@ -496,11 +698,16 @@ fn explore(
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("explore: best {best:x?}");
     }
-    let (_, decisions, targets) = best?;
-    if targets.is_empty() {
+    let (_, decisions, back, mut targets) = best?;
+    if back.is_empty() {
         return None;
     }
-    // Replay the same path, now watching the targets of the machine's backward jumps.
+    for &a in &back {
+        if !targets.contains(&a) {
+            targets.push(a);
+        }
+    }
+    // Replay the same path, now watching the block boundaries the machine code passed.
     ctx.limits.max_depth = decisions.len();
     ctx.decisions = decisions;
     ctx.restart(pre);
@@ -510,9 +717,13 @@ fn explore(
         ..Default::default()
     };
     let end = run_seg(ctx, job, &ctl).ok()?;
+    let mut known = ctx.pc.clone();
+    known.extend_from_slice(&ctx.ub);
     Some(Explored {
         c: end.cx.cut_snaps,
         m: end.m.cut_snaps,
+        back,
+        known,
     })
 }
 
@@ -594,6 +805,10 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         ),
         None => (None, None),
     };
+    let exprs = std::rc::Rc::new(value_exprs(p, f.body.as_ref()?));
+    let ev1: Vec<Option<T>> = exprs.iter().map(|e| value_of(ctx, job, &c1.mem, e)).collect();
+    let ev2: Option<Vec<Option<T>>> =
+        second.map(|(c2, _)| exprs.iter().map(|e| value_of(ctx, job, &c2.mem, e)).collect());
     for i in 0..c_locs.len() {
         if cv2.as_ref().is_none_or(|v| v[i] == cv1[i]) {
             c_locs[i].cands.push(Cand::Inv(cv1[i]));
@@ -638,11 +853,38 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                     continue;
                 }
                 let also = match (&cv2, &mv2) {
-                    (Some(c2), Some(m2)) => apply_view(ctx, c2[j], view, w) == Some(m2[i]),
+                    (Some(c2), Some(m2)) => match apply_view(ctx, c2[j], view, w) {
+                        Some(t2) => same_on_path(ctx, ex, t2, m2[i]),
+                        None => false,
+                    },
                     _ => true,
                 };
                 if also {
                     l.cands.push(Cand::Rel(j, view));
+                }
+            }
+        }
+        // Equal to the value of an expression of the source at every arrival seen.
+        if matches!(l.place, Place::Reg(_)) || w == 32 {
+            for (k, v1) in ev1.iter().enumerate() {
+                let Some(v1) = *v1 else { continue };
+                for view in views(ctx.tm.width(v1), w) {
+                    if !matches!(view, View::Same | View::Zext | View::Sext) {
+                        continue;
+                    }
+                    if apply_view(ctx, v1, view, w) != Some(mv1[i]) || ctx.tm.as_const(mv1[i]).is_some() {
+                        continue;
+                    }
+                    let also = match (&ev2, &mv2) {
+                        (Some(e2), Some(m2)) => match e2[k].and_then(|v| apply_view(ctx, v, view, w)) {
+                            Some(t2) => same_on_path(ctx, ex, t2, m2[i]),
+                            None => false,
+                        },
+                        _ => true,
+                    };
+                    if also && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
+                        l.cands.push(Cand::Val(k, view));
+                    }
                 }
             }
         }
@@ -708,6 +950,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         c_full,
         pred,
         pred_exprs,
+        exprs,
         facts: simple_facts(p, f.body.as_ref()?),
         fail_facts: BTreeSet::new(),
         world_same,
@@ -723,9 +966,35 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     })
 }
 
-fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], w: u8) -> Option<T> {
+/// Are the two values equal on the explored path?  Only a hint for choosing candidates.
+fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
+    if a == b {
+        return true;
+    }
+    if ctx.tm.width(a) != ctx.tm.width(b) || ctx.check_deadline().is_err() {
+        return false;
+    }
+    let e = ctx.tm.eq(a, b);
+    matches!(ctx.prover.prove(&mut ctx.tm, &ex.known, e), crate::bv::Verdict::Proved)
+}
+
+/// The values, in the state `mem` of the source, of the expressions the facts in force refer to.
+fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>> {
+    let mut used = vec![false; cut.exprs.len()];
+    for l in &cut.m_locs {
+        if let Some(Cand::Val(k, _)) = l.cands.get(l.active) {
+            used[*k] = true;
+        }
+    }
+    (0..cut.exprs.len())
+        .map(|k| if used[k] { value_of(ctx, job, mem, &cut.exprs[k]) } else { None })
+        .collect()
+}
+
+fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], w: u8) -> Option<T> {
     match cand {
         Cand::Inv(v) => Some(*v),
+        Cand::Val(k, view) => apply_view(ctx, (*evals.get(*k)?)?, *view, w),
         Cand::Rel(j, view) => apply_view(ctx, cvals[*j], *view, w),
         Cand::Lin(j, view, a, b) => {
             let v = apply_view(ctx, cvals[*j], *view, w)?;
@@ -782,13 +1051,14 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         .iter()
         .map(|l| c_read(ctx, job, &end.cx.mem, l.place))
         .collect();
+    let evals = expr_values(ctx, job, cut, &end.cx.mem);
     // Locations thought constant that moved by a constant instead: (location, old value, change).
     let mut c_moved: Vec<(usize, T, i64)> = Vec::new();
     let mut m_moved: Vec<(usize, T, i64)> = Vec::new();
     for (i, l) in cut.c_locs.iter().enumerate() {
         match l.cands.get(l.active) {
             Some(cand) => {
-                let ok = match expected(ctx, cand, &cvals, l.width()) {
+                let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
                     Some(want) => holds(ctx, cvals[i], want),
                     None => false,
                 };
@@ -816,7 +1086,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         let got = m_read(ctx, job, &end.m.regs, &end.m.mem, l.place);
         match l.cands.get(l.active) {
             Some(cand) => {
-                let ok = match expected(ctx, cand, &cvals, l.width()) {
+                let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
                     Some(want) => holds(ctx, got, want),
                     None => false,
                 };
@@ -925,7 +1195,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
 }
 
 /// An arbitrary state satisfying the relation of `cut`.
-fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
+fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     let tag = format!("hv{}", cut.id);
     let fresh_epoch = 0x4000_0000 + ((cut.id as u32) << 16);
     let mut c_mem = Mem::default();
@@ -945,18 +1215,19 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
             unreachable!()
         };
         let v = match l.cands.get(l.active) {
-            Some(cand) => expected(ctx, cand, &cvals, size * 8)?,
+            Some(cand) => expected(ctx, cand, &cvals, &[], size * 8)?,
             None => ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8),
         };
         let a = ctx.tm.add_const(base, off as u64);
         ctx.mem_write(&mut c_mem, a, size, v);
         cvals.push(v);
     }
+    let evals = expr_values(ctx, job, cut, &c_mem);
     let mut regs = [ctx.tm.konst(32, 0); 16];
     for (i, l) in cut.m_locs.iter().enumerate() {
         let w = l.width();
         let v = match l.cands.get(l.active) {
-            Some(cand) => expected(ctx, cand, &cvals, w)?,
+            Some(cand) => expected(ctx, cand, &cvals, &evals, w)?,
             None => ctx.named_sym(&format!("{tag}.m{i}.{w}"), w),
         };
         match l.place {
@@ -987,7 +1258,7 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             let init = match start {
-                Some(j) => Some(start_state(ctx, &cuts[j]).ok_or_else(|| fail("no start state"))?),
+                Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
                 None => None,
             };
             let mut exprs: Vec<(Expr, bool)> = Vec::new();
@@ -1128,17 +1399,30 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                     for s in &ex.m {
                         *counts.entry(s.pc).or_default() += 1;
                     }
+                    let c_ev: Vec<u32> = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev).collect();
                     for (pc, nm) in counts {
-                        if plain {
-                            let pair = Pair {
-                                block,
-                                pc,
-                                lead: 1,
-                                ratio: 1,
-                            };
-                            pairs.push((nc.abs_diff(nm) * 4 + order, pair));
+                        let is_back = ex.back.contains(&pc);
+                        if plain && (nm >= 2 || is_back) {
+                            // The two sides have performed the same events whenever they are
+                            // at corresponding points; `lead` is 2 where the machine code only
+                            // gets there after the source has been there once.
+                            let m_ev: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
+                            for lead in 1..=2usize {
+                                if nc < lead || !c_ev[lead - 1..].iter().zip(&m_ev).all(|(a, b)| a == b) {
+                                    continue;
+                                }
+                                let pair = Pair {
+                                    block,
+                                    pc,
+                                    lead,
+                                    ratio: 1,
+                                };
+                                let score = (nc + 1 - lead).abs_diff(nm) * 4 + order + 3 * usize::from(!is_back);
+                                pairs.push((score + 2 * (lead - 1), pair));
+                                break;
+                            }
                         }
-                        if stage == 1 && nm >= 2 && nc > nm {
+                        if stage == 1 && is_back && nm >= 2 && nc > nm {
                             // `ratio` source iterations per machine iteration, after `lead` of them.
                             let (low, high) = (nc.div_ceil(nm + 1).max(2), (nc - 1) / (nm - 1));
                             for ratio in (low..=high).rev().take(4) {
@@ -1154,7 +1438,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                     }
                 }
                 pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
-                pairs.truncate(if stage == 0 { 6 } else { 30 });
+                pairs.truncate(if stage == 0 { 8 } else { 30 });
                 if !pairs.is_empty() {
                     per_loop.push(pairs.into_iter().map(|p| p.1).collect());
                 }
@@ -1162,6 +1446,12 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
             // One loop at a time first, then all loops together.
             let mut plans: Vec<Vec<Pair>> = per_loop.iter().flatten().map(|&p| vec![p]).collect();
             if per_loop.len() >= 2 && plain {
+                // With several loops, the likeliest cut of each together comes first: a loop
+                // without a cut point can only be unrolled.
+                let first: Vec<Pair> = per_loop.iter().map(|p| p[0]).collect();
+                if (0..first.len()).all(|i| (0..i).all(|j| first[i].pc != first[j].pc && first[i].block != first[j].block)) {
+                    plans.insert(0, first);
+                }
                 let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
                 for pairs in &per_loop {
                     let mut next = Vec::new();
@@ -1208,6 +1498,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                                     .map(|c| match c {
                                         Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
                                         Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
+                                        Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
                                         Cand::Lin(j, _, a, b) => {
                                             format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))
                                         }

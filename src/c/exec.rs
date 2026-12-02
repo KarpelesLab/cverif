@@ -1167,6 +1167,8 @@ pub struct CutSnap {
     pub block: usize,
     pub mem: Mem,
     pub last_br: Option<(usize, bool)>,
+    /// Events performed before this arrival.
+    pub nev: u32,
 }
 
 /// How the execution of a function body ended.
@@ -3279,6 +3281,7 @@ impl<'a> CExec<'a> {
                         block: b,
                         mem: self.mem.clone(),
                         last_br: self.last_br,
+                        nev: self.events.len() as u32,
                     });
                     if self.cut_snaps.len() >= self.cut_stop {
                         return Ok(BodyEnd::Cut(b));

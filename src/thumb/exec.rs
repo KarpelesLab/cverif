@@ -106,6 +106,9 @@ pub struct Machine {
     pub at_start: bool,
     /// Targets of backward jumps taken so far.
     pub back_targets: Vec<u32>,
+    /// Addresses at which a basic block was entered so far: jump targets and what follows a
+    /// conditional branch.
+    pub leaders: Vec<u32>,
     /// Number of events (calls, system instructions) matched so far; kept by the driver.
     pub nev: u32,
     /// The store being executed also moves the stack pointer (a push).
@@ -131,6 +134,8 @@ pub struct MachSnap {
     pub pc: u32,
     pub regs: [T; 16],
     pub mem: Mem,
+    /// Events matched before this arrival.
+    pub nev: u32,
 }
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
@@ -233,6 +238,7 @@ impl Machine {
             cut_snaps: Vec::new(),
             at_start: false,
             back_targets: Vec::new(),
+            leaders: Vec::new(),
             nev: 0,
             sp_store: false,
             trace: None,
@@ -1320,6 +1326,7 @@ impl Machine {
             }
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
+                self.leader(next);
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1345,6 +1352,7 @@ impl Machine {
                 let zero = ctx.tm.konst(32, 0);
                 let z = ctx.tm.eq(v, zero);
                 let c = if nonzero { ctx.tm.not(z) } else { z };
+                self.leader(next);
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1733,6 +1741,9 @@ impl Machine {
                 if addr <= self.pc && ret_to.is_none() && !self.back_targets.contains(&addr) {
                     self.back_targets.push(addr);
                 }
+                if ret_to.is_none() {
+                    self.leader(addr);
+                }
                 self.pc = addr;
                 Ok(None)
             }
@@ -1744,6 +1755,12 @@ impl Machine {
                 }
                 Ok(Some(Exit::Call { name }))
             }
+        }
+    }
+
+    fn leader(&mut self, addr: u32) {
+        if !self.leaders.contains(&addr) {
+            self.leaders.push(addr);
         }
     }
 
@@ -1766,6 +1783,7 @@ impl Machine {
                         pc,
                         regs: self.regs,
                         mem: self.mem.clone(),
+                        nev: self.nev,
                     });
                     if self.cut_snaps.len() >= self.cut_stop {
                         return Ok(Exit::Cut(pc));
