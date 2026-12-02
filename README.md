@@ -930,11 +930,14 @@ what the C standard makes undefined otherwise: lvalues of incompatible types
 do not overlap (the character types excepted), an object modified while a
 `restrict` pointer to it is live is accessed only through that pointer, a
 dereferenced pointer is not null, an access through a pointer lies entirely
-inside one object, a pointer of unknown origin (a parameter, a value read from
+inside one object and has a type that the object's declared type allows (an
+access `p->m` implies an object of `p`'s structure type there, even for a
+character member), a pointer of unknown origin (a parameter, a value read from
 memory or returned by an external function) does not point into an object with
-internal linkage whose address the program never takes, and an object with
-internal linkage that the program never writes and whose address it never takes
-keeps its initial value.
+internal linkage whose address does not escape (it is taken at most into local
+pointers used to access the object), and an object with internal linkage that
+the program never writes and whose address it never takes keeps its initial
+value.
 
 A function with internal linkage that the program only ever calls directly may
 be specialised by the compiler to its callers: argument ranges propagated into
@@ -1371,7 +1374,8 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   its contents across functions (a static written only in dead code, or only
   with the value it already holds), or stored in a representation of its own
   (LLVM keeps a static that only ever holds its initial value or one other
-  constant as a one-byte flag; its symbol is smaller than the object), cannot be
+  constant as a one-byte flag, and may split a structure into separate objects),
+  cannot be
   located in the binary: functions whose results depend on it, or that store to
   it, are `UNSUPPORTED`.
 - Whole firmware: link-time optimisation removes most of what identifies a
