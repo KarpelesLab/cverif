@@ -207,7 +207,16 @@ fn vla_and_alloca_are_proved() {
             // The shapes an interpreter is made of must be among the proofs wherever the
             // compiler keeps the stack pointer below the array while it uses it.
             if !r.funcs.iter().any(|f| below_sp(&f.status)) {
-                for name in ["vl_args", "vl_buf", "vl_str", "vl_const", "vl_alloca_fixed"] {
+                for name in [
+                    "vl_args",
+                    "vl_buf",
+                    "vl_str",
+                    "vl_const",
+                    "vl_alloca_fixed",
+                    "vl_sizeof_type",
+                    "vl_sizeof_effect",
+                    "vl_assert_expr",
+                ] {
                     assert_eq!(*status(&r, name), Status::Proved, "{name} {} {level}", tc.name);
                 }
             }
@@ -231,16 +240,19 @@ fn vla_and_alloca_are_proved() {
 }
 
 const VLA_MUTANTS: &[(u32, &str)] = &[
-    (1, "vl_args"),          // wrong count passed with the array
-    (2, "vl_str"),           // terminator one past the end
-    (3, "vl_str"),           // wrong terminator
-    (4, "vl_const"),         // wrong (constant) size
-    (5, "vl_sizeof"),        // sizeof off by one element
-    (6, "vl_two_elems"),     // last element stored one slot low
-    (7, "vl_short"),         // array too short for the store and for the callee
-    (8, "vl_read_back"),     // wrong element read back
-    (9, "vl_two"),           // the two arrays swapped
-    (10, "vl_alloca_fixed"), // wrong value in a block of constant size
+    (1, "vl_args"),           // wrong count passed with the array
+    (2, "vl_str"),            // terminator one past the end
+    (3, "vl_str"),            // wrong terminator
+    (4, "vl_const"),          // wrong (constant) size
+    (5, "vl_sizeof"),         // sizeof off by one element
+    (6, "vl_two_elems"),      // last element stored one slot low
+    (7, "vl_short"),          // array too short for the store and for the callee
+    (8, "vl_read_back"),      // wrong element read back
+    (9, "vl_two"),            // the two arrays swapped
+    (10, "vl_alloca_fixed"),  // wrong value in a block of constant size
+    (11, "vl_sizeof_type"),   // sizeof of a type name with a variable bound, one element off
+    (12, "vl_sizeof_effect"), // size computed from an evaluated bound, off by one
+    (13, "vl_assert_expr"),   // result changed after an assertion spelt as an array bound
 ];
 
 #[test]
@@ -327,7 +339,11 @@ fn unmodelled_vla_shapes_are_refused() {
             "variable array bound",
         ),
         ("int f(int n) { int (*p)[n] = 0; return p != 0; }", "pointer to"),
-        ("int f(int n) { return sizeof(int[n]); }", "variable array bound"),
+        ("int f(int n) { return sizeof(int (*)[n]); }", "pointer to"),
+        (
+            "int f(int n, void *p) { return ((int (*)[n])p) != 0; }",
+            "variable array bound",
+        ),
         ("int g(int *); int f(int n) { int a[n] = {0}; return g(a); }", ""),
     ];
     for (i, (text, why)) in cases.iter().enumerate() {

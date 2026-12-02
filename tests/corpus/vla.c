@@ -261,3 +261,37 @@ int vl_alloca_fixed(int x) {
 #endif
     return sink(p, 4);
 }
+
+/* --- variable bounds in a type name --- */
+
+/* The size of a variably modified type is computed at run time. */
+u32 vl_sizeof_type(u32 n) {
+#if MUTANT == 11
+    return sizeof(int[n + 1]);
+#else
+    return sizeof(int[n]);
+#endif
+}
+
+/* The bound is evaluated: its side effects happen. */
+u32 vl_sizeof_effect(u32 n) {
+    u32 s = sizeof(u8[ext_get() + n]);
+#if MUTANT == 12
+    return s + 1;
+#else
+    return s;
+#endif
+}
+
+/* A compile-time check spelt as an array bound the compiler folds (addresses of distinct
+ * objects), as interpreters write their "static assert in an expression". */
+const int type_a = 1, type_b = 2;
+#define CHECK_NONCONST(cond) ((void)sizeof(char[1 - 2 * !(cond)]))
+#define IS_TYPE(o, t) (CHECK_NONCONST((t) != &type_b), *(const int *const *)(o) == (t))
+int vl_assert_expr(const void *o) {
+#if MUTANT == 13
+    return IS_TYPE(o, &type_a) ? 1 : 3;
+#else
+    return IS_TYPE(o, &type_a) ? 1 : 2;
+#endif
+}
