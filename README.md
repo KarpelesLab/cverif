@@ -1153,7 +1153,10 @@ induction, and `tests/redteam.rs` that loops wrong only late, in one unrolled co
 the remainder, or recursion wrong only below the first level are never `PROVED` (nor
 `EQUIVALENT` in `--compare` mode).
 
-Tests skip themselves when the compiler they need is not installed.
+Tests skip themselves when the compiler they need is not installed. A cross
+compiler without C library headers (an `arm-none-eabi-gcc` without newlib)
+needs the minimal ones in `tests/corpus/include` on its include path:
+`CPATH=$PWD/tests/corpus/include cargo test --release`.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
