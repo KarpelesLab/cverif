@@ -107,6 +107,11 @@ impl Tc {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
         let obj = tmp(&format!("{stem}-{}{level}{tag}.o", self.name));
+        // Tests run in parallel and may build the same object: write it under a unique name
+        // and rename, so that nobody reads a half-written file.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = obj.with_extension(format!("{}-{n}.part.o", std::process::id()));
         let out = Command::new(self.cc)
             .args(self.flags)
             .args(["-ffreestanding", "-c", level, "-I"])
@@ -114,10 +119,11 @@ impl Tc {
             .args(extra)
             .arg(src)
             .arg("-o")
-            .arg(&obj)
+            .arg(&part)
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
+            std::fs::rename(&part, &obj).map_err(|e| e.to_string())?;
             Ok(obj)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).into_owned())
