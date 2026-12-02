@@ -1886,6 +1886,8 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
     let mut explored = 0usize;
     let mut paths = 0usize;
     let mut best_paths = 0usize;
+    let mut steps = 0u64;
+    let step_budget = v.work_limit.saturating_mul(10).max(200_000);
     let max_depth = v.limits.max_depth;
     let mut schedule: Vec<usize> = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]
         .into_iter()
@@ -1929,6 +1931,12 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
                 }
             }
             best_paths = best_paths.max(paths);
+            // Instructions on constants build no terms and cost the work budget nothing.
+            steps += ctx.steps;
+            if steps > step_budget {
+                bounded.get_or_insert_with(|| "step budget".into());
+                break 'rounds;
+            }
             if let Err(Stop::Truncated(limit)) = ctx.check_deadline() {
                 bounded.get_or_insert(limit);
                 break 'rounds;
