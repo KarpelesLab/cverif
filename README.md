@@ -155,6 +155,19 @@ use — for example, division by a constant compiled into a multiplication by a
 reciprocal is recognised and turned back into a division only when the exact
 Granlund–Montgomery condition holds.
 
+Floating point is supported for code built for software floating point (the
+default for Cortex-M0/M3, `-msoft-float` elsewhere). Values are IEEE bit
+patterns; comparisons, negation and `fabs` are exact bit-level formulas, while
+addition, multiplication, division and conversions are functions the prover
+knows nothing about except that equal operands give equal results. The
+runtime routines the binary calls (`__aeabi_fadd`, `__aeabi_dcmplt`,
+`__aeabi_f2iz`, … and their libgcc names) denote the same functions. A proof
+therefore never relies on reassociation, on a reciprocal, or on any other
+"fast-math" identity, and a counterexample is confirmed with exact IEEE
+arithmetic before it is reported. Which NaN (sign, payload) an operation
+returns is left open, as in C; whether a value is a NaN is exact. Converting an
+out-of-range value to an integer is undefined behaviour.
+
 ## Current limits
 
 cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
@@ -162,7 +175,7 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 
 - Loops with an input-dependent trip count are proved up to an exploration
   bound, not by induction.
-- Floating point, variadic function definitions, inline assembly, volatile
+- Variadic function definitions, inline assembly, volatile
   bit-fields, and structures with padding passed by value to external
   functions.
 - A local variable whose address is stored in a global. (Passing the address
@@ -178,7 +191,9 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - Some compiler arithmetic is beyond the prover, for example 64-bit division
   by a constant expanded inline.
 - Targets other than Thumb (Cortex-M0, M3 and M4 are tested). Floating-point
-  instructions are not decoded.
+  instructions (VFP) are not decoded, and functions passing floating-point
+  values under the hard-float calling convention are unsupported.
+- `<math.h>` functions other than `fabs` are ordinary external calls.
 - The C front end is its own implementation and uses built-in versions of the
   common standard headers; unusual GNU extensions may not parse.
 

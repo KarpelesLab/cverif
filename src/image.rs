@@ -57,6 +57,9 @@ pub struct Image {
     /// Start addresses of the contributions of each object file, sorted: the bytes from one
     /// entry up to the next belong to the named file.
     pub owners: Vec<(u32, String)>,
+    /// Built for the hard-float variant of the procedure call standard: floating-point
+    /// arguments and results travel in VFP registers.
+    pub hard_float: bool,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -216,9 +219,10 @@ impl Image {
                 });
             }
             let raw = || &bytes[s.offset..s.offset + s.size];
-            if s.ty == 0x7000_0003 {
+            if s.ty == 0x7000_0003 && s.offset + s.size <= bytes.len() {
                 // SHT_ARM_ATTRIBUTES: Tag_ABI_PCS_RW_data = 2 means SB-relative data.
                 img.rwpi = aeabi_attribute(raw(), 15) == Some(2);
+                img.hard_float |= crate::fp::vfp_args(raw());
             }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()

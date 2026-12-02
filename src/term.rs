@@ -47,6 +47,9 @@ pub enum Node {
     Load(u32, T),
     /// Count leading zeros.
     Clz(T),
+    /// A floating-point operation on IEEE bit patterns (see [`crate::fp`]); unary operations
+    /// repeat their operand.  Built only through the constructors in `fp`.
+    Fp(crate::fp::FpOp, T, T),
 }
 
 pub struct Terms {
@@ -723,6 +726,10 @@ impl Terms {
             if c == mask(w) {
                 return self.not(a);
             }
+            if c == 1 << (w - 1) {
+                // Flipping the top bit is adding it.
+                return self.add_const(a, c);
+            }
             return self.intern(Node::Xor(a, b), w);
         }
         if self.is_complement(a, b) {
@@ -835,6 +842,11 @@ impl Terms {
             return self.konst(w, n);
         }
         self.intern(Node::Clz(a), w)
+    }
+
+    /// Intern a floating-point application as is; use the constructors in [`crate::fp`].
+    pub fn fp_node(&mut self, op: crate::fp::FpOp, a: T, b: T, w: u8) -> T {
+        self.intern(Node::Fp(op, a, b), w)
     }
 
     // ----- width changes ----------------------------------------------------
@@ -1276,6 +1288,11 @@ impl Terms {
                     (v.leading_zeros() - (64 - w as u32)) as u64
                 }
             }
+            Node::Fp(op, a, b) => {
+                let wa = self.width(a);
+                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                crate::fp::apply(op, w, wa, a, b)
+            }
         } & m;
         memo.insert(t, v);
         v
@@ -1392,6 +1409,15 @@ impl Terms {
             Node::Clz(a) => {
                 s.push_str("clz(");
                 self.fmt_term(a, s, d);
+                s.push(')');
+            }
+            Node::Fp(op, a, b) => {
+                let _ = write!(s, "{}{w}(", op.name());
+                self.fmt_term(a, s, d);
+                if op.is_binary() {
+                    s.push_str(", ");
+                    self.fmt_term(b, s, d);
+                }
                 s.push(')');
             }
         }
