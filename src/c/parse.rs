@@ -1,0 +1,2201 @@
+//! C parser and type checker: turns preprocessed tokens into the typed program
+//! representation of [`super::ast`].  The front end is deliberately permissive:
+//! the source is assumed to be accepted by a real compiler, so diagnostics are
+//! limited to what is needed to assign meaning.
+
+use super::ast::*;
+use super::lex::{CError, Loc, Res, Tok, Token, err, parse_int};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Debug)]
+enum Sym {
+    Typedef(TypeId),
+    Local(u32),
+    Global(u32),
+    Func(u32),
+    EnumConst(i64),
+}
+
+#[derive(Default, Clone, Copy)]
+struct Spec {
+    typedef: bool,
+    is_static: bool,
+    is_extern: bool,
+    is_inline: bool,
+    is_const: bool,
+    is_volatile: bool,
+}
+
+struct Declarator {
+    ty: TypeId,
+    name: Option<Rc<str>>,
+    loc: Loc,
+    /// Parameter names when the declarator declares a function.
+    params: Vec<Option<Rc<str>>>,
+    is_const: bool,
+}
+
+pub struct Parser<'a> {
+    pub prog: &'a mut Program,
+    toks: Vec<Token>,
+    pos: usize,
+    scopes: Vec<HashMap<Rc<str>, Sym>>,
+    tags: Vec<HashMap<Rc<str>, TypeId>>,
+    /// External-linkage names shared between translation units.
+    externs: &'a mut HashMap<Rc<str>, Sym>,
+    // Current function state.
+    locals: Vec<Local>,
+    cur_ret: TypeId,
+    cur_fn_name: Rc<str>,
+    last_params: Vec<Option<Rc<str>>>,
+    last_const: bool,
+}
+
+const TYPE_KEYWORDS: &[&str] = &[
+    "void",
+    "char",
+    "short",
+    "int",
+    "long",
+    "float",
+    "double",
+    "signed",
+    "unsigned",
+    "_Bool",
+    "struct",
+    "union",
+    "enum",
+    "const",
+    "volatile",
+    "restrict",
+    "static",
+    "extern",
+    "typedef",
+    "inline",
+    "register",
+    "auto",
+    "_Noreturn",
+    "__attribute__",
+    "_Alignas",
+    "__builtin_va_list",
+    "_Atomic",
+    "_Thread_local",
+];
+
+const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
+    ("__builtin_bswap16", USHORT, &[USHORT]),
+    ("__builtin_bswap32", UINT, &[UINT]),
+    ("__builtin_bswap64", ULLONG, &[ULLONG]),
+    ("__builtin_clz", INT, &[UINT]),
+    ("__builtin_ctz", INT, &[UINT]),
+    ("__builtin_popcount", INT, &[UINT]),
+    ("__builtin_abs", INT, &[INT]),
+    ("__builtin_unreachable", VOID, &[]),
+    ("__builtin_trap", VOID, &[]),
+];
+
+/// Symbols with external linkage, shared between translation units.
+#[derive(Default)]
+pub struct Externs(HashMap<Rc<str>, Sym>);
+
+pub fn parse_unit(
+    prog: &mut Program,
+    externs: &mut Externs,
+    toks: Vec<Token>,
+) -> Result<(), CError> {
+    let mut p = Parser {
+        prog,
+        toks,
+        pos: 0,
+        scopes: vec![HashMap::new()],
+        tags: vec![HashMap::new()],
+        externs: &mut externs.0,
+        locals: Vec::new(),
+        cur_ret: VOID,
+        cur_fn_name: "".into(),
+        last_params: Vec::new(),
+        last_const: false,
+    };
+    while !matches!(p.tok().tok, Tok::Eof) {
+        p.external_decl()?;
+    }
+    Ok(())
+}
+
+impl<'a> Parser<'a> {
+    // ----- token helpers ------------------------------------------------
+
+    fn tok(&self) -> &Token {
+        &self.toks[self.pos.min(self.toks.len() - 1)]
+    }
+
+    fn peek_at(&self, n: usize) -> &Token {
+        &self.toks[(self.pos + n).min(self.toks.len() - 1)]
+    }
+
+    fn loc(&self) -> Loc {
+        self.tok().loc
+    }
+
+    fn is(&self, p: &str) -> bool {
+        self.tok().is_punct(p)
+    }
+
+    fn is_kw(&self, k: &str) -> bool {
+        self.tok().ident().is_some_and(|s| &**s == k)
+    }
+
+    fn eat(&mut self, p: &str) -> bool {
+        if self.is(p) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_kw(&mut self, k: &str) -> bool {
+        if self.is_kw(k) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, p: &str) -> Res<()> {
+        if self.eat(p) {
+            Ok(())
+        } else {
+            err(
+                self.loc(),
+                format!("expected '{p}' but found '{}'", self.tok().text()),
+            )
+        }
+    }
+
+    fn ident(&mut self) -> Res<Rc<str>> {
+        match self.tok().ident() {
+            Some(s) => {
+                let s = s.clone();
+                self.pos += 1;
+                Ok(s)
+            }
+            None => err(
+                self.loc(),
+                format!("identifier expected, found '{}'", self.tok().text()),
+            ),
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Sym> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn lookup_tag(&self, name: &str) -> Option<TypeId> {
+        self.tags.iter().rev().find_map(|s| s.get(name)).copied()
+    }
+
+    fn declare(&mut self, name: Rc<str>, s: Sym) {
+        self.scopes.last_mut().unwrap().insert(name, s);
+    }
+
+    fn enter(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.tags.push(HashMap::new());
+    }
+
+    fn leave(&mut self) {
+        self.scopes.pop();
+        self.tags.pop();
+    }
+
+    fn is_typename(&self) -> bool {
+        self.is_typename_at(0)
+    }
+
+    fn is_typename_at(&self, n: usize) -> bool {
+        match self.peek_at(n).ident() {
+            Some(s) => {
+                TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_)))
+            }
+            None => false,
+        }
+    }
+
+    /// Skip `__attribute__((...))` and asm labels.  Returns true if `packed` was seen.
+    fn attrs(&mut self) -> Res<bool> {
+        let mut packed = false;
+        loop {
+            if self.is_kw("__attribute__") || self.is_kw("asm") || self.is_kw("_Alignas") {
+                self.pos += 1;
+                self.expect("(")?;
+                let mut depth = 1;
+                while depth > 0 {
+                    if self.is("(") {
+                        depth += 1;
+                    } else if self.is(")") {
+                        depth -= 1;
+                    } else if matches!(self.tok().tok, Tok::Eof) {
+                        return err(self.loc(), "unterminated attribute");
+                    } else if self.is_kw("packed") || self.is_kw("__packed__") {
+                        packed = true;
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                return Ok(packed);
+            }
+        }
+    }
+
+    // ----- types ----------------------------------------------------------
+
+    fn declspec(&mut self) -> Res<(TypeId, Spec)> {
+        let mut spec = Spec::default();
+        let mut base: Option<TypeId> = None;
+        let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) =
+            (0, 0, false, false, 0, 0);
+        let mut other: Option<&'static str> = None;
+        loop {
+            self.attrs()?;
+            let Some(id) = self.tok().ident().cloned() else {
+                break;
+            };
+            match &*id {
+                "typedef" => spec.typedef = true,
+                "static" => spec.is_static = true,
+                "extern" => spec.is_extern = true,
+                "inline" => spec.is_inline = true,
+                "const" => spec.is_const = true,
+                "volatile" => spec.is_volatile = true,
+                "restrict" | "register" | "auto" | "_Noreturn" | "_Thread_local" | "_Atomic" => {}
+                "void" => other = Some("void"),
+                "_Bool" => other = Some("_Bool"),
+                "float" => other = Some("float"),
+                "double" => other = Some("double"),
+                "__builtin_va_list" => other = Some("va_list"),
+                "char" => n_char += 1,
+                "short" => n_short += 1,
+                "int" => n_int += 1,
+                "long" => n_long += 1,
+                "signed" => signed = true,
+                "unsigned" => unsigned = true,
+                "struct" | "union" => {
+                    self.pos += 1;
+                    base = Some(self.record_spec(&*id == "union")?);
+                    continue;
+                }
+                "enum" => {
+                    self.pos += 1;
+                    base = Some(self.enum_spec()?);
+                    continue;
+                }
+                _ => {
+                    let plain = base.is_none()
+                        && other.is_none()
+                        && n_long + n_short + n_int + n_char == 0
+                        && !signed
+                        && !unsigned;
+                    match self.lookup(&id) {
+                        Some(Sym::Typedef(t)) if plain => base = Some(*t),
+                        _ => break,
+                    }
+                }
+            }
+            self.pos += 1;
+        }
+        let ty = if let Some(b) = base {
+            b
+        } else if let Some(o) = other {
+            match o {
+                "void" => VOID,
+                "_Bool" => BOOL,
+                "float" => FLOAT,
+                "double" => DOUBLE,
+                _ => self.prog.ptr_to(VOID),
+            }
+        } else if n_char > 0 {
+            if signed { SCHAR } else { UCHAR }
+        } else if n_short > 0 {
+            if unsigned { USHORT } else { SHORT }
+        } else if n_long >= 2 {
+            if unsigned { ULLONG } else { LLONG }
+        } else if n_long + n_int > 0 || signed || unsigned {
+            if unsigned { UINT } else { INT }
+        } else {
+            return err(
+                self.loc(),
+                format!("type expected, found '{}'", self.tok().text()),
+            );
+        };
+        Ok((ty, spec))
+    }
+
+    fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
+        let mut packed = self.attrs()?;
+        let name = if self.tok().ident().is_some() && !self.is_kw("__attribute__") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        packed |= self.attrs()?;
+        let existing = name.as_ref().and_then(|n| {
+            if self.is("{") {
+                self.tags.last().unwrap().get(n).copied()
+            } else {
+                self.lookup_tag(n)
+            }
+        });
+        let ty = match existing {
+            Some(t) => t,
+            None => {
+                let idx = self.prog.records.len() as u32;
+                self.prog.records.push(Record {
+                    name: name.clone(),
+                    is_union,
+                    fields: Vec::new(),
+                    size: 0,
+                    align: 1,
+                    complete: false,
+                });
+                let t = self.prog.intern(Type::Record(idx));
+                if let Some(n) = &name {
+                    self.tags.last_mut().unwrap().insert(n.clone(), t);
+                }
+                t
+            }
+        };
+        if !self.eat("{") {
+            return Ok(ty);
+        }
+        let Type::Record(idx) = *self.prog.ty(ty) else {
+            return err(self.loc(), "tag is not a struct/union");
+        };
+        let mut fields: Vec<Field> = Vec::new();
+        let mut raw: Vec<(Option<Rc<str>>, TypeId)> = Vec::new();
+        while !self.eat("}") {
+            if self.is_kw("_Static_assert") {
+                self.static_assert()?;
+                continue;
+            }
+            let (base, _) = self.declspec()?;
+            if self.eat(";") {
+                // anonymous struct/union member
+                raw.push((None, base));
+                continue;
+            }
+            loop {
+                let d = self.declarator(base)?;
+                if self.is(":") {
+                    return err(self.loc(), "bit-fields are not supported yet");
+                }
+                self.attrs()?;
+                raw.push((d.name, d.ty));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(";")?;
+        }
+        packed |= self.attrs()?;
+        let (mut size, mut align) = (0u32, 1u32);
+        for (name, fty) in raw {
+            let fsize = match self.prog.size_of(fty) {
+                Some(s) => s,
+                None if matches!(self.prog.ty(fty), Type::Array(_, None)) => 0, // flexible array member
+                None => return err(self.loc(), "field has incomplete type"),
+            };
+            let falign = if packed { 1 } else { self.prog.align_of(fty) };
+            let off = if is_union {
+                0
+            } else {
+                size.next_multiple_of(falign)
+            };
+            align = align.max(falign);
+            size = if is_union {
+                size.max(fsize)
+            } else {
+                off + fsize
+            };
+            match name {
+                Some(name) => fields.push(Field {
+                    name,
+                    ty: fty,
+                    offset: off,
+                }),
+                None => {
+                    // Flatten anonymous members.
+                    if let Type::Record(inner) = *self.prog.ty(fty) {
+                        for f in self.prog.records[inner as usize].fields.clone() {
+                            fields.push(Field {
+                                offset: off + f.offset,
+                                ..f
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let r = &mut self.prog.records[idx as usize];
+        r.fields = fields;
+        r.align = align;
+        r.size = size.next_multiple_of(align);
+        r.complete = true;
+        Ok(ty)
+    }
+
+    fn enum_spec(&mut self) -> Res<TypeId> {
+        self.attrs()?;
+        let name = if self.tok().ident().is_some() && !self.is("{") { Some(self.ident()?) } else { None };
+        if !self.eat("{") {
+            // Reference to a previously defined enum (or an incomplete one, assumed int-sized).
+            return Ok(name.and_then(|n| self.lookup_tag(&n)).unwrap_or(INT));
+        }
+        let mut next: i64 = 0;
+        let (mut lo, mut hi) = (0i64, 0i64);
+        while !self.eat("}") {
+            let ename = self.ident()?;
+            self.attrs()?;
+            if self.eat("=") {
+                next = self.const_expr()? as i64;
+            }
+            self.declare(ename, Sym::EnumConst(next));
+            lo = lo.min(next);
+            hi = hi.max(next);
+            next = next.wrapping_add(1);
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        self.attrs()?;
+        // arm-none-eabi defaults to -fshort-enums: the smallest type that holds all values.
+        let ty = if lo >= 0 {
+            if hi <= 0xff { UCHAR } else if hi <= 0xffff { USHORT } else { UINT }
+        } else if lo >= -128 && hi <= 127 {
+            SCHAR
+        } else if lo >= -32768 && hi <= 32767 {
+            SHORT
+        } else {
+            INT
+        };
+        if let Some(n) = name {
+            self.tags.last_mut().unwrap().insert(n, ty);
+        }
+        Ok(ty)
+    }
+
+    fn static_assert(&mut self) -> Res<()> {
+        self.pos += 1;
+        self.expect("(")?;
+        let mut depth = 1;
+        while depth > 0 {
+            if self.is("(") {
+                depth += 1;
+            } else if self.is(")") {
+                depth -= 1;
+            } else if matches!(self.tok().tok, Tok::Eof) {
+                return err(self.loc(), "unterminated _Static_assert");
+            }
+            self.pos += 1;
+        }
+        self.expect(";")
+    }
+
+    fn pointers(&mut self, mut ty: TypeId) -> Res<TypeId> {
+        loop {
+            self.attrs()?;
+            if !self.eat("*") {
+                return Ok(ty);
+            }
+            ty = self.prog.ptr_to(ty);
+            self.last_const = false;
+            loop {
+                if self.eat_kw("const") {
+                    self.last_const = true;
+                } else if !(self.eat_kw("volatile")
+                    || self.eat_kw("restrict")
+                    || self.eat_kw("_Atomic"))
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn declarator(&mut self, base: TypeId) -> Res<Declarator> {
+        let ty = self.pointers(base)?;
+        let loc = self.loc();
+        if self.is("(") && !self.is_typename_at(1) && !self.peek_at(1).is_punct(")") {
+            // Nested declarator: parse the suffix first, then the inner part with the resulting type.
+            let start = self.pos + 1;
+            let mut depth = 0;
+            loop {
+                if self.is("(") {
+                    depth += 1;
+                } else if self.is(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if matches!(self.tok().tok, Tok::Eof) {
+                    return err(loc, "unbalanced parentheses in declarator");
+                }
+                self.pos += 1;
+            }
+            self.pos += 1;
+            let ty = self.type_suffix(ty)?;
+            let end = self.pos;
+            self.pos = start;
+            let d = self.declarator(ty)?;
+            self.expect(")")?;
+            self.pos = end;
+            return Ok(d);
+        }
+        let name = if self.tok().ident().is_some() && !self.is_kw("__attribute__") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        self.last_params = Vec::new();
+        let is_const = self.last_const;
+        let ty = self.type_suffix(ty)?;
+        let params = std::mem::take(&mut self.last_params);
+        self.attrs()?;
+        Ok(Declarator {
+            ty,
+            name,
+            loc,
+            params,
+            is_const,
+        })
+    }
+
+    fn type_suffix(&mut self, ty: TypeId) -> Res<TypeId> {
+        if self.eat("(") {
+            let mut params = Vec::new();
+            let mut names = Vec::new();
+            let mut variadic = false;
+            let mut proto = true;
+            if self.eat(")") {
+                proto = false;
+            } else if self.is_kw("void") && self.peek_at(1).is_punct(")") {
+                self.pos += 2;
+            } else {
+                loop {
+                    if self.eat("...") {
+                        variadic = true;
+                        self.expect(")")?;
+                        break;
+                    }
+                    let (base, _) = self.declspec()?;
+                    let saved = (std::mem::take(&mut self.last_params), self.last_const);
+                    let d = self.declarator(base)?;
+                    (self.last_params, self.last_const) = saved;
+                    let pty = match self.prog.ty(d.ty).clone() {
+                        Type::Array(e, _) => self.prog.ptr_to(e),
+                        Type::Func(_) => self.prog.ptr_to(d.ty),
+                        _ => d.ty,
+                    };
+                    params.push(pty);
+                    names.push(d.name);
+                    if !self.eat(",") {
+                        self.expect(")")?;
+                        break;
+                    }
+                }
+            }
+            let ret = self.type_suffix(ty)?;
+            self.last_params = names;
+            return Ok(self.prog.intern(Type::Func(Rc::new(FuncType {
+                ret,
+                params,
+                variadic,
+                proto,
+            }))));
+        }
+        if self.eat("[") {
+            while self.eat_kw("static")
+                || self.eat_kw("const")
+                || self.eat_kw("restrict")
+                || self.eat_kw("volatile")
+            {}
+            let n = if self.is("]") {
+                None
+            } else {
+                Some(self.const_expr()? as u32)
+            };
+            self.expect("]")?;
+            let elem = self.type_suffix(ty)?;
+            return Ok(self.prog.intern(Type::Array(elem, n)));
+        }
+        Ok(ty)
+    }
+
+    fn type_name(&mut self) -> Res<TypeId> {
+        let (base, _) = self.declspec()?;
+        self.last_const = false;
+        let d = self.declarator(base)?;
+        if d.name.is_some() {
+            return err(d.loc, "unexpected identifier in type name");
+        }
+        Ok(d.ty)
+    }
+
+    // ----- declarations -----------------------------------------------------
+
+    fn external_decl(&mut self) -> Res<()> {
+        if self.eat(";") {
+            return Ok(());
+        }
+        if self.is_kw("_Static_assert") {
+            return self.static_assert();
+        }
+        let (base, spec) = self.declspec()?;
+        if self.eat(";") {
+            return Ok(());
+        }
+        loop {
+            self.last_const = spec.is_const;
+            let d = self.declarator(base)?;
+            let Some(name) = d.name.clone() else {
+                return err(d.loc, "declarator name expected");
+            };
+            if spec.typedef {
+                self.declare(name, Sym::Typedef(d.ty));
+            } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
+                let id = self.declare_func(&name, ft.clone(), &spec, d.loc);
+                if self.is("{") {
+                    self.func_body(id, &ft, &d)?;
+                    return Ok(());
+                }
+            } else {
+                self.global_var(&name, &d, &spec)?;
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(";")
+    }
+
+    fn declare_func(&mut self, name: &Rc<str>, ft: Rc<FuncType>, spec: &Spec, loc: Loc) -> u32 {
+        let existing = match self.lookup(name) {
+            Some(Sym::Func(id)) => Some(*id),
+            _ if !spec.is_static => match self.externs.get(name) {
+                Some(Sym::Func(id)) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        };
+        let id = match existing {
+            Some(id) => {
+                let f = &mut self.prog.funcs[id as usize];
+                if !f.ty.proto || ft.proto {
+                    if f.body.is_none() {
+                        f.ty = ft;
+                    }
+                }
+                f.is_inline |= spec.is_inline;
+                id
+            }
+            None => {
+                let id = self.prog.funcs.len() as u32;
+                self.prog.funcs.push(Func {
+                    name: name.clone(),
+                    ty: ft,
+                    is_static: spec.is_static,
+                    is_inline: spec.is_inline,
+                    nparams: 0,
+                    locals: Vec::new(),
+                    body: None,
+                    loc,
+                });
+                id
+            }
+        };
+        self.scopes[0].insert(name.clone(), Sym::Func(id));
+        if !self.prog.funcs[id as usize].is_static {
+            self.externs.insert(name.clone(), Sym::Func(id));
+        }
+        id
+    }
+
+    fn global_var(&mut self, name: &Rc<str>, d: &Declarator, spec: &Spec) -> Res<()> {
+        let existing = match self.scopes[0].get(name) {
+            Some(Sym::Global(id)) => Some(*id),
+            _ if !spec.is_static => match self.externs.get(name) {
+                Some(Sym::Global(id)) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        };
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = self.prog.globals.len() as u32;
+                self.prog.globals.push(Global {
+                    name: name.clone(),
+                    ty: d.ty,
+                    is_static: spec.is_static,
+                    is_local_static: false,
+                    is_const: d.is_const,
+                    is_volatile: spec.is_volatile,
+                    defined: false,
+                    init: None,
+                    loc: d.loc,
+                });
+                id
+            }
+        };
+        self.scopes[0].insert(name.clone(), Sym::Global(id));
+        if !self.prog.globals[id as usize].is_static {
+            self.externs.insert(name.clone(), Sym::Global(id));
+        }
+        // A later declaration may complete an array type.
+        if self
+            .prog
+            .size_of(self.prog.globals[id as usize].ty)
+            .is_none()
+        {
+            self.prog.globals[id as usize].ty = d.ty;
+        }
+        if self.eat("=") {
+            let ty = self.global_init(id, d.ty)?;
+            let g = &mut self.prog.globals[id as usize];
+            g.ty = ty;
+            g.defined = true;
+        } else if !spec.is_extern {
+            self.prog.globals[id as usize].defined = true;
+        }
+        Ok(())
+    }
+
+    /// Parse an initializer for global `id`; returns the (possibly completed) type.
+    fn global_init(&mut self, id: u32, ty: TypeId) -> Res<TypeId> {
+        let loc = self.loc();
+        let mut items = Vec::new();
+        let ty = self.initializer(ty, 0, &mut items, true)?;
+        let Some(size) = self.prog.size_of(ty) else {
+            return err(loc, "initializer for incomplete type");
+        };
+        let mut init = Init {
+            bytes: vec![0; size as usize],
+            relocs: Vec::new(),
+        };
+        for (off, e) in items {
+            let sz = self.prog.size_of(e.ty).unwrap_or(4) as usize;
+            if let Some(v) = self.fold(&e) {
+                let end = (off as usize + sz).min(init.bytes.len());
+                for (i, b) in init.bytes[off as usize..end].iter_mut().enumerate() {
+                    *b = (v >> (8 * i)) as u8;
+                }
+            } else if let Some((sym, add)) = self.fold_addr(&e) {
+                init.relocs.push((off, sym, add));
+            } else {
+                return err(e.loc, "initializer element is not a compile-time constant");
+            }
+        }
+        self.prog.globals[id as usize].init = Some(init);
+        Ok(ty)
+    }
+
+    /// Parse an initializer for an object of type `ty` at `off`, appending scalar stores.
+    /// Returns the type, completed if it was an array of unknown size.
+    fn initializer(
+        &mut self,
+        ty: TypeId,
+        off: u32,
+        items: &mut Vec<(u32, Expr)>,
+        top: bool,
+    ) -> Res<TypeId> {
+        let loc = self.loc();
+        match self.prog.ty(ty).clone() {
+            Type::Array(elem, len) => {
+                let esize = match self.prog.size_of(elem) {
+                    Some(s) => s,
+                    None => return err(loc, "array of incomplete type"),
+                };
+                // String literal initialising a char array.
+                let braced_str =
+                    self.is("{") && matches!(self.peek_at(1).tok, Tok::Str(_)) && esize == 1;
+                if esize == 1 && (matches!(self.tok().tok, Tok::Str(_)) || braced_str) {
+                    if braced_str {
+                        self.pos += 1;
+                    }
+                    let s = self.string_literal();
+                    if braced_str {
+                        self.eat(",");
+                        self.expect("}")?;
+                    }
+                    let n = len.unwrap_or(s.len() as u32 + 1);
+                    for (i, &b) in s.iter().enumerate().take(n as usize) {
+                        if b != 0 {
+                            items.push((
+                                off + i as u32,
+                                Expr {
+                                    kind: EK::Const(b as u64),
+                                    ty: UCHAR,
+                                    loc,
+                                },
+                            ));
+                        }
+                    }
+                    return Ok(self.prog.intern(Type::Array(elem, Some(n))));
+                }
+                let braces = self.eat("{");
+                if !braces && top {
+                    return err(loc, "array initializer must be brace-enclosed");
+                }
+                let mut idx = 0u32;
+                let mut max = 0u32;
+                loop {
+                    if braces && self.is("}") {
+                        break;
+                    }
+                    if !braces && len.is_some_and(|n| idx >= n) {
+                        break;
+                    }
+                    if braces && self.eat("[") {
+                        idx = self.const_expr()? as u32;
+                        self.expect("]")?;
+                        self.expect("=")?;
+                    }
+                    if len.is_some_and(|n| idx >= n) {
+                        return err(self.loc(), "excess elements in array initializer");
+                    }
+                    self.initializer(elem, off + idx * esize, items, false)?;
+                    idx += 1;
+                    max = max.max(idx);
+                    if !self.is(",") || (!braces && len.is_none()) {
+                        break;
+                    }
+                    if !braces && len.is_some_and(|n| idx >= n) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if braces {
+                    self.expect("}")?;
+                }
+                Ok(self
+                    .prog
+                    .intern(Type::Array(elem, Some(len.unwrap_or(max)))))
+            }
+            Type::Record(r) => {
+                if !self.is("{") {
+                    // Either a struct-valued expression (locals) or brace elision.
+                    let save = self.pos;
+                    let e = self.assign()?;
+                    if e.ty == ty {
+                        let e = self.rval(e);
+                        items.push((off, e));
+                        return Ok(ty);
+                    }
+                    if top {
+                        return err(loc, "invalid initializer");
+                    }
+                    self.pos = save;
+                }
+                let braces = self.eat("{");
+                let rec = self.prog.records[r as usize].clone();
+                let mut idx = 0usize;
+                loop {
+                    if braces && self.is("}") {
+                        break;
+                    }
+                    if braces && self.is(".") {
+                        self.pos += 1;
+                        let name = self.ident()?;
+                        self.expect("=")?;
+                        match rec.fields.iter().position(|f| f.name == name) {
+                            Some(i) => idx = i,
+                            None => return err(self.loc(), format!("no member named {name}")),
+                        }
+                    }
+                    let Some(f) = rec.fields.get(idx) else {
+                        if braces {
+                            return err(self.loc(), "excess elements in struct initializer");
+                        }
+                        break;
+                    };
+                    self.initializer(f.ty, off + f.offset, items, false)?;
+                    idx += 1;
+                    if rec.is_union && !braces {
+                        break;
+                    }
+                    if !self.is(",") || (!braces && idx >= rec.fields.len()) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if braces {
+                    self.expect("}")?;
+                }
+                Ok(ty)
+            }
+            _ => {
+                let braces = self.eat("{");
+                let e = self.assign()?;
+                let e = self.conv(e, ty);
+                if braces {
+                    self.eat(",");
+                    self.expect("}")?;
+                }
+                items.push((off, e));
+                Ok(ty)
+            }
+        }
+    }
+
+    fn func_body(&mut self, id: u32, ft: &Rc<FuncType>, d: &Declarator) -> Res<()> {
+        if self.prog.funcs[id as usize].body.is_some() {
+            return err(
+                d.loc,
+                format!("redefinition of {}", self.prog.funcs[id as usize].name),
+            );
+        }
+        if ft.variadic {
+            return err(d.loc, "defining variadic functions is not supported yet");
+        }
+        self.locals = Vec::new();
+        self.cur_ret = ft.ret;
+        self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
+        self.enter();
+        for (i, &pty) in ft.params.iter().enumerate() {
+            let name: Rc<str> = d
+                .params
+                .get(i)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "".into());
+            self.locals.push(Local {
+                name: name.clone(),
+                ty: pty,
+            });
+            if !name.is_empty() {
+                self.declare(name, Sym::Local(i as u32));
+            }
+        }
+        let loc = self.loc();
+        let body = self.block()?;
+        self.leave();
+        let f = &mut self.prog.funcs[id as usize];
+        f.ty = ft.clone();
+        f.nparams = ft.params.len();
+        f.locals = std::mem::take(&mut self.locals);
+        f.loc = d.loc;
+        let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
+        self.prog.funcs[id as usize].body = Some(cfg);
+        Ok(())
+    }
+
+    // ----- statements -------------------------------------------------------
+
+    fn block(&mut self) -> Res<SK> {
+        self.expect("{")?;
+        self.enter();
+        let mut stmts = Vec::new();
+        while !self.eat("}") {
+            if matches!(self.tok().tok, Tok::Eof) {
+                return err(self.loc(), "unexpected end of file in block");
+            }
+            self.block_item(&mut stmts)?;
+        }
+        self.leave();
+        Ok(SK::Block(stmts))
+    }
+
+    fn block_item(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
+        let is_label = self.tok().ident().is_some() && self.peek_at(1).is_punct(":");
+        if self.is_kw("_Static_assert") {
+            return self.static_assert();
+        }
+        if self.is_typename() && !is_label {
+            return self.local_decl(out);
+        }
+        let s = self.stmt()?;
+        out.push(s);
+        Ok(())
+    }
+
+    fn local_decl(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
+        let (base, spec) = self.declspec()?;
+        if self.eat(";") {
+            return Ok(());
+        }
+        loop {
+            self.last_const = spec.is_const;
+            let d = self.declarator(base)?;
+            let Some(name) = d.name.clone() else {
+                return err(d.loc, "declarator name expected");
+            };
+            if spec.typedef {
+                self.declare(name, Sym::Typedef(d.ty));
+            } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
+                let id = self.declare_func(&name, ft, &spec, d.loc);
+                self.declare(name, Sym::Func(id));
+            } else if spec.is_extern {
+                let gid = match self.scopes[0]
+                    .get(&name)
+                    .or_else(|| self.externs.get(&name))
+                {
+                    Some(Sym::Global(g)) => *g,
+                    _ => {
+                        let save = self.scopes.len();
+                        let _ = save;
+                        self.global_var(&name, &d, &spec)?;
+                        match self.scopes[0].get(&name) {
+                            Some(Sym::Global(g)) => *g,
+                            _ => return err(d.loc, "bad extern declaration"),
+                        }
+                    }
+                };
+                self.declare(name, Sym::Global(gid));
+            } else if spec.is_static {
+                let id = self.prog.globals.len() as u32;
+                self.prog.globals.push(Global {
+                    name: name.clone(),
+                    ty: d.ty,
+                    is_static: true,
+                    is_local_static: true,
+                    is_const: d.is_const,
+                    is_volatile: spec.is_volatile,
+                    defined: true,
+                    init: None,
+                    loc: d.loc,
+                });
+                self.declare(name, Sym::Global(id));
+                if self.eat("=") {
+                    let ty = self.global_init(id, d.ty)?;
+                    self.prog.globals[id as usize].ty = ty;
+                }
+            } else {
+                let var = self.locals.len() as u32;
+                self.locals.push(Local {
+                    name: name.clone(),
+                    ty: d.ty,
+                });
+                if self.eat("=") {
+                    // The variable is not in scope inside its own initializer for our purposes.
+                    let mut items = Vec::new();
+                    let ty = self.initializer(d.ty, 0, &mut items, true)?;
+                    self.locals[var as usize].ty = ty;
+                    let aggregate = matches!(self.prog.ty(ty), Type::Array(..) | Type::Record(_));
+                    let whole = items.len() == 1 && items[0].0 == 0 && items[0].1.ty == ty;
+                    out.push(Stmt {
+                        kind: SK::Init {
+                            var,
+                            zero: aggregate && !whole,
+                            items,
+                        },
+                        loc: d.loc,
+                    });
+                }
+                if self.prog.size_of(self.locals[var as usize].ty).is_none() {
+                    return err(
+                        d.loc,
+                        format!("variable {name} has incomplete type (VLAs are not supported)"),
+                    );
+                }
+                self.declare(name, Sym::Local(var));
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(";")
+    }
+
+    fn stmt(&mut self) -> Res<Stmt> {
+        let loc = self.loc();
+        let mk = |kind| Ok(Stmt { kind, loc });
+        if self.is("{") {
+            return mk(self.block()?);
+        }
+        if self.eat(";") {
+            return mk(SK::Empty);
+        }
+        if let Some(id) = self.tok().ident().cloned() {
+            if self.peek_at(1).is_punct(":") && !matches!(&*id, "default" | "case") {
+                self.pos += 2;
+                self.attrs()?;
+                let mut v = vec![Stmt {
+                    kind: SK::Label(id),
+                    loc,
+                }];
+                if !self.is("}") {
+                    self.block_item(&mut v)?;
+                }
+                return mk(SK::Block(v));
+            }
+            match &*id {
+                "if" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let c = self.cond_expr()?;
+                    self.expect(")")?;
+                    let t = self.stmt()?;
+                    let e = if self.eat_kw("else") {
+                        Some(Box::new(self.stmt()?))
+                    } else {
+                        None
+                    };
+                    return mk(SK::If(c, Box::new(t), e));
+                }
+                "while" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let c = self.cond_expr()?;
+                    self.expect(")")?;
+                    let b = self.stmt()?;
+                    return mk(SK::While(c, Box::new(b)));
+                }
+                "do" => {
+                    self.pos += 1;
+                    let b = self.stmt()?;
+                    if !self.eat_kw("while") {
+                        return err(self.loc(), "expected 'while'");
+                    }
+                    self.expect("(")?;
+                    let c = self.cond_expr()?;
+                    self.expect(")")?;
+                    self.expect(";")?;
+                    return mk(SK::DoWhile(Box::new(b), c));
+                }
+                "for" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    self.enter();
+                    let init = if self.eat(";") {
+                        None
+                    } else if self.is_typename() {
+                        let mut v = Vec::new();
+                        self.local_decl(&mut v)?;
+                        Some(Box::new(Stmt {
+                            kind: SK::Block(v),
+                            loc,
+                        }))
+                    } else {
+                        let e = self.expr()?;
+                        let e = self.rval(e);
+                        self.expect(";")?;
+                        Some(Box::new(Stmt {
+                            kind: SK::Expr(e),
+                            loc,
+                        }))
+                    };
+                    let cond = if self.is(";") {
+                        None
+                    } else {
+                        Some(self.cond_expr()?)
+                    };
+                    self.expect(";")?;
+                    let step = if self.is(")") {
+                        None
+                    } else {
+                        let e = self.expr()?;
+                        Some(self.rval(e))
+                    };
+                    self.expect(")")?;
+                    let body = self.stmt()?;
+                    self.leave();
+                    return mk(SK::For(init, cond, step, Box::new(body)));
+                }
+                "switch" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let e = self.expr()?;
+                    let e = self.rval(e);
+                    let pt = self.promote(e.ty);
+                    let e = self.conv(e, pt);
+                    self.expect(")")?;
+                    let b = self.stmt()?;
+                    return mk(SK::Switch(e, Box::new(b)));
+                }
+                "case" => {
+                    self.pos += 1;
+                    let v = self.const_expr()?;
+                    if self.is("...") {
+                        return err(self.loc(), "case ranges are not supported");
+                    }
+                    self.expect(":")?;
+                    let mut items = vec![Stmt {
+                        kind: SK::Case(v),
+                        loc,
+                    }];
+                    if !self.is("}") {
+                        self.block_item(&mut items)?;
+                    }
+                    return mk(SK::Block(items));
+                }
+                "default" => {
+                    self.pos += 1;
+                    self.expect(":")?;
+                    let mut items = vec![Stmt {
+                        kind: SK::Default,
+                        loc,
+                    }];
+                    if !self.is("}") {
+                        self.block_item(&mut items)?;
+                    }
+                    return mk(SK::Block(items));
+                }
+                "break" => {
+                    self.pos += 1;
+                    self.expect(";")?;
+                    return mk(SK::Break);
+                }
+                "continue" => {
+                    self.pos += 1;
+                    self.expect(";")?;
+                    return mk(SK::Continue);
+                }
+                "return" => {
+                    self.pos += 1;
+                    if self.eat(";") {
+                        return mk(SK::Return(None));
+                    }
+                    let e = self.expr()?;
+                    self.expect(";")?;
+                    if self.cur_ret == VOID {
+                        let e = self.rval(e);
+                        return mk(SK::Block(vec![
+                            Stmt {
+                                kind: SK::Expr(e),
+                                loc,
+                            },
+                            Stmt {
+                                kind: SK::Return(None),
+                                loc,
+                            },
+                        ]));
+                    }
+                    let e = self.conv(e, self.cur_ret);
+                    return mk(SK::Return(Some(e)));
+                }
+                "goto" => {
+                    self.pos += 1;
+                    let l = self.ident()?;
+                    self.expect(";")?;
+                    return mk(SK::Goto(l));
+                }
+                "asm" | "__asm" => return err(loc, "inline assembly is not supported"),
+                _ => {}
+            }
+        }
+        let e = self.expr()?;
+        let e = self.rval(e);
+        self.expect(";")?;
+        mk(SK::Expr(e))
+    }
+
+    fn cond_expr(&mut self) -> Res<Expr> {
+        let e = self.expr()?;
+        let e = self.rval(e);
+        if !self.prog.is_scalar(e.ty) {
+            return err(e.loc, "scalar expression required");
+        }
+        Ok(e)
+    }
+
+    // ----- expressions ------------------------------------------------------
+
+    fn promote(&self, t: TypeId) -> TypeId {
+        match self.prog.ty(t) {
+            Type::Bool => INT,
+            Type::Int { size, .. } if *size < 4 => INT,
+            _ => t,
+        }
+    }
+
+    fn usual(&self, a: TypeId, b: TypeId) -> TypeId {
+        if self.prog.is_float(a) || self.prog.is_float(b) {
+            return if a == DOUBLE || b == DOUBLE {
+                DOUBLE
+            } else {
+                FLOAT
+            };
+        }
+        let (a, b) = (self.promote(a), self.promote(b));
+        if a == ULLONG || b == ULLONG {
+            ULLONG
+        } else if a == LLONG || b == LLONG {
+            LLONG
+        } else if a == UINT || b == UINT {
+            UINT
+        } else {
+            INT
+        }
+    }
+
+    fn is_lvalue(e: &Expr) -> bool {
+        matches!(
+            e.kind,
+            EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Func(_) | EK::Deref(_) | EK::Member(..)
+        )
+    }
+
+    /// Lvalue conversion, array decay and function decay.
+    fn rval(&mut self, e: Expr) -> Expr {
+        if !Self::is_lvalue(&e) {
+            return e;
+        }
+        let loc = e.loc;
+        match self.prog.ty(e.ty).clone() {
+            Type::Array(elem, _) => {
+                let ty = self.prog.ptr_to(elem);
+                Expr {
+                    kind: EK::Addr(Box::new(e)),
+                    ty,
+                    loc,
+                }
+            }
+            Type::Func(_) => {
+                let ty = self.prog.ptr_to(e.ty);
+                Expr {
+                    kind: EK::Addr(Box::new(e)),
+                    ty,
+                    loc,
+                }
+            }
+            _ => {
+                let ty = e.ty;
+                Expr {
+                    kind: EK::Load(Box::new(e)),
+                    ty,
+                    loc,
+                }
+            }
+        }
+    }
+
+    /// Convert to an rvalue of type `ty`.
+    fn conv(&mut self, e: Expr, ty: TypeId) -> Expr {
+        let e = self.rval(e);
+        if e.ty == ty {
+            return e;
+        }
+        let loc = e.loc;
+        Expr {
+            kind: EK::Cast(Box::new(e)),
+            ty,
+            loc,
+        }
+    }
+
+    fn konst(&self, v: u64, ty: TypeId, loc: Loc) -> Expr {
+        Expr {
+            kind: EK::Const(v),
+            ty,
+            loc,
+        }
+    }
+
+    fn expr(&mut self) -> Res<Expr> {
+        let mut e = self.assign()?;
+        while self.is(",") {
+            let loc = self.loc();
+            self.pos += 1;
+            let l = self.rval(e);
+            let r = self.assign()?;
+            let r = self.rval(r);
+            let ty = r.ty;
+            e = Expr {
+                kind: EK::Comma(Box::new(l), Box::new(r)),
+                ty,
+                loc,
+            };
+        }
+        Ok(e)
+    }
+
+    fn const_expr(&mut self) -> Res<u64> {
+        let e = self.cond()?;
+        let e = self.rval(e);
+        match self.fold(&e) {
+            Some(v) => Ok(v),
+            None => err(e.loc, "constant expression expected"),
+        }
+    }
+
+    fn assign(&mut self) -> Res<Expr> {
+        let lhs = self.cond()?;
+        let loc = self.loc();
+        let Tok::Punct(p) = self.tok().tok else {
+            return Ok(lhs);
+        };
+        if p == "=" {
+            self.pos += 1;
+            let rhs = self.assign()?;
+            let ty = lhs.ty;
+            if matches!(self.prog.ty(ty), Type::Array(..)) || !Self::is_lvalue(&lhs) {
+                return err(loc, "assignment to non-lvalue");
+            }
+            let rhs = self.conv(rhs, ty);
+            return Ok(Expr {
+                kind: EK::Assign(Box::new(lhs), Box::new(rhs)),
+                ty,
+                loc,
+            });
+        }
+        let op = match p {
+            "+=" => "+",
+            "-=" => "-",
+            "*=" => "*",
+            "/=" => "/",
+            "%=" => "%",
+            "&=" => "&",
+            "|=" => "|",
+            "^=" => "^",
+            "<<=" => "<<",
+            ">>=" => ">>",
+            _ => return Ok(lhs),
+        };
+        self.pos += 1;
+        let rhs = self.assign()?;
+        let ty = lhs.ty;
+        if !Self::is_lvalue(&lhs) {
+            return err(loc, "assignment to non-lvalue");
+        }
+        let prev = Expr {
+            kind: EK::Prev,
+            ty,
+            loc,
+        };
+        let v = self.binop(op, prev, rhs, loc)?;
+        let v = self.conv(v, ty);
+        Ok(Expr {
+            kind: EK::AssignOp(Box::new(lhs), Box::new(v), false),
+            ty,
+            loc,
+        })
+    }
+
+    fn cond(&mut self) -> Res<Expr> {
+        let c = self.binary(0)?;
+        if !self.is("?") {
+            return Ok(c);
+        }
+        let loc = self.loc();
+        self.pos += 1;
+        let c = self.rval(c);
+        let a = self.expr()?;
+        self.expect(":")?;
+        let b = self.cond()?;
+        let (a, b) = (self.rval(a), self.rval(b));
+        let ty = if self.prog.is_arith(a.ty) && self.prog.is_arith(b.ty) {
+            self.usual(a.ty, b.ty)
+        } else if self.prog.is_ptr(a.ty)
+            && (!self.prog.is_ptr(b.ty) || self.prog.pointee(a.ty) != Some(VOID))
+        {
+            a.ty
+        } else if self.prog.is_ptr(b.ty) {
+            b.ty
+        } else {
+            a.ty
+        };
+        let (a, b) = (self.conv(a, ty), self.conv(b, ty));
+        Ok(Expr {
+            kind: EK::Cond(Box::new(c), Box::new(a), Box::new(b)),
+            ty,
+            loc,
+        })
+    }
+
+    fn binary(&mut self, min: u8) -> Res<Expr> {
+        const OPS: &[(&str, u8)] = &[
+            ("||", 1),
+            ("&&", 2),
+            ("|", 3),
+            ("^", 4),
+            ("&", 5),
+            ("==", 6),
+            ("!=", 6),
+            ("<=", 7),
+            (">=", 7),
+            ("<", 7),
+            (">", 7),
+            ("<<", 8),
+            (">>", 8),
+            ("+", 9),
+            ("-", 9),
+            ("*", 10),
+            ("/", 10),
+            ("%", 10),
+        ];
+        let mut l = self.cast()?;
+        loop {
+            let Tok::Punct(p) = self.tok().tok else {
+                return Ok(l);
+            };
+            let Some(&(op, prec)) = OPS.iter().find(|(o, pr)| *o == p && *pr >= min) else {
+                return Ok(l);
+            };
+            let loc = self.loc();
+            self.pos += 1;
+            let r = self.binary(prec + 1)?;
+            l = self.binop(op, l, r, loc)?;
+        }
+    }
+
+    fn binop(&mut self, op: &str, l: Expr, r: Expr, loc: Loc) -> Res<Expr> {
+        let (l, r) = (self.rval(l), self.rval(r));
+        let bx = Box::new;
+        if op == "&&" || op == "||" {
+            let kind = if op == "&&" {
+                EK::LogAnd(bx(l), bx(r))
+            } else {
+                EK::LogOr(bx(l), bx(r))
+            };
+            return Ok(Expr { kind, ty: INT, loc });
+        }
+        let (lp, rp) = (self.prog.is_ptr(l.ty), self.prog.is_ptr(r.ty));
+        let elem = |s: &Self, t: TypeId| {
+            s.prog
+                .pointee(t)
+                .and_then(|p| s.prog.size_of(p))
+                .unwrap_or(1)
+                .max(1)
+        };
+        match op {
+            "+" | "-" if lp && !rp => {
+                let es = elem(self, l.ty);
+                let mut idx = self.conv(r, INT);
+                if op == "-" {
+                    idx = Expr {
+                        kind: EK::Neg(bx(idx)),
+                        ty: INT,
+                        loc,
+                    };
+                }
+                let ty = l.ty;
+                return Ok(Expr {
+                    kind: EK::PtrAdd(bx(l), bx(idx), es),
+                    ty,
+                    loc,
+                });
+            }
+            "+" if rp && !lp => {
+                let es = elem(self, r.ty);
+                let idx = self.conv(l, INT);
+                let ty = r.ty;
+                return Ok(Expr {
+                    kind: EK::PtrAdd(bx(r), bx(idx), es),
+                    ty,
+                    loc,
+                });
+            }
+            "-" if lp && rp => {
+                let es = elem(self, l.ty);
+                return Ok(Expr {
+                    kind: EK::PtrDiff(bx(l), bx(r), es),
+                    ty: INT,
+                    loc,
+                });
+            }
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                let (l, r) = if lp || rp {
+                    let ty = if lp { l.ty } else { r.ty };
+                    (self.conv(l, ty), self.conv(r, ty))
+                } else {
+                    let ty = self.usual(l.ty, r.ty);
+                    (self.conv(l, ty), self.conv(r, ty))
+                };
+                let kind = match op {
+                    "==" => EK::Bin(BinOp::Eq, bx(l), bx(r)),
+                    "!=" => EK::Bin(BinOp::Ne, bx(l), bx(r)),
+                    "<" => EK::Bin(BinOp::Lt, bx(l), bx(r)),
+                    "<=" => EK::Bin(BinOp::Le, bx(l), bx(r)),
+                    ">" => EK::Bin(BinOp::Lt, bx(r), bx(l)),
+                    _ => EK::Bin(BinOp::Le, bx(r), bx(l)),
+                };
+                return Ok(Expr { kind, ty: INT, loc });
+            }
+            "<<" | ">>" => {
+                let ty = self.promote(l.ty);
+                let rt = self.promote(r.ty);
+                let (l, r) = (self.conv(l, ty), self.conv(r, rt));
+                let b = if op == "<<" { BinOp::Shl } else { BinOp::Shr };
+                return Ok(Expr {
+                    kind: EK::Bin(b, bx(l), bx(r)),
+                    ty,
+                    loc,
+                });
+            }
+            _ => {}
+        }
+        if !self.prog.is_arith(l.ty) || !self.prog.is_arith(r.ty) {
+            return err(loc, format!("invalid operands to binary {op}"));
+        }
+        let ty = self.usual(l.ty, r.ty);
+        let (l, r) = (self.conv(l, ty), self.conv(r, ty));
+        let b = match op {
+            "+" => BinOp::Add,
+            "-" => BinOp::Sub,
+            "*" => BinOp::Mul,
+            "/" => BinOp::Div,
+            "%" => BinOp::Rem,
+            "&" => BinOp::And,
+            "|" => BinOp::Or,
+            "^" => BinOp::Xor,
+            _ => return err(loc, format!("unknown operator {op}")),
+        };
+        Ok(Expr {
+            kind: EK::Bin(b, bx(l), bx(r)),
+            ty,
+            loc,
+        })
+    }
+
+    fn cast(&mut self) -> Res<Expr> {
+        if self.is("(") && self.is_typename_at(1) {
+            let loc = self.loc();
+            self.pos += 1;
+            let ty = self.type_name()?;
+            self.expect(")")?;
+            if self.is("{") {
+                return err(loc, "compound literals are not supported yet");
+            }
+            let e = self.cast()?;
+            let e = self.rval(e);
+            if e.ty == ty {
+                // Still an rvalue; wrap so it is not mistaken for an lvalue.
+                return Ok(e);
+            }
+            return Ok(Expr {
+                kind: EK::Cast(Box::new(e)),
+                ty,
+                loc,
+            });
+        }
+        self.unary()
+    }
+
+    fn unary(&mut self) -> Res<Expr> {
+        let loc = self.loc();
+        let bx = Box::new;
+        if let Tok::Punct(p) = self.tok().tok {
+            match p {
+                "+" | "-" | "~" => {
+                    self.pos += 1;
+                    let e = self.cast()?;
+                    let e = self.rval(e);
+                    if !self.prog.is_arith(e.ty) {
+                        return err(loc, "arithmetic operand required");
+                    }
+                    let ty = self.promote(e.ty);
+                    let e = self.conv(e, ty);
+                    return Ok(match p {
+                        "+" => e,
+                        "-" => Expr {
+                            kind: EK::Neg(bx(e)),
+                            ty,
+                            loc,
+                        },
+                        _ => Expr {
+                            kind: EK::BitNot(bx(e)),
+                            ty,
+                            loc,
+                        },
+                    });
+                }
+                "!" => {
+                    self.pos += 1;
+                    let e = self.cast()?;
+                    let e = self.rval(e);
+                    return Ok(Expr {
+                        kind: EK::LogNot(bx(e)),
+                        ty: INT,
+                        loc,
+                    });
+                }
+                "&" => {
+                    self.pos += 1;
+                    let e = self.cast()?;
+                    if !Self::is_lvalue(&e) {
+                        return err(loc, "cannot take the address of an rvalue");
+                    }
+                    let ty = self.prog.ptr_to(e.ty);
+                    return Ok(Expr {
+                        kind: EK::Addr(bx(e)),
+                        ty,
+                        loc,
+                    });
+                }
+                "*" => {
+                    self.pos += 1;
+                    let e = self.cast()?;
+                    let e = self.rval(e);
+                    let Some(ty) = self.prog.pointee(e.ty) else {
+                        return err(loc, "dereference of non-pointer");
+                    };
+                    return Ok(Expr {
+                        kind: EK::Deref(bx(e)),
+                        ty,
+                        loc,
+                    });
+                }
+                "++" | "--" => {
+                    self.pos += 1;
+                    let e = self.unary()?;
+                    return self.incdec(e, p == "++", false, loc);
+                }
+                _ => {}
+            }
+        }
+        if self.is_kw("sizeof") || self.is_kw("_Alignof") {
+            let align = self.is_kw("_Alignof");
+            self.pos += 1;
+            let ty = if self.is("(") && self.is_typename_at(1) {
+                self.pos += 1;
+                let t = self.type_name()?;
+                self.expect(")")?;
+                t
+            } else {
+                self.unary()?.ty
+            };
+            let v = if align {
+                self.prog.align_of(ty)
+            } else {
+                match self.prog.size_of(ty) {
+                    Some(s) => s,
+                    None => return err(loc, "sizeof incomplete type"),
+                }
+            };
+            return Ok(self.konst(v as u64, UINT, loc));
+        }
+        self.postfix()
+    }
+
+    fn incdec(&mut self, lv: Expr, inc: bool, post: bool, loc: Loc) -> Res<Expr> {
+        if !Self::is_lvalue(&lv) {
+            return err(loc, "increment of non-lvalue");
+        }
+        let ty = lv.ty;
+        let prev = Expr {
+            kind: EK::Prev,
+            ty,
+            loc,
+        };
+        let one = self.konst(1, INT, loc);
+        let v = self.binop(if inc { "+" } else { "-" }, prev, one, loc)?;
+        let v = self.conv(v, ty);
+        Ok(Expr {
+            kind: EK::AssignOp(Box::new(lv), Box::new(v), post),
+            ty,
+            loc,
+        })
+    }
+
+    fn postfix(&mut self) -> Res<Expr> {
+        let mut e = self.primary()?;
+        let bx = Box::new;
+        loop {
+            let loc = self.loc();
+            if self.eat("[") {
+                let idx = self.expr()?;
+                self.expect("]")?;
+                let sum = self.binop("+", e, idx, loc)?;
+                let Some(ty) = self.prog.pointee(sum.ty) else {
+                    return err(loc, "subscript of non-pointer");
+                };
+                e = Expr {
+                    kind: EK::Deref(bx(sum)),
+                    ty,
+                    loc,
+                };
+            } else if self.eat("(") {
+                let callee = self.rval(e);
+                let fty = match self
+                    .prog
+                    .pointee(callee.ty)
+                    .map(|p| self.prog.ty(p).clone())
+                {
+                    Some(Type::Func(f)) => f,
+                    _ => return err(loc, "called object is not a function"),
+                };
+                let mut args = Vec::new();
+                while !self.eat(")") {
+                    let a = self.assign()?;
+                    let a = match fty.params.get(args.len()) {
+                        Some(&pt) => self.conv(a, pt),
+                        None => {
+                            let a = self.rval(a);
+                            let pt = if a.ty == FLOAT {
+                                DOUBLE
+                            } else {
+                                self.promote(a.ty)
+                            };
+                            self.conv(a, pt)
+                        }
+                    };
+                    args.push(a);
+                    if !self.eat(",") {
+                        self.expect(")")?;
+                        break;
+                    }
+                }
+                e = Expr {
+                    kind: EK::Call(bx(callee), args),
+                    ty: fty.ret,
+                    loc,
+                };
+            } else if self.is(".") || self.is("->") {
+                let arrow = self.is("->");
+                self.pos += 1;
+                let name = self.ident()?;
+                let base = if arrow {
+                    let p = self.rval(e);
+                    let Some(ty) = self.prog.pointee(p.ty) else {
+                        return err(loc, "-> on non-pointer");
+                    };
+                    Expr {
+                        kind: EK::Deref(bx(p)),
+                        ty,
+                        loc,
+                    }
+                } else {
+                    if !Self::is_lvalue(&e) {
+                        return err(loc, "member access on a struct rvalue is not supported yet");
+                    }
+                    e
+                };
+                let Type::Record(r) = *self.prog.ty(base.ty) else {
+                    return err(loc, "member access on non-struct");
+                };
+                let Some(f) = self.prog.records[r as usize]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .cloned()
+                else {
+                    return err(loc, format!("no member named {name}"));
+                };
+                e = Expr {
+                    kind: EK::Member(bx(base), f.offset),
+                    ty: f.ty,
+                    loc,
+                };
+            } else if self.is("++") || self.is("--") {
+                let inc = self.is("++");
+                self.pos += 1;
+                e = self.incdec(e, inc, true, loc)?;
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn string_literal(&mut self) -> Vec<u8> {
+        let mut s = Vec::new();
+        while let Tok::Str(b) = &self.tok().tok {
+            s.extend_from_slice(b);
+            self.pos += 1;
+        }
+        s
+    }
+
+    fn primary(&mut self) -> Res<Expr> {
+        let loc = self.loc();
+        let t = self.tok().clone();
+        match &t.tok {
+            Tok::Punct("(") => {
+                self.pos += 1;
+                if self.is("{") {
+                    return err(loc, "statement expressions are not supported");
+                }
+                let e = self.expr()?;
+                self.expect(")")?;
+                Ok(e)
+            }
+            Tok::Num(s) => {
+                self.pos += 1;
+                if let Some((v, unsigned, longs)) = parse_int(s) {
+                    let decimal = !s.starts_with('0') || s.len() == 1;
+                    let ty = if longs >= 2 {
+                        if unsigned || (v > i64::MAX as u64) {
+                            ULLONG
+                        } else {
+                            LLONG
+                        }
+                    } else if unsigned {
+                        if v <= u32::MAX as u64 { UINT } else { ULLONG }
+                    } else if v <= i32::MAX as u64 {
+                        INT
+                    } else if v <= u32::MAX as u64 && !decimal {
+                        UINT
+                    } else if v <= i64::MAX as u64 {
+                        LLONG
+                    } else {
+                        ULLONG
+                    };
+                    return Ok(self.konst(v, ty, loc));
+                }
+                let txt = s.trim_end_matches(['f', 'F', 'l', 'L']);
+                match txt.parse::<f64>() {
+                    Ok(f) => {
+                        let ty = if s.ends_with(['f', 'F']) {
+                            FLOAT
+                        } else {
+                            DOUBLE
+                        };
+                        Ok(Expr {
+                            kind: EK::FConst(f),
+                            ty,
+                            loc,
+                        })
+                    }
+                    Err(_) => err(loc, format!("bad number {s}")),
+                }
+            }
+            Tok::Char(c) => {
+                self.pos += 1;
+                Ok(self.konst(*c as u64, INT, loc))
+            }
+            Tok::Str(_) => {
+                let mut s = self.string_literal();
+                s.push(0);
+                let n = s.len() as u32;
+                let id = self.prog.strings.len() as u32;
+                self.prog.strings.push(s.into());
+                let ty = self.prog.intern(Type::Array(UCHAR, Some(n)));
+                Ok(Expr {
+                    kind: EK::Str(id),
+                    ty,
+                    loc,
+                })
+            }
+            Tok::Ident(name) => {
+                self.pos += 1;
+                match &**name {
+                    "__builtin_offsetof" => {
+                        self.expect("(")?;
+                        let ty = self.type_name()?;
+                        self.expect(",")?;
+                        let mut off = 0u32;
+                        let mut cur = ty;
+                        loop {
+                            let m = self.ident()?;
+                            let Type::Record(r) = *self.prog.ty(cur) else {
+                                return err(loc, "offsetof on non-struct");
+                            };
+                            let Some(f) = self.prog.records[r as usize]
+                                .fields
+                                .iter()
+                                .find(|f| f.name == m)
+                                .cloned()
+                            else {
+                                return err(loc, format!("no member named {m}"));
+                            };
+                            off += f.offset;
+                            cur = f.ty;
+                            if !self.eat(".") {
+                                break;
+                            }
+                        }
+                        self.expect(")")?;
+                        return Ok(self.konst(off as u64, UINT, loc));
+                    }
+                    "__builtin_expect" => {
+                        self.expect("(")?;
+                        let e = self.assign()?;
+                        self.expect(",")?;
+                        self.assign()?;
+                        self.expect(")")?;
+                        return Ok(self.rval(e));
+                    }
+                    "__func__" | "__FUNCTION__" => {
+                        let mut s = self.cur_fn_name.as_bytes().to_vec();
+                        s.push(0);
+                        let n = s.len() as u32;
+                        let id = self.prog.strings.len() as u32;
+                        self.prog.strings.push(s.into());
+                        let ty = self.prog.intern(Type::Array(UCHAR, Some(n)));
+                        return Ok(Expr {
+                            kind: EK::Str(id),
+                            ty,
+                            loc,
+                        });
+                    }
+                    _ => {}
+                }
+                let sym = match self.lookup(name) {
+                    Some(s) => s.clone(),
+                    None => {
+                        if let Some(&(bn, ret, params)) = BUILTINS.iter().find(|b| b.0 == &**name) {
+                            let ft = Rc::new(FuncType {
+                                ret,
+                                params: params.to_vec(),
+                                variadic: false,
+                                proto: true,
+                            });
+                            let id = self.declare_func(&bn.into(), ft, &Spec::default(), loc);
+                            Sym::Func(id)
+                        } else if let Some(plain) = name.strip_prefix("__builtin_")
+                            && let Some(s) = self.lookup(plain)
+                        {
+                            s.clone()
+                        } else {
+                            return err(loc, format!("undeclared identifier {name}"));
+                        }
+                    }
+                };
+                Ok(match sym {
+                    Sym::Local(i) => Expr {
+                        kind: EK::Local(i),
+                        ty: self.locals[i as usize].ty,
+                        loc,
+                    },
+                    Sym::Global(i) => Expr {
+                        kind: EK::Global(i),
+                        ty: self.prog.globals[i as usize].ty,
+                        loc,
+                    },
+                    Sym::Func(i) => {
+                        let ft = self.prog.funcs[i as usize].ty.clone();
+                        let ty = self.prog.intern(Type::Func(ft));
+                        Expr {
+                            kind: EK::Func(i),
+                            ty,
+                            loc,
+                        }
+                    }
+                    Sym::EnumConst(v) => self.konst(v as u64 & 0xffff_ffff, INT, loc),
+                    Sym::Typedef(_) => return err(loc, format!("unexpected type name {name}")),
+                })
+            }
+            _ => err(loc, format!("expression expected, found '{}'", t.text())),
+        }
+    }
+
+    // ----- constant folding ---------------------------------------------------
+
+    fn trunc_to(&self, v: u64, ty: TypeId) -> u64 {
+        match self.prog.ty(ty) {
+            Type::Bool => (v != 0) as u64,
+            Type::Int { size, signed } => {
+                let bits = *size as u32 * 8;
+                if bits >= 64 {
+                    v
+                } else if *signed {
+                    (((v << (64 - bits)) as i64) >> (64 - bits)) as u64
+                } else {
+                    v & ((1u64 << bits) - 1)
+                }
+            }
+            Type::Ptr(_) => v & 0xffff_ffff,
+            _ => v,
+        }
+    }
+
+    /// Evaluate an integer constant expression.  Values are kept sign- or zero-extended
+    /// to 64 bits according to the expression type.
+    fn fold(&self, e: &Expr) -> Option<u64> {
+        let p = &self.prog;
+        if p.is_float(e.ty) {
+            return None;
+        }
+        let v = match &e.kind {
+            EK::Const(v) => *v,
+            EK::Cast(x) => {
+                if p.is_float(x.ty) {
+                    return None;
+                }
+                self.fold(x)?
+            }
+            EK::Neg(x) => self.fold(x)?.wrapping_neg(),
+            EK::BitNot(x) => !self.fold(x)?,
+            EK::LogNot(x) => (self.fold(x)? == 0) as u64,
+            EK::Bin(op, a, b) => {
+                let signed = p.is_signed(a.ty);
+                let (x, y) = (self.fold(a)?, self.fold(b)?);
+                match op {
+                    BinOp::Add => x.wrapping_add(y),
+                    BinOp::Sub => x.wrapping_sub(y),
+                    BinOp::Mul => x.wrapping_mul(y),
+                    BinOp::Div | BinOp::Rem => {
+                        if y == 0 {
+                            return None;
+                        }
+                        match (op, signed) {
+                            (BinOp::Div, true) => (x as i64).wrapping_div(y as i64) as u64,
+                            (BinOp::Div, false) => x / y,
+                            (_, true) => (x as i64).wrapping_rem(y as i64) as u64,
+                            (_, false) => x % y,
+                        }
+                    }
+                    BinOp::And => x & y,
+                    BinOp::Or => x | y,
+                    BinOp::Xor => x ^ y,
+                    BinOp::Shl => x.checked_shl(y as u32).unwrap_or(0),
+                    BinOp::Shr => {
+                        if signed {
+                            ((x as i64) >> y.min(63)) as u64
+                        } else {
+                            x.checked_shr(y as u32).unwrap_or(0)
+                        }
+                    }
+                    BinOp::Eq => (x == y) as u64,
+                    BinOp::Ne => (x != y) as u64,
+                    BinOp::Lt => {
+                        if signed {
+                            ((x as i64) < (y as i64)) as u64
+                        } else {
+                            (x < y) as u64
+                        }
+                    }
+                    BinOp::Le => {
+                        if signed {
+                            ((x as i64) <= (y as i64)) as u64
+                        } else {
+                            (x <= y) as u64
+                        }
+                    }
+                }
+            }
+            EK::LogAnd(a, b) => (self.fold(a)? != 0 && self.fold(b)? != 0) as u64,
+            EK::LogOr(a, b) => (self.fold(a)? != 0 || self.fold(b)? != 0) as u64,
+            EK::Cond(c, a, b) => {
+                if self.fold(c)? != 0 {
+                    self.fold(a)?
+                } else {
+                    self.fold(b)?
+                }
+            }
+            EK::Comma(_, b) => self.fold(b)?,
+            _ => return None,
+        };
+        Some(self.trunc_to(v, e.ty))
+    }
+
+    /// Evaluate an address constant: symbol + offset.
+    fn fold_addr(&self, e: &Expr) -> Option<(SymRef, i64)> {
+        match &e.kind {
+            EK::Cast(x) => self.fold_addr(x),
+            EK::Addr(lv) => self.fold_lvalue(lv),
+            EK::PtrAdd(p, i, es) => {
+                let (s, a) = self.fold_addr(p)?;
+                let i = self.fold(i)? as i64;
+                Some((s, a + i * *es as i64))
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_lvalue(&self, e: &Expr) -> Option<(SymRef, i64)> {
+        match &e.kind {
+            EK::Global(g) => Some((SymRef::Global(*g), 0)),
+            EK::Func(f) => Some((SymRef::Func(*f), 0)),
+            EK::Str(s) => Some((SymRef::Str(*s), 0)),
+            EK::Member(b, off) => {
+                let (s, a) = self.fold_lvalue(b)?;
+                Some((s, a + *off as i64))
+            }
+            EK::Deref(p) => self.fold_addr(p),
+            _ => None,
+        }
+    }
+}

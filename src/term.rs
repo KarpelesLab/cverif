@@ -1,0 +1,1061 @@
+//! Hash-consed bit-vector terms shared by the C and machine-code symbolic executors.
+//!
+//! Every value computed by either side is a term over the same symbolic inputs
+//! (argument registers, initial memory, results of external calls).  The smart
+//! constructors normalise aggressively so that the two sides usually end up with
+//! the *same* term id for the same value; whatever the normaliser cannot settle
+//! is handed to the SAT-based prover in [`crate::bv`].
+//!
+//! All rewrites performed here must be sound for every input: the normaliser is
+//! part of the trusted core.
+
+use std::collections::HashMap;
+
+/// Term id.
+pub type T = u32;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Node {
+    Const(u64),
+    Sym(u32),
+    /// `sum(coeff * term) + k`, modulo 2^w.  Terms sorted by id, coefficients non-zero.
+    Sum(Box<[(T, u64)]>, u64),
+    Mul(T, T),
+    /// Division with the ARM convention: x / 0 = 0, INT_MIN / -1 = INT_MIN.
+    UDiv(T, T),
+    SDiv(T, T),
+    /// Remainders are defined as `a - (a / b) * b` with the divisions above.
+    And(T, T),
+    Or(T, T),
+    Xor(T, T),
+    Not(T),
+    /// Shifts by a same-width amount; amounts >= width give 0 (or the sign fill for AShr).
+    Shl(T, T),
+    LShr(T, T),
+    AShr(T, T),
+    Eq(T, T),
+    Ult(T, T),
+    Slt(T, T),
+    Ite(T, T, T),
+    /// Bits `[lo, lo + w)` of the operand.
+    Extract(T, u8),
+    ZExt(T),
+    SExt(T),
+    /// (high, low)
+    Concat(T, T),
+    /// Little-endian load of `w / 8` bytes at `addr` from memory snapshot `mem`.
+    Load(u32, T),
+    /// Count leading zeros.
+    Clz(T),
+}
+
+pub struct Terms {
+    nodes: Vec<(Node, u8)>,
+    map: HashMap<(Node, u8), T>,
+    syms: Vec<String>,
+}
+
+pub fn mask(w: u8) -> u64 {
+    if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
+}
+
+pub fn sext64(v: u64, w: u8) -> i64 {
+    if w >= 64 {
+        v as i64
+    } else {
+        ((v << (64 - w)) as i64) >> (64 - w)
+    }
+}
+
+impl Default for Terms {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Terms {
+    pub fn new() -> Terms {
+        Terms {
+            nodes: Vec::new(),
+            map: HashMap::new(),
+            syms: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn node(&self, t: T) -> &Node {
+        &self.nodes[t as usize].0
+    }
+
+    pub fn width(&self, t: T) -> u8 {
+        self.nodes[t as usize].1
+    }
+
+    pub fn sym_name(&self, id: u32) -> &str {
+        &self.syms[id as usize]
+    }
+
+    pub fn num_syms(&self) -> u32 {
+        self.syms.len() as u32
+    }
+
+    fn intern(&mut self, n: Node, w: u8) -> T {
+        debug_assert!((1..=64).contains(&w));
+        if let Some(&t) = self.map.get(&(n.clone(), w)) {
+            return t;
+        }
+        let t = self.nodes.len() as T;
+        self.nodes.push((n.clone(), w));
+        self.map.insert((n, w), t);
+        t
+    }
+
+    // ----- leaves -------------------------------------------------------
+
+    pub fn konst(&mut self, w: u8, v: u64) -> T {
+        self.intern(Node::Const(v & mask(w)), w)
+    }
+
+    pub fn tru(&mut self) -> T {
+        self.konst(1, 1)
+    }
+
+    pub fn fals(&mut self) -> T {
+        self.konst(1, 0)
+    }
+
+    pub fn boolean(&mut self, b: bool) -> T {
+        self.konst(1, b as u64)
+    }
+
+    /// A fresh symbolic input.
+    pub fn sym(&mut self, name: &str, w: u8) -> T {
+        let id = self.syms.len() as u32;
+        self.syms.push(name.to_string());
+        self.intern(Node::Sym(id), w)
+    }
+
+    pub fn as_const(&self, t: T) -> Option<u64> {
+        match self.node(t) {
+            Node::Const(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn is_true(&self, t: T) -> bool {
+        self.width(t) == 1 && self.as_const(t) == Some(1)
+    }
+
+    pub fn is_false(&self, t: T) -> bool {
+        self.width(t) == 1 && self.as_const(t) == Some(0)
+    }
+
+    // ----- linear arithmetic --------------------------------------------
+
+    /// Decompose into `sum(coeff * term) + k`.
+    pub fn linear(&self, t: T) -> (Vec<(T, u64)>, u64) {
+        match self.node(t) {
+            Node::Const(v) => (Vec::new(), *v),
+            Node::Sum(ts, k) => (ts.to_vec(), *k),
+            _ => (vec![(t, 1)], 0),
+        }
+    }
+
+    pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, k: u64) -> T {
+        let m = mask(w);
+        terms.sort_unstable_by_key(|x| x.0);
+        let mut out: Vec<(T, u64)> = Vec::with_capacity(terms.len());
+        for (t, c) in terms {
+            match out.last_mut() {
+                Some(last) if last.0 == t => last.1 = last.1.wrapping_add(c) & m,
+                _ => out.push((t, c & m)),
+            }
+        }
+        out.retain(|x| x.1 != 0);
+        let k = k & m;
+        if out.is_empty() {
+            return self.konst(w, k);
+        }
+        if out.len() == 1 && out[0].1 == 1 && k == 0 {
+            return out[0].0;
+        }
+        self.intern(Node::Sum(out.into_boxed_slice(), k), w)
+    }
+
+    pub fn add(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        let (mut ta, ka) = self.linear(a);
+        let (tb, kb) = self.linear(b);
+        ta.extend(tb);
+        self.mk_sum(w, ta, ka.wrapping_add(kb))
+    }
+
+    pub fn scale(&mut self, a: T, c: u64) -> T {
+        let w = self.width(a);
+        let (ta, ka) = self.linear(a);
+        let ta = ta
+            .into_iter()
+            .map(|(t, x)| (t, x.wrapping_mul(c)))
+            .collect();
+        self.mk_sum(w, ta, ka.wrapping_mul(c))
+    }
+
+    pub fn neg(&mut self, a: T) -> T {
+        self.scale(a, u64::MAX)
+    }
+
+    pub fn sub(&mut self, a: T, b: T) -> T {
+        let nb = self.neg(b);
+        self.add(a, nb)
+    }
+
+    pub fn add_const(&mut self, a: T, c: u64) -> T {
+        let w = self.width(a);
+        let k = self.konst(w, c);
+        self.add(a, k)
+    }
+
+    /// If `a - b` is a constant, return it (masked to the width).
+    pub fn const_diff(&mut self, a: T, b: T) -> Option<u64> {
+        if a == b {
+            return Some(0);
+        }
+        let d = self.sub(a, b);
+        self.as_const(d)
+    }
+
+    pub fn mul(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        if let Some(c) = self.as_const(a) {
+            return self.scale(b, c);
+        }
+        if let Some(c) = self.as_const(b) {
+            return self.scale(a, c);
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.intern(Node::Mul(a, b), w)
+    }
+
+    pub fn udiv(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
+            return self.konst(w, x.checked_div(y).unwrap_or(0));
+        }
+        if self.as_const(b) == Some(1) {
+            return a;
+        }
+        self.intern(Node::UDiv(a, b), w)
+    }
+
+    pub fn sdiv(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
+            let (x, y) = (sext64(x, w), sext64(y, w));
+            let r = if y == 0 { 0 } else { x.wrapping_div(y) };
+            return self.konst(w, r as u64);
+        }
+        if self.as_const(b) == Some(1) {
+            return a;
+        }
+        self.intern(Node::SDiv(a, b), w)
+    }
+
+    pub fn urem(&mut self, a: T, b: T) -> T {
+        let q = self.udiv(a, b);
+        let p = self.mul(q, b);
+        self.sub(a, p)
+    }
+
+    pub fn srem(&mut self, a: T, b: T) -> T {
+        let q = self.sdiv(a, b);
+        let p = self.mul(q, b);
+        self.sub(a, p)
+    }
+
+    // ----- bitwise --------------------------------------------------------
+
+    pub fn not(&mut self, a: T) -> T {
+        let w = self.width(a);
+        match self.node(a) {
+            Node::Const(v) => {
+                let v = !*v;
+                self.konst(w, v)
+            }
+            Node::Not(x) => *x,
+            _ => self.intern(Node::Not(a), w),
+        }
+    }
+
+    pub fn and(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        let (a, b) = if self.as_const(a).is_some() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if a == b {
+            return a;
+        }
+        if let Some(c) = self.as_const(b) {
+            if let Some(x) = self.as_const(a) {
+                return self.konst(w, x & c);
+            }
+            if c == 0 {
+                return b;
+            }
+            if c == mask(w) {
+                return a;
+            }
+            // Low mask: express as zero-extension of the low bits.
+            if c & c.wrapping_add(1) == 0 {
+                let k = c.trailing_ones() as u8;
+                let lo = self.extract(a, 0, k);
+                return self.zext(lo, w);
+            }
+            if let Node::And(x, y) = *self.node(a)
+                && let Some(c2) = self.as_const(y)
+            {
+                let k = self.konst(w, c & c2);
+                return self.and(x, k);
+            }
+            return self.intern(Node::And(a, b), w);
+        }
+        if self.is_complement(a, b) {
+            return self.konst(w, 0);
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.intern(Node::And(a, b), w)
+    }
+
+    pub fn or(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        let (a, b) = if self.as_const(a).is_some() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if a == b {
+            return a;
+        }
+        if let Some(c) = self.as_const(b) {
+            if let Some(x) = self.as_const(a) {
+                return self.konst(w, x | c);
+            }
+            if c == 0 {
+                return a;
+            }
+            if c == mask(w) {
+                return b;
+            }
+            return self.intern(Node::Or(a, b), w);
+        }
+        if self.is_complement(a, b) {
+            return self.konst(w, mask(w));
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.intern(Node::Or(a, b), w)
+    }
+
+    pub fn xor(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        let (a, b) = if self.as_const(a).is_some() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if a == b {
+            return self.konst(w, 0);
+        }
+        if let Some(c) = self.as_const(b) {
+            if let Some(x) = self.as_const(a) {
+                return self.konst(w, x ^ c);
+            }
+            if c == 0 {
+                return a;
+            }
+            if c == mask(w) {
+                return self.not(a);
+            }
+            return self.intern(Node::Xor(a, b), w);
+        }
+        if self.is_complement(a, b) {
+            return self.konst(w, mask(w));
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.intern(Node::Xor(a, b), w)
+    }
+
+    fn is_complement(&self, a: T, b: T) -> bool {
+        matches!(self.node(a), Node::Not(x) if *x == b)
+            || matches!(self.node(b), Node::Not(x) if *x == a)
+    }
+
+    pub fn implies(&mut self, a: T, b: T) -> T {
+        let na = self.not(a);
+        self.or(na, b)
+    }
+
+    // ----- shifts ---------------------------------------------------------
+
+    pub fn shl(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        if let Some(c) = self.as_const(b) {
+            if c >= w as u64 {
+                return self.konst(w, 0);
+            }
+            return self.scale(a, 1u64 << c);
+        }
+        if self.as_const(a) == Some(0) {
+            return a;
+        }
+        self.intern(Node::Shl(a, b), w)
+    }
+
+    pub fn lshr(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        if let Some(c) = self.as_const(b) {
+            if c >= w as u64 {
+                return self.konst(w, 0);
+            }
+            if c == 0 {
+                return a;
+            }
+            let hi = self.extract(a, c as u8, w - c as u8);
+            return self.zext(hi, w);
+        }
+        if self.as_const(a) == Some(0) {
+            return a;
+        }
+        self.intern(Node::LShr(a, b), w)
+    }
+
+    pub fn ashr(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        if let Some(c) = self.as_const(b) {
+            let c = c.min(w as u64 - 1) as u8;
+            if c == 0 {
+                return a;
+            }
+            let hi = self.extract(a, c, w - c);
+            return self.sext(hi, w);
+        }
+        if self.as_const(a) == Some(0) {
+            return a;
+        }
+        self.intern(Node::AShr(a, b), w)
+    }
+
+    pub fn shl_c(&mut self, a: T, c: u32) -> T {
+        let w = self.width(a);
+        let k = self.konst(w, c as u64);
+        self.shl(a, k)
+    }
+
+    pub fn lshr_c(&mut self, a: T, c: u32) -> T {
+        let w = self.width(a);
+        let k = self.konst(w, c as u64);
+        self.lshr(a, k)
+    }
+
+    pub fn ashr_c(&mut self, a: T, c: u32) -> T {
+        let w = self.width(a);
+        let k = self.konst(w, c as u64);
+        self.ashr(a, k)
+    }
+
+    pub fn clz(&mut self, a: T) -> T {
+        let w = self.width(a);
+        if let Some(c) = self.as_const(a) {
+            let n = if c == 0 {
+                w as u64
+            } else {
+                (c.leading_zeros() - (64 - w as u32)) as u64
+            };
+            return self.konst(w, n);
+        }
+        self.intern(Node::Clz(a), w)
+    }
+
+    // ----- width changes ----------------------------------------------------
+
+    pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
+        let wa = self.width(a);
+        debug_assert!(
+            w >= 1 && lo as u32 + w as u32 <= wa as u32,
+            "extract {lo}+{w} of {wa}"
+        );
+        if lo == 0 && w == wa {
+            return a;
+        }
+        match self.node(a).clone() {
+            Node::Const(v) => self.konst(w, v >> lo),
+            Node::Extract(x, lo2) => self.extract(x, lo + lo2, w),
+            Node::ZExt(x) => {
+                let wx = self.width(x);
+                if lo + w <= wx {
+                    self.extract(x, lo, w)
+                } else if lo >= wx {
+                    self.konst(w, 0)
+                } else {
+                    let p = self.extract(x, lo, wx - lo);
+                    self.zext(p, w)
+                }
+            }
+            Node::SExt(x) => {
+                let wx = self.width(x);
+                if lo + w <= wx {
+                    self.extract(x, lo, w)
+                } else if lo >= wx {
+                    let s = self.extract(x, wx - 1, 1);
+                    self.sext(s, w)
+                } else {
+                    let p = self.extract(x, lo, wx - lo);
+                    self.sext(p, w)
+                }
+            }
+            Node::Concat(hi, low) => {
+                let wl = self.width(low);
+                if lo + w <= wl {
+                    self.extract(low, lo, w)
+                } else if lo >= wl {
+                    self.extract(hi, lo - wl, w)
+                } else {
+                    let l = self.extract(low, lo, wl - lo);
+                    let h = self.extract(hi, 0, w - (wl - lo));
+                    self.concat(h, l)
+                }
+            }
+            Node::Load(m, addr) if lo % 8 == 0 && w % 8 == 0 => {
+                let a2 = self.add_const(addr, (lo / 8) as u64);
+                self.load(m, a2, w / 8)
+            }
+            Node::And(x, y) => {
+                let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
+                self.and(x, y)
+            }
+            Node::Or(x, y) => {
+                let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
+                self.or(x, y)
+            }
+            Node::Xor(x, y) => {
+                let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
+                self.xor(x, y)
+            }
+            Node::Not(x) => {
+                let x = self.extract(x, lo, w);
+                self.not(x)
+            }
+            Node::Ite(c, x, y) => {
+                let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
+                self.ite(c, x, y)
+            }
+            Node::Sum(ts, k) if lo == 0 => {
+                let ts = ts
+                    .iter()
+                    .map(|&(t, c)| (self.extract(t, 0, w), c))
+                    .collect();
+                self.mk_sum(w, ts, k)
+            }
+            Node::Mul(x, y) if lo == 0 => {
+                let (x, y) = (self.extract(x, 0, w), self.extract(y, 0, w));
+                self.mul(x, y)
+            }
+            _ => self.intern(Node::Extract(a, lo), w),
+        }
+    }
+
+    pub fn trunc(&mut self, a: T, w: u8) -> T {
+        self.extract(a, 0, w)
+    }
+
+    pub fn zext(&mut self, a: T, w: u8) -> T {
+        let wa = self.width(a);
+        debug_assert!(w >= wa);
+        if w == wa {
+            return a;
+        }
+        match self.node(a).clone() {
+            Node::Const(v) => self.konst(w, v),
+            Node::ZExt(x) => self.zext(x, w),
+            _ => self.intern(Node::ZExt(a), w),
+        }
+    }
+
+    pub fn sext(&mut self, a: T, w: u8) -> T {
+        let wa = self.width(a);
+        debug_assert!(w >= wa);
+        if w == wa {
+            return a;
+        }
+        match self.node(a).clone() {
+            Node::Const(v) => self.konst(w, sext64(v, wa) as u64),
+            Node::ZExt(x) => self.zext(x, w),
+            Node::SExt(x) => self.sext(x, w),
+            _ => self.intern(Node::SExt(a), w),
+        }
+    }
+
+    /// Resize: truncate, or extend according to `signed`.
+    pub fn resize(&mut self, a: T, w: u8, signed: bool) -> T {
+        let wa = self.width(a);
+        if w <= wa {
+            self.trunc(a, w)
+        } else if signed {
+            self.sext(a, w)
+        } else {
+            self.zext(a, w)
+        }
+    }
+
+    pub fn concat(&mut self, hi: T, lo: T) -> T {
+        let (wh, wl) = (self.width(hi), self.width(lo));
+        let w = wh + wl;
+        if let Some(h) = self.as_const(hi) {
+            if let Some(l) = self.as_const(lo) {
+                return self.konst(w, (h << wl) | l);
+            }
+            if h == 0 {
+                return self.zext(lo, w);
+            }
+        }
+        match (self.node(hi).clone(), self.node(lo).clone()) {
+            (Node::Extract(x, l1), Node::Extract(y, l0)) if x == y && l1 == l0 + wl => {
+                return self.extract(x, l0, w);
+            }
+            (Node::Load(m1, a1), Node::Load(m0, a0)) if m1 == m0 && w <= 64 => {
+                if self.const_diff(a1, a0) == Some((wl / 8) as u64) {
+                    return self.load(m0, a0, w / 8);
+                }
+            }
+            _ => {}
+        }
+        self.intern(Node::Concat(hi, lo), w)
+    }
+
+    /// Little-endian load of `size` bytes from memory snapshot `mem`.
+    pub fn load(&mut self, mem: u32, addr: T, size: u8) -> T {
+        self.intern(Node::Load(mem, addr), size * 8)
+    }
+
+    // ----- predicates -------------------------------------------------------
+
+    pub fn eq(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b), "eq width");
+        if a == b {
+            return self.tru();
+        }
+        if w == 1 {
+            if let Some(c) = self.as_const(b) {
+                return if c == 1 { a } else { self.not(a) };
+            }
+            if let Some(c) = self.as_const(a) {
+                return if c == 1 { b } else { self.not(b) };
+            }
+            if self.is_complement(a, b) {
+                return self.fals();
+            }
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            return self.intern(Node::Eq(a, b), 1);
+        }
+        // Canonical form: (non-constant linear part) == constant.
+        let (ta, ka) = self.linear(a);
+        let (tb, kb) = self.linear(b);
+        let mut ts = ta;
+        ts.extend(tb.into_iter().map(|(t, c)| (t, c.wrapping_neg())));
+        let d = self.mk_sum(w, ts, ka.wrapping_sub(kb));
+        let (mut ts, mut k) = self.linear(d);
+        if ts.is_empty() {
+            return self.boolean(k == 0);
+        }
+        if ts[0].1 >> (w - 1) & 1 == 1 {
+            for t in ts.iter_mut() {
+                t.1 = t.1.wrapping_neg();
+            }
+            k = k.wrapping_neg();
+        }
+        let lhs = self.mk_sum(w, ts, 0);
+        let rv = k.wrapping_neg() & mask(w);
+        self.eq_const(lhs, rv)
+    }
+
+    fn eq_const(&mut self, lhs: T, rv: u64) -> T {
+        let w = self.width(lhs);
+        match self.node(lhs).clone() {
+            Node::ZExt(x) => {
+                let wx = self.width(x);
+                if rv > mask(wx) {
+                    return self.fals();
+                }
+                let k = self.konst(wx, rv);
+                return self.eq(x, k);
+            }
+            Node::SExt(x) => {
+                let wx = self.width(x);
+                if sext64(rv & mask(wx), wx) as u64 & mask(w) != rv {
+                    return self.fals();
+                }
+                let k = self.konst(wx, rv);
+                return self.eq(x, k);
+            }
+            Node::Ite(c, x, y) => {
+                if let (Some(x), Some(y)) = (self.as_const(x), self.as_const(y)) {
+                    return match (x == rv, y == rv) {
+                        (true, true) => self.tru(),
+                        (true, false) => c,
+                        (false, true) => self.not(c),
+                        (false, false) => self.fals(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        let r = self.konst(w, rv);
+        self.intern(Node::Eq(lhs, r), 1)
+    }
+
+    pub fn ne(&mut self, a: T, b: T) -> T {
+        let e = self.eq(a, b);
+        self.not(e)
+    }
+
+    pub fn ult(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        if a == b {
+            return self.fals();
+        }
+        match (self.as_const(a), self.as_const(b)) {
+            (Some(x), Some(y)) => return self.boolean(x < y),
+            (_, Some(0)) => return self.fals(),
+            (_, Some(1)) => {
+                let z = self.konst(w, 0);
+                return self.eq(a, z);
+            }
+            (Some(x), None) => {
+                // c < x  <=>  !(x < c + 1)
+                if x == mask(w) {
+                    return self.fals();
+                }
+                let k = self.konst(w, x + 1);
+                let r = self.ult(b, k);
+                return self.not(r);
+            }
+            _ => {}
+        }
+        if let (Node::ZExt(x), Some(c)) = (self.node(a).clone(), self.as_const(b)) {
+            let wx = self.width(x);
+            if c > mask(wx) {
+                return self.tru();
+            }
+            let k = self.konst(wx, c);
+            return self.ult(x, k);
+        }
+        if let (Node::ZExt(x), Node::ZExt(y)) = (self.node(a).clone(), self.node(b).clone())
+            && self.width(x) == self.width(y)
+        {
+            return self.ult(x, y);
+        }
+        self.intern(Node::Ult(a, b), 1)
+    }
+
+    pub fn slt(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b));
+        if a == b {
+            return self.fals();
+        }
+        let smax = mask(w) >> 1;
+        let smin = smax + 1;
+        match (self.as_const(a), self.as_const(b)) {
+            (Some(x), Some(y)) => return self.boolean(sext64(x, w) < sext64(y, w)),
+            (_, Some(y)) if y == smin => return self.fals(),
+            (Some(x), None) => {
+                if x == smax {
+                    return self.fals();
+                }
+                let k = self.konst(w, x + 1);
+                let r = self.slt(b, k);
+                return self.not(r);
+            }
+            _ => {}
+        }
+        if let (Node::SExt(x), Node::SExt(y)) = (self.node(a).clone(), self.node(b).clone())
+            && self.width(x) == self.width(y)
+        {
+            return self.slt(x, y);
+        }
+        self.intern(Node::Slt(a, b), 1)
+    }
+
+    pub fn ule(&mut self, a: T, b: T) -> T {
+        let r = self.ult(b, a);
+        self.not(r)
+    }
+
+    pub fn sle(&mut self, a: T, b: T) -> T {
+        let r = self.slt(b, a);
+        self.not(r)
+    }
+
+    pub fn ite(&mut self, c: T, a: T, b: T) -> T {
+        let w = self.width(a);
+        debug_assert_eq!(w, self.width(b), "ite width");
+        debug_assert_eq!(self.width(c), 1);
+        if let Some(v) = self.as_const(c) {
+            return if v == 1 { a } else { b };
+        }
+        if a == b {
+            return a;
+        }
+        if let Node::Not(nc) = *self.node(c) {
+            return self.ite(nc, b, a);
+        }
+        if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
+            if x == 1 && y == 0 {
+                return self.zext(c, w);
+            }
+            if x == 0 && y == 1 {
+                let n = self.not(c);
+                return self.zext(n, w);
+            }
+        }
+        self.intern(Node::Ite(c, a, b), w)
+    }
+
+    /// `t != 0` as a boolean.
+    pub fn nonzero(&mut self, t: T) -> T {
+        let w = self.width(t);
+        if w == 1 {
+            return t;
+        }
+        let z = self.konst(w, 0);
+        self.ne(t, z)
+    }
+
+    // ----- evaluation ---------------------------------------------------------
+
+    /// Evaluate a term under a concrete assignment.
+    pub fn eval(&self, t: T, env: &Env, memo: &mut HashMap<T, u64>) -> u64 {
+        if let Some(&v) = memo.get(&t) {
+            return v;
+        }
+        let w = self.width(t);
+        let m = mask(w);
+        let v = match self.node(t).clone() {
+            Node::Const(v) => v,
+            Node::Sym(id) => env.syms.get(&id).copied().unwrap_or(0),
+            Node::Sum(ts, k) => {
+                let mut acc = k;
+                for &(x, c) in ts.iter() {
+                    acc = acc.wrapping_add(self.eval(x, env, memo).wrapping_mul(c));
+                }
+                acc
+            }
+            Node::Mul(a, b) => self
+                .eval(a, env, memo)
+                .wrapping_mul(self.eval(b, env, memo)),
+            Node::UDiv(a, b) => {
+                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                a.checked_div(b).unwrap_or(0)
+            }
+            Node::SDiv(a, b) => {
+                let (a, b) = (
+                    sext64(self.eval(a, env, memo), w),
+                    sext64(self.eval(b, env, memo), w),
+                );
+                if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
+            }
+            Node::And(a, b) => self.eval(a, env, memo) & self.eval(b, env, memo),
+            Node::Or(a, b) => self.eval(a, env, memo) | self.eval(b, env, memo),
+            Node::Xor(a, b) => self.eval(a, env, memo) ^ self.eval(b, env, memo),
+            Node::Not(a) => !self.eval(a, env, memo),
+            Node::Shl(a, b) => {
+                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                if b >= w as u64 { 0 } else { a << b }
+            }
+            Node::LShr(a, b) => {
+                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                if b >= w as u64 { 0 } else { a >> b }
+            }
+            Node::AShr(a, b) => {
+                let (a, b) = (sext64(self.eval(a, env, memo), w), self.eval(b, env, memo));
+                (a >> b.min(w as u64 - 1)) as u64
+            }
+            Node::Eq(a, b) => (self.eval(a, env, memo) == self.eval(b, env, memo)) as u64,
+            Node::Ult(a, b) => (self.eval(a, env, memo) < self.eval(b, env, memo)) as u64,
+            Node::Slt(a, b) => {
+                let wa = self.width(a);
+                (sext64(self.eval(a, env, memo), wa) < sext64(self.eval(b, env, memo), wa)) as u64
+            }
+            Node::Ite(c, a, b) => {
+                if self.eval(c, env, memo) == 1 {
+                    self.eval(a, env, memo)
+                } else {
+                    self.eval(b, env, memo)
+                }
+            }
+            Node::Extract(a, lo) => self.eval(a, env, memo) >> lo,
+            Node::ZExt(a) => self.eval(a, env, memo),
+            Node::SExt(a) => sext64(self.eval(a, env, memo), self.width(a)) as u64,
+            Node::Concat(h, l) => {
+                (self.eval(h, env, memo) << self.width(l)) | self.eval(l, env, memo)
+            }
+            Node::Load(mem, a) => {
+                let a = self.eval(a, env, memo);
+                let mut v = 0u64;
+                for i in (0..(w / 8) as u64).rev() {
+                    let addr = a.wrapping_add(i) & mask(self.width_of_addr(t));
+                    v = (v << 8) | env.mem.get(&(mem, addr)).copied().unwrap_or(0) as u64;
+                }
+                v
+            }
+            Node::Clz(a) => {
+                let v = self.eval(a, env, memo);
+                if v == 0 {
+                    w as u64
+                } else {
+                    (v.leading_zeros() - (64 - w as u32)) as u64
+                }
+            }
+        } & m;
+        memo.insert(t, v);
+        v
+    }
+
+    fn width_of_addr(&self, load: T) -> u8 {
+        match self.node(load) {
+            Node::Load(_, a) => self.width(*a),
+            _ => 32,
+        }
+    }
+
+    // ----- printing -----------------------------------------------------------
+
+    pub fn show(&self, t: T) -> String {
+        let mut s = String::new();
+        self.fmt_term(t, &mut s, 0);
+        s
+    }
+
+    fn fmt_term(&self, t: T, s: &mut String, depth: u32) {
+        use std::fmt::Write;
+        if depth > 12 {
+            s.push_str("...");
+            return;
+        }
+        let w = self.width(t);
+        let d = depth + 1;
+        let bin = |s: &mut String, op: &str, a: T, b: T| {
+            s.push('(');
+            self.fmt_term(a, s, d);
+            let _ = write!(s, " {op} ");
+            self.fmt_term(b, s, d);
+            s.push(')');
+        };
+        match self.node(t).clone() {
+            Node::Const(v) => {
+                if w == 1 {
+                    s.push_str(if v == 1 { "true" } else { "false" });
+                } else if v < 10 {
+                    let _ = write!(s, "{v}");
+                } else {
+                    let _ = write!(s, "{v:#x}");
+                }
+            }
+            Node::Sym(id) => s.push_str(self.sym_name(id)),
+            Node::Sum(ts, k) => {
+                s.push('(');
+                for (i, &(x, c)) in ts.iter().enumerate() {
+                    let neg = c >> (w - 1) & 1 == 1;
+                    let mag = if neg { c.wrapping_neg() & mask(w) } else { c };
+                    if i > 0 || neg {
+                        s.push_str(if neg { " - " } else { " + " });
+                    }
+                    if mag != 1 {
+                        let _ = write!(s, "{mag}*");
+                    }
+                    self.fmt_term(x, s, d);
+                }
+                if k != 0 {
+                    if k >> (w - 1) & 1 == 1 {
+                        let _ = write!(s, " - {}", k.wrapping_neg() & mask(w));
+                    } else {
+                        let _ = write!(s, " + {k}");
+                    }
+                }
+                s.push(')');
+            }
+            Node::Mul(a, b) => bin(s, "*", a, b),
+            Node::UDiv(a, b) => bin(s, "/u", a, b),
+            Node::SDiv(a, b) => bin(s, "/s", a, b),
+            Node::And(a, b) => bin(s, "&", a, b),
+            Node::Or(a, b) => bin(s, "|", a, b),
+            Node::Xor(a, b) => bin(s, "^", a, b),
+            Node::Shl(a, b) => bin(s, "<<", a, b),
+            Node::LShr(a, b) => bin(s, ">>u", a, b),
+            Node::AShr(a, b) => bin(s, ">>s", a, b),
+            Node::Eq(a, b) => bin(s, "==", a, b),
+            Node::Ult(a, b) => bin(s, "<u", a, b),
+            Node::Slt(a, b) => bin(s, "<s", a, b),
+            Node::Not(a) => {
+                s.push_str(if w == 1 { "!" } else { "~" });
+                self.fmt_term(a, s, d);
+            }
+            Node::Ite(c, a, b) => {
+                s.push('(');
+                self.fmt_term(c, s, d);
+                s.push_str(" ? ");
+                self.fmt_term(a, s, d);
+                s.push_str(" : ");
+                self.fmt_term(b, s, d);
+                s.push(')');
+            }
+            Node::Extract(a, lo) => {
+                self.fmt_term(a, s, d);
+                let _ = write!(s, "[{}:{}]", lo + w - 1, lo);
+            }
+            Node::ZExt(a) => {
+                let _ = write!(s, "zext{w}(");
+                self.fmt_term(a, s, d);
+                s.push(')');
+            }
+            Node::SExt(a) => {
+                let _ = write!(s, "sext{w}(");
+                self.fmt_term(a, s, d);
+                s.push(')');
+            }
+            Node::Concat(h, l) => bin(s, "::", h, l),
+            Node::Load(m, a) => {
+                let _ = write!(s, "mem{m}.{w}[");
+                self.fmt_term(a, s, d);
+                s.push(']');
+            }
+            Node::Clz(a) => {
+                s.push_str("clz(");
+                self.fmt_term(a, s, d);
+                s.push(')');
+            }
+        }
+    }
+}
+
+/// A concrete assignment: symbol values and initial memory bytes.
+#[derive(Default, Clone, Debug)]
+pub struct Env {
+    pub syms: HashMap<u32, u64>,
+    /// (memory snapshot, address) -> byte
+    pub mem: HashMap<(u32, u64), u8>,
+}

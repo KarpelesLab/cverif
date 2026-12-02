@@ -1,0 +1,3 @@
+//! ARM Thumb-2 (Cortex-M) support.
+
+pub mod decode;

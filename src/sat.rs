@@ -1,0 +1,1792 @@
+//! CDCL SAT solver.
+//!
+//! A compact, incremental, MiniSat-style conflict-driven clause-learning
+//! solver with no external dependencies:
+//!
+//! * two-watched-literal propagation with blocker literals; binary clauses
+//!   are propagated straight from the watch list without touching the arena;
+//! * first-UIP conflict analysis with recursive (but iteratively implemented)
+//!   learnt-clause minimisation;
+//! * VSIDS variable activities on a binary heap, phase saving;
+//! * Luby restarts;
+//! * LBD/activity based learnt-clause database reduction, removal of
+//!   clauses satisfied at level 0, and compaction of the clause arena;
+//! * assumptions handled as the first decisions, so a call that fails
+//!   because of its assumptions leaves the solver fully usable.
+//!
+//! Clauses live in one flat `Vec<u32>` arena. Layout of a clause at offset
+//! `c`: `[len, flags, lit0, lit1, ..., (activity as f32 bits, learnt only)]`.
+
+/// Literal: variable index v (0-based) with sign; encoded as 2*v + (negated as u32).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct Lit(pub u32);
+
+impl Lit {
+    /// Build the literal for `var`, negated if `negated` is set.
+    #[inline]
+    pub fn new(var: u32, negated: bool) -> Lit {
+        Lit(var << 1 | negated as u32)
+    }
+
+    /// Variable index of this literal.
+    #[inline]
+    pub fn var(self) -> u32 {
+        self.0 >> 1
+    }
+
+    /// True if this is the negative literal of its variable.
+    #[inline]
+    pub fn is_neg(self) -> bool {
+        self.0 & 1 != 0
+    }
+}
+
+impl std::ops::Not for Lit {
+    type Output = Lit;
+    #[inline]
+    fn not(self) -> Lit {
+        Lit(self.0 ^ 1)
+    }
+}
+
+/// Outcome of a [`Solver::solve`] call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SatResult {
+    /// Satisfiable; a model is available through [`Solver::model_value`].
+    Sat,
+    /// Unsatisfiable (under the given assumptions).
+    Unsat,
+    /// The conflict budget was exhausted before an answer was found.
+    Unknown,
+}
+
+/// "No clause" marker for reasons / conflicts.
+const NO_REF: u32 = u32::MAX;
+/// Flag set in a watcher's clause reference when the clause is binary.
+const BIN: u32 = 1 << 31;
+/// Number of header words before the literals of a clause.
+const HDR: usize = 2;
+const F_LEARNT: u32 = 1;
+const F_DELETED: u32 = 2;
+const LBD_SHIFT: u32 = 3;
+
+/// Variable assignment values. A literal's value is `assigns[var] ^ sign`,
+/// which is `V_TRUE`, `V_FALSE`, or something `>= V_UNDEF`.
+const V_TRUE: u8 = 0;
+const V_FALSE: u8 = 1;
+const V_UNDEF: u8 = 2;
+
+const VAR_DECAY: f64 = 0.95;
+const CLA_DECAY: f32 = 0.999;
+const RESTART_UNIT: u64 = 100;
+const REDUCE_FIRST: u64 = 2000;
+const REDUCE_INC: u64 = 300;
+
+#[derive(Clone, Copy)]
+struct Watcher {
+    /// Arena offset of the clause, with `BIN` set for binary clauses.
+    cref: u32,
+    /// Some other literal of the clause (the other one, for binary clauses);
+    /// if it is true the clause need not be visited.
+    blocker: Lit,
+}
+
+#[inline]
+fn lit_val(assigns: &[u8], l: Lit) -> u8 {
+    assigns[(l.0 >> 1) as usize] ^ (l.0 & 1) as u8
+}
+
+/// Max-heap of variables ordered by activity.
+#[derive(Default)]
+struct VarHeap {
+    heap: Vec<u32>,
+    /// Position of each variable in `heap`, or `u32::MAX` if absent.
+    pos: Vec<u32>,
+}
+
+impl VarHeap {
+    #[inline]
+    fn contains(&self, v: u32) -> bool {
+        self.pos[v as usize] != u32::MAX
+    }
+
+    fn up(&mut self, mut i: usize, act: &[f64]) {
+        let v = self.heap[i];
+        let a = act[v as usize];
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            let pv = self.heap[parent];
+            if act[pv as usize] >= a {
+                break;
+            }
+            self.heap[i] = pv;
+            self.pos[pv as usize] = i as u32;
+            i = parent;
+        }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
+    }
+
+    fn down(&mut self, mut i: usize, act: &[f64]) {
+        let v = self.heap[i];
+        let a = act[v as usize];
+        let n = self.heap.len();
+        loop {
+            let mut child = 2 * i + 1;
+            if child >= n {
+                break;
+            }
+            if child + 1 < n && act[self.heap[child + 1] as usize] > act[self.heap[child] as usize]
+            {
+                child += 1;
+            }
+            let cv = self.heap[child];
+            if act[cv as usize] <= a {
+                break;
+            }
+            self.heap[i] = cv;
+            self.pos[cv as usize] = i as u32;
+            i = child;
+        }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
+    }
+
+    fn insert(&mut self, v: u32, act: &[f64]) {
+        if !self.contains(v) {
+            self.heap.push(v);
+            self.up(self.heap.len() - 1, act);
+        }
+    }
+
+    /// Restore heap order after the activity of `v` increased.
+    fn increased(&mut self, v: u32, act: &[f64]) {
+        let p = self.pos[v as usize];
+        if p != u32::MAX {
+            self.up(p as usize, act);
+        }
+    }
+
+    fn pop(&mut self, act: &[f64]) -> Option<u32> {
+        let top = *self.heap.first()?;
+        let last = self.heap.pop().unwrap();
+        self.pos[top as usize] = u32::MAX;
+        if !self.heap.is_empty() {
+            self.heap[0] = last;
+            self.pos[last as usize] = 0;
+            self.down(0, act);
+        }
+        Some(top)
+    }
+}
+
+/// Incremental CDCL SAT solver.
+pub struct Solver {
+    /// False once the clause set is known to be unsatisfiable.
+    ok: bool,
+    arena: Vec<u32>,
+    /// Number of arena words occupied by deleted clauses.
+    wasted: usize,
+    clauses: Vec<u32>,
+    learnts: Vec<u32>,
+    /// `watches[l]` lists the clauses to visit when literal `l` becomes true
+    /// (i.e. the clauses watching `!l`).
+    watches: Vec<Vec<Watcher>>,
+    assigns: Vec<u8>,
+    level: Vec<u32>,
+    reason: Vec<u32>,
+    /// Saved phase: true if the variable was last assigned false.
+    phase_neg: Vec<bool>,
+    activity: Vec<f64>,
+    heap: VarHeap,
+    var_inc: f64,
+    cla_inc: f32,
+    trail: Vec<Lit>,
+    trail_lim: Vec<usize>,
+    qhead: usize,
+    // Scratch space for conflict analysis.
+    seen: Vec<u8>,
+    learnt_buf: Vec<Lit>,
+    stack: Vec<Lit>,
+    toclear: Vec<Lit>,
+    lbd_stamp: Vec<u32>,
+    lbd_counter: u32,
+    model: Vec<bool>,
+    // Statistics.
+    conflicts: u64,
+    decisions: u64,
+    propagations: u64,
+    // Database maintenance schedule.
+    next_reduce: u64,
+    reduce_first: u64,
+    reduce_inc: u64,
+    reductions: u64,
+    simp_trail: usize,
+    simp_next_props: u64,
+    /// Compact the arena after every clause deletion (testing aid).
+    always_gc: bool,
+}
+
+impl Default for Solver {
+    fn default() -> Solver {
+        Solver::new()
+    }
+}
+
+impl Solver {
+    /// Create an empty solver with no variables and no clauses.
+    pub fn new() -> Solver {
+        Solver {
+            ok: true,
+            arena: Vec::new(),
+            wasted: 0,
+            clauses: Vec::new(),
+            learnts: Vec::new(),
+            watches: Vec::new(),
+            assigns: Vec::new(),
+            level: Vec::new(),
+            reason: Vec::new(),
+            phase_neg: Vec::new(),
+            activity: Vec::new(),
+            heap: VarHeap::default(),
+            var_inc: 1.0,
+            cla_inc: 1.0,
+            trail: Vec::new(),
+            trail_lim: Vec::new(),
+            qhead: 0,
+            seen: Vec::new(),
+            learnt_buf: Vec::new(),
+            stack: Vec::new(),
+            toclear: Vec::new(),
+            lbd_stamp: Vec::new(),
+            lbd_counter: 0,
+            model: Vec::new(),
+            conflicts: 0,
+            decisions: 0,
+            propagations: 0,
+            next_reduce: REDUCE_FIRST,
+            reduce_first: REDUCE_FIRST,
+            reduce_inc: REDUCE_INC,
+            reductions: 0,
+            simp_trail: 0,
+            simp_next_props: 0,
+            always_gc: false,
+        }
+    }
+
+    /// Create a fresh variable and return its index.
+    pub fn new_var(&mut self) -> u32 {
+        let v = self.assigns.len() as u32;
+        assert!(v < BIN, "too many variables");
+        self.assigns.push(V_UNDEF);
+        self.level.push(0);
+        self.reason.push(NO_REF);
+        self.phase_neg.push(true);
+        self.activity.push(0.0);
+        self.seen.push(0);
+        self.watches.push(Vec::new());
+        self.watches.push(Vec::new());
+        self.heap.pos.push(u32::MAX);
+        self.heap.insert(v, &self.activity);
+        v
+    }
+
+    /// Number of variables created so far.
+    pub fn num_vars(&self) -> u32 {
+        self.assigns.len() as u32
+    }
+
+    /// Number of problem (non-learnt) clauses currently stored. Units and
+    /// clauses already satisfied at the top level are not counted.
+    pub fn num_clauses(&self) -> usize {
+        self.clauses.len()
+    }
+
+    /// Cumulative `(conflicts, decisions, propagations)`.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (self.conflicts, self.decisions, self.propagations)
+    }
+
+    /// After `Sat`: value of a variable in the model (unassigned or unknown
+    /// variables report false). Valid until the next `solve()`.
+    pub fn model_value(&self, var: u32) -> bool {
+        self.model.get(var as usize).copied().unwrap_or(false)
+    }
+
+    fn ensure_var(&mut self, var: u32) {
+        while self.num_vars() <= var {
+            self.new_var();
+        }
+    }
+
+    #[inline]
+    fn val(&self, l: Lit) -> u8 {
+        lit_val(&self.assigns, l)
+    }
+
+    #[inline]
+    fn decision_level(&self) -> u32 {
+        self.trail_lim.len() as u32
+    }
+
+    /// Add a clause. May be called at any time between `solve()` calls.
+    /// Handles the empty clause, units, duplicate literals, tautologies and
+    /// literals already assigned at level 0. Returns false if the formula is
+    /// now known to be unsatisfiable (and stays so forever).
+    pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok {
+            return false;
+        }
+        let mut c = std::mem::take(&mut self.learnt_buf);
+        c.clear();
+        c.extend_from_slice(lits);
+        c.sort_unstable();
+        c.dedup();
+        if let Some(&max) = c.last() {
+            self.ensure_var(max.var());
+        }
+        // Drop false literals; detect satisfied clauses and tautologies
+        // (after sorting, `x` and `!x` are adjacent).
+        let mut satisfied = false;
+        let mut j = 0;
+        for i in 0..c.len() {
+            let l = c[i];
+            let v = self.val(l);
+            if v == V_TRUE || (j > 0 && c[j - 1] == !l) {
+                satisfied = true;
+                break;
+            }
+            if v != V_FALSE {
+                c[j] = l;
+                j += 1;
+            }
+        }
+        c.truncate(j);
+        if !satisfied {
+            match c.len() {
+                0 => self.ok = false,
+                1 => {
+                    self.enqueue(c[0], NO_REF);
+                    if self.propagate() != NO_REF {
+                        self.ok = false;
+                    }
+                }
+                _ => {
+                    let cr = self.alloc_clause(&c, false, 0);
+                    self.clauses.push(cr);
+                    self.attach(cr);
+                }
+            }
+        }
+        self.learnt_buf = c;
+        self.ok
+    }
+
+    fn alloc_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> u32 {
+        let cr = self.arena.len();
+        assert!(
+            cr + lits.len() + HDR + 1 < BIN as usize,
+            "clause arena overflow"
+        );
+        self.arena.push(lits.len() as u32);
+        self.arena.push(if learnt {
+            F_LEARNT | lbd << LBD_SHIFT
+        } else {
+            0
+        });
+        self.arena.extend(lits.iter().map(|l| l.0));
+        if learnt {
+            self.arena.push(0f32.to_bits());
+        }
+        cr as u32
+    }
+
+    fn attach(&mut self, cr: u32) {
+        let c = cr as usize;
+        let l0 = Lit(self.arena[c + HDR]);
+        let l1 = Lit(self.arena[c + HDR + 1]);
+        let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
+        self.watches[(!l0).0 as usize].push(Watcher {
+            cref: tag,
+            blocker: l1,
+        });
+        self.watches[(!l1).0 as usize].push(Watcher {
+            cref: tag,
+            blocker: l0,
+        });
+    }
+
+    #[inline]
+    fn enqueue(&mut self, l: Lit, from: u32) {
+        let v = l.var() as usize;
+        debug_assert!(self.assigns[v] >= V_UNDEF);
+        let dl = self.trail_lim.len() as u32;
+        self.assigns[v] = l.is_neg() as u8;
+        self.level[v] = dl;
+        // Level-0 facts never need their reason, and dropping it lets
+        // clauses satisfied at level 0 be deleted freely.
+        self.reason[v] = if dl == 0 { NO_REF } else { from };
+        self.trail.push(l);
+    }
+
+    /// Unit propagation. Returns the conflicting clause or `NO_REF`.
+    fn propagate(&mut self) -> u32 {
+        let mut confl = NO_REF;
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            self.propagations += 1;
+            let false_lit = !p;
+            let mut ws = std::mem::take(&mut self.watches[p.0 as usize]);
+            let n = ws.len();
+            let mut i = 0;
+            let mut j = 0;
+            while i < n {
+                let w = ws[i];
+                i += 1;
+                let bv = lit_val(&self.assigns, w.blocker);
+                if bv == V_TRUE {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if w.cref & BIN != 0 {
+                    ws[j] = w;
+                    j += 1;
+                    if bv == V_FALSE {
+                        confl = w.cref & !BIN;
+                        break;
+                    }
+                    self.enqueue(w.blocker, w.cref & !BIN);
+                    continue;
+                }
+                let c = w.cref as usize;
+                let len = self.arena[c] as usize;
+                let lits = &mut self.arena[c + HDR..c + HDR + len];
+                if lits[0] == false_lit.0 {
+                    lits.swap(0, 1);
+                }
+                debug_assert_eq!(lits[1], false_lit.0);
+                let first = Lit(lits[0]);
+                let nw = Watcher {
+                    cref: w.cref,
+                    blocker: first,
+                };
+                let fv = lit_val(&self.assigns, first);
+                if fv == V_TRUE {
+                    ws[j] = nw;
+                    j += 1;
+                    continue;
+                }
+                // Look for a new literal to watch.
+                let mut moved = false;
+                for k in 2..len {
+                    let lk = Lit(lits[k]);
+                    if lit_val(&self.assigns, lk) != V_FALSE {
+                        lits.swap(1, k);
+                        self.watches[(!lk).0 as usize].push(nw);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                // Clause is unit or conflicting.
+                ws[j] = nw;
+                j += 1;
+                if fv == V_FALSE {
+                    confl = w.cref;
+                    break;
+                }
+                self.enqueue(first, w.cref);
+            }
+            if confl != NO_REF {
+                // Keep the watchers that were not visited.
+                while i < n {
+                    ws[j] = ws[i];
+                    j += 1;
+                    i += 1;
+                }
+                self.qhead = self.trail.len();
+            }
+            ws.truncate(j);
+            self.watches[p.0 as usize] = ws;
+        }
+        confl
+    }
+
+    fn cancel_until(&mut self, level: u32) {
+        if self.decision_level() <= level {
+            return;
+        }
+        let lim = self.trail_lim[level as usize];
+        for i in (lim..self.trail.len()).rev() {
+            let l = self.trail[i];
+            let v = l.var();
+            self.assigns[v as usize] = V_UNDEF;
+            self.phase_neg[v as usize] = l.is_neg();
+            self.heap.insert(v, &self.activity);
+        }
+        self.trail.truncate(lim);
+        self.trail_lim.truncate(level as usize);
+        self.qhead = lim;
+    }
+
+    fn bump_var(&mut self, v: usize) {
+        self.activity[v] += self.var_inc;
+        if self.activity[v] > 1e100 {
+            for a in &mut self.activity {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+        self.heap.increased(v as u32, &self.activity);
+    }
+
+    fn bump_clause(&mut self, c: usize) {
+        let slot = c + HDR + self.arena[c] as usize;
+        let a = f32::from_bits(self.arena[slot]) + self.cla_inc;
+        self.arena[slot] = a.to_bits();
+        if a > 1e20 {
+            for &cr in &self.learnts {
+                let s = cr as usize + HDR + self.arena[cr as usize] as usize;
+                self.arena[s] = (f32::from_bits(self.arena[s]) * 1e-20).to_bits();
+            }
+            self.cla_inc *= 1e-20;
+        }
+    }
+
+    /// First-UIP conflict analysis. Leaves the learnt clause in
+    /// `self.learnt_buf` (asserting literal first, a literal of the backjump
+    /// level second) and returns `(backjump level, lbd)`.
+    fn analyze(&mut self, mut confl: u32) -> (u32, u32) {
+        let mut learnt = std::mem::take(&mut self.learnt_buf);
+        learnt.clear();
+        learnt.push(Lit(0));
+        let dl = self.decision_level();
+        let mut path_c = 0u32;
+        let mut p: Option<Lit> = None;
+        let mut index = self.trail.len();
+        loop {
+            debug_assert!(confl != NO_REF);
+            let c = confl as usize;
+            let len = self.arena[c] as usize;
+            if self.arena[c + 1] & F_LEARNT != 0 {
+                self.bump_clause(c);
+            }
+            for k in 0..len {
+                let q = Lit(self.arena[c + HDR + k]);
+                // The implied literal is not necessarily first (binary
+                // clauses are propagated without reordering), so skip it
+                // by value.
+                if Some(q) == p {
+                    continue;
+                }
+                let v = q.var() as usize;
+                if self.seen[v] == 0 && self.level[v] > 0 {
+                    self.bump_var(v);
+                    self.seen[v] = 1;
+                    if self.level[v] >= dl {
+                        path_c += 1;
+                    } else {
+                        learnt.push(q);
+                    }
+                }
+            }
+            loop {
+                index -= 1;
+                if self.seen[self.trail[index].var() as usize] != 0 {
+                    break;
+                }
+            }
+            let pl = self.trail[index];
+            let v = pl.var() as usize;
+            p = Some(pl);
+            confl = self.reason[v];
+            self.seen[v] = 0;
+            path_c -= 1;
+            if path_c == 0 {
+                learnt[0] = !pl;
+                break;
+            }
+        }
+
+        // Minimisation: drop literals implied by the rest of the clause.
+        self.toclear.clear();
+        self.toclear.extend_from_slice(&learnt[1..]);
+        let mut abstract_levels = 0u32;
+        for l in &learnt[1..] {
+            abstract_levels |= 1 << (self.level[l.var() as usize] & 31);
+        }
+        let mut j = 1;
+        for i in 1..learnt.len() {
+            let l = learnt[i];
+            if self.reason[l.var() as usize] == NO_REF || !self.lit_redundant(l, abstract_levels) {
+                learnt[j] = l;
+                j += 1;
+            }
+        }
+        learnt.truncate(j);
+        for l in &self.toclear {
+            self.seen[l.var() as usize] = 0;
+        }
+
+        // Backjump level, and LBD (number of distinct decision levels).
+        let mut bt = 0;
+        if learnt.len() > 1 {
+            let mut max_i = 1;
+            for i in 2..learnt.len() {
+                if self.level[learnt[i].var() as usize] > self.level[learnt[max_i].var() as usize] {
+                    max_i = i;
+                }
+            }
+            learnt.swap(1, max_i);
+            bt = self.level[learnt[1].var() as usize];
+        }
+        if self.lbd_stamp.len() <= dl as usize {
+            self.lbd_stamp.resize(dl as usize + 1, 0);
+        }
+        self.lbd_counter = self.lbd_counter.wrapping_add(1);
+        if self.lbd_counter == 0 {
+            self.lbd_stamp.fill(0);
+            self.lbd_counter = 1;
+        }
+        let mut lbd = 0;
+        for l in &learnt {
+            let lv = self.level[l.var() as usize] as usize;
+            if self.lbd_stamp[lv] != self.lbd_counter {
+                self.lbd_stamp[lv] = self.lbd_counter;
+                lbd += 1;
+            }
+        }
+        self.learnt_buf = learnt;
+        (bt, lbd)
+    }
+
+    /// Is `p` implied by literals already marked `seen`? Explicit stack, no
+    /// recursion. Newly marked variables are appended to `toclear`.
+    fn lit_redundant(&mut self, p: Lit, abstract_levels: u32) -> bool {
+        self.stack.clear();
+        self.stack.push(p);
+        let top = self.toclear.len();
+        while let Some(q) = self.stack.pop() {
+            let qv = q.var();
+            let c = self.reason[qv as usize] as usize;
+            let len = self.arena[c] as usize;
+            for k in 0..len {
+                let l = Lit(self.arena[c + HDR + k]);
+                let v = l.var() as usize;
+                if l.var() == qv || self.seen[v] != 0 || self.level[v] == 0 {
+                    continue;
+                }
+                if self.reason[v] != NO_REF && (1u32 << (self.level[v] & 31)) & abstract_levels != 0
+                {
+                    self.seen[v] = 1;
+                    self.stack.push(l);
+                    self.toclear.push(l);
+                } else {
+                    for j in top..self.toclear.len() {
+                        self.seen[self.toclear[j].var() as usize] = 0;
+                    }
+                    self.toclear.truncate(top);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Is the clause the reason of a current assignment?
+    fn locked(&self, cr: u32) -> bool {
+        let c = cr as usize;
+        (0..2).any(|k| {
+            let l = Lit(self.arena[c + HDR + k]);
+            self.val(l) == V_TRUE && self.reason[l.var() as usize] == cr
+        })
+    }
+
+    fn mark_deleted(&mut self, cr: u32) {
+        let c = cr as usize;
+        let flags = self.arena[c + 1];
+        self.arena[c + 1] = flags | F_DELETED;
+        self.wasted += HDR + self.arena[c] as usize + (flags & F_LEARNT) as usize;
+    }
+
+    /// Remove watchers of deleted clauses and compact the arena if worthwhile.
+    fn sweep(&mut self) {
+        let arena = &self.arena;
+        for ws in &mut self.watches {
+            ws.retain(|w| arena[(w.cref & !BIN) as usize + 1] & F_DELETED == 0);
+        }
+        if self.always_gc || self.wasted * 4 > self.arena.len() {
+            self.collect_garbage();
+        }
+    }
+
+    /// Compact the arena. Requires that no watcher or reason refers to a
+    /// deleted clause.
+    fn collect_garbage(&mut self) {
+        let mut new: Vec<u32> = Vec::with_capacity(self.arena.len() - self.wasted);
+        for list in [&mut self.clauses, &mut self.learnts] {
+            for cr in list.iter_mut() {
+                let old = *cr as usize;
+                let total =
+                    HDR + self.arena[old] as usize + (self.arena[old + 1] & F_LEARNT) as usize;
+                let n = new.len() as u32;
+                new.extend_from_slice(&self.arena[old..old + total]);
+                // Leave a forwarding pointer behind.
+                self.arena[old] = n;
+                *cr = n;
+            }
+        }
+        for ws in &mut self.watches {
+            for w in ws.iter_mut() {
+                w.cref = self.arena[(w.cref & !BIN) as usize] | (w.cref & BIN);
+            }
+        }
+        for l in &self.trail {
+            let v = l.var() as usize;
+            if self.reason[v] != NO_REF {
+                debug_assert_eq!(self.arena[self.reason[v] as usize + 1] & F_DELETED, 0);
+                self.reason[v] = self.arena[self.reason[v] as usize];
+            }
+        }
+        self.arena = new;
+        self.wasted = 0;
+    }
+
+    /// Throw away the less useful half of the learnt clauses.
+    fn reduce_db(&mut self) {
+        let mut cand: Vec<(u32, f32, u32)> = Vec::new();
+        for &cr in &self.learnts {
+            let c = cr as usize;
+            let lbd = self.arena[c + 1] >> LBD_SHIFT;
+            if lbd > 2 && self.arena[c] > 2 && !self.locked(cr) {
+                let act = f32::from_bits(self.arena[c + HDR + self.arena[c] as usize]);
+                cand.push((lbd, act, cr));
+            }
+        }
+        // Worst first: high LBD, then low activity.
+        cand.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)));
+        for &(_, _, cr) in &cand[..cand.len() / 2] {
+            self.mark_deleted(cr);
+        }
+        let arena = &self.arena;
+        self.learnts
+            .retain(|&cr| arena[cr as usize + 1] & F_DELETED == 0);
+        self.sweep();
+    }
+
+    /// At level 0: remove clauses satisfied by top-level facts.
+    fn simplify(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if self.trail.len() == self.simp_trail || self.propagations < self.simp_next_props {
+            return;
+        }
+        for which in 0..2 {
+            let mut list = std::mem::take(if which == 0 {
+                &mut self.clauses
+            } else {
+                &mut self.learnts
+            });
+            list.retain(|&cr| {
+                let c = cr as usize;
+                let len = self.arena[c] as usize;
+                let sat = self.arena[c + HDR..c + HDR + len]
+                    .iter()
+                    .any(|&l| lit_val(&self.assigns, Lit(l)) == V_TRUE);
+                if sat {
+                    self.mark_deleted(cr);
+                }
+                !sat
+            });
+            *(if which == 0 {
+                &mut self.clauses
+            } else {
+                &mut self.learnts
+            }) = list;
+        }
+        self.sweep();
+        self.simp_trail = self.trail.len();
+        self.simp_next_props = self.propagations + (self.arena.len() / 4) as u64;
+    }
+
+    fn pick_branch(&mut self) -> Option<Lit> {
+        while let Some(v) = self.heap.pop(&self.activity) {
+            if self.assigns[v as usize] >= V_UNDEF {
+                return Some(Lit::new(v, self.phase_neg[v as usize]));
+            }
+        }
+        None
+    }
+
+    /// Search until an answer, a restart (`None`) or budget exhaustion.
+    fn search(
+        &mut self,
+        assumptions: &[Lit],
+        restart_after: u64,
+        used: &mut u64,
+        max_conflicts: u64,
+    ) -> Option<SatResult> {
+        let mut local_conflicts = 0u64;
+        loop {
+            let confl = self.propagate();
+            if confl != NO_REF {
+                self.conflicts += 1;
+                local_conflicts += 1;
+                *used += 1;
+                if self.decision_level() == 0 {
+                    self.ok = false;
+                    return Some(SatResult::Unsat);
+                }
+                let (bt, lbd) = self.analyze(confl);
+                self.cancel_until(bt);
+                let first = self.learnt_buf[0];
+                if self.learnt_buf.len() == 1 {
+                    self.enqueue(first, NO_REF);
+                } else {
+                    let buf = std::mem::take(&mut self.learnt_buf);
+                    let cr = self.alloc_clause(&buf, true, lbd);
+                    self.learnt_buf = buf;
+                    self.learnts.push(cr);
+                    self.attach(cr);
+                    self.bump_clause(cr as usize);
+                    self.enqueue(first, cr);
+                }
+                self.var_inc /= VAR_DECAY;
+                self.cla_inc /= CLA_DECAY;
+                if *used >= max_conflicts {
+                    return Some(SatResult::Unknown);
+                }
+            } else {
+                if local_conflicts >= restart_after {
+                    self.cancel_until(0);
+                    return None;
+                }
+                if self.conflicts >= self.next_reduce {
+                    self.reductions += 1;
+                    self.next_reduce =
+                        self.conflicts + self.reduce_first + self.reduce_inc * self.reductions;
+                    self.reduce_db();
+                }
+                // Assumptions are the first decisions.
+                let mut next = None;
+                while (self.decision_level() as usize) < assumptions.len() {
+                    let a = assumptions[self.decision_level() as usize];
+                    match self.val(a) {
+                        V_TRUE => self.trail_lim.push(self.trail.len()), // dummy level
+                        V_FALSE => return Some(SatResult::Unsat),
+                        _ => {
+                            next = Some(a);
+                            break;
+                        }
+                    }
+                }
+                let lit = match next {
+                    Some(l) => l,
+                    None => {
+                        self.decisions += 1;
+                        match self.pick_branch() {
+                            Some(l) => l,
+                            None => {
+                                self.model.clear();
+                                self.model.extend(self.assigns.iter().map(|&a| a == V_TRUE));
+                                return Some(SatResult::Sat);
+                            }
+                        }
+                    }
+                };
+                self.trail_lim.push(self.trail.len());
+                self.enqueue(lit, NO_REF);
+            }
+        }
+    }
+
+    /// Solve under the given assumptions. `max_conflicts` is the conflict
+    /// budget for this call (`u64::MAX` for no limit). Learnt clauses are
+    /// kept across calls. After the call the solver is back at decision
+    /// level 0. `Unsat` caused only by the assumptions does not make the
+    /// solver permanently unsatisfiable.
+    pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok {
+            return SatResult::Unsat;
+        }
+        if let Some(max) = assumptions.iter().max() {
+            self.ensure_var(max.var());
+        }
+        if self.propagate() != NO_REF {
+            self.ok = false;
+            return SatResult::Unsat;
+        }
+        self.simplify();
+        let mut used = 0u64;
+        let mut restarts = 0u64;
+        loop {
+            let limit = luby(restarts).saturating_mul(RESTART_UNIT);
+            restarts += 1;
+            if let Some(r) = self.search(assumptions, limit, &mut used, max_conflicts) {
+                self.cancel_until(0);
+                return r;
+            }
+        }
+    }
+}
+
+/// The Luby sequence 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, ...
+fn luby(mut x: u64) -> u64 {
+    let mut size = 1u64;
+    let mut seq = 0u32;
+    while size < x + 1 {
+        seq += 1;
+        size = 2 * size + 1;
+    }
+    while size - 1 != x {
+        size = (size - 1) >> 1;
+        seq -= 1;
+        x %= size;
+    }
+    1u64 << seq
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const NO_LIMIT: u64 = u64::MAX;
+
+    fn pos(v: u32) -> Lit {
+        Lit::new(v, false)
+    }
+    fn neg(v: u32) -> Lit {
+        Lit::new(v, true)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 11) % n
+        }
+        fn lit(&mut self, nvars: u32) -> Lit {
+            Lit::new(self.below(nvars as u64) as u32, self.below(2) == 1)
+        }
+    }
+
+    fn lit_true_in(l: Lit, m: u32) -> bool {
+        (m >> l.var() & 1 == 1) != l.is_neg()
+    }
+
+    /// Exhaustive search: is there an assignment satisfying everything?
+    fn brute_force(nvars: u32, clauses: &[Vec<Lit>], assumptions: &[Lit]) -> bool {
+        (0..1u32 << nvars).any(|m| {
+            assumptions.iter().all(|&a| lit_true_in(a, m))
+                && clauses.iter().all(|c| c.iter().any(|&l| lit_true_in(l, m)))
+        })
+    }
+
+    fn model_ok(s: &Solver, clauses: &[Vec<Lit>], assumptions: &[Lit]) -> bool {
+        let t = |l: Lit| s.model_value(l.var()) != l.is_neg();
+        assumptions.iter().all(|&a| t(a)) && clauses.iter().all(|c| c.iter().any(|&l| t(l)))
+    }
+
+    #[test]
+    fn lit_encoding() {
+        let l = Lit::new(5, false);
+        assert_eq!(l.0, 10);
+        assert_eq!(l.var(), 5);
+        assert!(!l.is_neg());
+        assert_eq!((!l).0, 11);
+        assert!((!l).is_neg());
+        assert_eq!(!!l, l);
+        assert_eq!(Lit::new(5, true), !l);
+    }
+
+    #[test]
+    fn luby_sequence() {
+        let got: Vec<u64> = (0..15).map(luby).collect();
+        assert_eq!(got, [1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn trivial_cases() {
+        let mut s = Solver::new();
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        let a = s.new_var();
+        let b = s.new_var();
+        assert_eq!(s.num_vars(), 2);
+        assert!(s.add_clause(&[pos(a), pos(b)]));
+        assert!(s.add_clause(&[neg(a), pos(b)]));
+        assert_eq!(s.num_clauses(), 2);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(s.model_value(b));
+        assert!(s.add_clause(&[pos(a), neg(b)]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(s.model_value(a) && s.model_value(b));
+        s.add_clause(&[neg(a), neg(b)]);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        // Permanently unsat from now on.
+        assert!(!s.add_clause(&[pos(a)]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[pos(a)], NO_LIMIT), SatResult::Unsat);
+    }
+
+    #[test]
+    fn empty_clause() {
+        let mut s = Solver::default();
+        s.new_var();
+        assert!(!s.add_clause(&[]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        assert!(!s.add_clause(&[pos(0)]));
+    }
+
+    #[test]
+    fn unit_conflicts() {
+        let mut s = Solver::new();
+        let a = s.new_var();
+        assert!(s.add_clause(&[pos(a)]));
+        assert!(s.add_clause(&[pos(a)]));
+        assert!(!s.add_clause(&[neg(a)]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+
+        // Conflict found through propagation of units.
+        let mut s = Solver::new();
+        let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+        assert!(s.add_clause(&[neg(a), pos(b)]));
+        assert!(s.add_clause(&[neg(b), pos(c)]));
+        assert!(s.add_clause(&[neg(c), neg(a)]));
+        assert!(!s.add_clause(&[pos(a)]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+    }
+
+    #[test]
+    fn clause_normalisation() {
+        let mut s = Solver::new();
+        let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+        // Tautology: ignored.
+        assert!(s.add_clause(&[pos(a), neg(a)]));
+        assert!(s.add_clause(&[pos(b), pos(a), neg(b)]));
+        assert_eq!(s.num_clauses(), 0);
+        // Duplicates collapse to a unit.
+        assert!(s.add_clause(&[pos(a), pos(a), pos(a)]));
+        assert_eq!(s.num_clauses(), 0);
+        // Satisfied at level 0: dropped.
+        assert!(s.add_clause(&[pos(a), pos(b)]));
+        assert_eq!(s.num_clauses(), 0);
+        // False literal removed: becomes the unit b.
+        assert!(s.add_clause(&[neg(a), pos(b), neg(a)]));
+        assert_eq!(s.num_clauses(), 0);
+        // All literals false but one duplicated pair -> unit c.
+        assert!(s.add_clause(&[neg(a), neg(b), pos(c), pos(c)]));
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(s.model_value(a) && s.model_value(b) && s.model_value(c));
+        // All literals false -> unsat.
+        assert!(!s.add_clause(&[neg(a), neg(b), neg(c)]));
+    }
+
+    #[test]
+    fn add_clause_creates_variables() {
+        let mut s = Solver::new();
+        assert!(s.add_clause(&[pos(3), neg(7)]));
+        assert_eq!(s.num_vars(), 8);
+        assert_eq!(s.solve(&[pos(7), pos(11)], NO_LIMIT), SatResult::Sat);
+        assert_eq!(s.num_vars(), 12);
+        assert!(s.model_value(3) && s.model_value(7) && s.model_value(11));
+        assert!(!s.model_value(1000));
+    }
+
+    #[test]
+    fn assumptions_basic() {
+        let mut s = Solver::new();
+        let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+        s.add_clause(&[neg(a), pos(b)]);
+        s.add_clause(&[neg(b), pos(c)]);
+        assert_eq!(s.solve(&[pos(a)], NO_LIMIT), SatResult::Sat);
+        assert!(s.model_value(a) && s.model_value(b) && s.model_value(c));
+        assert_eq!(s.solve(&[pos(a), neg(c)], NO_LIMIT), SatResult::Unsat);
+        // Still satisfiable without, and under other assumptions.
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert_eq!(s.solve(&[neg(c)], NO_LIMIT), SatResult::Sat);
+        assert!(!s.model_value(a) && !s.model_value(b) && !s.model_value(c));
+        // Contradictory assumptions.
+        assert_eq!(s.solve(&[pos(a), neg(a)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(
+            s.solve(&[neg(b), pos(c), pos(b)], NO_LIMIT),
+            SatResult::Unsat
+        );
+        // Duplicate assumptions are fine.
+        assert_eq!(
+            s.solve(&[pos(a), pos(a), pos(c), pos(a)], NO_LIMIT),
+            SatResult::Sat
+        );
+        assert!(s.model_value(a) && s.model_value(b) && s.model_value(c));
+        // Assumption falsified at level 0.
+        assert!(s.add_clause(&[neg(a)]));
+        assert_eq!(s.solve(&[pos(a)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[pos(b), pos(a)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(!s.model_value(a));
+        assert_eq!(s.solve(&[pos(b)], NO_LIMIT), SatResult::Sat);
+        assert!(!s.model_value(a) && s.model_value(b) && s.model_value(c));
+        // Clauses can still be added and are honoured.
+        assert!(s.add_clause(&[neg(c)]));
+        assert_eq!(s.solve(&[pos(b)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(!s.model_value(b) && !s.model_value(c));
+    }
+
+    #[test]
+    fn model_survives_until_next_solve() {
+        let mut s = Solver::new();
+        let (a, b) = (s.new_var(), s.new_var());
+        s.add_clause(&[pos(a), pos(b)]);
+        assert_eq!(s.solve(&[neg(a)], NO_LIMIT), SatResult::Sat);
+        assert!(!s.model_value(a) && s.model_value(b));
+        // Adding clauses / failing solves do not disturb the saved model.
+        s.add_clause(&[pos(a), neg(b)]);
+        assert!(!s.model_value(a) && s.model_value(b));
+        assert_eq!(s.solve(&[neg(a)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert!(s.model_value(a));
+    }
+
+    /// Pigeonhole: `pigeons` pigeons into `holes` holes.
+    fn pigeonhole(s: &mut Solver, pigeons: u32, holes: u32) -> Vec<Vec<Lit>> {
+        let base = s.num_vars();
+        for _ in 0..pigeons * holes {
+            s.new_var();
+        }
+        let v = |p: u32, h: u32| base + p * holes + h;
+        let mut clauses = Vec::new();
+        for p in 0..pigeons {
+            clauses.push((0..holes).map(|h| pos(v(p, h))).collect());
+        }
+        for h in 0..holes {
+            for p in 0..pigeons {
+                for q in p + 1..pigeons {
+                    clauses.push(vec![neg(v(p, h)), neg(v(q, h))]);
+                }
+            }
+        }
+        for c in &clauses {
+            s.add_clause(c);
+        }
+        clauses
+    }
+
+    #[test]
+    fn pigeonhole_small() {
+        for n in 1..=6 {
+            let mut s = Solver::new();
+            pigeonhole(&mut s, n + 1, n);
+            assert_eq!(
+                s.solve(&[], NO_LIMIT),
+                SatResult::Unsat,
+                "php({},{})",
+                n + 1,
+                n
+            );
+            let mut s = Solver::new();
+            let cl = pigeonhole(&mut s, n, n);
+            assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat, "php({n},{n})");
+            assert!(model_ok(&s, &cl, &[]));
+        }
+    }
+
+    #[test]
+    fn pigeonhole_under_assumption() {
+        // The PHP clauses are guarded by a selector, so the solver itself
+        // stays satisfiable and learnt clauses must respect the guard.
+        let mut s = Solver::new();
+        let sel = s.new_var();
+        let mut tmp = Solver::new();
+        let cl = pigeonhole(&mut tmp, 7, 6);
+        for c in &cl {
+            let mut c: Vec<Lit> = c.iter().map(|l| Lit(l.0 + 2)).collect();
+            c.push(neg(sel));
+            s.add_clause(&c);
+        }
+        assert_eq!(s.solve(&[pos(sel)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Sat);
+        assert_eq!(s.solve(&[pos(sel)], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(s.solve(&[neg(sel)], NO_LIMIT), SatResult::Sat);
+    }
+
+    #[test]
+    fn budget_unknown_then_answer() {
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 8, 7);
+        assert_eq!(s.solve(&[], 1), SatResult::Unknown);
+        assert_eq!(s.stats().0, 1);
+        assert_eq!(s.solve(&[], 20), SatResult::Unknown);
+        assert_eq!(s.stats().0, 21);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        let (conflicts, decisions, propagations) = s.stats();
+        assert!(conflicts > 21 && decisions > 0 && propagations > 0);
+
+        // Same for a satisfiable instance: budget, then a correct model.
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let n = 120;
+        let mut found_unknown = false;
+        for _ in 0..20 {
+            let mut s = Solver::new();
+            let clauses: Vec<Vec<Lit>> = (0..n * 4)
+                .map(|_| (0..3).map(|_| rng.lit(n)).collect())
+                .collect();
+            for c in &clauses {
+                s.add_clause(c);
+            }
+            let first = s.solve(&[], 3);
+            found_unknown |= first == SatResult::Unknown;
+            let second = s.solve(&[], NO_LIMIT);
+            if first != SatResult::Unknown {
+                assert_eq!(first, second);
+            }
+            if second == SatResult::Sat {
+                assert!(model_ok(&s, &clauses, &[]));
+            }
+        }
+        assert!(found_unknown);
+    }
+
+    fn random_clause(rng: &mut Rng, nvars: u32, mixed: bool) -> Vec<Lit> {
+        let width = if mixed { 1 + rng.below(5) } else { 3 };
+        (0..width).map(|_| rng.lit(nvars)).collect()
+    }
+
+    fn check(s: &mut Solver, nvars: u32, clauses: &[Vec<Lit>], assumptions: &[Lit], what: &str) {
+        let expect = brute_force(nvars, clauses, assumptions);
+        let got = s.solve(assumptions, NO_LIMIT);
+        if expect {
+            assert_eq!(got, SatResult::Sat, "{what}");
+            assert!(model_ok(s, clauses, assumptions), "bad model: {what}");
+        } else {
+            assert_eq!(got, SatResult::Unsat, "{what}");
+        }
+        assert_eq!(s.decision_level(), 0);
+    }
+
+    #[test]
+    fn random_differential() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut sat = 0;
+        let mut unsat = 0;
+        for iter in 0..3000 {
+            let nvars = 3 + rng.below(12) as u32; // 3..=14
+            let mixed = iter % 3 == 0;
+            // Around the phase transition (4.26 for 3-SAT); mixed widths
+            // contain units and binaries, so use fewer clauses.
+            let ratio = if mixed {
+                20 + rng.below(20)
+            } else {
+                36 + rng.below(14)
+            };
+            let nclauses = (nvars as u64 * ratio / 10) as usize;
+            let clauses: Vec<Vec<Lit>> = (0..nclauses)
+                .map(|_| random_clause(&mut rng, nvars, mixed))
+                .collect();
+            let mut s = Solver::new();
+            if iter % 2 == 0 {
+                // Stress clause deletion and arena compaction.
+                s.reduce_first = 3;
+                s.reduce_inc = 1;
+                s.next_reduce = 3;
+                s.always_gc = true;
+            }
+            for _ in 0..nvars {
+                s.new_var();
+            }
+            let mut ok = true;
+            for c in &clauses {
+                ok = s.add_clause(c);
+            }
+            if !ok {
+                assert!(!brute_force(nvars, &clauses, &[]), "iter {iter}");
+            }
+            if brute_force(nvars, &clauses, &[]) {
+                sat += 1;
+            } else {
+                unsat += 1;
+            }
+            check(&mut s, nvars, &clauses, &[], &format!("iter {iter} plain"));
+            // Several assumption sets on the same solver.
+            for round in 0..4 {
+                let na = 1 + rng.below(4);
+                let assumptions: Vec<Lit> = (0..na).map(|_| rng.lit(nvars)).collect();
+                check(
+                    &mut s,
+                    nvars,
+                    &clauses,
+                    &assumptions,
+                    &format!("iter {iter} round {round}"),
+                );
+            }
+            check(
+                &mut s,
+                nvars,
+                &clauses,
+                &[],
+                &format!("iter {iter} plain again"),
+            );
+        }
+        // Make sure the generator really straddles the phase transition.
+        assert!(sat > 500 && unsat > 500, "sat {sat} unsat {unsat}");
+    }
+
+    #[test]
+    fn random_incremental() {
+        let mut rng = Rng(0xdead_beef_cafe_f00d);
+        for iter in 0..400 {
+            let nvars = 6 + rng.below(9) as u32; // 6..=14
+            let mut s = Solver::new();
+            if iter % 2 == 1 {
+                s.reduce_first = 2;
+                s.reduce_inc = 1;
+                s.next_reduce = 2;
+                s.always_gc = true;
+            }
+            let mut clauses: Vec<Vec<Lit>> = Vec::new();
+            let mut dead = false;
+            for step in 0..12 {
+                let batch = 1 + rng.below(nvars as u64) as usize;
+                for _ in 0..batch {
+                    let c = random_clause(&mut rng, nvars, iter % 4 >= 2);
+                    let r = s.add_clause(&c);
+                    clauses.push(c);
+                    if !r {
+                        dead = true;
+                    }
+                    if dead {
+                        assert!(!r, "unsat must be permanent");
+                    }
+                }
+                let what = format!("iter {iter} step {step}");
+                if dead {
+                    assert!(!brute_force(nvars, &clauses, &[]), "{what}");
+                }
+                let assumptions: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
+                check(&mut s, nvars, &clauses, &assumptions, &what);
+                check(&mut s, nvars, &clauses, &[], &what);
+                if rng.below(4) == 0 {
+                    // A budgeted call must never give a wrong answer.
+                    match s.solve(&assumptions, 1) {
+                        SatResult::Sat => assert!(model_ok(&s, &clauses, &assumptions)),
+                        SatResult::Unsat => assert!(!brute_force(nvars, &clauses, &assumptions)),
+                        SatResult::Unknown => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_larger_models_and_db_reduction() {
+        // Too big for brute force: check models, and consistency between a
+        // solver with aggressive clause deletion and a default one.
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let n = 130u32;
+        let mut reductions = 0;
+        for iter in 0..12 {
+            let clauses: Vec<Vec<Lit>> = (0..n * 43 / 10)
+                .map(|_| (0..3).map(|_| rng.lit(n)).collect())
+                .collect();
+            let mut a = Solver::new();
+            let mut b = Solver::new();
+            b.reduce_first = 50;
+            b.reduce_inc = 5;
+            b.next_reduce = 50;
+            b.always_gc = iter % 2 == 0;
+            for c in &clauses {
+                a.add_clause(c);
+                b.add_clause(c);
+            }
+            for round in 0..3 {
+                let assumptions: Vec<Lit> = (0..round * 2).map(|_| rng.lit(n)).collect();
+                let ra = a.solve(&assumptions, NO_LIMIT);
+                let rb = b.solve(&assumptions, NO_LIMIT);
+                assert_eq!(ra, rb, "iter {iter} round {round}");
+                assert_ne!(ra, SatResult::Unknown);
+                if ra == SatResult::Sat {
+                    assert!(model_ok(&a, &clauses, &assumptions));
+                    assert!(model_ok(&b, &clauses, &assumptions));
+                }
+            }
+            reductions += b.reductions;
+        }
+        assert!(
+            reductions > 0,
+            "clause database reduction was never exercised"
+        );
+    }
+
+    // ---- circuit-style tests -------------------------------------------
+
+    /// Tiny Tseitin circuit builder on top of the solver.
+    struct Circuit {
+        s: Solver,
+        /// Every clause added, for model checking.
+        clauses: Vec<Vec<Lit>>,
+    }
+
+    impl Circuit {
+        fn new() -> Circuit {
+            Circuit {
+                s: Solver::new(),
+                clauses: Vec::new(),
+            }
+        }
+        fn clause(&mut self, c: &[Lit]) {
+            self.s.add_clause(c);
+            self.clauses.push(c.to_vec());
+        }
+        fn fresh(&mut self) -> Lit {
+            pos(self.s.new_var())
+        }
+        fn word(&mut self, n: usize) -> Vec<Lit> {
+            (0..n).map(|_| self.fresh()).collect()
+        }
+        fn and(&mut self, a: Lit, b: Lit) -> Lit {
+            let o = self.fresh();
+            self.clause(&[!o, a]);
+            self.clause(&[!o, b]);
+            self.clause(&[o, !a, !b]);
+            o
+        }
+        fn or(&mut self, a: Lit, b: Lit) -> Lit {
+            !self.and(!a, !b)
+        }
+        fn xor(&mut self, a: Lit, b: Lit) -> Lit {
+            let o = self.fresh();
+            self.clause(&[!o, a, b]);
+            self.clause(&[!o, !a, !b]);
+            self.clause(&[o, !a, b]);
+            self.clause(&[o, a, !b]);
+            o
+        }
+        fn mux(&mut self, sel: Lit, t: Lit, e: Lit) -> Lit {
+            let o = self.fresh();
+            self.clause(&[!sel, !t, o]);
+            self.clause(&[!sel, t, !o]);
+            self.clause(&[sel, !e, o]);
+            self.clause(&[sel, e, !o]);
+            o
+        }
+        fn constant(&mut self, value: bool) -> Lit {
+            let o = self.fresh();
+            self.clause(&[if value { o } else { !o }]);
+            o
+        }
+        fn full_adder(&mut self, a: Lit, b: Lit, c: Lit) -> (Lit, Lit) {
+            let x = self.xor(a, b);
+            let sum = self.xor(x, c);
+            let g = self.and(a, b);
+            let p = self.and(x, c);
+            let carry = self.or(g, p);
+            (sum, carry)
+        }
+        /// Ripple-carry adder; returns the sum bits and the carry out.
+        fn ripple(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> (Vec<Lit>, Lit) {
+            let mut sum = Vec::new();
+            for i in 0..a.len() {
+                let (s, c) = self.full_adder(a[i], b[i], carry);
+                sum.push(s);
+                carry = c;
+            }
+            (sum, carry)
+        }
+        /// Carry-select adder with the given block size.
+        fn carry_select(&mut self, a: &[Lit], b: &[Lit], block: usize) -> (Vec<Lit>, Lit) {
+            let zero = self.constant(false);
+            let one = self.constant(true);
+            let mut carry = zero;
+            let mut sum = Vec::new();
+            for (ca, cb) in a.chunks(block).zip(b.chunks(block)) {
+                let (s0, c0) = self.ripple(ca, cb, zero);
+                let (s1, c1) = self.ripple(ca, cb, one);
+                for i in 0..ca.len() {
+                    let bit = self.mux(carry, s1[i], s0[i]);
+                    sum.push(bit);
+                }
+                carry = self.mux(carry, c1, c0);
+            }
+            (sum, carry)
+        }
+        /// Adder built from majority-style carries (a different gate
+        /// structure from `full_adder`).
+        fn adder_maj(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+            let mut carry = self.constant(false);
+            let mut sum = Vec::new();
+            for i in 0..a.len() {
+                let x = self.xor(b[i], carry);
+                sum.push(self.xor(a[i], x));
+                let ab = self.and(a[i], b[i]);
+                let ac = self.and(a[i], carry);
+                let bc = self.and(b[i], carry);
+                let t = self.or(ab, ac);
+                carry = self.or(t, bc);
+            }
+            sum
+        }
+        /// Shift-and-add multiplier, result truncated to the operand width.
+        fn mul(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+            let n = a.len();
+            let zero = self.constant(false);
+            let mut acc = vec![zero; n];
+            for i in 0..n {
+                let mut row = vec![zero; n];
+                for j in 0..n - i {
+                    row[i + j] = self.and(a[j], b[i]);
+                }
+                acc = self.ripple(&acc, &row, zero).0;
+            }
+            acc
+        }
+        /// Full-width (2n-bit) product.
+        fn mul_wide(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+            let zero = self.constant(false);
+            let mut wa = a.to_vec();
+            let mut wb = b.to_vec();
+            wa.resize(2 * a.len(), zero);
+            wb.resize(2 * b.len(), zero);
+            self.mul(&wa, &wb)
+        }
+        /// Literal that is true iff the two words differ.
+        fn differ(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+            let mut any = self.constant(false);
+            for i in 0..a.len() {
+                let x = self.xor(a[i], b[i]);
+                any = self.or(any, x);
+            }
+            any
+        }
+        fn value(&self, w: &[Lit]) -> u64 {
+            w.iter().enumerate().fold(0, |acc, (i, l)| {
+                acc | ((self.s.model_value(l.var()) != l.is_neg()) as u64) << i
+            })
+        }
+        fn fix(&mut self, w: &[Lit], value: u64) -> Vec<Lit> {
+            w.iter()
+                .enumerate()
+                .map(|(i, &l)| if value >> i & 1 == 1 { l } else { !l })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn adder_equivalence_32bit() {
+        let mut c = Circuit::new();
+        let a = c.word(32);
+        let b = c.word(32);
+        let zero = c.constant(false);
+        let (r1, c1) = c.ripple(&a, &b, zero);
+        let (r2, c2) = c.carry_select(&a, &b, 4);
+        let r3 = c.adder_maj(&b, &a); // also commuted
+        let (r4, _) = c.ripple(&b, &a, zero);
+        let mut w1 = r1.clone();
+        w1.push(c1);
+        let mut w2 = r2.clone();
+        w2.push(c2);
+        let d12 = c.differ(&w1, &w2);
+        let d13 = c.differ(&r1, &r3);
+        let d14 = c.differ(&r1, &r4);
+        let d23 = c.differ(&r2, &r3);
+        // One long-lived solver, several miters under assumptions.
+        assert_eq!(c.s.solve(&[d12], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.s.solve(&[d13], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.s.solve(&[d14], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.s.solve(&[d23], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.s.solve(&[!d12, !d13], NO_LIMIT), SatResult::Sat);
+        assert!(model_ok(&c.s, &c.clauses, &[!d12, !d13]));
+        let (va, vb) = (c.value(&a), c.value(&b));
+        assert_eq!(c.value(&w1), va + vb);
+        assert_eq!(c.value(&w2), va + vb);
+        assert_eq!(c.value(&r3), (va + vb) & 0xffff_ffff);
+
+        // Something satisfiable with a model check: solve a + b == k for b.
+        let mut asm = c.fix(&a, 0xdead_beef);
+        asm.extend(c.fix(&r2, 0x1234_5678));
+        assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
+        assert_eq!(c.value(&a), 0xdead_beef);
+        assert_eq!(
+            c.value(&b),
+            0x1234_5678u64.wrapping_sub(0xdead_beef) & 0xffff_ffff
+        );
+        assert_eq!(c.value(&r1), 0x1234_5678);
+        assert_eq!(c.value(&r3), 0x1234_5678);
+
+        // A deliberately wrong "equivalence": a + b vs a + b + 1 differ.
+        let one = c.constant(true);
+        let (r5, _) = c.ripple(&a, &b, one);
+        let d15 = c.differ(&r1, &r5);
+        assert_eq!(c.s.solve(&[!d15], NO_LIMIT), SatResult::Unsat);
+        assert_eq!(c.s.solve(&[d15], NO_LIMIT), SatResult::Sat);
+        assert_eq!(c.value(&r5), (c.value(&r1) + 1) & 0xffff_ffff);
+        // The earlier miters are still unsat afterwards.
+        assert_eq!(c.s.solve(&[d12], NO_LIMIT), SatResult::Unsat);
+    }
+
+    #[test]
+    fn adder_associativity_16bit() {
+        let mut c = Circuit::new();
+        let n = 16;
+        let (x, y, z) = (c.word(n), c.word(n), c.word(n));
+        let zero = c.constant(false);
+        let xy = c.ripple(&x, &y, zero).0;
+        let l = c.ripple(&xy, &z, zero).0;
+        let yz = c.ripple(&y, &z, zero).0;
+        let r = c.ripple(&x, &yz, zero).0;
+        let d = c.differ(&l, &r);
+        let t = Instant::now();
+        assert_eq!(c.s.solve(&[d], NO_LIMIT), SatResult::Unsat);
+        eprintln!("assoc16: {:?}, stats {:?}", t.elapsed(), c.s.stats());
+        assert_eq!(c.s.solve(&[!d], NO_LIMIT), SatResult::Sat);
+        let mask = (1u64 << n) - 1;
+        assert_eq!(
+            c.value(&l),
+            (c.value(&x) + c.value(&y) + c.value(&z)) & mask
+        );
+        assert_eq!(c.value(&r), c.value(&l));
+    }
+
+    #[test]
+    fn multiplier_small() {
+        // 5x5 commutativity miter: unsat.
+        let mut c = Circuit::new();
+        let (a, b) = (c.word(5), c.word(5));
+        let ab = c.mul(&a, &b);
+        let ba = c.mul(&b, &a);
+        let d = c.differ(&ab, &ba);
+        assert_eq!(c.s.solve(&[d], NO_LIMIT), SatResult::Unsat);
+
+        // Factoring: find a * b == 143 * 157 with a, b > 1 (8-bit factors).
+        let mut c = Circuit::new();
+        let (a, b) = (c.word(8), c.word(8));
+        let p = c.mul_wide(&a, &b);
+        let mut asm = c.fix(&p, 143 * 157);
+        // Exclude the trivial factor 1 by requiring some bit above bit 0.
+        let a_hi: Vec<Lit> = a[1..].to_vec();
+        let b_hi: Vec<Lit> = b[1..].to_vec();
+        c.clause(&a_hi);
+        c.clause(&b_hi);
+        assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
+        assert!(model_ok(&c.s, &c.clauses, &asm));
+        let (va, vb) = (c.value(&a), c.value(&b));
+        assert_eq!(va * vb, 143 * 157);
+        assert!(va > 1 && vb > 1);
+        // 251 * 241 is a product of two primes; 60491 + 2 = 60493 is prime
+        // and so has no factorisation into two 8-bit numbers > 1.
+        asm = c.fix(&p, 60493);
+        assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Unsat);
+        asm = c.fix(&p, 251 * 241);
+        assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
+        let (va, vb) = (c.value(&a), c.value(&b));
+        assert!((va, vb) == (251, 241) || (va, vb) == (241, 251));
+    }
+
+    #[test]
+    fn many_incremental_calls_stay_bounded() {
+        // Thousands of small queries on one solver: the learnt database and
+        // the arena must not grow without bound.
+        let mut c = Circuit::new();
+        let n = 12;
+        let (a, b) = (c.word(n), c.word(n));
+        let zero = c.constant(false);
+        let sum = c.ripple(&a, &b, zero).0;
+        let prod = c.mul(&a, &b);
+        let mut rng = Rng(0xfeed_face_0bad_c0de);
+        let mask = (1u64 << n) - 1;
+        for i in 0..1500 {
+            let (va, vb) = (rng.next() & mask, rng.next() & mask);
+            let mut asm = c.fix(&a, va);
+            if i % 2 == 0 {
+                asm.extend(c.fix(&sum, (va + vb) & mask));
+                assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
+                assert_eq!(c.value(&b), vb);
+                assert_eq!(c.value(&prod), (va * vb) & mask);
+            } else {
+                asm.extend(c.fix(&b, vb));
+                let wrong = c.fix(&sum, (va + vb + 1 + rng.below(mask)) & mask);
+                asm.extend(wrong);
+                assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Unsat);
+            }
+        }
+        let problem_words: usize = c.clauses.iter().map(|cl| cl.len() + HDR).sum();
+        assert!(
+            c.s.arena.len() < 4 * problem_words,
+            "arena grew to {}",
+            c.s.arena.len()
+        );
+    }
+
+    /// Performance probes; run with
+    /// `cargo test --release sat -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn perf_probe() {
+        let t = Instant::now();
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 9, 8);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        eprintln!("php(9,8): {:?}, stats {:?}", t.elapsed(), s.stats());
+
+        let t = Instant::now();
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 10, 9);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        eprintln!("php(10,9): {:?}, stats {:?}", t.elapsed(), s.stats());
+
+        for n in [6, 7, 8] {
+            let t = Instant::now();
+            let mut c = Circuit::new();
+            let (a, b) = (c.word(n), c.word(n));
+            let ab = c.mul_wide(&a, &b);
+            let ba = c.mul_wide(&b, &a);
+            let d = c.differ(&ab, &ba);
+            assert_eq!(c.s.solve(&[d], NO_LIMIT), SatResult::Unsat);
+            eprintln!(
+                "mul {n}x{n} commutativity ({} vars, {} clauses): {:?}, stats {:?}",
+                c.s.num_vars(),
+                c.s.num_clauses(),
+                t.elapsed(),
+                c.s.stats()
+            );
+        }
+
+        let t = Instant::now();
+        let mut c = Circuit::new();
+        let (x, y, z) = (c.word(32), c.word(32), c.word(32));
+        let zero = c.constant(false);
+        let xy = c.ripple(&x, &y, zero).0;
+        let l = c.ripple(&xy, &z, zero).0;
+        let yz = c.ripple(&y, &z, zero).0;
+        let r = c.ripple(&x, &yz, zero).0;
+        let d = c.differ(&l, &r);
+        assert_eq!(c.s.solve(&[d], NO_LIMIT), SatResult::Unsat);
+        eprintln!("assoc32: {:?}, stats {:?}", t.elapsed(), c.s.stats());
+
+        let t = Instant::now();
+        let mut c = Circuit::new();
+        let (a, b) = (c.word(32), c.word(32));
+        let p = c.mul(&a, &b);
+        let mut asm = c.fix(&a, 0x9e37_79b9);
+        asm.extend(c.fix(&b, 0x85eb_ca6b));
+        assert_eq!(c.s.solve(&asm, NO_LIMIT), SatResult::Sat);
+        assert_eq!(c.value(&p), (0x9e37_79b9u64 * 0x85eb_ca6b) & 0xffff_ffff);
+        eprintln!(
+            "mul32 evaluation ({} clauses): {:?}, stats {:?}",
+            c.s.num_clauses(),
+            t.elapsed(),
+            c.s.stats()
+        );
+    }
+}
