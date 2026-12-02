@@ -31,6 +31,9 @@ pub struct Prover {
     loads: HashMap<u32, Vec<LoadByte>>,
     load_index: HashMap<(u32, T), usize>,
     cache: HashMap<(Vec<T>, T), Verdict>,
+    /// Read-only memory of the image: (address, bytes).  Loads from these addresses are
+    /// constrained to the actual contents by counterexample-guided refinement.
+    pub rom: Vec<(u32, Vec<u8>)>,
     /// Conflict budget per query.
     pub budget: u64,
     pub queries: u64,
@@ -59,7 +62,8 @@ impl Prover {
             loads: HashMap::new(),
             load_index: HashMap::new(),
             cache: HashMap::new(),
-            budget: 300_000,
+            rom: Vec::new(),
+            budget: 100_000,
             queries: 0,
             sat_calls: 0,
         }
@@ -582,6 +586,49 @@ impl Prover {
         env
     }
 
+    fn rom_byte(&self, addr: u64) -> Option<u8> {
+        let addr = u32::try_from(addr).ok()?;
+        self.rom
+            .iter()
+            .find_map(|(base, d)| d.get(addr.checked_sub(*base)? as usize).copied())
+    }
+
+    /// Add `address == a  =>  byte == rom[a]` for every initial-memory byte that the current
+    /// model places in read-only memory with the wrong value.  Returns the number of lemmas added.
+    fn refine_rom(&mut self) -> usize {
+        if self.rom.is_empty() {
+            return 0;
+        }
+        let val = |sat: &Solver, bits: &[Lit]| -> u64 {
+            bits.iter().enumerate().fold(0u64, |v, (i, l)| {
+                v | ((sat.model_value(l.var()) != l.is_neg()) as u64) << i
+            })
+        };
+        let mut lemmas: Vec<(Vec<Lit>, u64, Vec<Lit>, u8)> = Vec::new();
+        for (mem, list) in &self.loads {
+            if *mem >= crate::sym::UNINIT_EPOCH {
+                continue;
+            }
+            for b in list {
+                let a = val(&self.sat, &b.addr_bits);
+                if let Some(actual) = self.rom_byte(a)
+                    && val(&self.sat, &b.val) as u8 != actual
+                {
+                    lemmas.push((b.addr_bits.clone(), a, b.val.clone(), actual));
+                }
+            }
+        }
+        for (addr_bits, a, vbits, actual) in &lemmas {
+            let konst: Vec<Lit> = (0..addr_bits.len()).map(|i| self.konst(a >> i & 1 == 1)).collect();
+            let same = self.eq(addr_bits, &konst);
+            for (i, &l) in vbits.iter().enumerate() {
+                let want = if actual >> i & 1 == 1 { l } else { !l };
+                self.sat.add_clause(&[!same, want]);
+            }
+        }
+        lemmas.len()
+    }
+
     /// Is `goal` true for every input satisfying all `assumptions`?
     pub fn prove(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
         self.queries += 1;
@@ -603,11 +650,24 @@ impl Prover {
         }
         let g = self.blast(tm, goal)[0];
         lits.push(!g);
-        self.sat_calls += 1;
-        let v = match self.sat.solve(&lits, self.budget) {
-            SatResult::Unsat => Verdict::Proved,
-            SatResult::Sat => Verdict::Refuted(Box::new(self.model(tm))),
-            SatResult::Unknown => Verdict::Unknown,
+        let mut rounds = 0;
+        let v = loop {
+            self.sat_calls += 1;
+            match self.sat.solve(&lits, self.budget) {
+                SatResult::Unsat => break Verdict::Proved,
+                SatResult::Unknown => break Verdict::Unknown,
+                SatResult::Sat => {
+                    // A counterexample that misrepresents read-only memory is spurious:
+                    // pin the offending bytes to their real contents and try again.
+                    if self.refine_rom() == 0 {
+                        break Verdict::Refuted(Box::new(self.model(tm)));
+                    }
+                    rounds += 1;
+                    if rounds > 4096 {
+                        break Verdict::Unknown;
+                    }
+                }
+            }
         };
         self.cache.insert((key, goal), v.clone());
         v

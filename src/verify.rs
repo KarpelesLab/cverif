@@ -442,6 +442,13 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         bytes: BTreeSet::new(),
     };
     let mut ctx = Ctx::new(opts.limits);
+    ctx.deadline = Some(start + opts.time_limit);
+    ctx.prover.rom = image
+        .segments
+        .iter()
+        .filter(|s| !s.writable)
+        .map(|s| (s.addr, s.data.clone()))
+        .collect();
     // Signature check.
     let scalar = |t| prog.is_scalar(t) && !prog.is_float(t);
     if !(f.ty.ret == VOID || scalar(f.ty.ret)) || !f.ty.params.iter().all(|&t| scalar(t)) || f.ty.variadic {
@@ -513,46 +520,75 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;
     let mut explored = 0usize;
-    loop {
-        ctx.restart(&pre);
-        explored += 1;
-        match run_path(&mut ctx, &job) {
-            Ok(r) => {
-                out.report.paths += 1;
-                out.cov.extend(r.cov);
-                for (a, n) in r.insns.into_iter().chain(r.data) {
-                    out.bytes.extend(a..a + n as u32);
+    // Iterative deepening on the number of undetermined branches per path, so that loops with an
+    // input-dependent trip count are proved for small counts first.
+    let max_depth = opts.limits.max_depth;
+    let mut schedule: Vec<usize> = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]
+        .into_iter()
+        .filter(|&d| d < max_depth)
+        .collect();
+    schedule.push(max_depth);
+    let mut best_paths = 0usize;
+    'rounds: for (round, &depth) in schedule.iter().enumerate() {
+        ctx.limits.max_depth = depth;
+        ctx.decisions.clear();
+        let mut depth_hit = false;
+        inconclusive = None;
+        out.report.paths = 0;
+        out.report.undefined_paths = 0;
+        loop {
+            ctx.restart(&pre);
+            explored += 1;
+            match run_path(&mut ctx, &job) {
+                Ok(r) => {
+                    out.report.paths += 1;
+                    out.cov.extend(r.cov);
+                    for (a, n) in r.insns.into_iter().chain(r.data) {
+                        out.bytes.extend(a..a + n as u32);
+                    }
+                }
+                Err(Stop::Undefined) => out.report.undefined_paths += 1,
+                Err(Stop::Halt) => unreachable!("Halt is handled by run_path"),
+                Err(Stop::Truncated(why)) => {
+                    if why == "branch depth limit" {
+                        depth_hit = true;
+                    } else {
+                        bounded.get_or_insert(why);
+                    }
+                }
+                Err(Stop::Inconclusive(why)) => {
+                    inconclusive.get_or_insert(why);
+                }
+                Err(Stop::Mismatch(why, _)) => {
+                    out.report.status = Status::Mismatch(why);
+                    break 'rounds;
+                }
+                Err(Stop::Unsupported(why)) => {
+                    out.report.status = Status::Unsupported(why);
+                    break 'rounds;
                 }
             }
-            Err(Stop::Undefined) => out.report.undefined_paths += 1,
-            Err(Stop::Halt) => unreachable!("Halt is handled by run_path"),
-            Err(Stop::Truncated(why)) => {
-                bounded.get_or_insert(why);
+            best_paths = best_paths.max(out.report.paths);
+            if start.elapsed() > opts.time_limit {
+                bounded.get_or_insert_with(|| "time limit".into());
+                break 'rounds;
             }
-            Err(Stop::Inconclusive(why)) => {
-                inconclusive.get_or_insert(why);
+            if explored >= opts.limits.max_paths {
+                bounded.get_or_insert_with(|| "path limit".into());
+                break 'rounds;
             }
-            Err(Stop::Mismatch(why, _)) => {
-                out.report.status = Status::Mismatch(why);
-                break;
-            }
-            Err(Stop::Unsupported(why)) => {
-                out.report.status = Status::Unsupported(why);
+            if !ctx.next_path() {
                 break;
             }
         }
-        if !ctx.next_path() {
+        if !depth_hit {
             break;
         }
-        if explored >= opts.limits.max_paths {
-            bounded.get_or_insert_with(|| "path limit".into());
-            break;
-        }
-        if start.elapsed() > opts.time_limit {
-            bounded.get_or_insert_with(|| "time limit".into());
-            break;
+        if round + 1 == schedule.len() {
+            bounded.get_or_insert_with(|| format!("loop bound ({depth} branches per path)"));
         }
     }
+    out.report.paths = out.report.paths.max(best_paths);
     if out.report.status == Status::Proved {
         if let Some(why) = inconclusive {
             out.report.status = Status::Inconclusive(why);

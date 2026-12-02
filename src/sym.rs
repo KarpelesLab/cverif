@@ -81,6 +81,8 @@ pub struct Ctx {
     pub limits: Limits,
     /// Base addresses of private objects.
     pub private_bases: HashSet<T>,
+    /// Wall-clock deadline for the current function.
+    pub deadline: Option<std::time::Instant>,
     named: HashMap<String, T>,
 }
 
@@ -96,6 +98,7 @@ impl Ctx {
             steps: 0,
             limits,
             private_bases: HashSet::new(),
+            deadline: None,
             named: HashMap::new(),
         }
     }
@@ -142,7 +145,14 @@ impl Ctx {
         if self.steps > self.limits.max_steps {
             return Err(Stop::Truncated("step limit".into()));
         }
-        Ok(())
+        self.check_deadline()
+    }
+
+    pub fn check_deadline(&self) -> R<()> {
+        match self.deadline {
+            Some(d) if std::time::Instant::now() > d => Err(Stop::Truncated("time limit".into())),
+            _ => Ok(()),
+        }
     }
 
     /// Does the path condition (with the no-undefined-behaviour assumptions if needed) imply `goal`?
@@ -175,6 +185,7 @@ impl Ctx {
         if let Some(c) = self.tm.as_const(cond) {
             return Ok(c == 1);
         }
+        self.check_deadline()?;
         let n = self.tm.not(cond);
         if self.pc.contains(&cond) {
             return Ok(true);

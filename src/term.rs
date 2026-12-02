@@ -290,8 +290,51 @@ impl Terms {
         if let Some(c) = self.as_const(b) {
             return self.scale(a, c);
         }
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(Node::Mul(a, b), w)
+        // Distribute over sums so that polynomials have one normal form.
+        let (ta, ka) = self.linear(a);
+        let (tb, kb) = self.linear(b);
+        let is_sum = |ts: &[(T, u64)], k: u64| !(ts.len() == 1 && ts[0].1 == 1 && k == 0);
+        if (is_sum(&ta, ka) || is_sum(&tb, kb)) && (ta.len() + 1) * (tb.len() + 1) <= 64 {
+            let mut out: Vec<(T, u64)> = Vec::new();
+            for &(x, cx) in &ta {
+                for &(y, cy) in &tb {
+                    let m = self.monomial(x, y);
+                    let (mt, mk) = self.linear(m);
+                    debug_assert_eq!(mk, 0);
+                    out.extend(mt.into_iter().map(|(t, c)| (t, c.wrapping_mul(cx).wrapping_mul(cy))));
+                }
+                out.push((x, cx.wrapping_mul(kb)));
+            }
+            for &(y, cy) in &tb {
+                out.push((y, cy.wrapping_mul(ka)));
+            }
+            return self.mk_sum(w, out, ka.wrapping_mul(kb));
+        }
+        self.monomial(a, b)
+    }
+
+    fn factors(&self, t: T, out: &mut Vec<T>) {
+        match *self.node(t) {
+            Node::Mul(x, y) => {
+                self.factors(x, out);
+                self.factors(y, out);
+            }
+            _ => out.push(t),
+        }
+    }
+
+    /// Product of two non-sum terms as a canonical (sorted, left-nested) chain of factors.
+    fn monomial(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
+        let mut fs = Vec::new();
+        self.factors(a, &mut fs);
+        self.factors(b, &mut fs);
+        fs.sort_unstable();
+        let mut acc = fs[0];
+        for &f in &fs[1..] {
+            acc = self.intern(Node::Mul(acc, f), w);
+        }
+        acc
     }
 
     pub fn udiv(&mut self, a: T, b: T) -> T {
