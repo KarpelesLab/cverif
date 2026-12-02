@@ -63,6 +63,8 @@ pub struct Terms {
     in_rem_test: bool,
     /// Extracts already pushed through an if-then-else: shared branches are walked once.
     ite_extracts: HashMap<(T, u8, u8), T>,
+    /// Inputs known to be multiples of `2^n` (the entry stack pointer under the AAPCS).
+    aligned_syms: HashMap<u32, u8>,
 }
 
 pub fn mask(w: u8) -> u64 {
@@ -92,6 +94,7 @@ impl Terms {
             rem_facts: HashMap::new(),
             in_rem_test: false,
             ite_extracts: HashMap::new(),
+            aligned_syms: HashMap::new(),
         }
     }
 
@@ -153,6 +156,14 @@ impl Terms {
         let id = self.syms.len() as u32;
         self.syms.push(name.to_string());
         self.intern(Node::Sym(id), w)
+    }
+
+    /// Declare that the input `t` (a symbol) is a multiple of `2^bits` on every path.  Only
+    /// for what every path assumes anyway (the precondition), since terms are rewritten with it.
+    pub fn set_aligned(&mut self, t: T, bits: u8) {
+        if let Node::Sym(id) = *self.node(t) {
+            self.aligned_syms.insert(id, bits);
+        }
     }
 
     pub fn as_const(&self, t: T) -> Option<u64> {
@@ -1107,6 +1118,19 @@ impl Terms {
             // High mask: clearing the low k bits is (x >> k) << k.
             let inv = !c & mask(w);
             if inv & inv.wrapping_add(1) == 0 {
+                // Rounding down a known multiple plus a constant: `(x + k) & ~m` is
+                // `x + (k & ~m)` when the low bits of `x` are zero.
+                if self.known_zero(a, 0) & inv == inv {
+                    return a;
+                }
+                if let Node::Sum(_, k0) = *self.node(a)
+                    && k0 & inv != 0
+                {
+                    let rest = self.add_const(a, (k0 & inv).wrapping_neg());
+                    if self.known_zero(rest, 0) & inv == inv {
+                        return rest;
+                    }
+                }
                 let k = inv.count_ones() as u8;
                 let hi = self.extract(a, k, w - k);
                 let z = self.zext(hi, w);
@@ -1144,6 +1168,10 @@ impl Terms {
             if c == mask(w) {
                 return b;
             }
+            // Setting bits known to be clear is adding them.
+            if self.known_zero(a, 0) & c == c {
+                return self.add(a, b);
+            }
             return self.intern(Node::Or(a, b), w);
         }
         if self.is_complement(a, b) {
@@ -1165,6 +1193,7 @@ impl Terms {
         }
         let z = match *self.node(t) {
             Node::Const(v) => !v,
+            Node::Sym(id) => self.aligned_syms.get(&id).map_or(0, |&b| mask(b)),
             Node::ZExt(x) => self.known_zero(x, depth + 1) | !mask(self.width(x)),
             Node::SExt(x) => self.known_zero(x, depth + 1) & mask(self.width(x) - 1),
             Node::And(x, y) => self.known_zero(x, depth + 1) | self.known_zero(y, depth + 1),
@@ -1176,13 +1205,14 @@ impl Terms {
                 (self.known_zero(h, depth + 1) << wl) | (self.known_zero(l, depth + 1) & mask(wl))
             }
             Node::Sum(ref ts, k) => {
-                // Low bits: every summand is a multiple of 2^tz.
-                let mut tz = if k == 0 { 64 } else { k.trailing_zeros() };
+                // Low bits: every non-constant summand is a multiple of 2^tz, so the low tz
+                // bits are those of the constant (no carry reaches them).
+                let mut tz = 64;
                 for &(x, c) in ts.iter() {
                     let low = (!self.known_zero(x, depth + 1) & mask(w)).trailing_zeros();
                     tz = tz.min(c.trailing_zeros() + low);
                 }
-                mask(tz.min(64) as u8)
+                mask(tz.min(64) as u8) & !k
             }
             _ => 0,
         };

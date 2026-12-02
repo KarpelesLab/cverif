@@ -2427,6 +2427,7 @@ fn verify_attempt(
     let ceil = ctx.tm.konst(32, (FRAME_SPAN as u64).wrapping_neg() & 0xffff_ffff);
     pre.push(ctx.tm.ule(floor, regs[13]));
     pre.push(ctx.tm.ule(regs[13], ceil));
+    ctx.tm.set_aligned(regs[13], 3);
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
