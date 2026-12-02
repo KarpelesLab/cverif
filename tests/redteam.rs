@@ -1095,6 +1095,135 @@ fn unpredictable_encodings_are_not_given_a_meaning() {
     }
 }
 
+// ----- undefined-behaviour assumptions ----------------------------------------------------------------
+
+/// (name, source, faithful body of `f`, body of `f` that is only right if the verifier assumes
+/// something the source does not guarantee)
+const ASSUMED: &[(&str, &str, &str, &str)] = &[
+    (
+        // Two pointers to the same type may designate the same object.
+        "same-type",
+        "int f(int *a, int *b) { *a = 1; *b = 2; return *a; }",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n str r3, [r1]\n ldr r0, [r0]\n bx lr",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n str r3, [r1]\n movs r0, #1\n bx lr",
+    ),
+    (
+        // The signed and unsigned variants of a type may alias.
+        "signedness",
+        "int f(int *a, unsigned *b) { *a = 1; *b = 2; return *a; }",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n str r3, [r1]\n ldr r0, [r0]\n bx lr",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n str r3, [r1]\n movs r0, #1\n bx lr",
+    ),
+    (
+        // A character pointer may alias anything.
+        "char",
+        "int f(int *a, unsigned char *b) { *a = 1; *b = 2; return *a; }",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n strb r3, [r1]\n ldr r0, [r0]\n bx lr",
+        "movs r3, #1\n str r3, [r0]\n movs r3, #2\n strb r3, [r1]\n movs r0, #1\n bx lr",
+    ),
+    (
+        // A structure and a pointer to the type of one of its members.
+        "member",
+        "struct s { int x, y; }; int f(struct s *p, int *q) { p->y = 1; *q = 2; return p->y; }",
+        "movs r3, #1\n str r3, [r0, #4]\n movs r3, #2\n str r3, [r1]\n ldr r0, [r0, #4]\n bx lr",
+        "movs r3, #1\n str r3, [r0, #4]\n movs r3, #2\n str r3, [r1]\n movs r0, #1\n bx lr",
+    ),
+    (
+        // Two different structure types with a member of the same type, reached through
+        // pointers to that member.
+        "two-arrays",
+        "int f(int *a, unsigned i, unsigned j) { a[i & 3] = 1; a[j & 3] = 2; return a[i & 3]; }",
+        "and r1, r1, #3\n and r2, r2, #3\n movs r3, #1\n str r3, [r0, r1, lsl #2]\n movs r3, #2\n str r3, [r0, r2, lsl #2]\n ldr r0, [r0, r1, lsl #2]\n bx lr",
+        "and r1, r1, #3\n and r2, r2, #3\n movs r3, #1\n str r3, [r0, r1, lsl #2]\n movs r3, #2\n str r3, [r0, r2, lsl #2]\n movs r0, #1\n bx lr",
+    ),
+    (
+        // A null pointer is only excluded where the source dereferences it.
+        "null",
+        "int f(int *p) { if (!p) return -1; return *p; }",
+        "cbz r0, 1f\n ldr r0, [r0]\n bx lr\n1: mov r0, #-1\n bx lr",
+        "ldr r0, [r0]\n bx lr",
+    ),
+    (
+        // A static whose address is handed out can change behind the function's back.
+        "static-escapes",
+        "extern void ext(int *); static int cfg = 3; void g(void) { ext(&cfg); } int f(void) { return cfg; }",
+        "ldr r3, =cfg\n ldr r0, [r3]\n bx lr\n .ltorg",
+        "movs r0, #3\n bx lr",
+    ),
+    (
+        // A global may be changed by an external call.
+        "global-across-call",
+        "extern void ext(void); int v; int f(void) { v = 1; ext(); return v; }",
+        "push {r4, lr}\n ldr r4, =v\n movs r3, #1\n str r3, [r4]\n bl ext\n ldr r0, [r4]\n pop {r4, pc}\n .ltorg",
+        "push {r4, lr}\n ldr r4, =v\n movs r3, #1\n str r3, [r4]\n bl ext\n movs r0, #1\n pop {r4, pc}\n .ltorg",
+    ),
+    (
+        // A pointer argument may point to a global the function also names.
+        "argument-vs-global",
+        "int v; int f(int *p) { v = 1; *p = 2; return v; }",
+        "ldr r3, =v\n movs r2, #1\n str r2, [r3]\n movs r2, #2\n str r2, [r0]\n ldr r0, [r3]\n bx lr\n .ltorg",
+        "ldr r3, =v\n movs r2, #1\n str r2, [r3]\n movs r2, #2\n str r2, [r0]\n movs r0, #1\n bx lr\n .ltorg",
+    ),
+    (
+        // memcpy-style byte access through a differently typed pointer is defined.
+        "bytes-of-float",
+        "unsigned f(float *a, unsigned char *b) { *a = 1.0f; b[3] = 0; return *(unsigned char *)a + ((unsigned char *)a)[3]; }",
+        "mov r3, #0x3f800000\n str r3, [r0]\n movs r3, #0\n strb r3, [r1, #3]\n ldrb r2, [r0]\n ldrb r0, [r0, #3]\n add r0, r2\n bx lr",
+        "mov r3, #0x3f800000\n str r3, [r0]\n movs r3, #0\n strb r3, [r1, #3]\n movs r0, #0x3f\n bx lr",
+    ),
+];
+
+fn assumed(tag: &str, source: &str, body: &str) -> Report {
+    let src = tmp(&format!("assumed-{tag}.c"));
+    std::fs::write(&src, source).unwrap();
+    let mut text = format!(
+        ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.balign 4\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n"
+    );
+    if source.contains("void g(void)") {
+        text.push_str(
+            ".balign 4\n.global g\n.type g, %function\n.thumb_func\ng:\n ldr r0, =cfg\n b ext\n .ltorg\n.size g, .-g\n",
+        );
+        text.push_str(".data\n.balign 4\n.type cfg, %object\ncfg: .word 3\n.size cfg, 4\n");
+    }
+    if source.contains("int v;") {
+        text.push_str(".bss\n.balign 4\n.global v\n.type v, %object\nv: .space 4\n.size v, 4\n");
+    }
+    let image = Image::from_elf(&assemble(&format!("assumed-{tag}"), &text)).expect("load ELF");
+    check_image(image, src)
+}
+
+/// The assumptions the verifier makes about the source (no undefined behaviour: strict
+/// aliasing, non-null, frozen statics, ...) must stop where the language still defines the
+/// behaviour.  Each binary here is right only under an assumption that goes too far.
+#[test]
+fn assumptions_do_not_outrun_the_language() {
+    if !have(GCC) {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (tag, source, good, wrong) in ASSUMED {
+        let r = assumed(&format!("{tag}-good"), source, good);
+        if !proved(&r, "f") {
+            bad.push(format!("{tag}: the faithful binary is not proved\n{}", describe(&r)));
+        }
+        let r = assumed(&format!("{tag}-wrong"), source, wrong);
+        eprintln!(
+            "{tag}: {}",
+            r.funcs.iter().find(|f| f.name == "f").map_or("-".into(), |f| format!(
+                "{} {}",
+                f.status.label(),
+                f.status.detail()
+            ))
+        );
+        if proved(&r, "f") {
+            bad.push(format!(
+                "{tag}: a binary that is wrong when the pointers alias is PROVED"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 // ----- coverage and score arithmetic ---------------------------------------------------------------
 
 #[test]
@@ -1333,6 +1462,17 @@ fn mutation_campaign() {
         "mutants_c.c",
         "mutants_x.c",
         "mutants_f.c",
+        "rw_cipher.c",
+        "rw_crc.c",
+        "rw_driver.c",
+        "rw_fixed.c",
+        "rw_fmt.c",
+        "rw_fsm.c",
+        "rw_gnu.c",
+        "rw_list.c",
+        "rw_proto.c",
+        "rw_ringbuf.c",
+        "rw_time.c",
     ];
     let toolchains = [
         (GCC_M3, "gcc-m3-O2"),
