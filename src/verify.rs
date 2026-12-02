@@ -876,10 +876,12 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
             // Excluded on this path (typically by the source's own division).
             return None;
         }
-        let n = *count;
+        // The same routine called with the same arguments returns the same thing, whatever it
+        // is: the unknown is named after the argument terms, not after the call.
+        let key = format!("{}.{}.{}.{}", r[0], r[1], r[2], r[3]);
         Some((
             z,
-            std::array::from_fn(|i| ctx.named_sym(&format!("undefined.{name}.{n}.r{i}"), 32)),
+            std::array::from_fn(|i| ctx.named_sym(&format!("undefined.{name}.{key}.r{i}"), 32)),
         ))
     });
     let tm = &mut ctx.tm;
