@@ -138,7 +138,6 @@ fn successors(t: &Term) -> Vec<usize> {
 }
 
 struct CLoop {
-    head: usize,
     /// Candidate cut blocks: the blocks entered from the head inside the loop, then the head.
     cands: Vec<usize>,
 }
@@ -199,7 +198,7 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
                 }
             }
             cands.push(head);
-            CLoop { head, cands }
+            CLoop { cands }
         })
         .collect()
 }
@@ -533,8 +532,11 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     for (i, l) in f.locals.iter().enumerate() {
         let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, l.name));
         let size = p.size_of(l.ty).unwrap_or(0);
-        if size == 0 || size > 256 {
+        if size == 0 {
             continue;
+        }
+        if size > 256 {
+            return None; // too large to track byte by byte
         }
         c_cover.add(&mut c_locs, base, 0, size);
         c_full.insert(base);

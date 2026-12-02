@@ -330,6 +330,25 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
          char *strcat(char *, const char *); void *memchr(const void *, int, size_t);\n",
     ),
     (
+        "math.h",
+        "float fabsf(float); double fabs(double); float sqrtf(float); double sqrt(double); float floorf(float); double floor(double);\n\
+         float ceilf(float); double ceil(double); float fmodf(float, float); double fmod(double, double); float roundf(float);\n\
+         double round(double); float powf(float, float); double pow(double, double); float expf(float); double exp(double);\n\
+         float logf(float); double log(double); float sinf(float); double sin(double); float cosf(float); double cos(double);\n\
+         float tanf(float); double tan(double); float atan2f(float, float); double atan2(double, double);\n\
+         float fminf(float, float); double fmin(double, double); float fmaxf(float, float); double fmax(double, double);\n\
+         #define M_PI 3.14159265358979323846\n",
+    ),
+    (
+        "float.h",
+        "#define FLT_RADIX 2\n#define FLT_MANT_DIG 24\n#define DBL_MANT_DIG 53\n#define LDBL_MANT_DIG 53\n#define FLT_DIG 6\n#define DBL_DIG 15\n\
+         #define FLT_EPSILON 1.1920928955078125e-7F\n#define DBL_EPSILON 2.220446049250313080847263336181640625e-16\n\
+         #define FLT_MAX 3.40282346638528859811704183484516925e+38F\n#define DBL_MAX 1.79769313486231570814527423731704357e+308\n\
+         #define FLT_MIN 1.17549435082228750796873653722224568e-38F\n#define DBL_MIN 2.22507385850720138309023271733240406e-308\n\
+         #define FLT_MAX_EXP 128\n#define DBL_MAX_EXP 1024\n#define FLT_MIN_EXP (-125)\n#define DBL_MIN_EXP (-1021)\n\
+         #define LDBL_EPSILON DBL_EPSILON\n#define LDBL_MAX DBL_MAX\n#define LDBL_MIN DBL_MIN\n",
+    ),
+    (
         "stdlib.h",
         "#include <stddef.h>\nvoid *malloc(size_t); void *calloc(size_t, size_t); void *realloc(void *, size_t); void free(void *);\n\
          void abort(void); void exit(int); int abs(int); long labs(long); int atoi(const char *);\n",

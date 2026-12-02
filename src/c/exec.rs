@@ -678,7 +678,14 @@ impl<'a> CExec<'a> {
         let w = p.bits(e.ty);
         match &e.kind {
             EK::Const(v) => Ok(ctx.tm.konst(w, *v)),
-            EK::FConst(_) => self.unsupported("floating point", e),
+            EK::FConst(f) => Ok(ctx.tm.konst(
+                w,
+                if w == 32 {
+                    (*f as f32).to_bits() as u64
+                } else {
+                    f.to_bits()
+                },
+            )),
             EK::Str(_)
             | EK::Local(_)
             | EK::Global(_)
@@ -704,7 +711,6 @@ impl<'a> CExec<'a> {
                 }
                 match p.ty(e.ty) {
                     Type::Record(_) => Ok(addr),
-                    Type::Float { .. } => self.unsupported("floating point", e),
                     _ => self.load(ctx, addr, e.ty, bounds),
                 }
             }
@@ -713,11 +719,11 @@ impl<'a> CExec<'a> {
                 if e.ty == VOID {
                     return Ok(v);
                 }
-                if p.is_float(e.ty) || p.is_float(x.ty) {
-                    return self.unsupported("floating point", e);
-                }
                 if !p.is_scalar(e.ty) || !p.is_scalar(x.ty) {
                     return self.unsupported("cast of a non-scalar value", e);
+                }
+                if p.is_float(e.ty) || p.is_float(x.ty) {
+                    return self.float_cast(ctx, e, x, v);
                 }
                 if e.ty == BOOL {
                     let nz = ctx.tm.nonzero(v);
@@ -728,7 +734,7 @@ impl<'a> CExec<'a> {
             EK::Neg(x) => {
                 let v = self.eval(ctx, x)?;
                 if p.is_float(e.ty) {
-                    return self.unsupported("floating point", e);
+                    return Ok(crate::fp::fneg(&mut ctx.tm, v));
                 }
                 if p.is_signed(e.ty) {
                     let min = ctx.tm.konst(w, 1u64 << (w - 1));
@@ -742,20 +748,20 @@ impl<'a> CExec<'a> {
                 Ok(ctx.tm.not(v))
             }
             EK::LogNot(x) => {
-                if p.is_float(x.ty) {
-                    return self.unsupported("floating point", e);
-                }
                 let v = self.eval(ctx, x)?;
-                let nz = ctx.tm.nonzero(v);
+                let nz = self.truth(ctx, v, x.ty);
                 let z = ctx.tm.not(nz);
                 Ok(self.bool_to_int(ctx, z))
             }
             EK::Bin(op, a, b) => {
-                if p.is_float(a.ty) || p.is_float(b.ty) {
-                    return self.unsupported("floating point", e);
-                }
                 let va = self.eval(ctx, a)?;
                 let vb = self.eval(ctx, b)?;
+                if p.is_float(a.ty) || p.is_float(b.ty) {
+                    if a.ty != b.ty && p.bits(a.ty) != p.bits(b.ty) {
+                        return self.unsupported("floating-point operands of different types", e);
+                    }
+                    return self.float_binop(ctx, e, *op, va, vb);
+                }
                 self.binop(ctx, *op, va, vb, p.is_signed(a.ty))
             }
             EK::PtrAdd(..) => Ok(self.pointer(ctx, e)?.0),
@@ -785,24 +791,18 @@ impl<'a> CExec<'a> {
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
-                if p.is_float(a.ty) || p.is_float(b.ty) {
-                    return self.unsupported("floating point", e);
-                }
                 let va = self.eval(ctx, a)?;
-                let nz = ctx.tm.nonzero(va);
+                let nz = self.truth(ctx, va, a.ty);
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
                 }
                 let vb = self.eval(ctx, b)?;
-                let nz = ctx.tm.nonzero(vb);
+                let nz = self.truth(ctx, vb, b.ty);
                 Ok(self.bool_to_int(ctx, nz))
             }
             EK::Cond(c, a, b) => {
-                if p.is_float(c.ty) {
-                    return self.unsupported("floating point", e);
-                }
                 let vc = self.eval(ctx, c)?;
-                let nz = ctx.tm.nonzero(vc);
+                let nz = self.truth(ctx, vc, c.ty);
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
                 } else {
@@ -872,6 +872,80 @@ impl<'a> CExec<'a> {
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
             EK::Call(callee, args) => self.call(ctx, e, callee, args),
         }
+    }
+
+    /// The condition `v != 0` for a scalar of type `ty`.
+    fn truth(&mut self, ctx: &mut Ctx, v: T, ty: TypeId) -> T {
+        if self.prog().is_float(ty) {
+            crate::fp::nonzero(&mut ctx.tm, v)
+        } else {
+            ctx.tm.nonzero(v)
+        }
+    }
+
+    /// A conversion to or from a floating-point type; `v` is the value of `x`.
+    fn float_cast(&mut self, ctx: &mut Ctx, e: &Expr, x: &Expr, v: T) -> R<T> {
+        use crate::fp;
+        let p = self.prog();
+        let w = p.bits(e.ty);
+        match (p.is_float(x.ty), p.is_float(e.ty)) {
+            (true, true) => Ok(fp::convert(&mut ctx.tm, v, w)),
+            (false, true) => {
+                if !(p.is_integer(x.ty) || x.ty == BOOL) {
+                    return self.unsupported("conversion of a pointer to floating point", e);
+                }
+                // The integer promotions first; long long converts directly.
+                let signed = p.is_signed(x.ty);
+                let wide = ctx.tm.resize(v, p.bits(x.ty).max(32), signed);
+                Ok(fp::from_int(&mut ctx.tm, wide, signed, w))
+            }
+            (true, false) => {
+                if e.ty == BOOL {
+                    let nz = fp::nonzero(&mut ctx.tm, v);
+                    return Ok(ctx.tm.zext(nz, 8));
+                }
+                if !p.is_integer(e.ty) {
+                    return self.unsupported("conversion of a floating-point value to a pointer", e);
+                }
+                // Undefined unless the truncated value fits the destination type.  Types narrower
+                // than int are converted through int, which then holds the value.
+                let signed = p.is_signed(e.ty);
+                let iw = w.max(32);
+                let conv_signed = signed || w < 32;
+                let ok = fp::to_int_defined(&mut ctx.tm, v, signed, w);
+                ctx.assume(ok)?;
+                let r = fp::to_int(&mut ctx.tm, v, conv_signed, iw);
+                let t = ctx.tm.trunc(r, w);
+                if w < iw {
+                    // The value fits the narrow type, so the int holds exactly that value.
+                    let back = ctx.tm.resize(t, iw, signed);
+                    let fits = ctx.tm.eq(back, r);
+                    ctx.assume(fits)?;
+                }
+                Ok(t)
+            }
+            (false, false) => unreachable!(),
+        }
+    }
+
+    fn float_binop(&mut self, ctx: &mut Ctx, e: &Expr, op: BinOp, a: T, b: T) -> R<T> {
+        use crate::fp;
+        let tm = &mut ctx.tm;
+        let c = match op {
+            BinOp::Add => return Ok(fp::fadd(tm, a, b)),
+            BinOp::Sub => return Ok(fp::fsub(tm, a, b)),
+            BinOp::Mul => return Ok(fp::fmul(tm, a, b)),
+            BinOp::Div => return Ok(fp::fdiv(tm, a, b)),
+            BinOp::Eq => fp::eq(tm, a, b),
+            BinOp::Ne => {
+                let c = fp::eq(tm, a, b);
+                tm.not(c)
+            }
+            BinOp::Lt => fp::lt(tm, a, b),
+            BinOp::Le => fp::le(tm, a, b),
+            _ => return self.unsupported("operator on floating-point operands", e),
+        };
+        Ok(self.bool_to_int(ctx, c))
     }
 
     fn binop(&mut self, ctx: &mut Ctx, op: BinOp, a: T, b: T, signed: bool) -> R<T> {
@@ -981,7 +1055,7 @@ impl<'a> CExec<'a> {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                if p.is_float(a.ty) || !(p.is_scalar(a.ty) || matches!(p.ty(a.ty), Type::Record(_))) {
+                if !(p.is_scalar(a.ty) || matches!(p.ty(a.ty), Type::Record(_))) {
                     return self.unsupported("non-integer argument", a);
                 }
                 vals.push(self.eval(ctx, a)?);
@@ -1054,6 +1128,11 @@ impl<'a> CExec<'a> {
                 ctx.assume(nz)?;
                 return Ok(ctx.tm.clz(v));
             }
+            "__builtin_fabsf" | "__builtin_fabs" | "__builtin_fabsl" | "fabsf" | "fabs" | "fabsl"
+                if vals.len() == 1 && p.is_float(ret_ty) && ctx.tm.width(vals[0].0) == p.bits(ret_ty) =>
+            {
+                return Ok(crate::fp::fabs(&mut ctx.tm, vals[0].0));
+            }
             "__builtin_abs" | "abs" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(32, 1 << 31);
@@ -1115,7 +1194,7 @@ impl<'a> CExec<'a> {
                 }
                 continue;
             }
-            if !p.is_scalar(a.ty) || p.is_float(a.ty) {
+            if !p.is_scalar(a.ty) {
                 return self.unsupported("non-integer argument", a);
             }
             vals.push((self.eval(ctx, a)?, p.is_signed(a.ty)));
@@ -1136,7 +1215,7 @@ impl<'a> CExec<'a> {
                 _ => self.unsupported("external function returning a structure larger than 4 bytes", e),
             };
         }
-        if !p.is_scalar(ret_ty) || p.is_float(ret_ty) {
+        if !p.is_scalar(ret_ty) {
             return self.unsupported("call returning a non-integer value", e);
         }
         Ok(Some((p.bits(ret_ty), p.is_signed(ret_ty))))
@@ -1339,7 +1418,7 @@ impl<'a> CExec<'a> {
                 self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
                 continue;
             }
-            if !p.is_scalar(ty) || p.is_float(ty) {
+            if !p.is_scalar(ty) {
                 return Err(Stop::Unsupported(format!(
                     "parameter {} of {} is not an integer or pointer",
                     i + 1,
@@ -1399,7 +1478,7 @@ impl<'a> CExec<'a> {
                     self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
                     continue;
                 }
-                if !p.is_scalar(ty) || p.is_float(ty) {
+                if !p.is_scalar(ty) {
                     return Err(Stop::Unsupported(format!(
                         "parameter {} of {} is not an integer or pointer",
                         i + 1,
@@ -1479,11 +1558,8 @@ impl<'a> CExec<'a> {
             match &blk.term {
                 Term::Jump(t) => b = *t,
                 Term::Br(c, t, f) => {
-                    if p.is_float(c.ty) {
-                        return self.unsupported("floating point", c);
-                    }
                     let v = self.eval(ctx, c)?;
-                    let nz = ctx.tm.nonzero(v);
+                    let nz = self.truth(ctx, v, c.ty);
                     let taken = ctx.branch(nz)?;
                     if self.frames.len() == 1 {
                         self.last_br = Some((b, taken));
@@ -1520,7 +1596,7 @@ impl<'a> CExec<'a> {
                     return Ok(BodyEnd::Ret(Some(t)));
                 }
                 Term::Ret(Some(e)) => {
-                    if !p.is_scalar(ret_ty) || p.is_float(ret_ty) {
+                    if !p.is_scalar(ret_ty) {
                         return self.unsupported("returning a non-integer value", e);
                     }
                     return Ok(BodyEnd::Ret(Some(self.eval(ctx, e)?)));
