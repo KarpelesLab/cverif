@@ -35,6 +35,8 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// A hosted program: the compiler may rely on what the C library promises.
+    pub hosted: bool,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -518,6 +520,7 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
@@ -742,6 +745,51 @@ fn may_hold(p: &Program, decl: TypeId, class: (u8, u8)) -> bool {
         Type::Void | Type::Func(_) => true,
         _ => alias_class(p, decl).is_none_or(|c| c == class),
     }
+}
+
+/// The least number of characters `printf` produces for a format: the literal characters
+/// plus what each conversion cannot go below.  Anything not understood counts as nothing.
+fn printf_min_len(fmt: &[u8]) -> u32 {
+    let fmt = &fmt[..fmt.iter().position(|&c| c == 0).unwrap_or(fmt.len())];
+    let (mut n, mut i) = (0u32, 0);
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            n += 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < fmt.len() && b"-+ #0".contains(&fmt[i]) {
+            i += 1;
+        }
+        let mut width = 0u32;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            width = width.saturating_mul(10).saturating_add((fmt[i] - b'0') as u32);
+            i += 1;
+        }
+        let mut plain = true;
+        if i < fmt.len() && fmt[i] == b'*' {
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            plain = false;
+            i += 1;
+            while i < fmt.len() && (fmt[i].is_ascii_digit() || fmt[i] == b'*') {
+                i += 1;
+            }
+        }
+        while i < fmt.len() && b"hljztL".contains(&fmt[i]) {
+            i += 1;
+        }
+        let least = match fmt.get(i) {
+            Some(b'%') => 1,
+            Some(b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'c') if plain => 1,
+            _ => 0,
+        };
+        n += least.max(width.min(4095));
+        i += 1;
+    }
+    n.min(i32::MAX as u32)
 }
 
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
@@ -2328,9 +2376,25 @@ impl<'a> CExec<'a> {
             return Ok(t);
         }
         let ret = self.event_ret(e, ret_ty)?.filter(|_| !noreturn);
+        // What the C library promises about the result, which a compiler of a hosted
+        // program relies on whoever provides the function: the formatted length.
+        let at_least = match (&*f.name, self.env.hosted) {
+            ("sprintf", true) => vals.get(1),
+            ("snprintf", true) => vals.get(2),
+            _ => None,
+        }
+        .and_then(|fmt| self.literal(ctx, fmt.0))
+        .map(printf_min_len);
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
             return Err(Stop::Halt);
+        }
+        if let (Some(n), Some(r)) = (at_least, r)
+            && ctx.tm.width(r) == 32
+        {
+            let lo = ctx.tm.konst(32, n as u64);
+            let ok = ctx.tm.sle(lo, r);
+            ctx.assume(ok)?;
         }
         self.event_result(ctx, ret_ty, r)
     }

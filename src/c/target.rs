@@ -307,15 +307,20 @@ impl Target {
                 "-O0" => t.optimize = Some(false),
                 "-Os" | "-Oz" => (t.optimize, t.optimize_size) = (Some(true), true),
                 "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => (t.optimize, t.optimize_size) = (Some(true), false),
-                "-ffreestanding" => t.hosted = Some(false),
                 _ => {}
             }
             if let Some(std) = f.strip_prefix("-std=") {
                 t.stdc_version = stdc_version(std.trim_start_matches("gnu").trim_start_matches('c'));
             }
         }
-        if !flags.is_empty() && t.hosted.is_none() {
-            t.hosted = Some(true);
+        // Freestanding only if every unit that records its flags was built that way: one
+        // producer string is not known to be the one of the unit being read.
+        let mut recorded = (image.producer.iter().chain(&image.meta.producers)).filter(|p| p.contains(" -"));
+        if !flags.is_empty() {
+            t.hosted = Some(!recorded.all(|p| {
+                p.split_whitespace()
+                    .any(|f| f == "-ffreestanding" || f == "-fno-builtin")
+            }));
         }
         // GCC names the language in the producer string even without -std: "GNU C99 ...".
         if t.stdc_version.is_none() {

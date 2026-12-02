@@ -1258,6 +1258,12 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     if job.opaque_names.get(ev.name.as_str()).is_none() {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
+                    if name.starts_with("__") && name.ends_with("_chk") {
+                        return Err(Stop::Unsupported(format!(
+                            "fortified library call {name} where the source calls {}",
+                            ev.name
+                        )));
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source calls {}", ev.name),
                         None,

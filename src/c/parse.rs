@@ -128,18 +128,29 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_trap", VOID, &[]),
 ];
 
-/// The plain function behind `__builtin___NAME_chk`, for those whose extra argument (the
-/// size of the destination object) comes last.
-fn fortified(name: &str) -> Option<&'static str> {
+/// The plain function behind `__builtin___NAME_chk` and the positions of the arguments the
+/// fortified variant adds (a flag and the size of the destination object).
+fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
     let plain = name.strip_prefix("__builtin___")?.strip_suffix("_chk")?;
-    [
-        "memcpy", "memmove", "mempcpy", "memset", "strcpy", "stpcpy", "strcat", "strncpy", "stpncpy", "strncat",
-    ]
-    .into_iter()
-    .find(|p| *p == plain)
+    const LAST: [(&str, usize); 10] = [
+        ("memcpy", 3),
+        ("memmove", 3),
+        ("mempcpy", 3),
+        ("memset", 3),
+        ("strcpy", 2),
+        ("stpcpy", 2),
+        ("strcat", 2),
+        ("strncpy", 3),
+        ("stpncpy", 3),
+        ("strncat", 3),
+    ];
+    const PRINTF: [(&str, usize); 4] = [("sprintf", 1), ("vsprintf", 1), ("snprintf", 2), ("vsnprintf", 2)];
+    if let Some(&(p, at)) = LAST.iter().find(|p| p.0 == plain) {
+        return Some((p, at..at + 1));
+    }
+    PRINTF.iter().find(|p| p.0 == plain).map(|&(p, at)| (p, at..at + 2))
 }
 
-/// Symbols with external linkage, shared between translation units.
 #[derive(Default)]
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
@@ -2696,27 +2707,30 @@ impl<'a> Parser<'a> {
                     // run where the plain one would overflow the object, which is undefined
                     // in the first place: it is the plain call.
                     n if self.is("(") && fortified(n).is_some() => {
-                        let plain = fortified(n).unwrap_or(n);
-                        let (mut depth, mut i, mut comma) = (0usize, self.pos, None);
+                        let Some((plain, drop)) = fortified(n) else { unreachable!() };
+                        // Token positions of the commas between the arguments, then of the `)`.
+                        let (mut depth, mut i, mut ends) = (0usize, self.pos, Vec::new());
                         loop {
                             match &self.toks[i].tok {
                                 Tok::Punct("(" | "[" | "{") => depth += 1,
                                 Tok::Punct(")" | "]" | "}") => {
                                     depth -= 1;
                                     if depth == 0 {
+                                        ends.push(i);
                                         break;
                                     }
                                 }
-                                Tok::Punct(",") if depth == 1 => comma = Some(i),
+                                Tok::Punct(",") if depth == 1 => ends.push(i),
                                 Tok::Eof => return err(loc, "unterminated call"),
                                 _ => {}
                             }
                             i += 1;
                         }
-                        let Some(comma) = comma else {
-                            return err(loc, format!("{n}: size argument expected"));
-                        };
-                        self.toks.drain(comma..i);
+                        if drop.start == 0 || ends.len() < drop.end {
+                            return err(loc, format!("{n}: too few arguments"));
+                        }
+                        // From the comma before the first dropped argument up to the end of the last.
+                        self.toks.drain(ends[drop.start - 1]..ends[drop.end - 1]);
                         self.pos -= 1;
                         self.toks[self.pos].tok = Tok::Ident(plain.into());
                         return self.primary();

@@ -634,10 +634,25 @@ impl Preprocessor {
             input.pop_front();
             let mut args: Vec<Vec<Token>> = vec![Vec::new()];
             let mut depth = 0;
+            // Conditional directives between the arguments of a call spanning several lines
+            // (as GCC and clang accept them): only the active lines are arguments.
+            let mut conds: Vec<Cond> = Vec::new();
+            let mut sink = Vec::new();
             loop {
                 let Some(a) = input.pop_front() else {
                     return err(t.loc, format!("unterminated call to macro {name}"));
                 };
+                if a.bol && a.is_punct("#") && a.hide.is_none() {
+                    let mut line = Vec::new();
+                    while input.front().is_some_and(|n| !n.bol) {
+                        line.push(input.pop_front().unwrap());
+                    }
+                    self.directive(a.loc, line, &mut conds, input, &mut sink, None)?;
+                    continue;
+                }
+                if conds.last().is_some_and(|c| !c.active) {
+                    continue;
+                }
                 if a.is_punct("(") {
                     depth += 1;
                 } else if a.is_punct(")") {
