@@ -214,6 +214,9 @@ impl Terms {
         if out.len() == 1 && out[0].1 == 1 && k == 0 {
             return out[0].0;
         }
+        if let Some(r) = self.sum_zext_rules(w, &out, k) {
+            return r;
+        }
         if out.len() >= 2 {
             // hi(c * ext(x)) + j*x  ==  hi((c + j * 2^lo) * ext(x))
             for i in 0..out.len() {
@@ -274,8 +277,14 @@ impl Terms {
                     continue;
                 }
                 let j = c.trailing_zeros() as u8;
-                let Node::Extract(p, off) = *self.node(out[i].0) else {
-                    continue;
+                // The high part at full width, or zero-extended from the w - j bits that count.
+                let (p, off) = match *self.node(out[i].0) {
+                    Node::Extract(p, off) => (p, off),
+                    Node::ZExt(e) if self.width(e) == w - j => match *self.node(e) {
+                        Node::Extract(p, off) => (p, off),
+                        _ => continue,
+                    },
+                    _ => continue,
                 };
                 if off < j {
                     continue;
@@ -285,6 +294,9 @@ impl Terms {
                 let Some(n) = out.iter().position(|t| t.0 == lowpart && t.1 == 1) else {
                     continue;
                 };
+                if (off - j) as u32 + w as u32 > self.width(p) as u32 {
+                    continue;
+                }
                 let merged = self.extract(p, off - j, w);
                 let mut rest: Vec<(T, u64)> = out
                     .iter()
@@ -296,6 +308,21 @@ impl Terms {
                 return self.mk_sum(w, rest, k);
             }
         }
+        // 2^j * t + zext(u), u of j bits  ==  t[w-j-1:0] :: u
+        if out.len() == 2 && k == 0 {
+            for (a, b) in [(0, 1), (1, 0)] {
+                let (c, u) = (out[a].1, out[b]);
+                if u.1 != 1 || !c.is_power_of_two() {
+                    continue;
+                }
+                let Node::ZExt(l) = *self.node(u.0) else { continue };
+                if self.width(l) as u32 != c.trailing_zeros() {
+                    continue;
+                }
+                let h = self.extract(out[a].0, 0, w - self.width(l));
+                return self.concat(h, l);
+            }
+        }
         let t = self.intern(Node::Sum(out.clone().into_boxed_slice(), k), w);
         if out.len() == 2
             && k == 0
@@ -304,6 +331,99 @@ impl Terms {
             return r;
         }
         t
+    }
+
+    /// Two rules that keep double-word arithmetic done in halves linear.  `n` is the width
+    /// of the extended operand, `w` that of the sum.
+    ///
+    /// Borrow:  zext(a - b) == zext(a) - zext(b) + 2^n * [a <u b], so
+    ///     c * zext(a - b) - c * 2^n * zext(a <u b)  ==  c * zext(a) - c * zext(b)
+    ///
+    /// High coefficients:  zext(sum(ci * ti)) == sum(ci * zext(ti))  (mod 2^n), so for a
+    /// coefficient h that is a multiple of 2^(w - n)
+    ///     h * zext(sum(ci * ti) + k)  ==  h * (sum(ci * zext(ti)) + k)  (mod 2^w)
+    /// The coefficient is split as c = l + h with l its low w - n bits, which leaves the
+    /// multiplications by a reciprocal (l < 2^n, h == 0) alone.
+    fn sum_zext_rules(&mut self, w: u8, out: &[(T, u64)], k: u64) -> Option<T> {
+        let m = mask(w);
+        for (i, &(t, c2)) in out.iter().enumerate() {
+            let Node::ZExt(b) = *self.node(t) else { continue };
+            let (cmp, neg) = match *self.node(b) {
+                Node::Not(u) => (u, true),
+                _ => (b, false),
+            };
+            let Node::Ult(x, y) = *self.node(cmp) else { continue };
+            let n = self.width(x);
+            if n >= w {
+                continue;
+            }
+            // c2 * [!(x <u y)] == c2 - c2 * [x <u y]
+            let (cu, k) = if neg {
+                (c2.wrapping_neg() & m, k.wrapping_add(c2))
+            } else {
+                (c2, k)
+            };
+            let d = self.sub(x, y);
+            let zd = self.zext(d, w);
+            let Some(j) = out
+                .iter()
+                .position(|o| o.0 == zd && (o.1 << n).wrapping_neg() & m == cu)
+            else {
+                continue;
+            };
+            let c1 = out[j].1;
+            let mut ts: Vec<(T, u64)> = out
+                .iter()
+                .enumerate()
+                .filter(|(q, _)| *q != i && *q != j)
+                .map(|(_, o)| *o)
+                .collect();
+            ts.push((self.zext(x, w), c1));
+            ts.push((self.zext(y, w), c1.wrapping_neg()));
+            return Some(self.mk_sum(w, ts, k));
+        }
+        // c * (h :: l) == c * zext(l) when c is a multiple of 2^width(h).
+        for (i, &(t, c)) in out.iter().enumerate() {
+            let Node::Concat(h, l) = *self.node(t) else { continue };
+            if c.trailing_zeros() < self.width(h) as u32 {
+                continue;
+            }
+            let mut ts: Vec<(T, u64)> = out
+                .iter()
+                .enumerate()
+                .filter(|(q, _)| *q != i)
+                .map(|(_, o)| *o)
+                .collect();
+            ts.push((self.zext(l, w), c));
+            return Some(self.mk_sum(w, ts, k));
+        }
+        for (i, &(t, c)) in out.iter().enumerate() {
+            let Node::ZExt(b) = *self.node(t) else { continue };
+            let Node::Sum(ts, kb) = self.node(b).clone() else {
+                continue;
+            };
+            let n = self.width(b);
+            let low = w - n; // 1..=63
+            let l = c & mask(low);
+            let h = c.wrapping_sub(l) & m;
+            if h == 0 {
+                continue;
+            }
+            let mut ts2: Vec<(T, u64)> = out
+                .iter()
+                .enumerate()
+                .filter(|(q, _)| *q != i)
+                .map(|(_, o)| *o)
+                .collect();
+            if l != 0 {
+                ts2.push((t, l));
+            }
+            for (u, cu) in ts {
+                ts2.push((self.zext(u, w), h.wrapping_mul(cu)));
+            }
+            return Some(self.mk_sum(w, ts2, k.wrapping_add(h.wrapping_mul(kb))));
+        }
+        None
     }
 
     pub fn add(&mut self, a: T, b: T) -> T {
@@ -447,6 +567,21 @@ impl Terms {
             if c == 0 {
                 return self.konst(w, 0);
             }
+            // Exact division: x - x mod c is a multiple of the odd c, and dividing a multiple
+            // by c is multiplying by the inverse of c modulo 2^w.  Used where the remainder has
+            // a cheap form of its own (see `urem`), which is how compilers divide double words;
+            // the dividend is written in the same 32-bit words.
+            if w > 32 && c >= 3 && c & 1 == 1 && mask(32).is_multiple_of(c) && self.ubound(a, 0) > mask(32) {
+                let r = self.urem(a, b);
+                let inv = Self::inverse(c, w);
+                let (lo, hi) = (self.extract(a, 0, 32), self.extract(a, 32, w - 32));
+                let ts = vec![
+                    (r, inv.wrapping_neg()),
+                    (self.zext(hi, w), inv << 32),
+                    (self.zext(lo, w), inv),
+                ];
+                return self.mk_sum(w, ts, 0);
+            }
             // Narrow: zext(y) / c == zext(y / c).
             if let Node::ZExt(y) = *self.node(a) {
                 let n = self.width(y);
@@ -473,6 +608,13 @@ impl Terms {
             let tz = c.trailing_zeros();
             if tz > 0 {
                 let hi = self.extract(a, tz as u8, w - tz as u8);
+                let odd = c >> tz;
+                if w > 32 && odd >= 3 && mask(32).is_multiple_of(odd) && self.ubound(hi, 0) > mask(32) {
+                    // Stay at this width for the double-word form above.
+                    let hi = self.zext(hi, w);
+                    let k = self.konst(w, odd);
+                    return self.udiv(hi, k);
+                }
                 let k = self.konst(w - tz as u8, c >> tz);
                 let q = self.udiv(hi, k);
                 return self.zext(q, w);
@@ -582,6 +724,10 @@ impl Terms {
             let (x, y) = (sext64(x, w), sext64(y, w));
             let r = if y == 0 { 0 } else { x.wrapping_div(y) };
             return self.konst(w, r as u64);
+        }
+        // Non-negative operands divide the same way signed and unsigned (and x / 0 is 0 in both).
+        if self.srange(a, 0).0 >= 0 && self.srange(b, 0).0 >= 0 {
+            return self.udiv(a, b);
         }
         if let Some(c) = self.as_const(b) {
             if c == 1 {
@@ -777,6 +923,30 @@ impl Terms {
     }
 
     pub fn urem(&mut self, a: T, b: T) -> T {
+        // A double-width value modulo a divisor of 2^n - 1 (3, 5, 15, 17, 255, 257, 65535, ...):
+        // 2^n == 1 (mod d), so the remainder is that of the sum of the two halves.  With the
+        // end-around carry that sum fits in n bits:
+        //     s = lo + hi + carry(lo + hi)  ==  x  (mod 2^n - 1)
+        // This is the form compilers use, and unlike x itself it is symmetric in the halves.
+        let w = self.width(a);
+        if w > 32
+            && let Some(d) = self.as_const(b)
+            && d >= 3
+            && mask(32).is_multiple_of(d)
+            && self.ubound(a, 0) > mask(32)
+        {
+            let n = 32u8;
+            let (lo, hi) = (self.extract(a, 0, n), self.extract(a, n, w - n));
+            let hi = self.zext(hi, n);
+            let (zl, zh) = (self.zext(lo, n + 1), self.zext(hi, n + 1));
+            let wide = self.add(zl, zh);
+            let c = self.extract(wide, n, 1);
+            let c = self.zext(c, n);
+            let s = self.mk_sum(n, vec![(lo, 1), (hi, 1), (c, 1)], 0);
+            let dk = self.konst(n, d);
+            let r = self.urem(s, dk);
+            return self.zext(r, w);
+        }
         let q = self.udiv(a, b);
         let p = self.mul(q, b);
         let r = self.sub(a, p);
@@ -858,6 +1028,8 @@ impl Terms {
                 self.konst(w, v)
             }
             Node::Not(x) => *x,
+            // ~x == -x - 1: keep arithmetic in the linear normal form.
+            Node::Sum(..) if w > 1 => self.mk_sum(w, vec![(a, u64::MAX)], u64::MAX),
             _ => self.intern(Node::Not(a), w),
         }
     }
@@ -1219,6 +1391,12 @@ impl Terms {
                 let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
                 self.ite(c, x, y)
             }
+            // clz(x) reaches the width (a power of two) only for x == 0: that bit is the zero test.
+            Node::Clz(x) if wa.is_power_of_two() && lo as u32 == wa.trailing_zeros() => {
+                let z = self.konst(wa, 0);
+                let e = self.eq(x, z);
+                self.zext(e, w)
+            }
             Node::Sum(ts, k) if lo == 0 => {
                 let ts = ts.iter().map(|&(t, c)| (self.extract(t, 0, w), c)).collect();
                 self.mk_sum(w, ts, k)
@@ -1261,6 +1439,23 @@ impl Terms {
             Node::ZExt(x) => self.zext(x, w),
             // The truncation dropped only bits known to be zero.
             Node::Extract(x, 0) if self.ubound(x, 0) <= mask(wa) => self.resize(x, w, false),
+            // A remainder y - d * (y / d) lies in [0, d) and so is computed without wrapping
+            // at any width: extend its operands instead.
+            Node::Sum(ts, 0) if ts.len() == 2 => {
+                for (i, j) in [(0, 1), (1, 0)] {
+                    let ((y, cy), (q, cq)) = (ts[i], ts[j]);
+                    let d = cq.wrapping_neg() & mask(wa);
+                    if cy != 1 || d < 2 {
+                        continue;
+                    }
+                    let dk = self.konst(wa, d);
+                    if self.udiv(y, dk) == q {
+                        let (zy, zq) = (self.zext(y, w), self.zext(q, w));
+                        return self.mk_sum(w, vec![(zy, 1), (zq, d.wrapping_neg())], 0);
+                    }
+                }
+                self.intern(Node::ZExt(a), w)
+            }
             _ => self.intern(Node::ZExt(a), w),
         }
     }
@@ -1330,6 +1525,9 @@ impl Terms {
         match (self.node(hi).clone(), self.node(lo).clone()) {
             (Node::Extract(x, l1), Node::Extract(y, l0)) if x == y && l1 == l0 + wl => {
                 return self.extract(x, l0, w);
+            }
+            (Node::Extract(x, l1), _) if l1 >= wl && w <= 64 && self.extract(x, l1 - wl, wl) == lo => {
+                return self.extract(x, l1 - wl, w);
             }
             (Node::Load(m1, a1), Node::Load(m0, a0))
                 if m1 == m0
@@ -1407,6 +1605,12 @@ impl Terms {
         }
         let lhs = self.mk_sum(w, ts.clone(), 0);
         let rv = k.wrapping_neg() & mask(w);
+        if w == 64
+            && !self.in_rem_test
+            && let Some(t) = self.eq_quotient(&ts, rv)
+        {
+            return t;
+        }
         if !self.rem_facts.is_empty() && !self.in_rem_test {
             // A test of a remainder (possibly negated by the canonical sign above).
             let mut found = self.rem_facts.get(&lhs).map(|&f| (f, rv));
@@ -1425,6 +1629,59 @@ impl Terms {
             }
         }
         self.eq_const(lhs, rv)
+    }
+
+    /// `E == x / d` for a constant `d`, with `E` not itself a division: the quotient is the
+    /// only value with `d * E <= x < d * E + d`, so check that instead,
+    ///     E <= floor(MAX / d)  &&  d * E <= x  &&  x - d * E < d,
+    /// which needs no division circuit and lets `d * E` cancel a multiplication by the inverse
+    /// of `d` inside `E`.  `ts`, `rv` are the equation `sum(ts) == rv`.
+    fn eq_quotient(&mut self, ts: &[(T, u64)], rv: u64) -> Option<T> {
+        let w = 64u8;
+        for (i, &(q, c)) in ts.iter().enumerate() {
+            if c != 1 && c != u64::MAX {
+                continue;
+            }
+            let (x, d) = match *self.node(q) {
+                Node::UDiv(x, dv) => (x, self.as_const(dv)?),
+                Node::ZExt(inner) => match *self.node(inner) {
+                    Node::UDiv(y, dv) => (self.zext(y, w), self.as_const(dv)?),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if d < 3 || d.is_power_of_two() || ts.len() < 2 {
+                continue;
+            }
+            // c*q + rest == rv  =>  q == (rv - rest) / c
+            let sign = if c == 1 { u64::MAX } else { 1 };
+            let rest: Vec<(T, u64)> = ts
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| *n != i)
+                .map(|(_, &(t, ct))| (t, ct.wrapping_mul(sign)))
+                .collect();
+            if rest
+                .iter()
+                .any(|&(t, _)| matches!(self.node(t), Node::UDiv(..) | Node::SDiv(..)))
+            {
+                continue;
+            }
+            self.in_rem_test = true;
+            let e = self.mk_sum(w, rest, rv.wrapping_mul(sign.wrapping_neg()));
+            let limit = self.konst(w, u64::MAX / d);
+            let fits = self.ule(e, limit);
+            let de = self.scale(e, d);
+            let below = self.ule(de, x);
+            let diff = self.sub(x, de);
+            let dk = self.konst(w, d);
+            let close = self.ult(diff, dk);
+            let t = self.and(fits, below);
+            let t = self.and(t, close);
+            self.in_rem_test = false;
+            return Some(t);
+        }
+        None
     }
 
     fn eq_const(&mut self, lhs: T, rv: u64) -> T {
