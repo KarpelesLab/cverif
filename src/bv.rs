@@ -1269,6 +1269,12 @@ impl Prover {
         }
     }
 
+    /// Forget the queries the solver gave up on, so that they are tried again (after the
+    /// budget was raised).
+    pub fn forget_unknown(&mut self) {
+        self.cache.retain(|_, v| !matches!(v, Verdict::Unknown));
+    }
+
     /// Bound the solver's total effort: `prop_limit` propagations over all queries, and a
     /// wall-clock safety net.  Queries that run into either come back `Unknown`.
     pub fn set_limits(&mut self, prop_limit: u64, deadline: Option<std::time::Instant>) {

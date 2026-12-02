@@ -1419,14 +1419,20 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         let last = round + 1 == schedule.len();
         if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= 3 || last) {
             tried_induction = true;
-            let saved = ctx.deadline;
+            // The attempt gets half of what is left of the budget, in work and in time.
+            let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
             let now = Instant::now();
-            let whole = start + opts.time_limit;
-            if whole > now {
-                ctx.deadline = Some(now + (whole - now) / 2);
-            }
+            let half_time = saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d });
+            let used = ctx.work();
+            let half_work = match saved.0 {
+                u64::MAX => u64::MAX,
+                limit => used + limit.saturating_sub(used) / 2,
+            };
+            ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
-            ctx.deadline = saved;
+            ctx.set_budget(saved.0, saved.1, saved.2);
+            // What the prover gave up on under the reduced budget is not settled.
+            ctx.prover.forget_unknown();
             if let Some(proof) = proof {
                 out.report.paths += proof.paths;
                 out.cov.extend(proof.cov);

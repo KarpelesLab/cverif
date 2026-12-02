@@ -11,7 +11,6 @@ use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::Duration;
 
 const GCC: &str = "arm-none-eabi-gcc";
 const CLANG: &str = "clang";
@@ -105,10 +104,17 @@ impl Toolchain {
 }
 
 fn check_obj(obj: &Path, src: &Path) -> Report {
+    check_with(obj, src, 30_000)
+}
+
+/// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
+fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = Options {
-        time_limit: Duration::from_secs(4),
+        work_limit,
+        // The tests already run one configuration per thread.
+        jobs: 1,
         ..Default::default()
     };
     verify(&prog, &image, &opts)
@@ -260,7 +266,8 @@ fn run_mutants(mutants: &[(u32, &str)], judge: impl Fn(&Status) -> bool + Sync, 
         let obj = tc
             .try_compile(&src, level, &[&format!("-DMUTANT={n}")])
             .expect("compile");
-        let r = check_obj(&obj, &src);
+        // Differences show on short paths: a small budget keeps the unaffected loops cheap.
+        let r = check_with(&obj, &src, 6_000);
         let ctx = format!("mutants_l.c mutant {n} {} {level}", tc.name);
         let mut bad = Vec::new();
         if !r.funcs.iter().any(|f| f.name == func) {
