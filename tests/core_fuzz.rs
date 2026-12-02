@@ -2088,3 +2088,25 @@ fn bit_counting_constructors() {
         }
     }
 }
+
+/// Regression: the signed range of a 64-bit sum with large coefficients overflowed the
+/// interval arithmetic and came out as non-negative, turning a signed division into an
+/// unsigned one.
+#[test]
+fn signed_range_of_wide_sums() {
+    let x = Sym(64, 0);
+    let inner = add(Concat(bx(Sym(56, 0)), bx(Sym(8, 1))), Un(U::Not, bx(x.clone())));
+    let s = Sum(
+        64,
+        vec![(x.clone(), 65), (x.clone(), u64::MAX), (inner, i64::MAX as u64)],
+        0,
+    );
+    for d in [6098541750444586446u64, 3, 1 << 62, i64::MAX as u64] {
+        for op in [B::SRem, B::SDiv] {
+            let e = bin(op, s.clone(), Const(64, d));
+            let mut inputs = pinned([0x8000_0000_0000_0001, 0, 1, u64::MAX, 1 << 63, i64::MAX as u64]);
+            inputs.extend(envs(d, 200));
+            assert_sound(&e, &mut Terms::new(), &mut Syms::new(), &inputs, "wide signed sum");
+        }
+    }
+}

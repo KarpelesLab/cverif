@@ -686,15 +686,19 @@ impl Terms {
             }
             Node::Sum(ts, k) => {
                 let k = sext64(*k, w) as i128;
-                let (mut lo, mut hi) = (k, k);
+                // Each product is below 2^126 in magnitude; a bound that leaves the range of
+                // the width is abandoned at once, so the running sums stay far inside i128.
+                let mut acc = Some((k, k));
                 for &(x, c) in ts.iter() {
+                    let Some((lo, hi)) = acc else { break };
                     let c = sext64(c, w) as i128;
                     let (a, b) = self.srange(x, depth + 1);
                     let (p, q) = (c * a as i128, c * b as i128);
-                    lo += p.min(q);
-                    hi += p.max(q);
+                    let (lo, hi) = (lo + p.min(q), hi + p.max(q));
+                    let sane = |v: i128| v.unsigned_abs() < 1u128 << 100;
+                    acc = (sane(lo) && sane(hi)).then_some((lo, hi));
                 }
-                Some((lo, hi))
+                acc
             }
             Node::Ite(_, x, y) => {
                 let (a, b) = self.srange(*x, depth + 1);
@@ -1493,8 +1497,9 @@ impl Terms {
             let c = sext64(c, w) as i128;
             let (a, b) = self.srange(x, 0);
             let (p, q) = (c * a as i128, c * b as i128);
-            lo += p.min(q);
-            hi += p.max(q);
+            // Saturating: a sum that leaves i128 certainly does not fit.
+            lo = lo.saturating_add(p.min(q));
+            hi = hi.saturating_add(p.max(q));
         }
         w < 64 && lo >= -(1i128 << (w - 1)) && hi < (1i128 << (w - 1))
     }
