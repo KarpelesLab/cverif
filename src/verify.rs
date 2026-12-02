@@ -800,6 +800,32 @@ fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut us
         }
         return true;
     }
+    // Where the routine's result is not defined (a zero divisor: the library raises
+    // __aeabi_idiv0 and returns what that returns; a zero operand of a bit count) the binary
+    // gets a value nothing is known about.  When the source performs the same operation its
+    // own no-undefined-behaviour condition excludes the case; when it does not, the binary is
+    // not allowed to rely on what the routine happens to return.
+    let undefined_at: Option<T> = {
+        let tm = &mut ctx.tm;
+        match name {
+            "__aeabi_uidiv" | "__udivsi3" | "__aeabi_idiv" | "__divsi3" | "__umodsi3" | "__modsi3"
+            | "__aeabi_uidivmod" | "__aeabi_idivmod" => Some(r[1]),
+            "__aeabi_uldivmod" | "__aeabi_ldivmod" | "__udivdi3" | "__divdi3" | "__umoddi3" | "__moddi3" => {
+                Some(tm.concat(r[3], r[2]))
+            }
+            "__clzsi2" | "__ctzsi2" => Some(r[0]),
+            _ => None,
+        }
+    };
+    let unknown: Option<(T, [T; 4])> = undefined_at.map(|v| {
+        let zero = ctx.tm.konst(ctx.tm.width(v), 0);
+        let z = ctx.tm.eq(v, zero);
+        let n = *count;
+        (
+            z,
+            std::array::from_fn(|i| ctx.named_sym(&format!("undefined.{name}.{n}.r{i}"), 32)),
+        )
+    });
     let tm = &mut ctx.tm;
     let a64 = tm.concat(r[1], r[0]);
     let b64 = tm.concat(r[3], r[2]);
@@ -885,6 +911,13 @@ fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut us
             out[0] = Some(acc);
         }
         _ => return false,
+    }
+    if let Some((z, fresh)) = unknown {
+        for (o, f) in out.iter_mut().zip(fresh) {
+            if let Some(v) = *o {
+                *o = Some(tm.ite(z, f, v));
+            }
+        }
     }
     *count += 1;
     m.finish_call(ctx, 1000 + *count, out[0], out[1]);

@@ -102,6 +102,7 @@ fn image_for(code: &[u8]) -> Image {
             data,
             writable: false,
             exec: true,
+            load_addr: None,
         }],
         ..Default::default()
     }

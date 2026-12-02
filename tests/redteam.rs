@@ -57,6 +57,7 @@ const GOOD: &[(&str, &str)] = &[
     ),
     ("call", "push {r3, lr}\n bl ext_log\n adds r0, #1\n pop {r3, pc}"),
     ("mk", "str r1, [r0]\n str r2, [r0, #4]\n bx lr"),
+    ("udivz", "cbz r1, 1f\n udiv r0, r0, r1\n bx lr\n1: movs r0, #0\n bx lr"),
     (
         "sum5",
         "add r0, r1\n add r0, r2\n add r0, r3\n ldr r3, [sp]\n add r0, r3\n bx lr",
@@ -960,6 +961,50 @@ fn store_outside_the_result_object() {
             ..Default::default()
         },
         Want::Mismatch("mk"),
+    );
+}
+
+#[test]
+fn runtime_division_by_zero_is_not_given_a_value() {
+    // Found by the mutation campaign: the library's division returns whatever __aeabi_idiv0
+    // returns (all ones in libgcc, or a trap) for a zero divisor; the model said 0, which made a
+    // binary without the source's zero test look equivalent.
+    if !have(GCC) {
+        return;
+    }
+    let bodies = &[(
+        "udivz",
+        "cbz r1, 1f\n push {r3, lr}\n bl __aeabi_uidiv\n pop {r3, pc}\n1: movs r0, #0\n bx lr",
+    )];
+    let r = run(
+        "idiv-guarded",
+        &Twist {
+            bodies,
+            ..Default::default()
+        },
+    );
+    assert!(
+        proved(&r, "udivz"),
+        "the guarded call is the source's division\n{}",
+        describe(&r)
+    );
+    let bodies = &[("udivz", "push {r3, lr}\n bl __aeabi_uidiv\n pop {r3, pc}")];
+    attack(
+        "idiv-unguarded",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("udivz"),
+    );
+    let bodies = &[("udivz", "push {r3, lr}\n bl __aeabi_uidivmod\n pop {r3, pc}")];
+    attack(
+        "idivmod-unguarded",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("udivz"),
     );
 }
 

@@ -35,3 +35,5 @@ struct pair mk(int a, int b)
     struct pair p = {a, b};
     return p;
 }
+
+unsigned udivz(unsigned a, unsigned b) { return b ? a / b : 0; }

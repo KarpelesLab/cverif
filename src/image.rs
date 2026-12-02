@@ -179,6 +179,7 @@ fn load_view(bytes: &[u8], secs: &[Section], img: &mut Image) -> Result<(), Stri
                 data: bytes[o..o + (e - a) as usize].to_vec(),
                 writable: false,
                 exec: true,
+                load_addr: None,
             });
         }
     }
