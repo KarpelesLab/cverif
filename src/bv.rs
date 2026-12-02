@@ -232,6 +232,14 @@ impl Prover {
     fn mul(&mut self, x: &[Lit], y: &[Lit]) -> Vec<Lit> {
         let w = x.len();
         let ff = !self.tt;
+        // Fix the roles of the operands by their significant bits only, so that the low
+        // half of a widening multiply shares its gates with the narrow product of the
+        // same operands, whichever way round the two terms happen to be.
+        let sig = |v: &[Lit]| {
+            let n = v.iter().rposition(|&l| l != ff).map_or(0, |p| p + 1);
+            v[..n].to_vec()
+        };
+        let (x, y) = if sig(y) > sig(x) { (y, x) } else { (x, y) };
         let mut acc = vec![ff; w];
         for i in 0..w {
             if y[i] == ff {
