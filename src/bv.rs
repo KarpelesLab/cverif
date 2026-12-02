@@ -60,8 +60,12 @@ pub struct Prover {
     /// Queries answered by a candidate.
     pub cand_hits: u64,
     probe_round: u32,
+    probe_tries: u64,
+    probe_hits: u64,
     /// A throw-away prover for one query (never delegates further).
     scratch: bool,
+    /// Skip the candidate shortcut (`CVERIF_NO_CANDIDATES`; for measurements).
+    no_candidates: bool,
     checked: bool,
     /// Limit on all propagations, scratch solvers included.
     prop_limit: u64,
@@ -154,7 +158,10 @@ impl Prover {
                 .collect(),
             cand_hits: 0,
             probe_round: 0,
+            probe_tries: 0,
+            probe_hits: 0,
             scratch: false,
+            no_candidates: std::env::var_os("CVERIF_NO_CANDIDATES").is_some(),
             checked,
             prop_limit: u64::MAX,
             scratch_queries: 0,
@@ -960,6 +967,7 @@ impl Prover {
         }
         let mut cone = 0usize;
         if !self.scratch
+            && !self.no_candidates
             && let Some(env) = self.try_candidates(tm, &key, goal, &mut cone)
         {
             self.cand_hits += 1;
@@ -1067,6 +1075,12 @@ impl Prover {
     }
 
     /// Keep a model as a candidate for later queries.
+    /// Probing pays when queries are refutable.  Once it has mostly failed (the queries are
+    /// valid and only the solver can show that), do it for one query in eight.
+    fn probe_now(&self) -> bool {
+        self.probe_tries < 16 || self.probe_hits * 8 >= self.probe_tries || self.queries.is_multiple_of(8)
+    }
+
     fn remember(&mut self, env: Env) {
         self.remember_with(env, HashMap::new());
     }
@@ -1093,6 +1107,7 @@ impl Prover {
         let mut syms: Vec<(u32, u8)> = Vec::new();
         let mut loads: Vec<(T, u32, T)> = Vec::new();
         let mut size = 0usize;
+        let mut hard = 0usize;
         while let Some(t) = stack.pop() {
             if !seen.insert(t) {
                 continue;
@@ -1104,6 +1119,9 @@ impl Prover {
                 _ => {}
             }
             // Rough number of solver variables this term's circuit takes.
+            if matches!(tm.node(t), Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..)) {
+                hard += 1;
+            }
             size += match tm.node(t) {
                 Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..) => 2 * w * w,
                 Node::Shl(..) | Node::LShr(..) | Node::AShr(..) => 6 * w,
@@ -1175,8 +1193,11 @@ impl Prover {
             }
         }
         // Nothing known fits: probe a few more pseudo-random assignments, sized by the cone.
-        if found.is_none() && !syms.is_empty() {
-            let probes = (40_000 / seen.len().max(1)).min(48) as u32;
+        if found.is_none() && !syms.is_empty() && hard > 0 && self.probe_now() {
+            // Multiplications and divisions are where the solver struggles to find models and
+            // where evaluating is cheapest by comparison; elsewhere the solver is as quick.
+            let probes = (200_000 / seen.len().max(1)).min(256) as u32;
+            self.probe_tries += 1;
             self.probe_round = self.probe_round.wrapping_add(1);
             'probes: for k in 0..probes {
                 let seed = SEEDS + self.probe_round.wrapping_mul(64).wrapping_add(k);
@@ -1224,6 +1245,7 @@ impl Prover {
                     self.rom = rom;
                     // Keep it: later queries on this path are likely to accept it too.  The
                     // symbols it does not mention read as zero from now on, consistently.
+                    self.probe_hits += 1;
                     self.remember_with(env.clone(), memo);
                     return Some(env);
                 }
