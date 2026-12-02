@@ -22,24 +22,36 @@ supported target is ARM Thumb-2 (Cortex-M3/M4 class, as produced by
 $ arm-none-eabi-gcc -mthumb -mcpu=cortex-m3 -O2 -c control.c
 $ cverif control.o control.c
 PROVED       nested            28 bytes     7 paths       0 ms
-PROVED       classify          20 bytes     8 paths       1 ms
-PROVED       first_set         22 bytes    33 paths      23 ms
-BOUNDED      gcd               24 bytes     6 paths    4023 ms  time limit; 6 paths proved
-...
+PROVED       ternary_chain     28 bytes     4 paths       0 ms
+PROVED       goto_cleanup      18 bytes     3 paths       0 ms
+PROVED       classify          20 bytes     7 paths       0 ms
+PROVED       dense_switch      50 bytes     8 paths       0 ms
+PROVED       sum_to_10          4 bytes     1 paths       0 ms
+PROVED       sum_squares_8     12 bytes     1 paths       0 ms
+PROVED       popcount8         20 bytes     9 paths       1 ms
+PROVED       first_set         30 bytes    33 paths       8 ms
+PROVED       digits            32 bytes    10 paths      23 ms
+BOUNDED      sum_n             24 bytes    40 paths      62 ms  loop bound (40 branches per path); 40 paths proved
+BOUNDED      gcd               24 bytes     6 paths    7466 ms  time limit; 6 paths proved
+
 functions:       10 proved, 2 bounded, 0 mismatched, 0 inconclusive, 0 unsupported
 source coverage: 100.0%  (71 of 71 statements and branches proved)
 binary coverage:  99.0%  (287 of 290 code bytes proved)
 initialised data: 0 objects compared, 0 differ
-compiler:        GCC: (GNU) 16.2.1
-optimisation:    -O2 (49%), -O3 (49%)
+compiler:        GCC: (Gentoo 16.2.1_p20260926 p1) 16.2.1 20260926
+optimisation:    -O2 (70%)
 score:           99.5 / 100
 verdict:         no difference found
 ```
 
-A binary that does not match:
+A binary built from a source with one extra line — `if (key == 0x5ec2e7u) return 1;` —
+is rejected, and the counterexample is the trigger value itself:
 
 ```
-MISMATCH     m_backdoor        22 bytes     1 paths       0 ms  return value: source gives 0x0, binary gives 0x1 for r0=0x5ec2e7 r1=0x0
+MISMATCH     m_backdoor     28 bytes     2 paths       0 ms  return value: source gives 0x0, binary gives 0x1 for r0=0x5ec2e7 r1=0xfffff000
+...
+score:           0.0 / 100
+verdict:         MISMATCH - the binary does not match the source
 ```
 
 ## Usage
