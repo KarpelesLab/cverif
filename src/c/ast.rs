@@ -277,6 +277,8 @@ pub struct Program {
     pub cov_info: Vec<(u32, Loc)>,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
+    /// `restrict`-qualified pointer parameters of function definitions: (function, parameter).
+    pub restrict_params: std::collections::HashSet<(u32, u32)>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,

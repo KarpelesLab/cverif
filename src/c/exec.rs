@@ -22,7 +22,110 @@ pub struct CEnv<'a> {
     /// Functions defined in the source and present in the binary, by address: the possible
     /// targets of a call through a pointer that is not pinned to one value.
     pub targets: Vec<(u32, u32)>,
+    /// Objects with internal linkage that the program never writes and whose address it never
+    /// takes: (address, initial bytes).  Nothing can change them, so both sides may rely on
+    /// their initial contents although they are not `const`.
+    pub frozen: Vec<(u32, Vec<u8>)>,
 }
+
+/// Globals that some expression of the program may modify or take the address of: every use
+/// other than reading the object, one of its members or one of its elements.
+fn touched_globals(prog: &Program) -> HashSet<u32> {
+    fn lv(e: &Expr, out: &mut HashSet<u32>) {
+        // `e` is an lvalue that is only read.
+        match &e.kind {
+            EK::Global(_) => {}
+            EK::Member(b, _) | EK::BitField(b, ..) => lv(b, out),
+            EK::Deref(ptr) => {
+                // Element of an array: `*(&array + index)`.
+                let mut q: &Expr = ptr;
+                loop {
+                    match &q.kind {
+                        EK::PtrAdd(inner, idx, _) => {
+                            rv(idx, out);
+                            q = inner;
+                        }
+                        EK::Cast(inner) => q = inner,
+                        _ => break,
+                    }
+                }
+                match &q.kind {
+                    EK::Addr(inner) => lv(inner, out),
+                    _ => rv(q, out),
+                }
+            }
+            _ => rv(e, out),
+        }
+    }
+    fn rv(e: &Expr, out: &mut HashSet<u32>) {
+        match &e.kind {
+            EK::Global(g) => {
+                out.insert(*g);
+            }
+            EK::Load(l) => lv(l, out),
+            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Func(_) | EK::Prev => {}
+            EK::Deref(a)
+            | EK::Member(a, _)
+            | EK::BitField(a, ..)
+            | EK::Bits(a, ..)
+            | EK::Addr(a)
+            | EK::Cast(a)
+            | EK::Neg(a)
+            | EK::BitNot(a)
+            | EK::LogNot(a) => rv(a, out),
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => {
+                rv(a, out);
+                rv(b, out);
+            }
+            EK::Cond(a, b, c) => {
+                rv(a, out);
+                rv(b, out);
+                rv(c, out);
+            }
+            EK::Compound { items, .. } => items.iter().for_each(|(_, x)| rv(x, out)),
+            EK::Call(f, args) => {
+                rv(f, out);
+                args.iter().for_each(|x| rv(x, out));
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for g in &prog.globals {
+        if let Some(init) = &g.init {
+            for (_, sym, _) in &init.relocs {
+                if let SymRef::Global(i) = sym {
+                    out.insert(*i);
+                }
+            }
+        }
+    }
+    for f in &prog.funcs {
+        let Some(body) = &f.body else { continue };
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => rv(e, &mut out),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| rv(x, &mut out)),
+                }
+            }
+            match &b.term {
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => rv(e, &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
+const FROZEN_BASE: u32 = 0xf7f0_0000;
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
@@ -95,6 +198,22 @@ impl<'a> CEnv<'a> {
                 }
             })
             .collect();
+        let mut global_addr = global_addr;
+        let touched = touched_globals(prog);
+        let frozen_ids: Vec<usize> = (0..prog.globals.len())
+            .filter(|&i| {
+                let g = &prog.globals[i];
+                g.is_static && g.defined && !g.is_volatile && !touched.contains(&(i as u32))
+            })
+            .collect();
+        // A frozen object without a symbol gets an address of its own: nothing but its contents matters.
+        let mut next = FROZEN_BASE;
+        for &i in &frozen_ids {
+            if global_addr[i].is_none() && image.object(&prog.globals[i].name).is_none() {
+                global_addr[i] = Some(next);
+                next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
+            }
+        }
         let mut env = CEnv {
             prog,
             global_addr,
@@ -104,7 +223,14 @@ impl<'a> CEnv<'a> {
             addr_to_func,
             ext_funcs,
             targets,
+            frozen: Vec::new(),
         };
+        for &i in &frozen_ids {
+            if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
+                env.rom.push((addr, bytes.clone()));
+                env.frozen.push((addr, bytes));
+            }
+        }
         for (i, s) in prog.strings.iter().enumerate() {
             if let Some(a) = env.str_addr[i] {
                 env.rom.push((a, s.to_vec()));
@@ -120,6 +246,11 @@ impl<'a> CEnv<'a> {
             }
         }
         env
+    }
+
+    /// Is `addr` an address this environment invented for an object the binary does not contain?
+    pub fn is_synthetic(&self, addr: u32) -> bool {
+        addr >= FROZEN_BASE && self.frozen.iter().any(|(a, _)| *a == addr)
     }
 
     /// Initial bytes of a defined global with relocations resolved; None if a referenced address is unknown.
@@ -258,6 +389,115 @@ struct Frame {
     locals: Vec<T>,
 }
 
+/// One access to world memory through a typed lvalue (or an untyped copy), for the aliasing
+/// rules of the language.
+#[derive(Clone, Debug)]
+struct Access {
+    seq: u64,
+    addr: T,
+    size: u32,
+    /// Type of the object the access path starts from (what the dereferenced pointer points
+    /// to, or the declared type), and type of the lvalue itself.
+    base: TypeId,
+    refty: TypeId,
+    store: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// Character types: may be used to access any object.
+    Char,
+    Bool,
+    Int(u8),
+    Float(u8),
+    Ptr,
+    Other,
+}
+
+fn class(p: &Program, t: TypeId) -> Class {
+    match p.ty(p.unqual(t)) {
+        Type::Int { size: 1, .. } => Class::Char,
+        Type::Bool => Class::Bool,
+        Type::Int { size, .. } => Class::Int(*size),
+        Type::Float { size } => Class::Float(*size),
+        Type::Ptr(_) => Class::Ptr,
+        _ => Class::Other,
+    }
+}
+
+fn strip_arrays(p: &Program, mut t: TypeId) -> TypeId {
+    while let Type::Array(e, _) = p.ty(p.unqual(t)) {
+        t = *e;
+    }
+    p.unqual(t)
+}
+
+fn record_of(p: &Program, t: TypeId) -> Option<u32> {
+    match p.ty(strip_arrays(p, t)) {
+        Type::Record(r) => Some(*r),
+        _ => None,
+    }
+}
+
+/// Does record `a` contain an object of record type `b` (or is it `b`)?
+fn record_contains_record(p: &Program, a: u32, b: u32, depth: u32) -> bool {
+    a == b
+        || depth < 16
+            && p.records[a as usize]
+                .fields
+                .iter()
+                .any(|f| record_of(p, f.ty).is_some_and(|r| record_contains_record(p, r, b, depth + 1)))
+}
+
+/// Does record `r` contain a scalar of class `c` (or a character, which stands for anything)?
+fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
+    p.records[r as usize].fields.iter().any(|f| match record_of(p, f.ty) {
+        Some(inner) => depth < 16 && record_contains_class(p, inner, c, depth + 1),
+        None => {
+            let fc = class(p, strip_arrays(p, f.ty));
+            fc == c || fc == Class::Char || fc == Class::Other
+        }
+    })
+}
+
+/// May two lvalues designate overlapping memory as far as their types are concerned
+/// (C11 6.5p7, read the way GCC and clang implement it)?
+fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    if rx == Class::Char || ry == Class::Char || rx == Class::Other || ry == Class::Other {
+        return true;
+    }
+    match (record_of(p, x.base), record_of(p, y.base)) {
+        // Members of two structure types: only if one type is part of the other.
+        (Some(a), Some(b)) => record_contains_record(p, a, b, 0) || record_contains_record(p, b, a, 0),
+        (Some(a), None) => rx == ry && record_contains_class(p, a, ry, 0),
+        (None, Some(b)) => rx == ry && record_contains_class(p, b, rx, 0),
+        (None, None) => rx == ry,
+    }
+}
+
+/// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
+/// declared object its declared type.
+fn access_base(e: &Expr) -> TypeId {
+    match &e.kind {
+        EK::Member(b, _) | EK::BitField(b, ..) => access_base(b),
+        EK::Deref(ptr) => {
+            let mut q: &Expr = ptr;
+            while let EK::PtrAdd(inner, ..) = &q.kind {
+                q = inner;
+            }
+            match &q.kind {
+                EK::Addr(inner) => access_base(inner),
+                _ => e.ty,
+            }
+        }
+        _ => e.ty,
+    }
+}
+
+/// Accesses remembered per path for the aliasing rules.
+const MAX_ACCESSES: usize = 96;
+
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
 
@@ -282,6 +522,14 @@ pub struct CExec<'a> {
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
+    /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
+    /// pointer among them undefined.
+    deref_roots: Vec<T>,
+    /// Earlier accesses to world memory on this path.
+    accesses: Vec<Access>,
+    access_seq: u64,
+    /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
+    restricts: Vec<(T, u64)>,
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -327,6 +575,10 @@ impl<'a> CExec<'a> {
             indirect: Vec::new(),
             volatile: Vec::new(),
             temps: 0,
+            deref_roots: Vec::new(),
+            accesses: Vec::new(),
+            access_seq: 0,
+            restricts: Vec::new(),
         }
     }
 
@@ -388,8 +640,119 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
+        let d1 = ctx.tm.sub(a, b);
+        let d2 = ctx.tm.sub(b, a);
+        let (kb, ka) = (ctx.tm.konst(32, bn as u64), ctx.tm.konst(32, an as u64));
+        let c1 = ctx.tm.ule(kb, d1);
+        let c2 = ctx.tm.ule(ka, d2);
+        let ok = ctx.tm.and(c1, c2);
+        ctx.assume(ok)
+    }
+
+    /// Record an access to world memory and add what the language guarantees about it:
+    ///
+    /// * a load does not read memory last stored through an lvalue of an incompatible type
+    ///   (C11 6.5p7), so it does not overlap an earlier such store unless something compatible
+    ///   was stored there since;
+    /// * an object modified while a `restrict` pointer is live is accessed either only through
+    ///   that pointer or never through it (C11 6.7.3.1).
+    ///
+    /// Like other conditions for defined behaviour these are only used where the plain path
+    /// condition does not settle a question.
+    fn note_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, base: TypeId, refty: TypeId, store: bool) -> R<()> {
+        if ctx.region(addr).is_some() || size == 0 {
+            return Ok(());
+        }
+        let p = self.prog();
+        self.access_seq += 1;
+        let x = Access {
+            seq: self.access_seq,
+            addr,
+            size,
+            base,
+            refty,
+            store,
+        };
+        let earlier = std::mem::take(&mut self.accesses);
+        let mut result = Ok(());
+        'outer: for (i, y) in earlier.iter().enumerate() {
+            if y.addr == x.addr || ctx.tm.const_diff(x.addr, y.addr).is_some() {
+                continue;
+            }
+            // Type-based rule: this load against an earlier store.
+            if !x.store && y.store && !types_may_alias(p, &x, y) {
+                let superseded = earlier[i + 1..]
+                    .iter()
+                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
+                if !superseded {
+                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    if result.is_err() {
+                        break 'outer;
+                    }
+                    continue;
+                }
+            }
+            // restrict: one access through the pointer, one not, at least one of them a store.
+            if x.store || y.store {
+                for k in 0..self.restricts.len() {
+                    let (ptr, since) = self.restricts[k];
+                    if y.seq < since {
+                        continue;
+                    }
+                    let (bx, by) = (ctx.mentions(x.addr, ptr), ctx.mentions(y.addr, ptr));
+                    if bx == by {
+                        continue;
+                    }
+                    // The other pointer must provably not be derived from the restrict pointer:
+                    // it is computed from the function's other inputs alone.
+                    let other = if bx { y.addr } else { x.addr };
+                    if !ctx.pristine(other) {
+                        continue;
+                    }
+                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    if result.is_err() {
+                        break 'outer;
+                    }
+                    break;
+                }
+            }
+        }
+        self.accesses = earlier;
+        result?;
+        if !self
+            .accesses
+            .iter()
+            .any(|y| y.addr == x.addr && y.size == x.size && y.store == x.store && y.refty == x.refty && y.base == x.base)
+            || x.store
+        {
+            if self.accesses.len() >= MAX_ACCESSES {
+                self.accesses.remove(0);
+            }
+            self.accesses.push(x);
+        }
+        Ok(())
+    }
+
+    fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
+        let size = self.prog().size_of(lv.ty).unwrap_or(0);
+        self.note_access(ctx, addr, size, access_base(lv), lv.ty, store)
+    }
+
+    /// The access being made dereferences the pointers collected while its lvalue was
+    /// evaluated: none of them is null.
+    fn deref_nonnull(&mut self, ctx: &mut Ctx) -> R<()> {
+        while let Some(pv) = self.deref_roots.pop() {
+            let zero = ctx.tm.konst(32, 0);
+            let ok = ctx.tm.ne(pv, zero);
+            ctx.assume(ok)?;
+        }
+        Ok(())
+    }
+
     fn load(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds) -> R<T> {
         let size = self.prog().size_of(ty).unwrap_or(4);
+        self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.whole_object_access(ctx, addr, size)?;
         let v = self.read(ctx, addr, size as u8);
@@ -403,6 +766,7 @@ impl<'a> CExec<'a> {
 
     fn store(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds, v: T) -> R<()> {
         let size = self.prog().size_of(ty).unwrap_or(4);
+        self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.whole_object_access(ctx, addr, size)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
@@ -547,6 +911,9 @@ impl<'a> CExec<'a> {
     }
 
     fn copy(&mut self, ctx: &mut Ctx, dst: T, src: T, size: u32) {
+        // An untyped copy gives the destination a new effective type: remember it as a
+        // character-typed store, which is compatible with every later load.
+        let _ = self.note_access(ctx, dst, size, UCHAR, UCHAR, true);
         let mut off = 0;
         let mut chunks = Vec::new();
         while off < size {
@@ -633,7 +1000,13 @@ impl<'a> CExec<'a> {
                 Ok((base, Some((base, p.strings[*s as usize].len() as u32))))
             }
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
-            EK::Deref(ptr) => self.pointer(ctx, ptr),
+            EK::Deref(ptr) => {
+                let r = self.pointer(ctx, ptr)?;
+                if ctx.tm.as_const(r.0).is_none() && ctx.region(r.0).is_none() {
+                    self.deref_roots.push(r.0);
+                }
+                Ok(r)
+            }
             EK::Member(b, off) => {
                 let (a, bounds) = self.lvalue(ctx, b)?;
                 Ok((ctx.tm.add_const(a, *off as u64), bounds))
@@ -655,7 +1028,13 @@ impl<'a> CExec<'a> {
     /// Evaluate a pointer-valued expression, tracking the object it points into when that is syntactically evident.
     fn pointer(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
         match &e.kind {
-            EK::Addr(lv) => self.lvalue(ctx, lv),
+            EK::Addr(lv) => {
+                // Taking an address does not access the object.
+                let n = self.deref_roots.len();
+                let r = self.lvalue(ctx, lv);
+                self.deref_roots.truncate(n);
+                r
+            }
             EK::PtrAdd(ptr, idx, es) => {
                 let (pv, bounds) = self.pointer(ctx, ptr)?;
                 let iv = self.eval(ctx, idx)?;
@@ -672,6 +1051,22 @@ impl<'a> CExec<'a> {
     }
 
     // ----- expressions ------------------------------------------------------
+
+    /// A pointer into a local object and a pointer that cannot have been derived from that
+    /// object's address (it existed before the address was known to anyone) are not equal.
+    fn distinct_objects(&mut self, ctx: &mut Ctx, a: T, b: T) -> R<()> {
+        let Some((base, _)) = ctx.private_split(a) else { return Ok(()) };
+        if !self.objs.contains_key(&base) || ctx.mentions_private(b) {
+            return Ok(());
+        }
+        if let Some(e) = self.mem.exposed.iter().find(|e| e.base == base)
+            && ctx.may_point_into(b, e)
+        {
+            return Ok(());
+        }
+        let ne = ctx.tm.ne(a, b);
+        ctx.assume(ne)
+    }
 
     fn bool_to_int(&mut self, ctx: &mut Ctx, b: T) -> T {
         ctx.tm.zext(b, 32)
@@ -692,7 +1087,12 @@ impl<'a> CExec<'a> {
             | EK::BitField(..)
             | EK::Compound { .. }
             | EK::Bits(..) => self.unsupported("unexpected lvalue", e),
-            EK::Addr(lv) => Ok(self.lvalue(ctx, lv)?.0),
+            EK::Addr(lv) => {
+                let n = self.deref_roots.len();
+                let r = self.lvalue(ctx, lv);
+                self.deref_roots.truncate(n);
+                Ok(r?.0)
+            }
             EK::Load(lv) => {
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
                     if p.is_volatile(lv.ty) {
@@ -709,7 +1109,10 @@ impl<'a> CExec<'a> {
                 match p.ty(e.ty) {
                     Type::Record(_) => Ok(addr),
                     Type::Float { .. } => self.unsupported("floating point", e),
-                    _ => self.load(ctx, addr, e.ty, bounds),
+                    _ => {
+                        self.note_lvalue(ctx, lv, addr, false)?;
+                        self.load(ctx, addr, e.ty, bounds)
+                    }
                 }
             }
             EK::Cast(x) => {
@@ -760,6 +1163,10 @@ impl<'a> CExec<'a> {
                 }
                 let va = self.eval(ctx, a)?;
                 let vb = self.eval(ctx, b)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne) && p.is_ptr(a.ty) {
+                    self.distinct_objects(ctx, va, vb)?;
+                    self.distinct_objects(ctx, vb, va)?;
+                }
                 self.binop(ctx, *op, va, vb, p.is_signed(a.ty))
             }
             EK::PtrAdd(..) => Ok(self.pointer(ctx, e)?.0),
@@ -835,9 +1242,11 @@ impl<'a> CExec<'a> {
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     no_partial_overlap(ctx, addr, v, size);
+                    self.deref_nonnull(ctx)?;
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
+                self.note_lvalue(ctx, lv, addr, true)?;
                 self.store(ctx, addr, lv.ty, bounds, v)?;
                 Ok(v)
             }
@@ -860,6 +1269,7 @@ impl<'a> CExec<'a> {
                 let old = if vol {
                     self.volatile_read(ctx, lv, addr)?
                 } else {
+                    self.note_lvalue(ctx, lv, addr, false)?;
                     self.load(ctx, addr, lv.ty, bounds)?
                 };
                 self.prev.push(old);
@@ -869,6 +1279,7 @@ impl<'a> CExec<'a> {
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
+                    self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, nv)?;
                 }
                 Ok(if *post { old } else { nv })
@@ -1369,8 +1780,16 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
+        let live_restricts = self.restricts.len();
+        for (i, &v) in args.iter().enumerate().take(f.nparams) {
+            // Only a pointer whose value is an input symbol can be recognised in addresses derived from it.
+            if p.restrict_params.contains(&(fid, i as u32)) && matches!(ctx.tm.node(v), crate::term::Node::Sym(..)) {
+                self.restricts.push((v, self.access_seq + 1));
+            }
+        }
         self.frames.push(Frame { func: fid, locals });
         let r = self.run_body(ctx, body, f.ty.ret);
+        self.restricts.truncate(live_restricts);
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
         for l in frame.locals {

@@ -560,6 +560,39 @@ impl Ctx {
         false
     }
 
+    /// Is `x` a subterm of `t`?
+    pub fn mentions(&self, t: T, x: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(y) = stack.pop() {
+            if y == x {
+                return true;
+            }
+            if !seen.insert(y) {
+                continue;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+        }
+        false
+    }
+
+    /// Is `t` computed only from the function's inputs: no value read from memory, returned by
+    /// a call or otherwise created while the path ran?
+    pub fn pristine(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(y) = stack.pop() {
+            if !seen.insert(y) {
+                continue;
+            }
+            if matches!(self.tm.node(y), crate::term::Node::Load(..)) || self.births.contains_key(&y) {
+                return false;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+        }
+        true
+    }
+
     /// Does `t` mention the address of a private object whose place in the binary is unknown?
     pub fn mentions_unbound_private(&self, t: T) -> bool {
         let mut seen = HashSet::new();

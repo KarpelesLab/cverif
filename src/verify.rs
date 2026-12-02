@@ -167,6 +167,9 @@ impl Report {
     }
 }
 
+/// Extent of the stack below the entry stack pointer that no pointer argument can point into.
+const FRAME_SPAN: u32 = 1 << 20;
+
 /// Strip GCC's function-clone suffixes (`.constprop.0`, `.isra.0`, `.part.0`, `.cold`).
 fn base_name(name: &str) -> &str {
     match name.find('.') {
@@ -1087,6 +1090,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         .filter(|s| !s.writable)
         .map(|s| (s.addr, s.data.clone()))
         .collect();
+    // Objects nothing can modify hold their initial contents on the binary side as well.
+    ctx.prover.rom.extend(env.frozen.iter().cloned());
     // Signature check.
     let scalar = |t| prog.is_scalar(t) && !prog.is_float(t);
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
@@ -1173,6 +1178,13 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
                 let two = ctx.tm.konst(8, 2);
                 pre.push(ctx.tm.ult(v, two));
             }
+        }
+        if prog.is_ptr(ty) {
+            // A pointer the caller passes cannot point into stack the function has yet to allocate.
+            let below = ctx.tm.add_const(regs[13], (FRAME_SPAN as u64).wrapping_neg());
+            let d = ctx.tm.sub(v, below);
+            let span = ctx.tm.konst(32, FRAME_SPAN as u64);
+            pre.push(ctx.tm.ule(span, d));
         }
         args.push(v);
     }
@@ -1288,6 +1300,10 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         };
         let Some(got) = image.read(addr, expect.len() as u32) else {
+            if env.is_synthetic(addr) {
+                // The compiler folded every use of the object: it has no storage to compare.
+                continue;
+            }
             if image.segments.iter().all(|s| !s.writable) {
                 // Raw image: RAM contents are not part of the file.
                 continue;
