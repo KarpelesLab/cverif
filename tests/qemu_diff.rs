@@ -22,16 +22,20 @@
 //!   `armsim` is compared too.  Instructions QEMU treats as UNDEFINED (or that fault) must not
 //!   be given a meaning by the executor.
 //!
-//! The executor decodes one instruction set for every core (ARMv7-M / ARMv8-M Mainline with the
-//! DSP extension); the decoder does not know which core a binary is for.  Instructions that a
-//! smaller core does not have (Thumb-2 on ARMv6-M, the DSP extension on Cortex-M3) are
-//! therefore counted separately, as are the alignment faults the executor cannot decide (it
-//! traps on LDM / STM / LDRD / STRD only at constant misaligned addresses, and ARMv6-M faults
-//! on every misaligned access).  Everything else that differs fails the test.
+//! The executor is given each board's core (`cverif::thumb::arch::Profile`): an instruction the
+//! core does not have (Thumb-2 on ARMv6-M, the DSP extension on Cortex-M3, floating point
+//! without a unit, double precision on a single-precision one) must be a trap at that
+//! instruction for both.  The M4 and M33 harnesses enable the floating-point unit and load
+//! s0-s31 from the data window, so floating-point instructions are compared there.  armsim is
+//! not core-specific: its runs of such instructions are counted separately, as are the
+//! alignment faults the executor cannot decide (it traps on LDM / STM / LDRD / STRD only at
+//! constant misaligned addresses, and ARMv6-M faults on every misaligned access).  Everything
+//! else that differs fails the test.
 //!
-//! QEMU bugs found on the way (see the triage notes at `qemu_ldrh_hint_bug` and `arch_lacks`):
-//! the LDRH memory hints with Rt=15 are executed as loads into the PC, and CBZ / CBNZ / IT
-//! run on the Cortex-M0, which does not have them.
+//! QEMU bugs found on the way (see the triage notes at `qemu_ldrh_hint_bug`,
+//! `qemu_m0_runs_thumb2` and `qemu_m3_runs_dsp`): the LDRH memory hints with Rt=15 are executed
+//! as loads into the PC, CBZ / CBNZ / IT run on the Cortex-M0, and most DSP extends and
+//! multiplies run on the Cortex-M3, which do not have them.
 //!
 //! The test skips itself when `qemu-system-arm` or `arm-none-eabi-gcc` is missing.
 //! `CVERIF_QEMU_CASES=<n>` sets the number of cases per core (default 10000);
@@ -46,6 +50,7 @@ use armsim::{Bus, Cpu};
 use cverif::image::{Image, Segment};
 use cverif::sym::{Ctx, Limits, Mem, Stop, UNINIT_EPOCH};
 use cverif::term::{Env, Node, T};
+use cverif::thumb::arch::{Fpu, Need, Profile, need};
 use cverif::thumb::exec::{Callee, Exit, Machine};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -73,6 +78,19 @@ struct Target {
     flash: u32,
     ram: u32,
     arch: Arch,
+}
+
+impl Target {
+    /// What QEMU's model of the core has: the M4 and M33 boards have the DSP extension and a
+    /// single-precision unit (FPv4 and FPv5).
+    fn profile(&self) -> Profile {
+        let p = Profile::from_cpu(self.name).unwrap();
+        match self.arch {
+            Arch::V7EM => p.with_fpu("fpv4-sp-d16").unwrap(),
+            Arch::V8MMain => p.with_fpu("fpv5-sp-d16").unwrap(),
+            _ => p,
+        }
+    }
 }
 
 const M0: Target = Target {
@@ -119,6 +137,9 @@ struct Layout {
     retpad: u32,
     win: u32,
     sp0: u32,
+    /// The core, as the executor is told it; with a floating-point unit, the harness enables
+    /// it and loads s0-s31 from the first words of the window.
+    profile: Profile,
 }
 
 impl Layout {
@@ -129,7 +150,12 @@ impl Layout {
             retpad: t.ram + FIELD_LEN - 2,
             win: t.ram + FIELD_LEN,
             sp0: t.ram + 0x2000,
+            profile: t.profile(),
         }
+    }
+
+    fn has_fpu(&self) -> bool {
+        matches!(self.profile.fpu, Fpu::Present { .. })
     }
 
     fn in_field(&self, a: u32) -> bool {
@@ -643,6 +669,29 @@ fn flag_chain(rng: &mut Rng, thumb1: bool) -> Vec<u8> {
     }
 }
 
+/// A floating-point data-processing instruction (any encoding of the space), followed by moves
+/// of its destination register to r0 (and r1), so that the result is observed, and now and then
+/// by the VMRS that copies the comparison flags.
+fn fp_op(rng: &mut Rng) -> Vec<u8> {
+    let x = rng.next();
+    let hw1 = 0xee00 | (x as u16 & 0xff);
+    let hw2 = ((x >> 16) as u16 & 0xf1ef) | 0x0a00;
+    let double = hw2 & 0x100 != 0;
+    let (d, vd) = ((hw1 >> 6) & 1, hw2 >> 12);
+    let s = if double { 2 * (d << 4 | vd) } else { vd << 1 | d };
+    let mut v = Vec::new();
+    push16(&mut v, &[hw1, hw2]);
+    for (rt, sn) in [(0u16, s), (1, s + 1)].into_iter().take(1 + double as usize) {
+        if sn < 32 {
+            push16(&mut v, &[0xee10 | sn >> 1, rt << 12 | 0x0a10 | (sn & 1) << 7]);
+        }
+    }
+    if rng.chance(1, 4) {
+        push16(&mut v, &[0xeef1, 0xfa10]);
+    }
+    v
+}
+
 fn gen_code(rng: &mut Rng, arch: Arch) -> (Vec<u8>, &'static str) {
     loop {
         let (code, class) = if arch == Arch::V6M {
@@ -671,6 +720,7 @@ fn gen_code(rng: &mut Rng, arch: Arch) -> (Vec<u8>, &'static str) {
                 11 | 12 => (it_block(rng), "IT block"),
                 13 | 14 => (flag_chain(rng, false), "flag chain"),
                 15 | 16 => (mem16(rng).to_le_bytes().to_vec(), "16-bit memory"),
+                17 => (fp_op(rng), "floating point"),
                 _ => (mem32(rng), "32-bit memory"),
             }
         };
@@ -851,7 +901,14 @@ struct ExecRun {
 }
 
 /// Run the executor on `code` from `st` and evaluate its terms.  `Err` means it declined.
-fn run_exec(lay: &Layout, code: &[u8], st: &State, mode: Mode, reads: &HashMap<u32, u8>) -> Result<ExecRun, String> {
+fn run_exec(
+    lay: &Layout,
+    seed: u32,
+    code: &[u8],
+    st: &State,
+    mode: Mode,
+    reads: &HashMap<u32, u8>,
+) -> Result<ExecRun, String> {
     let image = Image {
         segments: vec![Segment {
             name: ".text".into(),
@@ -918,6 +975,20 @@ fn run_exec(lay: &Layout, code: &[u8], st: &State, mode: Mode, reads: &HashMap<u
     }
     let lr0 = regs[14];
     let mut m = Machine::new(&mut ctx, lay.at, regs);
+    m.profile = lay.profile;
+    if lay.has_fpu() {
+        // The harness loads s0-s31 from the window and clears FPSCR.
+        for i in 0..32 {
+            m.fregs[i] = ctx.tm.konst(32, lay.word(lay.win + 4 * i as u32, seed) as u64);
+        }
+        for name in ["fpflag.n", "fpflag.z", "fpflag.c", "fpflag.v"] {
+            let s = ctx.named_sym(name, 1);
+            env.syms.insert(sym_id(&ctx, s), 0);
+            let k = ctx.tm.konst(1, 0);
+            let e = ctx.tm.eq(s, k);
+            ctx.pc.push(e);
+        }
+    }
     for (name, v) in ["flag.n", "flag.z", "flag.c", "flag.v"].iter().zip(st.flags) {
         let s = ctx.named_sym(name, 1);
         env.syms.insert(sym_id(&ctx, s), v as u64);
@@ -984,18 +1055,27 @@ fn flag_probe() -> Vec<u8> {
 /// the flag probe in place of the final `bx lr` (when the code reaches it).
 fn executor_outcome(
     lay: &Layout,
+    seed: u32,
     code: &[u8],
     st: &State,
     mode: Mode,
     reads: &HashMap<u32, u8>,
 ) -> Result<Outcome, String> {
-    let plain = run_exec(lay, code, st, mode, reads)?;
+    let plain = run_exec(lay, seed, code, st, mode, reads)?;
     let mut flags = None;
     let fall = lay.at + code.len() as u32;
     if plain.end == End::Return && plain.trace.last() == Some(&fall) {
         let mut probed = code.to_vec();
         probed.extend(flag_probe());
-        if let Ok(p) = run_exec(lay, &probed, st, mode, reads)
+        // The probe is Thumb-2: run it on any core (the code itself ran to its end).
+        let any = Layout {
+            profile: Profile {
+                fpu: lay.profile.fpu,
+                ..Profile::ANY
+            },
+            ..*lay
+        };
+        if let Ok(p) = run_exec(&any, seed, &probed, st, mode, reads)
             && p.trace.last() == Some(&(fall + flag_probe().len() as u32))
             && p.trace[..plain.trace.len() - 1] == plain.trace[..plain.trace.len() - 1]
             // The probe replaces bytes of the code field that the code may read as data.
@@ -1073,6 +1153,9 @@ fn build_harness(t: &Target) -> PathBuf {
     .arg(&part);
     if t.arch != Arch::V6M {
         cmd.arg("-DHAS_CFSR");
+    }
+    if Layout::of(t).has_fpu() {
+        cmd.arg("-DHAS_FPU");
     }
     let out = cmd.output().expect("run arm-none-eabi-gcc");
     assert!(
@@ -1189,6 +1272,8 @@ const UNDEFINSTR: u32 = 1 << 16;
 const INVSTATE: u32 = 1 << 17;
 const NOCP: u32 = 1 << 19;
 const UNALIGNED: u32 = 1 << 24;
+const PRECISERR: u32 = 1 << 9;
+const IMPRECISERR: u32 = 1 << 10;
 const DIVBYZERO: u32 = 1 << 25;
 
 fn fault_name(cfsr: u32, ipsr: u32) -> String {
@@ -1201,8 +1286,8 @@ fn fault_name(cfsr: u32, ipsr: u32) -> String {
         (UNALIGNED, "UNALIGNED"),
         (DIVBYZERO, "DIVBYZERO"),
         (1 << 8, "IBUSERR"),
-        (1 << 9, "PRECISERR"),
-        (1 << 10, "IMPRECISERR"),
+        (PRECISERR, "PRECISERR"),
+        (IMPRECISERR, "IMPRECISERR"),
         (1 << 12, "STKERR"),
         (1 << 0, "IACCVIOL"),
         (1 << 1, "DACCVIOL"),
@@ -1218,34 +1303,19 @@ fn fault_name(cfsr: u32, ipsr: u32) -> String {
     }
 }
 
-/// Is the instruction at `pc` in `field` a UDF?
-fn udf_at(lay: &Layout, field: &[u8], pc: u32) -> bool {
-    let o = pc.wrapping_sub(lay.field) as usize;
-    if o + 2 > field.len() {
-        return false;
-    }
-    let hw = u16::from_le_bytes([field[o], field[o + 1]]);
-    if hw & 0xff00 == 0xde00 {
-        return true;
-    }
-    o + 4 <= field.len() && hw & 0xfff0 == 0xf7f0 && u16::from_le_bytes([field[o + 2], field[o + 3]]) & 0xf000 == 0xa000
-}
-
 /// What QEMU did, in the models' terms, plus the bytes of memory the exception frame covers.
-fn qemu_outcome(lay: &Layout, arch: Arch, field: &[u8], q: &QemuOut) -> (Outcome, (u32, u32)) {
+fn qemu_outcome(lay: &Layout, arch: Arch, q: &QemuOut) -> (Outcome, (u32, u32)) {
     let g = &q.regs;
     let (pc, xpsr, cfsr, ipsr, frame) = (g[15], g[16], g[17], g[20], g[21]);
     let sp = g[13];
-    let udf_fault = if arch == Arch::V6M {
-        ipsr == 3
-    } else {
-        ipsr == 3 && cfsr == UNDEFINSTR
-    };
     let end = if ipsr == 3 && pc == lay.retpad && (arch == Arch::V6M || cfsr == UNDEFINSTR) {
         End::Return
-    } else if udf_fault && (udf_at(lay, field, pc) || arch == Arch::V6M) || ipsr == 3 && cfsr == UNALIGNED {
+    } else if ipsr == 3 && (arch == Arch::V6M || matches!(cfsr, UNDEFINSTR | NOCP | UNALIGNED)) {
         // ARMv6-M has no fault status: every HardFault at an instruction is a trap there.
-        // An alignment fault is a trap at the faulting instruction, as for the executor.
+        // Elsewhere a UDF, an instruction the core does not have (UNDEFINSTR, or NOCP for
+        // the floating-point unit) and an alignment fault are traps at the faulting
+        // instruction, as for the executor.  (The executor declines the encodings that are
+        // UNDEFINED on every core, so a UsageFault always means the same to both.)
         End::Trap(pc)
     } else {
         End::Fault {
@@ -1337,85 +1407,51 @@ fn differences(lay: &Layout, seed: u32, want: &Outcome, got: &Outcome, skip: (u3
     d
 }
 
-/// Does `arch` have the instruction(s)?  Used to tell "the decoder accepts an instruction this
-/// core lacks" (expected: the decoder is not core-specific) from a real disagreement.
-/// Does the code contain a coprocessor (floating-point) instruction?
-fn uses_coprocessor(code: &[u8]) -> bool {
+/// Does the code contain an instruction the core does not have?  armsim, the reference
+/// interpreter, is not core-specific: it executes them, where the core (and the executor, which
+/// is told the core's profile) faults.
+fn arch_lacks(p: &Profile, code: &[u8]) -> bool {
     let h = halfwords(code);
     let mut i = 0;
     while i < h.len() {
-        if is_wide(h[i]) {
-            if h[i] & 0xec00 == 0xec00 {
-                return true;
-            }
-            i += 2;
-        } else {
-            i += 1;
+        let w = h[i] as u32;
+        let wide = is_wide(h[i]);
+        let w2 = wide.then(|| h.get(i + 1).copied().unwrap_or(0) as u32);
+        if p.allows(need(w, w2)) != Some(true) {
+            return true;
         }
+        i += if wide { 2 } else { 1 };
     }
     false
 }
 
-fn arch_lacks(arch: Arch, code: &[u8]) -> bool {
+/// CBZ / CBNZ and IT are ARMv7-M additions (ARMv6-M A5.2.5: UNDEFINED there), yet QEMU
+/// executes them on its Cortex-M0: a QEMU bug.  The executor traps.
+fn qemu_m0_runs_thumb2(code: &[u8]) -> bool {
+    halfwords(code)
+        .iter()
+        .any(|&w| w & 0xf500 == 0xb100 || (w & 0xff00 == 0xbf00 && w & 0xf != 0))
+}
+
+/// The DSP extension is ARMv7E-M only (ARMv7-M ARM A7.7: "Encoding T1 ARMv7E-M"), yet QEMU
+/// executes most of it on its Cortex-M3 (SXTAH, SMUAD, SMLAWy, SMLSD, SMLALD, USAT16, ...;
+/// it faults on SMULxy, SMMLA, UMAAL): a QEMU bug.  The executor traps.
+fn qemu_m3_runs_dsp(code: &[u8]) -> bool {
     let h = halfwords(code);
     let mut i = 0;
     while i < h.len() {
         let w = h[i];
         if is_wide(w) {
-            let w2 = h.get(i + 1).copied().unwrap_or(0);
-            if arch == Arch::V6M {
-                let v6m = (w & 0xf800 == 0xf000 && w2 & 0xd000 == 0xd000) // BL
-                    || (w & 0xffe0 == 0xf3e0 && w2 & 0xd000 == 0x8000) // MRS
-                    || (w & 0xfff0 == 0xf3b0 && w2 & 0xd000 == 0x8000) // barriers
-                    || (w & 0xfff0 == 0xf7f0 && w2 & 0xf000 == 0xa000); // UDF.W
-                if !v6m {
-                    return true;
-                }
-            }
-            if arch == Arch::V7M && dsp(w, w2) {
+            let w2 = h.get(i + 1).copied().unwrap_or(0) as u32;
+            if need(w as u32, Some(w2)) == Need::Dsp {
                 return true;
             }
             i += 2;
         } else {
-            // CBZ / CBNZ and IT are ARMv7-M additions (ARMv6-M A5.2.5: UNDEFINED there).  QEMU
-            // nevertheless executes them on its Cortex-M0, like the executor, so they never
-            // show up as differences: a QEMU bug.
-            if arch == Arch::V6M && (w & 0xf500 == 0xb100 || (w & 0xff00 == 0xbf00 && w & 0xf != 0)) {
-                return true;
-            }
             i += 1;
         }
     }
     false
-}
-
-/// The DSP-extension encodings among those the decoder accepts (ARMv7E-M).
-fn dsp(w: u16, w2: u16) -> bool {
-    let op1 = (w >> 4) & 0x7f;
-    // SXTAB/SXTAH/UXTAB/UXTAH and the parallel add/subtract group
-    if w & 0xff80 == 0xfa00 && w & 0xf != 0xf && w2 & 0xf080 == 0xf080 {
-        return true;
-    }
-    if w & 0xff80 == 0xfa00 && w2 & 0xf080 == 0xf000 && w2 & 0x70 != 0 {
-        return true;
-    }
-    if w & 0xff80 == 0xfa80 && w2 & 0xf000 == 0xf000 {
-        // parallel arithmetic, saturating add/sub, SEL, REV/RBIT/CLZ (the last ones are v7-M)
-        let op = (w >> 4) & 7;
-        return !(op == 1 || op == 3) || w2 & 0x80 == 0 && w2 & 0x70 != 0;
-    }
-    // SMULxy / SMLAxy and the other 32-bit multiplies beyond MUL/MLA/MLS
-    if op1 & 0x78 == 0x30 {
-        let op = op1 & 7;
-        return !(op == 0 && w2 & 0xe0 == 0);
-    }
-    // SMLALxy, SMLALD, SMLSLD
-    if op1 & 0x78 == 0x38 {
-        let op = op1 & 7;
-        return op == 4 && w2 & 0xf0 != 0 || op >= 5;
-    }
-    // SSAT16 / USAT16
-    (w & 0xfff0 == 0xf320 || w & 0xfff0 == 0xf3a0) && w2 & 0x70c0 == 0
 }
 
 #[derive(Default)]
@@ -1464,8 +1500,7 @@ fn enc_class(code: &[u8]) -> String {
 
 fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode: Mode, tally: &mut Tally) {
     tally.cases += 1;
-    let field = lay.field_image(&c.code);
-    let (want, skip) = qemu_outcome(lay, t.arch, &field, q);
+    let (want, skip) = qemu_outcome(lay, t.arch, q);
     let cfsr = q.regs[17];
     let ipsr = q.regs[20];
     let example = |d: &[String]| {
@@ -1478,21 +1513,28 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
             d.join("\n        ")
         )
     };
-    let lacks = arch_lacks(t.arch, &c.code);
-    // What kind of disagreement is expected rather than a bug?
-    // A difference that is expected rather than a bug: the decoder accepts instructions this
-    // core lacks; ARMv6-M faults on every misaligned access; the executor decides the
-    // alignment of LDM / STM / LDRD / STRD only for constant addresses.
+    let lacks = arch_lacks(&lay.profile, &c.code);
+    // A difference that is expected rather than a bug: armsim is not core-specific; QEMU runs
+    // CBZ / CBNZ / IT on its Cortex-M0; ARMv6-M faults on every misaligned access; the
+    // executor decides the alignment of LDM / STM / LDRD / STRD only for constant addresses.
+    // (The executor is told the core's profile: an instruction the core lacks is a trap for
+    // both it and QEMU.)
     let known_kind = |who: &str, want: &Outcome| -> Option<String> {
         let name = fault_name(cfsr, ipsr);
         let exception = !matches!(want.end, End::Return);
-        if exception && lacks && (cfsr & (UNDEFINSTR | NOCP | INVSTATE) != 0 || t.arch == Arch::V6M) {
-            return Some(format!("{name}: instruction not in {:?}", t.arch));
+        if who == "armsim" && exception && lacks {
+            return Some(format!("{name}: instruction not in {:?} (armsim has them all)", t.arch));
         }
-        // The harness leaves the FPU disabled (and M0/M3 have none); the executor does not
-        // know whether the core has one, so it executes floating-point instructions.
-        if exception && cfsr & NOCP != 0 && uses_coprocessor(&c.code) {
-            return Some(format!("{name}: floating-point instruction, FPU absent or disabled"));
+        if who == "executor" && t.arch == Arch::V6M && qemu_m0_runs_thumb2(&c.code) {
+            return Some("QEMU executes CBZ / CBNZ / IT on the Cortex-M0".into());
+        }
+        if who == "executor" && t.arch == Arch::V7M && qemu_m3_runs_dsp(&c.code) {
+            return Some("QEMU executes DSP instructions on the Cortex-M3".into());
+        }
+        // Cases armsim does not model (floating point) are filtered only on the memory they
+        // write: a read outside the harness's memory is a bus fault the executor cannot see.
+        if who == "executor" && c.reference.is_none() && cfsr & (PRECISERR | IMPRECISERR) != 0 {
+            return Some(format!("{name}: read outside the harness's memory"));
         }
         if exception && t.arch == Arch::V6M && unaligned_access(c) {
             return Some(format!("{name}: misaligned access (ARMv6-M) not modelled"));
@@ -1531,13 +1573,16 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
         .as_ref()
         .map(|r| r.reads.clone())
         .unwrap_or_else(|| full_window(lay, seed));
-    match executor_outcome(lay, &c.code, &c.st, mode, &reads) {
+    match executor_outcome(lay, seed, &c.code, &c.st, mode, &reads) {
         Err(_) => tally.exec_declined += 1,
         Ok(got) => {
             tally.exec_compared += 1;
             let d = differences(lay, seed, &want, &got, skip);
             if !d.is_empty() {
-                let known = known_kind("executor", &want);
+                let known = known_kind("executor", &want).or_else(|| {
+                    (c.class == "floating point" && nan_results(&d, &want, &got))
+                        .then(|| "NaN result: which NaN is left open by the model".to_string())
+                });
                 let what = known
                     .clone()
                     .unwrap_or_else(|| d[0].split(':').next().unwrap_or("").to_string());
@@ -1545,6 +1590,16 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
             }
         }
     }
+}
+
+/// Do QEMU and the executor differ only in r0 / r1, where both hold a NaN (`fp_op` moves a
+/// single-precision result to r0, a double-precision one to r0 and r1)?  Which NaN an
+/// operation returns (sign, payload) is left open by the model.
+fn nan_results(d: &[String], want: &Outcome, got: &Outcome) -> bool {
+    let nan32 = |w: u32| w & 0x7f80_0000 == 0x7f80_0000 && w & 0x007f_ffff != 0;
+    let nan64 = |lo: u32, hi: u32| hi & 0x7ff0_0000 == 0x7ff0_0000 && (hi & 0x000f_ffff != 0 || lo != 0);
+    let nan = |o: &Outcome| nan32(o.r[0]) || nan64(o.r[0], o.r[1]);
+    d.iter().all(|l| l.starts_with("r0:") || l.starts_with("r1:")) && nan(want) && nan(got)
 }
 
 /// Did armsim's run of the case make a misaligned access (a fault on ARMv6-M)?
@@ -1593,26 +1648,34 @@ fn generate(t: &Target, seed: u64, n: usize, batch_seed: u32) -> (Vec<Case>, BTr
             }
             Err(_) => {
                 // armsim does not model it: run it on QEMU if the executor accepts it and stays
-                // inside the harness's memory.
+                // inside the harness's memory, on this core and on one that has every
+                // instruction (QEMU runs some that its core lacks, see `qemu_m3_runs_dsp`).
                 let reads = full_window(&lay, batch_seed);
-                match run_exec(&lay, &code, &st, Mode::Concrete, &reads) {
-                    Ok(x)
-                        if matches!(x.end, End::Return | End::Trap(_))
+                let any = Layout {
+                    profile: Profile {
+                        fpu: lay.profile.fpu,
+                        ..Profile::ANY
+                    },
+                    ..lay
+                };
+                let stays = |l: &Layout| {
+                    run_exec(l, batch_seed, &code, &st, Mode::Concrete, &reads).is_ok_and(|x| {
+                        matches!(x.end, End::Return | End::Trap(_))
                             && x.mem.keys().all(|&a| lay.in_win(a))
-                            && (lay.win + 0x100..=lay.win + WIN_LEN).contains(&x.r[13]) =>
-                    {
-                        cases.push(Case {
-                            code,
-                            class,
-                            st,
-                            reference: None,
-                        })
-                    }
-                    _ => {
-                        *dropped
-                            .entry("not modelled by armsim, declined by the executor")
-                            .or_default() += 1
-                    }
+                            && (lay.win + 0x100..=lay.win + WIN_LEN).contains(&x.r[13])
+                    })
+                };
+                if stays(&lay) && stays(&any) {
+                    cases.push(Case {
+                        code,
+                        class,
+                        st,
+                        reference: None,
+                    });
+                } else {
+                    *dropped
+                        .entry("not modelled by armsim, declined by the executor")
+                        .or_default() += 1;
                 }
             }
         }

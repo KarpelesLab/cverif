@@ -30,7 +30,23 @@ reset:
     str     r2, [r0]
     adds    r0, #4
     b       1b
-2:  ldr     r0, =RAM_BASE + 0x3c00
+2:
+#ifdef HAS_FPU
+    @ Enable the floating-point unit (CPACR: full access to CP10 and CP11), without automatic
+    @ state preservation or lazy stacking (FPCCR = 0), so that every exception frame is the
+    @ basic one the handler reads.
+    ldr     r0, =0xe000ed88
+    ldr     r1, [r0]
+    ldr     r2, =0x00f00000
+    orrs    r1, r2
+    str     r1, [r0]
+    ldr     r0, =0xe000ef34
+    movs    r1, #0
+    str     r1, [r0]
+    dsb
+    isb
+#endif
+    ldr     r0, =RAM_BASE + 0x3c00
     msr     psp, r0
     movs    r0, #2
     msr     control, r0             @ Thread mode uses the process stack
@@ -51,6 +67,13 @@ run_case:
     ldr     r1, =saved_sp
     mov     r2, sp
     str     r2, [r1]
+#ifdef HAS_FPU
+    @ s0-s31 from the first words of the data window (as the executor is told), FPSCR = 0
+    ldr     r1, =RAM_BASE + 0x1000
+    .inst.w 0xec910a20              @ vldmia r1, {s0-s31}
+    movs    r1, #0
+    .inst.w 0xeee11a10              @ vmsr fpscr, r1
+#endif
     ldr     r1, [r0, #52]           @ sp: the word below it holds the entry address
     subs    r1, #4
     mov     sp, r1
