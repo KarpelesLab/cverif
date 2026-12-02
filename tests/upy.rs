@@ -110,6 +110,23 @@ impl Toolchain {
         Ok(obj)
     }
 
+    /// The file built with `-D<define>`, as a binary that differs from its source.
+    fn compile_with(&self, file: &str, level: &str, define: &str) -> PathBuf {
+        let src = corpus(file);
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let obj = tmp(&format!("{stem}-{}{level}-{define}.o", self.name));
+        build(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-std=gnu99", "-g", "-c", level])
+                .arg(format!("-D{define}"))
+                .arg(&src),
+            &obj,
+        )
+        .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc));
+        obj
+    }
+
     fn compile(&self, file: &str, level: &str) -> PathBuf {
         self.try_compile(&corpus(file), level)
             .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
@@ -269,6 +286,83 @@ fn guessed_targets_and_null_paths() {
                 "{ctx}\n{}",
                 describe(&r)
             );
+        }
+    }
+}
+
+/// What a caller hands to a callee that is compared as a call, and what it takes back, is
+/// all compared: a binary that differs in any of it is not proved, in either mode.
+#[test]
+fn calls_compared_as_calls_catch_differences() {
+    const MUTANTS: [(u32, &str); 11] = [
+        (1, "use_mix"),    // an argument is wrong
+        (2, "use_mix"),    // two arguments are swapped
+        (3, "use_mix"),    // another function of the same type is called
+        (4, "use_store"),  // a store the callee can see comes after the call
+        (5, "use_reload"), // memory the callee may change is not read again
+        (6, "use_tail"),   // the result is changed after the call
+        (7, "use_many"),   // an argument on the stack is wrong
+        (8, "use_wide"),   // half of a 64-bit argument is wrong
+        (9, "use_pt"),     // a structure passed by value differs
+        (10, "use_narrow"), // a narrow argument differs
+        (11, "use_twice"), // the call is missing
+    ];
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for modular in [true, false] {
+            let opts = || Options { modular, ..budget() };
+            let ctx = format!("calls.c {} modular={modular}", tc.name);
+            let r = check(&tc.compile("calls.c", "-Os"), &["calls.c"], opts());
+            all_proved(&r, &ctx, &[]);
+            if modular {
+                let f = r.funcs.iter().find(|f| f.name == "use_mix").unwrap();
+                assert_eq!(f.modulo, [("mix".to_string(), "PROVED".to_string())], "{ctx}");
+                assert!(f.unconditional, "{ctx}");
+            }
+            for (n, name) in MUTANTS {
+                let obj = tc.compile_with("calls.c", "-Os", &format!("MUTANT={n}"));
+                let r = check(&obj, &["calls.c"], opts());
+                assert!(
+                    matches!(status(&r, name), Status::Mismatch(_)),
+                    "{ctx}: mutant {n} in {name}\n{}",
+                    describe(&r)
+                );
+                // Out of budget the answer may be anything but a proof.
+                let tiny = Options { work_limit: 1, ..opts() };
+                let r = check(&obj, &["calls.c"], tiny);
+                assert_ne!(*status(&r, name), Status::Proved, "{ctx}: mutant {n} with no budget");
+            }
+        }
+    }
+}
+
+/// A function of another translation unit is a possible target of a call through a
+/// pointer even though that unit has a type of its own for the structure in its signature.
+#[test]
+fn compatible_types_across_units() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for (define, mutant) in [(None, false), (Some("MUTANT"), true)] {
+            let a = match define {
+                Some(d) => tc.compile_with("compat_a.c", "-Os", d),
+                None => tc.compile("compat_a.c", "-Os"),
+            };
+            let objs = [a, tc.compile("compat_b.c", "-Os")];
+            let linked = tmp(&format!("compat-{}-{mutant}.o", tc.name));
+            if let Err(e) = build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked) {
+                eprintln!("skipping: arm-none-eabi-ld -r failed: {e}");
+                return;
+            }
+            for modular in [true, false] {
+                let r = check(&linked, &["compat_a.c", "compat_b.c"], Options { modular, ..budget() });
+                let ctx = format!("compat {} mutant={mutant} modular={modular}\n{}", tc.name, describe(&r));
+                if mutant {
+                    assert!(matches!(status(&r, "dispatch"), Status::Mismatch(_)), "{ctx}");
+                } else if modular {
+                    assert_eq!(*status(&r, "dispatch"), Status::Proved, "{ctx}");
+                } else {
+                    // `dispatch` has the type too: following every target recurses.
+                    assert!(matches!(status(&r, "dispatch"), Status::Proved | Status::Bounded(_)), "{ctx}");
+                }
+            }
         }
     }
 }

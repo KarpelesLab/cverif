@@ -516,6 +516,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if !f.status.detail().is_empty() {
             line.push_str(&format!("  {}", f.status.detail()));
         }
+        // What the result rests on that is not itself proved.
+        let open: Vec<String> = (f.modulo.iter())
+            .filter(|m| m.1 != "PROVED")
+            .map(|m| format!("{}: {}", m.0, m.1))
+            .collect();
+        if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
+            line.push_str(&format!("  (modulo {})", open.join(", ")));
+        }
         println!("{line}");
     }
     for d in &r.data_issues {
@@ -534,6 +542,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
+    let proved = count(|s| matches!(s, Status::Proved));
+    let solid = r.funcs.iter().filter(|f| f.unconditional).count();
+    if r.funcs.iter().any(|f| !f.modulo.is_empty()) {
+        println!(
+            "                 of the proved, {solid} rest only on proved functions; {} call a function that is not",
+            proved - solid
+        );
+    }
     println!(
         "source coverage: {:5.1}%  ({} of {} statements and branches proved)",
         100.0 * r.src_coverage(),

@@ -122,6 +122,11 @@ pub struct FuncReport {
     pub work: u64,
     /// Why the function is not proved, and the path summaries that were asked for.
     pub detail: Option<Box<crate::explain::FuncDetail>>,
+    /// Functions this one calls that were compared as calls, not followed, with the verdict
+    /// each got on its own: the result holds provided they behave as their source says.
+    pub modulo: Vec<(String, String)>,
+    /// Proved, and so is (in the same sense) everything in `modulo`.
+    pub unconditional: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,6 +273,8 @@ struct Job<'a> {
     stray: std::cell::Cell<Option<u32>>,
     /// The targets of the source's calls through pointers on the current path, by event.
     targets: std::cell::RefCell<Vec<(usize, T)>>,
+    /// Every opaque function some path of the source called.
+    used: std::cell::RefCell<BTreeSet<u32>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -1215,6 +1222,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
         *job.targets.borrow_mut() = cx.indirect.clone();
+        job.used.borrow_mut().extend(
+            (cx.events.iter()).filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied()),
+        );
         job.trace.borrow_mut().0 = (cx.events.iter())
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
@@ -1653,6 +1663,8 @@ fn verify_attempt(
             conflicts: 0,
             work: 0,
             detail: None,
+            modulo: Vec::new(),
+            unconditional: false,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -1830,6 +1842,7 @@ fn verify_attempt(
         trace: Default::default(),
         stray: Default::default(),
         targets: Default::default(),
+        used: Default::default(),
         call_map: Default::default(),
     };
     let mut retry: Option<u32> = None;
@@ -2068,6 +2081,9 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    out.report.modulo = (job.used.borrow().iter())
+        .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
+        .collect();
     (out, retry)
 }
 
@@ -2249,6 +2265,36 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
+    }
+    // What each result rests on: the verdicts of the callees compared as calls.
+    let verdict: HashMap<String, String> = (report.funcs.iter())
+        .map(|f| (f.name.clone(), f.status.label().to_string()))
+        .collect();
+    for f in &mut report.funcs {
+        for m in &mut f.modulo {
+            m.1 = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
+        }
+    }
+    // Proved outright: the greatest set of proved functions closed under "calls" (a
+    // recursive function rests on itself, which is the usual induction).
+    let mut solid: HashSet<String> = (report.funcs.iter())
+        .filter(|f| matches!(f.status, Status::Proved))
+        .map(|f| f.name.clone())
+        .collect();
+    loop {
+        let drop: Vec<String> = (report.funcs.iter())
+            .filter(|f| solid.contains(&f.name) && f.modulo.iter().any(|m| !solid.contains(&m.0)))
+            .map(|f| f.name.clone())
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for d in drop {
+            solid.remove(&d);
+        }
+    }
+    for f in &mut report.funcs {
+        f.unconditional = solid.contains(&f.name);
     }
     check_data(prog, image, &env, &mut report);
 

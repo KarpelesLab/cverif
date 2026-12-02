@@ -248,6 +248,17 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             f.undefined_paths,
             f.millis
         );
+        let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
+        for (j, m) in f.modulo.iter().enumerate() {
+            let _ = write!(
+                o,
+                "{}{{\"name\":{},\"status\":{}}}",
+                if j > 0 { "," } else { "" },
+                json_str(&m.0),
+                json_str(&m.1.to_lowercase())
+            );
+        }
+        o.push(']');
         // Why the function is not proved: the goal, the path, both terms, the counterexample.
         if let Some(e) = f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
             let _ = write!(o, ",\"explanation\":{}", e.json(&names));
