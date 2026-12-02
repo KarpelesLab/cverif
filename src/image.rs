@@ -864,6 +864,9 @@ pub struct ElfMeta {
     pub relocs: Vec<RelocInfo>,
     /// Names of undefined symbols.
     pub undefined: Vec<String>,
+    /// Names of the functions a relocatable file defines weakly: the linker may put another
+    /// object's definition in their place.
+    pub weak_funcs: Vec<String>,
     /// Producer strings found in debug info or `.comment` (`clang version ...`, `GNU C17 ...`).
     pub producers: Vec<String>,
     /// A recorded command line (`.GCC.command.line`, from `-frecord-command-line`).
@@ -965,6 +968,9 @@ impl ElfMeta {
         for (i, (name, shndx, ty)) in syms.iter().enumerate() {
             if i != 0 && *shndx == 0 && *ty != 3 && !name.is_empty() {
                 m.undefined.push(name.clone());
+            }
+            if m.relocatable && *shndx != 0 && *ty == 2 && st[i * 16 + 12] >> 4 == 2 {
+                m.weak_funcs.push(name.clone());
             }
         }
         if !m.relocatable {
