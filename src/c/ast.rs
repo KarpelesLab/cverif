@@ -275,6 +275,9 @@ pub struct Program {
     pub ncov: u32,
     /// Coverage point -> (function index, location).
     pub cov_info: Vec<(u32, Loc)>,
+    /// Enumerated types are at least as wide as `int` (`-fno-short-enums`, the AAPCS variant
+    /// clang uses) instead of the smallest type that fits (`-fshort-enums`, GCC's bare-metal default).
+    pub int_enums: bool,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.

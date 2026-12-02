@@ -505,7 +505,7 @@ impl<'a> Parser<'a> {
     }
 
     fn enum_spec(&mut self) -> Res<TypeId> {
-        self.attrs()?;
+        let mut packed = self.attrs()?;
         let name = if self.tok().ident().is_some() && !self.is("{") {
             Some(self.ident()?)
         } else {
@@ -532,9 +532,12 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.attrs()?;
-        // arm-none-eabi defaults to -fshort-enums: the smallest type that holds all values.
-        let ty = if lo >= 0 {
+        packed |= self.attrs()?;
+        let ty = if self.prog.int_enums && !packed {
+            // -fno-short-enums: unsigned int unless a value is negative.
+            if lo >= 0 { UINT } else { INT }
+        } else if lo >= 0 {
+            // -fshort-enums (or a packed enum): the smallest type that holds all values.
             if hi <= 0xff {
                 UCHAR
             } else if hi <= 0xffff {
@@ -926,16 +929,31 @@ impl<'a> Parser<'a> {
                     if !braces && len.is_some_and(|n| idx >= n) {
                         break;
                     }
+                    let mut last = None;
+                    let mut designated = false;
                     if braces && self.eat("[") {
                         idx = self.const_expr()? as u32;
+                        if self.eat("...") {
+                            // GNU range designator: the same initializer for every index.
+                            last = Some(self.const_expr()? as u32);
+                        }
                         self.expect("]")?;
-                        self.expect("=")?;
+                        designated = true;
                     }
-                    if len.is_some_and(|n| idx >= n) {
+                    let last = last.unwrap_or(idx);
+                    if last < idx || len.is_some_and(|n| last >= n) {
                         return err(self.loc(), "excess elements in array initializer");
                     }
-                    self.initializer(elem, off + idx * esize, items, false)?;
-                    idx += 1;
+                    let start = self.pos;
+                    for i in idx..=last {
+                        self.pos = start;
+                        if designated {
+                            self.designated_rest(elem, off + i * esize, items)?;
+                        } else {
+                            self.initializer(elem, off + i * esize, items, false)?;
+                        }
+                    }
+                    idx = last + 1;
                     max = max.max(idx);
                     if !self.is(",") || (!braces && len.is_none()) {
                         break;
@@ -975,11 +993,22 @@ impl<'a> Parser<'a> {
                     if braces && self.is(".") {
                         self.pos += 1;
                         let name = self.ident()?;
-                        self.expect("=")?;
                         match rec.fields.iter().position(|f| f.name == name) {
                             Some(i) => idx = i,
                             None => return err(self.loc(), format!("no member named {name}")),
                         }
+                        if self.is(".") || self.is("[") {
+                            // Nested designator: `.a.b = x`, `.a[2] = x`.
+                            let f = rec.fields[idx].clone();
+                            self.designated_rest(f.ty, off + f.offset, items)?;
+                            idx += 1;
+                            if !self.is(",") {
+                                break;
+                            }
+                            self.pos += 1;
+                            continue;
+                        }
+                        self.expect("=")?;
                     }
                     let Some(f) = rec.fields.get(idx) else {
                         if braces {
@@ -1036,6 +1065,41 @@ impl<'a> Parser<'a> {
                 Ok(ty)
             }
         }
+    }
+
+    /// The rest of a designation after its first designator: more designators, then `=` and
+    /// the initializer of the designated sub-object.
+    fn designated_rest(&mut self, ty: TypeId, off: u32, items: &mut Vec<(u32, Expr)>) -> Res<TypeId> {
+        let loc = self.loc();
+        if self.eat("[") {
+            let Type::Array(elem, len) = *self.prog.ty(ty) else {
+                return err(loc, "array designator for a non-array");
+            };
+            let Some(esize) = self.prog.size_of(elem) else {
+                return err(loc, "array of incomplete type");
+            };
+            let idx = self.const_expr()? as u32;
+            self.expect("]")?;
+            if len.is_some_and(|n| idx >= n) {
+                return err(loc, "array designator out of range");
+            }
+            return self.designated_rest(elem, off + idx * esize, items);
+        }
+        if self.eat(".") {
+            let Type::Record(r) = *self.prog.ty(ty) else {
+                return err(loc, "member designator for a non-structure");
+            };
+            let name = self.ident()?;
+            let Some(f) = self.prog.records[r as usize].fields.iter().find(|f| f.name == name).cloned() else {
+                return err(loc, format!("no member named {name}"));
+            };
+            if f.bits.is_some() {
+                return err(loc, "nested designator for a bit-field");
+            }
+            return self.designated_rest(f.ty, off + f.offset, items);
+        }
+        self.expect("=")?;
+        self.initializer(ty, off, items, false)
     }
 
     fn func_body(&mut self, id: u32, ft: &Rc<FuncType>, d: &Declarator) -> Res<()> {

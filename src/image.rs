@@ -41,6 +41,9 @@ pub struct Image {
     pub comment: Option<String>,
     /// DW_AT_producer string if debug info is present (records the command-line flags).
     pub producer: Option<String>,
+    /// `Tag_ABI_enum_size` of the ARM build attributes: true when enumerated types take the
+    /// smallest type that fits, false when they are at least `int`.
+    pub short_enums: Option<bool>,
     /// Value of the static base register (r9) for code built with read-write position
     /// independence (`-frwpi`): the address its data offsets are relative to.
     pub static_base: Option<u32>,
@@ -175,6 +178,9 @@ impl Image {
                 });
             }
             let raw = || &bytes[s.offset..s.offset + s.size];
+            if s.name == ".ARM.attributes" {
+                img.short_enums = enum_size_attr(raw()).or(img.short_enums);
+            }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()
                     .split(|&c| c == 0)
@@ -459,6 +465,77 @@ impl Image {
     pub fn is_data_in_code(&self, addr: u32) -> bool {
         self.data_ranges.iter().any(|&(a, b)| addr >= a && addr < b)
     }
+}
+
+/// `Tag_ABI_enum_size` (26) from an `.ARM.attributes` section: 1 = smallest type, 2 = int.
+fn enum_size_attr(d: &[u8]) -> Option<bool> {
+    fn uleb(d: &[u8], o: &mut usize) -> Option<u64> {
+        let (mut v, mut sh) = (0u64, 0);
+        loop {
+            let b = *d.get(*o)?;
+            *o += 1;
+            v |= ((b & 0x7f) as u64) << sh;
+            sh += 7;
+            if b & 0x80 == 0 || sh > 63 {
+                return Some(v);
+            }
+        }
+    }
+    fn ntbs(d: &[u8], o: &mut usize) -> Option<()> {
+        *o += d.get(*o..)?.iter().position(|&c| c == 0)? + 1;
+        Some(())
+    }
+    if d.first() != Some(&b'A') {
+        return None;
+    }
+    let mut o = 1;
+    while o + 4 <= d.len() {
+        let len = u32le(d, o) as usize;
+        let end = (o + len).min(d.len());
+        let mut q = o + 4;
+        let vendor_start = q;
+        ntbs(d, &mut q)?;
+        if &d[vendor_start..q - 1] == b"aeabi" {
+            // Sub-sections: tag (1 = whole file), 4-byte length, attributes.
+            while q + 5 <= end {
+                let tag = d[q];
+                let sub_end = (q + u32le(d, q + 1) as usize).min(end);
+                let mut a = q + 5;
+                if tag == 1 {
+                    while a < sub_end {
+                        let t = uleb(d, &mut a)?;
+                        match t {
+                            4 | 5 | 67 => ntbs(d, &mut a)?,
+                            32 => {
+                                uleb(d, &mut a)?;
+                                ntbs(d, &mut a)?;
+                            }
+                            t if t > 32 && t % 2 == 1 => ntbs(d, &mut a)?,
+                            26 => {
+                                return match uleb(d, &mut a)? {
+                                    1 => Some(true),
+                                    2 => Some(false),
+                                    _ => None,
+                                };
+                            }
+                            _ => {
+                                uleb(d, &mut a)?;
+                            }
+                        }
+                    }
+                }
+                if sub_end <= q {
+                    break;
+                }
+                q = sub_end;
+            }
+        }
+        if end <= o {
+            break;
+        }
+        o = end;
+    }
+    None
 }
 
 fn sign_extend(v: u32, bits: u32) -> i32 {

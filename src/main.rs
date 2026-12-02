@@ -24,6 +24,8 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
+    -fshort-enums          Enumerated types take the smallest type that fits
+    -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
@@ -110,6 +112,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let d = it.next().ok_or("-D needs a macro")?;
                 a.copts.defines.push(split_define(&d));
             }
+            "-fshort-enums" => a.copts.short_enums = Some(true),
+            "-fno-short-enums" => a.copts.short_enums = Some(false),
             s if s.starts_with("-I") => a.copts.include_dirs.push(s[2..].into()),
             s if s.starts_with("-D") => a.copts.defines.push(split_define(&s[2..])),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -156,7 +160,11 @@ fn run(a: Args) -> Result<ExitCode, String> {
     if files.is_empty() {
         return Err("no C source files found".into());
     }
-    let prog = cverif::c::parse_files(&files, &a.copts)?;
+    let mut copts = a.copts.clone();
+    if copts.short_enums.is_none() {
+        copts.short_enums = image.short_enums;
+    }
+    let prog = cverif::c::parse_files(&files, &copts)?;
     let report = verify(&prog, &image, &a.opts);
     print_report(&report, &image, a.verbose);
     let bin_name = a.binary.display().to_string();

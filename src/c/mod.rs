@@ -13,11 +13,22 @@ use std::path::{Path, PathBuf};
 pub struct Options {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, String)>,
+    /// Size of enumerated types: `Some(true)` the smallest type that fits (`-fshort-enums`),
+    /// `Some(false)` at least `int`.  `None` means GCC's bare-metal ARM default, short enums.
+    pub short_enums: Option<bool>,
+}
+
+impl Options {
+    /// Options matching the ABI variant the binary records in its build attributes.
+    pub fn for_image(image: &crate::image::Image) -> Options {
+        Options { short_enums: image.short_enums, ..Default::default() }
+    }
 }
 
 /// Parse a set of C translation units into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
     let mut prog = ast::Program::new();
+    prog.int_enums = opts.short_enums == Some(false);
     let mut externs = parse::Externs::default();
     for path in paths {
         let mut pp = lex::Preprocessor::new(opts.include_dirs.clone(), &opts.defines).map_err(|e| fmt_err(&[], &e))?;

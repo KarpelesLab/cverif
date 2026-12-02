@@ -72,12 +72,11 @@ uint8_t crc8_nibble(uint8_t crc, uint8_t data) {
     return crc;
 }
 
-uint16_t fletcher16_8(const uint8_t p[8]) {
-    uint16_t a = 0, b = 0;
-    for (int i = 0; i < 8; i++) {
-        a = (uint16_t)((a + p[i]) % 255);
-        b = (uint16_t)((b + a) % 255);
-    }
+/* One Fletcher-16 step on the packed (b << 8 | a) state. */
+uint16_t fletcher16_step(uint16_t state, uint8_t data) {
+    unsigned a = state & 0xff, b = state >> 8;
+    a = (a + data) % 255;
+    b = (b + a) % 255;
     return (uint16_t)(b << 8 | a);
 }
 
