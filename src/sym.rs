@@ -482,6 +482,9 @@ impl Ctx {
         }
         if !self.ub.contains(&cond) {
             self.ub.push(cond);
+        } else if self.model.remove(&cond) {
+            // What was so far only the compilers' reading is now also what the standard says.
+            self.model_sat = None;
         }
         Ok(())
     }
@@ -916,6 +919,8 @@ pub struct Escaped {
     /// The object's private base address on the C side.
     pub base: T,
     pub size: u32,
+    /// The alignment the object's type requires: the callee may rely on it.
+    pub align: u32,
     /// For an object whose size is not a constant (a variable-length array, an `alloca` block):
     /// its size in bytes, the source's writes to it up to the call (`pre` is unused) and the
     /// memory that stands for its contents after the call (`post` is unused).

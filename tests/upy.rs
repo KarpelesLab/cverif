@@ -409,7 +409,9 @@ fn strict_aliasing_as_compilers_implement_it() {
 #[test]
 fn internal_functions_fitted_to_their_callers() {
     // (mutant, the functions one of which must be reported)
-    const MUTANTS: [(u32, &[&str]); 8] = [
+    const MUTANTS: [(u32, &[&str]); 10] = [
+        (9, &["first_of", "nth_word"]),
+        (10, &["note", "note_both"]),
         (1, &["emit"]),
         (2, &["emit_w1"]),
         (3, &["scale"]),
@@ -425,10 +427,19 @@ fn internal_functions_fitted_to_their_callers() {
                 let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
                 let opts = || Options { modular, ..budget() };
                 let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
-                all_proved(&r, &ctx, &[]);
+                // Two loops over a string, one of them in a callee that is followed.
+                all_proved(&r, &ctx, &["first_of", "nth_word"]);
                 // Never a condition on a function that can be entered from elsewhere.
                 for f in &r.funcs {
-                    let fitted = ["emit", "scale", "scale_twice", "bump", "unused_arg", "always_five"];
+                    let fitted = [
+                        "emit",
+                        "scale",
+                        "scale_twice",
+                        "bump",
+                        "unused_arg",
+                        "always_five",
+                        "note",
+                    ];
                     assert!(
                         f.given.is_none() || fitted.contains(&f.name.as_str()),
                         "{ctx}: {} is verified for some arguments only\n{}",
@@ -452,6 +463,33 @@ fn internal_functions_fitted_to_their_callers() {
                             describe(&r)
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A program with its own `memcpy` and `memset`, whose callers the compiler built against
+/// the C library's meaning of those names.
+#[test]
+fn own_memcpy_is_the_library_function_to_its_callers() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-Oz", "-O2"] {
+            let level = if tc.cc == GCC && level == "-Oz" { "-O1" } else { level };
+            for modular in [true, false] {
+                let ctx = format!("libmem.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("libmem.c", level), &["libmem.c"], opts());
+                // The definitions themselves are loops.
+                all_proved(&r, &ctx, &["memcpy", "memset"]);
+                for (n, name) in [(1, "checked_copy"), (2, "fill_packet"), (3, "clear")] {
+                    let obj = tc.compile_with("libmem.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["libmem.c"], opts());
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
                 }
             }
         }

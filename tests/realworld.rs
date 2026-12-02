@@ -185,6 +185,9 @@ fn check(obj: &Path, src: &Path) -> Report {
         .spawn(move || {
             // GCC and Clang disagree on the size of enumerated types; the binary says which.
             let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
+            // clang moves a load through one structure type past a store through another
+            // (rw_proto.c `hdr_parse`): the default holds the source to strict aliasing as
+            // compilers implement it, and says which results needed that.
             let opts = Options {
                 work_limit: 30_000,
                 time_limit: Duration::from_secs(900),

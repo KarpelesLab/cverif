@@ -161,3 +161,22 @@ char first_of(unsigned n) {
     return nth_word(n)[0];
 #endif
 }
+
+/* A result that no caller uses: clang does not compute it. */
+NOINLINE static int note(int x, int *count) {
+#if MUTANT == 10
+    sink(x, 12);
+#else
+    sink(x, 11);
+#endif
+    if (x < 0) {
+        return 0;
+    }
+    *count += 1;
+    return 1;
+}
+
+void note_both(int a, int b, int *count) {
+    note(a, count);
+    (void)note(b, count);
+}

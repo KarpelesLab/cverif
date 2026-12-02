@@ -38,6 +38,11 @@ pub struct Callers {
     pub private: Vec<bool>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
+    /// A `private` function none of whose calls uses the result: every call is an
+    /// expression statement.  The compiler need not compute the result at all (clang
+    /// removes it), so it is not compared, and the binary's callers are verified with an
+    /// unknown value in the result register after the call.
+    pub result_unused: Vec<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +62,10 @@ struct Scan<'a> {
     caller: u32,
     /// Parameters of the caller that it assigns to or takes the address of.
     dirty: Vec<BTreeSet<u32>>,
+    /// Functions with a call whose result is used.
+    used: Vec<bool>,
+    /// The expression being visited is a whole expression statement.
+    statement: bool,
 }
 
 fn direct(e: &Expr) -> Option<u32> {
@@ -128,7 +137,13 @@ impl Scan<'_> {
     }
 
     fn expr(&mut self, e: &Expr) {
+        let statement = std::mem::take(&mut self.statement);
         match &e.kind {
+            // `(void)f(x);`
+            EK::Cast(a) if statement && matches!(a.kind, EK::Call(..)) => {
+                self.statement = true;
+                self.expr(a);
+            }
             EK::Func(f) => self.taken[*f as usize] = true,
             EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Prev | EK::VlaLive(_) => {}
             EK::Addr(a) => {
@@ -177,6 +192,9 @@ impl Scan<'_> {
             EK::Call(f, args) => {
                 match direct(f) {
                     Some(callee) => {
+                        if !statement {
+                            self.used[callee as usize] = true;
+                        }
                         let params = &self.prog.funcs[callee as usize].ty.params;
                         let vals = (args.iter().enumerate())
                             .map(|(i, a)| params.get(i).map_or(Arg::Unknown, |&t| self.arg(a, t)))
@@ -200,6 +218,8 @@ pub fn callers(prog: &Program) -> Callers {
         calls: Vec::new(),
         caller: 0,
         dirty: vec![BTreeSet::new(); n],
+        used: vec![false; n],
+        statement: false,
     };
     for g in &prog.globals {
         if let Some(init) = &g.init {
@@ -221,7 +241,10 @@ pub fn callers(prog: &Program) -> Callers {
         for b in &body.blocks {
             for op in &b.ops {
                 match &op.kind {
-                    OpKind::Eval(e) => scan.expr(e),
+                    OpKind::Eval(e) => {
+                        scan.statement = true;
+                        scan.expr(e);
+                    }
                     OpKind::Init { items, .. } => items.iter().for_each(|(_, e)| scan.expr(e)),
                 }
             }
@@ -320,8 +343,10 @@ pub fn callers(prog: &Program) -> Callers {
             callers[*callee as usize].push(*caller);
         }
     }
+    let void = |i: usize| prog.funcs[i].ty.ret == super::ast::VOID;
     Callers {
         given: sets,
+        result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         private: eligible,
         callers,
     }

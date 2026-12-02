@@ -48,6 +48,10 @@ pub struct CEnv<'a> {
     /// Per function and parameter, the values its callers pass when the function can only
     /// be entered from them (see `c::callers`; filled in by the verifier).
     pub callers: crate::c::callers::Callers,
+    /// Functions whose code in this binary callers may not rely on: an object file defines
+    /// them weakly, and the linker may put another definition in their place.  A call to one
+    /// is always compared as a call.
+    pub replaceable: Vec<bool>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Which type-based aliasing rules the source is held to.
@@ -588,6 +592,7 @@ impl<'a> CEnv<'a> {
             callable: Vec::new(),
             library: Vec::new(),
             callers: Default::default(),
+            replaceable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             aliasing: Aliasing::default(),
         };
@@ -1128,6 +1133,15 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
         return true;
     }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    // Members of two structure types neither of which is part of the other: GCC tells them
+    // apart by the structure types alone, whatever the type of the members (a `uint8_t`
+    // member included).
+    if let (Some(a), Some(b)) = (record_of(p, x.base), record_of(p, y.base))
+        && !record_contains_record(p, a, b, 0)
+        && !record_contains_record(p, b, a, 0)
+    {
+        return false;
+    }
     if rx == Class::Char || ry == Class::Char || rx == Class::Other || ry == Class::Other {
         return true;
     }
@@ -1185,6 +1199,9 @@ pub struct CExec<'a> {
     objs: HashMap<T, (u32, String)>,
     /// Declared types of the local variables among them.
     obj_types: HashMap<T, TypeId>,
+    /// Alignment of the objects that have one other than a word's: the binary must give an
+    /// object whose address a callee receives a place aligned for its type.
+    obj_aligns: HashMap<T, u32>,
     /// Those among them whose size is not a constant: base -> size in bytes.
     dyn_objs: HashMap<T, T>,
     /// Number of objects of dynamic size created on this path.
@@ -1291,6 +1308,7 @@ impl<'a> CExec<'a> {
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             obj_types: HashMap::new(),
+            obj_aligns: HashMap::new(),
             dyn_objs: HashMap::new(),
             dyn_count: 0,
             escaped: Vec::new(),
@@ -2014,13 +2032,18 @@ impl<'a> CExec<'a> {
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
-                        } else if let Some(osize) = p.size_of(ty)
-                            && self.env.aliasing != Aliasing::Off
+                        } else if self.env.aliasing == Aliasing::Compiler
                             && !p.may_alias
+                            && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
                         {
-                            // Structures of unrelated types are distinct objects.
+                            // Structures of unrelated types are distinct objects.  Not so
+                            // by the letter of the standard: allocated storage may be reused
+                            // for another type, and a load followed by a store of the other
+                            // type is then defined.  It is what GCC and clang assume all the
+                            // same (they exchange the two), so it belongs to the compilers'
+                            // model: used last, and a proof that needs it says so.
                             let d1 = ctx.tm.sub(a, other);
                             let n1 = ctx.tm.konst(32, osize as u64);
                             let in1 = ctx.tm.ult(d1, n1);
@@ -2029,9 +2052,7 @@ impl<'a> CExec<'a> {
                             let in2 = ctx.tm.ult(d2, n2);
                             let any = ctx.tm.or(in1, in2);
                             let ok = ctx.tm.not(any);
-                            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                                ctx.ub.push(ok);
-                            }
+                            ctx.assume_model(ok)?;
                         }
                     }
                     if self.claims.len() < 64 {
@@ -2442,6 +2463,13 @@ impl<'a> CExec<'a> {
                 }
                 let bytes = ctx.tm.scale(n, *es as u64);
                 let base = self.alloca(ctx, bytes)?;
+                // `alloca` memory suits any type; an array's elements are aligned for their
+                // size at most.
+                let align = match decl {
+                    Some(_) => 1u32 << (*es).max(1).trailing_zeros().min(3),
+                    None => 8,
+                };
+                self.obj_aligns.insert(base, align);
                 if let Some(d) = decl {
                     self.frames.last_mut().unwrap().vlas.push((*d, base));
                 }
@@ -3156,6 +3184,7 @@ impl<'a> CExec<'a> {
                 }
                 out.push(Escaped {
                     base,
+                    align: self.obj_aligns.get(&base).copied().unwrap_or(4),
                     size: 0,
                     dynamic: Some(Box::new(crate::sym::DynEscaped {
                         size: total,
@@ -3190,6 +3219,7 @@ impl<'a> CExec<'a> {
             out.push(Escaped {
                 base,
                 size,
+                align: self.obj_aligns.get(&base).copied().unwrap_or(4),
                 dynamic: None,
                 name,
                 pre,
@@ -3277,6 +3307,7 @@ impl<'a> CExec<'a> {
             let base = ctx.private_base(&name);
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             self.obj_types.insert(base, l.ty);
+            self.obj_aligns.insert(base, p.align_of(l.ty).clamp(1, 8));
             locals.push(base);
         }
         for (i, &v) in args.unwrap_or(&[]).iter().enumerate().take(f.nparams) {
