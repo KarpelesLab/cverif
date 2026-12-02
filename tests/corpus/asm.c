@@ -177,10 +177,10 @@ u32 as_svc(u32 x) {
 
 /* --- functions written in assembly --------------------------------------------------- */
 
-/* Only assembly, and not instructions that have a meaning here. */
+/* Only assembly, and not instructions that have a meaning here (the stack pointer). */
 __attribute__((noinline)) void as_raw(void) {
-    __asm volatile("mov r3, r3\n"
-                   "mov r2, r2\n" : : : "r2", "r3");
+    __asm volatile("mov r3, sp\n"
+                   "mov r2, r3\n" : : : "r2", "r3");
 }
 
 __attribute__((naked, noinline)) u32 as_naked(u32 a) {

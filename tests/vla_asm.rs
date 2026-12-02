@@ -358,8 +358,11 @@ fn asm_baseline(tc: &Toolchain, level: &str) -> Report {
         let detail = f.status.detail();
         let ok = match (f.name.as_str(), &f.status) {
             // Written in assembly: nothing to compare with, and said so.
-            ("as_raw" | "as_naked", Status::Unsupported(_)) => detail.contains("assembly"),
-            ("as_raw" | "as_naked", _) => false,
+            ("as_raw", Status::Unsupported(_)) => detail.contains("assembly"),
+            ("as_raw", _) => false,
+            // A naked function is its asm text, byte for byte.
+            ("as_naked", Status::Proved) => f.note.as_deref() == Some("by identity with the asm text"),
+            ("as_naked", _) => false,
             // A frame slot changes between the two returns of the routine: not followed.
             ("as_try_volatile", Status::Inconclusive(_)) => detail.contains("return"),
             ("as_try_volatile", _) => false,
@@ -458,14 +461,15 @@ fn inline_assembly_mutants_are_rejected() {
 }
 
 /// Assembly the front end has no meaning for makes the function unsupported, with the text.
+/// (Ordinary instructions have one: the source side executes them.)
 #[test]
 fn unmodelled_assembly_is_refused() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vla_asm");
     std::fs::create_dir_all(&dir).unwrap();
     let cases = [
         (
-            "int f(int x) { __asm volatile(\"adds r0, #1\"); return x; }",
-            "adds r0, #1",
+            "int f(int x) { __asm volatile(\"ldr r0, [sp]\"); return x; }",
+            "ldr r0, [sp]",
         ),
         (
             "int f(int x) { __asm volatile(\"msr msp, %0\" : : \"r\"(x)); return x; }",
@@ -474,10 +478,6 @@ fn unmodelled_assembly_is_refused() {
         (
             "int f(int x) { int y; __asm volatile(\"mrs %0, apsr\" : \"=r\"(y)); return y; }",
             "apsr",
-        ),
-        (
-            "__attribute__((naked)) int f(int x) { __asm volatile(\"bx lr\"); }",
-            "assembly",
         ),
     ];
     for (i, (text, why)) in cases.iter().enumerate() {
@@ -491,4 +491,11 @@ fn unmodelled_assembly_is_refused() {
             .unwrap_or_else(|| panic!("case {i} was accepted"));
         assert!(reason.contains(why), "case {i}: {reason}");
     }
+    // A naked function has no C semantics either, but it is verified by identity with its
+    // text rather than refused, and its callers see an external function.
+    let path = dir.join("asm_naked.c");
+    std::fs::write(&path, "__attribute__((naked)) int f(int x) { __asm volatile(\"bx lr\"); }").unwrap();
+    let prog = cverif::c::parse_files(&[path], &Default::default()).expect("parse");
+    let f = prog.funcs.iter().find(|f| &*f.name == "f").expect("f");
+    assert!(f.opaque && f.unsupported.is_none(), "{:?}", f.unsupported);
 }

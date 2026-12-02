@@ -78,6 +78,13 @@ pub struct Parser<'a> {
     /// Likewise the `naked` and `returns_twice` attributes.
     naked_seen: bool,
     returns_twice_seen: bool,
+    /// The last asm label (`asm("name")` after a declarator).
+    asm_label: Option<String>,
+    /// Local register variables of the current function: local -> register.
+    local_regs: HashMap<u32, u8>,
+    /// The body being parsed is that of a `naked` function: its assembly is not executed but
+    /// compared with the binary as text, so it need not have a meaning of its own.
+    in_naked: bool,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
     /// Parameter types declared between the declarator and the body of an old-style definition.
@@ -220,6 +227,9 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         local_inlines: HashMap::new(),
         naked_seen: false,
         returns_twice_seen: false,
+        asm_label: None,
+        local_regs: HashMap::new(),
+        in_naked: false,
         aligned: 0,
         knr_types: HashMap::new(),
     };
@@ -329,7 +339,13 @@ impl<'a> Parser<'a> {
     fn attrs(&mut self) -> Res<bool> {
         let mut packed = false;
         loop {
-            if self.is_kw("__attribute__") || self.is_kw("asm") || self.is_kw("_Alignas") {
+            if self.is_kw("__attribute__") || self.is_asm_kw() || self.is_kw("_Alignas") {
+                if self.is_asm_kw()
+                    && self.peek_at(1).is_punct("(")
+                    && let Tok::Str(b) = &self.peek_at(2).tok
+                {
+                    self.asm_label = Some(String::from_utf8_lossy(b).into_owned());
+                }
                 if self.is_kw("_Alignas") && self.peek_at(1).is_punct("(") {
                     let save = self.pos;
                     self.pos += 2;
@@ -991,29 +1007,22 @@ impl<'a> Parser<'a> {
         if self.is_kw("_Static_assert") {
             return self.static_assert();
         }
-        if self.is_kw("__asm") && self.peek_at(1).is_punct("(") {
-            // File-scope assembly: nothing a C function can be compared with.
-            self.pos += 1;
-            let mut depth = 0usize;
-            loop {
-                if self.is("(") {
-                    depth += 1;
-                } else if self.is(")") {
-                    depth -= 1;
-                } else if matches!(self.tok().tok, Tok::Eof) {
-                    return err(self.loc(), "unterminated assembly");
-                }
-                self.pos += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            return self.expect(";");
-        }
         self.noreturn_seen = false;
         self.gnu_inline_seen = false;
         self.naked_seen = false;
         self.returns_twice_seen = false;
+        if self.is_asm_kw() {
+            // File-scope asm: code or data the source defines in assembly.
+            let loc = self.loc();
+            self.pos += 1;
+            while self.eat_kw("volatile") || self.eat_kw("inline") {}
+            self.expect("(")?;
+            let text = String::from_utf8_lossy(&self.string_literal()).into_owned();
+            self.expect(")")?;
+            self.expect(";")?;
+            self.prog.file_asm.push((loc, text));
+            return Ok(());
+        }
         let (base, spec) = self.declspec()?;
         if self.eat(";") {
             return Ok(());
@@ -1076,6 +1085,9 @@ impl<'a> Parser<'a> {
                 if self.returns_twice_seen {
                     self.prog.returns_twice.insert(name.clone());
                 }
+                if self.naked_seen {
+                    self.prog.naked.insert(name.clone());
+                }
                 if self.is("{") {
                     let start = self.pos;
                     let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
@@ -1083,15 +1095,13 @@ impl<'a> Parser<'a> {
                     // (which then are not ones the front end has a meaning for, see below).
                     let naked = self.naked_seen;
                     let asm_body = naked || self.body_is_asm();
+                    self.in_naked = naked;
                     let parsed = self.func_body(id, &ft, &d);
+                    self.in_naked = false;
                     if parsed.is_ok() && naked {
-                        let file = self.prog.files.get(d.loc.file as usize).cloned().unwrap_or_default();
-                        let f = &mut self.prog.funcs[id as usize];
-                        f.opaque = true;
-                        f.unsupported = Some(format!(
-                            "assembly: a naked function has no C semantics ({file}:{})",
-                            d.loc.line
-                        ));
+                        // No C semantics: the function is verified by identity with its text
+                        // (see `verify`), and its callers treat it as defined elsewhere.
+                        self.prog.funcs[id as usize].opaque = true;
                     }
                     if let Err(e) = parsed {
                         // Something in the body is beyond the front end.  Keep the rest of the
@@ -1586,6 +1596,7 @@ impl<'a> Parser<'a> {
         self.vla_sizes.clear();
         self.vla_live.clear();
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
+        self.local_regs.clear();
         self.cur_ret = ft.ret;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
@@ -1663,9 +1674,11 @@ impl<'a> Parser<'a> {
             self.last_const = spec.is_const;
             self.vla_dim = None;
             self.vla_ok = !spec.typedef && !spec.is_static && !spec.is_extern;
+            self.asm_label = None;
             let d = self.declarator(base);
             self.vla_ok = false;
             let d = d?;
+            let label = self.asm_label.take();
             if let Some(count) = self.vla_dim.take() {
                 let name = d.name.clone().unwrap_or_else(|| "?".into());
                 let Type::Array(elem, None) = self.prog.ty(d.ty).clone() else {
@@ -1737,6 +1750,19 @@ impl<'a> Parser<'a> {
                     format!("declarator name expected, found '{}'", self.tok().text()),
                 );
             };
+            if let Some(l) = &label
+                && !spec.is_static
+                && !spec.is_extern
+                && !matches!(self.prog.ty(d.ty), Type::Func(_))
+            {
+                // A local register variable: the register it occupies when it is an asm operand.
+                match crate::thumb::asm::reg_of(&l.to_ascii_lowercase()) {
+                    Some(r) if r < 13 => {
+                        self.local_regs.insert(self.locals.len() as u32, r);
+                    }
+                    _ => return err(d.loc, format!("register variable in `{l}` is not modelled")),
+                }
+            }
             if spec.typedef {
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
@@ -2073,175 +2099,148 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An inline assembly statement.  A small set of M-profile system instructions is given a
-    /// meaning: each is an observable event that the binary must reproduce with the same
-    /// instruction, in the same order relative to calls and volatile accesses.
-    ///
-    /// * `cpsid` / `cpsie` with `i`, `f` or `if`; `wfi`, `wfe`, `sev`, `yield`; `dsb`, `dmb`, `isb`
-    ///   (optionally `sy`); `bkpt N`, `svc N`;
-    /// * `mrs %0, REG` with a register output operand: the value read is unknown;
-    /// * `msr REG, %0` with a register input operand: the value written is compared;
-    /// * `nop` is no event (the binary is free to pad with it, and timing is not modelled).
-    ///
-    /// `REG` is one of primask, basepri, basepri_max, faultmask, control, msp, psp, ipsr (the
-    /// stack pointers and control only for reading).  Anything else is refused.
+    fn is_asm_kw(&self) -> bool {
+        self.is_kw("asm") || self.is_kw("__asm") || self.is_kw("__asm__")
+    }
+
+    /// Eat one `:` of an asm statement (`::` is lexed as one token by some front ends).
+    fn asm_colon(&mut self, pending: &mut bool) -> bool {
+        if *pending {
+            *pending = false;
+            return true;
+        }
+        if self.eat(":") {
+            return true;
+        }
+        if self.eat("::") {
+            *pending = true;
+            return true;
+        }
+        false
+    }
+
+    /// `asm [volatile] [inline] ( template [: outputs [: inputs [: clobbers [: labels]]]] );`
     fn asm_stmt(&mut self, loc: Loc) -> Res<Stmt> {
         self.pos += 1;
-        while self.eat_kw("volatile") || self.eat_kw("__volatile__") || self.eat_kw("inline") {}
-        if self.is_kw("goto") {
-            return err(loc, "inline assembly is not modelled: asm goto");
+        let mut volatile = false;
+        let mut goto = false;
+        loop {
+            if self.eat_kw("volatile") || self.eat_kw("__volatile") {
+                volatile = true;
+            } else if self.eat_kw("inline") || self.eat_kw("__inline") {
+            } else if self.eat_kw("goto") {
+                goto = true;
+            } else {
+                break;
+            }
+        }
+        if goto {
+            return err(loc, "asm goto is not modelled");
         }
         self.expect("(")?;
         if !matches!(self.tok().tok, Tok::Str(_)) {
-            return err(loc, "inline assembly: template string expected");
+            return err(self.loc(), "asm template string expected");
         }
-        let text = self.string_literal();
-        let text = String::from_utf8_lossy(&text).replace('\0', "");
-        let refuse = |why: &str| -> Res<Stmt> {
-            let shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            err(loc, format!("inline assembly is not modelled: `{shown}`{why}"))
+        let template = String::from_utf8_lossy(&self.string_literal()).into_owned();
+        let mut asm = Asm {
+            template,
+            volatile,
+            basic: true,
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            clobbers: Vec::new(),
         };
-        // Operand lists: outputs, inputs, clobbers.  `::` is not a token of its own here.
-        // (symbolic name, constraint, expression) of the outputs, inputs and clobbers
-        type Operand = (Option<Rc<str>>, String, Option<Expr>);
-        let mut lists: [Vec<Operand>; 3] = Default::default();
-        for (k, list) in lists.iter_mut().enumerate() {
-            if !self.eat(":") {
-                break;
+        let mut pending = false;
+        if self.asm_colon(&mut pending) {
+            asm.basic = false;
+            // An asm without outputs is implicitly volatile.
+            asm.outputs = self.asm_operands(true, &mut pending)?;
+            if asm.outputs.is_empty() {
+                asm.volatile = true;
             }
-            while !self.is(":") && !self.is(")") {
-                let mut name = None;
-                if k < 2 && self.eat("[") {
-                    name = Some(self.ident()?);
-                    self.expect("]")?;
-                }
-                if !matches!(self.tok().tok, Tok::Str(_)) {
-                    return err(self.loc(), "inline assembly: constraint string expected");
-                }
-                let c = self.string_literal();
-                let c = String::from_utf8_lossy(&c).replace('\0', "");
-                let e = if k < 2 {
-                    self.expect("(")?;
-                    let e = self.expr()?;
-                    self.expect(")")?;
-                    Some(e)
-                } else {
-                    None
-                };
-                list.push((name, c, e));
-                if !self.eat(",") {
-                    break;
+            if self.asm_colon(&mut pending) {
+                asm.inputs = self.asm_operands(false, &mut pending)?;
+                if self.asm_colon(&mut pending) {
+                    while let Tok::Str(_) = self.tok().tok {
+                        let c = String::from_utf8_lossy(&self.string_literal())
+                            .trim()
+                            .to_ascii_lowercase();
+                        asm.clobbers.push(c);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    if pending || self.is(":") || self.is("::") {
+                        return err(loc, "asm goto is not modelled");
+                    }
                 }
             }
         }
         self.expect(")")?;
         self.expect(";")?;
-        let [outs, ins, clobbers] = lists;
-        let memory = clobbers.iter().any(|c| c.1 == "memory");
-        // Which operand a `%0` / `%[name]` reference designates: outputs first, then inputs.
-        let operand = |r: &str| -> Option<usize> {
-            let r = r.strip_prefix('%')?;
-            if let Some(n) = r.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-                return outs.iter().chain(ins.iter()).position(|o| o.0.as_deref() == Some(n));
-            }
-            r.parse::<usize>().ok().filter(|&i| i < outs.len() + ins.len())
-        };
-        let number = |s: &str| -> Option<u64> {
-            let s = s.strip_prefix('#').unwrap_or(s);
-            match s.strip_prefix("0x") {
-                Some(h) => u64::from_str_radix(h, 16).ok(),
-                None => s.parse::<u64>().ok(),
-            }
-        };
-        const READABLE: &[&str] = &[
-            "primask",
-            "basepri",
-            "basepri_max",
-            "faultmask",
-            "control",
-            "msp",
-            "psp",
-            "ipsr",
-        ];
-        const WRITABLE: &[&str] = &["primask", "basepri", "basepri_max", "faultmask"];
-        let mut stmts = Vec::new();
-        for line in text.split(['\n', ';']) {
-            let line = line.split("//").next().unwrap_or("").split('@').next().unwrap_or("");
-            let words: Vec<String> = line
-                .replace(',', " , ")
-                .split_whitespace()
-                .map(|w| w.to_ascii_lowercase())
-                .collect();
-            let w: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
-            let event = |name: String, input: Option<Expr>, output: bool| Expr {
-                kind: EK::Asm(Box::new(AsmInsn {
-                    name: name.into(),
-                    input,
-                    output,
-                    memory,
-                })),
-                ty: UINT,
-                loc,
-            };
-            let e = match w[..] {
-                [] | ["nop"] => continue,
-                ["cpsid" | "cpsie", "i" | "f" | "if"] => event(format!("{} {}", w[0], w[1]), None, false),
-                ["wfi" | "wfe" | "sev" | "yield"] => event(w[0].to_string(), None, false),
-                ["dsb" | "dmb" | "isb"] | ["dsb" | "dmb" | "isb", "sy" | "#15" | "15" | "0xf" | "#0xf"] => {
-                    event(w[0].to_string(), None, false)
-                }
-                ["bkpt" | "svc", n] => match number(n) {
-                    Some(n) if n < 256 => event(format!("{} {n}", w[0]), None, false),
-                    _ => return refuse(""),
-                },
-                ["mrs", r, ",", reg] if READABLE.contains(&reg) => {
-                    let Some(i) = operand(r).filter(|&i| i < outs.len()) else {
-                        return refuse(": the destination must be an output operand");
-                    };
-                    let (_, c, lv) = &outs[i];
-                    if !matches!(c.trim_start_matches(['=', '&']), "r" | "l") {
-                        return refuse(": the output operand must be a register (\"=r\")");
-                    }
-                    let lv = lv.clone().unwrap();
-                    if !Self::is_lvalue(&lv) || !self.prog.is_integer(lv.ty) {
-                        return refuse(": the output operand must be an integer lvalue");
-                    }
-                    let ty = self.prog.unqual(lv.ty);
-                    let v = self.conv(event(format!("mrs {reg}"), None, true), ty);
-                    Expr {
-                        kind: EK::Assign(Box::new(lv), Box::new(v)),
-                        ty,
-                        loc,
-                    }
-                }
-                ["msr", reg, ",", r] if WRITABLE.contains(&reg) => {
-                    let Some(i) = operand(r).filter(|&i| i >= outs.len()) else {
-                        return refuse(": the source must be an input operand");
-                    };
-                    let (_, c, v) = &ins[i - outs.len()];
-                    if !matches!(c.as_str(), "r" | "l") {
-                        return refuse(": the input operand must be a register (\"r\")");
-                    }
-                    let v = v.clone().unwrap();
-                    let v = self.rval(v);
-                    if !self.prog.is_integer(v.ty) || self.prog.size_of(v.ty).unwrap_or(8) > 4 {
-                        return refuse(": the input operand must be an integer of at most 32 bits");
-                    }
-                    // The register holds the value converted to its promoted type.
-                    let pt = self.promote(v.ty);
-                    let v = self.conv(v, pt);
-                    let v = self.conv(v, UINT);
-                    event(format!("msr {reg}"), Some(v), false)
-                }
-                _ => return refuse(""),
-            };
-            stmts.push(Stmt { kind: SK::Expr(e), loc });
+        // A statement that cannot be given a meaning makes the function unsupported (and, if
+        // the body is nothing but assembly, a function written in assembly: see above).
+        if !self.in_naked
+            && let Err(why) = crate::c::exec::asm::check_meaning(&asm)
+        {
+            let shown: String = asm.template.split_whitespace().collect::<Vec<_>>().join(" ");
+            return err(loc, format!("inline assembly is not modelled: `{shown}`: {why}"));
         }
-        // Operands no instruction refers to are simply unused.
         Ok(Stmt {
-            kind: SK::Block(stmts),
+            kind: SK::Expr(Expr {
+                kind: EK::Asm(Rc::new(asm)),
+                ty: VOID,
+                loc,
+            }),
             loc,
         })
+    }
+
+    fn asm_operands(&mut self, outputs: bool, pending: &mut bool) -> Res<Vec<AsmOperand>> {
+        let mut ops = Vec::new();
+        if *pending {
+            return Ok(ops);
+        }
+        while self.is("[") || matches!(self.tok().tok, Tok::Str(_)) {
+            let name = if self.eat("[") {
+                let n = self.ident()?;
+                self.expect("]")?;
+                Some(n)
+            } else {
+                None
+            };
+            let loc = self.loc();
+            let constraint = String::from_utf8_lossy(&self.string_literal()).into_owned();
+            self.expect("(")?;
+            let e = self.expr()?;
+            self.expect(")")?;
+            let memory = constraint.contains(['m', 'Q', 'o', 'V']) && !constraint.contains(['r', 'l', 'h', 'g']);
+            let reg = match &e.kind {
+                EK::Local(v) => self.local_regs.get(v).copied(),
+                _ => None,
+            };
+            let expr = if outputs || memory {
+                if !Self::is_lvalue(&e) {
+                    return err(loc, "asm output operand is not an lvalue");
+                }
+                e
+            } else {
+                self.rval(e)
+            };
+            if outputs && !constraint.starts_with(['=', '+']) {
+                return err(loc, format!("asm output constraint `{constraint}` lacks `=` or `+`"));
+            }
+            ops.push(AsmOperand {
+                name,
+                constraint,
+                expr,
+                reg,
+            });
+            if !self.eat(",") {
+                break;
+            }
+        }
+        Ok(ops)
     }
 
     fn cond_expr(&mut self) -> Res<Expr> {

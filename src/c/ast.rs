@@ -121,22 +121,6 @@ pub struct Func {
     pub opaque: bool,
 }
 
-/// One instruction of an inline assembly statement that the front end knows the meaning of: an
-/// observable event the binary must reproduce with the same instruction.
-#[derive(Clone, Debug)]
-pub struct AsmInsn {
-    /// The instruction without its register operand: `cpsid i`, `wfi`, `bkpt 3`, `mrs primask`,
-    /// `msr basepri`.
-    pub name: Rc<str>,
-    /// The value an MSR writes.
-    pub input: Option<Expr>,
-    /// The instruction produces a value (MRS): it is the value of the expression.
-    pub output: bool,
-    /// The statement lists `memory` among the things it clobbers: as far as memory is concerned
-    /// it is a call to an unknown function.
-    pub memory: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -225,8 +209,35 @@ pub enum EK {
     /// Control is at a point where only these variable-length array declarations of the
     /// function are in scope: the objects of the others are dead.
     VlaLive(Rc<[u32]>),
-    /// A modelled inline assembly instruction; the value is what an MRS reads (32 bits).
-    Asm(Box<AsmInsn>),
+    /// An inline assembly statement (type `void`).
+    Asm(Rc<Asm>),
+}
+
+/// A GNU inline assembly statement, `asm [volatile] (template [: outputs [: inputs [: clobbers]]])`.
+#[derive(Clone, Debug)]
+pub struct Asm {
+    /// The template (concatenated string literals).
+    pub template: String,
+    pub volatile: bool,
+    /// Basic asm (no colon): the template is used as written, `%` included.
+    pub basic: bool,
+    pub outputs: Vec<AsmOperand>,
+    pub inputs: Vec<AsmOperand>,
+    /// Clobber list, lower case (`memory`, `cc`, register names).
+    pub clobbers: Vec<String>,
+}
+
+/// One operand of an extended `asm`.
+#[derive(Clone, Debug)]
+pub struct AsmOperand {
+    /// `[name]`
+    pub name: Option<Rc<str>>,
+    /// The constraint as written (`"=r"`, `"+l"`, `"I"`, `"Q"`, `"0"`).
+    pub constraint: String,
+    /// Outputs and memory operands: the lvalue.  Other inputs: the value.
+    pub expr: Expr,
+    /// Register of a local register variable (`register int x asm("r0")`).
+    pub reg: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +344,10 @@ pub struct Program {
     pub returns_twice: std::collections::HashSet<Rc<str>>,
     /// `restrict`-qualified pointer parameters of function definitions: (function, parameter).
     pub restrict_params: std::collections::HashSet<(u32, u32)>,
+    /// Names of functions declared `__attribute__((naked))`.
+    pub naked: std::collections::HashSet<Rc<str>>,
+    /// File-scope `asm` statements: (location, text).
+    pub file_asm: Vec<(Loc, String)>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,

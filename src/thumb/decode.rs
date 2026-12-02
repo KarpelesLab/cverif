@@ -179,10 +179,12 @@ pub enum SysOp {
     Wfe,
     Sev,
     Yield,
-    /// Barriers; the option field is `sy` (the only one the M profile defines).
-    Dsb,
-    Dmb,
-    Isb,
+    /// Barriers, with their option field.  The M profile defines only `sy` (15) and executes
+    /// the reserved options as `sy` (ARMv7-M and ARMv8-M ARM, DMB/DSB/ISB), so the option
+    /// does not change the event; compilers emit `dmb ish` for a full fence.
+    Dsb(u8),
+    Dmb(u8),
+    Isb(u8),
     /// rd = special register `sysm`.
     Mrs {
         rd: Reg,
@@ -225,9 +227,9 @@ impl SysOp {
             SysOp::Wfe => "wfe".into(),
             SysOp::Sev => "sev".into(),
             SysOp::Yield => "yield".into(),
-            SysOp::Dsb => "dsb".into(),
-            SysOp::Dmb => "dmb".into(),
-            SysOp::Isb => "isb".into(),
+            SysOp::Dsb(_) => "dsb".into(),
+            SysOp::Dmb(_) => "dmb".into(),
+            SysOp::Isb(_) => "isb".into(),
             SysOp::Mrs { sysm, .. } => format!("mrs {}", sysm_name(sysm)?),
             SysOp::Msr { sysm, .. } => format!("msr {}", sysm_name(sysm)?),
         })
@@ -1164,12 +1166,13 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                 }
             } else if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
                 Some(Op::Udf)
-            } else if hw1 == 0xf3bf && hw2 & 0xff0f == 0x8f0f {
-                // Barriers with the full-system option; CLREX and other options are not modelled.
+            } else if hw1 == 0xf3bf && hw2 & 0xff00 == 0x8f00 {
+                // Barriers (any option, see `SysOp::Dsb`); CLREX is not modelled.
+                let option = (hw2 & 15) as u8;
                 match (hw2 >> 4) & 15 {
-                    4 => Some(Op::Sys(SysOp::Dsb)),
-                    5 => Some(Op::Sys(SysOp::Dmb)),
-                    6 => Some(Op::Sys(SysOp::Isb)),
+                    4 => Some(Op::Sys(SysOp::Dsb(option))),
+                    5 => Some(Op::Sys(SysOp::Dmb(option))),
+                    6 => Some(Op::Sys(SysOp::Isb(option))),
                     _ => None,
                 }
             } else if hw1 == 0xf3ef && hw2 & 0xf000 == 0x8000 {
@@ -1795,8 +1798,28 @@ impl fmt::Display for Op {
                     Some(n) => write!(f, "msr {}, {}", n.to_uppercase(), R(rn)),
                     None => write!(f, "msr sysm{sysm}, {}", R(rn)),
                 },
-                SysOp::Dsb | SysOp::Dmb | SysOp::Isb => {
-                    write!(f, "{} sy", op.event_name().unwrap_or_default())
+                SysOp::Dsb(o) | SysOp::Dmb(o) | SysOp::Isb(o) => {
+                    let name = op.event_name().unwrap_or_default();
+                    // As objdump spells the option.
+                    let opt = match o {
+                        15 => "sy",
+                        14 => "st",
+                        13 => "ld",
+                        11 => "ish",
+                        10 => "ishst",
+                        9 => "ishld",
+                        7 => "nsh",
+                        6 => "nshst",
+                        5 => "nshld",
+                        3 => "osh",
+                        2 => "oshst",
+                        1 => "oshld",
+                        _ => return write!(f, "{name} #{o}"),
+                    };
+                    if matches!(op, SysOp::Isb(_)) && o != 15 {
+                        return write!(f, "{name} #{o}");
+                    }
+                    write!(f, "{name} {opt}")
                 }
                 other => f.write_str(&other.event_name().unwrap_or_default()),
             },

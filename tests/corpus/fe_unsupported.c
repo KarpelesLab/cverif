@@ -14,9 +14,15 @@ int vla_sum(unsigned n) {
     return buf[n - 1][0];
 }
 
-/* An instruction that is not a system event (those are modelled, see asm.c). */
+/* An ordinary instruction is executed for the source (see asm_inline.c); one that uses the
+ * stack pointer is not. */
 unsigned asm_nop(unsigned x) {
     __asm__ volatile("mov r3, r3" : : : "r3");
+    return x;
+}
+unsigned asm_sp(void) {
+    unsigned x;
+    __asm__ volatile("mov %0, sp" : "=r"(x));
     return x;
 }
 unsigned asm_after(unsigned x) { return x + 1; }

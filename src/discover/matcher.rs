@@ -272,11 +272,7 @@ fn walk_expr(e: &Expr, sig: &mut SrcSig) {
             sig.callees.insert(*f);
         }
         EK::FConst(_) | EK::Local(_) | EK::Prev | EK::VlaLive(_) => {}
-        EK::Asm(a) => {
-            if let Some(x) = &a.input {
-                walk_expr(x, sig);
-            }
-        }
+        EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| walk_expr(&o.expr, sig)),
         EK::Alloca(a, ..) => walk_expr(a, sig),
         EK::Deref(a)
         | EK::Member(a, _)

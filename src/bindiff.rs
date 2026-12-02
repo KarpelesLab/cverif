@@ -1995,6 +1995,17 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 after_call(ctx, job, facts, &mut p, na, k);
                 k += 1;
             }
+            (Exit::Asm { name: na, .. }, Exit::Asm { name: nb, .. }) if na == nb && na.starts_with("svc ") => {
+                // A supervisor call: without the source nothing says which registers its handler
+                // reads or hands back, so it is compared like a call to an external function
+                // (arguments, memory) and leaves the caller-saved registers unknown.
+                let na = format!("asm:{na}");
+                let what = format!("at `{}` (event #{})", &na[4..], k + 1);
+                compare_effects(ctx, job, facts, &mut p, &what)?;
+                compare_call(ctx, job, facts, &mut p, &na)?;
+                after_call(ctx, job, facts, &mut p, &na, k);
+                k += 1;
+            }
             (
                 Exit::Asm {
                     name: na,

@@ -26,13 +26,26 @@ pub struct Options {
 }
 
 impl Options {
-    /// Options matching the ABI variant the binary records in its build attributes.
+    /// Options matching the ABI variant the binary records in its build attributes, with the
+    /// macros the compiler predefines for that target (see [`target::Target`]).
     pub fn for_image(image: &crate::image::Image) -> Options {
         Options {
             short_enums: image.short_enums,
             target: target::Target::for_image(image),
             ..Default::default()
         }
+    }
+
+    /// These options for the target `image` was built for: its predefined macros (CMSIS
+    /// headers select their intrinsics with the `__ARM_ARCH_*` ones) and ABI variant; what
+    /// the options already say about enumerations takes precedence.
+    pub fn with_target(&self, image: &crate::image::Image) -> Options {
+        let mut o = self.clone();
+        o.target = target::Target::for_image(image);
+        if o.short_enums.is_none() {
+            o.short_enums = image.short_enums;
+        }
+        o
     }
 }
 

@@ -391,11 +391,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
     let mut progs = Vec::new();
     if !files.is_empty() {
         for image in &images {
-            let mut copts = a.copts.clone();
-            if copts.short_enums.is_none() {
-                copts.short_enums = image.short_enums;
-            }
-            copts.target = cverif::c::target::Target::for_image(image);
+            let copts = a.copts.with_target(image);
             progs.push(cverif::c::parse_files(&files, &copts)?);
         }
     } else if a.sources.len() > 1 {
@@ -493,11 +489,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if files.is_empty() {
         return Err("no C source files found".into());
     }
-    let mut copts = a.copts.clone();
-    if copts.short_enums.is_none() {
-        copts.short_enums = image.short_enums;
-    }
-    copts.target = cverif::c::target::Target::for_image(&image);
+    let copts = a.copts.with_target(&image);
     let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts)?;
     for (file, why) in &skipped {
         eprintln!("cverif: warning: skipping {}: {why}", file.display());
@@ -615,6 +607,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
             line.push_str(&format!("  (modulo {})", open.join(", ")));
         }
+        if let Some(n) = &f.note {
+            line.push_str(&format!("  ({n})"));
+        }
         println!("{line}");
     }
     for d in &r.data_issues {
@@ -622,6 +617,20 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     }
     for (file, why) in &r.skipped_sources {
         println!("{:<12} {file}: {why}", "SKIPPED");
+    }
+    for l in &r.asm_lints {
+        let file = l.file.rsplit('/').next().unwrap_or(&l.file);
+        let mut line = format!(
+            "{:<12} {file}:{} in {}: inline asm could be written in C (`{}`)",
+            "ASM-LINT",
+            l.line,
+            l.func,
+            l.insns.join("; ")
+        );
+        if let Some(s) = &l.suggestion {
+            line.push_str(&format!(": use {s}"));
+        }
+        println!("{line}");
     }
     let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
     println!();
@@ -639,6 +648,13 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         println!(
             "                 of the proved, {solid} rest only on proved functions; {} call a function that is not",
             proved - solid
+        );
+    }
+    if !r.asm_lints.is_empty() {
+        println!(
+            "inline asm:      {} statement{} could be written in C (not counted in the score)",
+            r.asm_lints.len(),
+            if r.asm_lints.len() == 1 { "" } else { "s" }
         );
     }
     println!(

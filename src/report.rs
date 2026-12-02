@@ -271,6 +271,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             );
         }
         o.push(']');
+        if let Some(n) = &f.note {
+            let _ = write!(o, ",\"note\":{}", json_str(n));
+        }
         // Why the function is not proved: the goal, the path, both terms, the counterexample.
         if let Some(e) = f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
             let _ = write!(o, ",\"explanation\":{}", e.json(&names));
@@ -291,6 +294,22 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         }
         o.push_str("\n  ],\n");
     }
+    // Inline assembly that could be written in C.
+    o.push_str("  \"asm_lints\": [");
+    for (i, l) in r.asm_lints.iter().enumerate() {
+        let insns: Vec<String> = l.insns.iter().map(|s| json_str(s)).collect();
+        let _ = write!(
+            o,
+            "{}\n    {{\"file\":{},\"line\":{},\"function\":{},\"message\":\"inline asm could be written in C\",\"instructions\":[{}],\"suggestion\":{}}}",
+            if i > 0 { "," } else { "" },
+            json_str(&l.file),
+            l.line,
+            json_str(&l.func),
+            insns.join(","),
+            l.suggestion.as_deref().map_or("null".to_string(), json_str)
+        );
+    }
+    o.push_str(if r.asm_lints.is_empty() { "],\n" } else { "\n  ],\n" });
 
     // Source side: per file, runs of lines in one state.
     let _ = write!(

@@ -675,6 +675,11 @@ impl Image {
         self.symbols.iter().find(|s| s.kind != SymKind::Func && s.name == name)
     }
 
+    /// `Tag_CPU_arch` of the ARM build attributes (11: ARMv6-M, 10: ARMv7, 13: ARMv7E-M, ...).
+    pub fn cpu_arch(&self) -> Option<u32> {
+        aeabi_attribute(&self.meta.attributes, 6)
+    }
+
     pub fn is_data_in_code(&self, addr: u32) -> bool {
         self.data_ranges.iter().any(|&(a, b)| addr >= a && addr < b)
     }

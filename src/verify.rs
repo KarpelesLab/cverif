@@ -4,6 +4,7 @@
 
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::INDIRECT;
+use crate::c::exec::asm::svc_regs;
 use crate::c::exec::{CEnv, CExec};
 use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
@@ -141,6 +142,21 @@ pub struct FuncReport {
     pub modulo: Vec<(String, String)>,
     /// Proved, and so is (in the same sense) everything in `modulo`.
     pub unconditional: bool,
+    /// How the result was obtained when not by symbolic execution (e.g. "by identity with the
+    /// asm text" for a naked function).
+    pub note: Option<String>,
+}
+
+/// An `asm` statement whose instructions could all be written in C.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsmLint {
+    pub file: String,
+    pub line: u32,
+    pub func: String,
+    /// The instructions (mnemonics) of the statement.
+    pub insns: Vec<String>,
+    /// The C to write instead, when the statement is a known idiom.
+    pub suggestion: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,6 +190,8 @@ pub struct Report {
     pub unexplained: usize,
     /// With `Options::certify`: certification of the solver's answers, all functions together.
     pub cert: Option<crate::bv::CertStats>,
+    /// Inline assembly that could be written in C (does not affect the score).
+    pub asm_lints: Vec<AsmLint>,
 }
 
 /// One source coverage point and whether a proved path goes through it.
@@ -1189,6 +1207,14 @@ fn doing(ev: &Event) -> String {
     }
 }
 
+/// "call #3 to f", or "`cpsid i` (event #3)" for a system instruction of an `asm` statement.
+fn call_desc(ev: &Event, k: usize) -> String {
+    match ev.name.strip_prefix("asm:") {
+        Some(insn) if ev.asm.is_some() => format!("`{insn}` (event #{})", k + 1),
+        _ => format!("call #{} to {}", k + 1, ev.name),
+    }
+}
+
 /// Where each entry of `ev.args` travels when the call follows the hard-float convention, or
 /// None when the base convention applies (a soft-float image, a variadic callee, a library
 /// entry point standing for the source's callee: `__aeabi_memset` and the fortified calls take
@@ -1331,7 +1357,7 @@ fn match_memory(
         ev.epoch,
         &ev.exposed,
         m,
-        &format!("memory at call #{} to {}", k + 1, ev.name),
+        &format!("memory at {}", call_desc(ev, k)),
         &mut |ctx, c, b, what| match_value(ctx, job, cx, esc, ev, (c, b), what),
     )?;
     // Locals the callee can reach must hold the same contents on both sides.
@@ -1343,9 +1369,8 @@ fn match_memory(
         let name = obj.name.trim_start_matches('&');
         let Some(&(bb, d, _)) = esc.map.get(&obj.base) else {
             return Err(Stop::Unsupported(format!(
-                "call #{} to {}: local {name} is reachable by the callee but its place in the binary's frame is unknown",
-                k + 1,
-                ev.name
+                "{}: local {name} is reachable by the callee but its place in the binary's frame is unknown",
+                call_desc(ev, k)
             )));
         };
         // The object must still be inside the live part of the frame.
@@ -1353,11 +1378,7 @@ fn match_memory(
             && d < s as u32 as i32 as i64
         {
             return Err(Stop::Mismatch(
-                format!(
-                    "call #{} to {}: local {name} lies below the stack pointer",
-                    k + 1,
-                    ev.name
-                ),
+                format!("{}: local {name} lies below the stack pointer", call_desc(ev, k)),
                 None,
             ));
         }
@@ -1366,7 +1387,7 @@ fn match_memory(
             let a = ctx.tm.add_const(bb, off as u64);
             let mut init = image_init(job.image, m.mem.epoch, None);
             let bv = ctx.mem_read(&m.mem, a, size, &mut init);
-            let what = format!("local {name} (offset {off}) at call #{} to {}", k + 1, ev.name);
+            let what = format!("local {name} (offset {off}) at {}", call_desc(ev, k));
             match_value(ctx, job, cx, esc, ev, (v, bv), &what)?;
         }
     }
@@ -1969,7 +1990,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             Exit::Asm { name, arg, out } => {
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");
-                let Some(ev) = cx.events.get(k).filter(|ev| ev.asm.is_some() && ev.name == full) else {
+                // (an `svc` event also names the registers its handler is given and returns)
+                let Some(ev) = cx.events.get(k).filter(|ev| ev.asm.is_some() && svc_regs(&ev.name).0 == full) else {
                     return Err(Stop::Mismatch(
                         match cx.events.get(k) {
                             Some(ev) => format!("binary executes `{name}` where the source is {}", doing(ev)),
@@ -1979,7 +2001,28 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     ));
                 };
                 check_volatile(ctx, &cx, &m, k)?;
+                let (_, svc_in, svc_out) = svc_regs(&ev.name);
+                let arg = match arg {
+                    None if !svc_in.is_empty() => {
+                        // The registers an `svc` hands to its handler, as one value.
+                        let vals: Vec<T> = svc_in.iter().map(|&r| m.regs[r as usize]).collect();
+                        if ev.args.len() != vals.len() {
+                            return Err(Stop::Mismatch(
+                                format!("binary executes `{name}` with different operands than the source"),
+                                None,
+                            ));
+                        }
+                        for (i, (&(want, _), &got)) in ev.args.iter().zip(&vals).enumerate() {
+                            let what = format!("register r{} handed to `{name}` (event #{})", svc_in[i], k + 1);
+                            prove_eq(ctx, want, got, &what)?;
+                        }
+                        None
+                    }
+                    a => a,
+                };
+                let svc_args = !svc_in.is_empty();
                 match (arg, ev.args.first()) {
+                    _ if svc_args => {}
                     (Some(got), Some(&(want, _))) => {
                         let want = ctx.tm.resize(want, 32, false);
                         prove_eq(ctx, want, got, &format!("value written by `{name}` (event #{})", k + 1))?;
@@ -2009,6 +2052,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         ));
                     };
                     m.regs[rd as usize] = ctx.tm.resize(sym, 32, false);
+                }
+                // What the handler of an `svc` hands back, the same unknowns as in the source.
+                for (j, r) in svc_out.into_iter().enumerate() {
+                    m.regs[r as usize] = ctx.event_sym(&format!("asm{k}.out{j}"), 32);
                 }
                 k += 1;
             }
@@ -2564,10 +2611,16 @@ fn verify_attempt(
             detail: None,
             modulo: Vec::new(),
             unconditional: false,
+            note: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
+    if prog.naked.contains(&f.name) {
+        verify_naked(prog, image, env, fid, sym, &mut out);
+        out.report.millis = start.elapsed().as_millis();
+        return (out, None);
+    }
     let mut ctx = Ctx::new(opts.limits);
     crate::explain::report::begin_function(opts.dump);
     // Explanations of the first path that failed in each way.
@@ -3082,6 +3135,230 @@ fn verify_attempt(
     (out, retry)
 }
 
+/// A naked function is verified by identity: its body must consist of `asm` statements only,
+/// and the binary's bytes must be the assembled text (branches, literal loads and data words
+/// that refer to symbols must refer to those symbols).  Nothing is executed.
+fn verify_naked(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    sym: &crate::image::Symbol,
+    out: &mut FuncOutcome,
+) {
+    use crate::c::ast::{EK, OpKind, Term};
+    use crate::thumb::asm::{Syntax, Target, match_identity, parse};
+    let f = &prog.funcs[fid as usize];
+    let body = f.body.as_ref().expect("verified functions have a body");
+    let mut text = String::new();
+    let mut cov = Vec::new();
+    let unsupported = |out: &mut FuncOutcome, why: String| {
+        out.report.status = Status::Unsupported(why);
+    };
+    if let Some(why) = &f.unsupported {
+        return unsupported(out, why.clone());
+    }
+    for b in &body.blocks {
+        for op in &b.ops {
+            match &op.kind {
+                OpKind::Eval(e) if matches!(e.kind, EK::Asm(_)) => {
+                    let EK::Asm(a) = &e.kind else { unreachable!() };
+                    match crate::c::exec::asm::naked_text(a) {
+                        Ok(t) => {
+                            text.push_str(&t);
+                            text.push('\n');
+                        }
+                        Err(why) => return unsupported(out, format!("naked function: {why}")),
+                    }
+                    cov.push(op.cov);
+                }
+                _ => {
+                    return unsupported(out, format!("naked function with C statements (line {})", op.loc.line));
+                }
+            }
+        }
+        match &b.term {
+            Term::Ret(None) | Term::Jump(_) | Term::Unreachable => {}
+            _ => return unsupported(out, "naked function with C statements".into()),
+        }
+        if b.term_cov != crate::c::lower::NO_COV {
+            cov.push(b.term_cov);
+        }
+    }
+    let stmts = match parse(&text) {
+        Ok(s) => s,
+        Err(why) => return unsupported(out, format!("naked function: {why}")),
+    };
+    let read = |a: u32, n: u32| image.read(a, n).map(<[u8]>::to_vec);
+    let sym_is = |name: &str, add: i64, v: u32| {
+        let mut cands: Vec<u32> = image
+            .symbols
+            .iter()
+            .filter(|s| s.name == name)
+            .flat_map(|s| [s.addr, s.addr | 1])
+            .collect();
+        cands.extend(
+            image
+                .externals
+                .iter()
+                .filter(|(_, n)| *n == name)
+                .flat_map(|(&a, _)| [a & !1, a | 1]),
+        );
+        cands.iter().any(|&c| c.wrapping_add(add as u32) == v)
+    };
+    let first = env.asm_target;
+    let other = Target {
+        syntax: match first.syntax {
+            Syntax::Divided => Syntax::Unified,
+            Syntax::Unified => Syntax::Divided,
+        },
+        ..first
+    };
+    let end = sym.addr + sym.size;
+    let mut why = String::new();
+    for t in [first, other] {
+        match match_identity(&stmts, t, sym.addr, end, &read, &sym_is) {
+            Ok(id) => {
+                out.report.status = Status::Proved;
+                out.report.paths = 1;
+                out.report.note = Some("by identity with the asm text".into());
+                out.cov.extend(cov);
+                for (a, n) in id.covered {
+                    out.bytes.extend(a..a + n);
+                }
+                return;
+            }
+            Err(e) if why.is_empty() => why = e,
+            Err(_) => {}
+        }
+    }
+    out.report.status = Status::Mismatch(format!("naked function: {why}"));
+}
+
+/// Inline assembly of the functions verified (and the functions they call) that could be
+/// written in C.
+fn asm_lints(prog: &Program, env: &CEnv, roots: &[u32]) -> Vec<AsmLint> {
+    use crate::c::ast::{EK, Expr, OpKind, Term};
+    fn walk<'p>(e: &'p Expr, out: &mut Vec<&'p Expr>) {
+        out.push(e);
+        match &e.kind {
+            EK::Deref(a)
+            | EK::Member(a, _)
+            | EK::BitField(a, ..)
+            | EK::Bits(a, ..)
+            | EK::Addr(a)
+            | EK::Load(a)
+            | EK::Cast(a)
+            | EK::Neg(a)
+            | EK::BitNot(a)
+            | EK::LogNot(a)
+            | EK::VaStart(a)
+            | EK::VaArg(a) => walk(a, out),
+            EK::Bin(_, a, b)
+            | EK::PtrAdd(a, b, _)
+            | EK::PtrDiff(a, b, _)
+            | EK::LogAnd(a, b)
+            | EK::LogOr(a, b)
+            | EK::Comma(a, b)
+            | EK::Assign(a, b)
+            | EK::AssignOp(a, b, _) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            EK::Cond(a, b, c) => {
+                walk(a, out);
+                walk(b, out);
+                walk(c, out);
+            }
+            EK::Compound { items, .. } => items.iter().for_each(|(_, x)| walk(x, out)),
+            EK::Call(f, args) => {
+                walk(f, out);
+                args.iter().for_each(|x| walk(x, out));
+            }
+            EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| walk(&o.expr, out)),
+            _ => {}
+        }
+    }
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut todo: Vec<u32> = roots.to_vec();
+    let mut lints = Vec::new();
+    let mut at: HashSet<(u16, u32, String)> = HashSet::new();
+    while let Some(fid) = todo.pop() {
+        if !seen.insert(fid) {
+            continue;
+        }
+        let f = &prog.funcs[fid as usize];
+        let Some(body) = &f.body else { continue };
+        let mut exprs = Vec::new();
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => walk(e, &mut exprs),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| walk(x, &mut exprs)),
+                }
+            }
+            if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
+                walk(e, &mut exprs);
+            }
+        }
+        for e in exprs {
+            match &e.kind {
+                EK::Func(g) => todo.push(*g),
+                EK::Asm(a) => {
+                    if !at.insert((e.loc.file, e.loc.line, a.template.clone())) {
+                        continue;
+                    }
+                    if let Some(insns) = crate::c::exec::asm::ordinary_mnemonics(a, env.asm_target) {
+                        lints.push(AsmLint {
+                            file: prog.files.get(e.loc.file as usize).cloned().unwrap_or_default(),
+                            line: e.loc.line,
+                            func: f.name.to_string(),
+                            suggestion: asm_suggestion(&insns),
+                            insns,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lints.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    lints
+}
+
+/// The C idiom for a single-instruction asm statement.
+fn asm_suggestion(insns: &[String]) -> Option<String> {
+    let [one] = insns else {
+        return None;
+    };
+    Some(
+        match one.as_str() {
+            "rev" => "__builtin_bswap32(x)",
+            "rev16" => "__builtin_bswap32(x) rotated by 16, or ((x >> 8) & 0x00ff00ff) | ((x & 0x00ff00ff) << 8)",
+            "revsh" => "(int16_t)__builtin_bswap16(x)",
+            "clz" => "x ? __builtin_clz(x) : 32",
+            "rbit" => "a bit-reversal loop (compilers recognise it), or __builtin_bitreverse32(x) with clang",
+            "ssat" => "a clamp: x < MIN ? MIN : x > MAX ? MAX : x",
+            "usat" => "a clamp: x < 0 ? 0 : x > MAX ? MAX : x",
+            "ror" => "(x >> n) | (x << (32 - n))",
+            "mul" | "mla" | "mls" => "plain C multiplication",
+            "umull" | "smull" | "umlal" | "smlal" => "a 64-bit multiplication: (uint64_t)a * b",
+            "udiv" | "sdiv" => "the `/` operator",
+            "add" | "sub" | "adc" | "sbc" | "rsb" | "neg" | "and" | "orr" | "eor" | "bic" | "orn" | "mvn" | "mov" => {
+                "plain C arithmetic"
+            }
+            "lsl" | "lsr" | "asr" => "the `<<` and `>>` operators",
+            "uxtb" | "uxth" | "sxtb" | "sxth" => "a cast to a narrower integer type",
+            "ubfx" | "sbfx" | "bfi" | "bfc" => "shifts and masks (compilers emit bit-field instructions for them)",
+            "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" | "ldrd" | "strd" | "ldm" | "stm" => {
+                "a (volatile) pointer access"
+            }
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
     report.data_issues.extend(env.data_notes.iter().cloned());
@@ -3333,6 +3610,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         report.cert = Some(total);
     }
     check_data(prog, image, &env, &mut report);
+    report.asm_lints = asm_lints(prog, &env, &todo);
 
     // Source coverage.
     report.src = (cov.len(), prog.ncov as usize);

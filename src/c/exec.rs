@@ -8,6 +8,8 @@ use crate::sym::{Ctx, Escaped, Event, Mem, R, Stop, UNINIT_EPOCH};
 use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
+pub mod asm;
+
 /// Placement of the program's objects in the binary's address space.
 #[derive(Clone)]
 pub struct CEnv<'a> {
@@ -50,6 +52,8 @@ pub struct CEnv<'a> {
     pub hosted: bool,
     /// Memory keeps the type it is first accessed with (see `verify::Options`).
     pub typed_memory: bool,
+    /// How the compiler had the text of `asm` statements assembled.
+    pub asm_target: crate::thumb::asm::Target,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -359,11 +363,6 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
             | EK::VaArg(a)
             | EK::Alloca(a, ..)
             | EK::LogNot(a) => rv(a, out),
-            EK::Asm(a) => {
-                if let Some(x) = &a.input {
-                    rv(x, out);
-                }
-            }
             EK::Bin(_, a, b)
             | EK::PtrAdd(a, b, _)
             | EK::PtrDiff(a, b, _)
@@ -385,6 +384,7 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
                 rv(f, out);
                 args.iter().for_each(|x| rv(x, out));
             }
+            EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| rv(&o.expr, out)),
         }
     }
     let mut out = HashSet::new();
@@ -544,6 +544,7 @@ impl<'a> CEnv<'a> {
             replaceable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             typed_memory: false,
+            asm_target: asm::asm_target(image),
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
@@ -1178,6 +1179,8 @@ pub struct CExec<'a> {
     pub cut_snaps: Vec<CutSnap>,
     /// The conditional branch that led directly into the current block: (block, taken).
     pub last_br: Option<(usize, bool)>,
+    /// `asm` statements executed on this path.
+    asm_runs: u32,
 }
 
 /// The C-side state when control reached a cut block.
@@ -1264,6 +1267,7 @@ impl<'a> CExec<'a> {
             cut_stop: usize::MAX,
             cut_snaps: Vec::new(),
             last_br: None,
+            asm_runs: 0,
         }
     }
 
@@ -2394,6 +2398,10 @@ impl<'a> CExec<'a> {
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
             EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::Asm(a) => {
+                self.inline_asm(ctx, a, e)?;
+                Ok(ctx.tm.konst(32, 0))
+            }
             EK::VaStart(ap) => {
                 let (a, _) = self.lvalue(ctx, ap)?;
                 let Some(base) = self.frames.last().and_then(|f| f.va) else {
@@ -2494,42 +2502,51 @@ impl<'a> CExec<'a> {
                 self.kill_vlas(|x| !live.contains(&x));
                 Ok(ctx.tm.konst(32, 0))
             }
-            EK::Asm(a) => {
-                let mut args = Vec::new();
-                if let Some(x) = &a.input {
-                    args.push((self.eval(ctx, x)?, false));
-                }
-                self.pending_masks.clear();
-                let name = format!("asm:{}", a.name);
-                let ret = a.output.then_some((32, false));
-                let r = if a.memory {
-                    // Like a call to an unknown function, as far as memory is concerned.
-                    self.event(ctx, &name, args, ret, false)
-                } else {
-                    let k = self.events.len();
-                    let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
-                    self.events.push(Event {
-                        name,
-                        args,
-                        arg_masks: Vec::new(),
-                        writes: Vec::new(),
-                        epoch: self.mem.epoch,
-                        ret,
-                        noreturn: false,
-                        escaped: Vec::new(),
-                        exposed: self.mem.exposed.clone(),
-                        asm: Some(false),
-                        returns_twice: false,
-                        fp: Default::default(),
-                    });
-                    ret.map(|r| r.0)
-                };
-                if let Some(ev) = self.events.last_mut() {
-                    ev.asm = Some(a.memory);
-                }
-                Ok(r.unwrap_or_else(|| ctx.tm.konst(32, 0)))
-            }
         }
+    }
+
+    /// A system instruction (`asm:cpsid i`, `asm:mrs primask`, ...): an event the binary must
+    /// perform at the same point, with the same value handed to the system (`args`), ordered
+    /// like an access to a volatile object, or with `memory` (the statement clobbers memory)
+    /// like a call to an external function.  With `output`, the value the system hands back,
+    /// the same unknown on both sides.
+    pub(super) fn sys_event(
+        &mut self,
+        ctx: &mut Ctx,
+        name: String,
+        args: Vec<(T, bool)>,
+        output: bool,
+        memory: bool,
+    ) -> Option<T> {
+        self.pending_masks.clear();
+        self.pending_fp = Default::default();
+        let ret = output.then_some((32, false));
+        let r = if memory {
+            // Like a call to an unknown function, as far as memory is concerned.
+            self.event(ctx, &name, args, ret, false)
+        } else {
+            let k = self.events.len();
+            let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
+            self.events.push(Event {
+                name,
+                args,
+                arg_masks: Vec::new(),
+                writes: Vec::new(),
+                epoch: self.mem.epoch,
+                ret,
+                noreturn: false,
+                escaped: Vec::new(),
+                exposed: self.mem.exposed.clone(),
+                asm: Some(false),
+                returns_twice: false,
+                fp: Default::default(),
+            });
+            ret.map(|r| r.0)
+        };
+        if let Some(ev) = self.events.last_mut() {
+            ev.asm = Some(memory);
+        }
+        r
     }
 
     /// The condition `v != 0` for a scalar of type `ty`.

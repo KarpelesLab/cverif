@@ -2280,6 +2280,8 @@ pub fn match_identity(
     let mut t = t;
     // Literal addresses read since the last pool.
     let mut pending: Vec<u32> = Vec::new();
+    // The last instruction of the text continues with what follows it.
+    let mut falls_through = true;
     for st in stmts {
         match st {
             Stmt::Label(l) => {
@@ -2415,6 +2417,14 @@ pub fn match_identity(
                 }
                 covered.push((pc, insn.len as u32));
                 pc += insn.len as u32;
+                falls_through = in_it
+                    || !matches!(
+                        insn.op,
+                        Op::Bx { .. }
+                            | Op::B { cond: Cond::Al, .. }
+                            | Op::Load { rt: 15, .. }
+                            | Op::Udf
+                    ) && !matches!(insn.op, Op::LoadMulti { regs, .. } if regs & 0x8000 != 0);
                 if in_it {
                     it_left -= 1;
                 }
@@ -2429,8 +2439,10 @@ pub fn match_identity(
             return Err(format!("label `{l}` is not where the binary's references put it"));
         }
     }
-    // What follows the text up to the end of the function must be padding.
-    if pc < end {
+    // What follows the text up to the end of the function must be padding, unless the text
+    // ends in an unconditional jump: what a compiler puts after that (GCC at -O0 returns the
+    // value of a non-void naked function there) is never executed, and stays unverified.
+    if pc < end && falls_through {
         skip_padding(pc, end, read, "the binary has code the asm text does not have")?;
     }
     Ok(Identity { covered })

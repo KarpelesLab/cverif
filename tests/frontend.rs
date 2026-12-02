@@ -200,7 +200,8 @@ fn unsupported_constructs_are_local() {
     let expect: &[(&str, Option<&str>)] = &[
         ("before_unsupported", None),
         ("vla_sum", Some("more than one variable bound is not modelled")),
-        ("asm_nop", Some("inline assembly is not modelled")),
+        ("asm_nop", None),
+        ("asm_sp", Some("uses sp, lr or pc")),
         ("asm_after", None),
         ("computed_goto", Some("computed goto")),
         ("stmt_expr_loop", Some("control flow inside a statement expression")),
