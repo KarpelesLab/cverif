@@ -168,8 +168,26 @@ impl Terms {
         }
     }
 
-    pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, k: u64) -> T {
+    pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
+        // Flatten operands that are themselves sums or constants.
+        if terms
+            .iter()
+            .any(|&(t, _)| matches!(self.node(t), Node::Sum(..) | Node::Const(_)))
+        {
+            let mut flat = Vec::with_capacity(terms.len() + 4);
+            for (t, c) in terms {
+                match self.node(t) {
+                    Node::Sum(ts, k2) => {
+                        flat.extend(ts.iter().map(|&(x, cx)| (x, cx.wrapping_mul(c))));
+                        k = k.wrapping_add(k2.wrapping_mul(c));
+                    }
+                    Node::Const(v) => k = k.wrapping_add(v.wrapping_mul(c)),
+                    _ => flat.push((t, c)),
+                }
+            }
+            terms = flat;
+        }
         terms.sort_unstable_by_key(|x| x.0);
         let mut out: Vec<(T, u64)> = Vec::with_capacity(terms.len());
         for (t, c) in terms {
@@ -603,6 +621,14 @@ impl Terms {
                 let k = c.trailing_ones() as u8;
                 let lo = self.extract(a, 0, k);
                 return self.zext(lo, w);
+            }
+            // High mask: clearing the low k bits is (x >> k) << k.
+            let inv = !c & mask(w);
+            if inv & inv.wrapping_add(1) == 0 {
+                let k = inv.count_ones() as u8;
+                let hi = self.extract(a, k, w - k);
+                let z = self.zext(hi, w);
+                return self.scale(z, 1u64 << k);
             }
             if let Node::And(x, y) = *self.node(a)
                 && let Some(c2) = self.as_const(y)

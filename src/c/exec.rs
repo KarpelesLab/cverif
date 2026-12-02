@@ -160,6 +160,28 @@ impl<'a> CEnv<'a> {
     }
 }
 
+/// Longest memset/memcpy that is modelled as individual memory writes.
+pub const MAX_MEM_INLINE: u64 = 1024;
+
+/// Fill `n` bytes at `dst` with `byte` (an 8-bit term).
+pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
+    let b2 = ctx.tm.concat(byte, byte);
+    let b4 = ctx.tm.concat(b2, b2);
+    let mut off = 0;
+    while off < n {
+        let (sz, v) = if n - off >= 4 {
+            (4, b4)
+        } else if n - off >= 2 {
+            (2, b2)
+        } else {
+            (1, byte)
+        };
+        let a = ctx.tm.add_const(dst, off as u64);
+        ctx.mem_write(mem, a, sz, v);
+        off += sz as u32;
+    }
+}
+
 struct Frame {
     func: u32,
     locals: Vec<T>,
@@ -654,6 +676,21 @@ impl<'a> CExec<'a> {
                     acc = ctx.tm.concat(acc, b);
                 }
                 return Ok(acc);
+            }
+            "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
+                // With a known length these are plain memory effects (the compiler may expand them inline).
+                if let Some(n) = ctx.unique_value(vals[2].0)
+                    && n <= MAX_MEM_INLINE
+                {
+                    let dst = vals[0].0;
+                    if &*f.name == "memset" {
+                        let byte = ctx.tm.trunc(vals[1].0, 8);
+                        mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
+                    } else {
+                        self.copy(ctx, dst, vals[1].0, n as u32);
+                    }
+                    return Ok(dst);
+                }
             }
             "__builtin_clz" if vals.len() == 1 => {
                 let v = vals[0].0;

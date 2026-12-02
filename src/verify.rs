@@ -276,6 +276,51 @@ fn match_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event, k: usize) -
     )
 }
 
+/// The binary calls a memory helper the source does not call at this point (the compiler
+/// turned a loop or an aggregate copy into a library call).  With a known length it is a
+/// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
+fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    use crate::c::exec::{MAX_MEM_INLINE, mem_fill};
+    let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
+    let zero = ctx.tm.konst(32, 0);
+    // (destination, source or fill value, length, is a fill)
+    let (dst, arg, len, fill) = match name {
+        "memset" => (r0, r1, r2, true),
+        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => (r0, r2, r1, true),
+        "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => (r0, zero, r1, true),
+        "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
+        | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
+        _ => return false,
+    };
+    let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_INLINE) else {
+        return false;
+    };
+    let n = n as u32;
+    if fill {
+        let byte = ctx.tm.trunc(arg, 8);
+        mem_fill(ctx, &mut m.mem, dst, byte, n);
+    } else {
+        let mut chunks = Vec::new();
+        let mut off = 0;
+        while off < n {
+            let sz = if n - off >= 4 { 4u8 } else { 1 };
+            let a = ctx.tm.add_const(arg, off as u64);
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            chunks.push((off, sz, ctx.mem_read(&m.mem, a, sz, &mut init)));
+            off += sz as u32;
+        }
+        for (off, sz, v) in chunks {
+            let a = ctx.tm.add_const(dst, off as u64);
+            ctx.mem_write(&mut m.mem, a, sz, v);
+        }
+    }
+    *count += 1;
+    // mem* return the destination; the __aeabi_ variants return nothing.
+    let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
+    m.finish_call(ctx, 1000 + *count, ret, None);
+    true
+}
+
 fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
@@ -312,9 +357,15 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
         ctx.mem_write(&mut m.mem, a, 4, v);
     }
     let mut k = 0usize;
+    let mut helper_calls = 0usize;
     loop {
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Call { name } => {
+                if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                {
+                    continue;
+                }
                 let Some(ev) = cx.events.get(k) else {
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),
