@@ -1733,7 +1733,7 @@ fn double_word_division_theorems() {
     for n in 2u32..=6 {
         let (m, mm) = ((1u64 << n) - 1, (1u64 << (2 * n)) - 1);
         for d in (3..=m).filter(|d| m % d == 0) {
-            let inv = (0..=mm).find(|i| i * d & mm == 1).expect("odd divisor");
+            let inv = (0..=mm).find(|i| (i * d) & mm == 1).expect("odd divisor");
             for x in 0..=mm {
                 let (lo, hi) = (x & m, x >> n);
                 let s = (lo + hi + ((lo + hi) >> n)) & m;

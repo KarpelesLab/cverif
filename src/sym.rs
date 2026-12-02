@@ -31,6 +31,19 @@ pub struct Write {
     /// Size in bytes.
     pub size: u8,
     pub val: T,
+    /// For a store through a pointer of unknown target recorded in a private log: the exposed
+    /// object (base, size) it lands in, if it lands in private memory at all.
+    pub guard: Option<(T, u32)>,
+}
+
+/// A private object whose address is known to the outside world (it was passed to an external
+/// function): pointers obtained after `since` may point into it.
+#[derive(Clone, Debug)]
+pub struct Exposed {
+    pub base: T,
+    pub size: u32,
+    /// First world-memory snapshot in which the address may be found.
+    pub since: u32,
 }
 
 /// Memory of one side: a write log for "world" memory (anything reachable by the
@@ -41,6 +54,8 @@ pub struct Mem {
     pub private: HashMap<T, Vec<Write>>,
     /// Snapshot id of world memory; bumped by every external call.
     pub epoch: u32,
+    /// Private objects that pointers of unknown origin may point into.
+    pub exposed: Vec<Exposed>,
 }
 
 /// Snapshot id used for never-written private memory (uninitialised locals, stack).
@@ -92,6 +107,12 @@ pub struct Ctx {
     /// magnitude of a `strcmp` result): a proof may rely on the constraint but a refutation that
     /// depends on the symbol is not a real difference.
     pub unspecified: HashSet<T>,
+    /// Private objects of the source whose place in the binary's frame is known (see
+    /// `verify::match_value`); a counterexample may then mention their addresses.
+    pub bound: HashSet<T>,
+    /// Symbols that come into existence during execution (results of calls, contents of memory
+    /// a callee may have written): the world-memory snapshot from which they exist.
+    births: HashMap<T, u32>,
     named: HashMap<String, T>,
 }
 
@@ -111,6 +132,8 @@ impl Ctx {
             work_limit: u64::MAX,
             max_terms: usize::MAX,
             unspecified: HashSet::new(),
+            bound: HashSet::new(),
+            births: HashMap::new(),
             named: HashMap::new(),
         }
     }
@@ -128,7 +151,64 @@ impl Ctx {
         }
         let t = self.tm.sym(name, w);
         self.named.insert(name.to_string(), t);
+        if let Some(b) = Self::birth_of(name) {
+            self.births.insert(t, b);
+        }
         t
+    }
+
+    /// Symbols created while a path runs are named after the event that produces them:
+    /// `ret{k}:…` and `esc{k}:…` exist from snapshot `k + 1`; register garbage after a call
+    /// (`clob…`) and values read from volatile objects (`vol…`) are treated as always new.
+    fn birth_of(name: &str) -> Option<u32> {
+        for prefix in ["ret", "esc"] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && rest[digits.len()..].starts_with(':') {
+                    return Some(digits.parse::<u32>().unwrap_or(0).saturating_add(1));
+                }
+            }
+        }
+        if name.starts_with("clob") || name.starts_with("vol") {
+            return Some(0);
+        }
+        None
+    }
+
+    /// Could the value `t` have been computed from something that only became available in
+    /// world snapshot `since` or later (so that it may be the address of an object exposed then)?
+    pub fn young(&self, t: T, since: u32) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match self.tm.node(x) {
+                crate::term::Node::Load(m, _) if *m >= since => return true,
+                _ => {}
+            }
+            if let Some(&b) = self.births.get(&x)
+                && (b == 0 || b >= since)
+            {
+                return true;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+        }
+        false
+    }
+
+    /// May a world address (one that is not syntactically inside a private object) point into
+    /// the exposed object `e`?
+    pub fn may_point_into(&self, addr: T, e: &Exposed) -> bool {
+        self.young(addr, e.since) || self.mentions_private(addr)
+    }
+
+    /// `addr` lies inside the exposed object.
+    pub fn inside(&mut self, addr: T, e: &Exposed) -> T {
+        let off = self.tm.sub(addr, e.base);
+        let n = self.tm.konst(32, e.size as u64);
+        self.tm.ult(off, n)
     }
 
     pub fn private_base(&mut self, name: &str) -> T {
@@ -142,6 +222,7 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.bound.clear();
         self.pos = 0;
         self.steps = 0;
     }
@@ -291,7 +372,25 @@ impl Ctx {
 
     pub fn mem_write(&mut self, mem: &mut Mem, addr: T, size: u8, val: T) {
         debug_assert_eq!(self.tm.width(val), size * 8);
-        let log = match self.region(addr) {
+        let region = self.region(addr);
+        if region.is_none() {
+            // A store through a pointer of unknown target may land in an exposed private object.
+            for i in 0..mem.exposed.len() {
+                let e = mem.exposed[i].clone();
+                if !self.may_point_into(addr, &e) {
+                    continue;
+                }
+                if let Some(r) = self.region(e.base) {
+                    mem.private.entry(r).or_default().push(Write {
+                        addr,
+                        size,
+                        val,
+                        guard: Some((e.base, e.size)),
+                    });
+                }
+            }
+        }
+        let log = match region {
             Some(r) => mem.private.entry(r).or_default(),
             None => &mut mem.world,
         };
@@ -304,16 +403,33 @@ impl Ctx {
             }
             None => true,
         });
-        log.push(Write { addr, size, val });
+        log.push(Write {
+            addr,
+            size,
+            val,
+            guard: None,
+        });
     }
 
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.
     pub fn mem_read(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         static EMPTY: Vec<Write> = Vec::new();
-        let log = match self.region(addr) {
-            Some(r) => mem.private.get(&r).unwrap_or(&EMPTY),
-            None => &mem.world,
+        let Some(r) = self.region(addr) else {
+            let mut v = self.read_log(&mem.world, mem.world.len(), addr, size, init);
+            // A load through a pointer of unknown target may read an exposed private object.
+            for e in &mem.exposed {
+                if !self.may_point_into(addr, e) {
+                    continue;
+                }
+                let Some(r) = self.region(e.base) else { continue };
+                let log = mem.private.get(&r).unwrap_or(&EMPTY);
+                let inner = self.read_log(log, log.len(), addr, size, init);
+                let inside = self.inside(addr, e);
+                v = self.tm.ite(inside, inner, v);
+            }
+            return v;
         };
+        let log = mem.private.get(&r).unwrap_or(&EMPTY);
         self.read_log(log, log.len(), addr, size, init)
     }
 
@@ -333,6 +449,15 @@ impl Ctx {
         let mut slow_at = None;
         for i in (0..n).rev() {
             let e = &log[i];
+            // A store that can only have landed in another object.
+            if let Some((gbase, gsize)) = e.guard
+                && let Some(d) = self.tm.const_diff(addr, gbase)
+            {
+                let d = d as u32 as i32 as i64;
+                if d >= gsize as i64 || d + size as i64 <= 0 {
+                    continue;
+                }
+            }
             match self.tm.const_diff(addr, e.addr) {
                 Some(d) => {
                     let d = d as u32 as i32 as i64;
@@ -461,6 +586,55 @@ impl Ctx {
                 continue;
             }
             if self.unspecified.contains(&x) {
+                return true;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+        }
+        false
+    }
+
+    /// Is `x` a subterm of `t`?
+    pub fn mentions(&self, t: T, x: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(y) = stack.pop() {
+            if y == x {
+                return true;
+            }
+            if !seen.insert(y) {
+                continue;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+        }
+        false
+    }
+
+    /// Is `t` computed only from the function's inputs: no value read from memory, returned by
+    /// a call or otherwise created while the path ran?
+    pub fn pristine(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(y) = stack.pop() {
+            if !seen.insert(y) {
+                continue;
+            }
+            if matches!(self.tm.node(y), crate::term::Node::Load(..)) || self.births.contains_key(&y) {
+                return false;
+            }
+            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+        }
+        true
+    }
+
+    /// Does `t` mention the address of a private object whose place in the binary is unknown?
+    pub fn mentions_unbound_private(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.private_bases.contains(&x) && !self.bound.contains(&x) {
                 return true;
             }
             stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
@@ -615,6 +789,9 @@ pub struct Event {
     pub name: String,
     /// Argument values and whether each is signed (for extension to register width).
     pub args: Vec<(T, bool)>,
+    /// Arguments of which only some bits carry a value (words of a structure with padding):
+    /// (argument index, mask of the value bits).
+    pub arg_masks: Vec<(usize, u64)>,
     /// World memory at the time of the call.
     pub writes: Vec<Write>,
     pub epoch: u32,
@@ -623,4 +800,6 @@ pub struct Event {
     pub noreturn: bool,
     /// Local objects reachable by the callee, in discovery order.
     pub escaped: Vec<Escaped>,
+    /// The source's exposed objects once the call has been made.
+    pub exposed: Vec<Exposed>,
 }
