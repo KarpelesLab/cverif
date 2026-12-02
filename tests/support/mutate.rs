@@ -240,6 +240,8 @@ pub struct Sig {
     pub ret_words: u32,
     /// Argument words narrower than a register, which the caller extends: (word, bits, signed).
     pub narrow: Vec<(u32, u32, bool)>,
+    /// Declared as never returning.
+    pub noreturn: bool,
 }
 
 impl Sig {
@@ -249,6 +251,7 @@ impl Sig {
             stack_words: 0,
             ret_words,
             narrow: Vec::new(),
+            noreturn: false,
         }
     }
 }
@@ -293,7 +296,12 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
                 stack_words: ncrn.saturating_sub(4).min(8),
                 ret_words,
                 narrow,
+                noreturn: false,
             }
+        };
+        let sig = Sig {
+            noreturn: prog.noreturn.contains(&f.name),
+            ..sig
         };
         out.insert(f.name.to_string(), sig);
     }
@@ -376,6 +384,8 @@ pub struct Event {
 pub enum End {
     Returned,
     Trap,
+    /// Called a function that does not return.
+    NoReturn,
     /// Still running after the step limit.
     Limit,
     /// The source has undefined behaviour here (division by zero in a runtime helper).
@@ -403,7 +413,29 @@ pub struct Input {
 pub fn input(seed: u64) -> Input {
     let pick = |k: u64| -> u32 {
         let x = mix(seed, k);
-        match x % 14 {
+        match x % 17 {
+            // floating-point patterns: singles, and high words of doubles
+            14 => [
+                0x3f80_0000,
+                0x4000_0000,
+                0xbf80_0000,
+                0x4120_0000,
+                0x7f80_0000,
+                0x7fc0_0000,
+                0x8000_0000,
+                0x0080_0000,
+            ][(x >> 8) as usize % 8],
+            15 => [
+                0x3ff0_0000,
+                0x4000_0000,
+                0xbff0_0000,
+                0x4024_0000,
+                0x7ff0_0000,
+                0x7ff8_0000,
+                0x4059_0000,
+                0x0010_0000,
+            ][(x >> 8) as usize % 8],
+            16 => 0x3f00_0000 + ((x >> 8) as u32 & 0x03ff_ffff),
             0 => 0,
             1 => 1,
             2 => 2,
@@ -511,6 +543,16 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
                 args,
                 world: w.visible(),
             });
+            if sig.noreturn {
+                // Nothing after this point is observable.
+                return Run {
+                    end: End::NoReturn,
+                    events,
+                    ret: vec![],
+                    world: vec![],
+                    preserved: true,
+                };
+            }
             w.havoc();
             for (i, r) in [0usize, 1, 2, 3, 12].into_iter().enumerate() {
                 cpu.r[r] = mix(inp.seed, 1000 + 16 * k + i as u64) as u32;
@@ -622,6 +664,11 @@ fn helper(name: &str, cpu: &mut Cpu, w: &mut World) -> Option<Result<(), End>> {
                 w.write8(r0.wrapping_add(i), val as u8);
             }
         }
+        "__clzsi2" => cpu.r[0] = r0.leading_zeros(),
+        "__ctzsi2" => cpu.r[0] = r0.trailing_zeros(),
+        "__popcountsi2" => cpu.r[0] = r0.count_ones(),
+        "__bswapsi2" => cpu.r[0] = r0.swap_bytes(),
+        n if soft_float(n, cpu, a64, b64) => {}
         "memcmp" | "strcmp" | "strlen" => {
             // Pure functions of memory; the magnitude of a comparison result is unspecified, the
             // sign is not.
@@ -676,6 +723,73 @@ fn helper(name: &str, cpu: &mut Cpu, w: &mut World) -> Option<Result<(), End>> {
     Some(Ok(()))
 }
 
+/// IEEE arithmetic helpers of the run-time ABI (round to nearest, conversions towards zero and
+/// saturating, as the library's are).  The result is in r0 (r0:r1).
+fn soft_float(name: &str, cpu: &mut Cpu, a64: u64, b64: u64) -> bool {
+    let Some(op) = name.strip_prefix("__aeabi_") else {
+        return false;
+    };
+    let (r0, r1) = (cpu.r[0], cpu.r[1]);
+    let (fa, fb) = (f32::from_bits(r0), f32::from_bits(r1));
+    let (da, db) = (f64::from_bits(a64), f64::from_bits(b64));
+    let f = |v: f32| if v.is_nan() { 0x7fc0_0000u64 } else { v.to_bits() as u64 };
+    let d = |v: f64| {
+        if v.is_nan() {
+            0x7ff8_0000_0000_0000u64
+        } else {
+            v.to_bits()
+        }
+    };
+    let b = |v: bool| v as u64;
+    let (wide, v): (bool, u64) = match op {
+        "fadd" => (false, f(fa + fb)),
+        "fsub" => (false, f(fa - fb)),
+        "frsub" => (false, f(fb - fa)),
+        "fmul" => (false, f(fa * fb)),
+        "fdiv" => (false, f(fa / fb)),
+        "dadd" => (true, d(da + db)),
+        "dsub" => (true, d(da - db)),
+        "drsub" => (true, d(db - da)),
+        "dmul" => (true, d(da * db)),
+        "ddiv" => (true, d(da / db)),
+        "i2f" => (false, f(r0 as i32 as f32)),
+        "ui2f" => (false, f(r0 as f32)),
+        "l2f" => (false, f(a64 as i64 as f32)),
+        "ul2f" => (false, f(a64 as f32)),
+        "i2d" => (true, d(r0 as i32 as f64)),
+        "ui2d" => (true, d(r0 as f64)),
+        "l2d" => (true, d(a64 as i64 as f64)),
+        "ul2d" => (true, d(a64 as f64)),
+        "f2d" => (true, d(fa as f64)),
+        "d2f" => (false, f(da as f32)),
+        "f2iz" => (false, fa as i32 as u32 as u64),
+        "f2uiz" => (false, fa as u32 as u64),
+        "d2iz" => (false, da as i32 as u32 as u64),
+        "d2uiz" => (false, da as u32 as u64),
+        "f2lz" => (true, fa as i64 as u64),
+        "f2ulz" => (true, fa as u64),
+        "d2lz" => (true, da as i64 as u64),
+        "d2ulz" => (true, da as u64),
+        "fcmpeq" => (false, b(fa == fb)),
+        "fcmplt" => (false, b(fa < fb)),
+        "fcmple" => (false, b(fa <= fb)),
+        "fcmpge" => (false, b(fa >= fb)),
+        "fcmpgt" => (false, b(fa > fb)),
+        "fcmpun" => (false, b(fa.is_nan() || fb.is_nan())),
+        "dcmpeq" => (false, b(da == db)),
+        "dcmplt" => (false, b(da < db)),
+        "dcmple" => (false, b(da <= db)),
+        "dcmpge" => (false, b(da >= db)),
+        "dcmpgt" => (false, b(da > db)),
+        "dcmpun" => (false, b(da.is_nan() || db.is_nan())),
+        _ => return false,
+    };
+    cpu.r[0] = v as u32;
+    // The second result register is scratch for a one-word result.
+    cpu.r[1] = if wide { (v >> 32) as u32 } else { mix(v, 0xf1) as u32 };
+    true
+}
+
 /// Compare the original and the mutated function on `samples` inputs.  Returns a description
 /// of the first observable difference.
 pub fn concrete_diff(
@@ -689,7 +803,7 @@ pub fn concrete_diff(
     for k in 0..samples {
         let inp = input(mix(seed, k));
         let a = simulate(orig, func, sigs, &inp);
-        if !matches!(a.end, End::Returned | End::Trap) || !a.preserved {
+        if !matches!(a.end, End::Returned | End::Trap | End::NoReturn) || !a.preserved {
             continue; // undefined in the source, too long, or beyond the interpreter
         }
         let b = simulate(mutant, func, sigs, &inp);

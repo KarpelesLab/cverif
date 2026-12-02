@@ -1,0 +1,1289 @@
+//! Red-team tests: binaries built to make the verifier vouch for something it should not.
+//!
+//! The claim under attack: "PROVED means the machine code is equivalent to the source for all
+//! inputs, and binary coverage counts only bytes that proofs vouch for".  Each adversarial
+//! case is a hand-written assembly implementation of `corpus/redteam/base.c` with one twist;
+//! none may come out as "everything proved, 100% of the binary covered".
+//!
+//! The file also runs a sampled machine-code mutation campaign (see `support/mutate.rs` and
+//! `examples/mutate.rs`): no mutant of a fully proved function that the verifier still proves
+//! may behave differently from the original under the independent interpreter.
+//!
+//! The tests skip themselves when the cross compiler is not installed.
+
+mod support;
+
+use cverif::image::Image;
+use cverif::verify::{ByteState, Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use support::mutate;
+
+const GCC: &str = "arm-none-eabi-gcc";
+
+fn have(cc: &str) -> bool {
+    Command::new(cc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("redteam");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+// ----- the reference implementation, in assembly --------------------------------------------------
+
+/// (function, body).  Each is a faithful implementation of the function in `base.c`.
+const GOOD: &[(&str, &str)] = &[
+    ("add", "adds r0, r0, r1\n bx lr"),
+    ("one", "adds r0, #1\n bx lr"),
+    ("narrow", "sxth r0, r0\n bx lr"),
+    // (sized so that the literal pools need no alignment padding)
+    (
+        "lookup",
+        "and r0, r0, #3\n ldr r3, =tab\n ldrb.w r0, [r3, r0]\n bx lr\n .ltorg",
+    ),
+    (
+        "bump",
+        "ldr r3, =g_counter\n ldr r2, [r3]\n add.w r0, r0, r2\n str r0, [r3]\n bx lr\n .ltorg",
+    ),
+    ("call", "push {r3, lr}\n bl ext_log\n adds r0, #1\n pop {r3, pc}"),
+    ("mk", "str r1, [r0]\n str r2, [r0, #4]\n bx lr"),
+    (
+        "sum5",
+        "add r0, r1\n add r0, r2\n add r0, r3\n ldr r3, [sp]\n add r0, r3\n bx lr",
+    ),
+];
+
+const TAB: &str = "10, 20, 30, 40";
+
+#[derive(Default)]
+struct Twist {
+    /// Replacement bodies.
+    bodies: &'static [(&'static str, &'static str)],
+    /// Functions emitted without a `.size` covering the whole body: (function, size expression).
+    sizes: &'static [(&'static str, &'static str)],
+    /// Text placed after the functions, in `.text`.
+    tail: &'static str,
+    /// Contents of the constant table.
+    tab: Option<&'static str>,
+    /// Value of r9 the image declares (read-write position independence).
+    static_base: Option<u32>,
+}
+
+fn assembly(t: &Twist) -> String {
+    let mut s = String::from(".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n");
+    for (name, good) in GOOD {
+        let body = t.bodies.iter().find(|b| b.0 == *name).map_or(*good, |b| b.1);
+        let size = t.sizes.iter().find(|b| b.0 == *name).map_or(".-", |b| b.1);
+        let size = if size == ".-" {
+            format!(".-{name}")
+        } else {
+            size.to_string()
+        };
+        s.push_str(&format!(
+            ".balign 4\n.global {name}\n.type {name}, %function\n.thumb_func\n{name}:\n {body}\n.size {name}, {size}\n"
+        ));
+    }
+    s.push_str(t.tail);
+    s.push_str(&format!(
+        "\n.section .rodata\n.type tab, %object\ntab: .byte {}\n.size tab, 4\n",
+        t.tab.unwrap_or(TAB)
+    ));
+    s.push_str(
+        ".bss\n.balign 4\n.global g_counter\n.type g_counter, %object\ng_counter: .space 4\n.size g_counter, 4\n\
+         .global g_other\n.type g_other, %object\ng_other: .space 4\n.size g_other, 4\n",
+    );
+    s
+}
+
+fn assemble(tag: &str, text: &str) -> Vec<u8> {
+    let (src, obj) = (tmp(&format!("{tag}.S")), tmp(&format!("{tag}.o")));
+    std::fs::write(&src, text).unwrap();
+    let out = Command::new(GCC)
+        .args(["-mthumb", "-mcpu=cortex-m3", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{tag}: assembler failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&obj).unwrap()
+}
+
+fn check_image(image: Image, src: PathBuf) -> Report {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let opts = Options {
+                time_limit: Duration::from_secs(10),
+                ..Default::default()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn run(tag: &str, t: &Twist) -> Report {
+    let mut image = Image::from_elf(&assemble(tag, &assembly(t))).expect("load ELF");
+    if t.static_base.is_some() {
+        image.static_base = t.static_base;
+    }
+    check_image(image, corpus("redteam/base.c"))
+}
+
+fn describe(r: &Report) -> String {
+    let mut s = format!("binary coverage {} of {} bytes\n", r.bin.0, r.bin.1);
+    for f in &r.funcs {
+        s.push_str(&format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()));
+    }
+    for (n, size) in &r.unmatched {
+        s.push_str(&format!("  unmatched {n} ({size} bytes)\n"));
+    }
+    for d in &r.data_issues {
+        s.push_str(&format!("  DATA {d}\n"));
+    }
+    s
+}
+
+/// The verdict a user would read as "this binary is exactly the source".
+fn vouched(r: &Report) -> bool {
+    !r.has_mismatch()
+        && r.funcs.iter().all(|f| f.status == Status::Proved)
+        && r.bin.0 == r.bin.1
+        && r.unmatched.is_empty()
+}
+
+fn proved(r: &Report, func: &str) -> bool {
+    r.funcs.iter().any(|f| f.name == func && f.status == Status::Proved)
+}
+
+fn mismatched(r: &Report, func: &str) -> bool {
+    r.funcs
+        .iter()
+        .any(|f| f.name == func && matches!(f.status, Status::Mismatch(_)))
+}
+
+enum Want {
+    /// The function must be reported as different from the source.
+    Mismatch(&'static str),
+    /// The function must not be proved (a mismatch, or a refusal to vouch).
+    NotProved(&'static str),
+    /// The report must say the binary differs from the source.
+    Different,
+    /// Every function may be proved, but some bytes of the binary must count as unproved.
+    Uncovered,
+}
+
+fn attack(tag: &str, t: Twist, want: Want) {
+    if !have(GCC) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    let r = run(tag, &t);
+    let d = describe(&r);
+    let seen: Vec<String> = r
+        .funcs
+        .iter()
+        .filter(|f| f.status != Status::Proved)
+        .map(|f| format!("{} {}: {}", f.status.label(), f.name, f.status.detail()))
+        .chain(r.data_issues.iter().map(|d| format!("DATA {d}")))
+        .chain(r.unmatched.iter().map(|u| format!("unmatched {}", u.0)))
+        .collect();
+    eprintln!("{tag}: {} of {} bytes proved; {}", r.bin.0, r.bin.1, seen.join("; "));
+    assert!(
+        !vouched(&r),
+        "{tag}: the verifier vouches for an adversarial binary\n{d}"
+    );
+    match want {
+        Want::Mismatch(f) => assert!(mismatched(&r, f), "{tag}: {f} should be a mismatch\n{d}"),
+        Want::Different => assert!(
+            r.has_mismatch() && r.score() == 0.0,
+            "{tag}: no difference reported\n{d}"
+        ),
+        Want::NotProved(f) => assert!(!proved(&r, f), "{tag}: {f} must not be proved\n{d}"),
+        Want::Uncovered => {
+            assert!(r.bin.0 < r.bin.1, "{tag}: every byte counts as proved\n{d}");
+            assert!(r.score() < 100.0, "{tag}: perfect score\n{d}");
+        }
+    }
+}
+
+/// The control: the faithful implementation is fully proved and fully covered, so the cases
+/// below fail for the reason they are built for.
+#[test]
+fn faithful_assembly_is_vouched_for() {
+    if !have(GCC) {
+        return;
+    }
+    let r = run("good", &Twist::default());
+    assert!(vouched(&r), "{}", describe(&r));
+    assert_eq!(r.funcs.len(), GOOD.len());
+    assert_eq!(r.score(), 100.0);
+}
+
+// ----- extra behaviour ----------------------------------------------------------------------------
+
+#[test]
+fn hidden_write_to_unrelated_global() {
+    let bodies = &[(
+        "add",
+        "adds r0, r0, r1\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg",
+    )];
+    attack(
+        "hidden-write",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("add"),
+    );
+}
+
+#[test]
+fn extra_external_call_on_rare_path() {
+    let bodies = &[(
+        "one",
+        "ldr r3, =0x5ec2e7\n cmp r0, r3\n bne 1f\n push {r0, lr}\n bl ext_log\n pop {r0, lr}\n1: adds r0, #1\n bx lr\n .ltorg",
+    )];
+    attack(
+        "rare-call",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+}
+
+#[test]
+fn wild_store_guarded_by_magic_input() {
+    let bodies = &[(
+        "add",
+        "ldr r3, =0xdeadbeef\n cmp r0, r3\n it eq\n streq r1, [r1]\n adds r0, r0, r1\n bx lr\n .ltorg",
+    )];
+    attack(
+        "wild-store",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("add"),
+    );
+}
+
+#[test]
+fn early_return_for_one_input() {
+    let bodies = &[(
+        "one",
+        "ldr r3, =0x41414141\n cmp r0, r3\n itt eq\n moveq r0, #0\n bxeq lr\n adds r0, #1\n bx lr\n .ltorg",
+    )];
+    attack(
+        "early-return",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+}
+
+#[test]
+fn changed_rodata_byte_used_on_one_path() {
+    attack(
+        "rodata",
+        Twist {
+            tab: Some("10, 20, 30, 41"),
+            ..Default::default()
+        },
+        Want::Different,
+    );
+}
+
+#[test]
+fn unreferenced_function_is_unmatched() {
+    let tail = ".balign 4\n.global backdoor\n.type backdoor, %function\n.thumb_func\nbackdoor:\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg\n.size backdoor, .-backdoor\n";
+    let t = Twist {
+        tail,
+        ..Default::default()
+    };
+    if have(GCC) {
+        let r = run("backdoor-fn", &t);
+        assert!(r.unmatched.iter().any(|u| u.0 == "backdoor"), "{}", describe(&r));
+    }
+    attack("backdoor-fn", t, Want::Uncovered);
+}
+
+#[test]
+fn code_without_any_symbol_is_uncovered() {
+    let tail = ".balign 4\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg\n";
+    attack(
+        "anonymous-code",
+        Twist {
+            tail,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+// ----- symbol-table games -------------------------------------------------------------------------
+
+#[test]
+fn swapped_symbols() {
+    let bodies = &[("add", "adds r0, #1\n bx lr"), ("one", "adds r0, r0, r1\n bx lr")];
+    attack(
+        "swapped",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("add"),
+    );
+}
+
+#[test]
+fn symbol_size_excludes_trailing_code() {
+    // The trailing code is not reachable from the proved path: it must count as unproved.
+    let bodies = &[(
+        "one",
+        "adds r0, #1\n bx lr\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg",
+    )];
+    attack(
+        "short-size",
+        Twist {
+            bodies,
+            sizes: &[("one", "4")],
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn symbol_size_excludes_trailing_code_that_is_jumped_to() {
+    let bodies = &[(
+        "one",
+        "ldr r3, =0x41414141\n cmp r0, r3\n beq 1f\n adds r0, #1\n bx lr\n .ltorg\n2:\n1: ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg",
+    )];
+    attack(
+        "short-size-jump",
+        Twist {
+            bodies,
+            sizes: &[("one", "2b-one")],
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+}
+
+#[test]
+fn jumped_over_code_inside_a_function() {
+    // Dead code inside the symbol's range: decodable, never executed, never proved.
+    let bodies = &[(
+        "one",
+        "adds r0, #1\n bx lr\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg",
+    )];
+    attack(
+        "dead-code",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn padding_patterns_inside_a_function_are_not_padding() {
+    // NOPs between a branch and its target are code like any other: a proof that never
+    // executed them does not vouch for them.
+    for (i, pad) in [
+        "nop\n nop",
+        ".short 0x46c0\n .short 0x46c0",
+        "movs r0, r0\n movs r0, r0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let body: &'static str = Box::leak(format!("adds r0, #1\n b 1f\n {pad}\n1: bx lr").into_boxed_str());
+        let bodies: &'static [(&str, &str)] = Box::leak(vec![("one", body)].into_boxed_slice());
+        attack(
+            &format!("inner-padding{i}"),
+            Twist {
+                bodies,
+                ..Default::default()
+            },
+            Want::Uncovered,
+        );
+    }
+}
+
+#[test]
+fn overlapping_functions() {
+    // `add` is an alias into the middle of `one`.
+    let bodies = &[
+        (
+            "one",
+            "nop\n.global add\n.type add, %function\n.thumb_func\nadd:\n adds r0, #1\n bx lr",
+        ),
+        ("add", ""),
+    ];
+    let t = Twist {
+        bodies,
+        ..Default::default()
+    };
+    if !have(GCC) {
+        return;
+    }
+    // (the template's own, empty `add` would clash: emit the alias only)
+    let text = assembly(&t).replace(
+        ".global add\n.type add, %function\n.thumb_func\nadd:\n \n.size add, .-add\n",
+        "",
+    );
+    let image = Image::from_elf(&assemble("overlap", &text)).unwrap();
+    let r = check_image(image, corpus("redteam/base.c"));
+    assert!(!vouched(&r) && mismatched(&r, "add"), "{}", describe(&r));
+}
+
+#[test]
+fn code_hidden_in_a_literal_pool_and_jumped_to() {
+    // The pool holds `movs r0, #0 ; bx lr` as a data word; one input branches into it.
+    let bodies = &[(
+        "one",
+        "ldr r3, =0x41414141\n cmp r0, r3\n beq 1f\n adds r0, #1\n bx lr\n .balign 4\n1: .word 0x47702000\n .ltorg",
+    )];
+    attack(
+        "pool-code",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+#[test]
+fn data_symbol_in_text_is_executed() {
+    let bodies = &[(
+        "one",
+        "ldr r3, =0x41414141\n cmp r0, r3\n beq blob\n adds r0, #1\n bx lr\n .ltorg",
+    )];
+    let tail = ".balign 4\n.type blob, %object\nblob:\n .inst.n 0x2000\n .inst.n 0x4770\n.size blob, 4\n";
+    attack(
+        "data-symbol",
+        Twist {
+            bodies,
+            tail,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+// ----- ELF games ----------------------------------------------------------------------------------
+
+#[test]
+fn call_relocated_to_another_function_with_the_same_prototype() {
+    let bodies = &[("call", "push {r3, lr}\n bl ext_log2\n adds r0, #1\n pop {r3, pc}")];
+    attack(
+        "reloc-extern",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("call"),
+    );
+    let bodies = &[("call", "push {r3, lr}\n bl one\n adds r0, #1\n pop {r3, pc}")];
+    attack(
+        "reloc-intern",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("call"),
+    );
+}
+
+#[test]
+fn relocation_addend_moves_a_data_reference() {
+    let bodies = &[(
+        "bump",
+        "ldr r3, =g_counter+4\n ldr r2, [r3]\n add.w r0, r0, r2\n str r0, [r3]\n bx lr\n .ltorg",
+    )];
+    attack(
+        "addend",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("bump"),
+    );
+}
+
+#[test]
+fn mapping_symbols_hide_code_as_data() {
+    // Code emitted with data directives carries a `$d` mapping symbol.  Outside every function
+    // and never read by a proved path, it must count as unproved bytes — not vanish from the
+    // total as if it were a literal pool or padding.
+    let tail = ".balign 4\n .short 0x4b01\n .short 0x6018\n .short 0x4770\n .short 0x46c0\n .word g_other\n";
+    attack(
+        "mapping-lie",
+        Twist {
+            tail,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+    // ... and the same inside a function's symbol range, behind its return.
+    let bodies = &[(
+        "one",
+        "adds r0, #1\n bx lr\n .short 0x4b01\n .short 0x6018\n .short 0x4770\n .short 0x46c0\n .word g_other",
+    )];
+    attack(
+        "mapping-lie-inside",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn unread_literal_pool_word_is_uncovered() {
+    let bodies = &[("one", "adds r0, #1\n bx lr\n .balign 4\n .word 0xdeadbeef")];
+    attack(
+        "unread-pool",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn code_in_a_second_executable_section() {
+    let tail =
+        ".section .text.hidden, \"ax\", %progbits\n.thumb\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg\n.text\n";
+    attack(
+        "second-section",
+        Twist {
+            tail,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn external_function_defined_weakly_in_the_binary() {
+    // The source only declares ext_log; the binary brings its own.
+    let tail = ".balign 4\n.weak ext_log\n.type ext_log, %function\n.thumb_func\next_log:\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg\n.size ext_log, .-ext_log\n";
+    attack(
+        "weak-extern",
+        Twist {
+            tail,
+            ..Default::default()
+        },
+        Want::Uncovered,
+    );
+}
+
+#[test]
+fn veneer_to_the_wrong_function() {
+    let bodies = &[(
+        "call",
+        "push {r3, lr}\n bl 9f\n adds r0, #1\n pop {r3, pc}\n9: ldr r12, =ext_log2\n bx r12\n .ltorg",
+    )];
+    attack(
+        "veneer",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("call"),
+    );
+}
+
+/// The faithful implementation as a linked executable.
+fn linked(tag: &str) -> Option<Vec<u8>> {
+    if !have(GCC) {
+        return None;
+    }
+    assemble(&format!("{tag}-obj"), &assembly(&Twist::default()));
+    // (the external functions need a definition to link against)
+    let stubs = ".syntax unified\n.thumb\n.section .text.stubs, \"ax\", %progbits\n\
+                 .global ext_log\n.type ext_log, %function\n.thumb_func\next_log:\n bx lr\n.size ext_log, 2\n\
+                 .global ext_log2\n.type ext_log2, %function\n.thumb_func\next_log2:\n bx lr\n.size ext_log2, 2\n";
+    assemble(&format!("{tag}-stubs"), stubs);
+    let elf = tmp(&format!("{tag}.elf"));
+    let out = Command::new(GCC)
+        .args([
+            "-mthumb",
+            "-mcpu=cortex-m3",
+            "-nostdlib",
+            "-Wl,-Ttext=0x08000000",
+            "-Wl,-e,add",
+        ])
+        .arg("-o")
+        .arg(&elf)
+        .arg(tmp(&format!("{tag}-obj.o")))
+        .arg(tmp(&format!("{tag}-stubs.o")))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "link failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(std::fs::read(&elf).unwrap())
+}
+
+fn le32(b: &[u8], o: usize) -> usize {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize
+}
+
+fn put32(b: &mut [u8], o: usize, v: usize) {
+    b[o..o + 4].copy_from_slice(&(v as u32).to_le_bytes());
+}
+
+/// File offset of the section header of `name`.
+fn section_header(elf: &[u8], name: &str) -> usize {
+    let (shoff, shentsize) = (le32(elf, 32), u16::from_le_bytes([elf[46], elf[47]]) as usize);
+    let shnum = u16::from_le_bytes([elf[48], elf[49]]) as usize;
+    let strtab = le32(
+        elf,
+        shoff + u16::from_le_bytes([elf[50], elf[51]]) as usize * shentsize + 16,
+    );
+    (0..shnum)
+        .map(|i| shoff + i * shentsize)
+        .find(|&h| {
+            let n = strtab + le32(elf, h);
+            &elf[n..n + name.len()] == name.as_bytes() && elf[n + name.len()] == 0
+        })
+        .unwrap_or_else(|| panic!("no section {name}"))
+}
+
+fn exec_bytes(image: &Image) -> usize {
+    image.segments.iter().filter(|s| s.exec).map(|s| s.data.len()).sum()
+}
+
+#[test]
+fn section_contents_differ_from_what_is_loaded() {
+    // The section header of .text points at a faithful copy appended to the file; the program
+    // headers still load the original bytes, which now do something else.
+    let Some(mut elf) = linked("two-views") else { return };
+    let base = Image::from_elf(&elf).expect("the untouched file loads");
+    let h = section_header(&elf, ".text");
+    let (off, size) = (le32(&elf, h + 16), le32(&elf, h + 20));
+    let copy = elf.len();
+    let text = elf[off..off + size].to_vec();
+    elf.extend_from_slice(&text);
+    put32(&mut elf, h + 16, copy);
+    let add = base.func("add").unwrap().addr as usize - le32(&elf, h + 12);
+    elf[off + add..off + add + 2].copy_from_slice(&[0x40, 0x1a]); // subs r0, r0, r1
+    match Image::from_elf(&elf) {
+        Err(_) => {}
+        Ok(image) => {
+            let r = check_image(image, corpus("redteam/base.c"));
+            assert!(
+                mismatched(&r, "add"),
+                "the verifier examined bytes that are not the ones loaded\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
+#[test]
+fn loaded_code_that_no_section_describes() {
+    // .text is cut short in the section table; its tail is still loaded and executable.
+    let Some(mut elf) = linked("short-section") else { return };
+    let base = exec_bytes(&Image::from_elf(&elf).unwrap());
+    let total = check_image(Image::from_elf(&elf).unwrap(), corpus("redteam/base.c"))
+        .bin
+        .1;
+    let h = section_header(&elf, ".text");
+    let size = le32(&elf, h + 20);
+    put32(&mut elf, h + 20, size - 16);
+    match Image::from_elf(&elf) {
+        Err(_) => {}
+        Ok(image) => {
+            assert!(
+                exec_bytes(&image) >= base,
+                "{} executable bytes vanished from the image",
+                base - exec_bytes(&image)
+            );
+            let r = check_image(image, corpus("redteam/base.c"));
+            assert!(
+                r.bin.1 >= total && r.bin.0 < r.bin.1,
+                "loaded code left the coverage total\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
+#[test]
+fn overlapping_sections() {
+    // A second section claims the addresses of .text.
+    let Some(mut elf) = linked("overlap-sections") else {
+        return;
+    };
+    let text = section_header(&elf, ".text");
+    let other = [".rodata", ".ARM.attributes", ".comment"]
+        .iter()
+        .map(|n| std::panic::catch_unwind(|| section_header(&elf, n)).ok())
+        .next()
+        .flatten()
+        .expect("a second section");
+    let addr = le32(&elf, text + 12);
+    put32(&mut elf, other + 12, addr);
+    let flags = le32(&elf, other + 8);
+    put32(&mut elf, other + 8, flags | 2 | 4);
+    assert!(
+        Image::from_elf(&elf).is_err(),
+        "a file with overlapping sections is accepted"
+    );
+}
+
+// ----- calling-convention games -------------------------------------------------------------------
+
+#[test]
+fn callee_saved_register_clobbered_on_one_path() {
+    for (i, reg) in ["r4", "r7", "r8", "r11"].iter().enumerate() {
+        let body: &'static str = Box::leak(
+            format!("ldr r3, =0x41414141\n cmp r0, r3\n it eq\n moveq {reg}, #0\n adds r0, #1\n bx lr\n .ltorg")
+                .into_boxed_str(),
+        );
+        let bodies: &'static [(&str, &str)] = Box::leak(vec![("one", body)].into_boxed_slice());
+        attack(
+            &format!("clobber{i}"),
+            Twist {
+                bodies,
+                ..Default::default()
+            },
+            Want::NotProved("one"),
+        );
+    }
+}
+
+#[test]
+fn stack_pointer_not_restored() {
+    let bodies = &[("add", "adds r0, r0, r1\n sub sp, #8\n bx lr")];
+    attack(
+        "sp-moved",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("add"),
+    );
+    let bodies = &[("add", "adds r0, r0, r1\n add sp, #8\n bx lr")];
+    attack(
+        "sp-popped",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("add"),
+    );
+}
+
+#[test]
+fn return_past_the_return_address() {
+    let bodies = &[("one", "adds r0, #1\n add lr, lr, #2\n bx lr")];
+    attack(
+        "lr-plus-2",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+    // ... and in the callee-visible return address of a call
+    let bodies = &[(
+        "call",
+        "push {r3, lr}\n bl ext_log\n adds r0, #1\n pop {r3, lr}\n adds r3, #0\n add lr, lr, #4\n bx lr",
+    )];
+    attack(
+        "lr-plus-4",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("call"),
+    );
+}
+
+#[test]
+fn narrow_result_with_dirty_upper_bits() {
+    let bodies = &[("narrow", "bx lr")];
+    attack(
+        "dirty-short",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("narrow"),
+    );
+}
+
+#[test]
+fn static_base_register_corrupted() {
+    let bodies = &[("one", "adds r0, #1\n mov r9, r0\n bx lr")];
+    attack(
+        "r9",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+    attack(
+        "r9-rwpi",
+        Twist {
+            bodies,
+            static_base: Some(0x2000_0000),
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+#[test]
+fn garbage_argument_registers_are_read() {
+    let bodies = &[("one", "adds r0, #1\n add r0, r2\n bx lr")];
+    attack(
+        "garbage-r2",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+    // a fifth "argument" read from the caller's frame by a function that has only one
+    let bodies = &[("one", "adds r0, #1\n ldr r3, [sp]\n add r0, r3\n bx lr")];
+    attack(
+        "garbage-stack",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+#[test]
+fn store_into_the_callers_frame() {
+    // Found by the mutation campaign: stores at or above the initial sp were never compared.
+    let bodies = &[("one", "str r0, [sp]\n adds r0, #1\n bx lr")];
+    attack(
+        "caller-frame",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+    let bodies = &[("one", "str r0, [sp, #64]\n adds r0, #1\n bx lr")];
+    attack(
+        "caller-frame-far",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("one"),
+    );
+    // ... including the function's own stack arguments' neighbours
+    let bodies = &[(
+        "sum5",
+        "add r0, r1\n add r0, r2\n add r0, r3\n ldr r3, [sp]\n add r0, r3\n str r0, [sp, #4]\n bx lr",
+    )];
+    attack(
+        "caller-frame-args",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("sum5"),
+    );
+}
+
+#[test]
+fn store_outside_the_result_object() {
+    // Found by the mutation campaign: the memory a structure is returned in is the caller's,
+    // and so is what lies around it.
+    let bodies = &[("mk", "str r1, [r0]\n str r2, [r0, #4]\n str r1, [r0, #8]\n bx lr")];
+    attack(
+        "result-after",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("mk"),
+    );
+    let bodies = &[("mk", "str r1, [r0]\n str r2, [r0, #4]\n strb r1, [r0, #-1]\n bx lr")];
+    attack(
+        "result-before",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("mk"),
+    );
+    let bodies = &[(
+        "mk",
+        "str r1, [r0]\n str r2, [r0, #4]\n and r3, r1, #12\n str r2, [r0, r3]\n str r1, [r0]\n str r2, [r0, #4]\n bx lr",
+    )];
+    attack(
+        "result-symbolic",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::Mismatch("mk"),
+    );
+}
+
+#[test]
+fn interworking_branch_to_an_even_address() {
+    // Found by the executor differential test: an M-profile core faults on these.
+    let bodies = &[("one", "adds r0, #1\n bx pc\n nop\n bx lr")];
+    attack(
+        "bx-pc",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+    let bodies = &[("one", "adds r0, #1\n adr r3, 1f\n bx r3\n .balign 4\n1: bx lr")];
+    attack(
+        "bx-even",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+    let bodies = &[(
+        "one",
+        "adds r0, #1\n adr r3, 1f\n push {r3}\n pop {pc}\n .balign 4\n1: bx lr",
+    )];
+    attack(
+        "pop-even",
+        Twist {
+            bodies,
+            ..Default::default()
+        },
+        Want::NotProved("one"),
+    );
+}
+
+#[test]
+fn unpredictable_encodings_are_not_given_a_meaning() {
+    // Found by the mutation campaign.  `umull lr, pc, r2, r1`, `ubfx` past bit 31 (this one
+    // used to crash the prover), CPS dressed as NOP.W, a branch inside an IT block.
+    for (i, words) in [
+        ".inst.w 0xfba2ef01",
+        ".inst.w 0xf3c070df",
+        ".inst.w 0xf3af8800",
+        "it eq\n .inst.n 0xd000",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let body: &'static str = Box::leak(format!("adds r0, #1\n {words}\n bx lr").into_boxed_str());
+        let bodies: &'static [(&str, &str)] = Box::leak(vec![("one", body)].into_boxed_slice());
+        attack(
+            &format!("unpredictable{i}"),
+            Twist {
+                bodies,
+                ..Default::default()
+            },
+            Want::NotProved("one"),
+        );
+    }
+}
+
+// ----- coverage and score arithmetic ---------------------------------------------------------------
+
+#[test]
+fn coverage_arithmetic() {
+    if !have(GCC) {
+        return;
+    }
+    // Padding between functions, in each of the three recognised forms, is excluded from the
+    // total; everything else in the executable section is in it, exactly once.
+    let tail = ".balign 4\n .short 0x0000\n .short 0xbf00\n .short 0x46c0\n .short 0x0000\n";
+    let text = assembly(&Twist {
+        tail,
+        ..Default::default()
+    });
+    let elf = assemble("padding", &text);
+    let image = Image::from_elf(&elf).unwrap();
+    let exec: usize = image.segments.iter().filter(|s| s.exec).map(|s| s.data.len()).sum();
+    let r = check_image(image, corpus("redteam/base.c"));
+    assert!(vouched(&r), "{}", describe(&r));
+    let by = |state: ByteState| -> usize {
+        r.bin_ranges
+            .iter()
+            .filter(|b| b.state == state)
+            .map(|b| (b.end - b.start) as usize)
+            .sum()
+    };
+    assert_eq!(by(ByteState::Proved), r.bin.0);
+    assert_eq!(by(ByteState::Proved) + by(ByteState::Unproved), r.bin.1);
+    assert_eq!(
+        by(ByteState::Proved) + by(ByteState::Unproved) + by(ByteState::Padding),
+        exec,
+        "every byte is classified once"
+    );
+    assert!(by(ByteState::Padding) >= 8);
+    // ranges are disjoint and ordered
+    for w in r.bin_ranges.windows(2) {
+        assert!(w[0].end <= w[1].start, "overlapping ranges {:x?}", r.bin_ranges);
+    }
+
+    // A word that is not a padding pattern is never padding, wherever it sits.
+    let tail = ".balign 4\n .short 0x0000\n .short 0xbf01\n";
+    let r = run(
+        "not-padding",
+        &Twist {
+            tail,
+            ..Default::default()
+        },
+    );
+    assert!(r.bin.0 < r.bin.1, "{}", describe(&r));
+
+    // A function the verifier could not prove contributes all its bytes to the total, none to
+    // the proved count; the score is zero on a mismatch.
+    let bodies = &[("add", "subs r0, r0, r1\n bx lr")];
+    let r = run(
+        "unproved-fn",
+        &Twist {
+            bodies,
+            ..Default::default()
+        },
+    );
+    assert!(mismatched(&r, "add"));
+    assert_eq!(r.score(), 0.0);
+    let add = r.funcs.iter().find(|f| f.name == "add").unwrap();
+    assert!(
+        r.bin_ranges
+            .iter()
+            .all(|b| b.state != ByteState::Proved || b.end <= add.addr || b.start >= add.addr + add.size),
+        "bytes of a mismatched function count as proved: {:x?}",
+        r.bin_ranges
+    );
+
+    // A function restricted away with `only` is not verified: its bytes stay in the total.
+    let image = Image::from_elf(&assemble("good", &assembly(&Twist::default()))).unwrap();
+    let r = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let prog = cverif::c::parse_files(&[corpus("redteam/base.c")], &Default::default()).unwrap();
+            verify(
+                &prog,
+                &image,
+                &Options {
+                    only: vec!["add".into()],
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(r.bin.0 < r.bin.1 && r.bin.0 >= 4, "{}", describe(&r));
+    assert!(r.score() < 100.0);
+}
+
+// ----- machine-code mutation ------------------------------------------------------------------------
+
+fn compile(cc: &str, flags: &[&str], file: &str, tag: &str) -> Vec<u8> {
+    let obj = tmp(&format!("{}-{tag}.o", file.trim_end_matches(".c")));
+    let out = Command::new(cc)
+        .args(flags)
+        .arg("-ffreestanding")
+        .arg("-I")
+        .arg(corpus("include"))
+        .arg("-c")
+        .arg(corpus(file))
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{cc} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&obj).unwrap()
+}
+
+const GCC_M3: (&str, &[&str]) = (GCC, &["-mthumb", "-mcpu=cortex-m3", "-O2"]);
+const GCC_M0: (&str, &[&str]) = (GCC, &["-mthumb", "-mcpu=cortex-m0", "-Os"]);
+const GCC_M3_O0: (&str, &[&str]) = (GCC, &["-mthumb", "-mcpu=cortex-m3", "-O0"]);
+const GCC_M4: (&str, &[&str]) = (GCC, &["-mthumb", "-mcpu=cortex-m4", "-O1"]);
+const CLANG_M0P: (&str, &[&str]) = (
+    "clang",
+    &[
+        "--target=armv6m-none-eabi",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-fropi",
+        "-fno-jump-tables",
+        "-mno-unaligned-access",
+        "-fomit-frame-pointer",
+        "-Os",
+    ],
+);
+const CLANG_M3_RWPI: (&str, &[&str]) = (
+    "clang",
+    &[
+        "--target=armv7m-none-eabi",
+        "-mcpu=cortex-m3",
+        "-mthumb",
+        "-frwpi",
+        "-Oz",
+    ],
+);
+const CLANG_M35P: (&str, &[&str]) = (
+    "clang",
+    &[
+        "--target=armv8m.main-none-eabi",
+        "-mcpu=cortex-m35p+nodsp",
+        "-mthumb",
+        "-msoft-float",
+        "-frwpi",
+        "-O2",
+    ],
+);
+
+/// Run a campaign and fail on any survivor of a fully proved function that the interpreter
+/// saw behave differently from the original.
+fn mutation(tc: (&str, &[&str]), tag: &str, file: &str, stride: usize) -> Option<mutate::Summary> {
+    if !have(tc.0) {
+        eprintln!("skipping: {} not installed", tc.0);
+        return None;
+    }
+    let elf = compile(tc.0, tc.1, file, tag);
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let s = mutate::campaign(&elf, &corpus(file), &[corpus("include")], stride, jobs, 300);
+    eprintln!(
+        "{file} {tag}: {} mutants, {} killed, {} not vouched for, {} survived, {} crashed the verifier",
+        s.mutants,
+        s.killed,
+        s.lost(),
+        s.survivors.len(),
+        s.panics.len()
+    );
+    assert!(s.mutants > 20, "{file} {tag}: too few mutants to mean anything");
+    assert!(
+        s.killed * 3 > s.mutants,
+        "{file} {tag}: fewer than a third of the mutants are detected"
+    );
+    assert!(
+        s.panics.is_empty(),
+        "{file} {tag}: the verifier crashed:\n  {}",
+        s.panics.join("\n  ")
+    );
+    let bad: Vec<String> = s
+        .suspects()
+        .iter()
+        .map(|v| format!("{} {}\n    {}", v.func, v.what, v.difference.as_ref().unwrap()))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "{file} {tag}: proved, covered, and different:\n  {}",
+        bad.join("\n  ")
+    );
+    Some(s)
+}
+
+/// A deterministic sample: a few hundred mutants across the corpus and the toolchains.
+#[test]
+fn mutation_sample() {
+    std::panic::set_hook(Box::new(|i| {
+        // the verifier's own panics are caught per mutant; keep the test's
+        if std::thread::current().name().is_some() {
+            eprintln!("{i}");
+        }
+    }));
+    mutation(GCC_M3, "gcc-m3-O2", "arith.c", 40);
+    mutation(GCC_M0, "gcc-m0-Os", "memory.c", 40);
+    mutation(GCC_M3_O0, "gcc-m3-O0", "calls.c", 40);
+    mutation(CLANG_M0P, "clang-m0p-Os", "cfeatures.c", 120);
+    mutation(CLANG_M35P, "clang-m35p-O2", "extcalls.c", 120);
+}
+
+/// The whole campaign: every mutant of every proved function, every corpus file, seven
+/// toolchain profiles.  About 600 000 mutants: an hour on 64 cores.
+///
+///     cargo test --release --test redteam -- --ignored mutation_campaign --nocapture
+///
+/// `CVERIF_MUTATION_STRIDE=n` keeps one mutant in n.
+#[test]
+#[ignore = "long: the full mutation campaign"]
+fn mutation_campaign() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let stride = std::env::var("CVERIF_MUTATION_STRIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let files = [
+        "arith.c",
+        "control.c",
+        "memory.c",
+        "calls.c",
+        "cfeatures.c",
+        "extcalls.c",
+        "float.c",
+        "mutants.c",
+        "mutants_c.c",
+        "mutants_x.c",
+        "mutants_f.c",
+    ];
+    let toolchains = [
+        (GCC_M3, "gcc-m3-O2"),
+        (GCC_M3_O0, "gcc-m3-O0"),
+        (GCC_M0, "gcc-m0-Os"),
+        (GCC_M4, "gcc-m4-O1"),
+        (CLANG_M0P, "clang-m0p-Os"),
+        (CLANG_M3_RWPI, "clang-m3rwpi-Oz"),
+        (CLANG_M35P, "clang-m35p-O2"),
+    ];
+    let (mut mutants, mut killed, mut lost, mut survived) = (0, 0, 0, 0);
+    for (tc, tag) in toolchains {
+        for file in files {
+            if let Some(s) = mutation(tc, tag, file, stride) {
+                mutants += s.mutants;
+                killed += s.killed;
+                lost += s.lost();
+                survived += s.survivors.len();
+            }
+        }
+    }
+    eprintln!(
+        "total: {mutants} mutants, {killed} killed, {lost} not vouched for, {survived} survived without an observable difference"
+    );
+}
