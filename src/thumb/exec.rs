@@ -66,7 +66,7 @@ pub struct Machine {
     /// Stack pointer at entry and the size of the incoming stack arguments above it: the
     /// function owns the stack below `sp0 + stack_top` and nothing above.
     pub sp0: T,
-    clobbers: u32,
+    pub clobbers: u32,
     pub stack_top: u32,
     /// Address ranges (first, last) of memory-mapped peripherals, where every access is observable.
     pub mmio: Vec<(u32, u32)>,
@@ -76,6 +76,10 @@ pub struct Machine {
     pub known_indirect: Vec<T>,
     /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
     pub indirect: Option<T>,
+    /// Binary-to-binary comparison (see `bindiff`): data addresses are translated and data is
+    /// read from another image; accesses to peripheral registers are recorded in `io`.
+    pub remap: Option<Remap>,
+    pub io: Vec<VolAccess>,
     /// Addresses at which a proof segment may end (loop cut points), or that are being watched.
     pub cuts: Vec<u32>,
     /// Number of arrivals at cut addresses after which execution stops.
@@ -97,6 +101,18 @@ pub struct MachSnap {
 }
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
+
+/// Translation of the address of a data access.
+pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
+
+/// How a machine that is compared with another machine sees data memory.
+#[derive(Clone)]
+pub struct Remap {
+    /// Translation applied to the address of every data access.
+    pub addr: AddrMap,
+    /// The image data is read from, in the translated address space.
+    pub data: std::sync::Arc<Image>,
+}
 
 /// Most targets a computed jump may have (entries of a jump table).
 const MAX_JUMP_TARGETS: usize = 512;
@@ -169,6 +185,8 @@ impl Machine {
             vol: Vec::new(),
             vol_pos: 0,
             vol_err: None,
+            remap: None,
+            io: Vec::new(),
             sp0: regs[13],
             clobbers: 0,
             stack_top: 0,
@@ -784,7 +802,36 @@ impl Machine {
         Some(false)
     }
 
+    /// A data access of a machine under comparison: the translated address, and whether it is
+    /// one to a peripheral register.
+    fn remapped(&self, ctx: &mut Ctx, r: &Remap, addr: T, size: u8) -> (T, bool) {
+        let addr = (r.addr)(ctx, addr);
+        let io = ctx.tm.as_const(addr).is_some_and(|a| {
+            let (a, end) = (a as u32, (a as u32).wrapping_add(size as u32 - 1));
+            self.mmio.iter().any(|&(lo, hi)| a <= hi && end >= lo)
+        });
+        (addr, io)
+    }
+
     fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+        if let Some(r) = self.remap.clone() {
+            let (addr, io) = self.remapped(ctx, &r, addr, size);
+            if io {
+                // Every read of a peripheral register yields a new value: the n-th access of
+                // either machine gets the same one.
+                let val = ctx.named_sym(&format!("io{}", self.io.len()), size * 8);
+                let event = 0;
+                self.io.push(VolAccess {
+                    write: false,
+                    addr,
+                    size,
+                    val,
+                    event,
+                });
+                return val;
+            }
+            return load(ctx, &r.data, &self.mem, &mut self.data_covered, addr, size);
+        }
         if self.volatile_access(ctx, addr, size, false) == Some(true) {
             self.vol_pos += 1;
             return self.vol[self.vol_pos - 1].val;
@@ -793,6 +840,22 @@ impl Machine {
     }
 
     fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+        let mut addr = addr;
+        if let Some(r) = self.remap.clone() {
+            let (a, io) = self.remapped(ctx, &r, addr, size);
+            if io {
+                let event = 0;
+                self.io.push(VolAccess {
+                    write: true,
+                    addr: a,
+                    size,
+                    val,
+                    event,
+                });
+                return;
+            }
+            addr = a;
+        }
         if self.volatile_access(ctx, addr, size, true) == Some(true) {
             // The value written is observable: it must be the one the source writes.
             let want = self.vol[self.vol_pos].val;

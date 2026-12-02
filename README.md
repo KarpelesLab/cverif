@@ -235,6 +235,141 @@ loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far. `--time-limit` (per function) and `--timeout` (whole run) are
 wall-clock safety nets on top.
 
+## Comparing two binaries
+
+`cverif --compare old new` answers a different question: are two pieces of machine code
+observably equivalent?  Unlike a binary diff it tells a change in how the code was compiled
+(another optimisation level, compiler, CPU, data layout) from a change in what the code does.
+
+```
+cverif --compare old.elf new.elf                  # machine code against machine code
+cverif --compare old.elf new.elf src/ -I include  # three-way, with the source
+cverif --compare --old-symbols old.map --old-base 8000000 \
+                 --new-symbols new.nm  --new-base 8000000 old.bin new.hex
+```
+
+Both inputs can be anything the normal mode accepts.  `--symbols`, `--map`, `--base`, `--load`
+and `--static-base` apply to both images; with the prefix `--old-` or `--new-` they apply to
+one.  `--only`, `--json`, the limits and `-j` work as usual; the JSON document has
+`"type": "compare"`.
+
+Every function the two images define under the same name is run symbolically on both sides
+from the same machine state (r0-r12, the stack and all of memory are unknown inputs): the
+paths of the old code are explored and the new code runs under the same path condition.  At
+every call to code outside the images, at a trap and at the return, the two must agree on the
+memory the caller can reach, the calls made and their arguments, the accesses to peripheral
+registers (order, size and values written), r0, r4-r11 and sp.
+
+| status | meaning |
+|---|---|
+| `EQUIVALENT` | proved for every machine state, under the conditions printed on the line (`IDENTICAL`: same bytes too; `MOVED`: same bytes at another address) |
+| `DIFFERENT` | an input is given for which the two behave differently |
+| `MAY-DIFFER` | the same, except in a place that may be dead (see below), with the input that shows it |
+| `BOUNDED`, `INCONCLUSIVE`, `UNSUPPORTED` | as in the normal mode |
+| `ADDED`, `REMOVED` | only one image has the function |
+| `DATA` | an object both define whose initial contents differ (pointers compare by what they point to); objects only one image has are listed |
+
+The exit status is 0 when nothing differs, 1 when something is `DIFFERENT` or `MAY-DIFFER` or
+initialised data differs, 2 on errors.
+
+**Two address spaces.**  The images lay their data out differently.  The new code runs in the
+address space of the old: the address of each of its data accesses is translated by symbol
+(`g + 4` there is `g + 4` here; statics of the same name are told apart by their file, or
+paired in address order), read-only data only it has (literal pools, strings, tables whose
+contents changed) is read from a window of its own, and pointers it reads from its constant
+tables are followed one value at a time.  Pointer *values* (results, arguments, stored words)
+are equal when they designate the same symbol and offset, the same function, or constant
+strings with the same contents.
+
+**Calls.**  A call to a function both images define is one shared event: the callee is
+assumed to behave alike (`EQUIVALENT  modulo g (DIFFERENT)` says when that assumption is not
+proved), and a function is compared again with its callees followed on both sides when the
+calls do not line up (one side inlined) or an argument the callee reads differs.  Compiler
+run-time helpers (division, 64-bit arithmetic, soft float, `memcpy`/`memset` of known size,
+switch dispatchers) are modelled on both sides, so `udiv` against `__aeabi_uidiv` is no
+difference.
+
+**No signatures.**  Machine code does not say what a function takes or returns, so:
+
+* r0 differing at return, with everything else the same, is `MAY-DIFFER`: a difference
+  unless the function returns nothing.  It becomes `DIFFERENT` when a caller in the images
+  reads the result.  r1 differing is a printed condition (*if it does not return a 64-bit
+  value*), or `DIFFERENT` when a caller reads r1.
+* An argument register or stack word that differs at a call is no difference if the callee
+  is shown not to read it: a function of the images whose behaviour does not depend on it, or
+  any function that some call site calls with garbage there (a register an earlier call
+  clobbered, a stack word never written).  Otherwise it is `MAY-DIFFER`.
+* The address of a stack object passed to a callee is followed only when the two frames
+  hold the same values at the same places (an unchanged or lightly changed function);
+  frames laid out differently are `UNSUPPORTED`, because the extent of the object is unknown.
+
+A difference seen on an explored path is reported even when other paths hit a bound.
+`--explain` prints, under each difference, the two values as expressions over the inputs,
+where they part, and the disassembly of both versions.
+
+`--assume NAME` / `--no-assume NAME` select what is taken for granted; the report always
+prints the set in force:
+
+| name | default | assumption |
+|---|---|---|
+| `sp-aligned` | on | the stack pointer is 8-byte aligned at function entry |
+| `ret32` | on | a function whose r1 differs at return does not return a 64-bit value, unless a caller in the images reads r1 (off: `MAY-DIFFER`).  Turn it off when reviewing a patch to code that returns `long long` or `double`: a change confined to the high word is otherwise only a condition printed on an `EQUIVALENT` line |
+| `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
+| `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
+
+The model itself assumes, always: results in r0/r1 and nothing observable in r2, r3, r12 and
+the flags; pointers received from the caller do not point into the callee's own frame;
+behaviour does not depend on the numeric value of addresses; only constant addresses in the
+`--mmio` ranges are volatile (other memory is compared by content at each call and at
+return, so a dropped duplicate store to RAM is not a difference); a call that is the last
+instruction of a function does not return.
+
+**With the source** (three-way) each image is first verified against it.  Two images that
+both match the source are equivalent wherever the source has defined behaviour, whatever
+their machine code does elsewhere; if exactly one matches, the function is `DIFFERENT`,
+unless its own code is equivalent and the difference lies in a function it calls.  Where the
+source check is not conclusive the machine-code comparison decides, except that a difference
+it finds is not reported as `DIFFERENT` while neither image is shown to differ from the
+source (it may only exist where the source is undefined).  The source also says which
+functions return `void`.  This is the mode to use across optimisation levels and compilers:
+without the source, code that relies on what the C standard or the calling convention leaves
+open legitimately differs.  Typical examples: gcc at `-O2` does not re-extend a `char` or
+`short` argument that the caller is supposed to have extended while `-O0` does, and a `void`
+function leaves different garbage in r0.
+
+What to expect (the six corpus files of `tests/corpus`, gcc 16 and clang 22;
+`cargo test --test bindiff source_free_rates -- --nocapture` prints the table):
+
+| pair (233 functions) | no source: equivalent / may-differ / different / bounded / unsupported | `--assume ext-arity --assume void-r0` | with source |
+|---|---|---|---|
+| gcc `-O0` / `-O2` | 182 / 24 / 1 / 3 / 23 | 206 / 0 / 1 / 3 / 23 | 232, 1 bounded |
+| gcc `-Os` / `-O3` | 206 / 16 / 0 / 4 / 7 | 210 / 12 / 0 / 4 / 7 | 232, 1 bounded |
+| gcc / clang, `-Os` | 179 / 34 / 0 / 4 / 16 | 208 / 5 / 0 / 4 / 16 | 231, 2 bounded |
+| Cortex-M0 / Cortex-M3, gcc `-O2` | 197 / 27 / 0 / 4 / 5 | 224 / 0 / 0 / 4 / 5 | 232, 1 bounded |
+| absolute / `-fropi`, clang M0+ | 230 / 0 / 0 / 3 / 0 | 230 / 0 / 0 / 3 / 0 | 232, 1 bounded |
+| absolute / `-frwpi`, clang M3 | 229 / 1 / 0 / 3 / 0 | 230 / 0 / 0 / 3 / 0 | 232, 1 bounded |
+
+The one `DIFFERENT` is real at machine level and allowed by C: `vol_putc(char)` at `-O2`
+writes the whole argument register to a peripheral register, at `-O0` only its low byte; the
+two differ when the caller passes a register whose upper bits are not the extension of the
+character, which the calling convention forbids and the tool cannot know.  The unsupported
+functions pass the address of a local to a function outside the image from frames laid out
+differently.
+
+Changed code (every `-DMUTANT=n` build of the mutant corpora against the unmutated build,
+gcc `-Os`, `--no-assume ret32`): of 95 mutants 15 are `DIFFERENT`, 75 `MAY-DIFFER` (a changed
+result of a function nothing in the file calls), 1 a data difference, 4 undecided (3
+unsupported, 1 bounded); none is called equivalent and nothing is reported in any other
+function.  With the source all of them are `DIFFERENT`.
+
+Limits of the comparison: loops are explored up to the usual bounds (`BOUNDED`), not proved
+by induction; the address of a local stored in a global (rather than passed to the callee)
+is not followed; an access `a[i - 1]` whose constant part falls outside its object is attributed
+to the neighbour; an integer constant that happens to equal an address inside an image is
+taken for a pointer; functions are paired by name only, so a renamed function is one
+`REMOVED` and one `ADDED`; compiler-generated fragments (`.constprop`, `.isra`, `.part`,
+`.cold`, outlined code) have no interface of their own and are followed into, never listed.
+
 ## What the output means
 
 Per function:
