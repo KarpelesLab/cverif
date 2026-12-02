@@ -226,6 +226,20 @@ fn normalize(line: &Line, it_cond: Option<Cond>) -> String {
     let align_pc = (line.addr.wrapping_add(4)) & !3;
     let mut parts = split_ops(&ops);
 
+    // VMOV immediate: objdump prints the encoded byte, then the value in a comment.
+    if (mnem == "vmov.f32" || mnem == "vmov.f64")
+        && parts.len() == 2
+        && parts[1].starts_with('#')
+        && let Some(v) = line.ops.split_whitespace().last().and_then(|v| v.parse::<f64>().ok())
+    {
+        let v = if mnem == "vmov.f32" {
+            format!("{:?}", v as f32)
+        } else {
+            format!("{v:?}")
+        };
+        return format!("{mnem} {}, #{v}", parts[0]);
+    }
+
     match mnem.as_str() {
         "udf" => return "udf".to_string(),
         // Thumb-1 NOP is `mov r8, r8` (0x46c0).
@@ -1345,4 +1359,251 @@ fn thumb_random_32bit_encodings_match_objdump() {
     }
     assemble_and_check(&dir, "rand32", &asm, &mut stats);
     finish("random 32-bit encodings", stats);
+}
+
+// ---------------------------------------------------------------------------------------------
+// floating-point extension
+
+/// Every form of the FPv4 / FPv5 instructions the decoder models.
+const VFP_ASM: &str = r#"
+.syntax unified
+.thumb
+.text
+vldr s15, [r3, #4]
+vldr s0, [r3, #-8]
+vldr d7, [sp]
+vldr d15, [r0, #1020]
+vldr s1, [pc, #8]
+vldr d1, [pc, #-16]
+vstr s15, [r3, #1020]
+vstr d8, [r0, #-1020]
+vpush {s16-s17}
+vpush {d8-d15}
+vpop {s16}
+vpop {d8}
+vpush {s0-s31}
+vldmia r0!, {s0-s3}
+vldmia r0, {d0-d1}
+vldmdb r2!, {s5-s7}
+vstmia r1!, {s4}
+vstmia r1, {d14-d15}
+vstmdb r1!, {d4-d5}
+vmov s15, r0
+vmov r0, s15
+vmov s31, lr
+vmov r12, s0
+vmov r0, r1, d0
+vmov d15, r0, r1
+vmov s0, s1, r0, r1
+vmov r2, r3, s30, s31
+vmov.32 r0, d1[1]
+vmov.32 d2[0], r3
+vmov.f32 s0, #1.0
+vmov.f32 s0, #-0.125
+vmov.f32 s31, #31.0
+vmov.f64 d1, #31.0
+vmov.f64 d15, #-1.5
+vmov.f32 s0, s1
+vmov.f64 d0, d1
+vadd.f32 s0, s1, s2
+vadd.f64 d15, d14, d13
+vsub.f32 s31, s30, s29
+vsub.f64 d0, d1, d2
+vmul.f32 s0, s1, s2
+vmul.f64 d3, d4, d5
+vdiv.f32 s0, s1, s2
+vdiv.f64 d3, d4, d5
+vnmul.f32 s0, s1, s2
+vnmul.f64 d0, d1, d2
+vneg.f32 s0, s1
+vneg.f64 d6, d7
+vabs.f32 s3, s4
+vabs.f64 d0, d1
+vsqrt.f32 s0, s1
+vsqrt.f64 d8, d9
+vmla.f32 s0, s1, s2
+vmla.f64 d0, d1, d2
+vmls.f32 s0, s1, s2
+vmls.f64 d0, d1, d2
+vnmla.f32 s0, s1, s2
+vnmla.f64 d0, d1, d2
+vnmls.f32 s0, s1, s2
+vnmls.f64 d0, d1, d2
+vfma.f32 s0, s1, s2
+vfma.f64 d0, d1, d2
+vfms.f32 s0, s1, s2
+vfms.f64 d0, d1, d2
+vfnma.f32 s0, s1, s2
+vfnma.f64 d0, d1, d2
+vfnms.f32 s0, s1, s2
+vfnms.f64 d0, d1, d2
+vcmp.f32 s0, s1
+vcmpe.f32 s0, #0.0
+vcmp.f64 d0, #0
+vcmpe.f64 d0, d1
+vmrs APSR_nzcv, fpscr
+vmrs r0, fpscr
+vmsr fpscr, r0
+vcvt.s32.f32 s0, s1
+vcvt.u32.f32 s0, s1
+vcvt.s32.f64 s0, d1
+vcvt.u32.f64 s0, d1
+vcvtr.s32.f32 s0, s1
+vcvtr.u32.f64 s0, d1
+vcvt.f32.s32 s0, s1
+vcvt.f32.u32 s0, s1
+vcvt.f64.s32 d0, s1
+vcvt.f64.u32 d0, s1
+vcvt.f64.f32 d0, s1
+vcvt.f32.f64 s0, d1
+vcvt.s32.f32 s0, s0, #16
+vcvt.u16.f32 s0, s0, #1
+vcvt.f32.u16 s0, s0, #8
+vcvt.f32.s32 s0, s0, #32
+vcvt.f64.s32 d0, d0, #1
+vcvt.u32.f64 d3, d3, #20
+vcvta.s32.f32 s0, s1
+vcvtn.u32.f32 s0, s1
+vcvtp.s32.f64 s0, d1
+vcvtm.u32.f64 s0, d1
+vrinta.f32 s0, s1
+vrintn.f64 d0, d1
+vrintp.f32 s0, s1
+vrintm.f64 d0, d1
+vrintz.f32 s0, s1
+vrintz.f64 d0, d1
+vrintr.f32 s0, s1
+vrintx.f64 d0, d1
+vselgt.f32 s0, s1, s2
+vseleq.f64 d0, d1, d2
+vselvs.f32 s0, s1, s2
+vselge.f64 d0, d1, d2
+vmaxnm.f32 s0, s1, s2
+vmaxnm.f64 d0, d1, d2
+vminnm.f32 s0, s1, s2
+vminnm.f64 d0, d1, d2
+it gt
+vmovgt.f32 s0, s1
+ite eq
+vaddeq.f32 s0, s1, s2
+vldrne d0, [r0]
+.word 0
+.word 0
+"#;
+
+/// The instructions the decoder leaves unsupported on purpose: half precision.
+fn vfp_unsupported_ok(mnem: &str) -> bool {
+    mnem.starts_with("vcvtb") || mnem.starts_with("vcvtt")
+}
+
+fn vfp_check(name: &str, dir: &Path, asm: &str, stats: &mut Stats) {
+    let src = dir.join(format!("{name}.s"));
+    let obj = dir.join(format!("{name}.o"));
+    std::fs::write(&src, asm).unwrap();
+    let mut cmd = Command::new(GCC);
+    cmd.args(["-mthumb", "-c", "-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-o"])
+        .arg(&obj)
+        .arg(&src);
+    run(&mut cmd);
+    let text = run(Command::new(OBJDUMP).arg("-d").arg(&obj));
+    check_listing(name, &text, stats);
+}
+
+/// Every floating-point instruction form, as assembled and disassembled by the toolchain.
+#[test]
+fn vfp_hand_assembly_matches_objdump() {
+    if !have_toolchain() {
+        return;
+    }
+    let dir = tmpdir("thumb_decode_vfp");
+    let mut stats = Stats::default();
+    vfp_check("vfp", &dir, VFP_ASM, &mut stats);
+    let unsupported: Vec<_> = stats
+        .unsupported
+        .keys()
+        .filter(|m| m.starts_with('v') && !vfp_unsupported_ok(m))
+        .cloned()
+        .collect();
+    assert!(unsupported.is_empty(), "not decoded: {unsupported:?}");
+    assert!(stats.total > 100);
+    finish("vfp hand assembly", stats);
+}
+
+/// Pseudo-random encodings in the floating-point (coprocessor 10 and 11) space.
+#[test]
+fn vfp_random_encodings_match_objdump() {
+    if !have_toolchain() {
+        return;
+    }
+    let dir = tmpdir("thumb_decode_vfp_rand");
+    let mut stats = Stats {
+        lenient: true,
+        any_unsupported: true,
+        ..Stats::default()
+    };
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let mut asm = String::from(".syntax unified\n.thumb\n.text\n");
+    let mut decoded = 0;
+    for i in 0..200_000 {
+        let r = rng.next();
+        let hw1 = if i % 8 == 0 {
+            0xfe00 | (r >> 16) & 0xff
+        } else {
+            0xec00 | (r >> 16) % 0x400
+        };
+        let hw2 = (r & 0xf1ff) | 0x0a00;
+        let bytes: Vec<u8> = [hw1 as u16, hw2 as u16].iter().flat_map(|h| h.to_le_bytes()).collect();
+        if let Some(i) = decode(&bytes, 0, false)
+            && matches!(i.op, Op::Vfp(_))
+        {
+            decoded += 1;
+        }
+        asm.push_str(&format!(".inst.w {:#010x}\n", (hw1 << 16) | hw2));
+    }
+    assert!(decoded > 50_000, "only {decoded} random encodings decode");
+    vfp_check("vfp_rand", &dir, &asm, &mut stats);
+    finish("random floating-point encodings", stats);
+}
+
+/// The float corpus compiled for the floating-point units of Cortex-M4, M7 and M33: every
+/// floating-point instruction the compiler emits is decoded, as objdump prints it.
+#[test]
+fn vfp_compiled_c_matches_objdump() {
+    if !have_toolchain() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let dir = tmpdir("thumb_decode_vfp_c");
+    let mut stats = Stats::default();
+    for (cpu, fpu) in [
+        ("cortex-m4", "fpv4-sp-d16"),
+        ("cortex-m7", "fpv5-d16"),
+        ("cortex-m33", "fpv5-sp-d16"),
+    ] {
+        for file in ["float.c", "hardfp.c"] {
+            for opt in ["-O0", "-O2", "-Os"] {
+                let obj = dir.join(format!("{file}-{cpu}{opt}.o"));
+                let mut cmd = Command::new(GCC);
+                cmd.args(["-mthumb", "-mfloat-abi=hard", "-ffreestanding", "-c", "-I"])
+                    .arg(src.join("include"))
+                    .arg(format!("-mcpu={cpu}"))
+                    .arg(format!("-mfpu={fpu}"))
+                    .arg(opt)
+                    .arg(src.join(file))
+                    .arg("-o")
+                    .arg(&obj);
+                run(&mut cmd);
+                let text = run(Command::new(OBJDUMP).arg("-d").arg(&obj));
+                check_listing(&format!("{file} {cpu}{opt}"), &text, &mut stats);
+            }
+        }
+    }
+    let unsupported: Vec<_> = stats
+        .unsupported
+        .keys()
+        .filter(|m| m.starts_with('v'))
+        .cloned()
+        .collect();
+    assert!(unsupported.is_empty(), "not decoded: {unsupported:?}");
+    finish("floating-point C", stats);
 }

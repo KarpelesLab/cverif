@@ -72,6 +72,12 @@ pub struct Image {
     pub soft_bounds: bool,
     /// Address ranges taken to be data without proof, with who says so: (start, end, why).
     pub set_aside: Vec<(u32, u32, String)>,
+    /// The build attributes declare a floating-point unit without double precision
+    /// (Tag_ABI_HardFP_use: SP only).
+    pub fp_sp_only: bool,
+    /// The build attributes declare a floating-point unit older than ARMv8 (Tag_FP_arch up to
+    /// VFPv4), which lacks VSEL, VMAXNM, VRINT and the directed conversions.
+    pub fp_pre_v8: bool,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -337,6 +343,8 @@ impl Image {
                 // SHT_ARM_ATTRIBUTES: Tag_ABI_PCS_RW_data = 2 means SB-relative data.
                 img.rwpi = aeabi_attribute(raw(), 15) == Some(2);
                 img.hard_float |= crate::fp::vfp_args(raw());
+                img.fp_sp_only |= aeabi_attribute(raw(), 27) == Some(1);
+                img.fp_pre_v8 |= aeabi_attribute(raw(), 10).is_some_and(|a| (1..=6).contains(&a));
                 img.short_enums = match aeabi_attribute(raw(), 26) {
                     Some(1) => Some(true),
                     Some(2) => Some(false),

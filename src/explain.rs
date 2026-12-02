@@ -76,7 +76,7 @@ fn kids(n: &Node) -> Vec<T> {
                 vec![*a]
             }
         }
-        Node::Ite(c, a, b) => vec![*c, *a, *b],
+        Node::Ite(c, a, b) | Node::Fma(c, a, b) => vec![*c, *a, *b],
     }
 }
 
@@ -106,6 +106,7 @@ fn remap(n: &Node, f: &dyn Fn(T) -> T) -> Node {
         Node::Load(m, a) => Node::Load(*m, f(*a)),
         Node::Clz(a) => Node::Clz(f(*a)),
         Node::Fp(op, a, b) => Node::Fp(*op, f(*a), f(*b)),
+        Node::Fma(a, b, c) => Node::Fma(f(*a), f(*b), f(*c)),
     }
 }
 
@@ -287,6 +288,7 @@ impl Dag {
                 Node::Load(..) => ("load", kids(node)),
                 Node::Clz(..) => ("clz", kids(node)),
                 Node::Fp(op, ..) => (op.name(), kids(node)),
+                Node::Fma(..) => ("ffma", kids(node)),
             };
             let _ = write!(o, "{{\"id\":{n},\"op\":{},\"width\":{w}", json_str(op));
             match node {
@@ -1407,6 +1409,10 @@ impl<'a> Printer<'a> {
                     Shape::call(&name, &[(*a, Sty::Bits)])
                 }
             }
+            Node::Fma(a, b, c) => Shape::call(
+                &format!("ffma{w}"),
+                &[(*a, Sty::Bits), (*b, Sty::Bits), (*c, Sty::Bits)],
+            ),
         }
     }
 

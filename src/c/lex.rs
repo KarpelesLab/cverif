@@ -376,6 +376,8 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
          float logf(float); double log(double); float sinf(float); double sin(double); float cosf(float); double cos(double);\n\
          float tanf(float); double tan(double); float atan2f(float, float); double atan2(double, double);\n\
          float fminf(float, float); double fmin(double, double); float fmaxf(float, float); double fmax(double, double);\n\
+         float fmaf(float, float, float); double fma(double, double, double); float truncf(float); double trunc(double);\n\
+         float rintf(float); double rint(double); float nearbyintf(float); double nearbyint(double);\n\
          #define M_PI 3.14159265358979323846\n",
     ),
     (

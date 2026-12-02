@@ -54,15 +54,34 @@ pub enum FpOp {
     Ext,
     /// binary64 to binary32.
     Trunc,
+    /// Square root (correctly rounded).
+    Sqrt,
+    /// Round to an integral value: to nearest with ties to even, to nearest with ties away
+    /// from zero, toward zero, toward +infinity, toward -infinity.
+    RintEven,
+    RintAway,
+    RintZero,
+    RintPlus,
+    RintMinus,
+    /// IEEE 754-2008 maxNum / minNum (a quiet NaN loses against a number; +0 > -0).
+    MaxNum,
+    MinNum,
+    /// Fused multiply-add `a * b + c`, rounded once.  Only in [`Node::Fma`], never in
+    /// [`Node::Fp`].
+    Fma,
 }
 
 impl FpOp {
     pub fn is_binary(self) -> bool {
-        matches!(self, FpOp::Add | FpOp::Mul | FpOp::Div)
+        matches!(
+            self,
+            FpOp::Add | FpOp::Mul | FpOp::Div | FpOp::MaxNum | FpOp::MinNum | FpOp::Fma
+        )
     }
 
+    /// Are the first two operands interchangeable?
     pub fn is_commutative(self) -> bool {
-        matches!(self, FpOp::Add | FpOp::Mul)
+        matches!(self, FpOp::Add | FpOp::Mul | FpOp::MaxNum | FpOp::MinNum | FpOp::Fma)
     }
 
     pub fn name(self) -> &'static str {
@@ -76,6 +95,15 @@ impl FpOp {
             FpOp::FToU => "ftou",
             FpOp::Ext => "fext",
             FpOp::Trunc => "ftrunc",
+            FpOp::Sqrt => "fsqrt",
+            FpOp::RintEven => "frint",
+            FpOp::RintAway => "fround",
+            FpOp::RintZero => "ftruncint",
+            FpOp::RintPlus => "fceil",
+            FpOp::RintMinus => "ffloor",
+            FpOp::MaxNum => "fmax",
+            FpOp::MinNum => "fmin",
+            FpOp::Fma => "ffma",
         }
     }
 }
@@ -362,6 +390,193 @@ impl Fmt {
         let y = to.convert(self, x);
         (self.convert(to, y) == x).then_some(y)
     }
+
+    /// `a * b + c` with a single rounding.
+    pub fn fma(self, a: u64, b: u64, c: u64) -> u64 {
+        if self.is_nan(a) || self.is_nan(b) {
+            return self.nan_of(a, b);
+        }
+        if self.is_nan(c) {
+            return c | self.quiet();
+        }
+        let ((sa, ca), (sb, cb), (sc, cc)) = (self.unpack(a), self.unpack(b), self.unpack(c));
+        let sp = sa != sb;
+        match (ca, cb) {
+            (Class::Inf, Class::Zero) | (Class::Zero, Class::Inf) => self.nan(),
+            (Class::Inf, _) | (_, Class::Inf) => match cc {
+                Class::Inf if sc != sp => self.nan(),
+                _ => self.signed(sp, self.inf()),
+            },
+            (Class::Zero, _) | (_, Class::Zero) => self.add(self.signed(sp, 0), c),
+            (Class::Fin(ma, ea), Class::Fin(mb, eb)) => {
+                let (mp, ep) = (ma as u128 * mb as u128, ea + eb);
+                match cc {
+                    Class::Inf => c,
+                    Class::Zero => self.round_pack(sp, mp, ep),
+                    Class::Fin(mc, ec) => {
+                        // Put both leading bits at position 120; the one with the smaller exponent
+                        // is shifted right with its lost bits jammed into the last place (far
+                        // below the rounding position, and exact when the shift is short).
+                        let norm = |m: u128, e: i32| {
+                            let s = 120 - (127 - m.leading_zeros() as i32);
+                            (m << s, e - s)
+                        };
+                        let (mut x, mut y) = (norm(mp, ep), norm(mc as u128, ec));
+                        let (mut s1, mut s2) = (sp, sc);
+                        if (y.1, y.0) > (x.1, x.0) {
+                            std::mem::swap(&mut x, &mut y);
+                            std::mem::swap(&mut s1, &mut s2);
+                        }
+                        let d = (x.1 - y.1) as u32;
+                        let ym = if d == 0 {
+                            y.0
+                        } else if d > 121 {
+                            1
+                        } else {
+                            (y.0 >> d) | u128::from(y.0 & ((1u128 << d) - 1) != 0)
+                        };
+                        if s1 == s2 {
+                            self.round_pack(s1, x.0 + ym, x.1)
+                        } else if x.0 == ym {
+                            0
+                        } else {
+                            self.round_pack(s1, x.0 - ym, x.1)
+                        }
+                    }
+                    Class::Nan => unreachable!(),
+                }
+            }
+            (Class::Nan, _) | (_, Class::Nan) => unreachable!(),
+        }
+    }
+
+    pub fn sqrt(self, x: u64) -> u64 {
+        if self.is_nan(x) {
+            return x | self.quiet();
+        }
+        let (sign, c) = self.unpack(x);
+        match c {
+            Class::Zero => x,
+            _ if sign => self.nan(),
+            Class::Inf => x,
+            Class::Fin(m, e) => {
+                let (mut m, mut e) = (m as u128, e);
+                if e & 1 != 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                // sqrt(m * 2^(2k)) = sqrt(m) * 2^k, computed to about 60 bits plus a sticky bit.
+                let k = (120 - (128 - m.leading_zeros() as i32)) / 2;
+                let big = m << (2 * k);
+                let r = isqrt(big);
+                let sticky = u128::from(r * r != big);
+                self.round_pack(false, (r << 1) | sticky, e / 2 - k - 1)
+            }
+            Class::Nan => unreachable!(),
+        }
+    }
+
+    /// Round to an integral value in the given mode.
+    pub fn round_int(self, op: FpOp, x: u64) -> u64 {
+        if self.is_nan(x) {
+            return x | self.quiet();
+        }
+        let (sign, c) = self.unpack(x);
+        let Class::Fin(m, e) = c else { return x };
+        if e >= 0 {
+            return x;
+        }
+        let sh = (-e) as u32;
+        let (q, rem, half) = if sh >= 120 {
+            (0u128, 1u128, u128::MAX)
+        } else {
+            let m = m as u128;
+            (m >> sh, m & ((1u128 << sh) - 1), 1u128 << (sh - 1))
+        };
+        let up = match op {
+            FpOp::RintEven => rem > half || (rem == half && q & 1 == 1),
+            FpOp::RintAway => rem >= half,
+            FpOp::RintZero => false,
+            FpOp::RintPlus => !sign && rem != 0,
+            _ => sign && rem != 0,
+        };
+        let q = q + u128::from(up);
+        if q == 0 {
+            self.signed(sign, 0)
+        } else {
+            self.round_pack(sign, q, 0)
+        }
+    }
+
+    /// maxNum (`max`) or minNum of two values, as VMAXNM / VMINNM compute it.
+    pub fn max_min(self, max: bool, a: u64, b: u64) -> u64 {
+        let quiet_nan = |x: u64| self.is_nan(x) && x & self.quiet() != 0;
+        match (self.is_nan(a), self.is_nan(b)) {
+            (true, false) if quiet_nan(a) => return b,
+            (false, true) if quiet_nan(b) => return a,
+            (false, false) => {}
+            _ => {
+                // Signalling NaNs first, then the first quiet one.
+                let n = if self.is_nan(a) && !quiet_nan(a) {
+                    a
+                } else if self.is_nan(b) && !quiet_nan(b) {
+                    b
+                } else if self.is_nan(a) {
+                    a
+                } else {
+                    b
+                };
+                return n | self.quiet();
+            }
+        }
+        match compare(self, a, b) {
+            Some(std::cmp::Ordering::Equal) => {
+                // Equal values differ at most in the sign of a zero.
+                let neg = if max {
+                    a & b & self.sign_bit() != 0
+                } else {
+                    (a | b) & self.sign_bit() != 0
+                };
+                self.signed(neg, a & !self.sign_bit())
+            }
+            Some(std::cmp::Ordering::Greater) => {
+                if max {
+                    a
+                } else {
+                    b
+                }
+            }
+            _ => {
+                if max {
+                    b
+                } else {
+                    a
+                }
+            }
+        }
+    }
+}
+
+/// Integer square root (floor).
+fn isqrt(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            break;
+        }
+        x = y;
+    }
+    while x * x > n {
+        x -= 1;
+    }
+    while (x + 1) * (x + 1) <= n {
+        x += 1;
+    }
+    x
 }
 
 /// Numeric comparison; None if either operand is a NaN.
@@ -410,7 +625,18 @@ pub fn apply(op: FpOp, w: u8, wa: u8, a: u64, b: u64) -> u64 {
         FpOp::FToS => saturating_int(Fmt::of(wa), a, true, w),
         FpOp::FToU => saturating_int(Fmt::of(wa), a, false, w),
         FpOp::Ext | FpOp::Trunc => f.convert(Fmt::of(wa), a),
+        FpOp::Sqrt => f.sqrt(a),
+        FpOp::RintEven | FpOp::RintAway | FpOp::RintZero | FpOp::RintPlus | FpOp::RintMinus => f.round_int(op, a),
+        FpOp::MaxNum => f.max_min(true, a, b),
+        FpOp::MinNum => f.max_min(false, a, b),
+        // A fused multiply-add needs its third operand: see `apply3`.
+        FpOp::Fma => f.fma(a, b, 0),
     }
+}
+
+/// The value of a fused multiply-add `a * b + c` of width `w`.
+pub fn apply3(w: u8, a: u64, b: u64, c: u64) -> u64 {
+    Fmt::of(w).fma(a, b, c)
 }
 
 /// Is the truncated value of `x` representable in a `w`-bit integer?  (Otherwise the
@@ -669,6 +895,120 @@ pub fn trunc(tm: &mut Terms, x: T) -> T {
         }
     }
     node(tm, FpOp::Trunc, x, x, 32)
+}
+
+/// Square root.
+pub fn sqrt(tm: &mut Terms, x: T) -> T {
+    let w = tm.width(x);
+    node(tm, FpOp::Sqrt, x, x, w)
+}
+
+/// Is `op` one of the roundings to an integral value?
+pub fn is_rint(op: FpOp) -> bool {
+    matches!(
+        op,
+        FpOp::RintEven | FpOp::RintAway | FpOp::RintZero | FpOp::RintPlus | FpOp::RintMinus
+    )
+}
+
+/// Round `x` to an integral value (`op` is one of the `Rint` operations).
+pub fn rint(tm: &mut Terms, x: T, op: FpOp) -> T {
+    debug_assert!(is_rint(op));
+    // A converted integer, or a value rounded already, is integral.
+    if let Node::Fp(o, ..) = *tm.node(x)
+        && (matches!(o, FpOp::SToF | FpOp::UToF) || is_rint(o))
+    {
+        return x;
+    }
+    let w = tm.width(x);
+    node(tm, op, x, x, w)
+}
+
+/// maxNum (`max`) or minNum.
+pub fn max_min(tm: &mut Terms, max: bool, a: T, b: T) -> T {
+    let w = tm.width(a);
+    debug_assert_eq!(w, tm.width(b));
+    node(tm, if max { FpOp::MaxNum } else { FpOp::MinNum }, a, b, w)
+}
+
+/// Fused multiply-add: `a * b + c` rounded once.
+pub fn fma(tm: &mut Terms, a: T, b: T, c: T) -> T {
+    let f = fmt_of(tm, a);
+    let w = f.width();
+    debug_assert!(tm.width(b) == w && tm.width(c) == w);
+    if let (Some(x), Some(y), Some(z)) = (tm.as_const(a), tm.as_const(b), tm.as_const(c)) {
+        return tm.konst(w, f.fma(x, y, z));
+    }
+    // Adding -0 changes nothing, so the product is rounded once: a multiplication.
+    if tm.as_const(c) == Some(f.sign_bit()) {
+        return fmul(tm, a, b);
+    }
+    let ((a, sa), (b, sb)) = (split_sign(tm, a), split_sign(tm, b));
+    // A product by one is exact: a single rounding of the sum.
+    for (x, y) in [(a, b), (b, a)] {
+        if tm.as_const(y) == Some(f.one()) {
+            let x = if sa != sb { fneg(tm, x) } else { x };
+            return fadd(tm, x, c);
+        }
+    }
+    let (a, b) = if b < a { (b, a) } else { (a, b) };
+    let a = if sa != sb { fneg(tm, a) } else { a };
+    tm.fma_node(a, b, c, w)
+}
+
+/// The value of a C `<math.h>` function that is an IEEE operation (`sqrt`, `fma`, `fmin`,
+/// `fmax`, `trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint`, `fabs`, their `f` variants
+/// and `__builtin_` forms) applied to `args`, or None if `name` is none of them or the
+/// arguments do not have the function's type.
+///
+/// These are modelled as the correctly rounded operations of IEEE 754 in the default rounding
+/// mode; the setting of `errno` (with `-fmath-errno`, for `sqrt` of a negative number) is not.
+pub fn math_call(tm: &mut Terms, name: &str, args: &[T]) -> Option<T> {
+    let (base, arity, w) = math_signature(name)?;
+    if args.len() != arity || args.iter().any(|&a| tm.width(a) != w) {
+        return None;
+    }
+    let a = args[0];
+    Some(match base {
+        "fma" => fma(tm, a, args[1], args[2]),
+        "fmin" => max_min(tm, false, a, args[1]),
+        "fmax" => max_min(tm, true, a, args[1]),
+        "sqrt" => sqrt(tm, a),
+        "trunc" => rint(tm, a, FpOp::RintZero),
+        "floor" => rint(tm, a, FpOp::RintMinus),
+        "ceil" => rint(tm, a, FpOp::RintPlus),
+        "round" => rint(tm, a, FpOp::RintAway),
+        "rint" | "nearbyint" => rint(tm, a, FpOp::RintEven),
+        _ => fabs(tm, a),
+    })
+}
+
+/// The `<math.h>` functions [`math_call`] models: (stem, number of arguments, width of the
+/// arguments and of the result) for `name`.
+pub fn math_signature(name: &str) -> Option<(&'static str, usize, u8)> {
+    const STEMS: &[(&str, usize)] = &[
+        ("fma", 3),
+        ("fmin", 2),
+        ("fmax", 2),
+        ("sqrt", 1),
+        ("trunc", 1),
+        ("floor", 1),
+        ("ceil", 1),
+        ("round", 1),
+        ("rint", 1),
+        ("nearbyint", 1),
+        ("fabs", 1),
+    ];
+    let name = name.strip_prefix("__builtin_").unwrap_or(name);
+    STEMS.iter().find_map(|&(stem, n)| {
+        if name == stem {
+            Some((stem, n, 64))
+        } else if name.strip_suffix('f') == Some(stem) {
+            Some((stem, n, 32))
+        } else {
+            None
+        }
+    })
 }
 
 /// Convert between the two formats (or not at all).
@@ -1135,6 +1475,81 @@ mod tests {
             assert_eq!(narrow(apply(FpOp::SToF, 64, 32, i, i)), apply(FpOp::SToF, 32, 32, i, i));
             assert_eq!(narrow(apply(FpOp::UToF, 64, 32, i, i)), apply(FpOp::UToF, 32, 32, i, i));
         }
+    }
+
+    /// Fused multiply-add, square root, rounding to integral values and maxNum / minNum against
+    /// the host's implementations (Rust's `mul_add` is a fused multiply-add).
+    #[test]
+    fn new_operations_match_the_host() {
+        let mut r = Rng(0x2545f4914f6cdd1d);
+        for i in 0..1_000_000 {
+            let (a, b, c) = (r.float(F32), r.float(F32), r.float(F32));
+            let (x, y, z) = (
+                f32::from_bits(a as u32),
+                f32::from_bits(b as u32),
+                f32::from_bits(c as u32),
+            );
+            let want = x.mul_add(y, z).to_bits() as u64;
+            assert!(same(F32, F32.fma(a, b, c), want), "{i}: fma({a:#x}, {b:#x}, {c:#x})");
+            assert!(same(F32, F32.sqrt(a), x.sqrt().to_bits() as u64), "sqrt {a:#x}");
+            let rounds: [(FpOp, f32); 5] = [
+                (FpOp::RintEven, x.round_ties_even()),
+                (FpOp::RintAway, x.round()),
+                (FpOp::RintZero, x.trunc()),
+                (FpOp::RintPlus, x.ceil()),
+                (FpOp::RintMinus, x.floor()),
+            ];
+            for (op, v) in rounds {
+                assert!(same(F32, F32.round_int(op, a), v.to_bits() as u64), "{op:?} {a:#x}");
+            }
+            if !x.is_nan() && !y.is_nan() && (x != 0.0 || y != 0.0) {
+                assert_eq!(F32.max_min(true, a, b), x.max(y).to_bits() as u64);
+                assert_eq!(F32.max_min(false, a, b), x.min(y).to_bits() as u64);
+            }
+            let (a, b, c) = (r.float(F64), r.float(F64), r.float(F64));
+            let (x, y, z) = (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c));
+            assert!(
+                same(F64, F64.fma(a, b, c), x.mul_add(y, z).to_bits()),
+                "fma({a:#x}, {b:#x}, {c:#x})"
+            );
+            assert!(same(F64, F64.sqrt(a), x.sqrt().to_bits()), "sqrt {a:#x}");
+            assert!(same(
+                F64,
+                F64.round_int(FpOp::RintEven, a),
+                x.round_ties_even().to_bits()
+            ));
+            assert!(same(F64, F64.round_int(FpOp::RintAway, a), x.round().to_bits()));
+            assert!(same(F64, F64.round_int(FpOp::RintMinus, a), x.floor().to_bits()));
+        }
+        // maxNum: a quiet NaN loses, a signalling one wins; +0 > -0.
+        let (one, qnan, snan) = (F32.one(), F32.nan(), 0x7f80_0001);
+        assert_eq!(F32.max_min(true, qnan, one), one);
+        assert_eq!(F32.max_min(false, one, qnan), one);
+        assert!(F32.is_nan(F32.max_min(true, snan, one)));
+        assert_eq!(F32.max_min(true, 0x8000_0000, 0), 0);
+        assert_eq!(F32.max_min(false, 0, 0x8000_0000), 0x8000_0000);
+    }
+
+    #[test]
+    fn fma_constructor() {
+        let mut tm = Terms::new();
+        let (a, b, c) = (tm.sym("a", 32), tm.sym("b", 32), tm.sym("c", 32));
+        let na = fneg(&mut tm, a);
+        let nb = fneg(&mut tm, b);
+        // Operand order and the signs of the factors do not matter; the addend does.
+        let x = fma(&mut tm, a, b, c);
+        assert_eq!(fma(&mut tm, b, a, c), x);
+        assert_eq!(fma(&mut tm, na, nb, c), x);
+        assert_eq!(fma(&mut tm, na, b, c), fma(&mut tm, a, nb, c));
+        assert_ne!(fma(&mut tm, na, b, c), x);
+        // Not the same function as a multiplication followed by an addition.
+        let p = fmul(&mut tm, a, b);
+        assert_ne!(fadd(&mut tm, p, c), x);
+        // a * b + (-0) is the product rounded once.
+        let nz = tm.konst(32, F32.sign_bit());
+        assert_eq!(fma(&mut tm, a, b, nz), p);
+        let one = tm.konst(32, F32.one());
+        assert_eq!(fma(&mut tm, a, one, c), fadd(&mut tm, a, c));
     }
 
     #[test]

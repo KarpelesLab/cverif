@@ -57,7 +57,13 @@ enum Cand {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     Reg(u8),
-    Mem { base: T, off: i64, size: u8 },
+    /// Floating-point register s0-s31.
+    FReg(u8),
+    Mem {
+        base: T,
+        off: i64,
+        size: u8,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -73,7 +79,7 @@ struct Loc {
 impl Loc {
     fn width(&self) -> u8 {
         match self.place {
-            Place::Reg(_) => 32,
+            Place::Reg(_) | Place::FReg(_) => 32,
             Place::Mem { size, .. } => size * 8,
         }
     }
@@ -340,9 +346,10 @@ fn c_read(ctx: &mut Ctx, job: &Job, mem: &Mem, place: Place) -> T {
     ctx.mem_read(mem, addr, size, &mut init)
 }
 
-fn m_read(ctx: &mut Ctx, job: &Job, regs: &[T; 16], mem: &Mem, place: Place) -> T {
+fn m_read(ctx: &mut Ctx, job: &Job, (regs, fregs): (&[T; 16], &[T; 32]), mem: &Mem, place: Place) -> T {
     match place {
         Place::Reg(r) => regs[r as usize],
+        Place::FReg(r) => fregs[r as usize],
         Place::Mem { base, off, size } => {
             let addr = ctx.tm.add_const(base, off as u64);
             let mut init = image_init(job.image, mem.epoch, None);
@@ -554,8 +561,10 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         c_full.insert(*base);
     }
     let mut m_locs: Vec<Loc> = (0..15)
-        .map(|r| Loc {
-            place: Place::Reg(r),
+        .map(Place::Reg)
+        .chain((0..32).map(Place::FReg))
+        .map(|place| Loc {
+            place,
             cands: Vec::new(),
             active: 0,
             refined: false,
@@ -575,7 +584,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     let cv1: Vec<T> = c_locs.iter().map(|l| c_read(ctx, job, &c1.mem, l.place)).collect();
     let mv1: Vec<T> = m_locs
         .iter()
-        .map(|l| m_read(ctx, job, &m1.regs, &m1.mem, l.place))
+        .map(|l| m_read(ctx, job, (&m1.regs, &m1.fregs), &m1.mem, l.place))
         .collect();
     let (cv2, mv2) = match second {
         Some((c2, m2)) => (
@@ -588,7 +597,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
             Some(
                 m_locs
                     .iter()
-                    .map(|l| m_read(ctx, job, &m2.regs, &m2.mem, l.place))
+                    .map(|l| m_read(ctx, job, (&m2.regs, &m2.fregs), &m2.mem, l.place))
                     .collect::<Vec<T>>(),
             ),
         ),
@@ -813,7 +822,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     }
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
-        let got = m_read(ctx, job, &end.m.regs, &end.m.mem, l.place);
+        let got = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, l.place);
         match l.cands.get(l.active) {
             Some(cand) => {
                 let ok = match expected(ctx, cand, &cvals, l.width()) {
@@ -953,6 +962,7 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
         cvals.push(v);
     }
     let mut regs = [ctx.tm.konst(32, 0); 16];
+    let mut fregs = [ctx.tm.konst(32, 0); 32];
     for (i, l) in cut.m_locs.iter().enumerate() {
         let w = l.width();
         let v = match l.cands.get(l.active) {
@@ -961,6 +971,7 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
         };
         match l.place {
             Place::Reg(r) => regs[r as usize] = v,
+            Place::FReg(r) => fregs[r as usize] = v,
             Place::Mem { base, off, size } => {
                 let a = ctx.tm.add_const(base, off as u64);
                 ctx.mem_write(&mut m_mem, a, size, v);
@@ -972,6 +983,7 @@ fn start_state(ctx: &mut Ctx, cut: &Cut) -> Option<SegInit> {
         c_mem,
         m_pc: cut.m_pc,
         m_regs: regs,
+        m_fregs: fregs,
         m_mem,
         tag,
     })

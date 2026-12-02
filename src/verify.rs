@@ -5,6 +5,7 @@
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::INDIRECT;
 use crate::c::exec::{CEnv, CExec};
+use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
@@ -259,6 +260,10 @@ struct Job<'a> {
     fid: u32,
     entry: u32,
     regs: [T; 16],
+    /// Floating-point registers at entry.
+    fregs: [T; 32],
+    /// The hard-float calling convention applies to the function's own arguments and result.
+    hard: bool,
     args: Vec<T>,
     stack_args: Vec<(u32, T)>,
     /// Structure arguments: (the C-side object, the words the caller passed).
@@ -575,7 +580,10 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
         .map(|(id, v)| (ctx.tm.sym_name(*id).to_string(), *v))
         .filter(|(n, _)| {
             let b = n.as_bytes();
-            (b.len() == 2 && b[0] == b'r' && b[1] <= b'3') || n.starts_with("stk") || n.starts_with("ret")
+            (b.len() == 2 && b[0] == b'r' && b[1] <= b'3')
+                || (b.first() == Some(&b's') && n[1..].parse::<u8>().is_ok_and(|i| i < 16))
+                || n.starts_with("stk")
+                || n.starts_with("ret")
         })
         .collect();
     items.sort();
@@ -1158,6 +1166,74 @@ fn doing(ev: &Event) -> String {
     }
 }
 
+/// Where each entry of `ev.args` travels when the call follows the hard-float convention, or
+/// None when the base convention applies (a soft-float image, a variadic callee, a library
+/// entry point standing for the source's callee: `__aeabi_memset` and the fortified calls take
+/// integer arguments only).
+fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>> {
+    if !job.image.hard_float || ev.fp.variadic || job.call_map.borrow().is_some() {
+        return Ok(None);
+    }
+    let unsupported = |what: &str| Err(Stop::Unsupported(format!("call to {}: {what}", ev.name)));
+    if ev.fp.unmodelled {
+        return unsupported("union with floating-point members under the hard-float calling convention");
+    }
+    if ev.fp.ret.is_some_and(|(_, count)| count > 1) {
+        return unsupported("homogeneous floating-point aggregate returned under the hard-float calling convention");
+    }
+    if ev.fp.groups.iter().map(|g| g.0).sum::<usize>() != ev.args.len() {
+        return unsupported("arguments not understood for the hard-float calling convention");
+    }
+    let words_of = |t: T| ctx.tm.width(t).max(32) as u32 / 32;
+    let mut classes = Vec::new();
+    let mut k = 0;
+    for &(n, class) in &ev.fp.groups {
+        let entries = &ev.args[k..k + n];
+        classes.push(match class {
+            Some((elem, count)) => crate::hardfp::Class::Vfp { elem, count },
+            None => crate::hardfp::Class::Core {
+                words: entries.iter().map(|a| words_of(a.0)).sum::<u32>().max(1),
+                align8: entries.first().is_some_and(|a| ctx.tm.width(a.0) == 64),
+            },
+        });
+        k += n;
+    }
+    // Split each argument's words among its entries.
+    let mut out = Vec::with_capacity(ev.args.len());
+    let mut k = 0;
+    for (&(n, _), words) in ev.fp.groups.iter().zip(crate::hardfp::arg_words(&classes, 0)) {
+        let mut pos = 0;
+        for a in &ev.args[k..k + n] {
+            let c = (words_of(a.0) as usize).min(words.len() - pos);
+            out.push(words[pos..pos + c].to_vec());
+            pos += c;
+        }
+        k += n;
+    }
+    Ok(Some(out))
+}
+
+/// The value of an argument passed in the given words.
+fn read_words(ctx: &mut Ctx, image: &Image, m: &mut Machine, words: &[Word]) -> T {
+    let sp = m.regs[13];
+    let mut v: Option<T> = None;
+    for w in words {
+        let x = match *w {
+            Word::Reg(n) => m.regs[n as usize],
+            Word::S(n) => m.fregs[n as usize],
+            Word::Stack(off) => {
+                let a = ctx.tm.add_const(sp, off as u64);
+                m.read32(ctx, image, a)
+            }
+        };
+        v = Some(match v {
+            None => x,
+            Some(lo) => ctx.tm.concat(x, lo),
+        });
+    }
+    v.expect("an argument has at least one word")
+}
+
 /// Where the binary passes each argument of the source's call.
 fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
@@ -1176,16 +1252,21 @@ fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
 
 fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let sp = m.regs[13];
+    let hard = hard_call_words(ctx, job, ev)?;
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
-        let (expect, got) = match loc {
-            ArgLoc::Reg(n) => (ctx.tm.resize(val, 32, signed), m.regs[n as usize]),
-            ArgLoc::RegPair(n) => (val, ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize])),
-            ArgLoc::Stack(off) => {
+        let (expect, got) = match (&hard, loc) {
+            (Some(words), _) => {
+                let got = read_words(ctx, job.image, m, &words[i]);
+                (ctx.tm.resize(val, ctx.tm.width(got), signed), got)
+            }
+            (None, ArgLoc::Reg(n)) => (ctx.tm.resize(val, 32, signed), m.regs[n as usize]),
+            (None, ArgLoc::RegPair(n)) => (val, ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize])),
+            (None, ArgLoc::Stack(off)) => {
                 let a = ctx.tm.add_const(sp, off as u64);
                 (ctx.tm.resize(val, 32, signed), m.read32(ctx, job.image, a))
             }
-            ArgLoc::Stack64(off) => {
+            (None, ArgLoc::Stack64(off)) => {
                 let a = ctx.tm.add_const(sp, off as u64);
                 let lo = m.read32(ctx, job.image, a);
                 let a = ctx.tm.add_const(sp, off as u64 + 4);
@@ -1270,22 +1351,33 @@ fn match_memory(
 /// Effects of an external call that returned, on the binary's private memory: the callee may have
 /// written to every local it can reach (both sides continue with the same fresh contents) and to
 /// its own stack arguments.
-fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
+fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     after_escaped(ctx, esc, m, ev);
     let sp = m.regs[13];
-    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
-        let (off, n) = match loc {
-            ArgLoc::Stack(off) => (off, 1),
-            ArgLoc::Stack64(off) => (off, 2),
-            _ => continue,
-        };
-        for i in 0..n {
-            let off = off + 4 * i;
-            let v = ctx.event_sym(&format!("clob{k}.stk{off}"), 32);
-            let a = ctx.tm.add_const(sp, off as u64);
-            ctx.mem_write(&mut m.mem, a, 4, v);
+    let mut stack_words = Vec::new();
+    match hard_call_words(ctx, job, ev)? {
+        Some(words) => {
+            stack_words.extend(words.iter().flatten().filter_map(|w| match *w {
+                Word::Stack(off) => Some(off),
+                _ => None,
+            }));
+        }
+        None => {
+            for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
+                match loc {
+                    ArgLoc::Stack(off) => stack_words.push(off),
+                    ArgLoc::Stack64(off) => stack_words.extend([off, off + 4]),
+                    _ => {}
+                }
+            }
         }
     }
+    for off in stack_words {
+        let v = ctx.event_sym(&format!("clob{k}.stk{off}"), 32);
+        let a = ctx.tm.add_const(sp, off as u64);
+        ctx.mem_write(&mut m.mem, a, 4, v);
+    }
+    Ok(())
 }
 
 /// The callee of an event may have written to every local it can reach: both sides continue
@@ -1448,6 +1540,47 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
 /// The binary calls a compiler runtime routine (libgcc / AEABI) where the source has an operator:
 /// apply the routine's defined result to the machine state.  Division by zero follows the term
 /// convention; the source's own no-undefined-behaviour conditions exclude it.
+/// A call to a `<math.h>` function that is an IEEE operation (`sqrtf`, `fma`, `floor`, ...; see
+/// [`crate::fp::math_call`]), with arguments and result where the image's calling convention
+/// puts them.  The source side gives the same functions the same meaning.
+pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    use crate::hardfp::Class;
+    let Some((_, n, w)) = crate::fp::math_signature(name) else {
+        return false;
+    };
+    let class = if image.hard_float {
+        Class::Vfp { elem: w, count: 1 }
+    } else {
+        Class::Core {
+            words: w as u32 / 32,
+            align8: w == 64,
+        }
+    };
+    let args: Vec<T> = crate::hardfp::arg_words(&vec![class; n], 0)
+        .iter()
+        .map(|words| read_words(ctx, image, m, words))
+        .collect();
+    let Some(v) = crate::fp::math_call(&mut ctx.tm, name, &args) else {
+        return false;
+    };
+    *count += 1;
+    if image.hard_float {
+        m.finish_call(ctx, 1000 + *count, None, None);
+        let r = if w == 64 {
+            crate::thumb::vfp::VReg::D(0)
+        } else {
+            crate::thumb::vfp::VReg::S(0)
+        };
+        m.set_vreg(ctx, r, v);
+    } else if w == 64 {
+        let (lo, hi) = (ctx.tm.extract(v, 0, 32), ctx.tm.extract(v, 32, 32));
+        m.finish_call(ctx, 1000 + *count, Some(lo), Some(hi));
+    } else {
+        m.finish_call(ctx, 1000 + *count, Some(v), None);
+    }
+    true
+}
+
 pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let r = m.regs;
     // Soft-float arithmetic, comparisons and conversions.
@@ -1595,8 +1728,8 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
     }
     *count += 1;
     m.finish_call(ctx, 1000 + *count, out[0], out[1]);
-    for (i, v) in out.iter().enumerate().take(4).skip(2) {
-        if let Some(v) = *v {
+    for (i, o) in out.iter().enumerate().skip(2) {
+        if let Some(v) = *o {
             m.regs[i] = v;
         }
     }
@@ -1639,6 +1772,7 @@ struct SegInit {
     c_mem: Mem,
     m_pc: u32,
     m_regs: [T; 16],
+    m_fregs: [T; 32],
     m_mem: Mem,
     /// Prefix of the symbols standing for unknown flags.
     tag: String,
@@ -1755,6 +1889,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         Some(init) => {
             let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
+            m.fregs = init.m_fregs;
             m.mem = init.m_mem.clone();
             // The frame is measured from the stack pointer at function entry, not from the
             // one at the loop head this path starts at.
@@ -1764,6 +1899,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             m
         }
     };
+    m.set_fpu(job.image);
     m.cuts = ctl.m_cuts.to_vec();
     m.cut_stop = m_stop;
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
@@ -1894,6 +2030,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                        || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
@@ -1975,10 +2112,15 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if ev.noreturn {
                     break;
                 }
+                // A floating-point result comes back in s0 / d0 under the hard-float convention.
+                let fp_ret = ev
+                    .ret
+                    .filter(|_| ev.fp.ret.is_some() && hard_call_words(ctx, job, ev).is_ok_and(|h| h.is_some()));
                 let (lo, hi) = match ev.ret {
                     None => (None, None),
                     // The entry point the binary called returns nothing in r0.
                     Some(_) if void => (None, None),
+                    Some(_) if fp_ret.is_some() => (None, None),
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {
                             (Some(ctx.tm.extract(sym, 0, 32)), Some(ctx.tm.extract(sym, 32, 32)))
@@ -1987,7 +2129,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         }
                     }
                 };
-                after_call(ctx, job, &esc, &mut m, ev, k - 1);
+                after_call(ctx, job, &esc, &mut m, ev, k - 1)?;
                 // A routine written in assembly in this program: its callers may rely on the
                 // registers its code does not touch.
                 // (The code analysed is the code this call reaches: two routines may share a name.)
@@ -2009,6 +2151,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     if keeps >> i & 1 == 1 && !result {
                         m.regs[i] = before[i];
                     }
+                }
+                if let Some((sym, _)) = fp_ret {
+                    let r = if ctx.tm.width(sym) == 64 {
+                        crate::thumb::vfp::VReg::D(0)
+                    } else {
+                        crate::thumb::vfp::VReg::S(0)
+                    };
+                    m.set_vreg(ctx, r, sym);
                 }
                 if ev.returns_twice {
                     if ctl.init.is_some() || !ctl.c_cuts.is_empty() || !ctl.m_cuts.is_empty() {
@@ -2106,6 +2256,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                                 let mut init = image_init(job.image, m.mem.epoch, None);
                                 ctx.mem_read(&m.mem, a, n as u8, &mut init)
                             }
+                            // A homogeneous floating-point aggregate comes back in s0-s3 / d0-d3.
+                            None if job.hard && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) => {
+                                ctx.tm.trunc(m.fregs[(off / 4) as usize], n as u8 * 8)
+                            }
                             None => ctx.tm.trunc(m.regs[0], n as u8 * 8),
                         };
                         let k = ctx.tm.konst(n as u8 * 8, bits);
@@ -2120,6 +2274,17 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                     // The AAPCS does not require the callee to hand the result address back in r0
                     // (GCC does, clang does not), so r0 is not compared here.
+                } else if let Some(v) = ret
+                    && job.hard
+                    && p.is_float(f.ty.ret)
+                {
+                    // Under the hard-float convention a floating-point result is in s0 / d0.
+                    let got = if ctx.tm.width(v) == 64 {
+                        ctx.tm.concat(m.fregs[1], m.fregs[0])
+                    } else {
+                        m.fregs[0]
+                    };
+                    prove_eq(ctx, v, got, "return value")?;
                 } else if let Some(v) = ret {
                     let w = ctx.tm.width(v);
                     if w == 64 {
@@ -2175,6 +2340,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         job.regs[r],
                         m.regs[r],
                         &format!("callee-saved register {name} at return"),
+                    )?;
+                }
+                for r in 16..32 {
+                    prove_eq(
+                        ctx,
+                        job.fregs[r],
+                        m.fregs[r],
+                        &format!("callee-saved register s{r} at return"),
                     )?;
                 }
                 record_rt(ctx, job, &m, &esc, &rt_sites, k);
@@ -2399,10 +2572,35 @@ fn verify_attempt(
         out.report.status = Status::Unsupported("non-integer parameter or return type".into());
         return (out, None);
     }
-    if image.hard_float && (has_float(prog, f.ty.ret) || f.ty.params.iter().any(|&t| has_float(prog, t))) {
-        out.report.status = Status::Unsupported("hard-float calling convention".into());
-        return (out, None);
+    // The hard-float convention passes floating-point values and homogeneous aggregates of them
+    // in s0-s15; variadic functions use the base convention throughout.
+    let hard = image.hard_float && !f.variadic_def;
+    let mut classes = Vec::new();
+    for &t in &f.ty.params {
+        match crate::hardfp::hfa(prog, t) {
+            Ok(Some((elem, count))) if hard => classes.push(crate::hardfp::Class::Vfp { elem, count }),
+            Ok(_) => classes.push(crate::hardfp::Class::Core {
+                words: prog.size_of(t).unwrap_or(4).div_ceil(4).max(1),
+                align8: prog.align_of(t) == 8,
+            }),
+            Err(crate::hardfp::UnionFp) if hard => {
+                out.report.status = Status::Unsupported(
+                    "union with floating-point members under the hard-float calling convention".into(),
+                );
+                return (out, None);
+            }
+            Err(crate::hardfp::UnionFp) => {}
+        }
     }
+    let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
+        Ok(r) => r.filter(|_| hard),
+        Err(crate::hardfp::UnionFp) if hard => {
+            out.report.status =
+                Status::Unsupported("union with floating-point members under the hard-float calling convention".into());
+            return (out, None);
+        }
+        Err(crate::hardfp::UnionFp) => None,
+    };
     // Shared symbolic inputs.
     let mut regs = [0 as T; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
@@ -2415,6 +2613,7 @@ fn verify_attempt(
     regs[13] = ctx.private_base("SP0");
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
+    let fregs: [T; 32] = std::array::from_fn(|i| ctx.named_sym(&format!("s{i}"), 32));
     let lr0 = regs[14];
     let mut pre = Vec::new();
     // The public interface keeps the stack 8-byte aligned.
@@ -2431,7 +2630,7 @@ fn verify_attempt(
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
-    let ret_slot = if record(f.ty.ret) && prog.size_of(f.ty.ret).unwrap_or(0) > 4 {
+    let ret_slot = if record(f.ty.ret) && prog.size_of(f.ty.ret).unwrap_or(0) > 4 && ret_fp.is_none() {
         let slot = ctx.private_base("RET0");
         regs[0] = slot;
         let low = ctx.tm.extract(slot, 0, 2);
@@ -2449,17 +2648,29 @@ fn verify_attempt(
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
-    for (i, (&ty, locs)) in
-        f.ty.params
-            .iter()
-            .zip(arg_words(&shapes, ret_slot.is_some() as u8))
-            .enumerate()
-    {
+    let first_reg = ret_slot.is_some() as u8;
+    let all_locs: Vec<Vec<Word>> = if hard {
+        crate::hardfp::arg_words(&classes, first_reg)
+    } else {
+        arg_words(&shapes, first_reg)
+            .into_iter()
+            .map(|l| {
+                l.into_iter()
+                    .map(|w| match w {
+                        WordLoc::Reg(n) => Word::Reg(n),
+                        WordLoc::Stack(o) => Word::Stack(o),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    for (i, (&ty, locs)) in f.ty.params.iter().zip(all_locs).enumerate() {
         let words: Vec<T> = locs
             .iter()
             .map(|loc| match *loc {
-                WordLoc::Reg(n) => regs[n as usize],
-                WordLoc::Stack(off) => {
+                Word::Reg(n) => regs[n as usize],
+                Word::S(n) => fregs[n as usize],
+                Word::Stack(off) => {
                     let s = ctx.named_sym(&format!("stk{off}"), 32);
                     stack_args.push((off, s));
                     s
@@ -2479,21 +2690,21 @@ fn verify_attempt(
             words[0]
         };
         let w = prog.bits(ty);
-        if w < 32 && locs.len() == 1 {
+        if w < 32 && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
             // The caller passes narrow arguments already extended to a full register: the
             // word *is* the extension of a narrow value (a fact the terms can then use, which
             // a side condition on a 32-bit symbol would hide from the normaliser).
             let is_bool = ty == crate::c::ast::BOOL;
             let (name, vw) = match locs[0] {
-                WordLoc::Reg(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
-                WordLoc::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
+                Word::Reg(n) | Word::S(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
+                Word::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
             };
             let narrow = ctx.named_sym(&format!("{name}:{vw}"), vw);
             let v = ctx.tm.resize(narrow, w, false);
             let word = ctx.tm.resize(v, 32, prog.is_signed(ty));
             match locs[0] {
-                WordLoc::Reg(n) => regs[n as usize] = word,
-                WordLoc::Stack(off) => {
+                Word::Reg(n) | Word::S(n) => regs[n as usize] = word,
+                Word::Stack(off) => {
                     if let Some(slot) = stack_args.iter_mut().rev().find(|s| s.0 == off) {
                         slot.1 = word;
                     }
@@ -2534,6 +2745,8 @@ fn verify_attempt(
         fid,
         entry: sym.addr,
         regs,
+        fregs,
+        hard,
         args,
         stack_args,
         struct_args,
@@ -3188,14 +3401,4 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     report
-}
-
-/// Does a value of this type contain a floating-point number?
-fn has_float(prog: &Program, t: crate::c::ast::TypeId) -> bool {
-    match prog.ty(t) {
-        Type::Float { .. } => true,
-        Type::Array(e, _) => has_float(prog, *e),
-        Type::Record(r) => prog.records[*r as usize].fields.iter().any(|f| has_float(prog, f.ty)),
-        _ => false,
-    }
 }

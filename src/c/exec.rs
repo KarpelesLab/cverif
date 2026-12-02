@@ -1164,6 +1164,8 @@ pub struct CExec<'a> {
     accesses: Vec<Access>,
     /// Value-bit masks of the arguments collected for the call being made.
     pending_masks: Vec<(usize, u64)>,
+    /// Hard-float signature of the call whose arguments `event_args` evaluated last.
+    pending_fp: crate::sym::FpSig,
     plain: Vec<(T, u32)>,
     access_seq: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
@@ -1254,6 +1256,7 @@ impl<'a> CExec<'a> {
             deref_roots: Vec::new(),
             accesses: Vec::new(),
             pending_masks: Vec::new(),
+            pending_fp: Default::default(),
             plain: Vec::new(),
             access_seq: 0,
             restricts: Vec::new(),
@@ -2517,6 +2520,7 @@ impl<'a> CExec<'a> {
                         exposed: self.mem.exposed.clone(),
                         asm: Some(false),
                         returns_twice: false,
+                        fp: Default::default(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -2918,6 +2922,13 @@ impl<'a> CExec<'a> {
             {
                 return Ok(crate::fp::fabs(&mut ctx.tm, vals[0].0));
             }
+            // `<math.h>` functions that are IEEE operations (`sqrt`, `fma`, `fmin`, `trunc`, ...).
+            name if p.is_float(ret_ty) && crate::fp::math_signature(name).is_some() => {
+                let args: Vec<T> = vals.iter().map(|v| v.0).collect();
+                if let Some(v) = crate::fp::math_call(&mut ctx.tm, name, &args) {
+                    return Ok(v);
+                }
+            }
             "__builtin_abs" | "__builtin_labs" | "abs" | "labs" if vals.len() == 1 => {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(32, 1 << 31);
@@ -2931,6 +2942,7 @@ impl<'a> CExec<'a> {
             _ => {}
         }
         let noreturn = NORETURN.contains(&&*f.name) || p.noreturn.contains(&f.name);
+        self.fp_sig(&f.ty);
         if let Type::Record(_) = p.ty(ret_ty)
             && let Some(size) = p.size_of(ret_ty).filter(|&s| s > 4)
             && !noreturn
@@ -2943,6 +2955,7 @@ impl<'a> CExec<'a> {
             let mut vals = vals;
             vals.insert(0, (t, false));
             self.pending_masks.iter_mut().for_each(|m| m.0 += 1);
+            self.pending_fp.groups.insert(0, (1, None));
             self.event(ctx, &f.name, vals, None, false);
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);
@@ -3004,7 +3017,29 @@ impl<'a> CExec<'a> {
         let p = self.prog();
         let mut vals = Vec::with_capacity(args.len());
         self.pending_masks.clear();
+        // An argument may itself contain a call, which has a signature of its own: collect
+        // this call's locally and hand it over once every argument has been evaluated.
+        let mut fp = crate::sym::FpSig::default();
         for a in args {
+            let before = vals.len();
+            let class = match crate::hardfp::hfa(p, a.ty) {
+                Ok(class) => class,
+                Err(crate::hardfp::UnionFp) => {
+                    fp.unmodelled = true;
+                    None
+                }
+            };
+            self.event_arg(ctx, a, &mut vals)?;
+            fp.groups.push((vals.len() - before, class));
+        }
+        self.pending_fp = fp;
+        Ok(vals)
+    }
+
+    /// One argument of a call to unknown code, as the integers the AAPCS passes.
+    fn event_arg(&mut self, ctx: &mut Ctx, a: &Expr, vals: &mut Vec<(T, bool)>) -> R<()> {
+        let p = self.prog();
+        {
             if let Type::Record(_) = p.ty(a.ty) {
                 let addr = self.eval(ctx, a)?;
                 // A structure is passed as its words; one that needs 8-byte alignment starts like a 64-bit integer.
@@ -3031,14 +3066,14 @@ impl<'a> CExec<'a> {
                     vals.push((v, false));
                     off += n;
                 }
-                continue;
+                return Ok(());
             }
             if !p.is_scalar(a.ty) {
                 return self.unsupported("non-integer argument", a);
             }
             vals.push((self.eval(ctx, a)?, p.is_signed(a.ty)));
         }
-        Ok(vals)
+        Ok(())
     }
 
     /// How a call to unknown code returns a value of type `ret_ty`: (bits, signed) of the register value.
@@ -3114,9 +3149,19 @@ impl<'a> CExec<'a> {
         };
         let vals = self.event_args(ctx, args)?;
         let ret = self.event_ret(e, ft.ret)?;
+        self.fp_sig(&ft);
         self.indirect.push((self.events.len(), target));
         let r = self.event(ctx, INDIRECT, vals, ret, false);
         self.event_result(ctx, ft.ret, r)
+    }
+
+    /// Complete the hard-float signature of the pending call from the callee's type.
+    fn fp_sig(&mut self, ft: &FuncType) {
+        self.pending_fp.variadic = ft.variadic;
+        match crate::hardfp::hfa(self.prog(), ft.ret) {
+            Ok(r) => self.pending_fp.ret = r,
+            Err(crate::hardfp::UnionFp) => self.pending_fp.unmodelled = true,
+        }
     }
 
     fn event(
@@ -3142,6 +3187,7 @@ impl<'a> CExec<'a> {
             exposed: self.mem.exposed.clone(),
             asm: None,
             returns_twice: false,
+            fp: std::mem::take(&mut self.pending_fp),
         });
         // The callee may have changed any world memory.
         self.mem.epoch += 1;

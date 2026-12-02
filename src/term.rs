@@ -50,6 +50,8 @@ pub enum Node {
     /// A floating-point operation on IEEE bit patterns (see [`crate::fp`]); unary operations
     /// repeat their operand.  Built only through the constructors in `fp`.
     Fp(crate::fp::FpOp, T, T),
+    /// Fused multiply-add `a * b + c` of IEEE bit patterns, rounded once (see [`crate::fp::fma`]).
+    Fma(T, T, T),
 }
 
 pub struct Terms {
@@ -1395,6 +1397,11 @@ impl Terms {
         self.intern(Node::Fp(op, a, b), w)
     }
 
+    /// Intern a fused multiply-add as is; use [`crate::fp::fma`].
+    pub fn fma_node(&mut self, a: T, b: T, c: T, w: u8) -> T {
+        self.intern(Node::Fma(a, b, c), w)
+    }
+
     // ----- width changes ----------------------------------------------------
 
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
@@ -2023,6 +2030,14 @@ impl Terms {
                 let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
                 crate::fp::apply(op, w, wa, a, b)
             }
+            Node::Fma(a, b, c) => {
+                let (a, b, c) = (
+                    self.eval(a, env, memo),
+                    self.eval(b, env, memo),
+                    self.eval(c, env, memo),
+                );
+                crate::fp::apply3(w, a, b, c)
+            }
         } & m;
         memo.insert(t, v);
         v
@@ -2148,6 +2163,15 @@ impl Terms {
                     s.push_str(", ");
                     self.fmt_term(b, s, d);
                 }
+                s.push(')');
+            }
+            Node::Fma(a, b, c) => {
+                let _ = write!(s, "ffma{w}(");
+                self.fmt_term(a, s, d);
+                s.push_str(", ");
+                self.fmt_term(b, s, d);
+                s.push_str(", ");
+                self.fmt_term(c, s, d);
                 s.push(')');
             }
         }

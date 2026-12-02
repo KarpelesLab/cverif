@@ -18,6 +18,7 @@ use crate::image::{Image, Segment, SymKind, Symbol};
 use crate::inputs;
 use crate::thumb::decode::{Addr, DpOp, Insn, Offset, Op, Operand, Shift, decode};
 use crate::thumb::strict::unpredictable;
+use crate::thumb::vfp::VfpOp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -350,6 +351,13 @@ fn written(op: &Op) -> u16 {
         Op::StoreMulti { rn, .. } => r(*rn),
         Op::Bl { .. } | Op::Blx { .. } => 0x500f,
         Op::Unsupported(_) => 0xffff,
+        Op::Vfp(v) => match v {
+            VfpOp::FromS { rt, .. } | VfpOp::FromScalar { rt, .. } => r(*rt),
+            VfpOp::FromS2 { rt, rt2, .. } | VfpOp::FromD { rt, rt2, .. } => r(*rt) | r(*rt2),
+            VfpOp::Mrs { rt } if *rt != 15 => r(*rt),
+            VfpOp::LoadMulti { rn, wback: true, .. } | VfpOp::StoreMulti { rn, wback: true, .. } => r(*rn),
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -584,6 +592,14 @@ impl<'a> Scan<'a> {
                     }
                     Op::LoadDual { addr: Addr::Lit(a), .. } => {
                         b.pools.push((a, 8, format!("literal loaded at {pc:#x}")))
+                    }
+                    Op::Vfp(VfpOp::Ldr { vd, addr: Addr::Lit(a) }) => {
+                        let size = if vd.is_double() { 8 } else { 4 };
+                        if !in_code_space(img, a) || img.read_const(a, size).is_none() {
+                            b.bad.get_or_insert((pc, "literal load from outside the image".into()));
+                            break;
+                        }
+                        b.pools.push((a, size, format!("literal loaded at {pc:#x}")))
                     }
                     Op::LoadMulti { rn, regs: mask, .. } if mask & 0x8000 != 0 => {
                         if rn != 13 {

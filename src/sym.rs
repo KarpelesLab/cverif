@@ -941,4 +941,20 @@ pub struct Event {
     pub asm: Option<bool>,
     /// The callee may return a second time (`setjmp`): see `verify::RtLog`.
     pub returns_twice: bool,
+    /// How the hard-float procedure call standard passes the arguments (see [`crate::hardfp`]).
+    pub fp: FpSig,
+}
+
+/// What the hard-float calling convention needs to know about a call beyond the argument words.
+#[derive(Clone, Debug, Default)]
+pub struct FpSig {
+    /// Per C argument: the number of entries of `Event::args` it occupies and, for a
+    /// floating-point value or homogeneous floating-point aggregate, (element bits, count).
+    pub groups: Vec<(usize, Option<(u8, u8)>)>,
+    /// The callee takes variable arguments: the base convention applies to everything.
+    pub variadic: bool,
+    /// The result is a floating-point value or homogeneous aggregate: (element bits, count).
+    pub ret: Option<(u8, u8)>,
+    /// An argument or the result is a union containing floating point (not modelled).
+    pub unmodelled: bool,
 }

@@ -13,6 +13,8 @@ use std::collections::HashMap;
 /// Extent of the stack below the entry stack pointer that a function may own.
 const FRAME: u64 = 1 << 20;
 
+mod fpu;
+
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
     Return,
@@ -43,6 +45,8 @@ enum Flags {
     /// Flags of `a - b` (CMP / SUBS).
     Cmp(T, T),
     Nzcv(T, T, T, T),
+    /// Flags of a floating-point comparison `a ? b` copied from the FPSCR.
+    Fcmp(T, T),
 }
 
 enum Flow {
@@ -56,6 +60,12 @@ enum Flow {
 
 pub struct Machine {
     pub regs: [T; 16],
+    /// Floating-point registers s0-s31; d<n> is s<2n+1>:s<2n>.
+    pub fregs: [T; 32],
+    fpflags: fpu::FpFlags,
+    /// The floating-point unit implements double precision / the ARMv8 additions.
+    pub fp_double: bool,
+    pub fp_v8: bool,
     pub mem: Mem,
     /// Executed instructions (address, length) on this path.
     pub covered: Vec<(u32, u8)>,
@@ -132,6 +142,7 @@ pub struct StackAcc {
 pub struct MachSnap {
     pub pc: u32,
     pub regs: [T; 16],
+    pub fregs: [T; 32],
     pub mem: Mem,
 }
 
@@ -206,8 +217,19 @@ impl Machine {
         let z = ctx.named_sym("flag.z", 1);
         let c = ctx.named_sym("flag.c", 1);
         let v = ctx.named_sym("flag.v", 1);
+        let fregs = std::array::from_fn(|i| ctx.named_sym(&format!("s{i}"), 32));
+        let fpflags = fpu::FpFlags::Nzcv(
+            ctx.named_sym("fpflag.n", 1),
+            ctx.named_sym("fpflag.z", 1),
+            ctx.named_sym("fpflag.c", 1),
+            ctx.named_sym("fpflag.v", 1),
+        );
         Machine {
             regs,
+            fregs,
+            fpflags,
+            fp_double: true,
+            fp_v8: true,
             mem: Mem::default(),
             covered: Vec::new(),
             data_covered: Vec::new(),
@@ -260,6 +282,14 @@ impl Machine {
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));
+        let mut f = |what: &str| ctx.named_sym(&format!("{tag}.fpflag.{what}"), 1);
+        self.fpflags = fpu::FpFlags::Nzcv(f("n"), f("z"), f("c"), f("v"));
+    }
+
+    /// Take the floating-point features from the image's build attributes.
+    pub fn set_fpu(&mut self, image: &Image) {
+        self.fp_double = !image.fp_sp_only;
+        self.fp_v8 = !image.fp_pre_v8;
     }
 
     pub fn read32(&mut self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
@@ -303,6 +333,7 @@ impl Machine {
             clob(ctx, "v", 1),
         );
         self.flags = Flags::Nzcv(n, z, c, v);
+        self.clobber_fp(ctx, k);
         self.forget_below_sp(ctx);
     }
 
@@ -590,6 +621,13 @@ impl Machine {
     fn nzcv(&self, ctx: &mut Ctx) -> (T, T, T, T) {
         match self.flags {
             Flags::Nzcv(n, z, c, v) => (n, z, c, v),
+            Flags::Fcmp(a, b) => {
+                let tm = &mut ctx.tm;
+                let lt = crate::fp::lt(tm, a, b);
+                let eq = crate::fp::eq(tm, a, b);
+                let un = crate::fp::unordered(tm, a, b);
+                (lt, eq, tm.not(lt), un)
+            }
             Flags::Cmp(a, b) => {
                 let tm = &mut ctx.tm;
                 let r = tm.sub(a, b);
@@ -621,6 +659,9 @@ impl Machine {
     fn cond_term(&self, ctx: &mut Ctx, cond: Cond) -> T {
         if cond == Cond::Al {
             return ctx.tm.tru();
+        }
+        if let Flags::Fcmp(a, b) = self.flags {
+            return Self::fcmp_cond(ctx, a, b, cond);
         }
         if let Flags::Cmp(a, b) = self.flags {
             let tm = &mut ctx.tm;
@@ -1551,6 +1592,7 @@ impl Machine {
                 };
                 self.set(rd, res)
             }
+            Op::Vfp(v) => self.exec_vfp(ctx, image, v)?,
             Op::Nop => Flow::Next,
             Op::Udf => Flow::Exit(Exit::Trap),
             Op::Bkpt(n) => Flow::Exit(Exit::Asm {
@@ -1770,6 +1812,7 @@ impl Machine {
                     self.cut_snaps.push(MachSnap {
                         pc,
                         regs: self.regs,
+                        fregs: self.fregs,
                         mem: self.mem.clone(),
                     });
                     if self.cut_snaps.len() >= self.cut_stop {

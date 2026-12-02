@@ -7,6 +7,7 @@ pub mod detect;
 pub mod discover;
 pub mod explain;
 pub mod fp;
+pub mod hardfp;
 pub mod image;
 pub mod inputs;
 pub mod report;

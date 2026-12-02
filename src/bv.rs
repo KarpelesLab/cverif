@@ -21,6 +21,8 @@ struct FpApp {
     op: FpOp,
     a: Vec<Lit>,
     b: Vec<Lit>,
+    /// Third operand of a fused multiply-add (empty otherwise).
+    c: Vec<Lit>,
     val: Vec<Lit>,
 }
 
@@ -497,7 +499,7 @@ impl Prover {
                     vec![*a]
                 }
             }
-            Node::Ite(c, a, b) => vec![*c, *a, *b],
+            Node::Ite(c, a, b) | Node::Fma(c, a, b) => vec![*c, *a, *b],
             Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Load(_, a) | Node::Clz(a) => {
                 vec![*a]
             }
@@ -580,14 +582,18 @@ impl Prover {
 
     /// A floating-point application: fresh result bits, equal to those of every earlier
     /// application of the same operation to equal operands.
-    fn fp_app(&mut self, op: FpOp, a: Vec<Lit>, b: Vec<Lit>, w: usize) -> Vec<Lit> {
+    fn fp_app(&mut self, op: FpOp, a: Vec<Lit>, b: Vec<Lit>, c: Vec<Lit>, w: usize) -> Vec<Lit> {
         let val: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
         for i in 0..self.fps.len() {
             let o = &self.fps[i];
             if o.op != op || o.val.len() != w || o.a.len() != a.len() {
                 continue;
             }
-            let (oa, ob, oval) = (o.a.clone(), o.b.clone(), o.val.clone());
+            let (oa, ob, oc, oval) = (o.a.clone(), o.b.clone(), o.c.clone(), o.val.clone());
+            let ec = self.eq(&c, &oc);
+            if ec == !self.tt {
+                continue;
+            }
             let ea = self.eq(&a, &oa);
             let eb = self.eq(&b, &ob);
             let mut same = self.and(ea, eb);
@@ -597,6 +603,7 @@ impl Prover {
                 let swapped = self.and(ea, eb);
                 same = self.or(same, swapped);
             }
+            same = self.and(same, ec);
             if same == !self.tt {
                 continue;
             }
@@ -649,6 +656,7 @@ impl Prover {
             op,
             a,
             b,
+            c,
             val: val.clone(),
         });
         val
@@ -664,22 +672,29 @@ impl Prover {
         };
         let mut lemmas = Vec::new();
         for (i, f) in self.fps.iter().enumerate() {
-            let (a, b) = (val(&self.sat, &f.a), val(&self.sat, &f.b));
-            let want = crate::fp::apply(f.op, f.val.len() as u8, f.a.len() as u8, a, b);
+            let (a, b, c) = (val(&self.sat, &f.a), val(&self.sat, &f.b), val(&self.sat, &f.c));
+            let want = if f.op == FpOp::Fma {
+                crate::fp::apply3(f.val.len() as u8, a, b, c)
+            } else {
+                crate::fp::apply(f.op, f.val.len() as u8, f.a.len() as u8, a, b)
+            };
             if val(&self.sat, &f.val) != want {
-                lemmas.push((i, a, b, want));
+                lemmas.push((i, a, b, c, want));
             }
         }
-        for &(i, a, b, want) in &lemmas {
-            let (abits, bbits, vbits) = {
+        for &(i, a, b, c, want) in &lemmas {
+            let (abits, bbits, cbits, vbits) = {
                 let f = &self.fps[i];
-                (f.a.clone(), f.b.clone(), f.val.clone())
+                (f.a.clone(), f.b.clone(), f.c.clone(), f.val.clone())
             };
             let ka: Vec<Lit> = (0..abits.len()).map(|i| self.konst(a >> i & 1 == 1)).collect();
             let kb: Vec<Lit> = (0..bbits.len()).map(|i| self.konst(b >> i & 1 == 1)).collect();
+            let kc: Vec<Lit> = (0..cbits.len()).map(|i| self.konst(c >> i & 1 == 1)).collect();
             let ea = self.eq(&abits, &ka);
             let eb = self.eq(&bbits, &kb);
+            let ec = self.eq(&cbits, &kc);
             let same = self.and(ea, eb);
+            let same = self.and(same, ec);
             for (i, &l) in vbits.iter().enumerate() {
                 let lit = if want >> i & 1 == 1 { l } else { !l };
                 self.sat.add_clause(&[!same, lit]);
@@ -817,7 +832,11 @@ impl Prover {
             }
             Node::Fp(op, a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
-                self.fp_app(op, a, b, w)
+                self.fp_app(op, a, b, Vec::new(), w)
+            }
+            Node::Fma(a, b, c) => {
+                let (a, b, c) = (get(self, a), get(self, b), get(self, c));
+                self.fp_app(FpOp::Fma, a, b, c, w)
             }
             Node::Clz(a) => {
                 let a = get(self, a);

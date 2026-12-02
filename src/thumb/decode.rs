@@ -441,7 +441,9 @@ pub enum Op {
     /// A system instruction whose only effect is on processor state outside the registers and
     /// memory a C program sees.
     Sys(SysOp),
-    /// Recognised as a valid length but not modelled (coprocessor/FP, ldrex, etc). Holds raw encoding
+    /// A floating-point instruction (see [`super::vfp`]).
+    Vfp(super::vfp::VfpOp),
+    /// Recognised as a valid length but not modelled (coprocessor, ldrex, etc). Holds raw encoding
     /// (16-bit: the halfword; 32-bit: first halfword in the high 16 bits).
     Unsupported(u32),
 }
@@ -462,7 +464,7 @@ pub fn decode(bytes: &[u8], pc: u32, in_it: bool) -> Option<Insn> {
     let hw1 = u32::from(u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]));
     if hw1 >> 11 >= 0b11101 {
         let hw2 = u32::from(u16::from_le_bytes([*bytes.get(2)?, *bytes.get(3)?]));
-        let op = decode32(hw1, hw2, pc).unwrap_or(Op::Unsupported((hw1 << 16) | hw2));
+        let op = decode32(hw1, hw2, pc, in_it).unwrap_or(Op::Unsupported((hw1 << 16) | hw2));
         Some(Insn { len: 4, op })
     } else {
         let op = decode16(hw1, pc, in_it).unwrap_or(Op::Unsupported(hw1));
@@ -936,11 +938,11 @@ fn decode16_misc(hw: u32, pc: u32) -> Option<Op> {
 // ---------------------------------------------------------------------------------------------
 // 32-bit encodings
 
-fn decode32(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+fn decode32(hw1: u32, hw2: u32, pc: u32, in_it: bool) -> Option<Op> {
     match (hw1 >> 11) & 3 {
         0b01 => {
             if hw1 & 0x0400 != 0 {
-                None // coprocessor / FP
+                super::vfp::decode(hw1, hw2, pc, in_it).map(Op::Vfp) // coprocessor / FP
             } else if hw1 & 0x0200 != 0 {
                 decode32_dp_shifted_reg(hw1, hw2)
             } else if hw1 & 0x0040 != 0 {
@@ -960,7 +962,7 @@ fn decode32(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
         }
         0b11 => {
             if hw1 & 0x0400 != 0 {
-                None // coprocessor / FP
+                super::vfp::decode(hw1, hw2, pc, in_it).map(Op::Vfp) // coprocessor / FP
             } else if hw1 & 0x0200 == 0 {
                 decode32_load_store(hw1, hw2, pc)
             } else if hw1 & 0x0100 == 0 {
@@ -1797,6 +1799,7 @@ impl fmt::Display for Op {
                 }
                 other => f.write_str(&other.event_name().unwrap_or_default()),
             },
+            Op::Vfp(v) => v.fmt(f),
             Op::Unsupported(raw) => write!(f, ".unsupported {raw:#x}"),
         }
     }

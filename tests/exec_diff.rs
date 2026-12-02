@@ -190,10 +190,9 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         env.mem.insert((UNINIT_EPOCH, a as u64), b);
     }
     let mut regs = [0 as T; 16];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..15 {
+    for (i, reg) in regs.iter_mut().enumerate().take(15) {
         let k = ctx.tm.konst(32, st.r[i] as u64);
-        regs[i] = match mode {
+        *reg = match mode {
             Mode::Concrete => k,
             _ if i == 14 => k,
             Mode::PrivateStack if i == 13 => {
@@ -263,9 +262,8 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
     }
     let mut memo = HashMap::new();
     let mut r = [0u32; 15];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..15 {
-        r[i] = ctx.tm.eval(m.regs[i], &env, &mut memo) as u32;
+    for (ri, &reg) in r.iter_mut().zip(&m.regs) {
+        *ri = ctx.tm.eval(reg, &env, &mut memo) as u32;
     }
     let mut mem = BTreeMap::new();
     let Mem { world, private, .. } = &m.mem;

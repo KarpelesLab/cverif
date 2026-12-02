@@ -558,6 +558,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
                         f.fp_insns += 1;
                     }
                 }
+                Op::Vfp(_) => f.fp_insns += 1,
                 _ => f.wide_mainline += 1,
             }
         } else if matches!(op, Op::Unsupported(_)) {
