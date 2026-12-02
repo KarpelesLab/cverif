@@ -186,7 +186,59 @@ impl Terms {
         if out.len() == 1 && out[0].1 == 1 && k == 0 {
             return out[0].0;
         }
-        self.intern(Node::Sum(out.into_boxed_slice(), k), w)
+        if out.len() >= 2 {
+            // hi(c * ext(x)) + j*x  ==  hi((c + j * 2^lo) * ext(x))
+            for i in 0..out.len() {
+                if out[i].1 != 1 {
+                    continue;
+                }
+                let Node::Extract(sum, lo) = *self.node(out[i].0) else {
+                    continue;
+                };
+                let Node::Sum(ts, 0) = self.node(sum).clone() else {
+                    continue;
+                };
+                if ts.len() != 1 || lo >= 64 {
+                    continue;
+                }
+                let (e, c) = ts[0];
+                let x = match *self.node(e) {
+                    Node::ZExt(x) | Node::SExt(x) => x,
+                    _ => continue,
+                };
+                if self.width(x) != w {
+                    continue;
+                }
+                let Some(j) = out.iter().position(|t| t.0 == x) else {
+                    continue;
+                };
+                let ws = self.width(sum);
+                if lo as u32 + w as u32 > ws as u32 {
+                    continue;
+                }
+                // Always sound modulo 2^ws: adding j * 2^lo * ext(x) to the product adds j*x to its bits from lo up.
+                let c2 = c.wrapping_add(out[j].1.wrapping_mul(1u64 << lo));
+                let s2 = self.mk_sum(ws, vec![(e, c2)], 0);
+                let r = self.extract(s2, lo, w);
+                let mut rest: Vec<(T, u64)> = out
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, _)| *n != i && *n != j)
+                    .map(|(_, t)| *t)
+                    .collect();
+                let (rt, rk) = self.linear(r);
+                rest.extend(rt);
+                return self.mk_sum(w, rest, k.wrapping_add(rk));
+            }
+        }
+        let t = self.intern(Node::Sum(out.clone().into_boxed_slice(), k), w);
+        if out.len() == 2
+            && k == 0
+            && let Some(r) = self.magic_extract(t, 0, w)
+        {
+            return r;
+        }
+        t
     }
 
     pub fn add(&mut self, a: T, b: T) -> T {
@@ -247,10 +299,66 @@ impl Terms {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.konst(w, x.checked_div(y).unwrap_or(0));
         }
-        if self.as_const(b) == Some(1) {
-            return a;
+        if let Some(c) = self.as_const(b) {
+            if c == 1 {
+                return a;
+            }
+            if c == 0 {
+                return self.konst(w, 0);
+            }
+            // Narrow: zext(y) / c == zext(y / c).
+            if let Node::ZExt(y) = *self.node(a) {
+                let n = self.width(y);
+                if c > mask(n) {
+                    return self.konst(w, 0);
+                }
+                let k = self.konst(n, c);
+                let q = self.udiv(y, k);
+                return self.zext(q, w);
+            }
+            // Narrow to the bits the dividend can actually occupy.
+            let ub = self.ubound(a, 0);
+            let bl = (64 - ub.leading_zeros()).max(1) as u8;
+            if bl < w {
+                let lowpart = self.extract(a, 0, bl);
+                if c > mask(bl) {
+                    return self.konst(w, 0);
+                }
+                let k = self.konst(bl, c);
+                let q = self.udiv(lowpart, k);
+                return self.zext(q, w);
+            }
+            // x / (2^k * d) == (x >> k) / d.
+            let tz = c.trailing_zeros();
+            if tz > 0 {
+                let hi = self.extract(a, tz as u8, w - tz as u8);
+                let k = self.konst(w - tz as u8, c >> tz);
+                let q = self.udiv(hi, k);
+                return self.zext(q, w);
+            }
         }
         self.intern(Node::UDiv(a, b), w)
+    }
+
+    /// An upper bound on the unsigned value of a term.
+    pub fn ubound(&self, t: T, depth: u32) -> u64 {
+        let w = self.width(t);
+        if depth > 8 {
+            return mask(w);
+        }
+        let b = match *self.node(t) {
+            Node::Const(v) => v,
+            Node::ZExt(x) => self.ubound(x, depth + 1),
+            Node::Extract(x, lo) => self.ubound(x, depth + 1) >> lo,
+            Node::UDiv(x, d) => match self.as_const(d) {
+                Some(c) if c > 0 => self.ubound(x, depth + 1) / c,
+                _ => self.ubound(x, depth + 1),
+            },
+            Node::And(x, y) => self.ubound(x, depth + 1).min(self.ubound(y, depth + 1)),
+            Node::LShr(x, _) => self.ubound(x, depth + 1),
+            _ => mask(w),
+        };
+        b.min(mask(w))
     }
 
     pub fn sdiv(&mut self, a: T, b: T) -> T {
@@ -260,10 +368,148 @@ impl Terms {
             let r = if y == 0 { 0 } else { x.wrapping_div(y) };
             return self.konst(w, r as u64);
         }
-        if self.as_const(b) == Some(1) {
-            return a;
+        if let Some(c) = self.as_const(b) {
+            if c == 1 {
+                return a;
+            }
+            if c == 0 {
+                return self.konst(w, 0);
+            }
+            // Narrow: sext(y) / c == sext(y / c) when c fits and is not -1 (no overflow case).
+            if let Node::SExt(y) = *self.node(a) {
+                let n = self.width(y);
+                let cs = sext64(c, w);
+                if cs != -1 && cs >= -(1i64 << (n - 1)) && cs < (1i64 << (n - 1)) {
+                    let k = self.konst(n, c);
+                    let q = self.sdiv(y, k);
+                    return self.sext(q, w);
+                }
+            }
         }
         self.intern(Node::SDiv(a, b), w)
+    }
+
+    // ----- division by multiplication ---------------------------------------
+    //
+    // Compilers replace division by a constant d with a multiplication by a
+    // "magic" reciprocal M and a shift.  SAT solvers are hopeless at proving
+    // that identity, so the normaliser recognises the pattern and rewrites it
+    // back to a division, checking the exact arithmetic condition under which
+    // the identity is a theorem (Granlund & Montgomery, "Division by Invariant
+    // Integers using Multiplication"):
+    //
+    //   unsigned, 0 <= x < 2^n:   floor(M*x / 2^s) == floor(x / d)
+    //       if  2^s <= M*d <= 2^s + 2^(s-n)
+    //   signed, -2^(n-1) <= x < 2^(n-1):
+    //       floor(M*x / 2^s) == trunc(x / d) - (x < 0 ? 1 : 0)
+    //       if  2^s < M*d <= 2^s + 2^(s-n+1)
+
+    fn magic_divisor(m: u128, s: u32, n: u32, signed: bool) -> Option<u64> {
+        if m == 0 || s > 100 || n == 0 || n > 64 {
+            return None;
+        }
+        let p = 1u128 << s;
+        let d = p.div_ceil(m);
+        let e = m.checked_mul(d)?.checked_sub(p)?;
+        let slack = if signed {
+            (s + 1).checked_sub(n)?
+        } else {
+            s.checked_sub(n)?
+        };
+        if e > (1u128 << slack) || (signed && (e == 0 || d < 2)) || d > u64::MAX as u128 {
+            return None;
+        }
+        Some(d as u64)
+    }
+
+    /// Bits `[lo, lo + w)` of `M * ext(x)` as a division, if the magic-number theorem applies.
+    fn magic_extract(&mut self, a: T, lo: u8, w: u8) -> Option<T> {
+        let wa = self.width(a);
+        let Node::Sum(ts, 0) = self.node(a).clone() else {
+            return None;
+        };
+        if ts.len() == 1 {
+            let (e, c) = ts[0];
+            let (x, signed) = match *self.node(e) {
+                Node::ZExt(x) => (x, false),
+                Node::SExt(x) => (x, true),
+                _ => return None,
+            };
+            let n = self.width(x);
+            // The product must not overflow the width of the sum.
+            if wa <= n || c >= 1u64 << (wa - n).min(63) {
+                return None;
+            }
+            let d = Self::magic_divisor(c as u128, lo as u32, n as u32, signed)?;
+            return Some(self.magic_result(x, d, signed, w));
+        }
+        // Two-step form for reciprocals one bit too wide:
+        //   t = hi(M' * x);  t + ((x - t) >> 1)  ==  floor((2^n + M') * x / 2^(n+1))
+        if ts.len() == 2 && ts[0].1 == 1 && ts[1].1 == 1 {
+            for (t, u) in [(ts[0].0, ts[1].0), (ts[1].0, ts[0].0)] {
+                let Some((x, m)) = self.high_product(t) else { continue };
+                let n = self.width(x);
+                if wa != n {
+                    continue;
+                }
+                let Node::ZExt(h) = *self.node(u) else { continue };
+                let Node::Extract(diff, 1) = *self.node(h) else {
+                    continue;
+                };
+                if self.width(h) != n - 1 {
+                    continue;
+                }
+                let expect = self.mk_sum(n, vec![(x, 1), (t, u64::MAX)], 0);
+                if diff != expect {
+                    continue;
+                }
+                let m33 = (1u128 << n) + m as u128;
+                let d = Self::magic_divisor(m33, n as u32 + 1 + lo as u32, n as u32, false)?;
+                return Some(self.magic_result(x, d, false, w));
+            }
+        }
+        None
+    }
+
+    /// `t == extract(M * zext(x), n, n)` with x of width n: returns (x, M).
+    fn high_product(&self, t: T) -> Option<(T, u64)> {
+        let Node::Extract(s, lo) = *self.node(t) else {
+            return None;
+        };
+        let Node::Sum(ts, 0) = self.node(s) else { return None };
+        if ts.len() != 1 {
+            return None;
+        }
+        let Node::ZExt(x) = *self.node(ts[0].0) else {
+            return None;
+        };
+        let n = self.width(x);
+        if lo != n || self.width(t) != n || self.width(s) != 2 * n || (n < 64 && ts[0].1 >> n != 0) {
+            return None;
+        }
+        Some((x, ts[0].1))
+    }
+
+    fn magic_result(&mut self, x: T, d: u64, signed: bool, w: u8) -> T {
+        let n = self.width(x);
+        if !signed {
+            if d > mask(n) {
+                return self.konst(w, 0);
+            }
+            let k = self.konst(n, d);
+            let q = self.udiv(x, k);
+            return self.resize(q, w, false);
+        }
+        // floor(M*x / 2^s) = trunc(x / d) + (x >> (n-1))
+        let q = if d > mask(n) >> 1 {
+            self.konst(n, 0)
+        } else {
+            let k = self.konst(n, d);
+            self.sdiv(x, k)
+        };
+        let sign = self.ashr_c(x, n as u32 - 1);
+        let r = self.add(q, sign);
+        self.resize(r, w, true)
     }
 
     pub fn urem(&mut self, a: T, b: T) -> T {
@@ -480,6 +726,9 @@ impl Terms {
         if lo == 0 && w == wa {
             return a;
         }
+        if let Some(r) = self.magic_extract(a, lo, w) {
+            return r;
+        }
         match self.node(a).clone() {
             Node::Const(v) => self.konst(w, v >> lo),
             Node::Extract(x, lo2) => self.extract(x, lo + lo2, w),
@@ -567,6 +816,8 @@ impl Terms {
         match self.node(a).clone() {
             Node::Const(v) => self.konst(w, v),
             Node::ZExt(x) => self.zext(x, w),
+            // The truncation dropped only bits known to be zero.
+            Node::Extract(x, 0) if self.ubound(x, 0) <= mask(wa) => self.resize(x, w, false),
             _ => self.intern(Node::ZExt(a), w),
         }
     }

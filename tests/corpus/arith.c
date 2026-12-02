@@ -57,3 +57,18 @@ int parity8(unsigned x) {
     x ^= x >> 1;
     return x & 1;
 }
+
+/* Division by constants: compiled to multiplications by magic reciprocals. */
+unsigned div3(unsigned a) { return a / 3; }
+unsigned div7(unsigned a) { return a / 7; }
+unsigned div100(unsigned a) { return a / 100; }
+unsigned div641(unsigned a) { return a / 641; }
+unsigned mod10(unsigned a) { return a % 10; }
+unsigned mod7(unsigned a) { return a % 7; }
+int sdiv10(int a) { return a / 10; }
+int sdiv7(int a) { return a / 7; }
+int sdivm5(int a) { return a / -5; }
+int smod10(int a) { return a % 10; }
+unsigned char div10_u8(unsigned char a) { return a / 10; }
+unsigned short div10_u16(unsigned short a) { return a / 10; }
+int digit_sum3(unsigned a) { return a % 10 + a / 10 % 10 + a / 100 % 10; }

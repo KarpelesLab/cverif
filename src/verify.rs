@@ -204,7 +204,16 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
                 Some(env),
             ))
         }
-        Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
+        Err(None) => {
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                eprintln!(
+                    "inconclusive {what}:\n  source: {}\n  binary: {}",
+                    ctx.tm.show(c),
+                    ctx.tm.show(b)
+                );
+            }
+            Err(Stop::Inconclusive(format!("{what}: prover gave up")))
+        }
     }
 }
 
