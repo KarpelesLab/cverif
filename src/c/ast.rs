@@ -2,7 +2,7 @@
 
 use super::lex::Loc;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc as Rc; // shared read-only between verification threads
 
 pub type TypeId = u32;
 

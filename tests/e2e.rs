@@ -65,8 +65,11 @@ fn check(image: Image, src: &Path) -> Report {
         .stack_size(256 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            // A work budget, not a time limit: the outcome must not depend on how fast or how
+            // loaded the machine is.  The largest proof in the corpus needs about a third of it.
             let opts = Options {
-                time_limit: Duration::from_secs(4),
+                work_limit: 30_000,
+                time_limit: Duration::from_secs(900),
                 ..Default::default()
             };
             verify(&prog, &image, &opts)

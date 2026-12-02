@@ -6,7 +6,7 @@
 use super::ast::*;
 use super::lex::{CError, Loc, Res, Tok, Token, err, parse_int};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc as Rc; // shared read-only between verification threads
 
 #[derive(Clone, Debug)]
 enum Sym {

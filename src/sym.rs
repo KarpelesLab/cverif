@@ -98,6 +98,11 @@ pub struct Ctx {
     pub private_bases: HashSet<T>,
     /// Wall-clock deadline for the current function.
     pub deadline: Option<std::time::Instant>,
+    /// Budget in deterministic work units (see `work`), so that results do not depend on
+    /// the speed of the machine.
+    pub work_limit: u64,
+    /// Cap on the number of terms, as a memory guard.
+    pub max_terms: usize,
     /// Symbols standing for values the C standard leaves unspecified beyond a constraint (the
     /// magnitude of a `strcmp` result): a proof may rely on the constraint but a refutation that
     /// depends on the symbol is not a real difference.
@@ -124,6 +129,8 @@ impl Ctx {
             limits,
             private_bases: HashSet::new(),
             deadline: None,
+            work_limit: u64::MAX,
+            max_terms: usize::MAX,
             unspecified: HashSet::new(),
             bound: HashSet::new(),
             births: HashMap::new(),
@@ -239,7 +246,28 @@ impl Ctx {
         self.check_deadline()
     }
 
+    /// Work done so far: one unit per term created and per thousand solver propagations.
+    /// Deterministic for a given input, unlike elapsed time.
+    pub fn work(&self) -> u64 {
+        self.prover.counters().3 / 1000 + self.tm.len() as u64
+    }
+
+    /// Set the effort limits for the current function.
+    pub fn set_budget(&mut self, work_limit: u64, max_terms: usize, deadline: Option<std::time::Instant>) {
+        self.work_limit = work_limit;
+        self.max_terms = max_terms;
+        self.deadline = deadline;
+        // The solver stops by itself when the whole budget has gone into propagation.
+        self.prover.set_limits(work_limit.saturating_mul(1000), deadline);
+    }
+
     pub fn check_deadline(&self) -> R<()> {
+        if self.tm.len() > self.max_terms {
+            return Err(Stop::Truncated("term limit".into()));
+        }
+        if self.work_limit != u64::MAX && self.work() > self.work_limit {
+            return Err(Stop::Truncated("work limit".into()));
+        }
         match self.deadline {
             Some(d) if std::time::Instant::now() > d => Err(Stop::Truncated("time limit".into())),
             _ => Ok(()),

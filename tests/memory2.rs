@@ -8,7 +8,6 @@ use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 const GCC: &str = "arm-none-eabi-gcc";
 const CLANG: &str = "clang";
@@ -94,10 +93,8 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
                 ..Default::default()
             };
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
-            let opts = Options {
-                time_limit: Duration::from_secs(20),
-                ..Default::default()
-            };
+            // The default budget: an escaped array read at a computed index takes a few seconds.
+            let opts = Options::default();
             verify(&prog, &image, &opts)
         })
         .unwrap()

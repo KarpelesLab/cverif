@@ -113,6 +113,16 @@ ELF or a raw binary they are the real addresses.
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
 
+### Speed and limits
+
+Functions are verified independently and in parallel (`-j N`, default one per
+CPU). Each function has an effort budget, `--work-limit`, counted in work units
+(terms built plus thousands of solver propagations) rather than seconds, so
+the same input gives the same statuses on a fast machine, a slow one and a
+loaded one. A function that exhausts it is reported `BOUNDED` with the paths
+proved so far. `--time-limit` (per function) and `--timeout` (whole run) are
+wall-clock safety nets on top.
+
 ## What the output means
 
 Per function:
