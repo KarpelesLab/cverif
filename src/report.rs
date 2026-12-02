@@ -298,6 +298,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         r.score()
     );
     let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
+    let _ = writeln!(o, "  \"aliasing\": {},", json_str(r.aliasing));
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");
     }
@@ -319,6 +320,14 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         );
         if f.cached {
             let _ = write!(o, ",\"cached\":true");
+        }
+        let _ = write!(o, ",\"assumes\":[");
+        for (j, a) in f.assumes.iter().enumerate() {
+            let _ = write!(o, "{}{}", if j > 0 { "," } else { "" }, json_str(a));
+        }
+        let _ = write!(o, "]");
+        if let Some(g) = &f.given {
+            let _ = write!(o, ",\"given\":{}", json_str(g));
         }
         let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
         for (j, m) in f.modulo.iter().enumerate() {

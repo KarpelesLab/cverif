@@ -55,6 +55,10 @@ fn files(case: &str, prefix: &str) -> Vec<PathBuf> {
 
 /// Build the binary of a case (one relocatable object) and verify it against its source.
 fn check(case: &str, modular: bool) -> Report {
+    check_with(case, modular, Default::default())
+}
+
+fn check_with(case: &str, modular: bool, aliasing: cverif::c::exec::Aliasing) -> Report {
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("redteam2");
     std::fs::create_dir_all(&tmp).unwrap();
     let extra: Vec<String> = files(case, "FLAGS")
@@ -102,6 +106,7 @@ fn check(case: &str, modular: bool) -> Report {
                 work_limit: 30_000,
                 jobs: 2,
                 modular,
+                aliasing,
                 ..Default::default()
             };
             verify(&prog, &image, &opts)
@@ -235,14 +240,70 @@ fn type_based_assumptions_stop_at_unions_and_characters() {
     case("tbaa", &["f", "f3", "f5"], &[]);
 }
 
-/// Storage may be reused for another structure type: a load followed by a store through an
-/// unrelated structure is defined when both designate the same memory, and the binary may
-/// not exchange them.  (Found in this pass: structures of unrelated types were assumed
-/// never to overlap, whatever the order of the accesses.)  A store followed by a load is
-/// what the compiler may tell apart, members of character type included.
+/// Storage may be reused for another structure type: by the C standard a load followed by
+/// a store through an unrelated structure is defined when both designate the same memory,
+/// and the binary may not exchange them.  (Found in this pass: structures of unrelated types
+/// were assumed never to overlap, whatever the order of the accesses, and nothing said so.)
+///
+/// GCC and clang do exchange them under `-fstrict-aliasing`: to them accesses through
+/// incompatible types never overlap when one is a store.  The exchanged binary is therefore
+/// what a compiler may produce from this source, and
+///
+/// * held to the standard alone (`--standard-aliasing`) or to nothing
+///   (`-fno-strict-aliasing`) it is a difference;
+/// * by default it is accepted, and the result says that it assumes strict aliasing: it is
+///   never among the results that rest on the standard alone;
+/// * an exchange within one structure type is a difference in every mode.
+///
+/// A store followed by a load is what the standard itself lets the compiler tell apart,
+/// members of character type included.
 #[test]
 fn storage_reused_for_another_structure_type() {
-    case("tb4", &["g1", "g2", "g3", "g4", "g5"], &["h1", "h2"]);
+    use cverif::c::exec::Aliasing;
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    let accepted = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+    for modular in [true, false] {
+        for aliasing in [Aliasing::Compiler, Aliasing::Standard, Aliasing::Off] {
+            let r = check_with("tb4", modular, aliasing);
+            let d = describe(&r);
+            let f = |name: &str| {
+                r.funcs
+                    .iter()
+                    .find(|x| x.name == name)
+                    .unwrap_or_else(|| panic!("{name}\n{d}"))
+            };
+            let ctx = format!("tb4 modular {modular} {aliasing:?}");
+            assert!(!accepted(&f("g1").status), "{ctx}: g1 accepted\n{d}");
+            for name in ["g2", "g3", "g4", "g5"] {
+                let x = f(name);
+                let says = x.assumes.iter().any(|a| a == "strict-aliasing");
+                match aliasing {
+                    Aliasing::Compiler => assert!(
+                        !accepted(&x.status) || says,
+                        "{ctx}: {name} accepted without naming the assumption\n{d}"
+                    ),
+                    _ => assert!(
+                        !accepted(&x.status),
+                        "{ctx}: the wrong binary of {name} is accepted\n{d}"
+                    ),
+                }
+            }
+            if aliasing != Aliasing::Off {
+                for name in ["h1", "h2"] {
+                    let x = f(name);
+                    assert_eq!(x.status, Status::Proved, "{ctx}: the control {name}\n{d}");
+                    assert!(
+                        x.assumes.is_empty(),
+                        "{ctx}: {name} needs no assumption beyond the standard\n{d}"
+                    );
+                }
+            }
+            assert!(r.score() < 100.0, "{ctx}: perfect score\n{d}");
+        }
+    }
 }
 
 /// Comparisons of addresses inside one local, and of a local's address with a parameter.

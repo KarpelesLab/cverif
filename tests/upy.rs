@@ -112,14 +112,23 @@ impl Toolchain {
 
     /// The file built with `-D<define>`, as a binary that differs from its source.
     fn compile_with(&self, file: &str, level: &str, define: &str) -> PathBuf {
+        self.compile_flag(file, level, &format!("-D{define}"))
+    }
+
+    /// The file built with one more compiler option.
+    fn compile_flag(&self, file: &str, level: &str, flag: &str) -> PathBuf {
         let src = corpus(file);
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let obj = tmp(&format!("{stem}-{}{level}-{define}.o", self.name));
+        let obj = tmp(&format!(
+            "{stem}-{}{level}-{}.o",
+            self.name,
+            flag.trim_start_matches("-D")
+        ));
         build(
             Command::new(self.cc)
                 .args(self.flags)
                 .args(["-std=gnu99", "-g", "-c", level])
-                .arg(format!("-D{define}"))
+                .arg(flag)
                 .arg(&src),
             &obj,
         )
@@ -289,6 +298,236 @@ fn guessed_targets_and_null_paths() {
                 "{ctx}\n{}",
                 describe(&r)
             );
+        }
+    }
+}
+
+/// Accesses through lvalues of different types that the compiler reorders, and side
+/// effects the language leaves unordered.  The default holds the source to strict aliasing
+/// the way GCC and clang implement it, and says which proofs needed that; the reorderings
+/// that no rule excuses are differences in every mode.
+#[test]
+fn strict_aliasing_as_compilers_implement_it() {
+    use cverif::c::exec::Aliasing;
+    const FUNCS: [&str; 12] = [
+        "trace_get",
+        "bind",
+        "transfer",
+        "append",
+        "push",
+        "two_words",
+        "swap_in",
+        "word_and_byte",
+        "byte_then_word",
+        "through_union",
+        "signed_unsigned",
+        "indexed_by_call",
+    ];
+    const MUTANTS: [(u32, &str); 7] = [
+        (1, "two_words"),
+        (2, "swap_in"),
+        (3, "word_and_byte"),
+        (4, "byte_then_word"),
+        (5, "through_union"),
+        (6, "signed_unsigned"),
+        (7, "indexed_by_call"),
+    ];
+    let mode = |aliasing| Options { aliasing, ..budget() };
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("aliasing.c {} {level}", tc.name);
+            let obj = tc.compile("aliasing.c", level);
+            let r = check(&obj, &["aliasing.c"], budget());
+            for name in FUNCS {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // Only reordered accesses of different types rest on the compilers' model.
+            for f in &r.funcs {
+                let relies = f.assumes.iter().any(|a| a == "strict-aliasing");
+                assert!(
+                    !relies || ["trace_get", "bind", "transfer"].contains(&f.name.as_str()),
+                    "{ctx}: {} needs strict aliasing\n{}",
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // Without it nothing is proved that should not be, and the unordered side
+            // effects are still no difference: that is the standard's own rule.
+            for aliasing in [Aliasing::Standard, Aliasing::Off] {
+                let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                for name in &FUNCS[3..] {
+                    assert_eq!(
+                        *status(&r, name),
+                        Status::Proved,
+                        "{ctx} {aliasing:?}: {name}\n{}",
+                        describe(&r)
+                    );
+                }
+                assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx} {aliasing:?}");
+            }
+            for (n, name) in MUTANTS {
+                let obj = tc.compile_with("aliasing.c", level, &format!("MUTANT={n}"));
+                for aliasing in [Aliasing::Compiler, Aliasing::Standard, Aliasing::Off] {
+                    let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx} {aliasing:?}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
+                    for f in r.funcs.iter().filter(|f| f.name != name) {
+                        assert!(
+                            !matches!(f.status, Status::Mismatch(_)) || aliasing != Aliasing::Compiler,
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Built without strict aliasing, the binary matches the source as written.
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        let obj = tc.compile_flag("aliasing.c", "-Os", "-fno-strict-aliasing");
+        let r = check(&obj, &["aliasing.c"], mode(Aliasing::Off));
+        for name in FUNCS {
+            assert_eq!(
+                *status(&r, name),
+                Status::Proved,
+                "{} -fno-strict-aliasing: {name}\n{}",
+                tc.name,
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// Functions with internal linkage that the compiler fits to their callers: tests narrowed
+/// to the argument values that are passed, an unused argument or an unused result dropped.
+/// Such a function is verified for what its callers pass, or together with them, and the
+/// report says so; a function anything can call is verified for everything.
+#[test]
+fn internal_functions_fitted_to_their_callers() {
+    // (mutant, the functions one of which must be reported)
+    const MUTANTS: [(u32, &[&str]); 10] = [
+        (9, &["first_of", "nth_word"]),
+        (10, &["note", "note_both"]),
+        (1, &["emit"]),
+        (2, &["emit_w1"]),
+        (3, &["scale"]),
+        (4, &["open_mode"]),
+        (5, &["any_mode"]),
+        (6, &["bumped"]),
+        (7, &["unused_arg", "drop_arg"]),
+        (8, &["always_five", "const_result"]),
+    ];
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            for modular in [true, false] {
+                let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
+                // Two loops over a string, one of them in a callee that is followed.
+                all_proved(&r, &ctx, &["first_of", "nth_word"]);
+                // Never a condition on a function that can be entered from elsewhere.
+                for f in &r.funcs {
+                    let fitted = [
+                        "emit",
+                        "scale",
+                        "scale_twice",
+                        "bump",
+                        "unused_arg",
+                        "always_five",
+                        "note",
+                    ];
+                    assert!(
+                        f.given.is_none() || fitted.contains(&f.name.as_str()),
+                        "{ctx}: {} is verified for some arguments only\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+                for (n, names) in MUTANTS {
+                    let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["specialise.c"], opts());
+                    let hit = (r.funcs.iter())
+                        .any(|f| matches!(f.status, Status::Mismatch(_)) && names.contains(&f.name.as_str()));
+                    assert!(hit, "{ctx}: mutant {n} not detected\n{}", describe(&r));
+                    // Where every callee is followed, its callers differ as well.
+                    for f in r.funcs.iter().filter(|_| modular) {
+                        let related = names.contains(&f.name.as_str());
+                        assert!(
+                            related || !matches!(f.status, Status::Mismatch(_)),
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A function the source defines in an object that is not in the image (MicroPython's
+/// `main.c` left out of a partial link), and one the linker may replace: calls to them are
+/// compared as calls, the missing functions are listed, and a caller that differs after
+/// such a call is reported.
+#[test]
+fn callees_whose_code_is_not_relied_upon() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-O2"] {
+            for modular in [true, false] {
+                let opts = || Options { modular, ..budget() };
+                for (file, srcs) in [
+                    ("absent_lib.c", &["absent_lib.c", "absent_app.c"][..]),
+                    ("weak_callee.c", &["weak_callee.c"][..]),
+                ] {
+                    let ctx = format!("{file} {} {level} modular={modular}", tc.name);
+                    let r = check(&tc.compile(file, level), srcs, opts());
+                    all_proved(&r, &ctx, &[]);
+                    if file == "absent_lib.c" {
+                        for f in ["probe", "startup"] {
+                            assert!(r.absent.iter().any(|a| a == f), "{ctx}: {f} not listed as absent");
+                        }
+                    }
+                    let r = check(&tc.compile_with(file, level, "MUTANT=1"), srcs, opts());
+                    for f in ["exists", "either"] {
+                        assert!(
+                            matches!(status(&r, f), Status::Mismatch(_)),
+                            "{ctx}: mutant not detected in {f}\n{}",
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A program with its own `memcpy` and `memset`, whose callers the compiler built against
+/// the C library's meaning of those names.
+#[test]
+fn own_memcpy_is_the_library_function_to_its_callers() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-Oz", "-O2"] {
+            let level = if tc.cc == GCC && level == "-Oz" { "-O1" } else { level };
+            for modular in [true, false] {
+                let ctx = format!("libmem.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("libmem.c", level), &["libmem.c"], opts());
+                // The definitions themselves are loops.
+                all_proved(&r, &ctx, &["memcpy", "memset"]);
+                for (n, name) in [(1, "checked_copy"), (2, "fill_packet"), (3, "clear")] {
+                    let obj = tc.compile_with("libmem.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["libmem.c"], opts());
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
+                }
+            }
         }
     }
 }

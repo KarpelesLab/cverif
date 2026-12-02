@@ -71,11 +71,15 @@ OPTIONS:
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
+    -fno-strict-aliasing   The code was built with -fno-strict-aliasing: assume nothing
+                           about which types may share memory
+    --standard-aliasing    Hold the source to the C rules on effective types only, not to
+                           what GCC and clang assume under -fstrict-aliasing (the default:
+                           accesses through incompatible types do not overlap if one is a
+                           store; a proof that needs this says so)
     --strict-stack         Report an access below the stack pointer as a mismatch (by default
                            it is a hazard noted next to the verdict: the code is right
                            unless an exception is taken at that instruction)
-    --typed-memory         Assume memory is never reused with another type (what clang's
-                           type-based aliasing relies on for two stores)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -310,7 +314,10 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--no-modular" => a.opts.modular = false,
-            "--typed-memory" => a.opts.typed_memory = true,
+            // The former opt-in name of what is now the default.
+            "--typed-memory" | "-fstrict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Compiler,
+            "-fno-strict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Off,
+            "--standard-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Standard,
             "--strict-stack" => a.opts.limits.strict_stack = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
@@ -661,6 +668,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
             line.push_str(&format!("  (modulo {})", open.join(", ")));
         }
+        if matches!(f.status, Status::Proved | Status::Bounded(_)) {
+            if let Some(g) = &f.given {
+                line.push_str(&format!("  ({g})"));
+            }
+            if !f.assumes.is_empty() {
+                line.push_str(&format!("  (assuming {})", f.assumes.join(", ")));
+            }
+        }
         if !f.hazards.is_empty() {
             let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {
                 (true, true) => "read and store",
@@ -710,6 +725,16 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         println!(
             "                 of the proved, {solid} rest only on proved functions; {} call a function that is not",
             proved - solid
+        );
+    }
+    let aliasing = (r.funcs.iter())
+        .filter(|f| {
+            matches!(f.status, Status::Proved | Status::Bounded(_)) && f.assumes.iter().any(|a| a == "strict-aliasing")
+        })
+        .count();
+    if aliasing > 0 {
+        println!(
+            "                 {aliasing} results assume strict aliasing as compilers implement it (-fno-strict-aliasing, --standard-aliasing: see --help)"
         );
     }
     println!(
@@ -828,6 +853,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         "source read as:  {} (taken from the image's records; -D and -U override)",
         cverif::c::target::Target::for_image(image).describe()
     );
+    println!(
+        "aliasing:        {}",
+        match r.aliasing {
+            "standard" => "ISO C effective types only (--standard-aliasing)",
+            "off" => "no type-based assumption (-fno-strict-aliasing)",
+            _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
+        }
+    );
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -837,6 +870,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             "no difference found"
         }
     );
+    if !r.absent.is_empty() && !verbose {
+        println!(
+            "not in binary:   {} source functions have no code in this image and were not verified (-v lists them)",
+            r.absent.len()
+        );
+    }
     if verbose && !explain_flags {
         for e in &flags.evidence {
             println!("  flag evidence: {e}");

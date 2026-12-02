@@ -42,12 +42,11 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
-    /// Assume that memory is only ever accessed with one type (no storage is reused for
-    /// another type by storing to it): what compilers that do not implement the C rule
-    /// for allocated storage rely on when they reorder two stores of different types.
-    pub typed_memory: bool,
     /// Keep results in this directory and reuse those whose key still fits (see `cache`).
     pub cache: Option<std::path::PathBuf>,
+    /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
+    /// them off).
+    pub aliasing: crate::c::exec::Aliasing,
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -66,7 +65,7 @@ impl Default for Options {
             dump: 0,
             deadline: None,
             modular: true,
-            typed_memory: false,
+            aliasing: Default::default(),
             check_solver: false,
             cache: None,
             mmio: DEFAULT_MMIO.to_vec(),
@@ -132,6 +131,13 @@ pub struct FuncReport {
     pub unconditional: bool,
     /// The result was taken from the cache (see `Options::cache`), not established by this run.
     pub cached: bool,
+    /// Assumptions beyond the letter of the C standard that a proof of this function needed:
+    /// `strict-aliasing` is the compilers' reading of the aliasing rules (see
+    /// `c::exec::Aliasing::Compiler`).
+    pub assumes: Vec<String>,
+    /// The function was only verified for the argument values its callers pass (a function
+    /// with internal linkage whose address is not taken): which ones, in words.
+    pub given: Option<String>,
     /// Accesses below the stack pointer on the paths explored (see `sym::Hazard`).
     pub hazards: Vec<crate::sym::Hazard>,
 }
@@ -139,6 +145,8 @@ pub struct FuncReport {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub funcs: Vec<FuncReport>,
+    /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
+    pub aliasing: &'static str,
     /// Source coverage points: (proved, total).
     pub src: (usize, usize),
     /// Code bytes of the binary: (proved, total).
@@ -294,6 +302,9 @@ struct Job<'a> {
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
+    /// The result of the function under verification is used by none of its callers and is
+    /// not compared.
+    result_unused: bool,
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
     /// Routines written in assembly: the caller-saved registers each provably leaves alone.
@@ -304,11 +315,15 @@ struct Job<'a> {
 #[derive(Clone, Debug)]
 struct CallMap {
     /// For each argument of the source's call, its position among the binary's arguments
-    /// (which are all single words).
+    /// (which are all single words); `GONE` for an argument the entry point does not take
+    /// because it stands for one value of it, zero (`__aeabi_memclr`).
     pos: Vec<usize>,
     /// The entry point returns nothing: the binary cannot use the function's result.
     void: bool,
 }
+
+/// See `CallMap::pos`.
+const GONE: usize = usize::MAX;
 
 impl CallMap {
     /// The entry point `name` when the source calls `plain` with `n` arguments.
@@ -322,6 +337,8 @@ impl CallMap {
             "memmove" if n == 3 && aeabi("__aeabi_memmove") => (vec![0, 1, 2], true),
             // `__aeabi_memset(dest, n, c)`.
             "memset" if n == 3 && aeabi("__aeabi_memset") => (vec![0, 2, 1], true),
+            // `__aeabi_memclr(dest, n)` is `memset(dest, 0, n)`.
+            "memset" if n == 3 && aeabi("__aeabi_memclr") => (vec![0, GONE, 1], true),
             _ => {
                 // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
                 let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
@@ -336,11 +353,19 @@ impl CallMap {
 }
 
 impl Job<'_> {
+    /// Is `f` an internal function whose result none of its callers uses, with a local
+    /// symbol in the binary?
+    fn unused_result(&self, f: u32) -> bool {
+        unused_result(self.env, self.image, f)
+    }
+
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
     fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
+        // An attempt that is not to be retried has no culprit: its failures are the result.
+        // (Without this an attempt with callees the linker may replace, run to its end,
+        // stopped at the first failure and was read as having proved the function.)
         if !self.modular {
-            // The last attempt: its verdict is final.
             return None;
         }
         if let Some(f) = self.stray.get() {
@@ -1176,18 +1201,21 @@ fn doing(ev: &Event) -> String {
 }
 
 /// Where the binary passes each argument of the source's call.
-fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
+fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     match map {
         Some(map) if map.pos.len() == widths.len() => {
-            let mut theirs = vec![32u8; map.pos.iter().max().map_or(0, |m| m + 1)];
+            let n = map.pos.iter().filter(|&&p| p != GONE).max().map_or(0, |m| m + 1);
+            let mut theirs = vec![32u8; n];
             for (&p, &w) in map.pos.iter().zip(&widths) {
-                theirs[p] = w;
+                if p != GONE {
+                    theirs[p] = w;
+                }
             }
             let locs = arg_locs(&theirs);
-            map.pos.iter().map(|&p| locs[p]).collect()
+            map.pos.iter().map(|&p| (p != GONE).then(|| locs[p])).collect()
         }
-        _ => arg_locs(&widths),
+        _ => arg_locs(&widths).into_iter().map(Some).collect(),
     }
 }
 
@@ -1195,6 +1223,18 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     let sp = m.regs[13];
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
+        let Some(loc) = loc else {
+            // The entry point the binary calls stands for a zero here: a fill byte.
+            let byte = ctx.tm.trunc(val, 8);
+            let zero = ctx.tm.konst(8, 0);
+            prove_eq(
+                ctx,
+                byte,
+                zero,
+                &format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name),
+            )?;
+            continue;
+        };
         let (expect, got) = match loc {
             ArgLoc::Reg(n) => (ctx.tm.resize(val, 32, signed), m.regs[n as usize]),
             ArgLoc::RegPair(n) => (val, ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize])),
@@ -1290,7 +1330,7 @@ fn match_memory(
 fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
     after_escaped(ctx, esc, m, ev);
     let sp = m.regs[13];
-    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
+    for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()).into_iter().flatten() {
         let (off, n) = match loc {
             ArgLoc::Stack(off) => (off, 1),
             ArgLoc::Stack64(off) => (off, 2),
@@ -2005,6 +2045,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     None => (None, None),
                     // The entry point the binary called returns nothing in r0.
                     Some(_) if void => (None, None),
+                    // An internal function whose result no caller uses: the binary's need
+                    // not compute it (see `c::callers`).
+                    Some(_) if (job.opaque_names.get(name.as_str())).is_some_and(|&f| job.unused_result(f)) => {
+                        (None, None)
+                    }
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {
                             (Some(ctx.tm.extract(sym, 0, 32)), Some(ctx.tm.extract(sym, 32, 32)))
@@ -2154,7 +2199,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                     // The AAPCS does not require the callee to hand the result address back in r0
                     // (GCC does, clang does not), so r0 is not compared here.
-                } else if let Some(v) = ret {
+                } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
@@ -2261,6 +2306,18 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    verify_following(prog, image, env, fid, opts, &[])
+}
+
+/// The same with the callees in `follow` never compared as calls.
+fn verify_following(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    follow: &[u32],
+) -> FuncOutcome {
     // Callees followed on both sides when comparing their calls does not do: all but those
     // the linker may replace, and those the model cannot execute (inline assembly, an
     // unmodelled construct) where the binary has them under their own symbol: their calls
@@ -2274,10 +2331,25 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
     if !opts.modular || env.callable.is_empty() {
+        // Every callee is followed, but a call to one of the program's own `memcpy`,
+        // `memmove` or `memset` is first taken for the library call the compiler may have
+        // made of it (see `CEnv::is_library`).
+        let lib: Vec<bool> = (env.library.iter().enumerate())
+            .map(|(i, &l)| l && !follow.contains(&(i as u32)))
+            .collect();
+        if lib.iter().any(|&l| l) {
+            let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(lib), true));
+            if culprit.is_none() {
+                return o;
+            }
+        }
         return verify_attempt(prog, image, env, fid, opts, (none, false)).0;
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
+    for &f in follow {
+        opaque[f as usize] = false;
+    }
     let mut spent = (0u64, 0u64, 0u64);
     let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
         o.report.millis = start.elapsed().as_millis();
@@ -2387,6 +2459,13 @@ const FORTIFIED_PRINTF: [(&str, usize); 4] = [("sprintf", 1), ("vsprintf", 1), (
 /// Callees followed one after the other before every callee is followed.
 const MODULAR_RETRIES: usize = 6;
 
+fn unused_result(env: &CEnv, image: &Image, f: u32) -> bool {
+    env.callers.result_unused.get(f as usize).copied().unwrap_or(false)
+        && env.func_addr[f as usize]
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| !s.global)
+}
+
 /// One attempt with the given set of opaque callees.  Also returns the callee to follow
 /// instead when the attempt failed in a way that treating it as an event could explain.
 fn verify_attempt(
@@ -2418,6 +2497,8 @@ fn verify_attempt(
             modulo: Vec::new(),
             unconditional: false,
             cached: false,
+            assumes: Vec::new(),
+            given: None,
             hazards: Vec::new(),
         },
         cov: BTreeSet::new(),
@@ -2571,6 +2652,48 @@ fn verify_attempt(
         }
         args.push(v);
     }
+    // A function that can only be entered from the calls in its translation unit is
+    // verified for the argument values those calls pass: the compiler specialises it for
+    // them (see `c::callers` for why that is the whole truth).
+    if !sym.global
+        && let Some(given) = env.callers.given.get(fid as usize)
+    {
+        let mut said = Vec::new();
+        for (i, set) in given.iter().enumerate() {
+            let (Some(set), Some(&v)) = (set, args.get(i)) else {
+                continue;
+            };
+            let w = ctx.tm.width(v);
+            let mut any = ctx.tm.fals();
+            for &c in set {
+                let k = ctx.tm.konst(w, c);
+                let eq = ctx.tm.eq(v, k);
+                any = ctx.tm.or(any, eq);
+            }
+            pre.push(any);
+            let vals: Vec<String> = set.iter().map(|c| c.to_string()).collect();
+            let name = f
+                .locals
+                .get(i)
+                .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string());
+            said.push(match (set.first(), set.last()) {
+                (Some(&a), Some(&b)) if set.len() > 2 && b - a + 1 == set.len() as u64 => format!("{name} in {a}..{b}"),
+                _ if set.len() == 1 => format!("{name} = {}", vals[0]),
+                _ => format!("{name} in {{{}}}", vals.join(", ")),
+            });
+        }
+        if !said.is_empty() {
+            out.report.given = Some(format!("for {}: all callers", said.join(", ")));
+        }
+    }
+    let result_unused = unused_result(env, image, fid);
+    if result_unused {
+        let said = "result not compared: no caller uses it".to_string();
+        out.report.given = Some(match out.report.given.take() {
+            Some(g) => format!("{g}; {said}"),
+            None => said,
+        });
+    }
     if f.variadic_def {
         // The variable arguments: whatever the caller left in the remaining argument
         // registers and in the first stack words after the named arguments.
@@ -2610,6 +2733,7 @@ fn verify_attempt(
         targets: Default::default(),
         used: Default::default(),
         call_map: Default::default(),
+        result_unused,
         rt: Default::default(),
         asm_keeps: Default::default(),
     };
@@ -2880,6 +3004,9 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    if ctx.model_used {
+        out.report.assumes.push("strict-aliasing".into());
+    }
     out.report.hazards = ctx.hazards.iter().copied().collect();
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
@@ -3151,19 +3278,49 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     resolve_ambiguous(prog, image, &mut env, opts);
     crate::timing::mark("resolve ambiguous");
     let events = callable(prog, image, &env);
+    env.library = (events.iter().enumerate())
+        .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
+        .collect();
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
             .collect();
     }
+    // A function the source defines and this image only refers to (an object of the program
+    // that is not part of it): the code the call reaches is not here, and the call is
+    // compared as a call, like one to a function that is only declared.
+    let elsewhere: Vec<bool> = (prog.funcs.iter().enumerate())
+        .map(|(i, f)| {
+            f.body.is_some()
+                && !f.is_static
+                && env.func_addr[i].is_none()
+                && image.meta.undefined.iter().any(|u| **u == *f.name)
+        })
+        .collect();
+    if elsewhere.contains(&true) {
+        env.replaceable.resize(prog.funcs.len(), false);
+        for (r, e) in env.replaceable.iter_mut().zip(&elsewhere) {
+            *r |= *e;
+        }
+    }
     if opts.modular {
-        env.callable = events;
         env.borrowed = crate::c::borrow::borrowed_params_except(prog, &env.replaceable);
     }
     crate::timing::mark("callable");
-    env.typed_memory = opts.typed_memory;
+    if opts.modular {
+        env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
+    }
+    env.aliasing = opts.aliasing;
+    env.callers = crate::c::callers::callers(prog);
     let env = env;
-    let mut report = Report::default();
+    let mut report = Report {
+        aliasing: match opts.aliasing {
+            crate::c::exec::Aliasing::Compiler => "compiler",
+            crate::c::exec::Aliasing::Standard => "standard",
+            crate::c::exec::Aliasing::Off => "off",
+        },
+        ..Default::default()
+    };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
     let todo: Vec<u32> = prog
@@ -3229,7 +3386,9 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
         o
     };
-    for o in run_jobs(&todo, opts.jobs, one) {
+    let mut outs = run_jobs(&todo, opts.jobs, one);
+    private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
@@ -3391,6 +3550,106 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     report
+}
+
+/// Functions with internal linkage that differ from their source when compared on their own.
+///
+/// How a function is called that only the calls of its translation unit can enter is the
+/// compiler's business: clang drops an argument the function does not use, or the result
+/// when every caller ignores it, and keeps the symbol's name.  Compared under the source's
+/// signature such a function differs, yet nothing is wrong.  What is meaningful is the
+/// function together with its callers, so each caller is verified again with the function
+/// followed on both sides:
+///
+/// * every caller is proved: the function does what its source says wherever it is
+///   called, and is reported proved as called;
+/// * a caller differs: the difference stands;
+/// * otherwise the function is inconclusive, since a difference in the convention and a
+///   wrong function cannot be told apart.
+fn private_conventions(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    todo: &[u32],
+    outs: &mut [FuncOutcome],
+) {
+    let info = &env.callers;
+    let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
+    for i in 0..todo.len() {
+        let fid = todo[i];
+        let Status::Mismatch(why) = &outs[i].report.status else {
+            continue;
+        };
+        let why = why.clone();
+        let local = env.func_addr[fid as usize]
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| !s.global);
+        if !local || !info.private.get(fid as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        // The callers that exist in the binary; a caller that does not (it was inlined) is
+        // part of its own callers.
+        let (mut callers, mut seen, mut stack) = (Vec::new(), HashSet::new(), info.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
+            }
+            if verified(c) {
+                callers.push(c);
+            } else {
+                stack.extend(info.callers[c as usize].iter().copied());
+            }
+        }
+        if callers.is_empty() {
+            continue;
+        }
+        callers.sort_unstable();
+        let again = run_jobs(&callers, opts.jobs, |c| {
+            verify_following(prog, image, env, c, opts, &[fid])
+        });
+        if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
+            continue;
+        }
+        let names: Vec<String> = callers
+            .iter()
+            .map(|&c| prog.funcs[c as usize].name.to_string())
+            .collect();
+        if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+            let mut modulo: Vec<(String, String)> = Vec::new();
+            let mut paths = 0;
+            for (o, &c) in again.into_iter().zip(&callers) {
+                paths += o.report.paths;
+                for m in &o.report.modulo {
+                    if !modulo.contains(m) {
+                        modulo.push(m.clone());
+                    }
+                }
+                match todo.iter().position(|&t| t == c) {
+                    Some(k) => outs[k] = o,
+                    None => {
+                        outs[i].cov.extend(o.cov);
+                        outs[i].bytes.extend(o.bytes);
+                    }
+                }
+            }
+            let r = &mut outs[i].report;
+            r.status = Status::Proved;
+            r.paths = paths;
+            r.modulo = modulo;
+            r.detail = None;
+            r.given = Some(format!(
+                "as called from {}: the compiler changed how this internal function is called",
+                names.join(", ")
+            ));
+        } else {
+            let r = &mut outs[i].report;
+            r.status = Status::Inconclusive(format!(
+                "an internal function the compiler may call in its own way: on its own it differs ({why}), and followed from its callers ({}) not all of them are proved",
+                names.join(", ")
+            ));
+        }
+    }
 }
 
 /// Does a value of this type contain a floating-point number?

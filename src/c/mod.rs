@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod borrow;
+pub mod callers;
 pub mod exec;
 pub mod lex;
 pub mod lower;

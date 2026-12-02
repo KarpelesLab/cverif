@@ -236,7 +236,7 @@ fn a_changed_option_invalidates_everything() {
             ..opts.clone()
         },
         Options {
-            typed_memory: true,
+            aliasing: cverif::c::exec::Aliasing::Standard,
             ..opts.clone()
         },
         Options {
