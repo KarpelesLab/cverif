@@ -15,7 +15,7 @@ struct shape {
 
 static int measure_box(const void *self, int scale) {
     const int *d = self;
-    return d[0] * scale;
+    return d[0] + 2 * scale;
 }
 
 static int measure_disc(const void *self, int scale) {

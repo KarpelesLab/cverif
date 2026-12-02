@@ -108,12 +108,15 @@ fn image_for(code: &[u8]) -> Image {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 enum End {
     Return,
     /// Control left the code segment (a call or jump to somewhere else).
     Left,
     Trap,
+    /// Stopped before a system instruction (BKPT, SVC, CPS, WFI, MRS, ...), which both
+    /// engines report by name.
+    Event(String),
 }
 
 #[derive(Debug)]
@@ -147,6 +150,7 @@ fn run_reference(image: &Image, st: &State) -> Result<(Outcome, HashMap<u32, u8>
         match cpu.step(&mut mem) {
             Ok(()) => {}
             Err(armsim::Stop::Udf) => break End::Trap,
+            Err(armsim::Stop::Event(name)) => break End::Event(name),
             Err(e) => return Err(format!("{e:?}")),
         }
     };
@@ -244,6 +248,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         Ok(Exit::Return) => End::Return,
         Ok(Exit::Call { .. }) => End::Left,
         Ok(Exit::Trap) => End::Trap,
+        Ok(Exit::Asm { name, .. }) => End::Event(name),
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");

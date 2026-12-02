@@ -593,8 +593,9 @@ and at every call to an external function — cverif proves that:
 - external calls happen in the same order with the same arguments;
 - callee-saved registers and the stack pointer are restored;
 - the machine code stores nothing outside what the source writes: not into
-  its caller's frame, not into other objects, and it keeps nothing below the
-  stack pointer across a call.
+  its caller's frame, not into other objects, and it neither reads nor writes
+  the stack below its stack pointer (the procedure call standard gives a
+  function nothing there, and an interrupt may overwrite it at any time).
 
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
@@ -635,6 +636,107 @@ arithmetic before it is reported. Which NaN (sign, payload) an operation
 returns is left open, as in C; whether a value is a NaN is exact. Converting an
 out-of-range value to an integer is undefined behaviour.
 
+### Variable-length arrays and `alloca`
+
+`T a[n]`, `alloca(n)`, `__builtin_alloca(n)` and
+`__builtin_alloca_with_align(n, a)` create a stack object whose size is a
+term. In the source it is a fresh private object: uninitialised, unknown to
+every pointer that existed before it, private until its address is handed
+out. A variable-length array lives until its scope is left (by falling out,
+`break`, `goto`, or by reaching the declaration again); an `alloca` block
+lives until the function returns. `sizeof` of a variable-length array is the
+value computed at its declaration. A parameter declared `int a[n]`,
+`int a[static n]` or `int a[*]` is a pointer, as in C. Indexing inside the
+array, a bound of at least one element and a size that fits the stack are
+assumptions of defined behaviour, like any other.
+
+In the binary the stack pointer moves by a computed amount and the function
+continues through a frame pointer. Nothing is assumed about that frame:
+
+- every store and every load relative to the frame is proved to lie at or
+  above the *current* stack pointer and below the caller's frame;
+- at a call, the stack pointer is proved to be inside the megabyte below its
+  value at entry, and what the binary keeps on the stack survives the call only
+  where its address is proved to be at or above the stack pointer;
+- the first time the binary passes the address of such an object, its block
+  is proved to lie inside the function's own frame and not to overlap another
+  local the callee can reach; from then on the source's object and that block
+  are the same memory, and at every call the two sides must hold the same
+  contents wherever either stored something (bytes the source never wrote are
+  indeterminate and not compared). After the call the whole block is unknown,
+  the same unknown on both sides;
+- at return, the stack pointer and the callee-saved registers must be those of
+  entry, whatever the size was.
+
+When the path fixes the size (a bound the compiler folded, an inlined helper
+called with a constant) the object is an ordinary local.
+
+Limits: an array or block is assumed to be at most 64 KiB (a program that
+allocates more than its stack holds has no defined behaviour; the bound is
+what keeps a frame inside the megabyte the model gives a function), and the
+stack is assumed not to lie in the lowest or highest megabytes of the address
+space. Only the outermost bound of a local array may be variable: arrays of
+variable-length arrays, pointers to and typedefs of variable-length array
+types, and `sizeof` of such a type name make the function `UNSUPPORTED` with
+the construct named. A loop that creates such objects is explored to a bound
+(eight per path) and reported `BOUNDED`; proofs by induction are not attempted
+while one is live. Code that fills an array in a loop whose trip count is the
+array's length is `BOUNDED` for the same reason as any such loop.
+
+GCC generating Thumb-1 code (Cortex-M0/M0+) at `-Os`/`-O2` has been seen to
+restore the stack pointer *before* its last access to a variable-length array
+(`mov sp, r7` followed by a load from the array). Such code is reported as a
+`MISMATCH` ("binary reads ... below its stack pointer"): an interrupt arriving
+between the two instructions overwrites the array.
+
+### Inline assembly
+
+A function written in assembly — `__attribute__((naked))`, or a body that is
+nothing but assembly statements the front end has no meaning for — has no C
+semantics to compare with: it is `UNSUPPORTED` ("assembly: ..."), its code
+counts as unverified, and its callers treat it like any external function. A
+compiler that sees such a routine in the same translation unit may rely on the
+registers its clobber lists leave out; cverif grants a caller exactly the
+caller-saved registers the routine's code leaves unchanged on its single path
+from entry to return, and none if the routine branches or calls out.
+
+Instructions that only act on the system are *events*, ordered with calls and
+volatile accesses, that the binary must execute in the same order:
+
+| statement | event |
+|---|---|
+| `cpsid i`, `cpsie i`, `cpsid f`, `cpsie f`, `cpsid if`, `cpsie if` | by name |
+| `wfi`, `wfe`, `sev`, `yield` | by name |
+| `dsb`, `dmb`, `isb` (full system) | by name |
+| `bkpt #n`, `svc #n` | name and number |
+| `mrs rX, PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| CONTROL \| IPSR \| MSP \| PSP` | name; the value read is unknown, the same on both sides |
+| `msr PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK, rX` | name; the value written must be equal |
+
+`nop` is no event (and nothing is said about timing). Operands are taken from
+the statement: an `"r"` input for MSR, an `"=r"` output for MRS; a `"memory"`
+clobber makes the event a point where all memory must agree, as at a call —
+without it the compiler may move stores across the statement and so may the
+binary. Several instructions in one statement are several events. Any other
+instruction, an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
+under the running function), or operands in another shape make the containing
+function `UNSUPPORTED` with the text of the statement.
+
+**Functions that return twice.** A call to `setjmp`, `_setjmp`, `sigsetjmp`,
+`vfork`, MicroPython's `nlr_push`, or any function declared
+`__attribute__((returns_twice))` is proved as an ordinary call, which covers
+its first return. The second return resumes the same code with the same
+callee-saved registers and stack pointer (the contract of the routine), with
+memory that the proofs of the intervening code show to be equal on both sides,
+and with non-volatile locals that C leaves indeterminate if they were modified
+in between. What is *not* the same is the binary's stack frame, which the jump
+back does not restore. The proof therefore carries over to the second return
+only if no path of the function stores, after the call, to a frame slot that
+the code following a possibly non-zero return reads before writing it; cverif
+checks that over all paths and reports the function `INCONCLUSIVE` otherwise
+(typically a `volatile` local updated before the jump and read after it). Such
+a call in an inlined callee or inside a loop proved by induction is
+`UNSUPPORTED`.
+
 ## Current limits
 
 cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
@@ -656,7 +758,11 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - A `static` function that the compiler specialised for the arguments its
   callers pass, without renaming it, is verified for all arguments and may be
   reported as a `MISMATCH` (seen with clang).
-- Variadic function definitions, inline assembly and volatile bit-fields.
+- Variadic function definitions and volatile bit-fields.
+- Inline assembly other than the system instructions listed above; functions
+  written in assembly are not verified, only called.
+- Variable-length arrays with more than one variable bound, and pointers to
+  variable-length array types (see above).
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a
@@ -698,6 +804,10 @@ proved, and require deliberately altered builds to be rejected. They cover:
   clang for `-mcpu=cortex-m3 -frwpi` and
   `-mcpu=cortex-m35p+nodsp -msoft-float -frwpi`, and GCC for
   `cortex-m35p+nodsp`, each at `-Oz -Os -O0 -O1 -O2 -O3`.
+
+`tests/vla_asm.rs` covers variable-length arrays, `alloca` and inline
+assembly with GCC and clang for Cortex-M0+ and M3 at `-O0 -Os -O2`, with
+mutants of both and with hand-written frames that misplace the stack pointer.
 
 `tests/discover.rs` strips the symbols from linked images and measures what
 `--discover` finds against the ELF file (function starts and `$t`/`$d` bytes),

@@ -1,0 +1,494 @@
+//! Objects of run-time size on the stack (variable-length arrays, `alloca`) and inline
+//! assembly (system instructions as events, functions written in assembly, routines that
+//! return twice): the corpora `vla.c`, `vla_frame.c` / `vla_frame.S` and `asm.c`, built with
+//! the gcc and clang firmware command lines at several optimisation levels, and their mutants.
+//!
+//! The tests skip themselves when a compiler is not installed or cannot build for the target.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const LEVELS: &[&str] = &["-O0", "-Os", "-O2"];
+
+#[derive(Clone, Copy)]
+struct Toolchain {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC_M0P: Toolchain = Toolchain {
+    name: "gcc-m0plus",
+    cc: "arm-none-eabi-gcc",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+const GCC_M3: Toolchain = Toolchain {
+    name: "gcc-m3",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mcpu=cortex-m3", "-mthumb"],
+};
+const CLANG_M0P: Toolchain = Toolchain {
+    name: "clang-m0plus-ropi",
+    cc: "clang",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mlittle-endian",
+        "-mno-unaligned-access",
+        "--target=armv6m-none-eabi",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+const CLANG_M3: Toolchain = Toolchain {
+    name: "clang-m3-rwpi",
+    cc: "clang",
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+};
+const TOOLCHAINS: &[Toolchain] = &[GCC_M0P, GCC_M3, CLANG_M0P, CLANG_M3];
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+impl Toolchain {
+    /// Compile to an object.  The object is written under a name of its own and renamed, so
+    /// that a test running at the same time never reads a file that is being written.
+    fn try_compile(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
+        static SERIAL: AtomicU32 = AtomicU32::new(0);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vla_asm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let tag: String = extra
+            .iter()
+            .flat_map(|e| e.chars())
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let obj = dir.join(format!("{stem}-{}{level}{tag}.o", self.name));
+        let part = dir.join(format!(
+            "{stem}-{}{level}{tag}.{}.{}.part",
+            self.name,
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let out = Command::new(self.cc)
+            .args(self.flags)
+            .args(["-ffreestanding", "-c", level])
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&part)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&part);
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        std::fs::rename(&part, &obj).map_err(|e| e.to_string())?;
+        Ok(obj)
+    }
+
+    fn compile(&self, src: &Path, level: &str, extra: &[&str]) -> PathBuf {
+        self.try_compile(src, level, extra)
+            .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
+    }
+
+    /// Is the compiler installed and able to build `file` for this target?  (An old compiler
+    /// may lack an instruction or an attribute the corpus uses: then there is nothing to test.)
+    fn builds(&self, file: &str) -> bool {
+        match self.try_compile(&corpus(file), "-Os", &["-DCVERIF_PROBE"]) {
+            Ok(_) => true,
+            Err(e) => {
+                let first = e.lines().next().unwrap_or("not installed").to_string();
+                eprintln!("skipping {file} with {}: {first}", self.name);
+                false
+            }
+        }
+    }
+
+    fn is_gcc(&self) -> bool {
+        self.cc.ends_with("gcc")
+    }
+}
+
+fn check(obj: &Path, src: &Path) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let src = src.to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let opts = Options {
+                jobs: 2,
+                work_limit: 30_000,
+                time_limit: Duration::from_secs(900),
+                ..Default::default()
+            };
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn describe(r: &Report) -> String {
+    let mut s = String::new();
+    for f in &r.funcs {
+        if f.status != Status::Proved {
+            s.push_str(&format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()));
+        }
+    }
+    s
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} was not verified"))
+        .status
+}
+
+/// An access below the stack pointer.  Some gcc versions, generating Thumb-1 code, restore
+/// the stack pointer before the last access to a variable-length array (an interrupt arriving
+/// in between overwrites the array); the checker is right to refuse such code, and which
+/// functions are affected depends on the compiler.
+fn below_sp(s: &Status) -> bool {
+    matches!(s, Status::Mismatch(_)) && s.detail().contains("below its stack pointer")
+}
+
+fn accepted(s: &Status) -> bool {
+    matches!(s, Status::Proved | Status::Bounded(_))
+}
+
+// ----- variable-length arrays and alloca ------------------------------------------------------
+
+/// Functions with a loop whose trip count is an input.
+const VLA_BOUNDED: &[&str] = &["vl_loop", "vp_sum"];
+
+fn vla_baseline(tc: &Toolchain, level: &str) -> Report {
+    let src = corpus("vla.c");
+    let r = check(&tc.compile(&src, level, &[]), &src);
+    let ctx = format!("vla.c {} {level}", tc.name);
+    assert!(r.funcs.len() >= 20, "{ctx}: only {} functions verified", r.funcs.len());
+    for f in &r.funcs {
+        let ok = match &f.status {
+            Status::Proved => true,
+            Status::Bounded(_) => VLA_BOUNDED.contains(&f.name.as_str()),
+            s => tc.is_gcc() && below_sp(s),
+        };
+        assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
+    }
+    r
+}
+
+#[test]
+fn vla_and_alloca_are_proved() {
+    for tc in TOOLCHAINS {
+        if !tc.builds("vla.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let r = vla_baseline(tc, level);
+            let proved = r.funcs.iter().filter(|f| f.status == Status::Proved).count();
+            // The shapes an interpreter is made of must be among the proofs wherever the
+            // compiler keeps the stack pointer below the array while it uses it.
+            if !r.funcs.iter().any(|f| below_sp(&f.status)) {
+                for name in ["vl_args", "vl_buf", "vl_str", "vl_const", "vl_alloca_fixed"] {
+                    assert_eq!(*status(&r, name), Status::Proved, "{name} {} {level}", tc.name);
+                }
+            }
+            assert!(
+                proved >= 14,
+                "vla.c {} {level}: only {proved} proved\n{}",
+                tc.name,
+                describe(&r)
+            );
+            eprintln!(
+                "vla.c {} {level}: {proved} proved, {} bounded, {} refused (access below sp)",
+                tc.name,
+                r.funcs
+                    .iter()
+                    .filter(|f| matches!(f.status, Status::Bounded(_)))
+                    .count(),
+                r.funcs.iter().filter(|f| below_sp(&f.status)).count()
+            );
+        }
+    }
+}
+
+const VLA_MUTANTS: &[(u32, &str)] = &[
+    (1, "vl_args"),          // wrong count passed with the array
+    (2, "vl_str"),           // terminator one past the end
+    (3, "vl_str"),           // wrong terminator
+    (4, "vl_const"),         // wrong (constant) size
+    (5, "vl_sizeof"),        // sizeof off by one element
+    (6, "vl_two_elems"),     // last element stored one slot low
+    (7, "vl_short"),         // array too short for the store and for the callee
+    (8, "vl_read_back"),     // wrong element read back
+    (9, "vl_two"),           // the two arrays swapped
+    (10, "vl_alloca_fixed"), // wrong value in a block of constant size
+];
+
+#[test]
+fn vla_mutants_are_rejected() {
+    let src = corpus("vla.c");
+    for tc in TOOLCHAINS {
+        if !tc.builds("vla.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let base = vla_baseline(tc, level);
+            for &(n, func) in VLA_MUTANTS {
+                if !accepted(status(&base, func)) {
+                    // Already refused for the compiler's own doing: the mutant shows nothing.
+                    continue;
+                }
+                let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let ctx = format!("vla.c mutant {n} ({func}) with {} at {level}", tc.name);
+                assert!(
+                    matches!(status(&r, func), Status::Mismatch(_)),
+                    "{ctx} was not detected\n{}",
+                    describe(&r)
+                );
+                for f in &r.funcs {
+                    if f.name != func {
+                        assert_eq!(
+                            accepted(&f.status),
+                            accepted(status(&base, &f.name)),
+                            "{ctx}: {} should be unaffected\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hand-written code with a frame of computed size, and the mistakes that only assembly can
+/// make: an array below the stack pointer, a stack pointer that is not restored.
+#[test]
+fn frame_mistakes_are_rejected() {
+    let (c, s) = (corpus("vla_frame.c"), corpus("vla_frame.S"));
+    let tc = GCC_M0P;
+    if tc.try_compile(&s, "-Os", &["-DMUTANT=0"]).is_err() {
+        eprintln!("skipping: {} cannot assemble for this profile", tc.cc);
+        return;
+    }
+    let r = check(&tc.compile(&s, "-Os", &["-DMUTANT=0"]), &c);
+    assert_eq!(*status(&r, "vf_fill"), Status::Proved, "{}", describe(&r));
+    let expect = [
+        (1, "below its stack pointer"),
+        (2, ""),
+        (3, "stack pointer at return"),
+        (4, "below its stack pointer"),
+        (5, ""),
+        (6, "below its stack pointer"),
+    ];
+    for (n, why) in expect {
+        let r = check(&tc.compile(&s, "-Os", &[&format!("-DMUTANT={n}")]), &c);
+        let st = status(&r, "vf_fill");
+        assert!(
+            matches!(st, Status::Mismatch(_)),
+            "frame mutant {n} was not detected: {st:?}"
+        );
+        assert!(st.detail().contains(why), "frame mutant {n}: {}", st.detail());
+    }
+}
+
+/// Shapes outside the model are refused with the reason, not guessed at.
+#[test]
+fn unmodelled_vla_shapes_are_refused() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vla_asm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        (
+            "int f(int n, int m) { int a[n][m]; a[0][0] = 1; return a[0][0]; }",
+            "variable",
+        ),
+        ("int f(int n) { int a[3][n]; a[0][0] = 1; return a[0][0]; }", "variable"),
+        (
+            "int f(int n) { typedef int row[n]; row a; a[0] = 1; return a[0]; }",
+            "variable array bound",
+        ),
+        ("int f(int n) { int (*p)[n] = 0; return p != 0; }", "pointer to"),
+        ("int f(int n) { return sizeof(int[n]); }", "variable array bound"),
+        ("int g(int *); int f(int n) { int a[n] = {0}; return g(a); }", ""),
+    ];
+    for (i, (text, why)) in cases.iter().enumerate() {
+        let path = dir.join(format!("refused{i}.c"));
+        std::fs::write(&path, text).unwrap();
+        match cverif::c::parse_files(&[path], &Default::default()) {
+            Err(e) => assert!(format!("{e:?}").contains(why), "case {i}: {e:?}"),
+            Ok(prog) => {
+                let f = prog.funcs.iter().find(|f| &*f.name == "f").expect("f");
+                let reason = f
+                    .unsupported
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("case {i} was accepted"));
+                assert!(reason.contains(why), "case {i}: {reason}");
+            }
+        }
+    }
+}
+
+// ----- inline assembly --------------------------------------------------------------------------
+
+fn asm_baseline(tc: &Toolchain, level: &str) -> Report {
+    let src = corpus("asm.c");
+    let r = check(&tc.compile(&src, level, &[]), &src);
+    let ctx = format!("asm.c {} {level}", tc.name);
+    assert!(r.funcs.len() >= 24, "{ctx}: only {} functions verified", r.funcs.len());
+    for f in &r.funcs {
+        let detail = f.status.detail();
+        let ok = match (f.name.as_str(), &f.status) {
+            // Written in assembly: nothing to compare with, and said so.
+            ("as_raw" | "as_naked", Status::Unsupported(_)) => detail.contains("assembly"),
+            ("as_raw" | "as_naked", _) => false,
+            // A frame slot changes between the two returns of the routine: not followed.
+            ("as_try_volatile", Status::Inconclusive(_)) => detail.contains("return"),
+            ("as_try_volatile", _) => false,
+            // Whether the frame is the same at both returns is the compiler's choice.
+            (n, Status::Inconclusive(_)) if n.starts_with("as_try") => detail.contains("return"),
+            (_, s) => *s == Status::Proved,
+        };
+        assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
+    }
+    r
+}
+
+#[test]
+fn inline_assembly_is_proved() {
+    for tc in TOOLCHAINS {
+        if !tc.builds("asm.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let r = asm_baseline(tc, level);
+            let proved = r.funcs.iter().filter(|f| f.status == Status::Proved).count();
+            assert!(
+                proved >= 18,
+                "asm.c {} {level}: only {proved} proved\n{}",
+                tc.name,
+                describe(&r)
+            );
+            // Code written in assembly is not vouched for.
+            assert!(
+                r.bin_coverage() < 1.0,
+                "asm.c {} {level}: assembly counted as verified",
+                tc.name
+            );
+            eprintln!(
+                "asm.c {} {level}: {proved} proved, {} inconclusive, {} unsupported",
+                tc.name,
+                r.funcs
+                    .iter()
+                    .filter(|f| matches!(f.status, Status::Inconclusive(_)))
+                    .count(),
+                r.funcs
+                    .iter()
+                    .filter(|f| matches!(f.status, Status::Unsupported(_)))
+                    .count()
+            );
+        }
+    }
+}
+
+const ASM_MUTANTS: &[(u32, &str)] = &[
+    (1, "as_critical"),     // store moved out of the critical section
+    (2, "as_critical"),     // enable and disable swapped
+    (3, "as_save_restore"), // wrong value restored
+    (4, "as_bkpt"),         // wrong breakpoint number
+    (5, "as_svc"),          // wrong service number
+    (6, "as_around_call"),  // interrupts enabled before the call instead of after
+    (7, "as_wfi"),          // one more event
+    (8, "as_disable"),      // one event fewer
+    (9, "as_wfe_sev"),      // events reordered
+    (10, "as_barriers"),    // another barrier
+    (11, "as_inc_atomic"),  // increment without masking
+    (12, "as_cond"),        // faults masked instead of interrupts
+    (13, "as_set_primask"), // wrong mask on the value written
+    (14, "as_try"),         // handler not popped
+    (15, "as_try_keep"),    // wrong value on the second return
+];
+
+#[test]
+fn inline_assembly_mutants_are_rejected() {
+    let src = corpus("asm.c");
+    for tc in TOOLCHAINS {
+        if !tc.builds("asm.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let base = asm_baseline(tc, level);
+            for &(n, func) in ASM_MUTANTS {
+                if *status(&base, func) != Status::Proved {
+                    continue;
+                }
+                let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let ctx = format!("asm.c mutant {n} ({func}) with {} at {level}", tc.name);
+                assert!(
+                    matches!(status(&r, func), Status::Mismatch(_)),
+                    "{ctx} was not detected\n{}",
+                    describe(&r)
+                );
+                for f in &r.funcs {
+                    if f.name != func {
+                        assert_eq!(f.status.label(), status(&base, &f.name).label(), "{ctx}: {}", f.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Assembly the front end has no meaning for makes the function unsupported, with the text.
+#[test]
+fn unmodelled_assembly_is_refused() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vla_asm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        (
+            "int f(int x) { __asm volatile(\"adds r0, #1\"); return x; }",
+            "adds r0, #1",
+        ),
+        (
+            "int f(int x) { __asm volatile(\"msr msp, %0\" : : \"r\"(x)); return x; }",
+            "msr msp",
+        ),
+        (
+            "int f(int x) { int y; __asm volatile(\"mrs %0, apsr\" : \"=r\"(y)); return y; }",
+            "apsr",
+        ),
+        (
+            "__attribute__((naked)) int f(int x) { __asm volatile(\"bx lr\"); }",
+            "assembly",
+        ),
+    ];
+    for (i, (text, why)) in cases.iter().enumerate() {
+        let path = dir.join(format!("asm_refused{i}.c"));
+        std::fs::write(&path, text).unwrap();
+        let prog = cverif::c::parse_files(&[path], &Default::default()).expect("parse");
+        let f = prog.funcs.iter().find(|f| &*f.name == "f").expect("f");
+        let reason = f
+            .unsupported
+            .as_deref()
+            .unwrap_or_else(|| panic!("case {i} was accepted"));
+        assert!(reason.contains(why), "case {i}: {reason}");
+    }
+}

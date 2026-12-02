@@ -199,12 +199,12 @@ fn unsupported_constructs_are_local() {
     let r = check(&obj, std::slice::from_ref(&src), Default::default());
     let expect: &[(&str, Option<&str>)] = &[
         ("before_unsupported", None),
-        ("vla_sum", Some("variable-length arrays are not modelled")),
+        ("vla_sum", Some("more than one variable bound is not modelled")),
         ("asm_nop", Some("inline assembly is not modelled")),
         ("asm_after", None),
         ("computed_goto", Some("computed goto")),
         ("stmt_expr_loop", Some("control flow inside a statement expression")),
-        ("use_alloca", Some("alloca is not modelled")),
+        ("use_alloca", Some("alloca: an alignment above 8 bytes is not modelled")),
         // The call is compared as a call: the callee's body does not matter to the caller.
         ("calls_vla", None),
         ("after_unsupported", None),

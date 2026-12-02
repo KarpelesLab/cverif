@@ -413,9 +413,9 @@ fn extents(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>) -> Option<Vec<(T, i64, u
 
 fn same_log(a: &[Write], b: &[Write]) -> bool {
     a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.addr == y.addr && x.size == y.size && x.val == y.val && x.guard == y.guard)
+        && a.iter().zip(b).all(|(x, y)| {
+            x.addr == y.addr && x.size == y.size && x.val == y.val && x.guard == y.guard && x.havoc == y.havoc
+        })
 }
 
 /// A candidate pairing of a source cut block with a machine address.
