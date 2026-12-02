@@ -46,12 +46,18 @@ impl Rng {
 
 /// `CVERIF_FUZZ_SEED=<n>` explores a different set of cases.
 fn seed(test: u64) -> u64 {
-    let k = std::env::var("CVERIF_FUZZ_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let k = std::env::var("CVERIF_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     test ^ mix(k).wrapping_mul((k != 0) as u64)
 }
 
 fn iters(default: u64) -> u64 {
-    let k = std::env::var("CVERIF_FUZZ_ITERS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    let k = std::env::var("CVERIF_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
     default * k.max(1)
 }
 
@@ -147,7 +153,14 @@ impl E {
     fn kids_mut(&mut self) -> Vec<&mut E> {
         match self {
             Const(..) | Sym(..) => vec![],
-            Un(_, a) | Scale(a, _) | AddConst(a, _) | ShC(_, a, _) | Extract(a, _, _) | Ext(_, a, _) | Resize(a, _, _) | Load(_, a, _) => {
+            Un(_, a)
+            | Scale(a, _)
+            | AddConst(a, _)
+            | ShC(_, a, _)
+            | Extract(a, _, _)
+            | Ext(_, a, _)
+            | Resize(a, _, _)
+            | Load(_, a, _) => {
                 vec![a]
             }
             Bin(_, a, b) | Concat(a, b) => vec![a, b],
@@ -176,7 +189,13 @@ struct REnv {
 
 impl REnv {
     fn new(seed: u64) -> REnv {
-        REnv { seed, x0: None, exhaustive: None, byte_mask: 0xff, reads: RefCell::new(Vec::new()) }
+        REnv {
+            seed,
+            x0: None,
+            exhaustive: None,
+            byte_mask: 0xff,
+            reads: RefCell::new(Vec::new()),
+        }
     }
     fn sym(&self, w: u8, i: u8) -> u64 {
         if let (Some(v), 0) = (self.x0, i) {
@@ -202,11 +221,15 @@ fn exhaustive_slot(w: u8, i: u8) -> u32 {
 }
 
 fn clz(v: u64, w: u8) -> u64 {
-    if v == 0 { w as u64 } else { (v.leading_zeros() - (64 - w as u32)) as u64 }
+    if v == 0 {
+        w as u64
+    } else {
+        (v.leading_zeros() - (64 - w as u32)) as u64
+    }
 }
 
 fn udiv(x: u64, y: u64) -> u64 {
-    if y == 0 { 0 } else { x / y }
+    x.checked_div(y).unwrap_or(0)
 }
 
 fn sdiv(x: u64, y: u64, w: u8) -> u64 {
@@ -304,7 +327,9 @@ fn ev(e: &E, env: &REnv) -> u64 {
             let (c, a, b) = (ev(c, env), ev(a, env), ev(b, env));
             if c == 1 { a } else { b }
         }
-        Sum(_, ts, k) => ts.iter().fold(*k, |acc, (t, c)| acc.wrapping_add(ev(t, env).wrapping_mul(*c))),
+        Sum(_, ts, k) => ts
+            .iter()
+            .fold(*k, |acc, (t, c)| acc.wrapping_add(ev(t, env).wrapping_mul(*c))),
     };
     v & m
 }
@@ -367,7 +392,11 @@ fn build(e: &E, tm: &mut Terms, sy: &mut Syms) -> T {
         }
         Extract(a, lo, w) => {
             let a = build(a, tm, sy);
-            if *lo == 0 { tm.trunc(a, *w) } else { tm.extract(a, *lo, *w) }
+            if *lo == 0 {
+                tm.trunc(a, *w)
+            } else {
+                tm.extract(a, *lo, *w)
+            }
         }
         Ext(signed, a, w) => {
             let a = build(a, tm, sy);
@@ -469,7 +498,9 @@ fn assert_sound(e: &E, tm: &mut Terms, sy: &mut Syms, envs: &[REnv], what: &str)
         let small = shrink(e.clone(), &|e| fresh(e).is_some());
         match fresh(&small) {
             Some(m2) => panic!("{what}: normaliser disagrees with reference\n  expr: {small:?}\n  {m2}"),
-            None => panic!("{what}: normaliser disagrees with reference (not reproducible in a fresh term store)\n  expr: {e:?}\n  {msg}"),
+            None => panic!(
+                "{what}: normaliser disagrees with reference (not reproducible in a fresh term store)\n  expr: {e:?}\n  {msg}"
+            ),
         }
     }
 }
@@ -492,7 +523,9 @@ const MAGIC: &[u64] = &[
     0x1_0000_0000,
     0xCCCC_CCCC_CCCC_CCCD,
 ];
-const DIVS: &[u64] = &[3, 5, 7, 9, 10, 11, 12, 13, 25, 100, 641, 1000, 6, 14, 60, 255, 257, 65537];
+const DIVS: &[u64] = &[
+    3, 5, 7, 9, 10, 11, 12, 13, 25, 100, 641, 1000, 6, 14, 60, 255, 257, 65537,
+];
 
 fn edge(r: &mut Rng, w: u8) -> u64 {
     let m = mk(w);
@@ -514,7 +547,11 @@ fn edge(r: &mut Rng, w: u8) -> u64 {
         12 | 13 => {
             let d = r.pick(DIVS);
             let kmax = m / d;
-            let k = if r.below(2) == 0 { kmax.saturating_sub(r.below(4)) } else { r.next() % (kmax + 1) };
+            let k = if r.below(2) == 0 {
+                kmax.saturating_sub(r.below(4))
+            } else {
+                r.next() % (kmax + 1)
+            };
             k.wrapping_mul(d).wrapping_add(r.below(3)).wrapping_sub(1)
         }
         14 => m.wrapping_sub(r.below(20)),
@@ -546,14 +583,22 @@ fn leaf(r: &mut Rng, w: u8, c: &Cfg) -> E {
         return Sym(w, r.below(if w == 1 { 1 } else { 2 }) as u8);
     }
     let sw = r.pick(&c.sym_widths);
-    Resize(bx(Sym(sw, r.below(if sw == 1 { 1 } else { 2 }) as u8)), w, r.below(2) == 0)
+    Resize(
+        bx(Sym(sw, r.below(if sw == 1 { 1 } else { 2 }) as u8)),
+        w,
+        r.below(2) == 0,
+    )
 }
 
 fn gen_cmp(r: &mut Rng, d: u32, c: &Cfg) -> E {
     let w = r.pick(&c.widths);
     let op = r.pick(&[B::Eq, B::Ne, B::Ult, B::Slt, B::Ule, B::Sle, B::Eq, B::Ult, B::Slt]);
     let a = generate(r, w, d, c);
-    let b = if r.below(3) == 0 { Const(w, edge(r, w)) } else { generate(r, w, d, c) };
+    let b = if r.below(3) == 0 {
+        Const(w, edge(r, w))
+    } else {
+        generate(r, w, d, c)
+    };
     if r.below(2) == 0 { bin(op, a, b) } else { bin(op, b, a) }
 }
 
@@ -572,7 +617,11 @@ fn generate(r: &mut Rng, w: u8, d: u32, c: &Cfg) -> E {
             3 => bin(B::Mul, generate(r, w, d, c), generate(r, w, d, c)),
             k @ 4..=7 if c.div => {
                 let op = [B::UDiv, B::SDiv, B::URem, B::SRem][k as usize - 4];
-                let b = if r.below(2) == 0 { Const(w, edge(r, w)) } else { generate(r, w, d, c) };
+                let b = if r.below(2) == 0 {
+                    Const(w, edge(r, w))
+                } else {
+                    generate(r, w, d, c)
+                };
                 bin(op, generate(r, w, d, c), b)
             }
             8 => bin(B::And, generate(r, w, d, c), generate(r, w, d, c)),
@@ -580,14 +629,24 @@ fn generate(r: &mut Rng, w: u8, d: u32, c: &Cfg) -> E {
             10 => bin(B::Xor, generate(r, w, d, c), generate(r, w, d, c)),
             k @ 11..=13 => {
                 let op = [B::Shl, B::LShr, B::AShr][k as usize - 11];
-                let b = if r.below(2) == 0 { Const(w, r.below(w as u64 + 3)) } else { generate(r, w, d, c) };
+                let b = if r.below(2) == 0 {
+                    Const(w, r.below(w as u64 + 3))
+                } else {
+                    generate(r, w, d, c)
+                };
                 bin(op, generate(r, w, d, c), b)
             }
             14 => Un(U::Neg, bx(generate(r, w, d, c))),
             15 => Un(U::Not, bx(generate(r, w, d, c))),
             16 => Un(U::Clz, bx(generate(r, w, d, c))),
-            17 => Scale(bx(generate(r, w, d, c)), if r.below(2) == 0 { edge(r, w) } else { edge(r, 64) }),
-            18 => AddConst(bx(generate(r, w, d, c)), if r.below(2) == 0 { edge(r, w) } else { edge(r, 64) }),
+            17 => Scale(
+                bx(generate(r, w, d, c)),
+                if r.below(2) == 0 { edge(r, w) } else { edge(r, 64) },
+            ),
+            18 => AddConst(
+                bx(generate(r, w, d, c)),
+                if r.below(2) == 0 { edge(r, w) } else { edge(r, 64) },
+            ),
             19 => ShC(r.below(3) as u8, bx(generate(r, w, d, c)), r.below(w as u64 + 4) as u32),
             20 | 21 => {
                 let ws: Vec<u8> = c.widths.iter().copied().filter(|&x| x > w).collect();
@@ -595,7 +654,11 @@ fn generate(r: &mut Rng, w: u8, d: u32, c: &Cfg) -> E {
                     continue;
                 }
                 let wa = r.pick(&ws);
-                let lo = if r.below(3) == 0 { 0 } else { r.below((wa - w) as u64 + 1) as u8 };
+                let lo = if r.below(3) == 0 {
+                    0
+                } else {
+                    r.below((wa - w) as u64 + 1) as u8
+                };
                 Extract(bx(generate(r, wa, d, c)), lo, w)
             }
             22 | 23 => {
@@ -626,11 +689,24 @@ fn generate(r: &mut Rng, w: u8, d: u32, c: &Cfg) -> E {
                 };
                 Load(r.below(2) as u32, bx(addr), w / 8)
             }
-            28 | 29 => Ite(bx(generate(r, 1, d, c)), bx(generate(r, w, d, c)), bx(generate(r, w, d, c))),
+            28 | 29 => Ite(
+                bx(generate(r, 1, d, c)),
+                bx(generate(r, w, d, c)),
+                bx(generate(r, w, d, c)),
+            ),
             30 => {
                 let n = 1 + r.below(4);
                 let ts = (0..n)
-                    .map(|_| (generate(r, w, d, c), if r.below(3) == 0 { r.below(5).wrapping_sub(2) } else { edge(r, 64) }))
+                    .map(|_| {
+                        (
+                            generate(r, w, d, c),
+                            if r.below(3) == 0 {
+                                r.below(5).wrapping_sub(2)
+                            } else {
+                                edge(r, 64)
+                            },
+                        )
+                    })
                     .collect();
                 Sum(w, ts, edge(r, 64))
             }
@@ -656,7 +732,13 @@ fn envs(seed: u64, n: u64) -> Vec<REnv> {
 
 #[test]
 fn constructors_random_trees() {
-    let cfg = Cfg { widths: vec![1, 3, 8, 16, 29, 32, 33, 64], sym_widths: vec![], loads: 2, div: true, maxw: 64 };
+    let cfg = Cfg {
+        widths: vec![1, 3, 8, 16, 29, 32, 33, 64],
+        sym_widths: vec![],
+        loads: 2,
+        div: true,
+        maxw: 64,
+    };
     let mut r = Rng::new(seed(1));
     let mut tm = Terms::new();
     let mut sy = Syms::new();
@@ -679,10 +761,19 @@ fn constructors_small_widths_exhaustive() {
     let mut r = Rng::new(seed(2));
     for round in 0..iters(40) {
         let w = r.pick(&[2u8, 3, 4, 5]);
-        let cfg = Cfg { widths: vec![1, w, w + 1, 2 * w], sym_widths: vec![1, w], loads: 0, div: true, maxw: 2 * w };
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: true,
+            maxw: 2 * w,
+        };
         let all: Vec<REnv> = (0..1u64 << (2 * w))
             .flat_map(|a| [a, a | 1 << 62])
-            .map(|a| REnv { exhaustive: Some(a), ..REnv::new(0) })
+            .map(|a| REnv {
+                exhaustive: Some(a),
+                ..REnv::new(0)
+            })
             .collect();
         let mut tm = Terms::new();
         let mut sy = Syms::new();
@@ -755,7 +846,11 @@ fn constructors_memory_shapes() {
             0 => {
                 let b = glue(&mut r, d);
                 let w = a.width().min(b.width());
-                bin(r.pick(&[B::Eq, B::Ult, B::Sub, B::Xor]), Extract(bx(a), 0, w), Extract(bx(b), 0, w))
+                bin(
+                    r.pick(&[B::Eq, B::Ult, B::Sub, B::Xor]),
+                    Extract(bx(a), 0, w),
+                    Extract(bx(b), 0, w),
+                )
             }
             _ => a,
         };
@@ -792,7 +887,19 @@ fn div_inputs(r: &mut Rng, d: u64, n: u8) -> Vec<u64> {
     if n <= 8 {
         return (0..=m).collect();
     }
-    let mut v = vec![0, 1, m, m - 1, m >> 1, (m >> 1) + 1, (m >> 1) + 2, (m >> 1) - 1, d, d - 1, d + 1];
+    let mut v = vec![
+        0,
+        1,
+        m,
+        m - 1,
+        m >> 1,
+        (m >> 1) + 1,
+        (m >> 1) + 2,
+        (m >> 1) - 1,
+        d,
+        d - 1,
+        d + 1,
+    ];
     let d = d.max(1);
     let kmax = m / d;
     for i in 0..200u64 {
@@ -818,7 +925,8 @@ fn contains_div(tm: &Terms, t: T, seen: &mut std::collections::HashSet<T>) -> bo
         return false;
     }
     let n = tm.node(t).clone();
-    matches!(n, Node::UDiv(..) | Node::SDiv(..)) || Prover::children_of(&n).into_iter().any(|k| contains_div(tm, k, seen))
+    matches!(n, Node::UDiv(..) | Node::SDiv(..))
+        || Prover::children_of(&n).into_iter().any(|k| contains_div(tm, k, seen))
 }
 
 /// The instruction sequences compilers emit for division by a constant — and near misses.
@@ -857,7 +965,11 @@ fn division_by_multiplication_shapes() {
         let big: u8 = if n == 32 { 64 } else { r.pick(&[2 * n, 32, 64]) };
         let hi_of = |x: &E, m: u64, signed: bool| -> E {
             let xe = Ext(signed, bx(x.clone()), big);
-            let p = if i % 2 == 0 { bin(B::Mul, xe, Const(big, m)) } else { Scale(bx(xe), m) };
+            let p = if i % 2 == 0 {
+                bin(B::Mul, xe, Const(big, m))
+            } else {
+                Scale(bx(xe), m)
+            };
             Extract(bx(p), n, n)
         };
         let q = if !signed {
@@ -868,13 +980,21 @@ fn division_by_multiplication_shapes() {
                 } else {
                     let xe = Ext(false, bx(x.clone()), big);
                     let p = bin(B::Mul, Const(big, m as u64), xe);
-                    if s < big as u32 { Extract(bx(ShC(1, bx(p), s)), 0, n) } else { Const(n, 0) }
+                    if s < big as u32 {
+                        Extract(bx(ShC(1, bx(p), s)), 0, n)
+                    } else {
+                        Const(n, 0)
+                    }
                 }
             } else {
                 // t = hi(M' * x); (t + ((x - t) >> 1)) >> (s - n - 1)
                 let t = hi_of(&x, m as u64 & mk(n), false);
                 let half = ShC(1, bx(bin(B::Sub, x.clone(), t.clone())), 1);
-                let sum = if r.below(2) == 0 { bin(B::Add, half, t) } else { bin(B::Add, t, half) };
+                let sum = if r.below(2) == 0 {
+                    bin(B::Add, half, t)
+                } else {
+                    bin(B::Add, t, half)
+                };
                 ShC(1, bx(sum), (s - nn).saturating_sub(1))
             }
         } else {
@@ -887,7 +1007,11 @@ fn division_by_multiplication_shapes() {
             }
             let sh = ShC(2, bx(q0), s - nn);
             let sign = ShC(2, bx(x.clone()), nn - 1);
-            let q = if perturb && r.below(4) == 0 { bin(B::Add, sh, sign) } else { bin(B::Sub, sh, sign) };
+            let q = if perturb && r.below(4) == 0 {
+                bin(B::Add, sh, sign)
+            } else {
+                bin(B::Sub, sh, sign)
+            };
             if r.below(4) == 0 { Un(U::Neg, bx(q)) } else { q }
         };
         let e = match r.below(4) {
@@ -897,10 +1021,22 @@ fn division_by_multiplication_shapes() {
             _ => q,
         };
         let inputs = div_inputs(&mut r, ds, n);
-        let es: Vec<REnv> = inputs.iter().map(|&v| REnv { x0: Some(v), ..REnv::new(i) }).collect();
+        let es: Vec<REnv> = inputs
+            .iter()
+            .map(|&v| REnv {
+                x0: Some(v),
+                ..REnv::new(i)
+            })
+            .collect();
         let mut tm = Terms::new();
         let mut sy = Syms::new();
-        assert_sound(&e, &mut tm, &mut sy, &es, &format!("division shape n={n} d={ds} M={m:#x} s={s} signed={signed}"));
+        assert_sound(
+            &e,
+            &mut tm,
+            &mut sy,
+            &es,
+            &format!("division shape n={n} d={ds} M={m:#x} s={s} signed={signed}"),
+        );
         let t = build(&e, &mut tm, &mut sy);
         if contains_div(&tm, t, &mut Default::default()) {
             recognised += 1;
@@ -908,14 +1044,22 @@ fn division_by_multiplication_shapes() {
         }
     }
     // The rewrite must actually be exercised by this test.
-    assert!(exact > iters(6_000) / 4, "only {exact} exact shapes were recognised ({recognised} in all)");
+    assert!(
+        exact > iters(6_000) / 4,
+        "only {exact} exact shapes were recognised ({recognised} in all)"
+    );
 }
 
 /// Arbitrary (multiplier, shift) pairs on 8-bit inputs, checked on every input.
 #[test]
 fn division_by_multiplication_arbitrary_constants() {
     let mut r = Rng::new(seed(4));
-    let all: Vec<REnv> = (0..256u64).map(|v| REnv { x0: Some(v), ..REnv::new(0) }).collect();
+    let all: Vec<REnv> = (0..256u64)
+        .map(|v| REnv {
+            x0: Some(v),
+            ..REnv::new(0)
+        })
+        .collect();
     let mut fired = 0;
     for _ in 0..iters(30_000) {
         let n: u8 = r.pick(&[8u8, 8, 8, 5, 7]);
@@ -948,7 +1092,13 @@ fn division_by_multiplication_arbitrary_constants() {
         }
         let mut tm = Terms::new();
         let mut sy = Syms::new();
-        assert_sound(&e, &mut tm, &mut sy, &all[..1 << n], &format!("multiplier {m:#x} lo={lo} n={n} big={big} signed={signed}"));
+        assert_sound(
+            &e,
+            &mut tm,
+            &mut sy,
+            &all[..1 << n],
+            &format!("multiplier {m:#x} lo={lo} n={n} big={big} signed={signed}"),
+        );
         let t = build(&e, &mut tm, &mut sy);
         fired += contains_div(&tm, t, &mut Default::default()) as u32;
     }
@@ -958,10 +1108,10 @@ fn division_by_multiplication_arbitrary_constants() {
 // ----- 2. bit-blaster soundness --------------------------------------------------------
 
 fn used_syms(e: &E, out: &mut Vec<(u8, u8)>) {
-    if let Sym(w, i) = e {
-        if !out.contains(&(*w, *i)) {
-            out.push((*w, *i));
-        }
+    if let Sym(w, i) = e
+        && !out.contains(&(*w, *i))
+    {
+        out.push((*w, *i));
     }
     for k in e.kids() {
         used_syms(&k, out);
@@ -983,7 +1133,11 @@ fn blaster_pinned_inputs() {
         }
         let wide = r.below(4) == 0;
         let cfg = Cfg {
-            widths: if wide { vec![1, 8, 16, 32, 33, 64] } else { vec![1, 3, 5, 8, 13, 16] },
+            widths: if wide {
+                vec![1, 8, 16, 32, 33, 64]
+            } else {
+                vec![1, 3, 5, 8, 13, 16]
+            },
             sym_widths: vec![],
             loads: 1,
             div: true,
@@ -1013,16 +1167,28 @@ fn blaster_pinned_inputs() {
         let k = tm.konst(w, want);
         let goal = tm.eq(t, k);
         let v = p.prove(&mut tm, &asm, goal);
-        assert!(matches!(v, Verdict::Proved), "pinned value not proved ({v:?})\n  expr: {e:?}\n  term: {} == {want:#x}", tm.show(t));
+        assert!(
+            matches!(v, Verdict::Proved),
+            "pinned value not proved ({v:?})\n  expr: {e:?}\n  term: {} == {want:#x}",
+            tm.show(t)
+        );
         let wrong = want ^ (1u64 << r.below(w as u64));
         let k = tm.konst(w, wrong);
         let goal = tm.eq(t, k);
         match p.prove(&mut tm, &asm, goal) {
             Verdict::Refuted(m) => {
                 let mut memo = HashMap::new();
-                assert_eq!(tm.eval(t, &m, &mut memo), want, "model does not evaluate to the pinned value\n  expr: {e:?}");
+                assert_eq!(
+                    tm.eval(t, &m, &mut memo),
+                    want,
+                    "model does not evaluate to the pinned value\n  expr: {e:?}"
+                );
                 for &a in &asm {
-                    assert_eq!(tm.eval(a, &m, &mut memo), 1, "model violates an assumption\n  expr: {e:?}");
+                    assert_eq!(
+                        tm.eval(a, &m, &mut memo),
+                        1,
+                        "model violates an assumption\n  expr: {e:?}"
+                    );
                 }
             }
             v => panic!("wrong value not refuted ({v:?})\n  expr: {e:?}\n  term: {}", tm.show(t)),
@@ -1037,10 +1203,19 @@ fn blaster_exhaustive_validity() {
     let (mut proved, mut refuted) = (0, 0);
     for round in 0..iters(60) {
         let w = r.pick(&[2u8, 3, 4]);
-        let cfg = Cfg { widths: vec![1, w, w + 1, 2 * w], sym_widths: vec![1, w], loads: 0, div: true, maxw: 2 * w };
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: true,
+            maxw: 2 * w,
+        };
         let all: Vec<REnv> = (0..1u64 << (2 * w))
             .flat_map(|a| [a, a | 1 << 62])
-            .map(|a| REnv { exhaustive: Some(a), ..REnv::new(0) })
+            .map(|a| REnv {
+                exhaustive: Some(a),
+                ..REnv::new(0)
+            })
             .collect();
         let mut tm = Terms::new();
         let mut sy = Syms::new();
@@ -1051,21 +1226,41 @@ fn blaster_exhaustive_validity() {
                 // Identities that hold by construction (most are not settled by the normaliser).
                 0 => bin(
                     B::Eq,
-                    bin(B::Add, bin(B::Xor, x.clone(), y.clone()), Scale(bx(bin(B::And, x.clone(), y.clone())), 2)),
+                    bin(
+                        B::Add,
+                        bin(B::Xor, x.clone(), y.clone()),
+                        Scale(bx(bin(B::And, x.clone(), y.clone())), 2),
+                    ),
                     bin(B::Add, x, y),
                 ),
                 1 => bin(
                     B::Eq,
                     bin(B::Ult, x.clone(), y.clone()),
-                    bin(B::Slt, bin(B::Xor, x, Const(w, 1 << (w - 1))), bin(B::Xor, y, Const(w, 1 << (w - 1)))),
+                    bin(
+                        B::Slt,
+                        bin(B::Xor, x, Const(w, 1 << (w - 1))),
+                        bin(B::Xor, y, Const(w, 1 << (w - 1))),
+                    ),
                 ),
-                2 => bin(B::Eq, bin(B::Shl, x.clone(), y.clone()), bin(B::Mul, x, bin(B::Shl, Const(w, 1), y))),
+                2 => bin(
+                    B::Eq,
+                    bin(B::Shl, x.clone(), y.clone()),
+                    bin(B::Mul, x, bin(B::Shl, Const(w, 1), y)),
+                ),
                 3 => bin(
                     B::Implies,
                     bin(B::Ult, y.clone(), Const(w, w as u64)),
-                    bin(B::Eq, bin(B::LShr, x.clone(), y.clone()), bin(B::UDiv, x, bin(B::Shl, Const(w, 1), y))),
+                    bin(
+                        B::Eq,
+                        bin(B::LShr, x.clone(), y.clone()),
+                        bin(B::UDiv, x, bin(B::Shl, Const(w, 1), y)),
+                    ),
                 ),
-                4 => bin(B::Eq, bin(B::Eq, Un(U::Clz, bx(x.clone())), Const(w, w as u64)), bin(B::Eq, x, Const(w, 0))),
+                4 => bin(
+                    B::Eq,
+                    bin(B::Eq, Un(U::Clz, bx(x.clone())), Const(w, w as u64)),
+                    bin(B::Eq, x, Const(w, 0)),
+                ),
                 5 => {
                     let c = generate(&mut r, 1, 2, &cfg);
                     let m = Ext(true, bx(c.clone()), w);
@@ -1080,7 +1275,10 @@ fn blaster_exhaustive_validity() {
                     bin(
                         B::Eq,
                         Ext(true, bx(x.clone()), 2 * w),
-                        AddConst(bx(bin(B::Xor, Ext(false, bx(x), 2 * w), Const(2 * w, s))), s.wrapping_neg()),
+                        AddConst(
+                            bx(bin(B::Xor, Ext(false, bx(x), 2 * w), Const(2 * w, s))),
+                            s.wrapping_neg(),
+                        ),
                     )
                 }
                 7 => {
@@ -1096,8 +1294,16 @@ fn blaster_exhaustive_validity() {
                     let z = |e: E| Ext(false, bx(e), 2 * w);
                     let q = bin(B::UDiv, x.clone(), y.clone());
                     let rem = bin(B::URem, x.clone(), y.clone());
-                    let exact = bin(B::Eq, bin(B::Add, bin(B::Mul, z(q), z(y.clone())), z(rem.clone())), z(x));
-                    bin(B::Implies, Un(U::Nonzero, bx(y.clone())), bin(B::And, exact, bin(B::Ult, rem, y)))
+                    let exact = bin(
+                        B::Eq,
+                        bin(B::Add, bin(B::Mul, z(q), z(y.clone())), z(rem.clone())),
+                        z(x),
+                    );
+                    bin(
+                        B::Implies,
+                        Un(U::Nonzero, bx(y.clone())),
+                        bin(B::And, exact, bin(B::Ult, rem, y)),
+                    )
                 }
                 9 => bin(
                     B::Eq,
@@ -1111,18 +1317,30 @@ fn blaster_exhaustive_validity() {
                 _ => generate(&mut r, 1, 3, &cfg),
             };
             let asms: Vec<E> = (0..r.below(3)).map(|_| generate(&mut r, 1, 2, &cfg)).collect();
-            let valid = all.iter().all(|env| asms.iter().any(|a| ev(a, env) == 0) || ev(&goal, env) == 1);
+            let valid = all
+                .iter()
+                .all(|env| asms.iter().any(|a| ev(a, env) == 0) || ev(&goal, env) == 1);
             let g = build(&goal, &mut tm, &mut sy);
             let a: Vec<T> = asms.iter().map(|a| build(a, &mut tm, &mut sy)).collect();
             match p.prove(&mut tm, &a, g) {
                 Verdict::Proved => {
-                    assert!(valid, "round {round}: proved a goal with a counterexample\n  goal: {goal:?}\n  assumptions: {asms:?}");
+                    assert!(
+                        valid,
+                        "round {round}: proved a goal with a counterexample\n  goal: {goal:?}\n  assumptions: {asms:?}"
+                    );
                     proved += 1;
                 }
                 Verdict::Refuted(m) => {
-                    assert!(!valid, "round {round}: refuted a valid goal\n  goal: {goal:?}\n  assumptions: {asms:?}\n  model: {m:?}");
+                    assert!(
+                        !valid,
+                        "round {round}: refuted a valid goal\n  goal: {goal:?}\n  assumptions: {asms:?}\n  model: {m:?}"
+                    );
                     let mut memo = HashMap::new();
-                    assert_eq!(tm.eval(g, &m, &mut memo), 0, "model does not violate the goal: {goal:?}");
+                    assert_eq!(
+                        tm.eval(g, &m, &mut memo),
+                        0,
+                        "model does not violate the goal: {goal:?}"
+                    );
                     for &x in &a {
                         assert_eq!(tm.eval(x, &m, &mut memo), 1, "model violates an assumption: {asms:?}");
                     }
@@ -1132,7 +1350,10 @@ fn blaster_exhaustive_validity() {
             }
         }
     }
-    assert!(proved > 200 && refuted > 200, "unbalanced test: {proved} proved, {refuted} refuted");
+    assert!(
+        proved > 200 && refuted > 200,
+        "unbalanced test: {proved} proved, {refuted} refuted"
+    );
 }
 
 /// Wider terms with symbolic memory: refutations must be genuine, proofs must survive sampling.
@@ -1152,7 +1373,11 @@ fn blaster_unpinned_models_and_sampling() {
         }
         let narrow = r.below(2) == 0;
         let cfg = Cfg {
-            widths: if narrow { vec![1, 3, 8, 16] } else { vec![1, 8, 16, 32, 33, 64] },
+            widths: if narrow {
+                vec![1, 3, 8, 16]
+            } else {
+                vec![1, 8, 16, 32, 33, 64]
+            },
             sym_widths: vec![],
             loads: 2,
             div: narrow,
@@ -1169,21 +1394,37 @@ fn blaster_unpinned_models_and_sampling() {
                 for env in envs(i ^ 0xabcd, 300) {
                     env.reads.borrow_mut().clear();
                     let ok = asms.iter().any(|a| ev(a, &env) == 0) || ev(&goal, &env) == 1;
-                    assert!(ok, "proved, but sampling found a counterexample\n  goal: {goal:?}\n  assumptions: {asms:?}\n  term: {}", tm.show(g));
+                    assert!(
+                        ok,
+                        "proved, but sampling found a counterexample\n  goal: {goal:?}\n  assumptions: {asms:?}\n  term: {}",
+                        tm.show(g)
+                    );
                 }
             }
             Verdict::Refuted(m) => {
                 refuted += 1;
                 let mut memo = HashMap::new();
-                assert_eq!(tm.eval(g, &m, &mut memo), 0, "model does not violate the goal\n  goal: {goal:?}\n  term: {}\n  model: {m:?}", tm.show(g));
+                assert_eq!(
+                    tm.eval(g, &m, &mut memo),
+                    0,
+                    "model does not violate the goal\n  goal: {goal:?}\n  term: {}\n  model: {m:?}",
+                    tm.show(g)
+                );
                 for &x in &a {
-                    assert_eq!(tm.eval(x, &m, &mut memo), 1, "model violates an assumption\n  assumptions: {asms:?}\n  goal: {goal:?}");
+                    assert_eq!(
+                        tm.eval(x, &m, &mut memo),
+                        1,
+                        "model violates an assumption\n  assumptions: {asms:?}\n  goal: {goal:?}"
+                    );
                 }
             }
             Verdict::Unknown => unknown += 1,
         }
     }
-    assert!(proved > 20 && refuted > 200, "unbalanced test: {proved} proved, {refuted} refuted, {unknown} unknown");
+    assert!(
+        proved > 20 && refuted > 200,
+        "unbalanced test: {proved} proved, {refuted} refuted, {unknown} unknown"
+    );
 }
 
 /// Aliasing loads in a tiny address space, where sampling covers every aliasing pattern.
@@ -1210,7 +1451,11 @@ fn blaster_load_aliasing() {
         let load = |r: &mut Rng| {
             let n = r.pick(&[1u8, 1, 2, 4]);
             let l = Load(r.below(5).min(1) as u32, bx(addr(r)), n);
-            if n == 1 { l } else { Extract(bx(l), 8 * r.below(n as u64) as u8, 8) }
+            if n == 1 {
+                l
+            } else {
+                Extract(bx(l), 8 * r.below(n as u64) as u8, 8)
+            }
         };
         let (l1, l2) = (load(&mut r), load(&mut r));
         let goal = match r.below(3) {
@@ -1232,27 +1477,45 @@ fn blaster_load_aliasing() {
                 proved += 1;
                 // Bytes restricted to two values so that coincidences are common.
                 for k in 0..2_000u64 {
-                    let env = REnv { exhaustive: Some(mix(i << 20 | k)), byte_mask: if k % 2 == 0 { 1 } else { 0xff }, ..REnv::new(mix(k ^ i << 32)) };
+                    let env = REnv {
+                        exhaustive: Some(mix(i << 20 | k)),
+                        byte_mask: if k % 2 == 0 { 1 } else { 0xff },
+                        ..REnv::new(mix(k ^ i << 32))
+                    };
                     let val = |e: &E| {
                         env.reads.borrow_mut().clear();
                         ev(e, &env)
                     };
                     let ok = asms.iter().any(|a| val(a) == 0) || val(&goal) == 1;
-                    assert!(ok, "proved, but a counterexample exists\n  goal: {goal:?}\n  assumptions: {asms:?}");
+                    assert!(
+                        ok,
+                        "proved, but a counterexample exists\n  goal: {goal:?}\n  assumptions: {asms:?}"
+                    );
                 }
             }
             Verdict::Refuted(m) => {
                 refuted += 1;
                 let mut memo = HashMap::new();
-                assert_eq!(tm.eval(g, &m, &mut memo), 0, "model does not violate the goal\n  goal: {goal:?}\n  model: {m:?}");
+                assert_eq!(
+                    tm.eval(g, &m, &mut memo),
+                    0,
+                    "model does not violate the goal\n  goal: {goal:?}\n  model: {m:?}"
+                );
                 for &x in &a {
-                    assert_eq!(tm.eval(x, &m, &mut memo), 1, "model violates an assumption\n  assumptions: {asms:?}\n  goal: {goal:?}\n  model: {m:?}");
+                    assert_eq!(
+                        tm.eval(x, &m, &mut memo),
+                        1,
+                        "model violates an assumption\n  assumptions: {asms:?}\n  goal: {goal:?}\n  model: {m:?}"
+                    );
                 }
             }
             Verdict::Unknown => panic!("solver gave up: {goal:?}"),
         }
     }
-    assert!(proved > 50 && refuted > 200, "unbalanced test: {proved} proved, {refuted} refuted");
+    assert!(
+        proved > 50 && refuted > 200,
+        "unbalanced test: {proved} proved, {refuted} refuted"
+    );
 }
 
 // ----- 3. read-only memory -------------------------------------------------------------
@@ -1263,7 +1526,15 @@ fn rom_contents_are_respected() {
     const BASE: u32 = 0x0800_1000;
     for round in 0..iters(30) {
         let len = 4 + r.below(20) as usize;
-        let rom: Vec<u8> = (0..len).map(|_| if r.below(3) == 0 { r.below(4) as u8 } else { r.next() as u8 }).collect();
+        let rom: Vec<u8> = (0..len)
+            .map(|_| {
+                if r.below(3) == 0 {
+                    r.below(4) as u8
+                } else {
+                    r.next() as u8
+                }
+            })
+            .collect();
         let mut tm = Terms::new();
         let mut p = Prover::new();
         p.rom = vec![(BASE, rom.clone())];
@@ -1278,14 +1549,20 @@ fn rom_contents_are_respected() {
             let khi = tm.konst(32, BASE as u64 + hi);
             let asm = [tm.ule(klo, a), tm.ult(a, khi)];
             let size = r.pick(&[1u8, 1, 2, 4]);
-            let mem = if r.below(8) == 0 { cverif::sym::UNINIT_EPOCH } else { r.below(3) as u32 };
+            let mem = if r.below(8) == 0 {
+                cverif::sym::UNINIT_EPOCH
+            } else {
+                r.below(3) as u32
+            };
             let l = tm.load(mem, a, size);
             let w = size * 8;
             let k = if r.below(2) == 0 { r.next() & mk(w) } else { r.below(6) };
             let kt = tm.konst(w, k);
             // The value at address x if all its bytes are in ROM.
             let value = |x: u64| -> Option<u64> {
-                (0..size as u64).rev().try_fold(0u64, |v, i| Some(v << 8 | byte_at(x + i)? as u64))
+                (0..size as u64)
+                    .rev()
+                    .try_fold(0u64, |v, i| Some(v << 8 | byte_at(x + i)? as u64))
             };
             let range = (BASE as u64 + lo)..(BASE as u64 + hi);
             let kind = r.below(4);
@@ -1308,9 +1585,17 @@ fn rom_contents_are_respected() {
             let constrained = mem < cverif::sym::UNINIT_EPOCH && range.clone().all(|x| value(x).is_some());
             let expect = constrained.then(|| range.clone().all(|x| holds(value(x).unwrap())));
             match p.prove(&mut tm, &asm, goal) {
-                Verdict::Proved => assert!(expect != Some(false), "round {round}: proved a property the ROM contents violate ({})", tm.show(goal)),
+                Verdict::Proved => assert!(
+                    expect != Some(false),
+                    "round {round}: proved a property the ROM contents violate ({})",
+                    tm.show(goal)
+                ),
                 Verdict::Refuted(m) => {
-                    assert!(expect != Some(true), "round {round}: refuted a property of the ROM contents ({})\n  rom: {rom:?}\n  model: {m:?}", tm.show(goal));
+                    assert!(
+                        expect != Some(true),
+                        "round {round}: refuted a property of the ROM contents ({})\n  rom: {rom:?}\n  model: {m:?}",
+                        tm.show(goal)
+                    );
                     let mut memo = HashMap::new();
                     assert_eq!(tm.eval(goal, &m, &mut memo), 0);
                     assert!(asm.iter().all(|&x| tm.eval(x, &m, &mut memo) == 1));
