@@ -57,7 +57,17 @@ OPTIONS:
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
     -j, --jobs <N>         Verify N functions in parallel (default: one per CPU)
-    -v, --verbose          List unproved source lines and unmatched binary functions
+    -v, --verbose          List unproved source lines (with their text), unproved machine code
+                           (disassembled) and unmatched binary functions
+    --explain[=FUNCTION]   Explain every function that is not PROVED (or the one named): what was
+                           compared, the path, both symbolic values and where they differ, the
+                           counterexample with the value of each side
+    --dump <FUNCTION>      Verify only this function and print, for every path, what the source
+                           and the machine code compute (may be repeated)
+    --dump-all             The same for every function
+    --dump-binary <WHAT>   Disassemble machine code and summarise it symbolically on its own;
+                           WHAT is a symbol, an address or START-END (hex).  Needs no source.
+    --full                 Do not shorten the symbolic values and lists of the three above
     --list-unsupported     Summarise why functions are unsupported, grouped by reason
     -U <NAME>              Undefine a preprocessor macro
     -include <FILE>        Process a file before each source file
@@ -96,6 +106,12 @@ struct Args {
     /// Per-side inputs of --compare: (symbols, loads, base, static base).
     sides: [Side; 2],
     assume: cverif::bindiff::Assumptions,
+    /// `--explain`: None = off, empty = every function that is not proved.
+    explain: Option<Vec<String>>,
+    dump: Vec<String>,
+    dump_all: bool,
+    dump_binary: Vec<String>,
+    full: bool,
 }
 
 #[derive(Default)]
@@ -124,7 +140,7 @@ fn load_arg(v: Option<String>, what: &str) -> Result<(PathBuf, u32), String> {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     let mut pos: Vec<PathBuf> = Vec::new();
     let mut a = Args {
         binary: PathBuf::new(),
@@ -144,6 +160,11 @@ fn parse_args() -> Result<Option<Args>, String> {
         compare: false,
         sides: Default::default(),
         assume: Default::default(),
+        explain: None,
+        dump: Vec::new(),
+        dump_all: false,
+        dump_binary: Vec::new(),
+        full: false,
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -190,6 +211,23 @@ fn parse_args() -> Result<Option<Args>, String> {
                     _ => return Err(format!("unknown option {s}")),
                 }
             }
+            "--explain" => {
+                let names = a.explain.get_or_insert_with(Vec::new);
+                // A function name may follow; a file or a directory is the next argument proper.
+                if let Some(n) = it.next_if(|n| !n.starts_with('-') && !std::path::Path::new(n).exists()) {
+                    names.push(n);
+                }
+            }
+            s if s.starts_with("--explain=") => a
+                .explain
+                .get_or_insert_with(Vec::new)
+                .push(s["--explain=".len()..].to_string()),
+            "--dump" => a.dump.push(it.next().ok_or("--dump needs a function name")?),
+            "--dump-all" => a.dump_all = true,
+            "--dump-binary" => a
+                .dump_binary
+                .push(it.next().ok_or("--dump-binary needs a symbol or an address")?),
+            "--full" => a.full = true,
             "--list-unsupported" => a.list_unsupported = true,
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
@@ -250,6 +288,10 @@ fn parse_args() -> Result<Option<Args>, String> {
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ => pos.push(arg.into()),
         }
+    }
+    if pos.len() == 1 && !a.dump_binary.is_empty() {
+        a.binary = pos.remove(0);
+        return Ok(Some(a));
     }
     if a.compare {
         if pos.len() < 2 {
@@ -328,7 +370,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
     })
 }
 
-fn run(a: Args) -> Result<ExitCode, String> {
+fn run(mut a: Args) -> Result<ExitCode, String> {
     if a.compare {
         return run_compare(a);
     }
@@ -343,6 +385,30 @@ fn run(a: Args) -> Result<ExitCode, String> {
     }
     let image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
         .map_err(|e| format!("{}: {e}", a.binary.display()))?;
+    let style = if a.full {
+        cverif::explain::Style::full()
+    } else {
+        cverif::explain::Style::default()
+    };
+    for spec in &a.dump_binary {
+        let mut budget = cverif::explain::binary::Budget::default();
+        if a.full {
+            budget.max_paths = a.opts.limits.max_paths;
+        }
+        print!(
+            "{}",
+            cverif::explain::binary::dump_binary(&image, spec, style, &budget)?
+        );
+    }
+    if a.sources.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if a.dump_all || !a.dump.is_empty() {
+        a.opts.dump = if a.full { usize::MAX } else { 32 };
+        if !a.dump_all {
+            a.opts.only.extend(a.dump.iter().cloned());
+        }
+    }
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
@@ -357,6 +423,7 @@ fn run(a: Args) -> Result<ExitCode, String> {
     let prog = cverif::c::parse_files(&files, &copts)?;
     let report = verify(&prog, &image, &a.opts);
     print_report(&report, &image, a.verbose, a.explain_flags);
+    print_details(&report, &image, &prog, &a, style);
     if a.list_unsupported {
         list_unsupported(&report);
     }
@@ -508,9 +575,100 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         for n in &r.absent {
             println!("  source function not found in binary: {n}");
         }
-        for (f, l) in &r.uncovered_lines {
-            println!("  unproved source line: {f}:{l}");
+    }
+}
+
+/// `--dump`, `--explain` and the detailed part of `-v`.
+fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &Args, style: cverif::explain::Style) {
+    let names = cverif::explain::Names::new(image, Some(prog));
+    if a.opts.dump > 0 {
+        for f in &r.funcs {
+            let Some(d) = f.detail.as_ref().filter(|d| !d.paths.is_empty() || d.skipped_paths > 0) else {
+                continue;
+            };
+            println!();
+            println!("== {} at {:#x}: {} ==", f.name, f.addr, f.status.label());
+            print!("{}", d.dump_text(&names, style));
         }
+    }
+    if let Some(only) = &a.explain {
+        for f in &r.funcs {
+            if f.status == Status::Proved || !(only.is_empty() || only.contains(&f.name)) {
+                continue;
+            }
+            println!();
+            println!("== {} {}: {} ==", f.status.label(), f.name, f.status.detail());
+            match f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
+                Some(e) => print!("{}", e.text(&names, style)),
+                None => println!("  (nothing was compared: the function was not verified)"),
+            }
+        }
+        for n in only {
+            if !r.funcs.iter().any(|f| f.name == *n) {
+                println!();
+                println!("== {n}: not a verified function ==");
+            }
+        }
+    }
+    if !(a.verbose || a.explain.is_some()) {
+        return;
+    }
+    // Source the proof does not reach, with its text.
+    let mut texts: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    for (f, l) in &r.uncovered_lines {
+        let lines = texts.entry(f.as_str()).or_insert_with(|| {
+            std::fs::read_to_string(f)
+                .map(|t| t.lines().map(|l| l.to_string()).collect())
+                .unwrap_or_default()
+        });
+        match lines.get((*l as usize).wrapping_sub(1)) {
+            Some(t) => println!("  unproved source line: {f}:{l}: {}", t.trim()),
+            None => println!("  unproved source line: {f}:{l}"),
+        }
+    }
+    // Machine code the proof does not account for.
+    let limit = if a.full { usize::MAX } else { 24 };
+    let unproved: Vec<_> = r
+        .bin_ranges
+        .iter()
+        .filter(|b| b.state == cverif::verify::ByteState::Unproved)
+        .collect();
+    for b in unproved.iter().take(limit) {
+        let at = match names.locate(b.start) {
+            Some(s) => format!(" <{s}>"),
+            None => String::new(),
+        };
+        println!();
+        println!(
+            "  unproved machine code {:#x}-{:#x}{at} ({} bytes):",
+            b.start,
+            b.end,
+            b.end - b.start
+        );
+        let text = cverif::explain::binary::listing(image, &names, b.start, b.end);
+        for l in text.lines() {
+            println!("  {l}");
+        }
+        // A whole function nothing was proved about: what it computes on its own.
+        if let Some(s) = image
+            .func_at(b.start)
+            .filter(|s| s.addr == b.start && s.addr + s.size <= b.end + 4)
+        {
+            let budget = cverif::explain::binary::Budget {
+                max_paths: if a.full { 64 } else { 6 },
+                work_limit: 50_000,
+                time_limit: std::time::Duration::from_secs(5),
+                ..Default::default()
+            };
+            let end = s.addr + s.size.max(2);
+            let text = cverif::explain::binary::summary_text(image, &names, s.addr, end, style, &budget);
+            for l in text.lines() {
+                println!("  {l}");
+            }
+        }
+    }
+    if unproved.len() > limit {
+        println!("  ... {} more unproved ranges (--full)", unproved.len() - limit);
     }
 }
 
