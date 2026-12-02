@@ -3928,6 +3928,16 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 
 /// [`verify`] with some functions and objects placed by `preset` instead of by their symbols.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
+    // Objects the source declares but does not define are undefined symbols of a relocatable
+    // object: give them storage of their own.
+    let externs: Vec<(&str, Option<u32>)> = prog
+        .globals
+        .iter()
+        .filter(|g| !g.defined && !g.is_static && image.object(&g.name).is_none())
+        .map(|g| (&*g.name, prog.size_of(g.ty).filter(|&s| s > 0)))
+        .collect();
+    let relocated = image.with_extern_objects(&externs);
+    let image = relocated.as_ref().unwrap_or(image);
     let mut env = CEnv::new(prog, image);
     for &(g, a) in &preset.globals {
         env.set_global(image, g, a);

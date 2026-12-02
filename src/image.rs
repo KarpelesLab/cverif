@@ -57,6 +57,9 @@ pub struct Image {
     pub rwpi: bool,
     /// A linked image (not a relocatable object, whose static base cverif chooses itself).
     pub needs_static_base: bool,
+    /// A relocatable object file: its symbol table names every object it defines, local ones
+    /// included.
+    pub relocatable: bool,
     /// Start addresses of the contributions of each object file, sorted: the bytes from one
     /// entry up to the next belong to the named file.
     pub owners: Vec<(u32, String)>,
@@ -77,6 +80,25 @@ pub struct Image {
     pub profile: crate::thumb::arch::Profile,
     /// Source lines of the instructions, from DWARF debug information (for reports only).
     pub lines: crate::lines::Lines,
+    /// Relocations of a relocatable object against undefined symbols, as they were before
+    /// cverif applied them (see `with_extern_objects`).
+    pub undef_relocs: UndefRelocs,
+}
+
+/// Relocations against undefined symbols (opaque).
+#[derive(Clone, Debug, Default)]
+pub struct UndefRelocs(Vec<UndefReloc>);
+
+/// A relocation against an undefined symbol: where it is and the bytes it was applied to.
+#[derive(Clone, Debug)]
+struct UndefReloc {
+    name: String,
+    seg: usize,
+    off: usize,
+    rty: u32,
+    /// Address of the place.
+    p: u32,
+    orig: [u8; 4],
 }
 
 /// The line tables of `.debug_line`, with the relocations of a relocatable object applied.
@@ -551,6 +573,7 @@ impl Image {
                     if o + width > data.len() {
                         return Err("relocation outside its section".into());
                     }
+                    let raw_rty = rty;
                     // SB-relative relocations: the symbol's offset from the static base.
                     let (rty, s_addr, t) = match rty {
                         9 | 87..=89 => {
@@ -571,11 +594,24 @@ impl Image {
                         _ => (rty, s_addr, t),
                     };
                     let data = &mut img.segments[seg].data;
+                    if rs.shndx == 0 && symi != 0 {
+                        let mut orig = [0u8; 4];
+                        orig.copy_from_slice(&data[o..o + 4]);
+                        img.undef_relocs.0.push(UndefReloc {
+                            name: rs.name.clone(),
+                            seg,
+                            off: o,
+                            rty: raw_rty,
+                            p,
+                            orig,
+                        });
+                    }
                     apply_reloc(data, o, rty, s_addr, t, p).map_err(|e| format!("{e} (symbol {})", rs.name))?;
                 }
             }
         }
         img.needs_static_base = !relocatable;
+        img.relocatable = relocatable;
         if !relocatable {
             // A linked image keeps its relocations with `--emit-relocs`: SB-relative ones give
             // away the static base (value in place = S + A - SB; A is zero more often than not).
@@ -709,6 +745,58 @@ impl Image {
 
     pub fn is_data_in_code(&self, addr: u32) -> bool {
         self.data_ranges.iter().any(|&(a, b)| addr >= a && addr < b)
+    }
+
+    /// A relocatable object refers to objects defined elsewhere (`extern int x;`) through
+    /// undefined symbols, whose kind the object file does not say: the loader gives each one a
+    /// small slot with the Thumb bit set, as for a function.  Given the undefined symbols the
+    /// source declares as objects, with their sizes when known, this returns the image with each
+    /// of them placed in an address range of its own (no Thumb bit, no overlap with any other
+    /// symbol) and named in the symbol table, so that the source's object can be bound to it.
+    /// Symbols that any branch refers to are left alone.  None when nothing changes.
+    pub fn with_extern_objects(&self, objects: &[(&str, Option<u32>)]) -> Option<Image> {
+        // Data relocations: absolute words, PC-relative words, MOVW/MOVT pairs.
+        let data_reloc = |rty: u32| matches!(rty, 2 | 3 | 38 | 47 | 48);
+        let chosen: Vec<(&str, Option<u32>)> = objects
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                let mut rs = self.undef_relocs.0.iter().filter(|r| r.name == *name).peekable();
+                rs.peek().is_some() && rs.all(|r| data_reloc(r.rty))
+            })
+            .collect();
+        if chosen.is_empty() {
+            return None;
+        }
+        let mut img = self.clone();
+        let top = img
+            .segments
+            .iter()
+            .map(|s| s.addr + s.data.len() as u32)
+            .chain(img.externals.keys().map(|a| a + 16))
+            .max()
+            .unwrap_or(0x10000);
+        let mut next = top.next_multiple_of(0x1000) + 0x1000;
+        for (name, size) in chosen {
+            let addr = next;
+            // An object of unknown size (`extern char buf[];`) gets a large range.
+            next += size.map_or(0x1_0000, |s| s.next_multiple_of(16).max(16)) + 0x100;
+            img.externals.retain(|_, n| n != name);
+            for r in self.undef_relocs.0.iter().filter(|r| r.name == name) {
+                let data = &mut img.segments[r.seg].data;
+                data[r.off..r.off + 4].copy_from_slice(&r.orig);
+                apply_reloc(data, r.off, r.rty, addr, 0, r.p).ok()?;
+            }
+            img.symbols.push(Symbol {
+                name: name.to_string(),
+                addr,
+                size: size.unwrap_or(0),
+                kind: SymKind::Object,
+                global: true,
+                file: None,
+            });
+        }
+        Some(img)
     }
 }
 
