@@ -15,6 +15,8 @@ enum Sym {
     Global(u32),
     Func(u32),
     EnumConst(i64),
+    /// A variable-length array: the hidden local holding its address, and its type.
+    Vla(u32, TypeId),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -52,6 +54,18 @@ pub struct Parser<'a> {
     cur_fn_name: Rc<str>,
     last_params: Vec<Option<Rc<str>>>,
     last_param_restrict: Vec<bool>,
+    /// Nesting depth of parameter lists being parsed.
+    in_params: u32,
+    /// The declarator being parsed may have a variable array bound (a local variable).
+    vla_ok: bool,
+    /// The variable bound of the declarator just parsed.
+    vla_dim: Option<Expr>,
+    /// Variable-length arrays: hidden address local -> hidden local holding the size in bytes.
+    vla_sizes: HashMap<u32, u32>,
+    /// Those in scope.
+    vla_live: Vec<u32>,
+    /// Number declared so far in the current function.
+    vla_total: u32,
     last_restrict: bool,
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
@@ -146,6 +160,12 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         cur_fn_name: "".into(),
         last_params: Vec::new(),
         last_param_restrict: Vec::new(),
+        in_params: 0,
+        vla_ok: false,
+        vla_dim: None,
+        vla_sizes: HashMap::new(),
+        vla_live: Vec::new(),
+        vla_total: 0,
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
@@ -784,11 +804,14 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         break;
                     }
-                    let (base, _) = self.declspec()?;
+                    self.in_params += 1;
+                    let spec = self.declspec();
                     let saved = (std::mem::take(&mut self.last_params), self.last_const);
                     let saved_restrict = (std::mem::take(&mut self.last_param_restrict), self.last_restrict);
                     self.last_restrict = false;
-                    let d = self.declarator(base)?;
+                    let d = spec.and_then(|(base, _)| self.declarator(base));
+                    self.in_params -= 1;
+                    let d = d?;
                     restricts.push(self.last_restrict && d.params.is_empty());
                     (self.last_params, self.last_const) = saved;
                     (self.last_param_restrict, self.last_restrict) = saved_restrict;
@@ -817,20 +840,73 @@ impl<'a> Parser<'a> {
         }
         if self.eat("[") {
             while self.eat_kw("static") || self.eat_kw("const") || self.eat_kw("restrict") || self.eat_kw("volatile") {}
+            let mut outer_vla = false;
             let n = if self.is("]") {
+                None
+            } else if self.in_params > 0 && self.is("*") && self.peek_at(1).is_punct("]") {
+                // `[*]` in a prototype: an array of unspecified variable length.
+                self.pos += 1;
                 None
             } else {
                 let at = self.loc();
+                let start = self.pos;
                 match self.const_expr() {
                     Ok(n) => Some(n as u32),
+                    Err(_) if self.in_params > 0 => {
+                        // A parameter declared with a variable bound is a pointer; the bound
+                        // (which may name other parameters) says nothing the model uses.
+                        self.pos = start;
+                        let mut depth = 0;
+                        loop {
+                            if matches!(self.tok().tok, Tok::Eof) {
+                                return err(at, "unterminated array bound");
+                            }
+                            if self.is("[") || self.is("(") {
+                                depth += 1;
+                            } else if self.is("]") && depth == 0 {
+                                break;
+                            } else if self.is("]") || self.is(")") {
+                                depth -= 1;
+                            }
+                            self.pos += 1;
+                        }
+                        None
+                    }
                     Err(_) if !self.cur_fn_name.is_empty() || self.scopes.len() > 1 => {
-                        return err(at, "variable-length arrays are not modelled");
+                        if !self.vla_ok {
+                            return err(
+                                at,
+                                "a variable array bound is only modelled in the declaration of a local array (not in a type name, typedef or member)",
+                            );
+                        }
+                        if self.vla_dim.is_some() {
+                            return err(at, "an array with more than one variable bound is not modelled");
+                        }
+                        self.pos = start;
+                        let e = self.assign()?;
+                        let e = self.rval(e);
+                        if !self.prog.is_integer(e.ty) {
+                            return err(at, "array bound is not an integer");
+                        }
+                        self.vla_dim = Some(self.conv(e, UINT));
+                        outer_vla = true;
+                        None
                     }
                     Err(e) => return Err(e),
                 }
             };
             self.expect("]")?;
+            let had = self.vla_dim.is_some();
             let elem = self.type_suffix(ty)?;
+            if outer_vla && self.prog.size_of(elem).is_none_or(|s| s == 0) {
+                return err(
+                    self.loc(),
+                    "a variable-length array whose element type has no constant size is not modelled",
+                );
+            }
+            if self.vla_dim.is_some() && !outer_vla && !had {
+                return err(self.loc(), "an array of variable-length arrays is not modelled");
+            }
             return Ok(self.prog.intern(Type::Array(elem, n)));
         }
         Ok(ty)
@@ -1374,6 +1450,9 @@ impl<'a> Parser<'a> {
         }
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
+        self.vla_sizes.clear();
+        self.vla_live.clear();
+        (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
         self.cur_ret = ft.ret;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
@@ -1440,7 +1519,74 @@ impl<'a> Parser<'a> {
         }
         loop {
             self.last_const = spec.is_const;
-            let d = self.declarator(base)?;
+            self.vla_dim = None;
+            self.vla_ok = !spec.typedef && !spec.is_static && !spec.is_extern;
+            let d = self.declarator(base);
+            self.vla_ok = false;
+            let d = d?;
+            if let Some(count) = self.vla_dim.take() {
+                let name = d.name.clone().unwrap_or_else(|| "?".into());
+                let Type::Array(elem, None) = self.prog.ty(d.ty).clone() else {
+                    return err(
+                        d.loc,
+                        format!("{name}: a pointer to (or function returning) a variable-length array type is not modelled"),
+                    );
+                };
+                let es = self.prog.size_of(elem).unwrap_or(0);
+                if self.is("=") {
+                    return err(d.loc, format!("variable-length array {name} may not be initialised"));
+                }
+                // Two hidden locals: the address of the storage and its size in bytes.
+                let pty = self.prog.ptr_to(elem);
+                let (ptr, size) = (self.locals.len() as u32, self.locals.len() as u32 + 1);
+                self.locals.push(Local {
+                    name: format!("{name}.<vla>").into(),
+                    ty: pty,
+                });
+                self.locals.push(Local {
+                    name: format!("{name}.<size>").into(),
+                    ty: UINT,
+                });
+                let local = |i: u32, ty| Expr {
+                    kind: EK::Local(i),
+                    ty,
+                    loc: d.loc,
+                };
+                let assign = |lv: Expr, v: Expr| Stmt {
+                    kind: SK::Expr(Expr {
+                        ty: lv.ty,
+                        loc: d.loc,
+                        kind: EK::Assign(Box::new(lv), Box::new(v)),
+                    }),
+                    loc: d.loc,
+                };
+                // The bound is evaluated once; the allocation and the size use that value.
+                out.push(assign(local(size, UINT), count));
+                let n = Expr {
+                    kind: EK::Load(Box::new(local(size, UINT))),
+                    ty: UINT,
+                    loc: d.loc,
+                };
+                out.push(assign(
+                    local(ptr, pty),
+                    Expr {
+                        kind: EK::Alloca(Box::new(n.clone()), es, Some(ptr)),
+                        ty: pty,
+                        loc: d.loc,
+                    },
+                ));
+                let scale = self.konst(es as u64, UINT, d.loc);
+                let bytes = self.binop("*", n, scale, d.loc)?;
+                out.push(assign(local(size, UINT), bytes));
+                self.vla_sizes.insert(ptr, size);
+                self.vla_live.push(ptr);
+                self.vla_total += 1;
+                self.declare(name, Sym::Vla(ptr, d.ty));
+                if !self.eat(",") {
+                    break;
+                }
+                continue;
+            }
             let Some(name) = d.name.clone() else {
                 return err(
                     self.loc(),
@@ -1512,7 +1658,7 @@ impl<'a> Parser<'a> {
                 if self.prog.size_of(self.locals[var as usize].ty).is_none() {
                     return err(
                         d.loc,
-                        format!("variable {name} has incomplete type (VLAs are not supported)"),
+                        format!("variable {name} has incomplete type"),
                     );
                 }
                 self.declare(name, Sym::Local(var));
@@ -1524,7 +1670,49 @@ impl<'a> Parser<'a> {
         self.expect(";")
     }
 
+    /// A statement.  Variable-length arrays declared inside it are out of scope after it,
+    /// however control leaves it (falling out, `break`, `goto`); a labelled statement can be
+    /// reached from anywhere, so the same is said there.
     fn stmt(&mut self) -> Res<Stmt> {
+        let loc = self.loc();
+        let is_label = self.tok().ident().is_some_and(|id| !matches!(&**id, "default" | "case"))
+            && self.peek_at(1).is_punct(":");
+        let (live, total) = (self.vla_live.len(), self.vla_total);
+        let s = self.stmt_inner()?;
+        let marker = |live: &[u32]| Stmt {
+            kind: SK::Expr(Expr {
+                kind: EK::VlaLive(live.into()),
+                ty: VOID,
+                loc,
+            }),
+            loc,
+        };
+        if is_label {
+            // (a declaration that follows the label stays in scope)
+            if self.vla_total == 0 {
+                return Ok(s);
+            }
+            let SK::Block(mut v) = s.kind else {
+                return Ok(s);
+            };
+            v.insert(1, marker(&self.vla_live[..live.min(self.vla_live.len())]));
+            return Ok(Stmt {
+                kind: SK::Block(v),
+                loc,
+            });
+        }
+        self.vla_live.truncate(live);
+        if self.vla_total == total {
+            return Ok(s);
+        }
+        let end = marker(&self.vla_live);
+        Ok(Stmt {
+            kind: SK::Block(vec![s, end]),
+            loc,
+        })
+    }
+
+    fn stmt_inner(&mut self) -> Res<Stmt> {
         let loc = self.loc();
         let mk = |kind| Ok(Stmt { kind, loc });
         if self.is("{") {
@@ -2453,7 +2641,27 @@ impl<'a> Parser<'a> {
                 self.expect(")")?;
                 t
             } else {
-                self.unary()?.ty
+                let e = self.unary()?;
+                // The size of a variable-length array is what its declaration computed.
+                if !align
+                    && let EK::Deref(p) = &e.kind
+                    && let EK::Load(l) = &p.kind
+                    && let EK::Local(i) = l.kind
+                    && let Some(&size) = self.vla_sizes.get(&i)
+                    && matches!(self.prog.ty(e.ty), Type::Array(_, None))
+                {
+                    let lv = Expr {
+                        kind: EK::Local(size),
+                        ty: UINT,
+                        loc,
+                    };
+                    return Ok(Expr {
+                        kind: EK::Load(Box::new(lv)),
+                        ty: UINT,
+                        loc,
+                    });
+                }
+                e.ty
             };
             let v = if align {
                 self.prog.align_of(ty)
@@ -2860,8 +3068,32 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         return Ok(if c != 0 { a } else { b });
                     }
-                    "__builtin_alloca" | "alloca" if self.lookup(name).is_none() => {
-                        return err(loc, "alloca is not modelled");
+                    "__builtin_alloca" | "alloca" | "__builtin_alloca_with_align"
+                        if self.is("(") && matches!(self.lookup(name), None | Some(Sym::Func(_))) =>
+                    {
+                        self.expect("(")?;
+                        let n = self.assign()?;
+                        let n = self.rval(n);
+                        if !self.prog.is_integer(n.ty) {
+                            return err(loc, "alloca: the size is not an integer");
+                        }
+                        let n = self.conv(n, UINT);
+                        if &**name == "__builtin_alloca_with_align" {
+                            // The alignment is in bits; what the model promises (8 bytes) covers
+                            // every request up to that.
+                            self.expect(",")?;
+                            let a = self.const_expr()?;
+                            if a > 64 {
+                                return err(loc, "alloca: an alignment above 8 bytes is not modelled");
+                            }
+                        }
+                        self.expect(")")?;
+                        let ty = self.prog.ptr_to(VOID);
+                        return Ok(Expr {
+                            kind: EK::Alloca(Box::new(n), 1, None),
+                            ty,
+                            loc,
+                        });
                     }
                     "_Generic" => {
                         self.expect("(")?;
@@ -2937,6 +3169,24 @@ impl<'a> Parser<'a> {
                         ty: self.locals[i as usize].ty,
                         loc,
                     },
+                    Sym::Vla(ptr, ty) => {
+                        let pty = self.locals[ptr as usize].ty;
+                        let lv = Expr {
+                            kind: EK::Local(ptr),
+                            ty: pty,
+                            loc,
+                        };
+                        let p = Expr {
+                            kind: EK::Load(Box::new(lv)),
+                            ty: pty,
+                            loc,
+                        };
+                        Expr {
+                            kind: EK::Deref(Box::new(p)),
+                            ty,
+                            loc,
+                        }
+                    }
                     Sym::Global(i) => Expr {
                         kind: EK::Global(i),
                         ty: self.prog.globals[i as usize].ty,

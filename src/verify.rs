@@ -559,7 +559,240 @@ fn compare_world(
 struct Escapes {
     /// C object base -> (address in the binary's frame, its offset from the initial SP, size).
     map: HashMap<T, (T, i64, u32)>,
+    /// The same for objects of dynamic size: C object base -> (address in the binary's frame, size).
+    dynamic: HashMap<T, (T, T)>,
 }
+
+/// Position of a stack address in the megabyte-and-a-bit the function may own: its distance
+/// from `FRAME_SPAN` below the entry stack pointer.  Unsigned comparisons of such positions
+/// are comparisons of the addresses.
+fn frame_pos(ctx: &mut Ctx, job: &Job, a: T) -> T {
+    let d = ctx.tm.sub(a, job.regs[13]);
+    ctx.tm.add_const(d, FRAME_SPAN as u64)
+}
+
+/// Prove a requirement on where the binary keeps things in its frame.
+fn frame_rule(ctx: &mut Ctx, cond: T, what: impl Fn() -> String) -> R<()> {
+    match ctx.check(cond) {
+        Ok(()) => Ok(()),
+        Err(Some(env)) => Err(Stop::Mismatch(what(), Some(env))),
+        Err(None) => Err(Stop::Inconclusive(format!("{}: prover gave up", what()))),
+    }
+}
+
+/// `[a, a + an)` and `[b, b + bn)` do not overlap, for frame positions.
+fn apart(ctx: &mut Ctx, a: T, an: T, b: T, bn: T) -> T {
+    let ae = ctx.tm.add(a, an);
+    let be = ctx.tm.add(b, bn);
+    let x = ctx.tm.ule(ae, b);
+    let y = ctx.tm.ule(be, a);
+    ctx.tm.or(x, y)
+}
+
+/// The binary passes `b` where the source passes the address `base + off` of an object of
+/// dynamic size (a variable-length array, an `alloca` block).  The first time, this fixes where
+/// the binary keeps the object: it must lie in the function's own frame, be aligned like any
+/// allocation and not share storage with another local the callee can reach.
+fn bind_dynamic(
+    ctx: &mut Ctx,
+    job: &Job,
+    esc: &mut Escapes,
+    ev: &Event,
+    obj: &crate::sym::Escaped,
+    (off, b): (T, T),
+    what: &str,
+) -> R<()> {
+    let name = obj.name.trim_start_matches('&');
+    let size = obj.dynamic.as_ref().expect("dynamic object").size;
+    let bb = match esc.dynamic.get(&obj.base) {
+        Some(e) => e.0,
+        None => {
+            let bb = ctx.tm.sub(b, off);
+            let sp0 = job.regs[13];
+            if !matches!(ctx.private_split(bb), Some((base, _)) if base == sp0) {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: source passes the address of {name}, binary passes {} which is not an address in its stack frame",
+                    ctx.tm.show(b)
+                )));
+            }
+            let top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
+            let pos = frame_pos(ctx, job, bb);
+            let lim = ctx.tm.konst(32, (FRAME_SPAN + top) as u64);
+            let below = ctx.tm.ule(pos, lim);
+            let room = ctx.tm.sub(lim, pos);
+            let fits = ctx.tm.ule(size, room);
+            let inside = ctx.tm.and(below, fits);
+            frame_rule(ctx, inside, || {
+                format!("{what}: source passes the address of {name}, binary passes a stack address outside its frame")
+            })?;
+            let low = ctx.tm.extract(bb, 0, 3);
+            let z3 = ctx.tm.konst(3, 0);
+            let aligned = ctx.tm.eq(low, z3);
+            frame_rule(ctx, aligned, || {
+                format!("{what}: the binary's storage for {name} is not aligned to 8 bytes")
+            })?;
+            // Objects the callee can reach at the same time must not share storage.
+            let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
+            let mut others: Vec<(T, T)> = Vec::new();
+            for (b2, &(_, d2, s2)) in esc.map.iter().filter(|(b2, _)| live(b2)) {
+                let _ = b2;
+                let p2 = ctx.tm.konst(32, (FRAME_SPAN as i64 + d2) as u64);
+                let n2 = ctx.tm.konst(32, s2 as u64);
+                others.push((p2, n2));
+            }
+            for (_, &(bb2, s2)) in esc.dynamic.iter().filter(|(b2, _)| live(b2)) {
+                others.push((frame_pos(ctx, job, bb2), s2));
+            }
+            for (p2, n2) in others {
+                let ok = apart(ctx, pos, size, p2, n2);
+                frame_rule(ctx, ok, || {
+                    format!("{what}: binary places {name} over another local visible to the callee")
+                })?;
+            }
+            esc.dynamic.insert(obj.base, (bb, size));
+            // From here on the source's object and the binary's stack block are the same memory.
+            let same = ctx.tm.eq(obj.base, bb);
+            ctx.pc.push(same);
+            ctx.bound.insert(obj.base);
+            ctx.bound.insert(sp0);
+            bb
+        }
+    };
+    let expect = ctx.tm.add(bb, off);
+    if expect == b {
+        return Ok(());
+    }
+    let e = ctx.tm.eq(expect, b);
+    match ctx.check(e) {
+        Ok(()) => Ok(()),
+        Err(Some(_)) => Err(Stop::Mismatch(
+            format!(
+                "{what}: source passes the address of {name}, binary passes {} instead of {}",
+                ctx.tm.show(b),
+                ctx.tm.show(expect)
+            ),
+            None,
+        )),
+        Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
+    }
+}
+
+/// An object of dynamic size the callee of event `k` can reach holds the same contents on both
+/// sides, wherever either side stored something.  Bytes the source never wrote are
+/// indeterminate and are not compared.
+fn match_dynamic(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    esc: &mut Escapes,
+    m: &mut Machine,
+    ev: &Event,
+    obj: &crate::sym::Escaped,
+    k: usize,
+) -> R<()> {
+    let name = obj.name.trim_start_matches('&');
+    let dy = obj.dynamic.as_ref().expect("dynamic object");
+    let Some(&(bb, size)) = esc.dynamic.get(&obj.base) else {
+        return Err(Stop::Unsupported(format!(
+            "call #{} to {}: {name} is reachable by the callee but its place in the binary's frame is unknown",
+            k + 1,
+            ev.name
+        )));
+    };
+    // The object must still be inside the live part of the frame.
+    let sp = m.regs[13];
+    let (psp, pbb) = (frame_pos(ctx, job, sp), frame_pos(ctx, job, bb));
+    let live = ctx.tm.ule(psp, pbb);
+    frame_rule(ctx, live, || {
+        format!(
+            "call #{} to {}: {name} lies below the stack pointer",
+            k + 1,
+            ev.name
+        )
+    })?;
+    // Where to look: (offset in the object, size, whether the location is known to be inside).
+    let mut locs: Vec<(T, u8, bool)> = Vec::new();
+    for w in dy.log.iter().filter(|w| w.havoc.is_none()) {
+        let off = ctx.tm.sub(w.addr, obj.base);
+        let known = w.guard.is_none();
+        if !locs.contains(&(off, w.size, known)) {
+            locs.push((off, w.size, known));
+        }
+    }
+    let stack: Vec<(T, u8)> = ctx
+        .region(bb)
+        .and_then(|r| m.mem.private.get(&r))
+        .map(|log| log.iter().filter(|w| w.havoc.is_none()).map(|w| (w.addr, w.size)).collect())
+        .unwrap_or_default();
+    for (addr, n) in stack {
+        let off = ctx.tm.sub(addr, bb);
+        if locs.iter().any(|l| l.0 == off && l.1 == n) {
+            continue;
+        }
+        // A store wholly outside the object is none of its contents.
+        let nk = ctx.tm.konst(32, n as u64);
+        let after = ctx.tm.ule(size, off);
+        let back = ctx.tm.sub(bb, addr);
+        let before = ctx.tm.ule(nk, back);
+        let outside = ctx.tm.and(after, before);
+        if ctx.implied(outside) {
+            continue;
+        }
+        // One that may straddle an end of the object is looked at byte by byte.
+        for j in 0..n {
+            let o = ctx.tm.add_const(off, j as u64);
+            if !locs.iter().any(|l| l.0 == o && l.1 == 1) {
+                locs.push((o, 1, false));
+            }
+        }
+    }
+    for (off, n, known) in locs {
+        let ca = ctx.tm.add(obj.base, off);
+        let mut c_init = |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(crate::sym::UNINIT_EPOCH, a, s);
+        let cv = ctx.read_world(&dy.log, ca, n, &mut c_init);
+        let parts: Vec<(T, u8, T)> = if !ctx.mentions_uninit(cv) {
+            vec![(off, n, cv)]
+        } else {
+            (0..n)
+                .filter_map(|j| {
+                    let o = ctx.tm.add_const(off, j as u64);
+                    let a = ctx.tm.add_const(ca, j as u64);
+                    let b = ctx.read_world(&dy.log, a, 1, &mut c_init);
+                    (!ctx.mentions_uninit(b)).then_some((o, 1, b))
+                })
+                .collect()
+        };
+        for (off, n, cv) in parts {
+            let ba = ctx.tm.add(bb, off);
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let bv = ctx.mem_read(&m.mem, ba, n, &mut init);
+            if cv == bv {
+                continue;
+            }
+            let what = format!(
+                "{name} (offset {}) at call #{} to {}",
+                ctx.tm.show(off),
+                k + 1,
+                ev.name
+            );
+            if known {
+                match_value(ctx, job, cx, esc, ev, (cv, bv), &what)?;
+            } else {
+                let nk = ctx.tm.konst(32, n as u64);
+                let fits = ctx.tm.ule(nk, size);
+                let room = ctx.tm.sub(size, nk);
+                let low = ctx.tm.ule(off, room);
+                let inside = ctx.tm.and(fits, low);
+                ctx.pc.push(inside);
+                let r = match_value(ctx, job, cx, esc, ev, (cv, bv), &what);
+                ctx.pc.pop();
+                r?;
+            }
+        }
+    }
+    Ok(())
+}
+
 
 /// The bytes of the string literal a constant C-side pointer points into, from that pointer on.
 fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
@@ -634,13 +867,19 @@ fn match_value(
     let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
         return prove_eq(ctx, c, b, what);
     };
+    if obj.dynamic.is_some() {
+        return bind_dynamic(ctx, job, esc, ev, obj, (off, b), what);
+    }
     let name = obj.name.trim_start_matches('&');
     let bb = match esc.map.get(&base) {
         Some(e) => e.0,
         None => {
             let bb = ctx.tm.sub(b, off);
             let sp0 = job.regs[13];
-            let Some(d) = ctx.tm.const_diff(bb, sp0) else {
+            // (the path may pin an offset that is not a constant as a term: a frame laid out
+            // after an allocation whose size the path determines)
+            let rel = ctx.tm.sub(bb, sp0);
+            let Some(d) = ctx.unique_value(rel) else {
                 return Err(Stop::Unsupported(format!(
                     "{what}: source passes the address of local {name}, binary passes {} which is not a fixed stack slot",
                     ctx.tm.show(b)
@@ -668,6 +907,21 @@ fn match_value(
                     None,
                 ));
             }
+            let live_dyn: Vec<(T, T)> = esc.dynamic.iter().filter(|(b2, _)| live(b2)).map(|(_, v)| *v).collect();
+            for (bb2, s2) in live_dyn {
+                let p = ctx.tm.konst(32, (FRAME_SPAN as i64 + d) as u64);
+                let n = ctx.tm.konst(32, obj.size as u64);
+                let p2 = frame_pos(ctx, job, bb2);
+                let ok = apart(ctx, p, n, p2, s2);
+                frame_rule(ctx, ok, || {
+                    format!("{what}: binary places local {name} over another local visible to the callee")
+                })?;
+            }
+            let bb = if ctx.tm.const_diff(bb, sp0).is_some() {
+                bb
+            } else {
+                ctx.tm.add_const(sp0, d as u64)
+            };
             esc.map.insert(base, (bb, d, obj.size));
             // From here on the source's object and the binary's stack slot are the same memory.
             let same = ctx.tm.eq(base, bb);
@@ -752,6 +1006,10 @@ fn match_memory(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut
     )?;
     // Locals the callee can reach must hold the same contents on both sides.
     for obj in &ev.escaped {
+        if obj.dynamic.is_some() {
+            match_dynamic(ctx, job, cx, esc, m, ev, obj, k)?;
+            continue;
+        }
         let name = obj.name.trim_start_matches('&');
         let Some(&(bb, d, _)) = esc.map.get(&obj.base) else {
             return Err(Stop::Unsupported(format!(
@@ -811,6 +1069,12 @@ fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usiz
 /// with the same fresh contents.
 fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
     for obj in &ev.escaped {
+        if let Some(dy) = &obj.dynamic {
+            if let (Some(id), Some(&(bb, size))) = (dy.havoc, esc.dynamic.get(&obj.base)) {
+                ctx.mem_havoc(&mut m.mem, bb, size, id, obj.base);
+            }
+            continue;
+        }
         let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
             continue;
         };
@@ -1276,9 +1540,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         ev.exposed
             .iter()
             .filter_map(|e| {
+                if let Some(&(bb, size)) = esc.dynamic.get(&e.base) {
+                    return Some(Exposed {
+                        base: bb,
+                        size: 0,
+                        dyn_size: Some(size),
+                        since: e.since,
+                    });
+                }
                 esc.map.get(&e.base).map(|&(bb, _, size)| Exposed {
                     base: bb,
                     size,
+                    dyn_size: None,
                     since: e.since,
                 })
             })
@@ -1359,6 +1632,19 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
+                if ctx.tm.const_diff(m.regs[13], job.regs[13]).is_none() {
+                    // A stack pointer moved by a computed amount: the callee's frame starts
+                    // there, so it must be below everything the caller of this function owns.
+                    let down = ctx.tm.sub(job.regs[13], m.regs[13]);
+                    let span = ctx.tm.konst(32, FRAME_SPAN as u64);
+                    let ok = ctx.tm.ule(down, span);
+                    frame_rule(ctx, ok, || {
+                        format!(
+                            "stack pointer at call #{} to {name}: it may lie outside the function's own frame",
+                            k + 1
+                        )
+                    })?;
+                }
                 if let Some(got) = m.indirect.take() {
                     let want = cx
                         .indirect

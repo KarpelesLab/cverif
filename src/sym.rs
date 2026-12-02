@@ -34,7 +34,26 @@ pub struct Write {
     /// For a store through a pointer of unknown target recorded in a private log: the exposed
     /// object (base, size) it lands in, if it lands in private memory at all.
     pub guard: Option<(T, u32)>,
+    /// Not a store but the replacement of a whole range by unknown contents (`size` and `val`
+    /// are unused): the object at `addr` was handed to code that may have written all of it.
+    pub havoc: Option<Havoc>,
 }
+
+/// Unknown contents of an object of `size` bytes: the byte at offset `o` is the byte at
+/// `canon + o` of memory `mem`.  Both sides use the same memory and canonical base for the
+/// same object, so they read the same values without knowing them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Havoc {
+    pub size: T,
+    pub mem: u32,
+    pub canon: T,
+}
+
+/// First identifier of the memories that stand for havocked objects of dynamic size.
+pub const HAVOC_BASE: u32 = 0x4000_0000;
+
+/// Bound of a guard that stands for an object of dynamic size.
+pub const DYN_GUARD: u32 = 0x7fff_ffff;
 
 /// A private object whose address is known to the outside world (it was passed to an external
 /// function): pointers obtained after `since` may point into it.
@@ -42,6 +61,8 @@ pub struct Write {
 pub struct Exposed {
     pub base: T,
     pub size: u32,
+    /// Size in bytes of an object whose size is not a constant (`size` is then unused).
+    pub dyn_size: Option<T>,
     /// First world-memory snapshot in which the address may be found.
     pub since: u32,
 }
@@ -212,8 +233,42 @@ impl Ctx {
     /// `addr` lies inside the exposed object.
     pub fn inside(&mut self, addr: T, e: &Exposed) -> T {
         let off = self.tm.sub(addr, e.base);
-        let n = self.tm.konst(32, e.size as u64);
+        let n = match e.dyn_size {
+            Some(n) => n,
+            None => self.tm.konst(32, e.size as u64),
+        };
         self.tm.ult(off, n)
+    }
+
+    /// Replace the `size` bytes of the private object at `base` by the contents of memory `id`
+    /// (unknown values, the same for whoever reads the same offset from `canon`).
+    pub fn mem_havoc(&mut self, mem: &mut Mem, base: T, size: T, id: u32, canon: T) {
+        let Some(r) = self.region(base) else { return };
+        mem.private.entry(r).or_default().push(Write {
+            addr: base,
+            size: 0,
+            val: size,
+            guard: None,
+            havoc: Some(Havoc { size, mem: id, canon }),
+        });
+    }
+
+    /// How a read of `size` bytes at `addr` relates to a havocked range: (wholly inside,
+    /// wholly outside).
+    fn havoc_relation(&mut self, addr: T, size: u8, base: T, h: &Havoc) -> (T, T) {
+        let off = self.tm.sub(addr, base);
+        let n = self.tm.konst(32, size as u64);
+        // inside: size <= S and off <= S - size
+        let fits = self.tm.ule(n, h.size);
+        let room = self.tm.sub(h.size, n);
+        let low = self.tm.ule(off, room);
+        let inside = self.tm.and(fits, low);
+        // outside: at or after the end, or wholly before the start (base - addr >= size)
+        let after = self.tm.ule(h.size, off);
+        let back = self.tm.sub(base, addr);
+        let before = self.tm.ule(n, back);
+        let apart = self.tm.and(after, before);
+        (inside, apart)
     }
 
     /// A symbol for a run-time event (a value read or returned), distinct per proof segment.
@@ -400,7 +455,8 @@ impl Ctx {
                         addr,
                         size,
                         val,
-                        guard: Some((e.base, e.size)),
+                        guard: Some((e.base, if e.dyn_size.is_some() { DYN_GUARD } else { e.size })),
+                        havoc: None,
                     });
                 }
             }
@@ -411,18 +467,22 @@ impl Ctx {
         };
         // Drop older writes that this one fully covers.
         let tm = &mut self.tm;
-        log.retain(|e| match tm.const_diff(e.addr, addr) {
-            Some(d) => {
-                let d = d as u32 as i32 as i64;
-                !(d >= 0 && d + e.size as i64 <= size as i64)
-            }
-            None => true,
+        log.retain(|e| {
+            e.havoc.is_some()
+                || match tm.const_diff(e.addr, addr) {
+                    Some(d) => {
+                        let d = d as u32 as i32 as i64;
+                        !(d >= 0 && d + e.size as i64 <= size as i64)
+                    }
+                    None => true,
+                }
         });
         log.push(Write {
             addr,
             size,
             val,
             guard: None,
+            havoc: None,
         });
     }
 
@@ -464,6 +524,31 @@ impl Ctx {
         let mut slow_at = None;
         for i in (0..n).rev() {
             let e = &log[i];
+            if let Some(h) = e.havoc {
+                let base = e.addr;
+                if let Some(d) = self.tm.const_diff(addr, base)
+                    && (d as u32 as i32 as i64) + size as i64 <= 0
+                {
+                    continue;
+                }
+                let (inside, apart) = self.havoc_relation(addr, size, base, &h);
+                if self.implied(apart) {
+                    continue;
+                }
+                let off = self.tm.sub(addr, base);
+                let ca = self.tm.add(h.canon, off);
+                if self.implied(inside) {
+                    return self.tm.load(h.mem, ca, size);
+                }
+                if size > 1 {
+                    // Straddles the boundary, or cannot be placed: byte by byte.
+                    slow_at = Some(i);
+                    break;
+                }
+                let fresh = self.tm.load(h.mem, ca, 1);
+                let rest = self.read_log(log, i, addr, 1, init);
+                return self.tm.ite(inside, fresh, rest);
+            }
             // A store that can only have landed in another object.
             if let Some((gbase, gsize)) = e.guard
                 && let Some(d) = self.tm.const_diff(addr, gbase)
@@ -519,6 +604,7 @@ impl Ctx {
         }
         // One byte against an entry whose relation is unknown.
         let e = &log[i];
+
         let w = self.tm.width(addr);
         let d = self.tm.sub(addr, e.addr);
         let sz = self.tm.konst(w, e.size as u64);
@@ -743,12 +829,24 @@ pub struct Escaped {
     /// The object's private base address on the C side.
     pub base: T,
     pub size: u32,
+    /// For an object whose size is not a constant (a variable-length array, an `alloca` block):
+    /// its size in bytes, the source's writes to it up to the call (`pre` is unused) and the
+    /// memory that stands for its contents after the call (`post` is unused).
+    pub dynamic: Option<Box<DynEscaped>>,
     pub name: String,
     /// Contents at the call: (offset, size in bytes, value).  The value is None where the C
     /// program left the bytes indeterminate (never written, padding): the binary may hold anything there.
     pub pre: Vec<(u32, u8, Option<T>)>,
     /// Contents after the call: fresh symbols shared by both sides.  Empty if the call does not return.
     pub post: Vec<(u32, u8, T)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DynEscaped {
+    pub size: T,
+    pub log: Vec<Write>,
+    /// None if the call does not return.
+    pub havoc: Option<u32>,
 }
 
 /// Where one 32-bit word of an argument is passed.

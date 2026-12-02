@@ -215,8 +215,13 @@ pub enum EK {
     VaArg(Box<Expr>),
     /// The address of a new object with automatic storage whose size in bytes is the operand
     /// (`alloca`, and the storage of a variable-length array).  The object lives until the
-    /// function returns.
-    Alloca(Box<Expr>),
+    /// function returns.  The operand counts elements of the given size; a variable-length
+    /// array names its declaration (the hidden local that holds its address), must have at
+    /// least one element, and lives until its scope is left (see `VlaLive`).
+    Alloca(Box<Expr>, u32, Option<u32>),
+    /// Control is at a point where only these variable-length array declarations of the
+    /// function are in scope: the objects of the others are dead.
+    VlaLive(Rc<[u32]>),
     /// A modelled inline assembly instruction; the value is what an MRS reads (32 bits).
     Asm(Box<AsmInsn>),
 }

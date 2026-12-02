@@ -7,7 +7,11 @@
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
-use crate::term::T;
+use crate::term::{Node, T};
+use std::collections::HashMap;
+
+/// Extent of the stack below the entry stack pointer that a function may own.
+const FRAME: u64 = 1 << 20;
 
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
@@ -101,6 +105,8 @@ pub struct Machine {
     pub back_targets: Vec<u32>,
     /// Number of events (calls, system instructions) matched so far; kept by the driver.
     pub nev: u32,
+    /// The store being executed also moves the stack pointer (a push).
+    sp_store: bool,
     /// Accesses to the function's stack since tracing was switched on.
     pub trace: Option<Vec<StackAcc>>,
 }
@@ -224,6 +230,7 @@ impl Machine {
             at_start: false,
             back_targets: Vec::new(),
             nev: 0,
+            sp_store: false,
             trace: None,
         }
     }
@@ -296,6 +303,7 @@ impl Machine {
     /// binary stored there before a call is gone when the call returns.
     fn forget_below_sp(&mut self, ctx: &mut Ctx) {
         let Some(sp) = ctx.tm.const_diff(self.regs[13], self.sp0) else {
+            self.forget_below_dynamic_sp(ctx);
             return;
         };
         let sp = sp as u32 as i32 as i64;
@@ -306,6 +314,7 @@ impl Machine {
         };
         for w in log.iter_mut() {
             if w.guard.is_none()
+                && w.havoc.is_none()
                 && let Some(d) = ctx.tm.const_diff(w.addr, sp0)
                 && (d as u32 as i32 as i64) < sp
             {
@@ -326,6 +335,117 @@ impl Machine {
                 w.val = v;
             }
         }
+    }
+
+    /// The same when the stack pointer is at a computed distance from its value at entry (after
+    /// `alloca` or the allocation of a variable-length array): a stored value survives only if
+    /// its address is proved to be at or above the stack pointer.
+    fn forget_below_dynamic_sp(&mut self, ctx: &mut Ctx) {
+        let (sp, sp0) = (self.regs[13], self.sp0);
+        let Some(key) = ctx.region(sp0) else { return };
+        let Some(log) = self.mem.private.get(&key) else {
+            return;
+        };
+        let addrs: Vec<T> = log
+            .iter()
+            .filter(|w| w.guard.is_none() && w.havoc.is_none())
+            .map(|w| w.addr)
+            .collect();
+        let psp = self.frame_pos(ctx, sp);
+        // Addresses at constant offsets: one proof for the lowest covers them all.
+        let lowest = addrs
+            .iter()
+            .filter_map(|&a| ctx.tm.const_diff(a, sp0).map(|d| d as u32 as i32 as i64))
+            .min();
+        let fixed_safe = match lowest {
+            Some(d) => {
+                let p = ctx.tm.konst(32, (FRAME as i64 + d) as u64);
+                let ok = ctx.tm.ule(psp, p);
+                ctx.check(ok).is_ok()
+            }
+            None => true,
+        };
+        let mut verdict: HashMap<T, bool> = HashMap::new();
+        for a in addrs {
+            if verdict.contains_key(&a) {
+                continue;
+            }
+            let safe = if ctx.tm.const_diff(a, sp0).is_some() && fixed_safe {
+                true
+            } else {
+                let p = self.frame_pos(ctx, a);
+                let ok = ctx.tm.ule(psp, p);
+                ctx.check(ok).is_ok()
+            };
+            verdict.insert(a, safe);
+        }
+        let Some(log) = self.mem.private.get_mut(&key) else {
+            return;
+        };
+        for w in log.iter_mut() {
+            if w.guard.is_none() && w.havoc.is_none() && verdict.get(&w.addr) == Some(&false) {
+                self.clobbers += 1;
+                let k = ctx.event_sym(&format!("clob.stack{}", self.clobbers), 8);
+                let mut v = k;
+                for _ in 1..w.size {
+                    v = ctx.tm.concat(k, v);
+                }
+                w.val = v;
+            }
+        }
+    }
+
+    /// Position of a stack address in the span the function may own: its distance from
+    /// `FRAME` bytes below the entry stack pointer.
+    fn frame_pos(&self, ctx: &mut Ctx, a: T) -> T {
+        let d = ctx.tm.sub(a, self.sp0);
+        ctx.tm.add_const(d, FRAME)
+    }
+
+    /// `(x >> k) << k` for an address `x` in the frame: the entry stack pointer is a multiple
+    /// of 8, so rounding down rounds the offset.  (Compilers align a stack pointer they moved
+    /// by a computed amount; without this the result no longer reads as a frame address.)
+    fn realign(&self, ctx: &mut Ctx, x: T, k: u8) -> Option<T> {
+        if !(1..=3).contains(&k) {
+            return None;
+        }
+        let (base, off) = ctx.private_split(x)?;
+        if base != self.sp0 {
+            return None;
+        }
+        let hi = ctx.tm.extract(off, k, 32 - k);
+        let lo = ctx.tm.konst(k, 0);
+        let off = ctx.tm.concat(hi, lo);
+        Some(ctx.tm.add(base, off))
+    }
+
+    /// Rewrite the parts `((x >> k) << k)` of a sum whose `x` is a frame address.
+    fn realigned(&self, ctx: &mut Ctx, t: T) -> T {
+        let (terms, k0) = ctx.tm.linear(t);
+        let mut rest = Vec::with_capacity(terms.len());
+        let mut found = Vec::new();
+        for (x, c) in terms {
+            let k = c.trailing_zeros() as u8;
+            let inner = match ctx.tm.node(x) {
+                Node::ZExt(e) if c == 1 << k && (1..=3).contains(&k) => match ctx.tm.node(*e) {
+                    Node::Extract(y, lo) if *lo == k && ctx.tm.width(*e) == 32 - k => Some(*y),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match inner.and_then(|y| self.realign(ctx, y, k)) {
+                Some(r) => found.push(r),
+                None => rest.push((x, c)),
+            }
+        }
+        if found.is_empty() {
+            return t;
+        }
+        let mut out = ctx.tm.mk_sum(32, rest, k0);
+        for r in found {
+            out = ctx.tm.add(out, r);
+        }
+        out
     }
 
     /// A store into the stack must stay inside what the function owns: its own frame and its
@@ -356,7 +476,6 @@ impl Machine {
             }
             None => {
                 // off + FRAME < FRAME + top - size + 1, unsigned: within [-FRAME, top - size].
-                const FRAME: u64 = 1 << 20;
                 let lhs = ctx.tm.add_const(off, FRAME);
                 let lim = ctx.tm.konst(32, (FRAME as i64 + top - size as i64 + 1) as u64);
                 let ok = ctx.tm.ult(lhs, lim);
@@ -378,6 +497,36 @@ impl Machine {
         };
         if let Some(e) = err {
             self.vol_err = Some(e);
+            return;
+        }
+        // With a frame of computed size the store must also be proved to land in its live
+        // part, at or above the stack pointer: below it an interrupt may overwrite the value
+        // at any time.  (With constant offsets the same mistake shows at the next call, which
+        // forgets what lies below; a store that moves the stack pointer itself is exempt.)
+        let sp = self.regs[13];
+        if self.sp_store || (ctx.tm.as_const(off).is_some() && ctx.tm.const_diff(sp, self.sp0).is_some()) {
+            return;
+        }
+        let (psp, pa) = (self.frame_pos(ctx, sp), self.frame_pos(ctx, addr));
+        let ok = ctx.tm.ule(psp, pa);
+        match ctx.check(ok) {
+            Ok(()) => {}
+            Err(Some(env)) => {
+                self.vol_err = Some(Stop::Mismatch(
+                    format!(
+                        "binary stores {size} byte(s) at {} which may lie below its stack pointer {} (instruction at {:#x})",
+                        ctx.tm.show(addr),
+                        ctx.tm.show(sp),
+                        self.pc
+                    ),
+                    Some(env),
+                ));
+            }
+            Err(None) => {
+                self.vol_err = Some(Stop::Inconclusive(
+                    "store relative to a computed stack pointer: prover gave up".into(),
+                ));
+            }
         }
     }
 
@@ -539,7 +688,8 @@ impl Machine {
                     };
                     (ctx.tm.konst(32, 0), c)
                 } else {
-                    (ctx.tm.shl_c(x, amount as u32), bit(ctx, 32 - amount))
+                    let res = ctx.tm.shl_c(x, amount as u32);
+                    (self.realigned(ctx, res), bit(ctx, 32 - amount))
                 }
             }
             Shift::Lsr => {
@@ -621,6 +771,23 @@ impl Machine {
             None => ctx.tm.konst(32, 0),
         };
         let res = if logical {
+            // Clearing the low bits of a frame address.
+            let mask = match op {
+                DpOp::And => ctx.tm.as_const(y).map(|c| !c & 0xffff_ffff),
+                DpOp::Bic => ctx.tm.as_const(y),
+                _ => None,
+            };
+            if let Some(k) = mask.filter(|c| matches!(c, 1 | 3 | 7)).map(|c| c.count_ones() as u8)
+                && let Some(res) = self.realign(ctx, x, k)
+            {
+                if s {
+                    self.set_nz(ctx, res, sh_carry);
+                }
+                return match rd {
+                    Some(rd) => self.set(rd, res),
+                    None => Flow::Next,
+                };
+            }
             let tm = &mut ctx.tm;
             let res = match op {
                 DpOp::And => tm.and(x, y),
@@ -1024,7 +1191,9 @@ impl Machine {
                 let (a, wb) = self.address(ctx, addr);
                 let v = self.reg(ctx, rt);
                 let v = ctx.tm.trunc(v, size * 8);
+                self.sp_store = matches!(wb, Some((13, _)));
                 self.wr_mem(ctx, a, size, v);
+                self.sp_store = false;
                 if let Some((r, nv)) = wb {
                     self.regs[r as usize] = nv;
                 }
@@ -1046,8 +1215,10 @@ impl Machine {
                 let (a, wb) = self.address(ctx, addr);
                 let a2 = ctx.tm.add_const(a, 4);
                 let (v1, v2) = (self.reg(ctx, rt), self.reg(ctx, rt2));
+                self.sp_store = matches!(wb, Some((13, _)));
                 self.wr_mem(ctx, a, 4, v1);
                 self.wr_mem(ctx, a2, 4, v2);
+                self.sp_store = false;
                 if let Some((r, nv)) = wb {
                     self.regs[r as usize] = nv;
                 }
@@ -1103,6 +1274,7 @@ impl Machine {
                 };
                 let end = if before { start } else { ctx.tm.add_const(base, 4 * n) };
                 let mut k = 0u64;
+                self.sp_store = rn == 13 && wback;
                 for r in 0..16u8 {
                     if regs >> r & 1 == 1 {
                         let a = ctx.tm.add_const(start, 4 * k);
@@ -1111,6 +1283,7 @@ impl Machine {
                         k += 1;
                     }
                 }
+                self.sp_store = false;
                 if wback {
                     self.regs[rn as usize] = end;
                 }

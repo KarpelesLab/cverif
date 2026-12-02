@@ -328,7 +328,7 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
                 out.insert(*g);
             }
             EK::Load(l) => lv(l, out),
-            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Func(_) | EK::Prev => {}
+            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Func(_) | EK::Prev | EK::VlaLive(_) => {}
             EK::Deref(a)
             | EK::Member(a, _)
             | EK::BitField(a, ..)
@@ -339,7 +339,7 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
             | EK::BitNot(a)
             | EK::VaStart(a)
             | EK::VaArg(a)
-            | EK::Alloca(a)
+            | EK::Alloca(a, ..)
             | EK::LogNot(a) => rv(a, out),
             EK::Asm(a) => {
                 if let Some(x) = &a.input {
@@ -734,6 +734,15 @@ fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     }
 }
 
+/// Largest `alloca` block or variable-length array, in bytes: a program that allocates more
+/// than its stack can hold has no defined behaviour, and no stack of a microcontroller holds
+/// this much.  (The bound also keeps a frame well inside the megabyte below the entry stack
+/// pointer that the machine model takes to be the function's own.)
+pub const MAX_DYN: u32 = 0x1_0000;
+
+/// Most objects of dynamic size created on one path.
+const MAX_DYN_OBJECTS: u32 = 8;
+
 /// Longest memset/memcpy that is modelled as individual memory writes.
 pub const MAX_MEM_INLINE: u64 = 1024;
 
@@ -759,6 +768,10 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
 struct Frame {
     func: u32,
     locals: Vec<T>,
+    /// Objects allocated with `alloca` or for variable-length arrays; they die with the frame.
+    allocas: Vec<T>,
+    /// Live variable-length arrays: (declaration, object).
+    vlas: Vec<(u32, T)>,
     /// Base of the variable-argument area of a variadic function.
     va: Option<T>,
 }
@@ -908,6 +921,10 @@ pub struct CExec<'a> {
     pub str_bases: HashMap<T, u32>,
     /// Live local objects: base -> (size, name).
     objs: HashMap<T, (u32, String)>,
+    /// Those among them whose size is not a constant: base -> size in bytes.
+    dyn_objs: HashMap<T, T>,
+    /// Number of objects of dynamic size created on this path.
+    dyn_count: u32,
     /// Live local objects whose address has been passed to an external function.
     escaped: Vec<T>,
     /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
@@ -1001,6 +1018,8 @@ impl<'a> CExec<'a> {
             consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
+            dyn_objs: HashMap::new(),
+            dyn_count: 0,
             escaped: Vec::new(),
             indirect: Vec::new(),
             volatile: Vec::new(),
@@ -1084,13 +1103,23 @@ impl<'a> CExec<'a> {
             if !ctx.may_point_into(addr, &e) {
                 continue;
             }
-            if size > e.size {
+            if e.dyn_size.is_none() && size > e.size {
                 continue;
             }
             let off = ctx.tm.sub(addr, e.base);
-            let lim = ctx.tm.konst(32, (e.size - size) as u64 + 1);
-            let within = ctx.tm.ult(off, lim);
-            let osize = ctx.tm.konst(32, e.size as u64);
+            let (within, osize) = match e.dyn_size {
+                Some(total) => {
+                    let n = ctx.tm.konst(32, size as u64);
+                    let fits = ctx.tm.ule(n, total);
+                    let room = ctx.tm.sub(total, n);
+                    let low = ctx.tm.ule(off, room);
+                    (ctx.tm.and(fits, low), total)
+                }
+                None => {
+                    let lim = ctx.tm.konst(32, (e.size - size) as u64 + 1);
+                    (ctx.tm.ult(off, lim), ctx.tm.konst(32, e.size as u64))
+                }
+            };
             let after = ctx.tm.ule(osize, off);
             let back = ctx.tm.sub(e.base, addr);
             let n = ctx.tm.konst(32, size as u64);
@@ -1225,6 +1254,7 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.dyn_bounds(ctx, addr, size)?;
         self.whole_object_access(ctx, addr, size)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().unqual(ty) == BOOL {
@@ -1239,6 +1269,7 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
+        self.dyn_bounds(ctx, addr, size)?;
         self.not_const_object(ctx, addr, size);
         self.whole_object_access(ctx, addr, size)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
@@ -1279,8 +1310,83 @@ impl<'a> CExec<'a> {
     }
 
     /// A new object of `n` bytes with automatic storage (`alloca`, a variable-length array).
-    fn alloca(&mut self, _ctx: &mut Ctx, _n: T) -> R<T> {
-        Err(Stop::Unsupported("alloca".into()))
+    ///
+    /// Its contents are indeterminate and it is private until its address is handed out, like
+    /// any other local.  With a size the path pins to one value it *is* like any other local.
+    /// Otherwise the size stays a term; the program is only defined if the block fits the
+    /// stack, which is taken to mean at most [`MAX_DYN`] bytes.
+    fn alloca(&mut self, ctx: &mut Ctx, n: T) -> R<T> {
+        let n = ctx.tm.resize(n, 32, false);
+        self.temps += 1;
+        let fname = &self.prog().funcs[self.frames.last().unwrap().func as usize].name;
+        let name = format!("&{fname}.<alloca>#{}@{}~{}", self.temps, self.activations, ctx.seg);
+        let base = ctx.private_base(&name);
+        // What the binary allocates is aligned for any object.
+        let low = ctx.tm.extract(base, 0, 3);
+        let z3 = ctx.tm.konst(3, 0);
+        let aligned = ctx.tm.eq(low, z3);
+        if !ctx.ub.contains(&aligned) {
+            ctx.ub.push(aligned);
+        }
+        match ctx.unique_value(n) {
+            Some(c) if c <= MAX_DYN as u64 => {
+                self.objs.insert(base, (c as u32, name));
+            }
+            Some(_) => return Err(Stop::Undefined),
+            None => {
+                self.dyn_count += 1;
+                if self.dyn_count > MAX_DYN_OBJECTS {
+                    return Err(Stop::Truncated("limit on dynamic stack allocations per path".into()));
+                }
+                let max = ctx.tm.konst(32, MAX_DYN as u64);
+                let fits = ctx.tm.ule(n, max);
+                ctx.assume(fits)?;
+                self.objs.insert(base, (0, name));
+                self.dyn_objs.insert(base, n);
+            }
+        }
+        self.frames.last_mut().unwrap().allocas.push(base);
+        Ok(base)
+    }
+
+    /// End the life of the variable-length arrays of the current activation whose declaration
+    /// satisfies `dead`.
+    fn kill_vlas(&mut self, dead: impl Fn(u32) -> bool) {
+        let frame = self.frames.last_mut().unwrap();
+        let mut gone = Vec::new();
+        frame.vlas.retain(|&(d, base)| {
+            if dead(d) {
+                gone.push(base);
+            }
+            !dead(d)
+        });
+        frame.allocas.retain(|b| !gone.contains(b));
+        for l in gone {
+            self.dyn_objs.remove(&l);
+            self.mem.private.remove(&l);
+            self.objs.remove(&l);
+            self.escaped.retain(|&e| e != l);
+            self.mem.exposed.retain(|e| e.base != l);
+        }
+    }
+
+    /// An access to an object of dynamic size lies inside it.
+    fn dyn_bounds(&mut self, ctx: &mut Ctx, addr: T, size: u32) -> R<()> {
+        if self.dyn_objs.is_empty() {
+            return Ok(());
+        }
+        let Some((base, off)) = ctx.private_split(addr) else {
+            return Ok(());
+        };
+        let Some(&total) = self.dyn_objs.get(&base) else {
+            return Ok(());
+        };
+        let n = ctx.tm.konst(32, size as u64);
+        let fits = ctx.tm.ule(n, total);
+        let room = ctx.tm.sub(total, n);
+        let low = ctx.tm.ule(off, room);
+        let ok = ctx.tm.and(fits, low);
+        ctx.assume(ok)
     }
 
     /// A fresh private object for a temporary (structure results, compound literals).
@@ -1934,9 +2040,30 @@ impl<'a> CExec<'a> {
                 ctx.mem_write(&mut self.mem, a, 4, next);
                 Ok(ctx.tm.trunc(raw, p.bits(e.ty)))
             }
-            EK::Alloca(size) => {
-                let n = self.eval(ctx, size)?;
-                self.alloca(ctx, n)
+            EK::Alloca(count, es, decl) => {
+                let n = self.eval(ctx, count)?;
+                let n = ctx.tm.resize(n, 32, false);
+                if let Some(d) = decl {
+                    // An array has at least one element, and its size is representable.
+                    let zero = ctx.tm.konst(32, 0);
+                    let some = ctx.tm.ne(n, zero);
+                    ctx.assume(some)?;
+                    let max = ctx.tm.konst(32, (MAX_DYN / (*es).max(1)) as u64);
+                    let fits = ctx.tm.ule(n, max);
+                    ctx.assume(fits)?;
+                    // Reaching the declaration again ends the life of the previous object.
+                    self.kill_vlas(|x| x == *d);
+                }
+                let bytes = ctx.tm.scale(n, *es as u64);
+                let base = self.alloca(ctx, bytes)?;
+                if let Some(d) = decl {
+                    self.frames.last_mut().unwrap().vlas.push((*d, base));
+                }
+                Ok(base)
+            }
+            EK::VlaLive(live) => {
+                self.kill_vlas(|x| !live.contains(&x));
+                Ok(ctx.tm.konst(32, 0))
             }
             EK::Asm(a) => {
                 let mut args = Vec::new();
@@ -2539,6 +2666,33 @@ impl<'a> CExec<'a> {
             let base = self.escaped[i];
             i += 1;
             let (size, name) = self.objs[&base].clone();
+            if let Some(&total) = self.dyn_objs.get(&base) {
+                // Every byte the program wrote is in the object's log; a pointer stored there
+                // hands over what it points to.
+                let log = ctx
+                    .region(base)
+                    .and_then(|r| self.mem.private.get(&r))
+                    .cloned()
+                    .unwrap_or_default();
+                for w in &log {
+                    if w.havoc.is_none() && w.size == 4 {
+                        self.note_escape(ctx, w.val);
+                    }
+                }
+                out.push(Escaped {
+                    base,
+                    size: 0,
+                    dynamic: Some(Box::new(crate::sym::DynEscaped {
+                        size: total,
+                        log,
+                        havoc: None,
+                    })),
+                    name,
+                    pre: Vec::new(),
+                    post: Vec::new(),
+                });
+                continue;
+            }
             let mut pre = Vec::new();
             let mut off = 0;
             while off < size {
@@ -2561,6 +2715,7 @@ impl<'a> CExec<'a> {
             out.push(Escaped {
                 base,
                 size,
+                dynamic: None,
                 name,
                 pre,
                 post: Vec::new(),
@@ -2572,12 +2727,20 @@ impl<'a> CExec<'a> {
                 self.mem.exposed.push(crate::sym::Exposed {
                     base: e.base,
                     size: e.size,
+                    dyn_size: e.dynamic.as_ref().map(|d| d.size),
                     since: self.mem.epoch + 1,
                 });
             }
         }
         if !noreturn {
-            for e in &mut out {
+            for (j, e) in out.iter_mut().enumerate() {
+                if let Some(d) = &mut e.dynamic {
+                    // The callee may have written all of it: unknown contents from here on.
+                    let id = crate::sym::HAVOC_BASE + ((ctx.seg & 0xff) << 20) + ((k as u32 & 0x3fff) << 6) + (j as u32 & 63);
+                    d.havoc = Some(id);
+                    ctx.mem_havoc(&mut self.mem, e.base, d.size, id, e.base);
+                    continue;
+                }
                 let mut off = 0;
                 while off < e.size {
                     let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
@@ -2703,7 +2866,13 @@ impl<'a> CExec<'a> {
                 self.restricts.push((v, self.access_seq + 1));
             }
         }
-        self.frames.push(Frame { func: fid, locals, va });
+        self.frames.push(Frame {
+            func: fid,
+            locals,
+            va,
+            allocas: Vec::new(),
+            vlas: Vec::new(),
+        });
         for &(e, want) in assume {
             let v = self.eval(ctx, e)?;
             let nz = ctx.tm.nonzero(v);
@@ -2728,7 +2897,8 @@ impl<'a> CExec<'a> {
         }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
-        for l in frame.locals {
+        for l in frame.locals.into_iter().chain(frame.allocas) {
+            self.dyn_objs.remove(&l);
             self.mem.private.remove(&l);
             self.objs.remove(&l);
             self.escaped.retain(|&e| e != l);
@@ -2750,6 +2920,11 @@ impl<'a> CExec<'a> {
             ctx.step()?;
             if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
                 if !skip_cut && self.cut_blocks.contains(&b) {
+                    if !self.dyn_objs.is_empty() {
+                        return Err(Stop::Unsupported(
+                            "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
+                        ));
+                    }
                     self.cut_snaps.push(CutSnap {
                         block: b,
                         mem: self.mem.clone(),
