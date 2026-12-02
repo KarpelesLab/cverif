@@ -715,6 +715,35 @@ impl Terms {
             // An unsigned remainder `x mod d` (recorded by `urem` when it built the term) is
             // below d.
             Node::Sum(..) if matches!(self.rem_facts.get(&t), Some(&(_, _, false))) => self.rem_facts[&t].1 - 1,
+            // The unsigned remainder `x - d * (x / d)`, possibly computed in a narrower type.
+            Node::Sum(ref ts, 0) if ts.len() == 2 => {
+                let unext = |t: T| match *self.node(t) {
+                    Node::ZExt(a) => a,
+                    _ => t,
+                };
+                let rem = [(0, 1), (1, 0)].iter().find_map(|&(i, j)| {
+                    let ((x, cx), (q, cq)) = (ts[i], ts[j]);
+                    match *self.node(unext(q)) {
+                        Node::UDiv(n, d) if n == unext(x) && cx == 1 => self
+                            .as_const(d)
+                            .filter(|&d| d > 0 && cq & mask(w) == d.wrapping_neg() & mask(w)),
+                        _ => None,
+                    }
+                });
+                match rem {
+                    Some(d) => d - 1,
+                    None => {
+                        let mut acc = Some(0u128);
+                        for &(x, c) in ts.iter() {
+                            acc = acc.and_then(|a| {
+                                let v = a + c as u128 * self.ubound(x, depth + 1) as u128;
+                                (v <= mask(w) as u128).then_some(v)
+                            });
+                        }
+                        acc.map_or(mask(w), |v| v as u64)
+                    }
+                }
+            }
             Node::Sum(ref ts, k) => {
                 let mut acc = Some(k as u128);
                 for &(x, c) in ts.iter() {
