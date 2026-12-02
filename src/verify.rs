@@ -200,6 +200,7 @@ struct Job<'a> {
 /// The frame of the caller is not the function's to modify: every store the binary makes at or
 /// above its initial stack pointer must fall inside its own stack-passed arguments.
 fn check_caller_frame(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
+    check_result_slot(ctx, job, m)?;
     let sp0 = job.regs[13];
     let Some(log) = m.mem.private.get(&sp0) else {
         return Ok(());
@@ -245,6 +246,52 @@ fn check_caller_frame(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
             Err(None) => {
                 return Err(Stop::Inconclusive(
                     "a store relative to the stack pointer: prover gave up on whether it stays in the frame".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The memory the caller provides for a structure result ends with the structure: the binary
+/// must not store past it.
+fn check_result_slot(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
+    let Some(slot) = job.ret_slot else { return Ok(()) };
+    let Some(log) = m.mem.private.get(&slot) else {
+        return Ok(());
+    };
+    let f = &job.prog.funcs[job.fid as usize];
+    let len = job.prog.size_of(f.ty.ret).unwrap_or(0) as u64;
+    let stores: Vec<(T, u8)> = log.iter().map(|w| (w.addr, w.size)).collect();
+    for (addr, size) in stores {
+        let off = ctx.tm.sub(addr, slot);
+        if let Some(o) = ctx.tm.as_const(off)
+            && o + size as u64 <= len
+        {
+            continue;
+        }
+        let ok = if size as u64 <= len {
+            let lim = ctx.tm.konst(32, len - size as u64 + 1);
+            ctx.tm.ult(off, lim)
+        } else {
+            ctx.tm.konst(1, 0)
+        };
+        match ctx.check(ok) {
+            Ok(()) => {}
+            Err(Some(env)) => {
+                let mut memo = Default::default();
+                let o = ctx.tm.eval(off, &env, &mut memo) as u32 as i32;
+                return Err(Stop::Mismatch(
+                    format!(
+                        "binary stores {size} byte(s) outside the {len}-byte result object (offset {o}) for {}",
+                        witness(ctx, &env)
+                    ),
+                    Some(env),
+                ));
+            }
+            Err(None) => {
+                return Err(Stop::Inconclusive(
+                    "a store relative to the result object: prover gave up on whether it stays inside".into(),
                 ));
             }
         }
