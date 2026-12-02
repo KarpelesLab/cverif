@@ -30,13 +30,14 @@ jobs:
       - uses: actions/checkout@v7
 
       # The end-to-end tests compile C with arm-none-eabi-gcc at several
-      # optimisation levels and verify the result. They skip themselves when
-      # the cross compiler is absent, so only the Linux job runs them.
-      - name: Install ARM cross compiler
+      # optimisation levels and verify the result; tests/qemu_diff.rs runs the
+      # executor against QEMU's Cortex-M models. They skip themselves when
+      # the cross compiler (or QEMU) is absent, so only the Linux job runs them.
+      - name: Install ARM cross compiler and QEMU
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
           arm-none-eabi-gcc --version
 
       - name: Install Rust

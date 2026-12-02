@@ -1046,6 +1046,11 @@ Tests skip themselves when the compiler they need is not installed.
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
 of the whole suite.
+`tests/qemu_diff.rs` runs random Thumb
+instructions, IT blocks and short sequences on QEMU's Cortex-M0, M3, M4 and M33
+boards (`qemu-system-arm`) and compares registers, flags, memory and faults with
+the symbolic executor; `CVERIF_QEMU_CASES=<n>` sets the cases per core (default
+10000).
 
 ## License
 
