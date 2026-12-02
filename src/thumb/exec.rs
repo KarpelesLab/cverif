@@ -1284,6 +1284,9 @@ impl Machine {
             }
             Op::LoadDual { rt, rt2, addr } => {
                 let (a, wb) = self.address(ctx, addr);
+                if self.misaligned_word(ctx, a) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let a2 = ctx.tm.add_const(a, 4);
                 let v1 = self.rd_mem(ctx, image, a, 4);
                 let v2 = self.rd_mem(ctx, image, a2, 4);
@@ -1296,6 +1299,9 @@ impl Machine {
             }
             Op::StoreDual { rt, rt2, addr } => {
                 let (a, wb) = self.address(ctx, addr);
+                if self.misaligned_word(ctx, a) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let a2 = ctx.tm.add_const(a, 4);
                 let (v1, v2) = (self.reg(ctx, rt), self.reg(ctx, rt2));
                 self.sp_store = matches!(wb, Some((13, _)));
@@ -1315,6 +1321,9 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                if self.misaligned_word(ctx, base) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let start = if before {
                     ctx.tm.add_const(base, (4 * n).wrapping_neg())
                 } else {
@@ -1350,6 +1359,9 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                if self.misaligned_word(ctx, base) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let start = if before {
                     ctx.tm.add_const(base, (4 * n).wrapping_neg())
                 } else {
@@ -1804,6 +1816,33 @@ impl Machine {
         }
     }
 
+    /// Is `addr` known not to be a multiple of four?  LDRD/STRD and LDM/STM/PUSH/POP fault on
+    /// such an address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1; ARMv6-M and ARMv8-M
+    /// likewise), so executing one is a trap, not an access.  Only constant addresses and
+    /// constant offsets from the (8-byte aligned) entry stack pointer are decided here.
+    fn misaligned_word(&self, ctx: &mut Ctx, addr: T) -> bool {
+        let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
+        v.is_some_and(|v| v & 3 != 0)
+    }
+
+    /// Bits [1:0] of SP are SBZP: writing a non-zero value to them is UNPREDICTABLE (ARMv7-M
+    /// A5.1.3; the pseudocode, ARMv6-M and ARMv8-M ignore them, so `add sp, #2` leaves SP as it
+    /// was).  The stack pointer is word-aligned at entry, so a change by a multiple of four keeps
+    /// it aligned.
+    fn sp_stays_aligned(&self, ctx: &mut Ctx, before: T) -> bool {
+        let sp = self.regs[13];
+        if let Some(d) = ctx.tm.const_diff(sp, before) {
+            return d & 3 == 0;
+        }
+        if let Some(v) = ctx.tm.as_const(sp) {
+            return v & 3 == 0;
+        }
+        let low = ctx.tm.extract(sp, 0, 2);
+        let zero = ctx.tm.konst(2, 0);
+        let aligned = ctx.tm.eq(low, zero);
+        ctx.implied(aligned)
+    }
+
     pub fn run(&mut self, ctx: &mut Ctx, image: &Image, lr0: T, classify: &dyn Fn(u32) -> Callee) -> R<Exit> {
         if let Some(t) = self.resume_jump.take()
             && let Some(exit) = self.jump(ctx, image, t, lr0, classify, None)?
@@ -1859,9 +1898,15 @@ impl Machine {
                     continue;
                 }
             }
+            let sp_before = self.regs[13];
             let flow = self.exec(ctx, image, insn)?;
             if let Some(e) = self.vol_err.take() {
                 return Err(e);
+            }
+            if self.regs[13] != sp_before && !self.sp_stays_aligned(ctx, sp_before) {
+                return Err(Stop::Unsupported(format!(
+                    "instruction at {pc:#x} may write an unaligned value to the stack pointer (UNPREDICTABLE)"
+                )));
             }
             let exit = match flow {
                 Flow::Next => {

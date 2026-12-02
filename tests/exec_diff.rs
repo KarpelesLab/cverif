@@ -7,6 +7,8 @@
 //! every flag (made observable by a trailing sequence of conditional moves), every memory
 //! write and the path of executed instructions.
 
+#![allow(clippy::needless_range_loop)]
+
 #[path = "support/armsim.rs"]
 mod armsim;
 
@@ -128,7 +130,7 @@ struct Outcome {
 }
 
 /// Reference run.  `Err` means the reference does not model the case.
-fn run_reference(image: &Image, st: &State) -> Result<(Outcome, HashMap<u32, u8>), String> {
+fn run_reference(image: &Image, st: &State, mode: Mode) -> Result<(Outcome, HashMap<u32, u8>), String> {
     let mut mem = SparseMem::new(st.seed);
     mem.image.push((CODE, image.segments[0].data.clone()));
     let mut cpu = Cpu::new();
@@ -151,6 +153,9 @@ fn run_reference(image: &Image, st: &State) -> Result<(Outcome, HashMap<u32, u8>
             Ok(()) => {}
             Err(armsim::Stop::Udf) => break End::Trap,
             Err(armsim::Stop::Event(name)) => break End::Event(name),
+            // The executor decides alignment only for constant addresses.
+            Err(armsim::Stop::Unaligned(_)) if mode == Mode::Concrete => break End::Trap,
+            Err(armsim::Stop::Unaligned(_)) => return Err("alignment fault".into()),
             Err(e) => return Err(format!("{e:?}")),
         }
     };
@@ -321,7 +326,7 @@ fn disasm_hint(code: &[u8]) -> String {
 fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
     stats.cases += 1;
     let image = image_for(code);
-    let (want, reads) = match run_reference(&image, st) {
+    let (want, reads) = match run_reference(&image, st, mode) {
         Ok(x) => x,
         Err(why) => {
             // Which encodings does the executor accept that the reference does not model?
@@ -774,6 +779,75 @@ fn flag_chains() {
         }
     }
     report("flag chains", &stats);
+}
+
+/// Executor bugs found by running the same cases on QEMU (`tests/qemu_diff.rs`).
+#[test]
+fn qemu_regressions() {
+    let state = |regs: &[(usize, u32)]| {
+        let mut st = State {
+            r: [0x100; 15],
+            flags: [false; 4],
+            seed: 7,
+        };
+        st.r[13] = SP;
+        st.r[14] = RET;
+        for &(i, v) in regs {
+            st.r[i] = v;
+        }
+        st
+    };
+    let bytes = |hws: &[u16]| hws.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+    // Writing a value with bits [1:0] set to SP is UNPREDICTABLE (ARMv7-M A5.1.3); cores ignore
+    // the two bits, so the executor must not compute with them.
+    type Case = (&'static [u16], &'static [(usize, u32)]);
+    let unaligned_sp: &[Case] = &[
+        (&[0x4685], &[(0, SP + 2)]),    // mov sp, r0
+        (&[0x4485], &[(0, 6)]),         // add sp, r0
+        (&[0xf85d, 0x7b06], &[]),       // ldr r7, [sp], #6
+        (&[0xf84d, 0x7d07], &[]),       // str r7, [sp, #-7]!
+        (&[0xebad, 0x0d00], &[(0, 1)]), // sub.w sp, sp, r0
+    ];
+    for (code, regs) in unaligned_sp {
+        let image = image_for(&bytes(code));
+        for &mode in MODES {
+            let r = run_symbolic(&image, &state(regs), mode, &HashMap::new());
+            assert!(r.is_err(), "{code:04x?} ({mode:?}) accepted: {r:x?}");
+        }
+        // Still accepted when SP stays word-aligned.
+        let aligned: Vec<(usize, u32)> = regs.iter().map(|&(i, v)| (i, v & !3)).collect();
+        if code.len() == 1 {
+            let r = run_symbolic(&image, &state(&aligned), Mode::Concrete, &HashMap::new());
+            assert!(r.is_ok(), "{code:04x?} refused with an aligned SP: {r:?}");
+        }
+    }
+    // LDRH / LDRB / LDRSH / LDRSB with Rt=15 and writeback are UNPREDICTABLE, not memory
+    // hints (ARMv7-M tables A5-19 and A5-20).
+    for code in [
+        [0xf833u16, 0xfb01],
+        [0xf813, 0xfd01],
+        [0xf933, 0xf902],
+        [0xf913, 0xff01],
+    ] {
+        let image = image_for(&bytes(&code));
+        let r = run_symbolic(&image, &state(&[(3, 0x2000_0100)]), Mode::Concrete, &HashMap::new());
+        assert!(r.is_err(), "{code:04x?} accepted: {r:x?}");
+    }
+    // LDM / STM / LDRD / STRD at an address that is not word-aligned always fault (ARMv7-M
+    // A3.2.1): a trap, not an access.
+    for code in [
+        &[0xc806u16][..],
+        &[0xc006],
+        &[0xe9d0, 0x2300],
+        &[0xe9c0, 0x2300],
+        &[0xe890, 0x0006],
+    ] {
+        let image = image_for(&bytes(code));
+        let r = run_symbolic(&image, &state(&[(0, 0x2000_0102)]), Mode::Concrete, &HashMap::new());
+        assert!(matches!(r, Ok(Outcome { end: End::Trap, .. })), "{code:04x?}: {r:x?}");
+        let r = run_symbolic(&image, &state(&[(0, 0x2000_0100)]), Mode::Concrete, &HashMap::new());
+        assert!(matches!(r, Ok(Outcome { end: End::Return, .. })), "{code:04x?}: {r:x?}");
+    }
 }
 
 #[allow(dead_code)]

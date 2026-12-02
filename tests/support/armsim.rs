@@ -89,6 +89,9 @@ pub enum Stop {
     Unpredictable(u32),
     /// Interworking branch to an address with bit 0 clear (a fault on M-profile cores).
     ArmState(u32),
+    /// LDM / STM / PUSH / POP / LDRD / STRD at an address that is not word-aligned: these
+    /// always fault (ARMv7-M A3.2.1), whatever CCR.UNALIGN_TRP says.
+    Unaligned(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +249,7 @@ impl Cpu {
         let wide = hw1 >> 11 >= 0b11101;
         let len = if wide { 4 } else { 2 };
         let in_it = self.it & 0xf != 0;
+        let mid_block = in_it && self.it & 0xf != 0x8;
         let mut run = true;
         if in_it {
             run = self.cond((self.it >> 4) as u32);
@@ -259,12 +263,26 @@ impl Cpu {
         if !run {
             return Ok(());
         }
-        if wide {
+        let sp = self.r[13];
+        let res = if wide {
             let hw2 = bus.read(at.wrapping_add(2), 2);
             self.exec32(bus, at, hw1, hw2)
         } else {
             self.exec16(bus, at, hw1, in_it)
+        };
+        // Bits [1:0] of SP are SBZP: writing a non-zero value to them is UNPREDICTABLE
+        // (ARMv7-M A5.1.3).
+        // A branch inside an IT block must be its last instruction (`if InITBlock() &&
+        // !LastInITBlock() then UNPREDICTABLE` in the descriptions of B, BX, BL, POP, LDM, ...).
+        if res.is_ok() && (self.r[13] & 3 != 0 && self.r[13] != sp || mid_block && self.pc != at.wrapping_add(len)) {
+            let enc = if wide {
+                hw1 << 16 | bus.read(at.wrapping_add(2), 2)
+            } else {
+                hw1
+            };
+            return Err(Stop::Unpredictable(enc));
         }
+        res
     }
 
     fn exec16(&mut self, bus: &mut dyn Bus, at: u32, w: u32, in_it: bool) -> Res {
@@ -477,6 +495,9 @@ impl Cpu {
                     return Err(Stop::Unpredictable(w));
                 }
                 let mut addr = self.r[n];
+                if addr & 3 != 0 {
+                    return Err(Stop::Unaligned(addr));
+                }
                 for i in 0..8 {
                     if list >> i & 1 != 0 {
                         if i == n && list & ((1 << i) - 1) != 0 {
@@ -495,6 +516,9 @@ impl Cpu {
                     return Err(Stop::Unpredictable(w));
                 }
                 let mut addr = self.r[n];
+                if addr & 3 != 0 {
+                    return Err(Stop::Unaligned(addr));
+                }
                 for i in 0..8 {
                     if list >> i & 1 != 0 {
                         self.r[i] = bus.read(addr, 4);
@@ -733,6 +757,11 @@ impl Cpu {
             }
             let lsb = ((hw2 >> 12) & 7) << 2 | ((hw2 >> 6) & 3);
             let low5 = hw2 & 31;
+            // Saturation and bit-field instructions: bit 10 of the first halfword and bit 5 of the
+            // second are (0), UNPREDICTABLE when set.
+            if hw1 & 0x100 != 0 && (hw1 & 0x400 != 0 || hw2 & 0x20 != 0) {
+                return Err(Stop::Unpredictable(enc));
+            }
             match (hw1 >> 4) & 31 {
                 0b00000 | 0b01010 => {
                     let base = if rn == 15 {
@@ -930,6 +959,9 @@ impl Cpu {
                     self.r[hi] = (r >> 32) as u32;
                 }
                 (6, 6) => {
+                    if lo == 15 || lo == hi {
+                        return Err(Stop::Unpredictable(enc)); // UMAAL
+                    }
                     let r = x as u64 * y as u64 + self.r[hi] as u64 + self.r[lo] as u64;
                     self.r[lo] = r as u32;
                     self.r[hi] = (r >> 32) as u32;
@@ -961,6 +993,9 @@ impl Cpu {
         };
         if wback && hw2 >> n & 1 != 0 {
             return Err(Stop::Unpredictable(enc));
+        }
+        if start & 3 != 0 {
+            return Err(Stop::Unaligned(start));
         }
         let mut addr = start;
         let mut target = None;
@@ -1037,6 +1072,9 @@ impl Cpu {
             base.wrapping_sub(imm)
         };
         let addr = if p { off } else { base };
+        if addr & 3 != 0 {
+            return Err(Stop::Unaligned(addr));
+        }
         if load {
             self.r[t as usize] = bus.read(addr, 4);
             self.r[t2 as usize] = bus.read(addr.wrapping_add(4), 4);
@@ -1200,6 +1238,11 @@ impl Cpu {
         }
         if load {
             if t == 15 && size != 4 {
+                // PLD / PLI and the unallocated hints are NOPs, but the forms with writeback
+                // are UNPREDICTABLE (ARMv7-M tables A5-19 and A5-20).
+                if wback.is_some() {
+                    return Err(Stop::Unpredictable(enc));
+                }
                 return Ok(()); // PLD / PLI: memory hints
             }
             let raw = bus.read(addr, size);

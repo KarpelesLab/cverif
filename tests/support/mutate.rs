@@ -735,7 +735,7 @@ pub fn simulate_steps(image: &Image, func: &str, sigs: &HashMap<String, Sig>, in
         }
         match cpu.step(&mut w) {
             Ok(()) => {}
-            Err(armsim::Stop::Udf) => return finish(End::Trap, &cpu, &w, events),
+            Err(armsim::Stop::Udf | armsim::Stop::Unaligned(_)) => return finish(End::Trap, &cpu, &w, events),
             Err(e) => return finish(End::Unknown(format!("{e:?}")), &cpu, &w, events),
         }
     }

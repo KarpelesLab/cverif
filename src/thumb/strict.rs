@@ -132,7 +132,10 @@ fn wide(hw1: u32, hw2: u32, in_it: bool, mid_block: bool) -> bool {
                 let pre_post = rn != 15 && hw1 & 0x80 == 0 && hw2 & 0x800 != 0;
                 let reg_off = rn != 15 && hw1 & 0x80 == 0 && hw2 & 0x800 == 0;
                 if load && rt == 15 && !word {
-                    return reg_off && (rm == 13 || rm == 15); // preload hints
+                    // Preload and unallocated memory hints: with writeback (op2 1xx1xx) or in
+                    // the unprivileged form (1110xx) they are UNPREDICTABLE (ARMv7-M tables
+                    // A5-19 and A5-20).
+                    return (reg_off && (rm == 13 || rm == 15)) || (pre_post && (hw2 >> 8) & 15 != 0b1100);
                 }
                 return (!load && (rt == 15 || rn == 15))
                     || (pre_post && hw2 & 0x100 != 0 && rn == rt)
