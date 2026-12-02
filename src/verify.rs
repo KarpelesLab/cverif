@@ -670,6 +670,24 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
 /// convention; the source's own no-undefined-behaviour conditions exclude it.
 fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let r = m.regs;
+    // Soft-float arithmetic, comparisons and conversions.
+    if let Some(o) = crate::fp::runtime_call(&mut ctx.tm, name, [r[0], r[1], r[2], r[3]]) {
+        *count += 1;
+        match o {
+            crate::fp::Outcome::Value(v) if ctx.tm.width(v) == 64 => {
+                let (lo, hi) = (ctx.tm.extract(v, 0, 32), ctx.tm.extract(v, 32, 32));
+                m.finish_call(ctx, 1000 + *count, Some(lo), Some(hi));
+            }
+            crate::fp::Outcome::Value(v) => m.finish_call(ctx, 1000 + *count, Some(v), None),
+            crate::fp::Outcome::Flags { z, c } => {
+                m.finish_call(ctx, 1000 + *count, Some(r[0]), Some(r[1]));
+                m.regs[2] = r[2];
+                m.regs[3] = r[3];
+                m.set_zc(ctx, z, c);
+            }
+        }
+        return true;
+    }
     let tm = &mut ctx.tm;
     let a64 = tm.concat(r[1], r[0]);
     let b64 = tm.concat(r[3], r[2]);
@@ -1045,11 +1063,15 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         .map(|s| (s.addr, s.data.clone()))
         .collect();
     // Signature check.
-    let scalar = |t| prog.is_scalar(t) && !prog.is_float(t);
+    let scalar = |t| prog.is_scalar(t);
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
     let passable = |t| scalar(t) || record(t);
     if !(f.ty.ret == VOID || passable(f.ty.ret)) || !f.ty.params.iter().all(|&t| passable(t)) || f.ty.variadic {
         out.report.status = Status::Unsupported("non-integer parameter or return type".into());
+        return out;
+    }
+    if image.hard_float && (has_float(prog, f.ty.ret) || f.ty.params.iter().any(|&t| has_float(prog, t))) {
+        out.report.status = Status::Unsupported("hard-float calling convention".into());
         return out;
     }
     // Shared symbolic inputs.
@@ -1459,4 +1481,14 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
         }
     }
     report
+}
+
+/// Does a value of this type contain a floating-point number?
+fn has_float(prog: &Program, t: crate::c::ast::TypeId) -> bool {
+    match prog.ty(t) {
+        Type::Float { .. } => true,
+        Type::Array(e, _) => has_float(prog, *e),
+        Type::Record(r) => prog.records[*r as usize].fields.iter().any(|f| has_float(prog, f.ty)),
+        _ => false,
+    }
 }

@@ -44,6 +44,9 @@ pub struct Image {
     /// Value of the static base register (r9) for code built with read-write position
     /// independence (`-frwpi`): the address its data offsets are relative to.
     pub static_base: Option<u32>,
+    /// Built for the hard-float variant of the procedure call standard: floating-point
+    /// arguments and results travel in VFP registers.
+    pub hard_float: bool,
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -175,6 +178,9 @@ impl Image {
                 });
             }
             let raw = || &bytes[s.offset..s.offset + s.size];
+            if s.name == ".ARM.attributes" && s.offset + s.size <= bytes.len() {
+                img.hard_float |= crate::fp::vfp_args(raw());
+            }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()
                     .split(|&c| c == 0)
