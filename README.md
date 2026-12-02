@@ -15,7 +15,7 @@ It answers two questions at once:
   lowers the binary coverage or is reported as a mismatch.
 
 cverif does not contain or invoke a compiler and does not trust one. The first
-supported target is ARM Thumb-2 (Cortex-M3/M4 class, as produced by
+supported target is ARM Thumb (Cortex-M0/M3/M4, as produced by
 `arm-none-eabi-gcc -mthumb`).
 
 ```
@@ -135,20 +135,28 @@ Granlund–Montgomery condition holds.
 
 ## Current limits
 
-cverif is at an early stage. Known gaps, all reported as `UNSUPPORTED` or
-`BOUNDED` rather than silently accepted:
+cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
+`INCONCLUSIVE` or `BOUNDED` rather than silently accepted, except where noted:
 
 - Loops with an input-dependent trip count are proved up to an exploration
   bound, not by induction.
-- Floating point, bit-fields, variadic function definitions, `volatile`
-  objects, structures passed or returned by value, calls through non-constant
-  function pointers, and inline assembly.
-- Passing the address of a local variable to an external function.
+- Floating point, variadic function definitions, inline assembly, volatile
+  bit-fields, and structures with padding passed by value to external
+  functions.
+- A local variable whose address is stored in a global. (Passing the address
+  of a local to an external function is supported.)
+- Volatile objects: every access the source makes must be reproduced in order,
+  but an *extra* read by the binary of a location the source never touches is
+  not detected.
+- After a local's address has been passed to an external function, pointers
+  obtained later from unknown memory are still assumed not to alias it.
 - Type-based alias analysis and `restrict`: where a compiler relies on them,
   cverif may report a mismatch for an aliasing input that the C standard rules
   out.
-- Targets other than ARMv7-M Thumb-2. Floating-point and DSP instructions are
-  not decoded.
+- Some compiler arithmetic is beyond the prover, for example 64-bit division
+  by a constant expanded inline.
+- Targets other than Thumb (Cortex-M0, M3 and M4 are tested). Floating-point
+  instructions are not decoded.
 - The C front end is its own implementation and uses built-in versions of the
   common standard headers; unusual GNU extensions may not parse.
 
@@ -161,9 +169,11 @@ cargo test --release
 
 The crate has no dependencies. The end-to-end tests compile the corpus in
 `tests/corpus` with `arm-none-eabi-gcc` at `-O0`, `-O1`, `-O2`, `-O3`, `-Os`
-and `-Og`, require every function to be proved at every level, and require
-ten deliberately altered builds to be rejected at every level. They skip
-themselves when the cross compiler is not installed.
+and `-Og` for Cortex-M3 (and again for Cortex-M0 and M4), require every
+function to be proved at every level, and require deliberately altered builds
+to be rejected. They skip themselves when the cross compiler is not installed.
+`tests/core_fuzz.rs` checks the term normaliser and the prover against an
+independent reference evaluator.
 
 ## License
 
