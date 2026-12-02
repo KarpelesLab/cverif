@@ -7,7 +7,14 @@
 //! function side by side on concrete inputs: if those runs differ observably the verifier
 //! vouched for code that does not behave like the source.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::needless_range_loop,
+    clippy::manual_range_contains,
+    clippy::manual_is_multiple_of,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
 
 use super::armsim::{self, Bus, Cpu};
 use cverif::c::ast::{Program, Type};
@@ -306,6 +313,8 @@ pub struct Sig {
     pub floats: Vec<(u32, bool)>,
     /// The result is an integer narrower than a word (conversions to it can overflow).
     pub ret_narrow: bool,
+    /// A result narrower than a word, which the callee extends: (bits, signed).
+    pub ret_fit: Option<(u32, bool)>,
     /// Bits of r0 that carry the result (a small structure may have padding).
     pub ret_mask: u32,
 }
@@ -321,6 +330,7 @@ impl Sig {
             pointers: Vec::new(),
             floats: Vec::new(),
             ret_narrow: false,
+            ret_fit: None,
             ret_mask: !0,
         }
     }
@@ -385,6 +395,11 @@ pub fn signatures(prog: &Program) -> HashMap<String, Sig> {
             floats,
             ret_narrow: matches!(prog.ty(f.ty.ret), Type::Bool | Type::Int { size: 1 | 2, .. }),
             ret_mask,
+            ret_fit: match prog.ty(f.ty.ret) {
+                Type::Bool => Some((1, false)),
+                Type::Int { size, signed } if *size < 4 => Some((*size as u32 * 8, *signed)),
+                _ => None,
+            },
             ..sig
         };
         out.insert(f.name.to_string(), sig);
@@ -636,7 +651,12 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
                     Err(end) => return finish(end, &cpu, &w, events),
                 }
             }
-            let sig = sigs.get(&name).cloned().unwrap_or(Sig::unknown(2));
+            // (a call through a pointer: the prototype is not known here, so the argument
+            // registers are not compared)
+            let sig = sigs.get(&name).cloned().unwrap_or(Sig {
+                reg_words: if external.is_some() { 4 } else { 0 },
+                ..Sig::unknown(2)
+            });
             let mut args: Vec<u32> = cpu.r[..sig.reg_words as usize].to_vec();
             for k in 0..sig.stack_words {
                 args.push(w.read(cpu.r[13].wrapping_add(4 * k), 4));
@@ -670,6 +690,14 @@ pub fn simulate(image: &Image, func: &str, sigs: &HashMap<String, Sig>, inp: &In
             }
             for (i, r) in [0usize, 1, 2, 3, 12].into_iter().enumerate() {
                 cpu.r[r] = mix(inp.seed, 1000 + 16 * k + i as u64) as u32;
+            }
+            // The callee returns a narrow result extended to a full word.
+            if let Some((bits, signed)) = sig.ret_fit {
+                cpu.r[0] = if signed {
+                    (((cpu.r[0] << (32 - bits)) as i32) >> (32 - bits)) as u32
+                } else {
+                    cpu.r[0] & ((1u64 << bits) - 1) as u32
+                };
             }
             let f = mix(inp.seed, 1000 + 16 * k + 9);
             (cpu.n, cpu.z, cpu.c, cpu.v) = (f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0);

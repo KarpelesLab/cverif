@@ -172,7 +172,7 @@ fn symbol_table_shrinks_a_function() {
         b.nm.lines()
             .find(|l| l.split_whitespace().last() == Some("crc8_byte"))
             .unwrap();
-    let lie = line.replacen(&format!("{size:08x}"), &format!("{:08x}", size / 2 & !1), 1);
+    let lie = line.replacen(&format!("{size:08x}"), &format!("{:08x}", (size / 2) & !1), 1);
     let nm = b.nm.replace(line, &lie);
     assert_ne!(nm, b.nm);
     let r = check(inputs::load(&b.bin, FLASH, &[], &[nm], None).unwrap());
