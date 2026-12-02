@@ -736,6 +736,20 @@ impl Cpu {
                 if hw2 & 0x8000 != 0 {
                     return Err(Stop::Unsupported(enc));
                 }
+                if (hw1 >> 5) & 15 == 6 && !s && hw2 & 0x10 == 0 {
+                    // PKHBT / PKHTB (DSP)
+                    if rd == 15 || rn == 15 {
+                        return Err(Stop::Unpredictable(enc));
+                    }
+                    let (n, m) = (self.r[rn as usize], self.r[rm as usize]);
+                    self.r[rd as usize] = if hw2 & 0x20 == 0 {
+                        (m << imm5) & 0xffff_0000 | (n & 0xffff)
+                    } else {
+                        let sh = if imm5 == 0 { 31 } else { imm5 };
+                        (n & 0xffff_0000) | (((m as i32) >> sh) as u32 & 0xffff)
+                    };
+                    return Ok(());
+                }
                 let (ty, n) = imm_shift((hw2 >> 4) & 3, imm5);
                 let (y, c) = shift_c(self.r[rm as usize], ty, n, self.c);
                 return self.dp32(enc, at, (hw1 >> 5) & 15, s, rn, rd, y, c);
@@ -867,6 +881,18 @@ impl Cpu {
                         1 => v & 0xffff,
                         4 => sext(v & 0xff, 8),
                         5 => v & 0xff,
+                        op @ (2 | 3) => {
+                            // SXTB16 / UXTB16 / SXTAB16 / UXTAB16: two halfwords, added separately
+                            let half = |b: u32| if op == 2 { sext(b & 0xff, 8) & 0xffff } else { b & 0xff };
+                            let (mut lo, mut hi) = (half(v), half(v >> 16));
+                            if rn != 15 {
+                                let a = self.r[rn as usize];
+                                lo = (lo + (a & 0xffff)) & 0xffff;
+                                hi = (hi + (a >> 16)) & 0xffff;
+                            }
+                            self.r[rd as usize] = hi << 16 | lo;
+                            return Ok(());
+                        }
                         _ => return Err(Stop::Unsupported(enc)),
                     };
                     self.r[rd as usize] = if rn == 15 {
@@ -918,6 +944,12 @@ impl Cpu {
                 (5, k) if k < 2 => {
                     let p = (acc as i64) << 32;
                     let t = p.wrapping_add((x as i32 as i64) * (y as i32 as i64));
+                    ((if k == 1 { t.wrapping_add(0x8000_0000) } else { t }) >> 32) as u32
+                }
+                // SMMLS(R); with Ra = 15 the encoding is PACG in ARMv8.1-M
+                (6, k) if k < 2 && ra != 15 => {
+                    let p = (acc as i64) << 32;
+                    let t = p.wrapping_sub((x as i32 as i64) * (y as i32 as i64));
                     ((if k == 1 { t.wrapping_add(0x8000_0000) } else { t }) >> 32) as u32
                 }
                 _ => return Err(Stop::Unsupported(enc)),
