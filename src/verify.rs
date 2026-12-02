@@ -706,30 +706,29 @@ fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut us
             out[0] = Some(tm.ite(lt, m1, g));
         }
         "__clzsi2" => out[0] = Some(tm.clz(r[0])),
-        "__ctzsi2" => {
-            // Count of trailing zeros: 31 - clz(lowest set bit).
-            let n = tm.neg(r[0]);
-            let low = tm.and(r[0], n);
-            let c = tm.clz(low);
-            let k = tm.konst(32, 31);
-            out[0] = Some(tm.sub(k, c));
+        "__ctzsi2" => out[0] = Some(tm.ctz(r[0])),
+        "__popcountsi2" => out[0] = Some(tm.popcount(r[0])),
+        "__bswapsi2" => out[0] = Some(tm.bswap(r[0])),
+        "__paritysi2" => {
+            let c = tm.popcount(r[0]);
+            let b = tm.extract(c, 0, 1);
+            out[0] = Some(tm.zext(b, 32));
         }
-        "__popcountsi2" => {
-            let mut acc = tm.konst(32, 0);
-            for i in 0..32 {
-                let b = tm.extract(r[0], i, 1);
-                let z = tm.zext(b, 32);
-                acc = tm.add(acc, z);
-            }
-            out[0] = Some(acc);
+        "__ffssi2" => {
+            let c = tm.ctz(r[0]);
+            let c1 = tm.add_const(c, 1);
+            let z = tm.konst(32, 0);
+            let nz = tm.nonzero(r[0]);
+            out[0] = Some(tm.ite(nz, c1, z));
         }
-        "__bswapsi2" => {
-            let mut acc = tm.extract(r[0], 0, 8);
-            for i in 1..4 {
-                let b = tm.extract(r[0], i * 8, 8);
-                acc = tm.concat(acc, b);
-            }
-            out[0] = Some(acc);
+        "__clzdi2" | "__ctzdi2" | "__popcountdi2" => {
+            let v = tm.concat(r[1], r[0]);
+            let c = match name {
+                "__clzdi2" => tm.clz(v),
+                "__ctzdi2" => tm.ctz(v),
+                _ => tm.popcount(v),
+            };
+            out[0] = Some(tm.trunc(c, 32));
         }
         _ => return false,
     }

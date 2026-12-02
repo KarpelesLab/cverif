@@ -837,6 +837,40 @@ impl Terms {
         self.intern(Node::Clz(a), w)
     }
 
+    /// Number of trailing zero bits, as `w - 1 - clz(lowest set bit)`; `w`-bit result.
+    /// For a zero operand this evaluates to `w - 1 - w` (all ones), callers exclude it.
+    pub fn ctz(&mut self, a: T) -> T {
+        let w = self.width(a);
+        let n = self.neg(a);
+        let low = self.and(a, n);
+        let c = self.clz(low);
+        let k = self.konst(w, w as u64 - 1);
+        self.sub(k, c)
+    }
+
+    /// Number of set bits, as the sum of the individual bits.
+    pub fn popcount(&mut self, a: T) -> T {
+        let w = self.width(a);
+        let terms = (0..w)
+            .map(|i| {
+                let b = self.extract(a, i, 1);
+                (self.zext(b, w), 1)
+            })
+            .collect();
+        self.mk_sum(w, terms, 0)
+    }
+
+    /// Byte reversal (the width must be a multiple of 8).
+    pub fn bswap(&mut self, a: T) -> T {
+        let n = self.width(a) / 8;
+        let mut acc = self.extract(a, 0, 8);
+        for i in 1..n {
+            let b = self.extract(a, i * 8, 8);
+            acc = self.concat(acc, b);
+        }
+        acc
+    }
+
     // ----- width changes ----------------------------------------------------
 
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {

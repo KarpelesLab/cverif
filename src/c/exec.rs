@@ -271,6 +271,7 @@ pub struct CExec<'a> {
     prev: Vec<T>,
     activations: u32,
     strs_ready: HashSet<u32>,
+    consts_ready: HashSet<u32>,
     /// Private objects holding string literals that were not located in the image: base -> string index.
     pub str_bases: HashMap<T, u32>,
     /// Live local objects: base -> (size, name).
@@ -321,6 +322,7 @@ impl<'a> CExec<'a> {
             prev: Vec::new(),
             activations: 0,
             strs_ready: HashSet::new(),
+            consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             escaped: Vec::new(),
@@ -558,7 +560,27 @@ impl<'a> CExec<'a> {
     fn global_addr(&mut self, ctx: &mut Ctx, g: u32) -> T {
         match self.env.global_addr[g as usize] {
             Some(a) => ctx.tm.konst(32, a as u64),
-            None => ctx.named_sym(&format!("&{}#g{g}", self.prog().globals[g as usize].name), 32),
+            None => {
+                // A constant object the compiler removed from the image (every use was folded):
+                // a private object holding its initial contents.
+                let gl = &self.prog().globals[g as usize];
+                if gl.is_const
+                    && gl.defined
+                    && !gl.is_volatile
+                    && let Some(bytes) = self.env.init_bytes(g).filter(|b| b.len() <= 1024)
+                {
+                    let base = ctx.private_base(&format!("&{}#g{g}", gl.name));
+                    if self.consts_ready.insert(g) {
+                        for (i, &b) in bytes.iter().enumerate() {
+                            let a = ctx.tm.add_const(base, i as u64);
+                            let v = ctx.tm.konst(8, b as u64);
+                            ctx.mem_write(&mut self.mem, a, 1, v);
+                        }
+                    }
+                    return base;
+                }
+                ctx.named_sym(&format!("&{}#g{g}", gl.name), 32)
+            }
         }
     }
 
@@ -754,7 +776,16 @@ impl<'a> CExec<'a> {
                 for _ in 0..5 {
                     inv = inv.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inv)));
                 }
-                Ok(ctx.tm.scale(q, inv as u64))
+                let r = ctx.tm.scale(q, inv as u64);
+                // r * odd == q modulo 2^32; the signed difference is a multiple of the element
+                // size exactly when that product does not wrap, i.e. when r is a small quotient.
+                let hi = ctx.tm.konst(32, (i32::MAX / odd as i32) as u32 as u64);
+                let lo = ctx.tm.konst(32, (i32::MIN / odd as i32) as u32 as u64);
+                let a = ctx.tm.sle(r, hi);
+                let b = ctx.tm.sle(lo, r);
+                let ok = ctx.tm.and(a, b);
+                ctx.assume(ok)?;
+                Ok(r)
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
@@ -971,14 +1002,40 @@ impl<'a> CExec<'a> {
                 return Err(Stop::Halt);
             }
             "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" if vals.len() == 1 => {
+                return Ok(ctx.tm.bswap(vals[0].0));
+            }
+            "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" if vals.len() == 1 => {
+                // Undefined for zero.
                 let v = vals[0].0;
-                let n = ctx.tm.width(v) / 8;
-                let mut acc = ctx.tm.extract(v, (n - 1) * 8, 8);
-                for i in (0..n - 1).rev() {
-                    let b = ctx.tm.extract(v, i * 8, 8);
-                    acc = ctx.tm.concat(acc, b);
-                }
-                return Ok(acc);
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                let c = ctx.tm.ctz(v);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_clzl" | "__builtin_clzll" if vals.len() == 1 => {
+                let v = vals[0].0;
+                let nz = ctx.tm.nonzero(v);
+                ctx.assume(nz)?;
+                let c = ctx.tm.clz(v);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
+                let c = ctx.tm.popcount(vals[0].0);
+                return Ok(ctx.tm.trunc(c, 32));
+            }
+            "__builtin_parity" if vals.len() == 1 => {
+                let c = ctx.tm.popcount(vals[0].0);
+                let b = ctx.tm.extract(c, 0, 1);
+                return Ok(ctx.tm.zext(b, 32));
+            }
+            "__builtin_ffs" if vals.len() == 1 => {
+                // One plus the index of the lowest set bit; zero for zero.
+                let v = vals[0].0;
+                let c = ctx.tm.ctz(v);
+                let c1 = ctx.tm.add_const(c, 1);
+                let z = ctx.tm.konst(32, 0);
+                let nz = ctx.tm.nonzero(v);
+                return Ok(ctx.tm.ite(nz, c1, z));
             }
             "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
                 // With a known length these are plain memory effects (the compiler may expand them inline).
