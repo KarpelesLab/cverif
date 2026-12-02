@@ -17,6 +17,11 @@ pub struct CEnv<'a> {
     /// Read-only data as the *source* defines it: (address, bytes).
     pub rom: Vec<(u32, Vec<u8>)>,
     pub addr_to_func: HashMap<u32, u32>,
+    /// Functions without a body, by the (odd) address the binary uses for them.
+    pub ext_funcs: HashMap<u32, u32>,
+    /// Functions defined in the source and present in the binary, by address: the possible
+    /// targets of a call through a pointer that is not pinned to one value.
+    pub targets: Vec<(u32, u32)>,
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -41,17 +46,33 @@ impl<'a> CEnv<'a> {
             .collect();
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
+        let mut ext_funcs = HashMap::new();
         for (i, f) in prog.funcs.iter().enumerate() {
             let a = if f.body.is_some() {
                 image.func(&f.name).map(|s| s.addr)
             } else {
-                None
+                // Defined elsewhere: a function of a linked image, or an undefined symbol of an object file.
+                let a = image.func(&f.name).map(|s| s.addr).or_else(|| {
+                    let mut it = image.externals.iter().filter(|(_, n)| **n == *f.name);
+                    match (it.next(), it.next()) {
+                        (Some((a, _)), None) => Some(*a & !1),
+                        _ => None,
+                    }
+                });
+                if let Some(a) = a {
+                    ext_funcs.insert(a | 1, i as u32);
+                }
+                a
             };
-            if let Some(a) = a {
+            if let Some(a) = a
+                && f.body.is_some()
+            {
                 addr_to_func.insert(a, i as u32);
             }
             func_addr.push(a);
         }
+        let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
+        targets.sort_unstable();
         let global_addr: Vec<Option<u32>> = prog
             .globals
             .iter()
@@ -81,6 +102,8 @@ impl<'a> CEnv<'a> {
             str_addr,
             rom: Vec::new(),
             addr_to_func,
+            ext_funcs,
+            targets,
         };
         for (i, s) in prog.strings.iter().enumerate() {
             if let Some(a) = env.str_addr[i] {
@@ -234,7 +257,28 @@ pub struct CExec<'a> {
     objs: HashMap<T, (u32, String)>,
     /// Live local objects whose address has been passed to an external function.
     escaped: Vec<T>,
+    /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
+    pub indirect: Vec<(usize, T)>,
+    /// Accesses to volatile objects, in order.
+    pub volatile: Vec<VolAccess>,
+    temps: u32,
 }
+
+/// One access to a volatile object: an observable effect the binary must reproduce.
+#[derive(Clone, Debug)]
+pub struct VolAccess {
+    pub write: bool,
+    pub addr: T,
+    /// Size in bytes.
+    pub size: u8,
+    /// Value written, or the symbol standing for the value read.
+    pub val: T,
+    /// Number of external-call events that precede the access.
+    pub event: usize,
+}
+
+/// Event name of a call through a pointer to unknown code.
+pub const INDIRECT: &str = "<indirect call>";
 
 const NORETURN: &[&str] = &[
     "abort",
@@ -260,6 +304,9 @@ impl<'a> CExec<'a> {
             str_bases: HashMap::new(),
             objs: HashMap::new(),
             escaped: Vec::new(),
+            indirect: Vec::new(),
+            volatile: Vec::new(),
+            temps: 0,
         }
     }
 
@@ -296,7 +343,7 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.check_bounds(ctx, addr, size, bounds)?;
         let v = self.read(ctx, addr, size as u8);
-        if ty == BOOL {
+        if self.prog().unqual(ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
             let ok = ctx.tm.ult(v, two);
             ctx.assume(ok)?;
@@ -308,6 +355,143 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.check_bounds(ctx, addr, size, bounds)?;
         ctx.mem_write(&mut self.mem, addr, size as u8, v);
+        Ok(())
+    }
+
+    /// Read memory as the C program sees it at this point.
+    pub fn read_bytes(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        self.read(ctx, addr, size)
+    }
+
+    /// A fresh private object for a temporary (structure results, compound literals).
+    fn temp(&mut self, ctx: &mut Ctx, what: &str) -> T {
+        self.temps += 1;
+        ctx.private_base(&format!("&tmp.{what}#{}", self.temps))
+    }
+
+    /// Is an access through `lv` at `addr` an access to a volatile object that the outside
+    /// world can observe?  (A volatile local is ordinary private memory.)
+    fn observable(&self, ctx: &Ctx, lv: &Expr, addr: T) -> bool {
+        self.prog().is_volatile(lv.ty) && ctx.region(addr).is_none()
+    }
+
+    fn volatile_size(&self, lv: &Expr) -> R<u8> {
+        match self.prog().size_of(lv.ty) {
+            Some(n @ (1 | 2 | 4)) if self.prog().is_scalar(lv.ty) && !matches!(lv.kind, EK::BitField(..)) => {
+                Ok(n as u8)
+            }
+            _ => self.unsupported("volatile access that is not a single 1, 2 or 4-byte integer", lv),
+        }
+    }
+
+    fn volatile_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T) -> R<T> {
+        let size = self.volatile_size(lv)?;
+        let val = ctx.named_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
+        self.volatile.push(VolAccess {
+            write: false,
+            addr,
+            size,
+            val,
+            event: self.events.len(),
+        });
+        if self.prog().unqual(lv.ty) == BOOL {
+            let two = ctx.tm.konst(8, 2);
+            let ok = ctx.tm.ult(val, two);
+            ctx.assume(ok)?;
+        }
+        Ok(val)
+    }
+
+    fn volatile_write(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, val: T) -> R<()> {
+        let size = self.volatile_size(lv)?;
+        let _ = ctx;
+        self.volatile.push(VolAccess {
+            write: true,
+            addr,
+            size,
+            val,
+            event: self.events.len(),
+        });
+        Ok(())
+    }
+
+    /// Read a bit-field: `w` bits starting at bit `bit` of the byte at `addr`, converted to type `ty`.
+    fn bf_read(&mut self, ctx: &mut Ctx, addr: T, bounds: Bounds, bit: u8, w: u8, ty: TypeId) -> R<T> {
+        let p = self.prog();
+        let n = (bit as u32 + w as u32).div_ceil(8);
+        if n > 8 || w == 0 {
+            return Err(Stop::Unsupported("bit-field wider than 57 bits".into()));
+        }
+        self.check_bounds(ctx, addr, n, bounds)?;
+        let unit = self.read(ctx, addr, n as u8);
+        let f = ctx.tm.extract(unit, bit, w);
+        Ok(ctx.tm.resize(f, p.bits(ty), p.is_signed(ty)))
+    }
+
+    /// Store `v` into a bit-field, leaving the other bits of the bytes it shares untouched.
+    /// Returns the value the field then holds, converted to type `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn bf_write(&mut self, ctx: &mut Ctx, addr: T, bounds: Bounds, bit: u8, w: u8, ty: TypeId, v: T) -> R<T> {
+        let p = self.prog();
+        let n = (bit as u32 + w as u32).div_ceil(8);
+        if n > 8 || w == 0 {
+            return Err(Stop::Unsupported("bit-field wider than 57 bits".into()));
+        }
+        self.check_bounds(ctx, addr, n, bounds)?;
+        let unit = self.read(ctx, addr, n as u8);
+        let f = ctx.tm.resize(v, w, false);
+        let mut acc = f;
+        if bit > 0 {
+            let lo = ctx.tm.extract(unit, 0, bit);
+            acc = ctx.tm.concat(acc, lo);
+        }
+        let top = bit + w;
+        if (top as u32) < n * 8 {
+            let hi = ctx.tm.extract(unit, top, (n * 8) as u8 - top);
+            acc = ctx.tm.concat(hi, acc);
+        }
+        ctx.mem_write(&mut self.mem, addr, n as u8, acc);
+        Ok(ctx.tm.resize(f, p.bits(ty), p.is_signed(ty)))
+    }
+
+    /// Initialise the object at `base`: optionally zero it, then store each item.
+    fn init_object(&mut self, ctx: &mut Ctx, base: T, ty: TypeId, zero: bool, items: &[(u32, Expr)]) -> R<()> {
+        let p = self.prog();
+        // Evaluate first: an initialiser may read the object it replaces (a compound literal in a loop).
+        let mut vals = Vec::with_capacity(items.len());
+        for (_, e) in items {
+            vals.push(match &e.kind {
+                EK::Bits(x, ..) => self.eval(ctx, x)?,
+                _ => self.eval(ctx, e)?,
+            });
+        }
+        // Structure values are designated by address: copy them out before the object is overwritten.
+        let mut copies = Vec::new();
+        for ((_, e), v) in items.iter().zip(&mut vals) {
+            if let Type::Record(_) = p.ty(e.ty) {
+                let size = p.size_of(e.ty).unwrap_or(0);
+                let t = self.temp(ctx, "init");
+                self.copy(ctx, t, *v, size);
+                copies.push(t);
+                *v = t;
+            }
+        }
+        if zero {
+            self.zero(ctx, base, p.size_of(ty).unwrap_or(0));
+        }
+        for ((off, e), v) in items.iter().zip(vals) {
+            let a = ctx.tm.add_const(base, *off as u64);
+            match (&e.kind, p.ty(e.ty)) {
+                (EK::Bits(_, bit, w), _) => {
+                    self.bf_write(ctx, a, None, *bit, *w, e.ty, v)?;
+                }
+                (_, Type::Record(_)) => self.copy(ctx, a, v, p.size_of(e.ty).unwrap_or(0)),
+                _ => ctx.mem_write(&mut self.mem, a, p.size_of(e.ty).unwrap_or(4) as u8, v),
+            }
+        }
+        for t in copies {
+            self.mem.private.remove(&t);
+        }
         Ok(())
     }
 
@@ -390,9 +574,6 @@ impl<'a> CExec<'a> {
                 Ok((base, p.size_of(e.ty).map(|s| (base, s))))
             }
             EK::Global(g) => {
-                if p.globals[*g as usize].is_volatile {
-                    return self.unsupported("volatile object", e);
-                }
                 let base = self.global_addr(ctx, *g);
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
             }
@@ -405,6 +586,16 @@ impl<'a> CExec<'a> {
             EK::Member(b, off) => {
                 let (a, bounds) = self.lvalue(ctx, b)?;
                 Ok((ctx.tm.add_const(a, *off as u64), bounds))
+            }
+            EK::Compound { var, zero, items } => {
+                let base = self.frames.last().unwrap().locals[*var as usize];
+                self.init_object(ctx, base, e.ty, *zero, items)?;
+                Ok((base, p.size_of(e.ty).map(|s| (base, s))))
+            }
+            // A structure rvalue is designated by the address of the temporary that holds it.
+            _ if matches!(p.ty(e.ty), Type::Record(_)) && !matches!(e.kind, EK::BitField(..)) => {
+                let base = self.eval(ctx, e)?;
+                Ok((base, p.size_of(e.ty).map(|s| (base, s))))
             }
             _ => self.unsupported("expression is not an lvalue", e),
         }
@@ -441,12 +632,29 @@ impl<'a> CExec<'a> {
         match &e.kind {
             EK::Const(v) => Ok(ctx.tm.konst(w, *v)),
             EK::FConst(_) => self.unsupported("floating point", e),
-            EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Func(_) | EK::Deref(_) | EK::Member(..) => {
-                self.unsupported("unexpected lvalue", e)
-            }
+            EK::Str(_)
+            | EK::Local(_)
+            | EK::Global(_)
+            | EK::Func(_)
+            | EK::Deref(_)
+            | EK::Member(..)
+            | EK::BitField(..)
+            | EK::Compound { .. }
+            | EK::Bits(..) => self.unsupported("unexpected lvalue", e),
             EK::Addr(lv) => Ok(self.lvalue(ctx, lv)?.0),
             EK::Load(lv) => {
+                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                    if p.is_volatile(lv.ty) {
+                        return self.unsupported("volatile bit-field", e);
+                    }
+                    let (addr, bounds) = self.lvalue(ctx, b)?;
+                    let addr = ctx.tm.add_const(addr, *off as u64);
+                    return self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty);
+                }
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
+                if self.observable(ctx, lv, addr) {
+                    return self.volatile_read(ctx, lv, addr);
+                }
                 match p.ty(e.ty) {
                     Type::Record(_) => Ok(addr),
                     Type::Float { .. } => self.unsupported("floating point", e),
@@ -560,7 +768,19 @@ impl<'a> CExec<'a> {
             }
             EK::Assign(lv, rv) => {
                 let v = self.eval(ctx, rv)?;
+                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                    if p.is_volatile(lv.ty) {
+                        return self.unsupported("volatile bit-field", e);
+                    }
+                    let (addr, bounds) = self.lvalue(ctx, b)?;
+                    let addr = ctx.tm.add_const(addr, *off as u64);
+                    return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
+                }
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
+                if self.observable(ctx, lv, addr) {
+                    self.volatile_write(ctx, lv, addr, v)?;
+                    return Ok(v);
+                }
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     self.copy(ctx, addr, v, size);
@@ -570,13 +790,35 @@ impl<'a> CExec<'a> {
                 Ok(v)
             }
             EK::AssignOp(lv, newv, post) => {
+                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                    if p.is_volatile(lv.ty) {
+                        return self.unsupported("volatile bit-field", e);
+                    }
+                    let (addr, bounds) = self.lvalue(ctx, b)?;
+                    let addr = ctx.tm.add_const(addr, *off as u64);
+                    let old = self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty)?;
+                    self.prev.push(old);
+                    let nv = self.eval(ctx, newv);
+                    self.prev.pop();
+                    let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv?)?;
+                    return Ok(if *post { old } else { nv });
+                }
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
-                let old = self.load(ctx, addr, lv.ty, bounds)?;
+                let vol = self.observable(ctx, lv, addr);
+                let old = if vol {
+                    self.volatile_read(ctx, lv, addr)?
+                } else {
+                    self.load(ctx, addr, lv.ty, bounds)?
+                };
                 self.prev.push(old);
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
-                self.store(ctx, addr, lv.ty, bounds, nv)?;
+                if vol {
+                    self.volatile_write(ctx, lv, addr, nv)?;
+                } else {
+                    self.store(ctx, addr, lv.ty, bounds, nv)?;
+                }
                 Ok(if *post { old } else { nv })
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
@@ -674,30 +916,32 @@ impl<'a> CExec<'a> {
             }
             _ => {
                 let v = self.eval(ctx, callee)?;
-                let target = ctx
-                    .unique_value(v)
-                    .and_then(|a| self.env.addr_to_func.get(&(a as u32 & !1)).copied());
-                match target {
+                let ft = match p.pointee(callee.ty).map(|t| p.ty(t)) {
+                    Some(Type::Func(ft)) => Some(&**ft),
+                    _ => None,
+                };
+                match self.resolve_callee(ctx, v, ft)? {
                     Some(id) => id,
-                    None => return self.unsupported("call through a pointer that is not a known function", e),
+                    None => return self.indirect_call(ctx, e, callee, v, args),
                 }
             }
         };
-        let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            if !p.is_scalar(a.ty) || p.is_float(a.ty) {
-                return self.unsupported("non-integer argument", a);
-            }
-            vals.push((self.eval(ctx, a)?, p.is_signed(a.ty)));
-        }
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
         if f.body.is_some() {
-            let args: Vec<T> = vals.iter().map(|v| v.0).collect();
-            let r = self.run_function(ctx, fid, &args)?;
+            // Structure arguments are designated by address; `run_function` copies them.
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                if p.is_float(a.ty) || !(p.is_scalar(a.ty) || matches!(p.ty(a.ty), Type::Record(_))) {
+                    return self.unsupported("non-integer argument", a);
+                }
+                vals.push(self.eval(ctx, a)?);
+            }
+            let r = self.run_function(ctx, fid, &vals)?;
             return Ok(r.unwrap_or(void));
         }
+        let vals = self.event_args(ctx, args)?;
         // Built-ins with known semantics.
         match &*f.name {
             "__builtin_unreachable" => return Err(Stop::Undefined),
@@ -771,20 +1015,139 @@ impl<'a> CExec<'a> {
             }
             _ => {}
         }
-        if !p.is_scalar(ret_ty) && ret_ty != VOID || p.is_float(ret_ty) {
-            return self.unsupported("call returning a non-integer value", e);
-        }
         let noreturn = NORETURN.contains(&&*f.name) || p.noreturn.contains(&f.name);
-        let ret = if ret_ty == VOID || noreturn {
-            None
-        } else {
-            Some((p.bits(ret_ty), p.is_signed(ret_ty)))
-        };
+        if let Type::Record(_) = p.ty(ret_ty)
+            && let Some(size) = p.size_of(ret_ty).filter(|&s| s > 4)
+            && !noreturn
+        {
+            // A larger structure comes back through memory: the caller passes the address of a
+            // temporary as a hidden first argument and the callee fills it in.  The temporary is
+            // reachable by the callee for the duration of this call only.
+            let t = self.temp(ctx, "ret");
+            self.objs.insert(t, (size, format!("&tmp.ret#{}", self.temps)));
+            let mut vals = vals;
+            vals.insert(0, (t, false));
+            self.event(ctx, &f.name, vals, None, false);
+            self.escaped.retain(|&b| b != t);
+            self.objs.remove(&t);
+            return Ok(t);
+        }
+        let ret = self.event_ret(e, ret_ty)?.filter(|_| !noreturn);
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
             return Err(Stop::Halt);
         }
-        Ok(r.unwrap_or(void))
+        self.event_result(ctx, ret_ty, r)
+    }
+
+    /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
+    fn event_args(&mut self, ctx: &mut Ctx, args: &[Expr]) -> R<Vec<(T, bool)>> {
+        let p = self.prog();
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            if let Type::Record(_) = p.ty(a.ty) {
+                let addr = self.eval(ctx, a)?;
+                // A structure is passed as its words; one that needs 8-byte alignment starts like a 64-bit integer.
+                let size = p.size_of(a.ty).unwrap_or(0);
+                if size == 0 || !size.is_multiple_of(4) || p.value_mask(a.ty).iter().any(|&m| m != 0xff) {
+                    return self.unsupported("structure with padding passed by value to an external function", a);
+                }
+                let mut off = 0;
+                if p.align_of(a.ty) == 8 {
+                    vals.push((self.read(ctx, addr, 8), false));
+                    off = 8;
+                }
+                while off < size {
+                    let w = ctx.tm.add_const(addr, off as u64);
+                    vals.push((self.read(ctx, w, 4), false));
+                    off += 4;
+                }
+                continue;
+            }
+            if !p.is_scalar(a.ty) || p.is_float(a.ty) {
+                return self.unsupported("non-integer argument", a);
+            }
+            vals.push((self.eval(ctx, a)?, p.is_signed(a.ty)));
+        }
+        Ok(vals)
+    }
+
+    /// How a call to unknown code returns a value of type `ret_ty`: (bits, signed) of the register value.
+    fn event_ret(&self, e: &Expr, ret_ty: TypeId) -> R<Option<(u8, bool)>> {
+        let p = self.prog();
+        if ret_ty == VOID {
+            return Ok(None);
+        }
+        if let Type::Record(_) = p.ty(ret_ty) {
+            // Up to four bytes come back in r0; anything larger through a hidden pointer argument.
+            return match p.size_of(ret_ty) {
+                Some(1..=4) => Ok(Some((32, false))),
+                _ => self.unsupported("external function returning a structure larger than 4 bytes", e),
+            };
+        }
+        if !p.is_scalar(ret_ty) || p.is_float(ret_ty) {
+            return self.unsupported("call returning a non-integer value", e);
+        }
+        Ok(Some((p.bits(ret_ty), p.is_signed(ret_ty))))
+    }
+
+    /// The value of a call expression given the register value the callee returned.
+    fn event_result(&mut self, ctx: &mut Ctx, ret_ty: TypeId, r: Option<T>) -> R<T> {
+        let p = self.prog();
+        let Some(r) = r else { return Ok(ctx.tm.konst(32, 0)) };
+        if let Type::Record(_) = p.ty(ret_ty) {
+            let size = p.size_of(ret_ty).unwrap_or(4) as u8;
+            let t = self.temp(ctx, "call");
+            let v = ctx.tm.trunc(r, size * 8);
+            ctx.mem_write(&mut self.mem, t, size, v);
+            return Ok(t);
+        }
+        Ok(r)
+    }
+
+    /// Which function does the pointer value `v` designate?  A value the path condition pins is
+    /// looked up directly; otherwise every function of the program that the binary contains is
+    /// tried in address order, as far as its type allows calling it through this pointer.  None
+    /// when the pointer is none of them: the callee is unknown code.
+    fn resolve_callee(&mut self, ctx: &mut Ctx, v: T, ft: Option<&FuncType>) -> R<Option<u32>> {
+        if let Some(a) = ctx.unique_value(v) {
+            let a = a as u32;
+            return Ok(match self.env.addr_to_func.get(&(a & !1)) {
+                Some(&id) => Some(id),
+                None => self.env.ext_funcs.get(&(a | 1)).copied(),
+            });
+        }
+        for &(addr, id) in &self.env.targets {
+            let k = ctx.tm.konst(32, (addr | 1) as u64);
+            let c = ctx.tm.eq(v, k);
+            if ft.is_some_and(|ft| !Self::compatible(ft, &self.prog().funcs[id as usize].ty)) {
+                // Calling a function through a pointer to an incompatible type is undefined.
+                let ne = ctx.tm.not(c);
+                ctx.assume(ne)?;
+            } else if ctx.branch(c)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn compatible(a: &FuncType, b: &FuncType) -> bool {
+        a.ret == b.ret && (!a.proto || !b.proto || (a.params == b.params && a.variadic == b.variadic))
+    }
+
+    /// A call through a pointer to unknown code: an observable event whose target (compared
+    /// with the address the binary branches to) is the pointer value itself.
+    fn indirect_call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, target: T, args: &[Expr]) -> R<T> {
+        let p = self.prog();
+        let ft = match p.pointee(callee.ty).map(|t| p.ty(t)) {
+            Some(Type::Func(ft)) => ft.clone(),
+            _ => return self.unsupported("call through a non-function pointer", e),
+        };
+        let vals = self.event_args(ctx, args)?;
+        let ret = self.event_ret(e, ft.ret)?;
+        self.indirect.push((self.events.len(), target));
+        let r = self.event(ctx, INDIRECT, vals, ret, false);
+        self.event_result(ctx, ft.ret, r)
     }
 
     fn event(
@@ -920,6 +1283,11 @@ impl<'a> CExec<'a> {
         }
         for (i, &v) in args.iter().enumerate().take(f.nparams) {
             let ty = f.locals[i].ty;
+            if let Type::Record(_) = p.ty(ty) {
+                // Passed by value: `v` is the address of the caller's object.
+                self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
+                continue;
+            }
             if !p.is_scalar(ty) || p.is_float(ty) {
                 return Err(Stop::Unsupported(format!(
                     "parameter {} of {} is not an integer or pointer",
@@ -958,17 +1326,7 @@ impl<'a> CExec<'a> {
                     OpKind::Init { var, zero, items } => {
                         let base = self.frames.last().unwrap().locals[*var as usize];
                         let lty = p.funcs[self.frames.last().unwrap().func as usize].locals[*var as usize].ty;
-                        if *zero {
-                            self.zero(ctx, base, p.size_of(lty).unwrap_or(0));
-                        }
-                        for (off, e) in items {
-                            let v = self.eval(ctx, e)?;
-                            let a = ctx.tm.add_const(base, *off as u64);
-                            match p.ty(e.ty) {
-                                Type::Record(_) => self.copy(ctx, a, v, p.size_of(e.ty).unwrap_or(0)),
-                                _ => ctx.mem_write(&mut self.mem, a, p.size_of(e.ty).unwrap_or(4) as u8, v),
-                            }
-                        }
+                        self.init_object(ctx, base, lty, *zero, items)?;
                     }
                 }
             }
@@ -989,9 +1347,16 @@ impl<'a> CExec<'a> {
                     let v = self.eval(ctx, e)?;
                     let w = ctx.tm.width(v);
                     let mut target = *default;
-                    for (val, blk) in cases {
-                        let k = ctx.tm.konst(w, *val);
-                        let c = ctx.tm.eq(v, k);
+                    for (lo, hi, blk) in cases {
+                        let k = ctx.tm.konst(w, *lo);
+                        let c = if lo == hi {
+                            ctx.tm.eq(v, k)
+                        } else {
+                            // lo <= v <= hi in the type of the controlling expression.
+                            let d = ctx.tm.sub(v, k);
+                            let span = ctx.tm.konst(w, hi.wrapping_sub(*lo));
+                            ctx.tm.ule(d, span)
+                        };
                         if ctx.branch(c)? {
                             target = *blk;
                             break;
@@ -1000,6 +1365,13 @@ impl<'a> CExec<'a> {
                     b = target;
                 }
                 Term::Ret(None) => return Ok(None),
+                Term::Ret(Some(e)) if matches!(p.ty(ret_ty), Type::Record(_)) => {
+                    // The result outlives the locals: copy it to a temporary.
+                    let v = self.eval(ctx, e)?;
+                    let t = self.temp(ctx, "ret");
+                    self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));
+                    return Ok(Some(t));
+                }
                 Term::Ret(Some(e)) => {
                     if !p.is_scalar(ret_ty) || p.is_float(ret_ty) {
                         return self.unsupported("returning a non-integer value", e);

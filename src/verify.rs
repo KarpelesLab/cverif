@@ -5,7 +5,7 @@
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::{CEnv, CExec};
 use crate::image::{Image, SymKind};
-use crate::sym::{ArgLoc, Ctx, Event, Limits, R, Stop, Write, arg_locs};
+use crate::sym::{ArgLoc, Ctx, Event, Limits, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -149,6 +149,10 @@ struct Job<'a> {
     regs: [T; 16],
     args: Vec<T>,
     stack_args: Vec<(u32, T)>,
+    /// Structure arguments: (the C-side object, the words the caller passed).
+    struct_args: Vec<(T, Vec<T>)>,
+    /// Caller-provided memory for a structure result.
+    ret_slot: Option<T>,
     lr0: T,
 }
 
@@ -331,10 +335,12 @@ fn match_value(
                     None,
                 ));
             }
+            // Objects the callee can reach at the same time must not share storage.
+            let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
             if esc
                 .map
-                .values()
-                .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + obj.size as i64)
+                .iter()
+                .any(|(b2, &(_, d2, s2))| live(b2) && d < d2 + s2 as i64 && d2 < d + obj.size as i64)
             {
                 return Err(Stop::Mismatch(
                     format!("{what}: binary places local {name} over another local visible to the callee"),
@@ -696,11 +702,43 @@ fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut us
     true
 }
 
+/// The machine code must have made exactly the volatile accesses the source makes before its
+/// event number `k` (all of them when the path ends).
+fn check_volatile(ctx: &Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
+    let due = cx.volatile.iter().filter(|a| a.event <= k).count();
+    if m.vol_pos == due {
+        return Ok(());
+    }
+    let a = &cx.volatile[m.vol_pos.min(due)];
+    let what = if a.write { "write to" } else { "read of" };
+    let at = ctx.tm.show(a.addr);
+    Err(Stop::Mismatch(
+        if m.vol_pos < due {
+            format!(
+                "binary omits the source's {}-byte {what} the volatile object at {at}",
+                a.size
+            )
+        } else {
+            format!(
+                "binary performs the {}-byte {what} the volatile object at {at} too early",
+                a.size
+            )
+        },
+        None,
+    ))
+}
+
 fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    for (base, words) in &job.struct_args {
+        for (i, &w) in words.iter().enumerate() {
+            let a = ctx.tm.add_const(*base, 4 * i as u64);
+            ctx.mem_write(&mut cx.mem, a, 4, w);
+        }
+    }
     let (ret, halted) = match cx.run_function(ctx, job.fid, &job.args) {
         Ok(r) => (r, false),
         Err(Stop::Halt) => (None, true),
@@ -727,6 +765,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
         }
     };
     let mut m = Machine::new(ctx, job.entry, job.regs);
+    m.targets = job.env.targets.iter().map(|t| t.0).collect();
+    m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
+    m.vol = cx.volatile.clone();
     for &(off, v) in &job.stack_args {
         let a = ctx.tm.add_const(job.regs[13], off as u64);
         ctx.mem_write(&mut m.mem, a, 4, v);
@@ -758,6 +799,16 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         format!("binary calls {name} where the source calls {}", ev.name),
                         None,
                     ));
+                }
+                check_volatile(ctx, &cx, &m, k)?;
+                if let Some(got) = m.indirect.take() {
+                    let want = cx
+                        .indirect
+                        .iter()
+                        .find(|t| t.0 == k)
+                        .expect("indirect event has a target")
+                        .1;
+                    prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
                 }
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
                 m.mem.world.clear();
@@ -792,6 +843,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         None,
                     ));
                 }
+                check_volatile(ctx, &cx, &m, k)?;
                 compare_world(ctx, job, &ev.writes, ev.epoch, &m, "memory at trap")?;
                 k += 1;
                 break;
@@ -809,7 +861,42 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
                         None,
                     ));
                 }
-                if let Some(v) = ret {
+                check_volatile(ctx, &cx, &m, usize::MAX)?;
+                if let Some(v) = ret
+                    && matches!(p.ty(f.ty.ret), Type::Record(_))
+                {
+                    // `v` is the address of the C-side result.  Compare the bits that hold values
+                    // (padding is unspecified) with r0, or with the memory the caller provided.
+                    let size = p.size_of(f.ty.ret).unwrap_or(0);
+                    let mask = p.value_mask(f.ty.ret);
+                    let mut off = 0;
+                    while off < size {
+                        let n = (size - off).min(4);
+                        let bits = (0..n).fold(0u64, |b, i| b | (mask[(off + i) as usize] as u64) << (8 * i));
+                        let a = ctx.tm.add_const(v, off as u64);
+                        let want = cx.read_bytes(ctx, a, n as u8);
+                        let got = match job.ret_slot {
+                            Some(slot) => {
+                                let a = ctx.tm.add_const(slot, off as u64);
+                                let mut init = image_init(job.image, m.mem.epoch, None);
+                                ctx.mem_read(&m.mem, a, n as u8, &mut init)
+                            }
+                            None => ctx.tm.trunc(m.regs[0], n as u8 * 8),
+                        };
+                        let k = ctx.tm.konst(n as u8 * 8, bits);
+                        let (want, got) = (ctx.tm.and(want, k), ctx.tm.and(got, k));
+                        prove_eq(
+                            ctx,
+                            want,
+                            got,
+                            &format!("bytes {off}..{} of the returned structure", off + n),
+                        )?;
+                        off += n;
+                    }
+                    if let Some(slot) = job.ret_slot {
+                        prove_eq(ctx, slot, m.regs[0], "address of the returned structure in r0")?;
+                    }
+                } else if let Some(v) = ret {
                     let w = ctx.tm.width(v);
                     if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
@@ -884,13 +971,10 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         .collect();
     // Signature check.
     let scalar = |t| prog.is_scalar(t) && !prog.is_float(t);
-    if !(f.ty.ret == VOID || scalar(f.ty.ret)) || !f.ty.params.iter().all(|&t| scalar(t)) || f.ty.variadic {
-        let what = if matches!(prog.ty(f.ty.ret), Type::Record(_)) {
-            "struct return value"
-        } else {
-            "non-integer parameter or return type"
-        };
-        out.report.status = Status::Unsupported(what.into());
+    let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
+    let passable = |t| scalar(t) || record(t);
+    if !(f.ty.ret == VOID || passable(f.ty.ret)) || !f.ty.params.iter().all(|&t| passable(t)) || f.ty.variadic {
+        out.report.status = Status::Unsupported("non-integer parameter or return type".into());
         return out;
     }
     // Shared symbolic inputs.
@@ -907,24 +991,55 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     let low = ctx.tm.extract(regs[13], 0, 3);
     let z3 = ctx.tm.konst(3, 0);
     pre.push(ctx.tm.eq(low, z3));
-    let widths: Vec<u8> = f.ty.params.iter().map(|&t| prog.bits(t).max(32)).collect();
+    // A structure larger than four bytes is returned in memory the caller provides: r0 holds
+    // its address.  The caller guarantees that nothing else designates that memory, so it is
+    // modelled as a private object.
+    let ret_slot = if record(f.ty.ret) && prog.size_of(f.ty.ret).unwrap_or(0) > 4 {
+        let slot = ctx.private_base("RET0");
+        regs[0] = slot;
+        let low = ctx.tm.extract(slot, 0, 2);
+        let z2 = ctx.tm.konst(2, 0);
+        pre.push(ctx.tm.eq(low, z2));
+        Some(slot)
+    } else {
+        None
+    };
+    let shapes: Vec<(u32, bool)> =
+        f.ty.params
+            .iter()
+            .map(|&t| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
+            .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
-    for (&ty, loc) in f.ty.params.iter().zip(arg_locs(&widths)) {
-        let mut stack_word = |ctx: &mut Ctx, off: u32| {
-            let s = ctx.named_sym(&format!("stk{off}"), 32);
-            stack_args.push((off, s));
-            s
-        };
-        let raw = match loc {
-            ArgLoc::Reg(n) => regs[n as usize],
-            ArgLoc::RegPair(n) => ctx.tm.concat(regs[n as usize + 1], regs[n as usize]),
-            ArgLoc::Stack(off) => stack_word(&mut ctx, off),
-            ArgLoc::Stack64(off) => {
-                let lo = stack_word(&mut ctx, off);
-                let hi = stack_word(&mut ctx, off + 4);
-                ctx.tm.concat(hi, lo)
-            }
+    let mut struct_args = Vec::new();
+    for (i, (&ty, locs)) in
+        f.ty.params
+            .iter()
+            .zip(arg_words(&shapes, ret_slot.is_some() as u8))
+            .enumerate()
+    {
+        let words: Vec<T> = locs
+            .iter()
+            .map(|loc| match *loc {
+                WordLoc::Reg(n) => regs[n as usize],
+                WordLoc::Stack(off) => {
+                    let s = ctx.named_sym(&format!("stk{off}"), 32);
+                    stack_args.push((off, s));
+                    s
+                }
+            })
+            .collect();
+        if record(ty) {
+            // Passed by value: the C side sees an object holding the words the caller passed.
+            let base = ctx.private_base(&format!("&arg{i}"));
+            struct_args.push((base, words));
+            args.push(base);
+            continue;
+        }
+        let raw = if words.len() == 2 {
+            ctx.tm.concat(words[1], words[0])
+        } else {
+            words[0]
         };
         let w = prog.bits(ty);
         let v = ctx.tm.trunc(raw, w);
@@ -948,6 +1063,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         regs,
         args,
         stack_args,
+        struct_args,
+        ret_slot,
         lr0,
     };
     let mut bounded: Option<String> = None;

@@ -7,7 +7,7 @@
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, decode};
 use crate::image::Image;
 use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
-use crate::term::{Node, T};
+use crate::term::T;
 
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
@@ -51,7 +51,23 @@ pub struct Machine {
     pc: u32,
     /// Jump to perform when execution resumes (return of a tail-called external function).
     resume_jump: Option<T>,
+    /// Entry points (even addresses, ascending) a computed branch may reach as a known function.
+    pub targets: Vec<u32>,
+    /// Accesses to volatile objects the source makes on this path, in order; `vol_pos` counts
+    /// those the machine code has reproduced so far.
+    pub vol: Vec<VolAccess>,
+    pub vol_pos: usize,
+    vol_err: Option<Stop>,
+    /// Pointer values the source calls as unknown code (none of `targets`).
+    pub known_indirect: Vec<T>,
+    /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
+    pub indirect: Option<T>,
 }
+
+pub use crate::c::exec::{INDIRECT, VolAccess};
+
+/// Most targets a computed jump may have (entries of a jump table).
+const MAX_JUMP_TARGETS: usize = 512;
 
 /// Initial-value function for binary-side memory: constant bytes from read-only image segments when
 /// the address is constant (or pinned to one value by the path condition), otherwise a symbolic load.
@@ -116,6 +132,12 @@ impl Machine {
             itstate: 0,
             pc: entry & !1,
             resume_jump: None,
+            targets: Vec::new(),
+            vol: Vec::new(),
+            vol_pos: 0,
+            vol_err: None,
+            known_indirect: Vec::new(),
+            indirect: None,
         }
     }
 
@@ -545,11 +567,80 @@ impl Machine {
         }
     }
 
+    /// Is this access one to a volatile object of the source?  Some(true): it is the next
+    /// access the source makes, of the same kind and size.  Some(false): it touches a volatile
+    /// object in some other way (recorded as an error).  None: ordinary memory.
+    fn volatile_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> Option<bool> {
+        if self.vol.is_empty() || ctx.region(addr).is_some() {
+            return None;
+        }
+        let touches = |ctx: &mut Ctx, a: &VolAccess| match ctx.tm.const_diff(addr, a.addr) {
+            Some(d) => {
+                let d = d as u32 as i32 as i64;
+                d < a.size as i64 && d + size as i64 > 0
+            }
+            None => false,
+        };
+        if let Some(next) = self.vol.get(self.vol_pos)
+            && next.addr == addr
+            && next.size == size
+            && next.write == write
+        {
+            return Some(true);
+        }
+        let vol = std::mem::take(&mut self.vol);
+        let hit = vol.iter().any(|a| touches(ctx, a));
+        self.vol = vol;
+        if !hit {
+            return None;
+        }
+        let at = ctx.tm.show(addr);
+        let what = if write { "writes" } else { "reads" };
+        self.vol_err.get_or_insert(Stop::Mismatch(
+            format!(
+                "binary {what} {size} byte(s) of the volatile object at {at} (instruction at {:#x}) where the source does not",
+                self.pc
+            ),
+            None,
+        ));
+        Some(false)
+    }
+
     fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+        if self.volatile_access(ctx, addr, size, false) == Some(true) {
+            self.vol_pos += 1;
+            return self.vol[self.vol_pos - 1].val;
+        }
         load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
     }
 
     fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+        if self.volatile_access(ctx, addr, size, true) == Some(true) {
+            // The value written is observable: it must be the one the source writes.
+            let want = self.vol[self.vol_pos].val;
+            self.vol_pos += 1;
+            if want != val {
+                let e = ctx.tm.eq(want, val);
+                match ctx.check(e) {
+                    Ok(()) => {}
+                    Err(Some(env)) => {
+                        let mut memo = Default::default();
+                        let (w, g) = (ctx.tm.eval(want, &env, &mut memo), ctx.tm.eval(val, &env, &mut memo));
+                        let at = ctx.tm.show(addr);
+                        self.vol_err.get_or_insert(Stop::Mismatch(
+                            format!("value written to the volatile object at {at}: source writes {w:#x}, binary writes {g:#x}"),
+                            Some(env),
+                        ));
+                    }
+                    Err(None) => {
+                        self.vol_err.get_or_insert(Stop::Inconclusive(
+                            "value written to a volatile object: prover gave up".into(),
+                        ));
+                    }
+                }
+            }
+            return;
+        }
         ctx.mem_write(&mut self.mem, addr, size, val);
     }
 
@@ -954,39 +1045,82 @@ impl Machine {
         v
     }
 
-    /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
-    /// Resolve a jump target to a constant.  Besides plain constants this handles a target loaded
-    /// from a read-only table of code addresses (`ldr rX, [table, index, lsl #2]; mov pc, rX`, the
-    /// switch dispatch of Thumb-1 code): the index is enumerated through the prover.
-    fn jump_table_target(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<u64>> {
-        if let Some(v) = ctx.tm.as_const(target) {
+    /// The address a non-constant branch target designates, splitting the path when several
+    /// are possible.  None when the target is a pointer to unknown code.
+    ///
+    /// * A value pinned by the path condition is used as is.
+    /// * A target that can only be an address inside the code of the image (a jump table of
+    ///   absolute addresses, a table of functions) is resolved by enumerating every feasible
+    ///   value with the prover; the path forks over them in ascending order.
+    /// * Any other pointer may designate one of the known functions (tried in ascending
+    ///   order, as the C executor does) or code the image does not contain.
+    fn resolve_target(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<u64>> {
+        if let Some(v) = ctx.unique_value(target) {
             return Ok(Some(v));
         }
-        let Node::Load(epoch, addr) = *ctx.tm.node(target) else {
-            return Ok(None);
-        };
-        let (ts, base) = ctx.tm.linear(addr);
-        let [(idx, scale)] = ts[..] else { return Ok(None) };
-        if epoch >= UNINIT_EPOCH || ctx.region(addr).is_some() {
+        let mut in_code = ctx.tm.fals();
+        for s in image.segments.iter().filter(|s| s.exec) {
+            let base = ctx.tm.konst(32, s.addr as u64);
+            let off = ctx.tm.sub(target, base);
+            let len = ctx.tm.konst(32, s.data.len() as u64);
+            let inside = ctx.tm.ult(off, len);
+            in_code = ctx.tm.or(in_code, inside);
+        }
+        if ctx.implied(in_code) {
+            let mut values: Vec<u64> = Vec::new();
+            let mut known = ctx.tm.fals();
+            loop {
+                ctx.check_deadline()?;
+                match ctx.check(known) {
+                    Ok(()) => break,
+                    Err(Some(env)) => {
+                        let v = ctx.tm.eval(target, &env, &mut Default::default());
+                        if values.contains(&v) || values.len() >= MAX_JUMP_TARGETS {
+                            return Err(Stop::Unsupported(format!(
+                                "computed jump at {:#x} with too many possible targets",
+                                self.pc
+                            )));
+                        }
+                        values.push(v);
+                        let k = ctx.tm.konst(32, v);
+                        let e = ctx.tm.eq(target, k);
+                        known = ctx.tm.or(known, e);
+                    }
+                    Err(None) => {
+                        return Err(Stop::Inconclusive(format!(
+                            "targets of the computed jump at {:#x}: prover gave up",
+                            self.pc
+                        )));
+                    }
+                }
+            }
+            values.sort_unstable();
+            for &v in &values {
+                let k = ctx.tm.konst(32, v);
+                let c = ctx.tm.eq(target, k);
+                if ctx.branch(c)? {
+                    return Ok(Some(v));
+                }
+            }
+            // Every feasible value was refused: the path is infeasible.
+            return Err(Stop::Undefined);
+        }
+        // The source already established that this pointer designates unknown code.
+        if self.known_indirect.contains(&target) {
             return Ok(None);
         }
-        for i in 0..1024u64 {
-            let k = ctx.tm.konst(32, i);
-            let e = ctx.tm.eq(idx, k);
-            if ctx.branch(e)? {
-                let a = scale.wrapping_mul(i).wrapping_add(base) as u32;
-                let Some(bytes) = image.read_const(a, 4) else {
-                    return Ok(None);
-                };
-                if image.segment_at(a).is_some_and(|s| s.exec) {
-                    self.data_covered.push((a, 4));
-                }
-                return Ok(Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64));
+        for t in self.targets.clone() {
+            let v = (t | 1) as u64;
+            let k = ctx.tm.konst(32, v);
+            let c = ctx.tm.eq(target, k);
+            if ctx.branch(c)? {
+                return Ok(Some(v));
             }
         }
         Ok(None)
     }
 
+    /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
     fn jump(
         &mut self,
         ctx: &mut Ctx,
@@ -999,12 +1133,28 @@ impl Machine {
         if target == lr0 {
             return Ok(Some(Exit::Return));
         }
-        let Some(v) = self.jump_table_target(ctx, image, target)? else {
-            return Err(Stop::Unsupported(format!(
-                "indirect jump to {} at {:#x}",
-                ctx.tm.show(target),
-                self.pc
-            )));
+        let v = match ctx.tm.as_const(target) {
+            Some(v) => v,
+            None => {
+                let ret = ctx.tm.eq(target, lr0);
+                if ctx.implied(ret) {
+                    return Ok(Some(Exit::Return));
+                }
+                match self.resolve_target(ctx, image, target)? {
+                    Some(v) => v,
+                    None => {
+                        // A pointer to unknown code: the call is an observable event.
+                        self.indirect = Some(target);
+                        match ret_to {
+                            Some(next) => self.pc = next,
+                            None => self.resume_jump = Some(self.regs[14]),
+                        }
+                        return Ok(Some(Exit::Call {
+                            name: INDIRECT.to_string(),
+                        }));
+                    }
+                }
+            }
         };
         let addr = v as u32 & !1;
         match classify(addr) {
@@ -1055,7 +1205,11 @@ impl Machine {
                     continue;
                 }
             }
-            let exit = match self.exec(ctx, image, insn)? {
+            let flow = self.exec(ctx, image, insn)?;
+            if let Some(e) = self.vol_err.take() {
+                return Err(e);
+            }
+            let exit = match flow {
                 Flow::Next => {
                     self.pc = next;
                     None
@@ -1172,6 +1326,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A switch compiled to a table of absolute addresses placed after the code
+    /// (`adr r3, table; ldr pc, [r3, r0, lsl #2]`), as older GCC versions emit at -O0.
+    #[test]
+    fn absolute_jump_table() {
+        let code: [u16; 24] = [
+            0x2803, // 00: cmp r0, #3
+            0xd80b, // 02: bhi 1c
+            0xa301, // 04: adr r3, 0c
+            0xf853, 0xf020, // 06: ldr.w pc, [r3, r0, lsl #2]
+            0xbf00, // 0a: nop
+            0x0021, 0x0001, 0x0025, 0x0001, 0x0029, 0x0001, 0x002d, 0x0001, // 0c: table
+            0x2000, 0x4770, // 1c: movs r0, #0; bx lr
+            0x200a, 0x4770, // 20: movs r0, #10; bx lr
+            0x2014, 0x4770, // 24: movs r0, #20; bx lr
+            0x201e, 0x4770, // 28: movs r0, #30; bx lr
+            0x2028, 0x4770, // 2c: movs r0, #40; bx lr
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let image = Image::from_raw(&bytes, 0x10000, "00010001 00000030 T sw").unwrap();
+        let mut ctx = Ctx::new(Limits::default());
+        ctx.prover.rom = vec![(0x10000, bytes.clone())];
+        let mut results = Vec::new();
+        loop {
+            ctx.restart(&[]);
+            let mut s = setup(&mut ctx, &image, "sw");
+            match s.m.run(&mut ctx, &image, s.lr0, &classify(&image)) {
+                Ok(Exit::Return) => {}
+                Ok(_) => panic!("unexpected exit"),
+                Err(e) => panic!("{e:?}"),
+            }
+            // On every path the result is the constant selected by the argument.
+            let r = ctx.tm.as_const(s.m.regs[0]).expect("constant result");
+            let x = ctx.unique_value(s.init[0]);
+            match r {
+                0 => assert!(x.is_none()),
+                _ => assert_eq!(x, Some(r / 10 - 1)),
+            }
+            results.push(r);
+            if !ctx.next_path() {
+                break;
+            }
+        }
+        results.sort_unstable();
+        assert_eq!(results, [0, 10, 20, 30, 40]);
     }
 
     #[test]

@@ -184,6 +184,29 @@ int big_struct(int x) {
     return ext_sum(c.w, 6) + ext_sum(b.w, 2);
 }
 
+/* ---- structures returned through memory ---- */
+
+struct triple {
+    int a, b, c;
+};
+extern struct triple ext_triple(int seed);
+extern struct triple ext_triple2(int seed, long long wide);
+
+int ret_struct(int x) {
+    struct triple t = ext_triple(x);
+    return t.a + t.b * 2 + t.c;
+}
+
+int ret_struct_twice(int x) {
+    struct triple t = ext_triple(x);
+    struct triple u = ext_triple(t.a);
+    t.b += 1;
+    ext_void();
+    return t.b + u.c;
+}
+
+int ret_struct_member(int x) { return ext_triple2(x, 5).b; }
+
 /* ---- runtime helpers ---- */
 
 unsigned long long udiv64(unsigned long long a, unsigned long long b) { return a / b; }

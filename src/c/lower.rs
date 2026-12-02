@@ -8,7 +8,7 @@ use std::rc::Rc;
 pub const NO_COV: u32 = u32::MAX;
 
 struct Switch {
-    cases: Vec<(u64, usize)>,
+    cases: Vec<(u64, u64, usize)>,
     default: Option<usize>,
 }
 
@@ -191,14 +191,14 @@ impl Lower<'_> {
                     true,
                 );
             }
-            SK::Case(_) | SK::Default => {
+            SK::Case(..) | SK::Default => {
                 let b = self.new_block();
                 self.goto(b, b, loc);
                 let Some(sw) = self.switches.last_mut() else {
                     return err(loc, "case label outside switch");
                 };
                 match &s.kind {
-                    SK::Case(v) => sw.cases.push((*v, b)),
+                    SK::Case(lo, hi) => sw.cases.push((*lo, *hi, b)),
                     _ => sw.default = Some(b),
                 }
             }
