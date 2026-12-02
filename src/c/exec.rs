@@ -1062,6 +1062,15 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
 /// (C11 6.5p7, read the way GCC and clang implement it)?
 fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    // Members of two structure types neither of which is part of the other: GCC tells them
+    // apart by the structure types alone, whatever the type of the members (a `uint8_t`
+    // member included).
+    if let (Some(a), Some(b)) = (record_of(p, x.base), record_of(p, y.base))
+        && !record_contains_record(p, a, b, 0)
+        && !record_contains_record(p, b, a, 0)
+    {
+        return false;
+    }
     if rx == Class::Char || ry == Class::Char || rx == Class::Other || ry == Class::Other {
         return true;
     }
@@ -1901,11 +1910,15 @@ impl<'a> CExec<'a> {
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
-                        } else if let Some(osize) = p.size_of(ty)
+                        } else if self.env.typed_memory
+                            && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
                         {
-                            // Structures of unrelated types are distinct objects.
+                            // Structures of unrelated types are distinct objects.  Not so
+                            // in general: storage may be reused for another type, and a
+                            // load followed by a store of the other type is then defined
+                            // (the compiler may not exchange the two), hence on request only.
                             let d1 = ctx.tm.sub(a, other);
                             let n1 = ctx.tm.konst(32, osize as u64);
                             let in1 = ctx.tm.ult(d1, n1);

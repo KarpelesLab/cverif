@@ -2734,7 +2734,10 @@ fn verify_attempt(
     out.report.paths = out.report.paths.max(best_paths);
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
+            // The proofs of the paths hold for the first return only: none of them counts.
             out.report.status = Status::Inconclusive(why);
+            out.cov.clear();
+            out.bytes.clear();
         } else if let Some(why) = inconclusive {
             out.report.status = Status::Inconclusive(why);
         } else if let Some(why) = bounded {

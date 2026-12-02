@@ -34,6 +34,43 @@ pub struct Target {
     pub hard_float: bool,
 }
 
+impl Target {
+    /// What the source was read as, for the report: the image's own records decide which
+    /// compiler's predefined macros the preprocessor provides, and so which branches of
+    /// `#ifdef __clang__` and the like are verified.  Those records are not authenticated.
+    pub fn describe(&self) -> String {
+        let compiler = match self.compiler {
+            Compiler::Unknown => "an unidentified compiler (GCC's macros)".to_string(),
+            Compiler::Gcc(a, b, c) => format!("GCC {a}.{b}.{c}"),
+            Compiler::Clang(a, b, c) => format!("clang {a}.{b}.{c}"),
+        };
+        let mut s = format!(
+            "{compiler}, {}",
+            self.arch
+                .as_deref()
+                .unwrap_or(if self.thumb1 { "Thumb-1" } else { "Thumb-2" })
+        );
+        match self.optimize {
+            Some(false) => s.push_str(", not optimising"),
+            Some(true) if self.optimize_size => s.push_str(", optimising for size"),
+            Some(true) => s.push_str(", optimising"),
+            None => {}
+        }
+        if let Some(v) = self.stdc_version {
+            s.push_str(&format!(", __STDC_VERSION__ {v}"));
+        }
+        match self.hosted {
+            Some(true) => s.push_str(", hosted (library functions keep their standard contracts)"),
+            Some(false) => s.push_str(", freestanding"),
+            None => {}
+        }
+        if self.hard_float {
+            s.push_str(", hard float");
+        }
+        s
+    }
+}
+
 /// Macros every ARM bare-metal compiler defines the same way, with GCC's choice of types.
 const COMMON: &str = "\
 #define __APCS_32__ 1\n\
