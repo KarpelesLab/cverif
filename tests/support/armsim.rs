@@ -5,7 +5,7 @@
 //! computes on plain integers.  The red-team tests use it as the reference against which the
 //! symbolic executor and the verdicts of the verifier are checked.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::needless_range_loop)]
 
 use std::collections::HashMap;
 
@@ -766,7 +766,7 @@ impl Cpu {
                         return Err(Stop::Unpredictable(enc));
                     }
                     let width = low5 - lsb + 1;
-                    let mask = ((((1u64 << width) - 1) as u32) << lsb) as u32;
+                    let mask = (((1u64 << width) - 1) as u32) << lsb;
                     let src = if rn == 15 { 0 } else { self.r[rn as usize] };
                     self.r[rd as usize] = (self.r[rd as usize] & !mask) | ((src << lsb) & mask);
                 }
