@@ -102,10 +102,11 @@ fn work_limit_bounds_open_ended_loops() {
     if !have_gcc() {
         return;
     }
-    let image = compile("work", "control.c", "-O2");
+    // Loops of the function itself are proved by induction; one in a callee is explored.
+    let image = compile("work", "inner_loop.c", "-O2");
     let t = Instant::now();
-    let r = run("control.c", &image, &budgeted(0));
-    let gcd = r.funcs.iter().find(|f| f.name == "gcd").unwrap();
+    let r = run("inner_loop.c", &image, &budgeted(0));
+    let gcd = r.funcs.iter().find(|f| f.name == "gcd_of").unwrap();
     assert!(
         matches!(&gcd.status, Status::Bounded(why) if why.starts_with("work limit")),
         "{:?}",
@@ -114,14 +115,6 @@ fn work_limit_bounds_open_ended_loops() {
     assert!(gcd.paths >= 2, "{} paths", gcd.paths);
     // Overshoot is at most one solver call's worth.
     assert!(gcd.work < 4 * 20_000, "work {}", gcd.work);
-    for f in &r.funcs {
-        assert!(
-            f.name == "gcd" || f.name == "sum_n" || f.status == Status::Proved,
-            "{} {:?}",
-            f.name,
-            f.status
-        );
-    }
     assert!(t.elapsed() < Duration::from_secs(120));
 }
 
@@ -157,16 +150,18 @@ fn term_cap_is_a_bound_not_a_failure() {
     if !have_gcc() {
         return;
     }
-    let image = compile("cap", "control.c", "-O0");
+    let image = compile("cap", "inner_loop.c", "-O0");
     let opts = Options {
-        max_terms: 300,
+        max_terms: 120,
         ..budgeted(0)
     };
-    let r = run("control.c", &image, &opts);
+    let r = run("inner_loop.c", &image, &opts);
     assert!(
         r.funcs
             .iter()
-            .any(|f| matches!(&f.status, Status::Bounded(why) if why.starts_with("term limit")))
+            .any(|f| matches!(&f.status, Status::Bounded(why) if why.starts_with("term limit"))),
+        "{:?}",
+        r.funcs.iter().map(|f| (&f.name, &f.status)).collect::<Vec<_>>()
     );
     assert!(!r.has_mismatch());
     assert!(

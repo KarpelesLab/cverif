@@ -924,6 +924,29 @@ pub struct CExec<'a> {
     access_seq: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
+    /// Blocks of the outermost function at which a proof segment may end (loop cut points).
+    pub cut_blocks: Vec<usize>,
+    /// Number of arrivals at cut blocks after which execution stops.
+    pub cut_stop: usize,
+    /// State at each arrival at a cut block.
+    pub cut_snaps: Vec<CutSnap>,
+    /// The conditional branch that led directly into the current block: (block, taken).
+    pub last_br: Option<(usize, bool)>,
+}
+
+/// The C-side state when control reached a cut block.
+#[derive(Clone, Debug)]
+pub struct CutSnap {
+    pub block: usize,
+    pub mem: Mem,
+    pub last_br: Option<(usize, bool)>,
+}
+
+/// How the execution of a function body ended.
+pub enum BodyEnd {
+    Ret(Option<T>),
+    /// Stopped on arrival at a cut block; the frame is still live.
+    Cut(usize),
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -979,6 +1002,10 @@ impl<'a> CExec<'a> {
             plain: Vec::new(),
             access_seq: 0,
             restricts: Vec::new(),
+            cut_blocks: Vec::new(),
+            cut_stop: usize::MAX,
+            cut_snaps: Vec::new(),
+            last_br: None,
         }
     }
 
@@ -1243,7 +1270,7 @@ impl<'a> CExec<'a> {
     /// A fresh private object for a temporary (structure results, compound literals).
     fn temp(&mut self, ctx: &mut Ctx, what: &str) -> T {
         self.temps += 1;
-        ctx.private_base(&format!("&tmp.{what}#{}", self.temps))
+        ctx.private_base(&format!("&tmp.{what}#{}~{}", self.temps, ctx.seg))
     }
 
     /// Is an access through `lv` at `addr` an access to a volatile object that the outside
@@ -1263,7 +1290,7 @@ impl<'a> CExec<'a> {
 
     fn volatile_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T) -> R<T> {
         let size = self.volatile_size(lv)?;
-        let val = ctx.named_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
+        let val = ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
         self.volatile.push(VolAccess {
             write: false,
             addr,
@@ -2378,7 +2405,7 @@ impl<'a> CExec<'a> {
         noreturn: bool,
     ) -> Option<T> {
         let k = self.events.len();
-        let ret = ret.map(|(w, signed)| (ctx.named_sym(&format!("ret{k}:{name}"), w), signed));
+        let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.events.push(Event {
             name: name.to_string(),
@@ -2486,7 +2513,7 @@ impl<'a> CExec<'a> {
                 let mut off = 0;
                 while off < e.size {
                     let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
-                    let v = ctx.named_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                    let v = ctx.event_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
                     let a = ctx.tm.add_const(e.base, off as u64);
                     ctx.mem_write(&mut self.mem, a, n, v);
                     e.post.push((off, n, v));
@@ -2500,6 +2527,24 @@ impl<'a> CExec<'a> {
     /// Execute function `fid` with the given argument values.  Returns its value (None for void
     /// functions and for a missing `return` value).
     pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T]) -> R<Option<T>> {
+        match self.run_segment(ctx, fid, Some(args), 0, &[])? {
+            BodyEnd::Ret(v) => Ok(v),
+            BodyEnd::Cut(_) => unreachable!("a segment from the entry of a callee ends at its return"),
+        }
+    }
+
+    /// Run a function as one proof segment: from its entry (with `args`) or, for the outermost
+    /// function, from block `start` with the memory already in `self.mem`, until it returns or
+    /// reaches a cut block for the `cut_stop`-th time.  `assume` lists branch conditions known
+    /// to hold at `start` (expression, truth value); they join the path condition.
+    pub fn run_segment(
+        &mut self,
+        ctx: &mut Ctx,
+        fid: u32,
+        args: Option<&[T]>,
+        start: usize,
+        assume: &[(&Expr, bool)],
+    ) -> R<BodyEnd> {
         let p = self.prog();
         let f = &p.funcs[fid as usize];
         let Some(body) = &f.body else {
@@ -2524,7 +2569,7 @@ impl<'a> CExec<'a> {
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             locals.push(base);
         }
-        for (i, &v) in args.iter().enumerate().take(f.nparams) {
+        for (i, &v) in args.unwrap_or(&[]).iter().enumerate().take(f.nparams) {
             let ty = f.locals[i].ty;
             if let Type::Record(_) = p.ty(ty) {
                 // Passed by value: `v` is the address of the caller's object.
@@ -2542,7 +2587,12 @@ impl<'a> CExec<'a> {
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
         let mut va = None;
-        if f.variadic_def {
+        if f.variadic_def && args.is_none() {
+            return Err(Stop::Unsupported(
+                "loop proof: the function takes variable arguments".into(),
+            ));
+        }
+        if let (true, Some(args)) = (f.variadic_def, args) {
             // Variable arguments follow the named ones in the AAPCS argument sequence: the
             // rest of r0-r3, then the stack.  The source sees them as one array of words
             // (what the binary builds by pushing the remaining registers below the stack
@@ -2575,15 +2625,33 @@ impl<'a> CExec<'a> {
             self.va_areas.insert(base, (start, words.len() as u32));
             va = Some(base);
         }
+        // A segment that starts inside a loop starts from pointers of unknown derivation, which
+        // cannot be told from those based on a `restrict` parameter: only a segment from the
+        // entry relies on `restrict`.
         let live_restricts = self.restricts.len();
-        for (i, &v) in args.iter().enumerate().take(f.nparams) {
+        for (i, &v) in args.unwrap_or(&[]).iter().enumerate().take(f.nparams) {
             // Only a pointer whose value is an input symbol can be recognised in addresses derived from it.
             if p.restrict_params.contains(&(fid, i as u32)) && matches!(ctx.tm.node(v), crate::term::Node::Sym(..)) {
                 self.restricts.push((v, self.access_seq + 1));
             }
         }
         self.frames.push(Frame { func: fid, locals, va });
-        let r = self.run_body(ctx, body, f.ty.ret);
+        for &(e, want) in assume {
+            let v = self.eval(ctx, e)?;
+            let nz = ctx.tm.nonzero(v);
+            let c = if want { nz } else { ctx.tm.not(nz) };
+            if ctx.tm.is_false(c) {
+                return Err(Stop::Undefined);
+            }
+            if !ctx.tm.is_true(c) && !ctx.pc.contains(&c) {
+                ctx.pc.push(c);
+            }
+        }
+        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none());
+        if let Ok(BodyEnd::Cut(_)) = r {
+            // Stopped at a cut point: the frame stays live for the state to be examined.
+            return r;
+        }
         self.restricts.truncate(live_restricts);
         if let Some(base) = va {
             self.mem.private.remove(&base);
@@ -2602,11 +2670,30 @@ impl<'a> CExec<'a> {
         r
     }
 
-    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId) -> R<Option<T>> {
+    /// Are there local objects whose address an external function has seen?
+    pub fn has_escaped(&self) -> bool {
+        !self.escaped.is_empty() || !self.mem.exposed.is_empty()
+    }
+
+    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId, start: usize, mut skip_cut: bool) -> R<BodyEnd> {
         let p = self.prog();
-        let mut b = 0usize;
+        let mut b = start;
         loop {
             ctx.step()?;
+            if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
+                if !skip_cut && self.cut_blocks.contains(&b) {
+                    self.cut_snaps.push(CutSnap {
+                        block: b,
+                        mem: self.mem.clone(),
+                        last_br: self.last_br,
+                    });
+                    if self.cut_snaps.len() >= self.cut_stop {
+                        return Ok(BodyEnd::Cut(b));
+                    }
+                }
+                self.last_br = None;
+            }
+            skip_cut = false;
             let blk = &body.blocks[b];
             for op in &blk.ops {
                 self.cov.push(op.cov);
@@ -2629,7 +2716,11 @@ impl<'a> CExec<'a> {
                 Term::Br(c, t, f) => {
                     let v = self.eval(ctx, c)?;
                     let nz = self.truth(ctx, v, c.ty);
-                    b = if ctx.branch(nz)? { *t } else { *f };
+                    let taken = ctx.branch(nz)?;
+                    if self.frames.len() == 1 {
+                        self.last_br = Some((b, taken));
+                    }
+                    b = if taken { *t } else { *f };
                 }
                 Term::Switch(e, cases, default) => {
                     let v = self.eval(ctx, e)?;
@@ -2652,19 +2743,19 @@ impl<'a> CExec<'a> {
                     }
                     b = target;
                 }
-                Term::Ret(None) => return Ok(None),
+                Term::Ret(None) => return Ok(BodyEnd::Ret(None)),
                 Term::Ret(Some(e)) if matches!(p.ty(ret_ty), Type::Record(_)) => {
                     // The result outlives the locals: copy it to a temporary.
                     let v = self.eval(ctx, e)?;
                     let t = self.temp(ctx, "ret");
                     self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));
-                    return Ok(Some(t));
+                    return Ok(BodyEnd::Ret(Some(t)));
                 }
                 Term::Ret(Some(e)) => {
                     if !p.is_scalar(ret_ty) {
                         return self.unsupported("returning a non-integer value", e);
                     }
-                    return Ok(Some(self.eval(ctx, e)?));
+                    return Ok(BodyEnd::Ret(Some(self.eval(ctx, e)?)));
                 }
                 Term::Unreachable => return Err(Stop::Undefined),
             }
