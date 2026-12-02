@@ -302,3 +302,19 @@ fn call_missing_on_a_rare_path() {
 fn escaped_local_across_later_calls() {
     case("escx", &["f", "f5"], &[]);
 }
+
+/// An object file defines a function weakly: the linker may put another definition in its
+/// place, so a caller whose binary has the function's code inline, or relies on the
+/// registers the weak assembly routine happens to keep, is not the source.  (Found in this
+/// pass: the callee was followed on both sides like any other.)
+#[test]
+fn weak_definitions_are_not_relied_upon() {
+    case("weak", &["f", "fw"], &["g", "ok"]);
+}
+
+/// Two `alloca` blocks are two objects: a binary that hands out the same block twice is
+/// wrong.  The control re-creates a variable-length array in a loop, where reuse is right.
+#[test]
+fn two_allocations_are_two_blocks() {
+    case("al", &["f"], &["f2"]);
+}

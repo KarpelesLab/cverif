@@ -1977,7 +1977,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     p.funcs.iter().find(|f| f.opaque && *f.name == *base_name(&name)),
                     called,
                 ) {
-                    (Some(_), Some(addr)) => *job
+                    (Some(_), Some(addr)) if !job.image.meta.weak_funcs.contains(&name) => *job
                         .asm_keeps
                         .borrow_mut()
                         .entry(addr)
@@ -2199,7 +2199,10 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    let none = std::sync::Arc::new(vec![false; prog.funcs.len()]);
+    // Callees followed on both sides when comparing their calls does not do: all but those
+    // the linker may replace.
+    let pinned = |f: usize| env.replaceable.get(f).copied().unwrap_or(false);
+    let none = std::sync::Arc::new((0..prog.funcs.len()).map(pinned).collect::<Vec<bool>>());
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
@@ -2224,6 +2227,12 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             spent.1 + o.report.conflicts,
             spent.2 + o.report.work,
         );
+        if pinned(c as usize) {
+            // The callee to follow is one the linker may replace: the attempt stands, and is
+            // run to its end (an attempt that names a callee stops early).
+            let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false)).0;
+            return finish(o, spent);
+        }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
@@ -2968,8 +2977,14 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     resolve_ambiguous(prog, image, &mut env, opts);
+    let events = callable(prog, image, &env);
+    if !image.meta.weak_funcs.is_empty() {
+        env.replaceable = (prog.funcs.iter().zip(&events))
+            .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
+            .collect();
+    }
     if opts.modular {
-        env.callable = callable(prog, image, &env);
+        env.callable = events;
     }
     env.typed_memory = opts.typed_memory;
     let env = env;

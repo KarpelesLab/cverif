@@ -42,6 +42,10 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// Functions whose code in this binary callers may not rely on: an object file defines
+    /// them weakly, and the linker may put another definition in their place.  A call to one
+    /// is always compared as a call.
+    pub replaceable: Vec<bool>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Memory keeps the type it is first accessed with (see `verify::Options`).
@@ -537,6 +541,7 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            replaceable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             typed_memory: false,
         };
