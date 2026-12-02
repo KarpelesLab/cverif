@@ -49,14 +49,7 @@ const MODULES: &[Module] = &[
     },
     Module {
         file: "rw_fmt.c",
-        loops: &[
-            "my_memcmp",
-            "my_memcpy",
-            "my_memset",
-            "my_strchr",
-            "my_strcmp",
-            "my_strnlen",
-        ],
+        loops: &["my_memcmp", "my_memcpy", "my_strchr", "my_strcmp"],
         gaps: &[],
     },
     Module {

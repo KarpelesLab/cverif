@@ -315,3 +315,137 @@ fn late_differences_are_never_proved() {
         "bounded or a mismatch",
     );
 }
+
+/// Loops unrolled with a remainder: clang's unroll-by-four with the remainder after the loop
+/// (`-O2`, `-O3`), gcc `-funroll-loops` with the remainder first, entered Duff-style.  These
+/// must be proved, not just explored; nothing may be rejected.
+const UNROLLED: &[(&str, &[&str], &[&str])] = &[
+    (
+        "clang -O2/-O3",
+        &[],
+        &[
+            "l_sum_n",
+            "l_countdown",
+            "l_isqrt",
+            "l_sum_bytes",
+            "l_fill",
+            "l_incr_all",
+        ],
+    ),
+    (
+        "gcc -funroll-loops",
+        &["-funroll-loops"],
+        &["l_countdown", "l_sum_bytes", "l_call_each"],
+    ),
+];
+
+#[test]
+fn loops_unrolled_with_a_remainder_are_proved() {
+    let src = corpus("loops.c");
+    let mut items = Vec::new();
+    for (what, extra, must) in UNROLLED {
+        let tcs: &[Toolchain] = if extra.is_empty() {
+            &[CLANG_M3_RWPI, CLANG_M0PLUS_ROPI]
+        } else {
+            &[GCC_M3]
+        };
+        for &tc in tcs.iter().filter(|t| t.available()) {
+            for level in ["-O2", "-O3"] {
+                items.push((what, tc, level, *extra, *must));
+            }
+        }
+    }
+    for_each(&items, |&(what, tc, level, extra, must)| {
+        let obj = tc.try_compile(&src, level, extra).expect("compile");
+        let r = check_obj(&obj, &src);
+        let ctx = format!("loops.c {what} {} {level}", tc.name);
+        let mut bad = Vec::new();
+        for f in &r.funcs {
+            let ok = if must.contains(&f.name.as_str()) {
+                f.status == Status::Proved
+            } else {
+                acceptable(&f.status)
+            };
+            if !ok {
+                bad.push(format!(
+                    "{ctx}: {} is {} {}",
+                    f.name,
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+        bad
+    });
+}
+
+/// `--compare` without a source: loops proved by induction machine code against machine code,
+/// unoptimised against optimised.
+#[test]
+fn compare_mode_proves_loops() {
+    use cverif::bindiff::{Options as CompareOptions, Verdict, compare};
+    if !GCC_M3.available() {
+        return;
+    }
+    let src = corpus("loops.c");
+    let load = |level: &str| {
+        let obj = GCC_M3.try_compile(&src, level, &[]).expect("compile");
+        Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF")
+    };
+    let (old, new) = (load("-O0"), load("-O2"));
+    let r = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let mut opts = CompareOptions::default();
+            opts.verify.work_limit = 30_000;
+            opts.verify.jobs = 4;
+            compare(&old, &new, None, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let mut bad = Vec::new();
+    for f in &r.funcs {
+        let must = ["l_sum_bytes", "l_strlen", "l_strlen_ptr", "l_popcount"].contains(&f.name.as_str());
+        if matches!(f.verdict, Verdict::Different(_)) || (must && f.verdict != Verdict::Equivalent) {
+            bad.push(format!("{}: {:?}", f.name, f.verdict));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Recursion and calls to functions with loops (corpus/recursion.c), proved at every level
+/// whatever the compiler made of them: kept as recursion, turned into a loop (with an
+/// accumulator), or a loop in a callee that is called rather than inlined.
+const RECURSION_ALWAYS_PROVED: &[&str] = &["r_count", "r_use_count", "r_last_bit", "r_fact"];
+
+#[test]
+fn recursion_is_proved_or_bounded() {
+    let src = corpus("recursion.c");
+    for_each(&configurations(), |&(tc, level)| {
+        let obj = tc.try_compile(&src, level, &[]).expect("compile");
+        let r = check_obj(&obj, &src);
+        let ctx = format!("recursion.c {} {level}", tc.name);
+        let mut bad = Vec::new();
+        if r.funcs.is_empty() {
+            bad.push(format!("{ctx}: nothing verified"));
+        }
+        for f in &r.funcs {
+            let must = level == "-O0" || RECURSION_ALWAYS_PROVED.contains(&f.name.as_str());
+            let ok = if must {
+                f.status == Status::Proved
+            } else {
+                acceptable(&f.status)
+            };
+            if !ok {
+                bad.push(format!(
+                    "{ctx}: {} is {} {}",
+                    f.name,
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+        bad
+    });
+}

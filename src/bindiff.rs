@@ -1130,7 +1130,7 @@ struct Job<'a> {
 }
 
 /// What the paths of one function establish beyond the verdict.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Facts {
     /// Functions of the images called as one shared event.
     calls: BTreeSet<String>,
@@ -1536,6 +1536,8 @@ fn describe(e: &Exit) -> String {
     }
 }
 
+mod loops;
+
 /// The state of the two machines at an observable point.
 struct Pair {
     m: [Machine; 2],
@@ -1879,9 +1881,60 @@ fn after_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name: &
 }
 
 fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
+    run_seg(ctx, job, facts, &SegCtl::default()).map(|_| ())
+}
+
+/// Where a proof segment starts when that is not the function entry (see `loops`).
+struct SegInit {
+    pc: [u32; 2],
+    regs: [[T; 16]; 2],
+    mem: [crate::sym::Mem; 2],
+    tag: String,
+    /// Number of the first call of the segment (names and memory snapshots stay distinct).
+    first_call: usize,
+}
+
+/// A proof segment: where it starts and at which addresses it may stop besides the return.
+#[derive(Default)]
+struct SegCtl<'s> {
+    init: Option<&'s SegInit>,
+    cuts: [&'s [u32]; 2],
+    /// Arrivals at a cut address after which each side stops (0: only watched).
+    stop: [usize; 2],
+    /// Count how often each instruction is executed.
+    visits: bool,
+    /// Where to leave the cut snapshots, backward jump targets and visit counts of a path that
+    /// reaches the end of the function.
+    record: Option<&'s RefCell<loops::Recorded>>,
+}
+
+/// How a segment ended: at the cut points of both sides, with the state there, or at the
+/// end of the function (`None`).
+type SegEnd = Option<Pair>;
+
+fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEnd> {
     let sp = job.sp;
     let mk = |ctx: &mut Ctx, side: usize| {
-        let mut m = Machine::new(ctx, job.entry[side], job.regs[side]);
+        let mut m = match ctl.init {
+            None => Machine::new(ctx, job.entry[side], job.regs[side]),
+            Some(init) => {
+                let mut m = Machine::new(ctx, init.pc[side], init.regs[side]);
+                m.mem = init.mem[side].clone();
+                m.sp0 = job.regs[side][13];
+                m.havoc_flags(ctx, &format!("{}.{side}", init.tag));
+                m.at_start = true;
+                m
+            }
+        };
+        m.cuts = ctl.cuts[side].to_vec();
+        m.cut_stop = if ctl.stop[side] == 0 {
+            usize::MAX
+        } else {
+            ctl.stop[side]
+        };
+        if ctl.visits {
+            m.visits = Some(HashMap::new());
+        }
         let layout = sp.layout.clone();
         m.remap = Some(Remap {
             addr: if side == 0 {
@@ -1896,9 +1949,11 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
         m.stack_top = job.stack.iter().map(|a| a.0 + 4).max().unwrap_or(0);
         // The garbage one machine finds below its stack pointer is not the other's.
         m.clobbers = (side as u32) << 20;
-        for &(off, v) in &job.stack {
-            let a = ctx.tm.add_const(job.regs[side][13], off as u64);
-            ctx.mem_write(&mut m.mem, a, 4, v);
+        if ctl.init.is_none() {
+            for &(off, v) in &job.stack {
+                let a = ctx.tm.add_const(job.regs[side][13], off as u64);
+                ctx.mem_write(&mut m.mem, a, 4, v);
+            }
         }
         m
     };
@@ -1907,13 +1962,29 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
         io_pos: 0,
         escaped: None,
     };
-    let mut helpers = [0usize, 2000];
-    let mut k = 0usize;
+    let mut k = ctl.init.map_or(0, |i| i.first_call);
+    let mut helpers = [k * 7, 2000 + k * 7];
     loop {
         let [ma, mb] = &mut p.m;
-        let ea = run_side(ctx, job, facts, 0, ma, &mut helpers[0])?;
-        let eb = run_side(ctx, job, facts, 1, mb, &mut helpers[1])?;
+        let mut ea = run_side(ctx, job, facts, 0, ma, &mut helpers[0])?;
+        let mut eb = run_side(ctx, job, facts, 1, mb, &mut helpers[1])?;
+        // One side stopped at its loop head while the other goes on to the end of the function
+        // (a remainder loop after an unrolled one): it goes on past the loop head too.
+        if matches!(ea, Exit::Cut(_)) != matches!(eb, Exit::Cut(_)) {
+            let side = usize::from(matches!(eb, Exit::Cut(_)));
+            p.m[side].cuts.clear();
+            let e = run_side(ctx, job, facts, side, &mut p.m[side], &mut helpers[side])?;
+            if side == 0 {
+                ea = e;
+            } else {
+                eb = e;
+            }
+        }
         match (&ea, &eb) {
+            (Exit::Cut(_), Exit::Cut(_)) => {
+                compare_effects(ctx, job, facts, &mut p, "at a loop head")?;
+                return Ok(Some(p));
+            }
             (Exit::Return, Exit::Return) => {
                 compare_effects(ctx, job, facts, &mut p, "at return")?;
                 compare_caller_stack(ctx, job, &p, "at return")?;
@@ -2047,7 +2118,15 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
     for c in ctx.pc.clone() {
         facts.always(ctx, c);
     }
-    Ok(())
+    if let Some(rec) = ctl.record {
+        let mut rec = rec.borrow_mut();
+        for (side, m) in p.m.iter_mut().enumerate() {
+            rec.snaps[side] = std::mem::take(&mut m.cut_snaps);
+            rec.targets[side] = m.back_targets.clone();
+            rec.visits[side] = m.visits.take().unwrap_or_default();
+        }
+    }
+    Ok(None)
 }
 
 /// Result of comparing one function in one mode.
@@ -2124,6 +2203,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
     let mut paths = 0usize;
     let mut best_paths = 0usize;
     let mut steps = 0u64;
+    let mut tried_induction = false;
     let step_budget = v.work_limit.saturating_mul(10).max(200_000);
     let max_depth = v.limits.max_depth;
     let mut schedule: Vec<usize> = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]
@@ -2189,7 +2269,35 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         if !depth_hit {
             break;
         }
-        if round + 1 == schedule.len() {
+        // A loop whose trip count depends on the input: try a proof by induction once the
+        // shallow paths have shown no difference, with half of what is left of the budget.
+        let last = round + 1 == schedule.len();
+        if !tried_induction
+            && verdict == Verdict::Equivalent
+            && bounded.is_none()
+            && inconclusive.is_none()
+            && (depth >= 8 || last)
+        {
+            tried_induction = true;
+            let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline, ctx.limits);
+            let now = Instant::now();
+            let half_time = saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d });
+            let used = ctx.work();
+            let half_work = match saved.0 {
+                u64::MAX => u64::MAX,
+                limit => used + limit.saturating_sub(used) / 2,
+            };
+            ctx.set_budget(half_work, saved.1, half_time);
+            let proof = loops::prove(&mut ctx, &job, &mut facts, &pre);
+            ctx.set_budget(saved.0, saved.1, saved.2);
+            ctx.limits = saved.3;
+            ctx.prover.forget_unknown();
+            if let Some(n) = proof {
+                best_paths = best_paths.max(paths) + n;
+                break;
+            }
+        }
+        if last {
             bounded.get_or_insert_with(|| format!("loop bound ({depth} branches per path)"));
         }
     }

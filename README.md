@@ -406,8 +406,18 @@ result of a function nothing in the file calls), 1 a data difference, 4 undecide
 unsupported, 1 bounded); none is called equivalent and nothing is reported in any other
 function.  With the source all of them are `DIFFERENT`.
 
-Limits of the comparison: loops are explored up to the usual bounds (`BOUNDED`), not proved
-by induction; the address of a local stored in a global (rather than passed to the callee)
+Loops are proved by induction as in the normal mode, with the old code in the place of the
+source: a loop head of each image is paired, and a relation between the two machine states
+(registers and frame slots of the old code that keep their value or move with another,
+registers and slots of the new code that hold a location of the old code or a linear function
+of it, facts about the counters) is proved to hold on entry and to be preserved; one round of
+one loop may be several of the other (rolled against unrolled), and a remainder loop is
+followed to the return.  Loops that write memory are only proved when the two images start
+with the same data, and a difference in a register that may be dead seen only from such a
+relation is not reported (the function stays `BOUNDED`).
+
+Limits of the comparison: one loop per function is proved by induction (nested and
+consecutive loops are explored up to the usual bounds, `BOUNDED`); the address of a local stored in a global (rather than passed to the callee)
 is not followed; an access `a[i - 1]` whose constant part falls outside its object is attributed
 to the neighbour; an integer constant that happens to equal an address inside an image is
 taken for a pointer; functions are paired by name only, so a renamed function is one
@@ -938,15 +948,35 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 `INCONCLUSIVE` or `BOUNDED` rather than silently accepted, except where noted:
 
 - **Loops.** A loop whose trip count depends on the input is proved by
-  induction when the binary loops the way the source does: cverif pairs a
-  point in the source loop with one in the machine loop, finds a relation
-  between the two states and proves that it holds on entry and is preserved by
-  every iteration. Peeled, rotated and plainly unrolled loops are handled.
-  Loops unrolled with a remainder loop, vectorised, or replaced by a closed
-  form or a library call, loops in callees followed from their caller, and
-  recursion are explored to a bound and reported `BOUNDED`. A proof by
-  induction shows that the binary computes what the source computes whenever
-  the source terminates; it does not show that the loop terminates.
+  induction: cverif pairs a point in the source loop with one in the machine
+  loop, finds a relation between the two states and proves that it holds on
+  entry and is preserved by every iteration. Peeled, rotated and plainly
+  unrolled loops are handled, and so are loops unrolled with a remainder
+  (clang's unroll-by-N with the remainder after the loop, gcc
+  `-funroll-loops` entering a chain of copies Duff-style before it): N source
+  iterations are paired with one round of the machine loop, the source runs on
+  to the return when the binary leaves for its remainder, the source iteration
+  a machine loop head corresponds to is found by value when the remainder runs
+  first, and facts about the counters (a multiple of N, at least N from the
+  bound) make the unrolled exit test provable.
+  A function that calls functions with loops relies on their own proofs: the
+  calls are compared as calls (see below) when the binary makes them rather
+  than inlining the callee. Recursion is proved by
+  assuming that the recursive calls compute what the source function computes
+  (induction over the depth of recursion); a tail-recursive function, also one
+  accumulating with `+`, `*` or a bitwise operation on an unsigned value, is
+  first rewritten as a loop when the binary made it one, and a recursion the
+  binary replaced by a closed form is proved by showing that the binary's
+  value satisfies the recurrence (each recursive call is given the value the
+  binary's code computes on its arguments) — as far as the prover can show it:
+  linear forms are proved, products such as clang's `n * (n - 1) / 2` are
+  beyond it. Vectorised loops (gcc `-O3` sums bytes a word at a time), loops
+  replaced by a closed form or a library call, loops in callees the binary
+  inlines, callees whose callers rely on registers the callee happens not to
+  clobber (gcc's `-fipa-ra`), and mutual recursion are explored to a bound and
+  reported `BOUNDED`. A proof by induction shows that
+  the binary computes what the source computes whenever the source terminates
+  (the loop exits, the recursion ends); it does not show termination.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see the MicroPython
   section. Termination is not proved, for loops or for recursion.
@@ -1057,6 +1087,12 @@ damages symbol tables (entries deleted, sizes removed, addresses shifted, names
 swapped) and requires each defect to be flagged and the repaired table to give
 the original result, and checks that appended or hidden code is reported and
 that data blobs are not called code.
+
+`tests/loops.rs` requires loops (also unrolled with a remainder: clang `-O2`/`-O3`,
+gcc `-funroll-loops`), recursion and callers of functions with loops to be proved by
+induction, and `tests/redteam.rs` that loops wrong only late, in one unrolled copy, in
+the remainder, or recursion wrong only below the first level are never `PROVED` (nor
+`EQUIVALENT` in `--compare` mode).
 
 Tests skip themselves when the compiler they need is not installed.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an

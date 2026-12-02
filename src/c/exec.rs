@@ -1184,7 +1184,14 @@ pub struct CExec<'a> {
     asm_runs: u32,
     /// Live `restrict` pointers when the outermost activation started.
     seg_restricts: usize,
+    /// A function whose calls give the value the binary's code for it computes on the
+    /// arguments (the induction hypothesis of a proof over the depth of recursion, when the
+    /// binary computes the function without recursion): (function, the binary's value).
+    pub machine_model: Option<(u32, MachineModel<'a>)>,
 }
+
+/// The value the binary's code for a function returns, on the given argument registers.
+pub type MachineModel<'a> = std::rc::Rc<dyn Fn(&mut Ctx, &[T]) -> R<T> + 'a>;
 
 /// The C-side state when control reached a cut block.
 #[derive(Clone, Debug)]
@@ -1272,6 +1279,7 @@ impl<'a> CExec<'a> {
             last_br: None,
             asm_runs: 0,
             seg_restricts: 0,
+            machine_model: None,
         }
     }
 
@@ -2784,6 +2792,24 @@ impl<'a> CExec<'a> {
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
+        if let Some((g, model)) = self.machine_model.clone()
+            && g == fid
+        {
+            let mut regs = Vec::with_capacity(args.len());
+            for (a, &pt) in args.iter().zip(f.ty.params.iter()) {
+                if !p.is_scalar(pt) || p.bits(pt) > 32 || p.is_float(pt) {
+                    return self.unsupported("argument of a function computed by the binary", a);
+                }
+                let v = self.eval(ctx, a)?;
+                let v = ctx.tm.resize(v, p.bits(pt), p.is_signed(a.ty));
+                regs.push(ctx.tm.resize(v, 32, p.is_signed(pt)));
+            }
+            if args.len() != f.ty.params.len() || regs.len() > 4 || !p.is_scalar(ret_ty) || p.bits(ret_ty) > 32 {
+                return self.unsupported("call of a function computed by the binary", e);
+            }
+            let r0 = model(ctx, &regs)?;
+            return Ok(ctx.tm.trunc(r0, p.bits(ret_ty)));
+        }
         let opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.

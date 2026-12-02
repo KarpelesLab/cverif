@@ -332,6 +332,8 @@ struct Job<'a> {
     rt: std::cell::RefCell<Vec<RtPath>>,
     /// Routines written in assembly: the caller-saved registers each provably leaves alone.
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
+    /// Recursive calls have the value the binary's code computes (see `CExec::machine_model`).
+    self_model: bool,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -1809,6 +1811,55 @@ fn check_volatile(ctx: &Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
     ))
 }
 
+/// The value in r0 the binary's code for the function at `entry` returns on the given argument
+/// registers, if it computes it from them alone: no call, no store outside its frame, no
+/// load from memory it did not write.
+fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &std::cell::Cell<u32>) -> R<T> {
+    let k = count.get();
+    count.set(k + 1);
+    let mut regs = [ctx.tm.konst(32, 0); 16];
+    for (i, r) in regs.iter_mut().enumerate().take(13) {
+        *r = match args.get(i) {
+            Some(&a) => a,
+            None => ctx.event_sym(&format!("clobmm{k}.r{i}"), 32),
+        };
+    }
+    regs[13] = ctx.private_base(&format!("&mm{k}.sp#mm"));
+    let lr = ctx.event_sym(&format!("clobmm{k}.lr"), 32);
+    regs[14] = lr;
+    let span = image.func_at(entry).map_or(2, |s| s.size.max(2));
+    let classify = |addr: u32| {
+        if addr >= entry && addr < entry + span {
+            Callee::Internal
+        } else {
+            Callee::External(format!("{addr:#x}"))
+        }
+    };
+    let mut m = Machine::new(ctx, entry, regs);
+    m.sp0 = regs[13];
+    let not_a_value = || cut_error("the binary's code for the function does more than compute a value");
+    match m.run(ctx, image, lr, &classify)? {
+        Exit::Return => {}
+        _ => return Err(not_a_value()),
+    }
+    if !m.mem.world.is_empty() {
+        return Err(not_a_value());
+    }
+    let r0 = m.regs[0];
+    let mut seen = HashSet::new();
+    let mut stack = vec![r0];
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        if matches!(ctx.tm.node(t), crate::term::Node::Load(..)) || ctx.mentions_private(t) {
+            return Err(not_a_value());
+        }
+        stack.extend(crate::bv::Prover::children_of(ctx.tm.node(t)));
+    }
+    Ok(r0)
+}
+
 fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
     run_seg(ctx, job, &SegCtl::default()).map(|e| e.res)
 }
@@ -1890,6 +1941,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     *job.trace.borrow_mut() = (Vec::new(), 0);
     job.stray.set(None);
     job.targets.borrow_mut().clear();
+    if job.self_model {
+        let (image, entry, count) = (job.image, job.entry, std::cell::Cell::new(0u32));
+        cx.machine_model = Some((
+            job.fid,
+            std::rc::Rc::new(move |ctx: &mut Ctx, args: &[T]| machine_value(ctx, image, entry, args, &count)),
+        ));
+    }
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_stop = stop;
     let c_end = match ctl.init {
@@ -2532,24 +2590,51 @@ struct FuncOutcome {
 
 /// Verify one function.  See [`verify_modular`]; a function that calls itself and is not
 /// proved that way is also tried with its tail calls to itself turned into the loop the
-/// binary may have made of them (see [`recursion::tail_calls_as_loop`]).
+/// binary may have made of them (see [`recursion::tail_calls_as_loop`]), and then with each
+/// recursive call given the value the binary's code computes on its arguments, for a binary
+/// that computes the recursion another way (a closed form; see `CExec::machine_model`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let o = verify_modular(prog, image, env, fid, opts);
     let f = &prog.funcs[fid as usize];
     if o.report.status == Status::Proved || f.opaque || !direct_callees(prog, fid).contains(&fid) {
         return o;
     }
+    let add = |mut o2: FuncOutcome| {
+        o2.report.millis += o.report.millis;
+        o2.report.sat_calls += o.report.sat_calls;
+        o2.report.conflicts += o.report.conflicts;
+        o2.report.work += o.report.work;
+        o2
+    };
     if let Some(p2) = recursion::tail_calls_as_loop(prog, fid) {
         let mut env2 = env.clone();
         env2.prog = &p2;
-        let mut o2 = verify_modular(&p2, image, &env2, fid, opts);
+        let o2 = verify_modular(&p2, image, &env2, fid, opts);
         if o2.report.status == Status::Proved {
-            o2.report.millis += o.report.millis;
-            o2.report.sat_calls += o.report.sat_calls;
-            o2.report.conflicts += o.report.conflicts;
-            o2.report.work += o.report.work;
-            return o2;
+            return add(o2);
         }
+    }
+    // The other callees are compared as calls as far as they can be (the recursive call is
+    // not: it has the binary's value).
+    let mut opaque = if opts.modular { env.callable.clone() } else { Vec::new() };
+    opaque.resize(prog.funcs.len(), false);
+    opaque[fid as usize] = false;
+    let modular = opaque.iter().any(|&b| b);
+    let o2 = verify_attempt(
+        prog,
+        image,
+        env,
+        fid,
+        opts,
+        (std::sync::Arc::new(opaque), modular),
+        true,
+    )
+    .0;
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!("self model: {:?}", o2.report.status);
+    }
+    if o2.report.status == Status::Proved {
+        return add(o2);
     }
     o
 }
@@ -2571,7 +2656,7 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
     if !opts.modular || env.callable.is_empty() {
-        return verify_attempt(prog, image, env, fid, opts, (none, false)).0;
+        return verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
@@ -2588,7 +2673,15 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
         o
     };
     for _ in 0..MODULAR_RETRIES {
-        let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
+        let (o, culprit) = verify_attempt(
+            prog,
+            image,
+            env,
+            fid,
+            opts,
+            (std::sync::Arc::new(opaque.clone()), true),
+            false,
+        );
         let Some(c) = culprit else { return finish(o, spent) };
         spent = (
             spent.0 + o.report.sat_calls,
@@ -2598,12 +2691,12 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
         if pinned(c as usize) {
             // The callee to follow is one the linker may replace: the attempt stands, and is
             // run to its end (an attempt that names a callee stops early).
-            let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false)).0;
+            let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0;
             return finish(o, spent);
         }
         opaque[c as usize] = false;
     }
-    let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
+    let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
     finish(o, spent)
 }
 
@@ -2694,6 +2787,7 @@ fn verify_attempt(
     fid: u32,
     opts: &Options,
     (opaque, modular): (std::sync::Arc<Vec<bool>>, bool),
+    self_model: bool,
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
     let sym = env.func_addr[fid as usize]
@@ -2951,6 +3045,7 @@ fn verify_attempt(
         call_map: Default::default(),
         rt: Default::default(),
         asm_keeps: Default::default(),
+        self_model,
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;

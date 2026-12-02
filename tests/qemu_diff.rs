@@ -1587,7 +1587,9 @@ fn generate(t: &Target, seed: u64, n: usize, batch_seed: u32) -> (Vec<Case>, BTr
             }),
             Ok(None) => *dropped.entry("leaves the harness's memory or loops").or_default() += 1,
             Err(armsim::Stop::Event(_) | armsim::Stop::ArmState(_)) => {
-                *dropped.entry("system instruction (BKPT, SVC, ...), switch to ARM state").or_default() += 1
+                *dropped
+                    .entry("system instruction (BKPT, SVC, ...), switch to ARM state")
+                    .or_default() += 1
             }
             Err(_) => {
                 // armsim does not model it: run it on QEMU if the executor accepts it and stays

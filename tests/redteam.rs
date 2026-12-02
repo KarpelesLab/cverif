@@ -1593,6 +1593,9 @@ fn unrolled_loop_mutants_are_not_proved() {
 const REC_SUM: &str = "unsigned f(unsigned n) { return n ? n + f(n - 1) : 0; }";
 const REC_GCD: &str = "unsigned f(unsigned a, unsigned b) { return b ? f(b, a % b) : a; }";
 const REC_FACT: &str = "unsigned f(unsigned n) { return n ? n * f(n - 1) : 1; }";
+const REC_TRIPLE: &str = "unsigned f(unsigned n) { return n ? 3 + f(n - 1) : 0; }";
+/// The recursion replaced by what it computes.
+const REC_TRIPLE_GOOD: &str = "add r0, r0, r0, lsl #1\n bx lr";
 const REC_SUM_GOOD: &str = "push {r4, lr}\n movs r4, r0\n beq 1f\n subs r0, #1\n bl f\n add r0, r4\n1: pop {r4, pc}";
 /// The compiler's rendering of tail recursion: a loop.
 const REC_GCD_GOOD: &str =
@@ -1612,6 +1615,7 @@ fn recursion_is_proved() {
         ("sum", REC_SUM, REC_SUM_GOOD),
         ("gcd-as-loop", REC_GCD, REC_GCD_GOOD),
         ("fact-as-loop", REC_FACT, REC_FACT_GOOD),
+        ("triple-closed-form", REC_TRIPLE, REC_TRIPLE_GOOD),
     ] {
         let r = assumed(&format!("rec-{tag}-good"), source, body);
         let f = r.funcs.iter().find(|f| f.name == "f").unwrap();
@@ -1658,6 +1662,21 @@ const RECURSIVE: &[(&str, &str, &str)] = &[
         "fact-loop-wrong-after-1000-rounds",
         REC_FACT,
         "movs r3, #1\n1: cbz r0, 2f\n mul r3, r0, r3\n subs r0, #1\n cmp r0, #1000\n it eq\n addeq r3, #1\n b 1b\n2: mov r0, r3\n bx lr",
+    ),
+    (
+        "closed-form-wrong-for-large-n",
+        REC_TRIPLE,
+        "add r0, r0, r0, lsl #1\n cmp r0, #3072\n it hi\n addhi r0, #1\n bx lr",
+    ),
+    (
+        "closed-form-wrong-at-the-bottom",
+        REC_TRIPLE,
+        "cbz r0, 1f\n add r0, r0, r0, lsl #1\n bx lr\n1: movs r0, #1\n bx lr",
+    ),
+    (
+        "closed-form-wrong-at-depth-1000",
+        REC_TRIPLE,
+        "cmp r0, #1000\n add r0, r0, r0, lsl #1\n it eq\n subeq r0, #1\n bx lr",
     ),
     (
         "fact-loop-accumulator-starts-wrong",
@@ -1849,6 +1868,95 @@ fn compare_mode_does_not_call_different_binaries_equivalent() {
             let strict = verdict(&compare(&o, &n, &["--no-assume", "ret32"]));
             if strict.starts_with("EQUIVALENT") || strict.starts_with("IDENTICAL") {
                 bad.push(format!("{tag} without ret32: {strict}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `cverif --compare` on a loop: (old, new) bodies of `f`, verdict line of `f`.
+fn compare_loop(tag: &str, old: &str, new: &str) -> String {
+    let unit = |tag: &str, body: &str| -> PathBuf {
+        let text = format!(
+            ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.global f\n.type f, %function\n.thumb_func\nf:\n {body}\n.size f, .-f\n"
+        );
+        assemble(tag, &text);
+        tmp(&format!("{tag}.o"))
+    };
+    let (o, n) = (
+        unit(&format!("cmpl-{tag}-old"), old),
+        unit(&format!("cmpl-{tag}-new"), new),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .args(["--compare", "--work-limit", "30000"])
+        .arg(&o)
+        .arg(&n)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some("f"))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Machine loop against machine loop: a loop and its unrolled or differently written versions
+/// are proved equivalent by induction; versions that differ late, in one unrolled copy or in the
+/// remainder are never called equivalent.
+#[test]
+fn compare_mode_loops() {
+    if !have(GCC) {
+        return;
+    }
+    let late = LOOPS.iter().find(|l| l.0 == "differs-at-iteration-1000").unwrap().2;
+    let mut bad = Vec::new();
+    let same: [(&str, String); 3] = [
+        (
+            "itself-reordered",
+            SUM_GOOD.replace(
+                "ldrb.w r12, [r0, r2]\n add r3, r12",
+                "ldrb.w r12, [r0, r2]\n add r3, r3, r12",
+            ),
+        ),
+        ("unrolled-loop", unrolled(SUM_U4_LOOP, &[])),
+        ("unrolled-epilogue", unrolled(SUM_U4_EPILOGUE, &[])),
+    ];
+    for (tag, new) in &same {
+        let line = compare_loop(tag, SUM_GOOD, new);
+        eprintln!("{tag}: {line}");
+        if !line.starts_with("EQUIVALENT") && !line.starts_with("IDENTICAL") {
+            bad.push(format!("{tag}: not proved equivalent: {line}"));
+        }
+    }
+    let differ: [(&str, String); 6] = [
+        ("late", late.to_string()),
+        (
+            "unrolled-last-copy",
+            unrolled(SUM_U4_LOOP, &[("{LAST}", "ldrsb r4, [r0, r5]")]),
+        ),
+        (
+            "unrolled-remainder",
+            unrolled(SUM_U4_LOOP, &[("{REM}", "ldrsb r4, [r0, r2]")]),
+        ),
+        (
+            "epilogue-remainder-skipped",
+            unrolled(SUM_U4_EPILOGUE, &[("{T2}", "b 3f")]),
+        ),
+        (
+            "epilogue-late",
+            unrolled(SUM_U4_EPILOGUE, &[("{EXTRA}", "cmp r2, #4096\n it eq\n addeq r3, #1")]),
+        ),
+        (
+            "prologue-remainder",
+            unrolled(SUM_U4_PROLOGUE, &[("{P3}", "ldrsb r4, [r0, r2]")]),
+        ),
+    ];
+    for (tag, new) in &differ {
+        for (dir, (old, new)) in [("", (SUM_GOOD, new.as_str())), ("-reversed", (new.as_str(), SUM_GOOD))] {
+            let line = compare_loop(&format!("{tag}{dir}"), old, new);
+            eprintln!("{tag}{dir}: {line}");
+            if line.starts_with("EQUIVALENT") || line.starts_with("IDENTICAL") {
+                bad.push(format!("{tag}{dir}: {line}"));
             }
         }
     }
