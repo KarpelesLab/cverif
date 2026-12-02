@@ -20,6 +20,9 @@ pub enum Exit {
     Call { name: String },
     /// UDF executed (what `__builtin_trap` compiles to).
     Trap,
+    /// An unconditional branch to itself: the code stays here for ever, doing nothing more
+    /// (what `for (;;) {}` compiles to).
+    Hang,
     /// Stopped on arrival at a cut address (a loop head chosen by the driver).
     Cut(u32),
     /// A system instruction (`cpsid i`, `wfi`, `mrs r0, primask`, ...): an observable event the
@@ -1318,6 +1321,7 @@ impl Machine {
                 }
                 Flow::Next
             }
+            Op::B { cond: Cond::Al, target } if target == self.pc && self.itstate == 0 => Flow::Exit(Exit::Hang),
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
                 if ctx.branch(c)? {

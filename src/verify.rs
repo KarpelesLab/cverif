@@ -1999,34 +1999,42 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     m,
                 });
             }
-            Exit::Trap => {
+            ref e @ (Exit::Trap | Exit::Hang) => {
+                let (does, name) = match e {
+                    Exit::Trap => ("traps (udf)", "<trap>"),
+                    _ => ("loops for ever", "<hang>"),
+                };
                 check_result_slot(ctx, job, &m)?;
                 if c_cut.is_some() {
-                    return Err(cut_error("the binary traps where the source reaches a loop head"));
+                    return Err(cut_error(&format!(
+                        "the binary {does} where the source reaches a loop head"
+                    )));
                 }
                 let Some(ev) = cx.events.get(k) else {
-                    return Err(Stop::Mismatch(
-                        "binary traps (udf) where the source does not".into(),
-                        None,
-                    ));
+                    return Err(Stop::Mismatch(format!("binary {does} where the source does not"), None));
                 };
-                if ev.name != "<trap>" {
+                if ev.name != name {
                     return Err(Stop::Mismatch(
-                        format!("binary traps (udf) where the source is {}", doing(ev)),
+                        format!("binary {does} where the source is {}", doing(ev)),
                         None,
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
-                compare_world(
-                    ctx,
-                    job,
-                    &ev.writes,
-                    ev.epoch,
-                    &ev.exposed,
-                    &m,
-                    "memory at trap",
-                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-                )?;
+                // In a loop that never ends and does nothing, no part of the C program reads
+                // memory again: stores made on the way in (other than volatile ones, compared
+                // above) cannot be observed, and compilers drop them.
+                if matches!(e, Exit::Trap) {
+                    compare_world(
+                        ctx,
+                        job,
+                        &ev.writes,
+                        ev.epoch,
+                        &ev.exposed,
+                        &m,
+                        "memory at trap",
+                        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    )?;
+                }
                 k += 1;
                 break;
             }

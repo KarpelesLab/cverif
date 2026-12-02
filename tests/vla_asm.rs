@@ -508,3 +508,42 @@ fn unmodelled_assembly_is_refused() {
         assert!(reason.contains(why), "case {i}: {reason}");
     }
 }
+
+// ----- endless loops ----------------------------------------------------------------------------
+
+const HANG_MUTANTS: &[(u32, &str)] = &[
+    (1, "h_while"),  // wrong argument to the call before the loop
+    (2, "h_cond"),   // the loop is missing
+    (3, "h_cond"),   // wrong store on the path that returns
+    (4, "h_reg"),    // wrong value written to a device register before the loop
+    (5, "h_ret"),    // a loop where the source returns
+    (6, "h_caller"), // wrong result next to a call that never returns
+];
+
+/// `for (;;) {}` is an end of the path that both sides must reach alike; it is not a loop
+/// to unroll until the step budget runs out.
+#[test]
+fn endless_loops_are_proved() {
+    let src = corpus("hang.c");
+    for tc in TOOLCHAINS {
+        if !tc.builds("hang.c") {
+            continue;
+        }
+        for level in LEVELS {
+            let r = check(&tc.compile(&src, level, &[]), &src);
+            let ctx = format!("hang.c {} {level}", tc.name);
+            assert_eq!(r.funcs.len(), 7, "{ctx}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{ctx}: {}\n{}", f.name, describe(&r));
+            }
+            for &(n, func) in HANG_MUTANTS {
+                let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                assert!(
+                    matches!(status(&r, func), Status::Mismatch(_)),
+                    "{ctx}: mutant {n} in {func}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

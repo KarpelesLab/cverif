@@ -1216,6 +1216,30 @@ const NORETURN: &[&str] = &[
     "__builtin_abort",
 ];
 
+/// Is block `b` the start of a cycle of blocks that do nothing and jump unconditionally?
+fn endless(body: &Body, b: usize) -> bool {
+    let mut at = b;
+    for _ in 0..=body.blocks.len() {
+        let blk = &body.blocks[at];
+        if !blk.ops.is_empty() {
+            return false;
+        }
+        at = match &blk.term {
+            Term::Jump(t) => *t,
+            Term::Br(c, t, f) => match c.kind {
+                EK::Const(0) => *f,
+                EK::Const(_) => *t,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if at == b {
+            return true;
+        }
+    }
+    false
+}
+
 impl<'a> CExec<'a> {
     pub fn new(env: &'a CEnv<'a>) -> CExec<'a> {
         CExec {
@@ -3310,6 +3334,13 @@ impl<'a> CExec<'a> {
         let mut b = start;
         loop {
             ctx.step()?;
+            if endless(body, b) {
+                // `for (;;) {}`: the function stays here for ever and does nothing more.
+                // That is an end of the path, which the binary must reach in the same way
+                // (a branch to itself).
+                self.event(ctx, "<hang>", Vec::new(), None, true);
+                return Err(Stop::Halt);
+            }
             if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
                 if !skip_cut && self.cut_blocks.contains(&b) {
                     if !self.dyn_objs.is_empty() {
