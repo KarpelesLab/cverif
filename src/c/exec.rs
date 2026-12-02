@@ -42,6 +42,12 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// Those of the program's functions that stand for C library functions (see
+    /// `is_library`) and can be compared as calls, whether or not `callable` is in use.
+    pub library: Vec<bool>,
+    /// Per function and parameter, the values its callers pass when the function can only
+    /// be entered from them (see `c::callers`; filled in by the verifier).
+    pub callers: crate::c::callers::Callers,
     /// For each function and parameter: a pointer the function only borrows (see
     /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
     pub borrowed: Vec<Vec<bool>>,
@@ -51,8 +57,44 @@ pub struct CEnv<'a> {
     pub replaceable: Vec<bool>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
-    /// Memory keeps the type it is first accessed with (see `verify::Options`).
-    pub typed_memory: bool,
+    /// Which type-based aliasing rules the source is held to.
+    pub aliasing: Aliasing,
+}
+
+impl CEnv<'_> {
+    /// A function of the program that its callers were compiled to treat as the C library
+    /// function of that name.
+    ///
+    /// In a hosted program `memcpy`, `memmove` and `memset` are reserved names: the compiler
+    /// gives a call to one of them the library's meaning whether or not the program defines
+    /// the function (clang turns a call to the program's `memcpy` into `__aeabi_memcpy`, or
+    /// into loads and stores).  Such a call is therefore the library call on the source side
+    /// as well; the definition is verified against its own code like any function.
+    pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
+        self.hosted
+            && f.body.is_some()
+            && !f.is_static
+            && f.ty.params.len() == 3
+            && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+    }
+}
+
+/// How much of "an object is only accessed with its own type" the source is held to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Aliasing {
+    /// Nothing: the code was compiled with `-fno-strict-aliasing`.
+    Off,
+    /// What C11 6.5p6-7 says: a declared object has its declared type, and memory is not read
+    /// with a type incompatible with the one it was last stored with.  Allocated storage may
+    /// be given a new type by storing to it.
+    Standard,
+    /// What GCC and clang implement under `-fstrict-aliasing`: in addition, two accesses
+    /// through incompatible types, one of them a store, do not touch the same memory in
+    /// whatever order they come.  This is how the compilers justify moving a store across a
+    /// load or another store, and it is all they know: they do not track which stores give
+    /// allocated storage a new type.
+    #[default]
+    Compiler,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -430,7 +472,9 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 impl<'a> CEnv<'a> {
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
+        crate::timing::mark("environment: start");
         let binding = bind_symbols(prog, image);
+        crate::timing::mark("environment: bind symbols");
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
         let mut ext_funcs = HashMap::new();
@@ -460,6 +504,7 @@ impl<'a> CEnv<'a> {
         }
         let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
         targets.sort_unstable();
+        crate::timing::mark("environment: functions");
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
@@ -490,14 +535,25 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
+        // Labels the compiler made up for literals (`.L.str.12`, which clang keeps in the
+        // symbol table of position-independent objects) do not name objects of the program.
         let in_object = |a: u32| {
-            image
-                .symbols
-                .iter()
-                .any(|s| s.kind == SymKind::Object && s.size > 0 && a >= s.addr && a - s.addr < s.size)
+            (image.symbols.iter()).any(|s| {
+                s.kind == SymKind::Object
+                    && s.size > 0
+                    && a >= s.addr
+                    && a - s.addr < s.size
+                    && !s.name.starts_with(".L")
+            })
         };
+        // (The same literal occurs once per translation unit that includes its header.)
+        let mut placed: HashMap<&[u8], Option<u32>> = HashMap::new();
         for (i, lit) in prog.strings.iter().enumerate() {
             if str_addr[i].is_some() || lit.is_empty() {
+                continue;
+            }
+            if let Some(a) = placed.get(&lit[..]) {
+                str_addr[i] = *a;
                 continue;
             }
             str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
@@ -511,7 +567,9 @@ impl<'a> CEnv<'a> {
                 }
                 None
             });
+            placed.insert(&lit[..], str_addr[i]);
         }
+        crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
         let touched = touched_globals(prog);
         let frozen_ids: Vec<usize> = (0..prog.globals.len())
@@ -522,8 +580,10 @@ impl<'a> CEnv<'a> {
             .collect();
         // A frozen object without a symbol gets an address of its own: nothing but its contents matters.
         let mut next = FROZEN_BASE;
+        let mut made_up = Vec::new();
         for &i in &frozen_ids {
             if global_addr[i].is_none() && image.object(&prog.globals[i].name).is_none() {
+                made_up.push(i);
                 global_addr[i] = Some(next);
                 next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
             }
@@ -544,11 +604,21 @@ impl<'a> CEnv<'a> {
             ambiguous: binding.ambiguous,
             data_notes,
             callable: Vec::new(),
+            library: Vec::new(),
+            callers: Default::default(),
             borrowed: Vec::new(),
             replaceable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
-            typed_memory: false,
+            aliasing: Aliasing::default(),
         };
+        // An object that exists only in the source and whose contents are not known (it
+        // points to something that was not located in the binary) is not an object of the
+        // world with arbitrary contents: what uses it cannot be verified.
+        for &i in &made_up {
+            if env.init_bytes(i as u32).is_none() {
+                env.global_addr[i] = None;
+            }
+        }
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
                 env.rom.push((addr, bytes.clone()));
@@ -574,6 +644,7 @@ impl<'a> CEnv<'a> {
             .map(|s| (s.addr, s.addr + s.data.len() as u32))
             .collect();
         env.merge_rom_ranges();
+        crate::timing::mark("environment: constants");
         env
     }
 
@@ -1008,6 +1079,8 @@ struct Access {
     base: TypeId,
     refty: TypeId,
     store: bool,
+    /// Number of sequence points passed when the access was made.
+    sp: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1070,6 +1143,11 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
 /// May two lvalues designate overlapping memory as far as their types are concerned
 /// (C11 6.5p7, read the way GCC and clang implement it)?
 fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        // Some type of the program is declared `may_alias`: which accesses go through it is
+        // not tracked, so no access is told apart from another by its type.
+        return true;
+    }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
     // Members of two structure types neither of which is part of the other: GCC tells them
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
@@ -1175,6 +1253,8 @@ pub struct CExec<'a> {
     borrowing: Vec<T>,
     plain: Vec<(T, u32)>,
     access_seq: u64,
+    /// Sequence points passed so far inside expressions (C11 6.5p2, Annex C).
+    seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
     /// Blocks of the outermost function at which a proof segment may end (loop cut points).
@@ -1293,6 +1373,7 @@ impl<'a> CExec<'a> {
             borrowing: Vec::new(),
             plain: Vec::new(),
             access_seq: 0,
+            seq_points: 0,
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
             cut_stop: usize::MAX,
@@ -1310,6 +1391,9 @@ impl<'a> CExec<'a> {
     /// declared type (C11 6.5p6), and compilers rely on it.
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
+        if self.env.aliasing == Aliasing::Off || p.may_alias {
+            return;
+        }
         let gty = p.globals[g as usize].ty;
         let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
             return;
@@ -1370,6 +1454,8 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if let (Some(class), Some(&decl)) = (class, self.obj_types.get(&e.base))
+                && self.env.aliasing != Aliasing::Off
+                && !self.prog().may_alias
                 && !may_hold(self.prog(), decl, class)
             {
                 self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
@@ -1403,14 +1489,45 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    /// An assignment is about to store to `addr`.  The stores its operands made as side
+    /// effects (`a[i++] = v`) with no sequence point since are unsequenced relative to it,
+    /// and two unsequenced side effects on one scalar object are undefined (C11 6.5p2):
+    /// compilers order them as they please.
+    fn unsequenced(&mut self, ctx: &mut Ctx, seq0: u64, addr: T, ty: TypeId) -> R<()> {
+        if ctx.region(addr).is_some() {
+            return Ok(());
+        }
+        let Some(size) = self.prog().size_of(ty) else {
+            return Ok(());
+        };
+        let sp = self.seq_points;
+        let side: Vec<(T, u32)> = (self.accesses.iter())
+            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr)
+            .map(|y| (y.addr, y.size))
+            .collect();
+        for (a, n) in side {
+            // Where the two are known to lie relative to each other (members of one object)
+            // there is nothing to assume.
+            if ctx.tm.const_diff(addr, a).is_some() {
+                continue;
+            }
+            self.assume_disjoint(ctx, addr, size, a, n)?;
+        }
+        Ok(())
+    }
+
     fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
+        let ok = self.disjoint(ctx, a, an, b, bn);
+        ctx.assume(ok)
+    }
+
+    fn disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> T {
         let d1 = ctx.tm.sub(a, b);
         let d2 = ctx.tm.sub(b, a);
         let (kb, ka) = (ctx.tm.konst(32, bn as u64), ctx.tm.konst(32, an as u64));
         let c1 = ctx.tm.ule(kb, d1);
         let c2 = ctx.tm.ule(ka, d2);
-        let ok = ctx.tm.and(c1, c2);
-        ctx.assume(ok)
+        ctx.tm.and(c1, c2)
     }
 
     /// Record an access to world memory and add what the language guarantees about it:
@@ -1439,15 +1556,17 @@ impl<'a> CExec<'a> {
             base,
             refty,
             store,
+            sp: self.seq_points,
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
+        let typed = self.env.aliasing != Aliasing::Off;
         'outer: for (i, y) in earlier.iter().enumerate() {
             if y.addr == x.addr || ctx.tm.const_diff(x.addr, y.addr).is_some() {
                 continue;
             }
             // Type-based rule: this load against an earlier store.
-            if !x.store && y.store && !types_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !types_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
                     .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
@@ -1459,19 +1578,12 @@ impl<'a> CExec<'a> {
                     continue;
                 }
             }
-            // On request: no two accesses of incompatible types touch the same memory.
-            if self.env.typed_memory && (x.store || y.store) && !types_may_alias(p, &x, y) {
-                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
-                if result.is_err() {
-                    break 'outer;
-                }
-                continue;
-            }
             // The same rule the other way round: this store against an earlier load.  The
             // stored-to object was already accessed with this store's type before that
             // load, with no store in between that could have given it another type; had the
             // load read it with its incompatible type, that would have been undefined.
-            if x.store
+            if typed
+                && x.store
                 && !y.store
                 && !types_may_alias(p, &x, y)
                 && earlier[..i]
@@ -1481,6 +1593,19 @@ impl<'a> CExec<'a> {
                     .any(|z| z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base)
             {
                 result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // The compilers' model: no two accesses of incompatible types, one of them a
+            // store, touch the same memory.  The cases above are the part of it that the
+            // standard states; the rest (a store after a load or after another store, which
+            // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
+            // means in GCC and clang, and is kept apart so that a proof resting on it says so.
+            if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                let ok = self.disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                result = ctx.assume_model(ok);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -1967,15 +2092,18 @@ impl<'a> CExec<'a> {
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
-                        } else if self.env.typed_memory
+                        } else if self.env.aliasing == Aliasing::Compiler
+                            && !p.may_alias
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
                         {
                             // Structures of unrelated types are distinct objects.  Not so
-                            // in general: storage may be reused for another type, and a
-                            // load followed by a store of the other type is then defined
-                            // (the compiler may not exchange the two), hence on request only.
+                            // by the letter of the standard: allocated storage may be reused
+                            // for another type, and a load followed by a store of the other
+                            // type is then defined.  It is what GCC and clang assume all the
+                            // same (they exchange the two), so it belongs to the compilers'
+                            // model: used last, and a proof that needs it says so.
                             let d1 = ctx.tm.sub(a, other);
                             let n1 = ctx.tm.konst(32, osize as u64);
                             let in1 = ctx.tm.ult(d1, n1);
@@ -1984,9 +2112,7 @@ impl<'a> CExec<'a> {
                             let in2 = ctx.tm.ult(d2, n2);
                             let any = ctx.tm.or(in1, in2);
                             let ok = ctx.tm.not(any);
-                            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                                ctx.ub.push(ok);
-                            }
+                            ctx.assume_model(ok)?;
                         }
                     }
                     if self.claims.len() < 64 {
@@ -2244,6 +2370,7 @@ impl<'a> CExec<'a> {
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
                 let va = self.eval(ctx, a)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
@@ -2254,6 +2381,7 @@ impl<'a> CExec<'a> {
             }
             EK::Cond(c, a, b) => {
                 let vc = self.eval(ctx, c)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, vc, c.ty);
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
@@ -2263,9 +2391,11 @@ impl<'a> CExec<'a> {
             }
             EK::Comma(a, b) => {
                 self.eval(ctx, a)?;
+                self.seq_points += 1;
                 self.eval(ctx, b)
             }
             EK::Assign(lv, rv) => {
+                let seq0 = self.access_seq;
                 let v = self.eval(ctx, rv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
                     if p.is_volatile(lv.ty) {
@@ -2287,6 +2417,7 @@ impl<'a> CExec<'a> {
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
+                self.unsequenced(ctx, seq0, addr, lv.ty)?;
                 self.note_lvalue(ctx, lv, addr, true)?;
                 self.store(ctx, addr, lv.ty, bounds, v)?;
                 Ok(v)
@@ -2305,6 +2436,7 @@ impl<'a> CExec<'a> {
                     let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv?)?;
                     return Ok(if *post { old } else { nv });
                 }
+                let seq0 = self.access_seq;
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
                 let vol = self.observable(ctx, lv, addr);
                 let old = if vol {
@@ -2320,13 +2452,20 @@ impl<'a> CExec<'a> {
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
+                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
                     self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, nv)?;
                 }
                 Ok(if *post { old } else { nv })
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
-            EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::Call(callee, args) => {
+                // The callee runs after its arguments are evaluated, and nothing in the
+                // calling expression is interleaved with it.
+                let r = self.call(ctx, e, callee, args);
+                self.seq_points += 1;
+                r
+            }
             EK::VaStart(ap) => {
                 let (a, _) = self.lvalue(ctx, ap)?;
                 let Some(base) = self.frames.last().and_then(|f| f.va) else {
@@ -2669,6 +2808,9 @@ impl<'a> CExec<'a> {
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
         let opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
+        // the library function of that name; followed, it is what its body says.
+        let library = opaque && self.env.is_library(f);
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
@@ -2701,7 +2843,7 @@ impl<'a> CExec<'a> {
         }
         let vals = self.event_args(ctx, args)?;
         // Built-ins with known semantics (a function the source defines is what its body says).
-        match if opaque { "" } else { &*f.name } {
+        match if opaque && !library { "" } else { &*f.name } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
@@ -2868,7 +3010,7 @@ impl<'a> CExec<'a> {
         .and_then(|fmt| self.literal(ctx, fmt.0))
         .map(printf_min_len);
         // These return their first argument.
-        let returns_dest = (self.env.hosted && !opaque)
+        let returns_dest = (self.env.hosted && (!opaque || library))
             .then(|| match (&*f.name, vals.len()) {
                 ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2) => {
                     Some(vals[0].0)

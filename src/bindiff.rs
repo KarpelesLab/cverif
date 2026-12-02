@@ -767,6 +767,187 @@ fn pair_up(a: &[Named], b: &[Named]) -> Vec<(String, usize, usize)> {
     out
 }
 
+/// Do two functions of the same size consist of the same instructions, up to branches to the
+/// same place of the same function and address words that designate the same thing?  (Every
+/// aligned word that is an address must designate something known to be the same, also when
+/// the two are equal: the things at one address may differ.)
+fn same_instructions(sp: &Space, ea: u32, eb: u32, size: u32) -> bool {
+    let (Some(x), Some(y)) = (sp.a.read(ea, size), sp.b.read(eb, size)) else {
+        return false;
+    };
+    if size == 0 || (ea ^ eb) & 3 != 0 {
+        return false;
+    }
+    let hw = |d: &[u8], i: usize| d.get(i..i + 2).map(|h| u16::from_le_bytes([h[0], h[1]]));
+    // The target of a `bl` or `b.w` at offset `i`.
+    let branch = |d: &[u8], at: u32, i: usize| -> Option<u32> {
+        let (h1, h2) = (hw(d, i)? as u32, hw(d, i + 2)? as u32);
+        if h1 & 0xf800 != 0xf000 || h2 & 0x9000 != 0x9000 {
+            return None;
+        }
+        let s = h1 >> 10 & 1;
+        let (i1, i2) = (!(h2 >> 13 ^ s) & 1, !(h2 >> 11 ^ s) & 1);
+        let imm = s << 24 | i1 << 23 | i2 << 22 | (h1 & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+        let imm = ((imm << 7) as i32 >> 7) as u32;
+        Some(at.wrapping_add(i as u32).wrapping_add(4).wrapping_add(imm))
+    };
+    let same_place = |ta: u32, tb: u32| match (sp.a.func_at(ta), sp.b.func_at(tb)) {
+        (Some(fa), Some(fb)) => {
+            fa.name == fb.name
+                && ta - fa.addr == tb - fb.addr
+                && sp.paired.get(&fa.name).is_some_and(|p| *p == [fa.addr, fb.addr])
+        }
+        _ => false,
+    };
+    // An address word: does it designate the same thing in both images, for certain?
+    let same_thing = |wa: u32, wb: u32| -> bool {
+        if sp.a.func_at(wa & !1).is_some() || sp.b.func_at(wb & !1).is_some() {
+            return (wa ^ wb) & 1 == 0 && same_place(wa & !1, wb & !1);
+        }
+        if let Some(m) = sp.layout.value(wb) {
+            return m == wa;
+        }
+        if sp.layout.objs.iter().any(|o| wb.wrapping_sub(o.start) < o.size) {
+            return false;
+        }
+        match (sp.a.segment_at(wa), sp.b.segment_at(wb)) {
+            // Writable memory no symbol names is taken to be laid out alike.
+            (Some(p), Some(q)) if p.writable && q.writable => wa == wb,
+            (Some(p), Some(q)) if !p.writable && !q.writable => {
+                matches!((rom_str(sp.a, wa), rom_str(sp.b, wb)), (Some(s), Some(t)) if s == t && !s.is_empty())
+            }
+            _ => false,
+        }
+    };
+    // What an instruction refers to relative to its own address: nothing outside the function
+    // (`Ok(None)`), a branch to the given place outside it, or something this check does not
+    // follow (`Err`).
+    let refs = |d: &[u8], at: u32, i: usize| -> Result<Option<u32>, ()> {
+        let h = hw(d, i).ok_or(())? as u32;
+        let pc = at.wrapping_add(i as u32).wrapping_add(4);
+        let inside = |t: u32, len: u32| t.wrapping_sub(at) < size && t.wrapping_sub(at) + len <= size;
+        let jump = |t: u32| if inside(t, 2) { Ok(None) } else { Ok(Some(t)) };
+        let sext = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as u32;
+        if h < 0xe800 {
+            return match h {
+                0xe000..=0xe7ff => jump(pc.wrapping_add(sext(h & 0x7ff, 11) << 1)),
+                0xd000..=0xddff => jump(pc.wrapping_add(sext(h & 0xff, 8) << 1)),
+                _ if h & 0xf500 == 0xb100 => jump(pc + ((h >> 9 & 1) << 6 | (h >> 3 & 0x1f) << 1)),
+                0x4800..=0x4fff | 0xa000..=0xa7ff => {
+                    if inside((pc & !3) + (h & 0xff) * 4, 4) {
+                        Ok(None)
+                    } else {
+                        Err(())
+                    }
+                }
+                // The program counter as an operand.
+                _ if h & 0xff78 == 0x4478 || h & 0xff78 == 0x4678 || h & 0xff87 == 0x4487 => Err(()),
+                _ => Ok(None),
+            };
+        }
+        let h2 = hw(d, i + 2).ok_or(())? as u32;
+        if h & 0xf800 == 0xf000 && h2 & 0x8000 != 0 {
+            if h2 & 0x1000 != 0 {
+                return jump(branch(d, at, i).ok_or(())?);
+            }
+            if h2 & 0x4000 != 0 {
+                return Err(());
+            }
+            if h & 0x0380 != 0x0380 {
+                let s = h >> 10 & 1;
+                let imm = s << 20 | (h2 >> 11 & 1) << 19 | (h2 >> 13 & 1) << 18 | (h & 0x3f) << 12 | (h2 & 0x7ff) << 1;
+                let t = pc.wrapping_add(sext(imm, 21));
+                return if inside(t, 2) { Ok(None) } else { Err(()) };
+            }
+            return Ok(None);
+        }
+        if h & 0xff7f == 0xf85f {
+            // ldr.w from the literal pool.
+            let base = pc & !3;
+            let t = if h & 0x80 != 0 {
+                base.wrapping_add(h2 & 0xfff)
+            } else {
+                base.wrapping_sub(h2 & 0xfff)
+            };
+            return if inside(t, 4) { Ok(None) } else { Err(()) };
+        }
+        if h & 0xfff0 == 0xe8d0 && h & 0xf == 0xf && h2 & 0xffe0 == 0xf000 {
+            // tbb, tbh: the table follows, its entries are offsets.
+            return Ok(None);
+        }
+        let pc_operand =
+            h & 0xf == 0xf && matches!(h & 0xfe00, 0xe800 | 0xe400 | 0xea00 | 0xec00 | 0xee00 | 0xf800 | 0xfa00);
+        if pc_operand || h & 0xfbff == 0xf20f || h & 0xfbff == 0xf2af || (h & 0xfe00 == 0xea00 && h2 & 0xf == 0xf) {
+            return Err(());
+        }
+        Ok(None)
+    };
+    // Without the record of what is data among the code there is no telling them apart.
+    if sp.a.data_ranges.is_empty() || sp.b.data_ranges.is_empty() {
+        return false;
+    }
+    let n = size as usize;
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let (da, db) = (sp.a.is_data_in_code(ea + i as u32), sp.b.is_data_in_code(eb + i as u32));
+        if da != db {
+            return false;
+        }
+        if da {
+            if (ea as usize + i).is_multiple_of(4) && i + 4 <= n {
+                let word = |d: &[u8]| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+                let (wa, wb) = (word(x), word(y));
+                let ok = if sp.is_address(wa & !1) || sp.is_address(wb & !1) {
+                    same_thing(wa, wb)
+                } else {
+                    wa == wb
+                };
+                if !ok {
+                    return false;
+                }
+                i += 4;
+            } else {
+                if x[i..i + 2] != y[i..i + 2] {
+                    return false;
+                }
+                i += 2;
+            }
+            continue;
+        }
+        let len = if hw(x, i).is_some_and(|h| h >= 0xe800) { 4 } else { 2 };
+        if i + len > n || hw(x, i).map(|h| h >= 0xe800) != hw(y, i).map(|h| h >= 0xe800) {
+            return false;
+        }
+        match (refs(x, ea, i), refs(y, eb, i)) {
+            (Ok(None), Ok(None)) => {
+                if x[i..i + len] != y[i..i + len] {
+                    return false;
+                }
+            }
+            (Ok(Some(ta)), Ok(Some(tb))) => {
+                // The same kind of branch, to the same place of the same function.
+                let kind = |d: &[u8]| match len {
+                    4 => (hw(d, i).map(|h| h & 0xf800), hw(d, i + 2).map(|h| h & 0xd000)),
+                    _ => (
+                        hw(d, i).map(|h| match h {
+                            0xe000..=0xe7ff => h & 0xf800,
+                            0xd000..=0xdfff => h & 0xff00,
+                            _ => h & 0xfd07,
+                        }),
+                        None,
+                    ),
+                };
+                if kind(x) != kind(y) || !same_place(ta, tb) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i += len;
+    }
+    i == n
+}
+
 /// Code the compiler made out of parts of functions: no public interface, always followed.
 fn is_fragment(name: &str) -> bool {
     name.starts_with("OUTLINED_FUNCTION_")
@@ -875,6 +1056,33 @@ fn funcs_of(img: &Image) -> Vec<Named> {
 }
 
 impl<'a> Space<'a> {
+    /// `t`, a value of the new image, with the constants it chooses among replaced by the old
+    /// image's address of the same object or function.
+    fn revalue(&self, ctx: &mut Ctx, t: T, seen: &mut usize) -> T {
+        *seen += 1;
+        if *seen > 256 || ctx.tm.width(t) != 32 {
+            return t;
+        }
+        match *ctx.tm.node(t) {
+            Node::Const(k) => {
+                let k = k as u32;
+                let to = self.layout.value(k).or_else(|| {
+                    let name = self.fn_key[1].get(&(k & !1))?;
+                    Some(self.paired.get(name)?[0] | (k & 1))
+                });
+                match to {
+                    Some(m) if m != k && self.same_const(m, k) => ctx.tm.konst(32, m as u64),
+                    _ => t,
+                }
+            }
+            Node::Ite(c, x, y) => {
+                let (x2, y2) = (self.revalue(ctx, x, seen), self.revalue(ctx, y, seen));
+                if (x2, y2) == (x, y) { t } else { ctx.tm.ite(c, x2, y2) }
+            }
+            _ => t,
+        }
+    }
+
     fn new(a: &'a Image, b: &'a Image, mmio: &[(u32, u32)]) -> Space<'a> {
         let (oa, ob) = (objects(a), objects(b));
         // Labels the compiler numbers are not names: such constants compare by contents.
@@ -896,32 +1104,44 @@ impl<'a> Space<'a> {
                 size: o.size,
                 to: peer.map(|p| p.addr),
                 direct,
-                same: direct,
+                // Read-only objects of the same name and size: assumed the same, until the
+                // contents say otherwise (below).
+                same: direct || peer.is_some_and(|p| p.size == o.size && !o.writable && !p.writable),
             });
         }
         // Smaller objects first, so that a symbol covering a whole area does not hide them.
         layout.objs.sort_by_key(|o| (o.size, o.start));
         // Read-only objects that differ only in pointers to the same things are the same.
-        for _ in 0..4 {
-            let more: Vec<usize> = (0..layout.objs.len())
+        // Objects point to each other in cycles (every type object to the type of types, and
+        // that one to itself), so this is the largest relation that holds up: all candidates
+        // are taken to be the same, and those whose contents then differ are struck off until
+        // none is left to strike.
+        loop {
+            let differ: Vec<usize> = (0..layout.objs.len())
                 .filter(|&i| {
                     let o = &layout.objs[i];
-                    !o.same
-                        && o.to
+                    o.same
+                        && !o.direct
+                        && !o
+                            .to
                             .is_some_and(|to| match (a.read(to, o.size), b.read(o.start, o.size)) {
-                                (Some(x), Some(y)) => {
-                                    oa.iter().any(|p| p.addr == to && p.size == o.size)
-                                        && first_difference(a, b, &layout, x, y).is_none()
-                                }
+                                (Some(x), Some(y)) => first_difference(a, b, &layout, x, y).is_none(),
                                 _ => false,
                             })
                 })
                 .collect();
-            if more.is_empty() {
+            if differ.is_empty() {
                 break;
             }
-            for i in more {
-                layout.objs[i].same = true;
+            for i in differ {
+                if std::env::var_os("CVERIF_COMPARE_DEBUG").is_some() {
+                    let o = &layout.objs[i];
+                    let d = o
+                        .to
+                        .and_then(|to| first_difference(a, b, &layout, a.read(to, o.size)?, b.read(o.start, o.size)?));
+                    eprintln!("compare: object at {:#x} (old {:x?}) differs: {d:x?}", o.start, o.to);
+                }
+                layout.objs[i].same = false;
             }
         }
         let ext_a: HashMap<&str, u32> = a.externals.iter().map(|(a, n)| (n.as_str(), *a)).collect();
@@ -1238,6 +1458,16 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
     }
     if ctx.tm.width(va) != ctx.tm.width(vb) {
         return Ok(Some("different sizes".into()));
+    }
+    // A value that is one of several constants (a pointer stored earlier, read back through
+    // an address that may be another's): each constant of the new image that designates
+    // something stands for what designates the same thing in the old one.
+    let vt = sp.revalue(ctx, vb, &mut 0);
+    if vt != vb {
+        let e = ctx.tm.eq(va, vt);
+        if ctx.check(e).is_ok() {
+            return Ok(None);
+        }
     }
     // Pointers read from constant tables: each value the new one can take must designate
     // what the old one then designates.
@@ -1834,7 +2064,7 @@ fn after_call(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, name: &
         if saved.contains(&cur) {
             continue;
         }
-        let v = ctx.named_sym(&format!("esc{k}.{n}"), size * 8);
+        let v = ctx.named_sym(&format!("esc{k}.{n}w{size}"), size * 8);
         for m in p.m.iter_mut() {
             ctx.mem_write(&mut m.mem, addr, size, v);
         }
@@ -2543,6 +2773,18 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             },
             Some(&(false, _)) => d.via_source = Some("differs from the source".into()),
             None => {}
+        }
+        // The same instructions, whose call targets and address constants designate the same
+        // things: nothing to tell the two apart, whatever the path-by-path comparison made of
+        // it (a function that restores the stack pointer from memory, for one).
+        if !matches!(d.verdict, Verdict::Equivalent) && sa == sb && same_instructions(&sp, ea, eb, sa) {
+            d.verdict = Verdict::Equivalent;
+            d.conditions.clear();
+            d.modulo.clear();
+            d.via_source = Some(
+                "the same instructions; the functions they call and the addresses they hold designate the same things"
+                    .into(),
+            );
         }
         diffs.push(d);
     }

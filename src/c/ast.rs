@@ -500,6 +500,9 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub strings: Vec<Rc<[u8]>>,
     pub files: Vec<String>,
+    /// Some declaration carries `__attribute__((may_alias))`: accesses are not told apart by
+    /// their types anywhere in the program.
+    pub may_alias: bool,
     /// Translation units, in the order they were parsed: the path of each main file.
     pub units: Vec<String>,
     /// For each function / global, the translation unit that first declared it.  For objects

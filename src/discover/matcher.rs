@@ -248,11 +248,23 @@ pub fn recognise(image: &Image, funcs: &[Func]) -> Vec<(u32, &'static str, usize
 
 /// What a source function refers to (with the functions it calls, to a small depth).
 #[derive(Default, Clone)]
-struct SrcSig {
-    consts: BTreeSet<u32>,
-    strings: BTreeSet<u32>,
-    globals: BTreeSet<u32>,
-    callees: BTreeSet<u32>,
+pub(crate) struct SrcSig {
+    pub(crate) consts: BTreeSet<u32>,
+    pub(crate) strings: BTreeSet<u32>,
+    pub(crate) globals: BTreeSet<u32>,
+    /// Functions it names (calls, or takes the address of).
+    pub(crate) callees: BTreeSet<u32>,
+    /// It calls through a pointer.
+    pub(crate) indirect: bool,
+}
+
+/// What the body of function `fid` itself refers to.
+pub(crate) fn refs(prog: &Program, fid: u32) -> SrcSig {
+    let mut one = SrcSig::default();
+    if let Some(body) = &prog.funcs[fid as usize].body {
+        walk_body(body, &mut one);
+    }
+    one
 }
 
 fn walk_expr(e: &Expr, sig: &mut SrcSig) {
@@ -308,6 +320,12 @@ fn walk_expr(e: &Expr, sig: &mut SrcSig) {
         }
         EK::Compound { items, .. } => items.iter().for_each(|(_, x)| walk_expr(x, sig)),
         EK::Call(f, args) => {
+            let direct = match &f.kind {
+                EK::Func(_) => true,
+                EK::Addr(x) => matches!(x.kind, EK::Func(_)),
+                _ => false,
+            };
+            sig.indirect |= !direct;
             walk_expr(f, sig);
             args.iter().for_each(|x| walk_expr(x, sig));
         }
@@ -417,6 +435,37 @@ struct Try {
     also: Vec<u32>,
     trials: usize,
     last: String,
+    /// The callees the successful proof compared as calls.
+    modulo: Vec<String>,
+    /// Unnamed functions the successful proof took for functions of the source.
+    bound: Vec<(String, u32)>,
+}
+
+/// The functions `fid` refers to directly (calls, or takes the address of).
+fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
+    let mut one = SrcSig::default();
+    if let Some(body) = &prog.funcs[fid as usize].body {
+        walk_body(body, &mut one);
+    }
+    one.callees
+}
+
+/// The functions whose calls a trial proof compares as calls: those placed at an address no
+/// other source function is placed at.
+///
+/// `unplaced`: also those that have no address yet.  The source then calls them by name, and
+/// the proof takes the unnamed function the binary calls at that point for them (see
+/// `verify::trial_unifying`).
+fn callable_of(prog: &Program, env: &CEnv, unplaced: bool) -> Vec<bool> {
+    let mut count: HashMap<u32, u32> = HashMap::new();
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if let (true, Some(a)) = (f.body.is_some(), env.func_addr[fid]) {
+            *count.entry(a).or_default() += 1;
+        }
+    }
+    (prog.funcs.iter().enumerate())
+        .map(|(fid, f)| f.body.is_some() && f.ty.proto && env.func_addr[fid].map_or(unplaced, |a| count[&a] == 1))
+        .collect()
 }
 
 fn is_good(status: &Status, paths: usize) -> Option<bool> {
@@ -558,11 +607,20 @@ pub fn run(
 
     let mut env = CEnv::new(prog, &image);
     // Functions: nothing is placed by name.
+    // (A function defined in a header is one function here, however many units include it.)
+    let mut seen_defs: HashSet<(&str, &str, u32)> = HashSet::new();
     let todo: Vec<u32> = (0..prog.funcs.len() as u32)
         .filter(|&f| prog.funcs[f as usize].body.is_some())
+        .filter(|&f| {
+            let func = &prog.funcs[f as usize];
+            let file = prog.files.get(func.loc.file as usize).map_or("", |s| s.as_str());
+            !func.is_static || seen_defs.insert((&*func.name, file, func.loc.line))
+        })
         .collect();
-    for &f in &todo {
-        env.set_func(f, None);
+    for f in 0..prog.funcs.len() as u32 {
+        if prog.funcs[f as usize].body.is_some() {
+            env.set_func(f, None);
+        }
     }
     let given_addr = |fid: u32| -> Option<u32> {
         let f = &prog.funcs[fid as usize];
@@ -581,25 +639,221 @@ pub fn run(
         .iter()
         .map(|f| (f.addr, bin_consts(&funcs, &named, f.addr)))
         .collect();
+    let big = d.funcs.len() > 400;
+    // (A trial only has to tell the right candidate from the wrong ones; the verification
+    // that follows has the full budget.)
     let trial_opts = {
         let mut o = vopts.clone();
         o.only = Vec::new();
         o.dump = 0;
-        o.work_limit = o.work_limit.min(30_000);
-        o.time_limit = o.time_limit.min(Duration::from_secs(5));
-        o.limits.max_paths = o.limits.max_paths.min(300);
+        o.work_limit = o.work_limit.min(if big { 8_000 } else { 30_000 });
+        o.time_limit = o.time_limit.min(Duration::from_secs(if big { 3 } else { 5 }));
+        o.limits.max_paths = o.limits.max_paths.min(if big { 120 } else { 300 });
         o
     };
-    let big = d.funcs.len() > 400;
 
+    let full_opts = {
+        let mut o = vopts.clone();
+        o.only = Vec::new();
+        o.dump = 0;
+        o.cache = None;
+        o.work_limit = o.work_limit.min(60_000);
+        o.time_limit = o.time_limit.min(Duration::from_secs(10));
+        o
+    };
     let mut claimed: BTreeMap<u32, Vec<u32>> = BTreeMap::new(); // address -> source functions
     let mut done: HashMap<u32, Try> = HashMap::new();
     let mut pending: Vec<u32> = todo.clone();
     let mut bound_objs: BTreeMap<u32, u32> = BTreeMap::new(); // global -> address, placed by a proof
-    for round in 0..6 {
+
+    // Anchors: what the constant data of the source says, before any proof.  The functions
+    // named this way are hypotheses; each is then put to the proof like any candidate.
+    let starts: BTreeSet<u32> = (d.funcs.iter())
+        .filter(|f| f.provenance != Provenance::Speculative && !super::is_helper_name(&f.name))
+        .map(|f| f.addr)
+        .collect();
+    let mut code: Vec<(u32, u32)> = (d.funcs.iter())
+        .flat_map(|f| f.code.iter().chain(&f.pools).copied())
+        .collect();
+    code.sort();
+    let anchors = super::anchor::anchor(prog, given, &starts, &code);
+    let mut hyp: HashMap<u32, (u32, String)> = HashMap::new();
+    // Functions no proof can name, placed by the calls of the functions around them.
+    let mut by_calls: BTreeMap<u32, (u32, String)> = BTreeMap::new();
+    let mut hyp_calls: HashSet<u32> = HashSet::new();
+    for (&g, &at) in &anchors.globals {
+        env.set_global(&image, g, at);
+        bound_objs.insert(g, at);
+    }
+    for (&f, (at, why)) in &anchors.funcs {
+        if given_addr(f).is_some_and(|g| g != *at) {
+            continue; // the given table is tested by proof, below
+        }
+        env.set_func(f, Some(*at));
+        if prog.funcs[f as usize].body.is_some() {
+            hyp.insert(f, (*at, why.clone()));
+            claimed.entry(*at).or_default().push(f);
+        }
+    }
+    crate::timing::mark("discover: anchors");
+    if std::env::var_os("CVERIF_TIMING").is_some() {
+        eprintln!(
+            "discover: {} objects and {} functions located by the source's constant data",
+            anchors.globals.len(),
+            hyp.len()
+        );
+    }
+    // The call graphs of both sides: a matched function narrows down what it calls and what
+    // calls it.
+    let direct: HashMap<u32, BTreeSet<u32>> = todo.iter().map(|&f| (f, direct_callees(prog, f))).collect();
+    let mut src_callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&f, cs) in &direct {
+        for &c in cs {
+            src_callers.entry(c).or_default().push(f);
+        }
+    }
+    let mut bin_callers: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for f in &d.funcs {
+        for &c in &f.calls {
+            bin_callers.entry(c).or_default().insert(f.addr);
+        }
+    }
+    // What a function was last tried with: it is tried again only when that changed.
+    let mut tried_with: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
+    let mut attempts: HashMap<u32, usize> = HashMap::new();
+    let mut fallback = false;
+    for round in 0..if big { 48 } else { 6 } {
         if pending.is_empty() {
             break;
         }
+        // Functions that no proof can name (no body in the source, written in assembly, or
+        // using something that is not modelled): where the functions placed so far agree on
+        // what they call.  Evidence only; the proofs of their callers then rest on it.
+        loop {
+            let mut placed = false;
+            for g in 0..prog.funcs.len() as u32 {
+                let fg = &prog.funcs[g as usize];
+                if env.func_addr[g as usize].is_some()
+                    || (fg.body.is_some() && !fg.opaque && fg.unsupported.is_none())
+                    || (fg.body.is_some() && !todo.contains(&g))
+                {
+                    continue;
+                }
+                let free = |a: &u32| funcs.contains_key(a) && claimed.get(a).is_none_or(|c| c.is_empty());
+                let mut votes: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut callers = 0usize;
+                let mut pinned: Option<u32> = None;
+                for c in src_callers.get(&g).into_iter().flatten().filter(|c| **c != g) {
+                    let Some(bf) = env.func_addr[*c as usize].and_then(|a| funcs.get(&a)) else {
+                        continue;
+                    };
+                    callers += 1;
+                    let targets: BTreeSet<u32> = bf.calls.iter().copied().filter(|t| free(t)).collect();
+                    for t in &targets {
+                        *votes.entry(*t).or_default() += 1;
+                    }
+                    // The one callee of this caller that has no address, and the one call
+                    // target that has no name.
+                    let unplaced = direct[c]
+                        .iter()
+                        .filter(|x| env.func_addr[**x as usize].is_none())
+                        .count();
+                    if unplaced == 1 && targets.len() == 1 {
+                        pinned = targets.first().copied();
+                    }
+                }
+                let mut order: Vec<(usize, u32)> = votes.iter().map(|(a, n)| (*n, *a)).collect();
+                order.sort_by(|a, b| b.cmp(a));
+                let pick = match order[..] {
+                    [] => None,
+                    [(n, a)] if n >= 2 || pinned == Some(a) => Some((a, n)),
+                    [(n, a), (m, _), ..] if (n >= 2 && n > m && 2 * n >= callers) || pinned == Some(a) => Some((a, n)),
+                    _ => None,
+                };
+                if let Some((addr, n)) = pick {
+                    env.set_func(g, Some(addr));
+                    claimed.entry(addr).or_default().push(g);
+                    by_calls.insert(
+                        g,
+                        (
+                            addr,
+                            format!("called where the source calls it by {n} of the {callers} functions placed so far that call it; not proved"),
+                        ),
+                    );
+                    placed = true;
+                }
+            }
+            if !placed {
+                break;
+            }
+        }
+        env.callable = callable_of(prog, &env, big);
+        let mut plan: HashMap<u32, Vec<(u32, i32)>> = HashMap::new();
+        for &f in &pending {
+            if let Some((a, _)) = hyp.get(&f) {
+                plan.insert(f, vec![(*a, 1000)]);
+                continue;
+            }
+            let mut votes: BTreeMap<u32, i32> = BTreeMap::new();
+            let free = |a: &u32| funcs.contains_key(a) && claimed.get(a).is_none_or(|c| c.is_empty());
+            for c in src_callers.get(&f).into_iter().flatten().filter(|c| **c != f) {
+                if let Some(f) = env.func_addr[*c as usize].and_then(|a| funcs.get(&a)) {
+                    for t in f.calls.iter().filter(|t| free(t)).collect::<BTreeSet<_>>() {
+                        *votes.entry(*t).or_default() += 1;
+                    }
+                }
+            }
+            for g in direct[&f].iter().filter(|g| **g != f) {
+                if let Some(cs) = env.func_addr[*g as usize].and_then(|a| bin_callers.get(&a)) {
+                    for c in cs.iter().filter(|c| free(c)) {
+                        *votes.entry(*c).or_default() += 1;
+                    }
+                }
+            }
+            if !votes.is_empty() {
+                plan.insert(f, votes.into_iter().collect());
+            }
+        }
+        let known = |env: &CEnv, f: u32| {
+            direct[&f]
+                .iter()
+                .filter(|g| env.func_addr[**g as usize].is_some())
+                .count()
+        };
+        let key = |env: &CEnv, f: u32| {
+            let mut c: Vec<u32> = plan
+                .get(&f)
+                .map(|v| v.iter().map(|x| x.0).collect())
+                .unwrap_or_default();
+            c.sort();
+            (known(env, f), c)
+        };
+        let mut batch: Vec<u32> = (pending.iter().copied())
+            .filter(|f| !big || plan.contains_key(f))
+            .filter(|f| !big || tried_with.get(f) != Some(&key(&env, *f)))
+            .filter(|f| !big || attempts.get(f).is_none_or(|n| *n < 3))
+            .collect();
+        if batch.is_empty() && big && !fallback {
+            // Nothing the data or the call graph points at is left: by resemblance alone.
+            fallback = true;
+            batch = pending.iter().copied().filter(|f| !plan.contains_key(f)).collect();
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for &f in &batch {
+            tried_with.insert(f, key(&env, f));
+            *attempts.entry(f).or_default() += 1;
+        }
+        if std::env::var_os("CVERIF_TIMING").is_some() {
+            eprintln!(
+                "discover: round {round}: {} of {} unmatched functions tried",
+                batch.len(),
+                pending.len()
+            );
+        }
+        let waiting: Vec<u32> = pending.iter().copied().filter(|f| !batch.contains(f)).collect();
+        pending = batch;
         // Fewest unknown objects first within a round (they are placed for the others).
         let unknown = |env: &CEnv, f: u32| {
             sigs[&f]
@@ -622,12 +876,13 @@ pub fn run(
                 given_addr(fid),
                 prior.get(&fid),
                 &extra,
-                &trial_opts,
+                (&trial_opts, &full_opts),
                 big,
                 round,
+                plan.get(&fid).map(|v| &v[..]),
             )
         });
-        let mut next = Vec::new();
+        let mut next = waiting;
         let mut progress = false;
         for t in results {
             let fid = t.fid;
@@ -648,20 +903,80 @@ pub fn run(
                             env.set_global(&image, g, at);
                         }
                     }
-                    claimed.entry(*addr).or_default().push(fid);
+                    let c = claimed.entry(*addr).or_default();
+                    if !c.contains(&fid) {
+                        c.push(fid);
+                    }
                     env.set_func(fid, Some(*addr));
                     progress = true;
+                    // What the proof took the unnamed functions it calls for: hypotheses,
+                    // put to the proof in their turn where the source has a body for them.
+                    for (name, at) in &t.bound {
+                        if claimed.get(at).is_some_and(|c| !c.is_empty()) {
+                            continue;
+                        }
+                        let why = format!(
+                            "called by {} where the source calls it (the proof of {} at {addr:#x} goes through on that assumption); not proved",
+                            prog.funcs[fid as usize].name, prog.funcs[fid as usize].name
+                        );
+                        for g in 0..prog.funcs.len() as u32 {
+                            let fg = &prog.funcs[g as usize];
+                            if *fg.name != **name || env.func_addr[g as usize].is_some() {
+                                continue;
+                            }
+                            env.set_func(g, Some(*at));
+                            claimed.entry(*at).or_default().push(g);
+                            if fg.body.is_some() && !fg.opaque && fg.unsupported.is_none() && todo.contains(&g) {
+                                hyp.insert(g, (*at, why.clone()));
+                                hyp_calls.insert(g);
+                            } else if fg.body.is_none() || todo.contains(&g) {
+                                by_calls.insert(g, (*at, why.clone()));
+                            }
+                        }
+                    }
                     done.insert(fid, t);
                 }
                 None => {
+                    // A hypothesis from the calls of another function that the proof refutes.
+                    if hyp_calls.contains(&fid)
+                        && t.last.starts_with("MISMATCH")
+                        && let Some((at, _)) = hyp.remove(&fid)
+                    {
+                        hyp_calls.remove(&fid);
+                        env.set_func(fid, None);
+                        if let Some(c) = claimed.get_mut(&at) {
+                            c.retain(|x| *x != fid);
+                        }
+                    }
                     next.push(fid);
                     done.insert(fid, t);
                 }
             }
         }
         pending = next;
-        if !progress {
+        crate::timing::mark("discover: round");
+        if !progress && !big {
             break;
+        }
+    }
+    // Proofs that compared calls as calls rest on the names of the callees.  Those that
+    // rest only on functions that are themselves proved are proved outright (the greatest
+    // such set: a recursive function rests on itself).
+    let name_of = |fid: u32| prog.funcs[fid as usize].name.to_string();
+    let mut solid: BTreeSet<String> = (done.iter())
+        .filter(|(_, t)| matches!(t.hit, Some((_, true, ..))))
+        .map(|(f, _)| name_of(*f))
+        .collect();
+    loop {
+        let drop: Vec<String> = (done.iter())
+            .filter(|(f, t)| solid.contains(&name_of(**f)) && t.modulo.iter().any(|m| !solid.contains(m)))
+            .map(|(f, _)| name_of(*f))
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for d in drop {
+            solid.remove(&d);
         }
     }
 
@@ -679,16 +994,27 @@ pub fn run(
         match &t.hit {
             Some((addr, proved, paths, _)) => {
                 out.preset.funcs.push((fid, *addr));
-                let how = if *proved { "proved" } else { "bounded" };
+                let rests: Vec<&str> = (t.modulo.iter())
+                    .filter(|m| !solid.contains(*m))
+                    .map(|m| m.as_str())
+                    .collect();
+                let how = match (*proved, rests.is_empty()) {
+                    (true, true) => "proved",
+                    (true, false) => "conditional",
+                    (false, _) => "bounded",
+                };
                 out.matches.push(Match {
                     source: f.name.to_string(),
                     addr: *addr,
                     how,
                     also: t.also.clone(),
-                    detail: if *proved {
-                        format!("{paths} path(s)")
-                    } else {
-                        format!("no difference on the {paths} path(s) explored")
+                    detail: match how {
+                        "proved" => format!("{paths} path(s)"),
+                        "conditional" => format!(
+                            "{paths} path(s), taking the functions it calls to be what the data or the call graph suggests, which is not proved for: {}",
+                            rests.join(", ")
+                        ),
+                        _ => format!("no difference on the {paths} path(s) explored"),
                     },
                 });
                 if !funcs.contains_key(addr) {
@@ -752,6 +1078,36 @@ pub fn run(
                             });
                         }
                     }
+                    _ if by_calls.contains_key(&fid) => {
+                        let (at, why) = &by_calls[&fid];
+                        out.preset.funcs.push((fid, *at));
+                        out.matches.push(Match {
+                            source: f.name.to_string(),
+                            addr: *at,
+                            how: "by-calls",
+                            also: Vec::new(),
+                            detail: why.clone(),
+                        });
+                    }
+                    _ if hyp.contains_key(&fid) => {
+                        let (at, why) = &hyp[&fid];
+                        out.preset.funcs.push((fid, *at));
+                        out.matches.push(Match {
+                            source: f.name.to_string(),
+                            addr: *at,
+                            how: if hyp_calls.contains(&fid) {
+                                "by-calls"
+                            } else {
+                                "by-data"
+                            },
+                            also: Vec::new(),
+                            detail: format!(
+                                "{why}; not proved{}{}",
+                                if t.last.is_empty() { "" } else { ": " },
+                                t.last
+                            ),
+                        });
+                    }
                     _ => {
                         let tried = t.trials + prior.get(&fid).map_or(0, |p| p.len());
                         let why = match (tried, t.last.is_empty()) {
@@ -764,6 +1120,17 @@ pub fn run(
                     }
                 }
             }
+        }
+    }
+    for (g, (at, why)) in &by_calls {
+        if prog.funcs[*g as usize].body.is_none() {
+            out.matches.push(Match {
+                source: prog.funcs[*g as usize].name.to_string(),
+                addr: *at,
+                how: "by-calls",
+                also: Vec::new(),
+                detail: why.clone(),
+            });
         }
     }
     let obj_size = |g: usize| prog.size_of(prog.globals[g].ty).unwrap_or(0);
@@ -832,9 +1199,10 @@ fn try_function(
     given: Option<u32>,
     skip: Option<&BTreeSet<u32>>,
     extra: &[(u32, u32)],
-    opts: &VerifyOptions,
+    (opts, full): (&VerifyOptions, &VerifyOptions),
     big: bool,
     round: usize,
+    plan: Option<&[(u32, i32)]>,
 ) -> Try {
     let f = &prog.funcs[fid as usize];
     let mut t = Try {
@@ -844,6 +1212,8 @@ fn try_function(
         also: Vec::new(),
         trials: 0,
         last: String::new(),
+        modulo: Vec::new(),
+        bound: Vec::new(),
     };
     if f.unsupported.is_some() {
         t.last = "the source function uses something this tool does not model".into();
@@ -878,11 +1248,14 @@ fn try_function(
 
     // Rank the candidates.
     let mut ranked: Vec<(bool, i32, u32)> = Vec::new();
+    let _ = round;
     for (&addr, func) in funcs {
-        if func.provenance == Provenance::Speculative && !big && given.is_none() && round == 0 {
-            // Guesses are tried after everything certain.
-        }
         if super::is_helper_name(&func.name) {
+            continue;
+        }
+        // What the data or the call graph points at, where they point at anything.
+        let vote = plan.and_then(|p| p.iter().find(|x| x.0 == addr)).map(|x| x.1);
+        if big && plan.is_some() && vote.is_none() && given != Some(addr) {
             continue;
         }
         let (consts, calls) = &bsig[&addr];
@@ -924,10 +1297,15 @@ fn try_function(
         if given == Some(addr) {
             score += 100;
         }
+        score += 8 * vote.unwrap_or(0);
         if func.provenance == Provenance::Speculative {
             score -= 4;
         }
-        ranked.push((claimed.get(&addr).is_some_and(|c| !c.is_empty()), -score, addr));
+        ranked.push((
+            claimed.get(&addr).is_some_and(|c| c.iter().any(|x| *x != fid)),
+            -score,
+            addr,
+        ));
     }
     if let Some(g) = given {
         for &(a, _) in extra {
@@ -937,7 +1315,11 @@ fn try_function(
         }
     }
     ranked.sort();
-    let keep = if big { 8 } else { 48 };
+    let keep = match (big, plan.is_some()) {
+        (true, true) => 5,
+        (true, false) => 3,
+        _ => 48,
+    };
     ranked.truncate(keep);
 
     let deadline = Instant::now() + Duration::from_secs(if big { 20 } else { 60 });
@@ -1030,17 +1412,38 @@ fn try_function(
                     e.set_global(image, g, at);
                 }
                 e.set_func(fid, Some(addr));
-                let (status, paths) = trial(prog, image, &e, fid, opts);
+                let (status, paths, mut modulo, bound) = if big {
+                    crate::verify::trial_unifying(prog, image, &e, fid, opts)
+                } else {
+                    let (s, p, m) = trial(prog, image, &e, fid, opts);
+                    (s, p, m, Vec::new())
+                };
+                modulo.extend(bound.iter().map(|b| b.0.clone()));
+                // A trial that ran out of its small budget says little: such a candidate is
+                // kept only if the full budget finds no difference either.
+                let (status, paths) = match (&status, big) {
+                    (Status::Bounded(_), true) if paths > 0 => {
+                        let (s, p, ..) = crate::verify::trial_unifying(prog, image, &e, fid, full);
+                        (s, p)
+                    }
+                    _ => (status, paths),
+                };
                 t.trials += 1;
                 tried += 1;
                 match is_good(&status, paths) {
                     Some(proved) => {
                         match &t.hit {
-                            None => t.hit = Some((addr, proved, paths, pick.clone())),
+                            None => {
+                                t.hit = Some((addr, proved, paths, pick.clone()));
+                                t.modulo = modulo;
+                                t.bound = bound;
+                            }
                             Some((first, was_proved, ..)) => {
                                 if proved && !*was_proved {
                                     let old = *first;
                                     t.hit = Some((addr, proved, paths, pick.clone()));
+                                    t.modulo = modulo;
+                                    t.bound = bound;
                                     t.also.push(old);
                                 } else if *first != addr && !t.also.contains(&addr) {
                                     t.also.push(addr);

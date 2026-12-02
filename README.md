@@ -246,6 +246,26 @@ loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far. `--time-limit` (per function) and `--timeout` (whole run) are
 wall-clock safety nets on top.
 
+### Keeping proofs between runs: `--cache`
+
+`--cache DIR` stores each function's result in `DIR` and reuses it when nothing the result
+can depend on has changed. The key covers the tool (version and the bytes of the executable),
+every option that bears on a result, the program's types, the function's source and
+everything it reaches in the source (callees, objects and their initialisers, string
+literals; the whole program when it calls through a pointer), where each of these is bound
+in the image, and the bytes of the image that the proof can read: all data, and the code of
+every function reachable from this one (the whole image when the code computes a jump or
+takes a code address). Only `PROVED`, `BOUNDED` and `UNSUPPORTED` results are stored, never a
+result cut short by the time limit, a `MISMATCH` or an `INCONCLUSIVE`. A reused result is
+marked `(cached)` in the report and `"cached": true` in the JSON. `--explain` and `--dump`
+bypass the cache.
+
+On the MicroPython firmware below, a second run takes 8 s instead of 57 s (`-j 4`). The key
+errs on the side of proving again: a change to any type, or to any data byte of the image,
+invalidates every entry, and code that moves is proved again. `tests/cache.rs` checks that a
+changed code byte, source token, callee, initialiser or option invalidates exactly the entries
+it should, and that a damaged entry is not taken for a result.
+
 ## Comparing two binaries
 
 `cverif --compare old new` answers a different question: are two pieces of machine code
@@ -469,6 +489,31 @@ Limits of discovery:
 - Thumb only; an image that mixes in other code or holds a compressed second
   stage shows it as `unknown`.
 
+### Discovery at the scale of a firmware
+
+On a stripped image of some hundreds of functions, naming by proof alone would try every
+source function at every address. `--discover` narrows the candidates first, and says for
+each name how it was obtained:
+
+- function pointers in constant tables reached from code are entry points (the MicroPython
+  image: 642 of 643 function starts found, 2 of them not functions, in 0.2 s);
+- constant objects of the source are located in the image by their contents; a function
+  pointer in a located object names the function it points to (`by-data`, not a proof);
+- a function already named tells where its callees are (`by-calls`, not a proof);
+- each candidate is then compared with the source. `proved` means proved equivalent with
+  every callee it relies on proved as well; `conditional` means proved given the names of
+  its callees, some of which are not proved; `bounded` means no difference on the paths
+  explored within the budget.
+
+Only `proved` is a proof. The verification that follows uses the recovered table as a
+hypothesis and says so; a `MISMATCH` under a name that discovery chose may mean that the
+name is wrong. Measured on the stripped MicroPython image (`-j 8`, 157 s): 467 functions
+named, 461 of them correctly; 72 `proved`, 202 `conditional`, 51 `bounded`, 83 `by-data`,
+62 `by-calls`. The six wrong names are five `bounded` ones and one `proved`:
+`check_is_str_or_bytes`, a `void` function whose body is empty in this configuration, is
+proved at the address of `mp_obj_get_type`, which has no effect either (that address also
+gets its right name). A proof of equivalence says what the code does, not what it was called.
+
 ## Trying it on real firmware: MicroPython
 
 `scripts/micropython.sh` fetches MicroPython v1.29.0 (pinned by commit), builds
@@ -491,29 +536,59 @@ budget of 500000 proves a few percent more in ten times the time):
 | GCC `-Os`, Cortex-M4 (the port's own) | 640 | 535 | 99 | 6 | 0 | 59.8% | 58 s at 4 jobs |
 | GCC `-O2` | 598 | 434 | 158 | 6 | 0 | 59.4% | 89 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 541 | 162 | 10 | 8 | 66.3% | 103 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 543 | 168 | 10 | 0 | 66.9% | 103 s at 4 jobs |
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
 left under GCC for Cortex-M0+ (`closure_call`: a value kept across a `memcpy`
-into a local, see the limits) and two classes left under clang:
+into a local, see the limits). Two things clang does shaped how the source is
+read:
 
-- clang reorders two *stores* through pointers of different types (for
-  example `items[len++] = x`, where the element and the counter could be the
-  same memory as far as C is concerned: C lets a store give allocated memory
-  a new type). `--typed-memory` assumes what clang assumes, that memory is
-  never reused with another type, and seven of the eight reports go away.
-  It is off by default because the C standard does not grant it.  The same
-  goes for structures: by default only a store *followed* by a load through
-  an unrelated structure type is assumed not to hit the same memory (what GCC
-  relies on, members of character type included); that two structures of
-  unrelated types never overlap at all is assumed with `--typed-memory` only,
-  since a load followed by a store that gives the storage its new type is
-  defined, and a binary that exchanges the two is wrong.
-- clang narrows a `static` function to the argument values its callers pass
-  (`stream_readinto_write_generic` is only called with flags 0 to 3).
-  cverif verifies each function for every argument, so the function is
-  reported although the program as a whole is right.
+- **Strict aliasing.** clang moves a store past a load or another store when
+  the two go through incompatible types (a counter and a pointer; members of
+  unrelated structure types). By the letter of C that is not always allowed:
+  allocated storage takes the type of the last store, so storing a `float`
+  where an `int` was just read is defined, and the two may be the same
+  memory. GCC and clang do not track that; under `-fstrict-aliasing` (the
+  default from `-O2` and `-Os`) *accesses through incompatible types, one of
+  them a store, never overlap*. cverif reads the source the same way by
+  default, in two tiers:
+  1. what C11 6.5p6-7 states (a declared object has its declared type; memory
+     is not read with a type incompatible with the one it was last stored
+     with; character types, unions and compatible types excepted) is assumed
+     like any other "no undefined behaviour" condition;
+  2. the rest of the compilers' model (store after load, store after store,
+     structures of unrelated types are distinct objects) is tried last, never
+     on a path where the source provably accesses one object with both
+     types, and every result that needed it says `(assuming strict-aliasing)`
+     (`"assumes"` in the JSON, and a count in the summary).
+
+  A binary that exchanges accesses of the *same* type, of a character type,
+  or of members of one union differs in every mode. `--standard-aliasing`
+  keeps tier 1 only (a correct clang build may then be reported as different),
+  and `-fno-strict-aliasing`, for code built with that option, assumes nothing
+  about types. A program that declares any type `may_alias` gets no
+  type-based assumption about distinct lvalue types.
+- **Internal functions fitted to their callers.** A `static` function whose
+  address is never taken can only be entered from the calls in its translation
+  unit, and clang compiles it for those: `flags & 2` becomes `flags >= 2` when
+  every caller passes 0 to 3, an argument the function ignores is not passed,
+  a result no caller uses is not computed. Such a function is verified for
+  the values its callers pass (constants, also handed on through other such
+  functions), reported as `PROVED (for flags in 0..3: all callers)`; its
+  result is not compared when every call is an expression statement (the
+  binary's callers then get an unknown value where the result would be); and
+  when it still differs on its own it is verified again through its callers
+  with its code followed on both sides (`as called from ...`). This is sound
+  because each caller is itself verified to pass what the source passes, and
+  nothing else can reach the function. Nothing of the kind is done for a
+  function with external linkage, one whose address is taken, or one in a
+  unit with a function the front end could not read.
+
+A program that defines `memcpy`, `memmove` or `memset` itself and is not built
+`-ffreestanding` still has its calls to them compiled as C library calls
+(`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
+are compared as library calls first and as calls to the program's code second.
 
 What the numbers say:
 
@@ -803,9 +878,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see the MicroPython
   section. Termination is not proved, for loops or for recursion.
-- A `static` function that the compiler specialised for the arguments its
-  callers pass, without renaming it, is verified for all arguments and may be
-  reported as a `MISMATCH` (seen with clang).
+- A `static` function fitted to its callers is only recognised when the
+  arguments are constants in the source (also passed on unchanged by another
+  such function, up to 16 values); a compiler that derives a range from
+  computed arguments still gets a `MISMATCH`, or `INCONCLUSIVE` when the
+  function could not be proved through its callers either.
+- Results marked `(assuming strict-aliasing)` hold for the semantics GCC and
+  clang implement, which is stricter on the program than ISO C for allocated
+  storage; `--standard-aliasing` shows what remains without it.
 - Variadic function definitions and volatile bit-fields.
 - Inline assembly other than the system instructions listed above; functions
   written in assembly are not verified, only called.

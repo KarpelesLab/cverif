@@ -63,16 +63,23 @@ OPTIONS:
                            and e0000000-ffffffff)
     --static-base <HEX>    Value of r9 for linked code built with -frwpi (data base address)
     --only <FUNCTION>      Verify only this function (may be repeated)
+    --cache <DIR>          Keep results in DIR and reuse those for which nothing a proof can
+                           depend on has changed (tool, options, source, image); such lines
+                           are marked (cached)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
+    -fno-strict-aliasing   The code was built with -fno-strict-aliasing: assume nothing
+                           about which types may share memory
+    --standard-aliasing    Hold the source to the C rules on effective types only, not to
+                           what GCC and clang assume under -fstrict-aliasing (the default:
+                           accesses through incompatible types do not overlap if one is a
+                           store; a proof that needs this says so)
     --strict-stack         Report an access below the stack pointer as a mismatch (by default
                            it is a hazard noted next to the verdict: the code is right
                            unless an exception is taken at that instruction)
-    --typed-memory         Assume memory is never reused with another type (what clang's
-                           type-based aliasing relies on for two stores)
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -307,9 +314,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--no-modular" => a.opts.modular = false,
-            "--typed-memory" => a.opts.typed_memory = true,
+            // The former opt-in name of what is now the default.
+            "--typed-memory" | "-fstrict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Compiler,
+            "-fno-strict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Off,
+            "--standard-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Standard,
             "--strict-stack" => a.opts.limits.strict_stack = true,
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
             "--timeout" => {
                 a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
             }
@@ -424,6 +435,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if a.compare {
         return run_compare(a);
     }
+    cverif::timing::mark("start");
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut extra = Vec::new();
     for (p, addr) in &a.loads {
@@ -486,6 +498,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             a.opts.only.extend(a.dump.iter().cloned());
         }
     }
+    cverif::timing::mark("load image");
     let mut files = Vec::new();
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
@@ -505,6 +518,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
+    cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();
     if a.discover {
         let (found, p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
@@ -519,12 +533,46 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         preset = p;
     }
     let image = image;
+    // (An explanation is not kept in the cache: with --explain everything is established afresh.)
+    if a.explain.is_some() {
+        a.opts.cache = None;
+    }
+    cverif::timing::mark("discover");
     let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
+    cverif::timing::mark("coverage accounting");
     report.skipped_sources = skipped
         .iter()
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
+    cverif::timing::mark("report: start");
     print_report(&report, &image, a.verbose, a.explain_flags);
+    cverif::timing::mark("report: text");
+    if let Some(d) = &discovery {
+        // A name that discovery chose is a hypothesis unless a symbol table gave it.
+        let guessed = |f: &cverif::verify::FuncReport| {
+            d.matches
+                .iter()
+                .any(|m| m.source == f.name && m.addr == f.addr && m.how != "given")
+        };
+        let n = (report.funcs.iter())
+            .filter(|f| matches!(f.status, cverif::verify::Status::Mismatch(_)) && guessed(f))
+            .count();
+        let weak = |how: &str| matches!(how, "conditional" | "bounded" | "by-data" | "by-calls" | "recognised");
+        let hyp = d.matches.iter().filter(|m| weak(m.how)).count();
+        if hyp > 0 {
+            println!(
+                "note: the results above hold for the recovered symbol table, in which {hyp} name(s) are not proved \
+                 (conditional, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
+                 calls such a function rests on its name"
+            );
+        }
+        if n > 0 {
+            println!(
+                "note: {n} of the mismatches are in functions that discovery named (no symbol table gave the name): \
+                 either the code differs from the source, or it is another function"
+            );
+        }
+    }
     print_details(&report, &image, &prog, &a, style);
     if a.list_unsupported {
         list_unsupported(&report);
@@ -538,6 +586,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     };
     write(&a.lcov, cverif::report::lcov(&report).into_bytes())?;
     write(&a.drcov, cverif::report::drcov(&report, &image, &bin_name))?;
+    cverif::timing::mark("report: details, lcov, drcov");
     let mut json = cverif::report::json(&report, &image, &bin_name);
     if let Some(d) = &discovery
         && let Some(i) = json.rfind('}')
@@ -546,6 +595,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         json = format!("{},\n  \"discovery\": {}\n}}\n", json.trim_end(), d.json());
     }
     write(&a.json, json.into_bytes())?;
+    cverif::timing::mark("reports");
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else {
@@ -604,6 +654,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             f.paths,
             f.millis
         );
+        if f.cached {
+            line.push_str("  (cached)");
+        }
         if !f.status.detail().is_empty() {
             line.push_str(&format!("  {}", f.status.detail()));
         }
@@ -614,6 +667,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             .collect();
         if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
             line.push_str(&format!("  (modulo {})", open.join(", ")));
+        }
+        if matches!(f.status, Status::Proved | Status::Bounded(_)) {
+            if let Some(g) = &f.given {
+                line.push_str(&format!("  ({g})"));
+            }
+            if !f.assumes.is_empty() {
+                line.push_str(&format!("  (assuming {})", f.assumes.join(", ")));
+            }
         }
         if !f.hazards.is_empty() {
             let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {
@@ -664,6 +725,16 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         println!(
             "                 of the proved, {solid} rest only on proved functions; {} call a function that is not",
             proved - solid
+        );
+    }
+    let aliasing = (r.funcs.iter())
+        .filter(|f| {
+            matches!(f.status, Status::Proved | Status::Bounded(_)) && f.assumes.iter().any(|a| a == "strict-aliasing")
+        })
+        .count();
+    if aliasing > 0 {
+        println!(
+            "                 {aliasing} results assume strict aliasing as compilers implement it (-fno-strict-aliasing, --standard-aliasing: see --help)"
         );
     }
     println!(
@@ -727,6 +798,50 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             );
         }
     }
+    if objects.len() > 20 {
+        // At this size: where the unproved code is.
+        let (objects, dirs) = cverif::report::coverage_tables(r, image);
+        let pct = |p: usize, t: usize| 100.0 * p as f64 / t.max(1) as f64;
+        println!("code by source directory:");
+        for (d, proved, total, n) in &dirs {
+            let d = if d.is_empty() { "." } else { d };
+            println!(
+                "  {d:<28} {:5.1}%  ({proved} of {total} bytes, {n} object(s))",
+                pct(*proved, *total)
+            );
+        }
+        let mut worst: Vec<&cverif::report::ObjectCoverage> = objects.iter().filter(|o| o.has_source).collect();
+        worst.sort_by_key(|o| std::cmp::Reverse(o.total - o.proved));
+        println!("most unproved code, by object with source:");
+        for o in worst.iter().take(12) {
+            println!(
+                "  {:<28} {:>6} bytes unproved  ({:.1}% proved)",
+                o.name,
+                o.total - o.proved,
+                pct(o.proved, o.total)
+            );
+        }
+        let none: Vec<&cverif::report::ObjectCoverage> = objects.iter().filter(|o| !o.has_source).collect();
+        if !none.is_empty() {
+            let bytes: usize = none.iter().map(|o| o.total).sum();
+            let mut names: Vec<String> = (none.iter())
+                .map(|o| {
+                    format!(
+                        "{} ({})",
+                        if o.name.is_empty() { "(unknown)" } else { &o.name },
+                        o.total
+                    )
+                })
+                .collect();
+            names.truncate(12);
+            println!(
+                "no source function (not verified): {} object(s), {bytes} bytes: {}{}",
+                none.len(),
+                names.join(", "),
+                if none.len() > 12 { ", ..." } else { "" }
+            );
+        }
+    }
     println!(
         "initialised data: {} objects compared, {} differ",
         r.data_checked,
@@ -738,6 +853,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         "source read as:  {} (taken from the image's records; -D and -U override)",
         cverif::c::target::Target::for_image(image).describe()
     );
+    println!(
+        "aliasing:        {}",
+        match r.aliasing {
+            "standard" => "ISO C effective types only (--standard-aliasing)",
+            "off" => "no type-based assumption (-fno-strict-aliasing)",
+            _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
+        }
+    );
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -747,6 +870,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             "no difference found"
         }
     );
+    if !r.absent.is_empty() && !verbose {
+        println!(
+            "not in binary:   {} source functions have no code in this image and were not verified (-v lists them)",
+            r.absent.len()
+        );
+    }
     if verbose && !explain_flags {
         for e in &flags.evidence {
             println!("  flag evidence: {e}");

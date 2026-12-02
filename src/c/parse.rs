@@ -342,6 +342,8 @@ impl<'a> Parser<'a> {
                             self.pos = save;
                         }
                         self.aligned = self.aligned.max(a);
+                    } else if self.is_kw("may_alias") || self.is_kw("__may_alias__") {
+                        self.prog.may_alias = true;
                     } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
                         self.noreturn_seen = true;
                     } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {

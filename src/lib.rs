@@ -3,6 +3,7 @@
 pub mod bindiff;
 pub mod bv;
 pub mod c;
+pub mod cache;
 pub mod detect;
 pub mod discover;
 pub mod explain;
@@ -14,4 +15,5 @@ pub mod sat;
 pub mod sym;
 pub mod term;
 pub mod thumb;
+pub mod timing;
 pub mod verify;

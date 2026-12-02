@@ -21,6 +21,7 @@ use crate::thumb::strict::unpredictable;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+mod anchor;
 pub mod matcher;
 
 /// How a function (or a symbol) came to be in the recovered table.
@@ -575,7 +576,18 @@ impl<'a> Scan<'a> {
                         if is_load && rt == 15 {
                             // ldr pc, ...: a return (pop), or a jump through a table.
                             let pop = matches!(addr, Addr::Base { rn: 13, .. });
-                            if !pop {
+                            // `adr rn, table; ldr pc, [rn, rm, lsl #2]`: a jump through a
+                            // table of addresses.
+                            let table = match addr {
+                                Addr::Base {
+                                    rn,
+                                    offset: Offset::Reg { .. },
+                                    ..
+                                } if rn != 13 && rn != 15 => regs[rn as usize],
+                                _ => None,
+                            };
+                            let resolved = table.is_some_and(|t| self.table_at(&mut b, pc, t, entry, limit, &mut work));
+                            if !pop && !resolved {
                                 b.unresolved.push(pc);
                             }
                             b.returns = true;
@@ -649,7 +661,15 @@ impl<'a> Scan<'a> {
                         }
                     }
                     Op::Bx { rm } => {
-                        if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
+                        // (Leaving through another register after the frame is gone is a tail
+                        // call through a pointer, not a jump inside the function.)
+                        let frame_gone = recent.iter().rev().take(3).any(|(_, o)| match o {
+                            Op::LoadMulti { rn: 13, regs: mask, .. } => mask & 0x4000 != 0,
+                            _ => false,
+                        });
+                        if frame_gone {
+                            b.indirect_calls += 1;
+                        } else if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
                             // A jump through a register this block did not just load: unknown target.
                             b.unresolved.push(pc);
                         }
@@ -806,6 +826,11 @@ impl<'a> Scan<'a> {
             _ => None,
         });
         let Some(table) = table else { return false };
+        self.table_at(b, site, table, entry, limit, work)
+    }
+
+    /// The targets of a computed jump through the table of code addresses at `table`.
+    fn table_at(&self, b: &mut Body, site: u32, table: u32, entry: u32, limit: u32, work: &mut Vec<u32>) -> bool {
         let mut n = 0u32;
         let mut targets = Vec::new();
         while n < 1024 {
@@ -1274,117 +1299,181 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
 
     // 3. Addresses taken: odd words in the literal pools of reached code, and odd words in
     // pointer tables this code refers to, that hold up as function entries.
-    for _ in 0..16 {
-        let mut cands: Vec<(u32, String)> = Vec::new();
-        for (e, b) in &bodies {
-            if !scan.entries[e].1 {
-                continue;
-            }
-            for &(v, at) in &b.consts {
-                let t = v & !1;
-                // (An odd address may just as well be that of a string.)
-                let text = img.read_const(v, 6).is_some_and(|x| {
+    // (A table that a function with an unresolved computed jump refers to is in all
+    // likelihood its jump table: step 4 resolves the jump first, then this step runs again.)
+    for _outer in 0..4 {
+        for _ in 0..16 {
+            let mut cands: Vec<(u32, String)> = Vec::new();
+            // Words of data that hold an address inside the image: certainly not code.
+            let mut pointers: BTreeSet<u32> = BTreeSet::new();
+            let text_at = |v: u32| {
+                img.read_const(v, 6).is_some_and(|x| {
                     x[..4].iter().all(|c| printable(*c)) && x[4..].iter().all(|c| *c == 0 || printable(*c))
-                });
-                if v & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text {
-                    cands.push((t, format!("address taken at {at:#x}")));
+                })
+            };
+            for (e, b) in &bodies {
+                if !scan.entries[e].1 || !b.unresolved.is_empty() {
+                    continue;
                 }
-                // A table of code addresses that reached code refers to.
-                if v & 3 == 0 && in_code_space(img, v) && !covered(&bodies, v) {
-                    let mut a = v;
-                    let mut found = Vec::new();
-                    while let Some(w) = word(img, a) {
-                        if covered(&bodies, a) || (a != v && bodies.values().any(|b| b.consts.iter().any(|c| c.0 == a)))
-                        {
-                            break;
-                        }
-                        if w & 1 == 1 && in_code_space(img, w & !1) {
-                            found.push((w & !1, a));
-                        } else if w != 0 {
-                            break;
-                        }
-                        a += 4;
+                for &(v, at) in &b.consts {
+                    let t = v & !1;
+                    // (An odd address may just as well be that of a string.)
+                    let text = img.read_const(v, 6).is_some_and(|x| {
+                        x[..4].iter().all(|c| printable(*c)) && x[4..].iter().all(|c| *c == 0 || printable(*c))
+                    });
+                    if v & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text {
+                        cands.push((t, format!("address taken at {at:#x}")));
                     }
-                    if found.len() >= 2 {
-                        for (t, a) in found {
-                            if !scan.entries.contains_key(&t) {
-                                cands.push((
-                                    t,
-                                    format!("entry at {a:#x} of the table of addresses loaded at {at:#x}"),
-                                ));
+                    // A table of code addresses that reached code refers to.
+                    if v & 3 == 0 && in_code_space(img, v) && !covered(&bodies, v) {
+                        let mut a = v;
+                        let mut found = Vec::new();
+                        while let Some(w) = word(img, a) {
+                            if covered(&bodies, a)
+                                || (a != v && bodies.values().any(|b| b.consts.iter().any(|c| c.0 == a)))
+                            {
+                                break;
+                            }
+                            if w & 1 == 1 && in_code_space(img, w & !1) {
+                                found.push((w & !1, a));
+                            } else if w != 0 {
+                                break;
+                            }
+                            a += 4;
+                        }
+                        if found.len() >= 2 {
+                            for (t, a) in found {
+                                if !scan.entries.contains_key(&t) {
+                                    cands.push((
+                                        t,
+                                        format!("entry at {a:#x} of the table of addresses loaded at {at:#x}"),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut added = false;
-        for (t, why) in cands {
-            if scan.entries.contains_key(&t) {
-                continue;
-            }
-            // Not inside known code, and well-formed on its own.
-            if covered(&bodies, t) {
-                d.notes.push(format!(
-                    "{why}: {t:#x} lies inside known code and is not taken as a function entry"
-                ));
-                continue;
-            }
-            scan.entries.insert(t, (why.clone(), false));
-            let b = scan.explore(t, true);
-            scan.entries.remove(&t);
-            if b.bad.is_none() && !b.insns.is_empty() {
-                d.roots.push(Root {
-                    addr: t,
-                    why: why.clone(),
-                    certain: true,
-                });
-                added |= scan.add_entry(t, why, true);
-            } else if let Some((a, what)) = b.bad {
-                d.notes
-                    .push(format!("{why}: not taken as a function entry ({what} at {a:#x})"));
-            }
-        }
-        if !added {
-            break;
-        }
-        bodies = scan.fixpoint();
-    }
-
-    // 4. Computed jumps the patterns did not resolve: ask the symbolic executor.
-    let unresolved: Vec<u32> = bodies
-        .iter()
-        .filter(|(_, b)| !b.unresolved.is_empty())
-        .map(|(e, _)| *e)
-        .collect();
-    if !unresolved.is_empty() {
-        let view = exec_view(img, &scan, &bodies);
-        let mut any = false;
-        for e in unresolved {
-            let limit = scan.limit(e);
-            let (insns, data, complete) = matcher::trace(&view, e, limit);
-            let known = &bodies[&e];
-            for (a, _) in &insns {
-                if *a >= e && *a < limit && !known.insns.contains_key(a) {
-                    any |= scan.extra.insert((e, *a));
+            // Data that reached code refers to, and the data that data points to in turn: the
+            // objects of a program built around tables of function pointers.  An odd word there
+            // that is an address inside the image is a candidate entry, held to the same test as
+            // the others (it has to be well-formed code on its own, outside known code).
+            {
+                let code: BTreeSet<u32> = bodies
+                    .values()
+                    .flat_map(|b| {
+                        let pools = b.pools.iter().flat_map(|(a, n, _)| *a..*a + *n);
+                        b.insns.iter().flat_map(|(a, n)| *a..*a + *n as u32).chain(pools)
+                    })
+                    .collect();
+                let vectors = d.vectors.map_or(0..0, |(at, n)| at..at + 4 * n as u32);
+                let mut seen: BTreeSet<u32> = BTreeSet::new();
+                let mut queue: Vec<(u32, u32)> = bodies
+                    .iter()
+                    .filter(|(e, b)| scan.entries[*e].1 && b.unresolved.is_empty())
+                    .flat_map(|(_, b)| b.consts.iter().map(|c| (c.0 & !3, c.1)))
+                    .collect();
+                while let Some((from, loaded_at)) = queue.pop() {
+                    let mut a = from;
+                    while in_code_space(img, a) && !code.contains(&a) && !vectors.contains(&a) && seen.insert(a) {
+                        let Some(w) = word(img, a) else { break };
+                        let t = w & !1;
+                        if in_code_space(img, t) {
+                            pointers.insert(a);
+                        }
+                        if w & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text_at(w) {
+                            cands.push((
+                                t,
+                                format!("pointer at {a:#x}, in data reached from the address loaded at {loaded_at:#x}"),
+                            ));
+                        } else if w & 3 == 0 && in_code_space(img, w) && !code.contains(&w) && !seen.contains(&w) {
+                            queue.push((w, loaded_at));
+                        }
+                        a += 4;
+                    }
                 }
             }
-            let tables: Vec<(u32, u32)> = data
-                .iter()
-                .filter(|(a, _)| *a >= e && *a < limit)
-                .map(|(a, n)| (*a, *n as u32))
-                .collect();
-            if !tables.is_empty() {
-                scan.extra_data.insert(e, tables);
+            let mut added = false;
+            cands.sort();
+            cands.dedup_by_key(|c| c.0);
+            for (t, why) in cands {
+                if scan.entries.contains_key(&t) {
+                    continue;
+                }
+                // Not inside known code, and well-formed on its own.
+                if covered(&bodies, t) {
+                    d.notes.push(format!(
+                        "{why}: {t:#x} lies inside known code and is not taken as a function entry"
+                    ));
+                    continue;
+                }
+                scan.entries.insert(t, (why.clone(), false));
+                let b = scan.explore(t, true);
+                scan.entries.remove(&t);
+                let in_data = b
+                    .insns
+                    .iter()
+                    .any(|(a, n)| pointers.range(a.saturating_sub(3)..a + *n as u32).next().is_some());
+                if in_data {
+                    d.notes.push(format!(
+                        "{why}: not taken as a function entry (the code there would run into words that hold addresses)"
+                    ));
+                } else if b.bad.is_none() && !b.insns.is_empty() {
+                    d.roots.push(Root {
+                        addr: t,
+                        why: why.clone(),
+                        certain: true,
+                    });
+                    added |= scan.add_entry(t, why, true);
+                } else if let Some((a, what)) = b.bad {
+                    d.notes
+                        .push(format!("{why}: not taken as a function entry ({what} at {a:#x})"));
+                }
             }
-            if !complete {
-                d.notes.push(format!(
+            if !added {
+                break;
+            }
+            bodies = scan.fixpoint();
+        }
+
+        // 4. Computed jumps the patterns did not resolve: ask the symbolic executor.
+        let unresolved: Vec<u32> = bodies
+            .iter()
+            .filter(|(_, b)| !b.unresolved.is_empty())
+            .map(|(e, _)| *e)
+            .collect();
+        let mut any = false;
+        if !unresolved.is_empty() {
+            let view = exec_view(img, &scan, &bodies);
+            for e in unresolved {
+                let limit = scan.limit(e);
+                let (insns, data, complete) = matcher::trace(&view, e, limit);
+                let known = &bodies[&e];
+                for (a, _) in &insns {
+                    if *a >= e && *a < limit && !known.insns.contains_key(a) {
+                        any |= scan.extra.insert((e, *a));
+                    }
+                }
+                let tables: Vec<(u32, u32)> = data
+                    .iter()
+                    .filter(|(a, _)| *a >= e && *a < limit)
+                    .map(|(a, n)| (*a, *n as u32))
+                    .collect();
+                if !tables.is_empty() {
+                    scan.extra_data.insert(e, tables);
+                }
+                if !complete {
+                    d.notes.push(format!(
                     "computed jump in the function at {e:#x}: symbolic execution did not explore every path, some targets may be missing"
                 ));
+                }
+            }
+            if any {
+                bodies = scan.fixpoint();
             }
         }
-        if any {
-            bodies = scan.fixpoint();
+        if !any {
+            break;
         }
     }
 
@@ -2132,7 +2221,13 @@ pub fn discover_with_source(
     let added: Vec<(u32, String)> = first
         .matches
         .iter()
-        .filter(|m| matches!(m.how, "proved" | "bounded") && !has(given, &m.source, m.addr))
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "bounded") && !has(given, &m.source, m.addr))
+        // (Naming a function that discovery already has changes nothing about what is reached.)
+        .filter(|m| {
+            let known = first_analysis.discovery.funcs.iter().find(|f| f.addr == m.addr);
+            !given.symbols.iter().all(|s| s.kind != SymKind::Func)
+                || known.is_none_or(|f| f.provenance == Provenance::Speculative)
+        })
         .map(|m| (m.addr, m.source.clone()))
         .collect();
     let (mut a, out, table) = if added.is_empty() && first.dropped.is_empty() {
@@ -2172,7 +2267,23 @@ pub fn discover_with_source(
                 let before = first_analysis.discovery.funcs.iter().find(|x| x.addr == f.addr);
                 f.why = match before {
                     Some(x) if x.provenance != Provenance::Speculative => x.why.clone(),
-                    _ => format!("not reached from any entry point; proved equivalent to the source function {name}"),
+                    _ => {
+                        let how = first
+                            .matches
+                            .iter()
+                            .find(|m| m.addr == f.addr && m.source == *name)
+                            .map(|m| m.how);
+                        match how {
+                            Some("proved") | None => {
+                                format!(
+                                    "not reached from any entry point; proved equivalent to the source function {name}"
+                                )
+                            }
+                            Some(how) => format!(
+                                "not reached from any entry point; taken to be the source function {name} ({how} match, not proved outright)"
+                            ),
+                        }
+                    }
                 };
             }
         }
@@ -2388,10 +2499,12 @@ impl Discovery {
             let n = |how: &str| self.matches.iter().filter(|m| m.how == how).count();
             let _ = writeln!(
                 o,
-                "source matching: {} proved, {} bounded match(es), {} named by the source's data (not proved), {} recognised by test vectors (not proved), {} kept as given; {} source function(s) not found, {} function(s) of the binary without source",
+                "source matching: {} proved, {} proved given the names of their callees (conditional), {} bounded match(es), {} named by the source's data (not proved), {} named by the calls of their callers (not proved), {} recognised by test vectors (not proved), {} kept as given; {} source function(s) not found, {} function(s) of the binary without source",
                 n("proved"),
+                n("conditional"),
                 n("bounded"),
                 n("by-data"),
+                n("by-calls"),
                 n("recognised"),
                 n("given"),
                 self.not_found.len(),

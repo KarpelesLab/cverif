@@ -125,6 +125,15 @@ pub struct Ctx {
     pub pc: Vec<T>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
+    /// Those among `ub` that hold in the compiler's model of the language rather than by the
+    /// letter of the standard (type-based aliasing as GCC and clang implement it).  They are
+    /// the last resort of a proof, and a proof that needed one says so.
+    pub model: HashSet<T>,
+    /// A proof on this function needed one of the `model` conditions.
+    pub model_used: bool,
+    /// Whether the conditions of the current path are satisfiable together with the model
+    /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
+    model_sat: Option<(usize, usize, u64, bool)>,
     pub decisions: Vec<bool>,
     pub pos: usize,
     pub steps: u64,
@@ -164,6 +173,9 @@ impl Ctx {
             prover: Prover::new(),
             pc: Vec::new(),
             ub: Vec::new(),
+            model: HashSet::new(),
+            model_used: false,
+            model_sat: None,
             decisions: Vec::new(),
             pos: 0,
             steps: 0,
@@ -309,6 +321,8 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.model.clear();
+        self.model_sat = None;
         self.bound.clear();
         self.pos = 0;
         self.steps = 0;
@@ -378,12 +392,68 @@ impl Ctx {
             _ => {}
         }
         let mut all = self.pc.clone();
+        let has_model = self.ub.iter().any(|u| self.model.contains(u));
+        if !has_model {
+            all.extend_from_slice(&self.ub);
+            return match self.prover.prove(&mut self.tm, &all, goal) {
+                Verdict::Proved => Ok(()),
+                Verdict::Refuted(env) => Err(Some(env)),
+                Verdict::Unknown => Err(None),
+            };
+        }
+        // First what the standard itself guarantees, then the compiler's model as well.
+        all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        let strict = match self.prover.prove(&mut self.tm, &all, goal) {
+            Verdict::Proved => return Ok(()),
+            Verdict::Refuted(env) => Err(Some(env)),
+            Verdict::Unknown => Err(None),
+        };
+        if !self.model_consistent() {
+            return strict;
+        }
+        let mut all = self.pc.clone();
         all.extend_from_slice(&self.ub);
         match self.prover.prove(&mut self.tm, &all, goal) {
-            Verdict::Proved => Ok(()),
+            Verdict::Proved => {
+                self.model_used = true;
+                Ok(())
+            }
             Verdict::Refuted(env) => Err(Some(env)),
             Verdict::Unknown => Err(None),
         }
+    }
+
+    /// The model conditions are only used on a path they do not contradict: where the source
+    /// certainly accesses one object with two types, compilers see it too, and assuming the
+    /// opposite would prove anything.
+    fn model_consistent(&mut self) -> bool {
+        let sum =
+            (self.pc.iter().chain(&self.ub)).fold(0u64, |h, &t| h.wrapping_mul(0x100_0000_01b3).wrapping_add(t as u64));
+        let key = (self.pc.len(), self.ub.len(), sum);
+        if let Some((a, b, c, ok)) = self.model_sat
+            && (a, b, c) == key
+        {
+            return ok;
+        }
+        let mut all = self.pc.clone();
+        all.extend_from_slice(&self.ub);
+        let f = self.tm.fals();
+        let ok = matches!(self.prover.prove(&mut self.tm, &all, f), Verdict::Refuted(_));
+        self.model_sat = Some((key.0, key.1, key.2, ok));
+        ok
+    }
+
+    /// Record a condition that holds in the compiler's model of the language (see `model`).
+    pub fn assume_model(&mut self, cond: T) -> R<()> {
+        if self.tm.is_true(cond) || self.tm.is_false(cond) {
+            // Certain overlap is not undefined by this rule: it is simply not assumed away.
+            return Ok(());
+        }
+        if !self.ub.contains(&cond) {
+            self.ub.push(cond);
+            self.model.insert(cond);
+        }
+        Ok(())
     }
 
     /// Decide a branch condition, forking the path if it is not determined.
@@ -429,6 +499,9 @@ impl Ctx {
         }
         if !self.ub.contains(&cond) {
             self.ub.push(cond);
+        } else if self.model.remove(&cond) {
+            // What was so far only the compilers' reading is now also what the standard says.
+            self.model_sat = None;
         }
         Ok(())
     }
