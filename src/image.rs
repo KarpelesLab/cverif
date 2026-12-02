@@ -47,6 +47,9 @@ pub struct Image {
     pub comment: Option<String>,
     /// DW_AT_producer string if debug info is present (records the command-line flags).
     pub producer: Option<String>,
+    /// `Tag_ABI_enum_size` of the ARM build attributes: true when enumerated types take the
+    /// smallest type that fits, false when they are at least `int`.
+    pub short_enums: Option<bool>,
     /// Value of the static base register (r9) for code built with read-write position
     /// independence (`-frwpi`): the address its data offsets are relative to.
     pub static_base: Option<u32>,
@@ -226,6 +229,11 @@ impl Image {
                 // SHT_ARM_ATTRIBUTES: Tag_ABI_PCS_RW_data = 2 means SB-relative data.
                 img.rwpi = aeabi_attribute(raw(), 15) == Some(2);
                 img.hard_float |= crate::fp::vfp_args(raw());
+                img.short_enums = match aeabi_attribute(raw(), 26) {
+                    Some(1) => Some(true),
+                    Some(2) => Some(false),
+                    _ => img.short_enums,
+                };
             }
             if s.name == ".comment" && s.ty == SHT_PROGBITS {
                 let text: Vec<String> = raw()
