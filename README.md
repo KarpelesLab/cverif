@@ -469,6 +469,81 @@ Limits of discovery:
 - Thumb only; an image that mixes in other code or holds a compressed second
   stage shows it as `unknown`.
 
+## Trying it on real firmware: MicroPython
+
+`scripts/micropython.sh` fetches MicroPython v1.29.0 (pinned by commit), builds
+its `ports/minimal` (Cortex-M4, 140 C files, 66 KB of code) with the port's
+own Makefile and flags, and runs cverif on the ELF with every source file the
+build compiled. Nothing of MicroPython is kept in this repository, and the
+normal test suite needs neither the checkout nor the network; `tests/upy.rs`
+holds reduced, original reproducers of what the exercise turned up, and an
+ignored end-to-end test that runs when `CVERIF_MICROPYTHON` names a built
+checkout.
+
+    scripts/micropython.sh /somewhere/outside/the/repo
+    OPT=-O2 scripts/micropython.sh /somewhere/outside/the/repo
+
+Results with GCC 16.2 and clang 22 (`--work-limit 30000`, 8 jobs; the default
+budget of 500000 proves a few percent more in ten times the time):
+
+| build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
+|---|---|---|---|---|---|---|---|
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 492 | 108 | 40 | 0 | 50.1% | 31 s, 0.7 GB |
+| the same without `_FORTIFY_SOURCE` | 639 | 490 | 109 | 40 | 0 | 50.2% | 31 s, 0.6 GB |
+| GCC `-O2` | 598 | 385 | 170 | 43 | 0 | 49.6% | 47 s, 1.1 GB |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 507 | 165 | 44 | 5 | 56.9% | 64 s, 1.7 GB |
+
+No run reports a difference that is one. Every `MISMATCH` met on the way was
+looked into and was a false alarm, now fixed with a reduced test, with two
+classes left under clang:
+
+- clang reorders two *stores* through pointers of different types (for
+  example `items[len++] = x`, where the element and the counter could be the
+  same memory as far as C is concerned: C lets a store give allocated memory
+  a new type). `--typed-memory` assumes what clang assumes, that memory is
+  never reused with another type, and four of the five reports go away.
+  It is off by default because the C standard does not grant it.
+- clang narrows a `static` function to the argument values its callers pass
+  (`stream_readinto_write_generic` is only called with flags 0 to 3).
+  cverif verifies each function for every argument, so the function is
+  reported although the program as a whole is right.
+
+What the numbers say:
+
+- **Calls are compared as calls.** A callee that the source defines and the
+  binary holds under exactly its name is not followed into: the caller is
+  proved to call it with the arguments, memory and order the source gives,
+  and the callee is proved on its own. Without this (`--no-modular`) each
+  function drags its whole call tree along and 107 of 640 functions are
+  proved instead of 492. The price is that a caller's `PROVED` rests on its
+  callees: the report says so on the line (`(modulo g: UNSUPPORTED)`), in the
+  JSON (`"modulo"`, `"unconditional"`) and in the summary. On this firmware
+  152 of the 492 proved functions rest only on proved functions.
+  Recursion is the usual induction: the function is right if its recursive
+  calls are, which says nothing about termination.
+- **About half the code bytes are not proved**, in this order: functions that
+  run out of budget, mostly on loops for which no invariant is found (the
+  parser, the compiler, the bytecode interpreter, string formatting);
+  variable-length arrays and `alloca` (MicroPython's `mp_obj_t args[n]`);
+  inline assembly (`nlr_push`, and through it everything that catches
+  exceptions); the vector table and start-up code.
+- **Initialised data**: all 223 objects the source defines are compared with
+  the image, and none differs. Constant tables, string literals and the
+  compressed error texts are read from the image and proved against the
+  source initialisers.
+- **Cost**: 30 to 60 seconds and 0.7 to 1.7 GB for the whole firmware at this
+  budget, of which about 9 seconds are spent before the first function
+  (parsing 140 translation units with their headers).
+- The compiler's own headers are used as they are (`-I` to the toolchain's
+  include directories); the macros a compiler predefines (`__GNUC__`,
+  `__INT32_TYPE__`, `__OPTIMIZE__`, the architecture) are derived from the
+  binary. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
+  has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
+  compiler); fortified calls (`__memcpy_chk`, `__snprintf_chk`) are matched
+  with their plain counterparts, trusting the object size the compiler passes.
+- A source file the front end cannot parse is skipped with a warning and
+  listed (`SKIPPED`, `"skipped_sources"`); the rest is verified.
+
 ## What the output means
 
 Per function:
@@ -575,6 +650,12 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   recursion are explored to a bound and reported `BOUNDED`. A proof by
   induction shows that the binary computes what the source computes whenever
   the source terminates; it does not show that the loop terminates.
+- A function proved with its calls compared as calls (the default) is right
+  provided its callees behave as their source says; see the MicroPython
+  section. Termination is not proved, for loops or for recursion.
+- A `static` function that the compiler specialised for the arguments its
+  callers pass, without renaming it, is verified for all arguments and may be
+  reported as a `MISMATCH` (seen with clang).
 - Variadic function definitions, inline assembly and volatile bit-fields.
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
