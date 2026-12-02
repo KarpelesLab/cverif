@@ -1744,8 +1744,41 @@ fn double_word_division_theorems() {
     }
 }
 
-/// Division and remainder of values wider than 32 bits by divisors of 2^32 - 1 (and their
-/// even multiples) take the double-word form; neighbouring divisors must not.
+/// Odd divisors d with 2^b == 1 (mod d) for some b in 17..32 (b in brackets): a double word
+/// is congruent to the sum of its b-bit chunks.
+const CHUNK: &[u64] = &[
+    7,           // 30
+    9,           // 30
+    11,          // 30
+    13,          // 24
+    19,          // 18
+    25,          // 20
+    27,          // 18
+    43,          // 28
+    73,          // 27
+    0x7FFF_FFFF, // 31: the chunks of a wide value overflow a word
+];
+
+/// The largest b in 17..32 with 2^b == 1 (mod d).
+fn fold_bits(d: u64) -> Option<u32> {
+    (17..=32u32).rev().find(|&b| (1u128 << b) % d as u128 == 1)
+}
+
+/// Whether the b-bit chunks of a w-bit value sum to less than 2^32.
+fn chunks_fit(w: u8, d: u64) -> bool {
+    let Some(b) = fold_bits(d) else { return false };
+    let (mut at, mut max) = (0u32, 0u128);
+    while at < w as u32 {
+        let n = b.min(w as u32 - at);
+        max += (1u128 << n) - 1;
+        at += n;
+    }
+    max < 1u128 << 32
+}
+
+/// Division and remainder of values wider than 32 bits by divisors of 2^32 - 1 or by odd
+/// divisors with a chunk width (and their even multiples) take the double-word form;
+/// neighbouring divisors must not.
 #[test]
 fn double_word_division() {
     const FOLD: &[u64] = &[
@@ -1768,10 +1801,10 @@ fn double_word_division() {
     let (mut fired, mut plain) = (0u32, 0u32);
     for i in 0..iters(400) {
         let w = r.pick(&[33u8, 34, 40, 48, 63, 64, 64, 64]);
-        let odd = if r.below(4) == 0 {
-            r.pick(&[7u64, 9, 11, 13, 19, 253, 259, 65533, 0xFFFF_FFFD])
-        } else {
-            r.pick(FOLD)
+        let odd = match r.below(6) {
+            0 => r.pick(&[253u64, 259, 65533, 0xFFFF_FFFD, 641, 101, 37]),
+            1 => r.pick(CHUNK),
+            _ => r.pick(FOLD),
         };
         let d = (odd << r.pick(&[0u32, 0, 0, 1, 2, 5])) & mk(w);
         let x = match r.below(4) {
@@ -1802,10 +1835,11 @@ fn double_word_division() {
         );
         let t = build(&e, &mut tm, &mut sy);
         let wide = widest_div(&tm, t, &mut Default::default()) > 32;
-        if FOLD.contains(&odd) && matches!(x, Sym(..) | Concat(..)) {
+        let folds = FOLD.contains(&odd) || CHUNK.contains(&odd) && chunks_fit(w, odd);
+        if folds && matches!(x, Sym(..) | Concat(..)) {
             assert!(!wide, "w={w} d={d}: expected the double-word form, got {}", tm.show(t));
             fired += 1;
-        } else if !FOLD.contains(&odd) {
+        } else if !folds {
             plain += wide as u32;
         }
     }
@@ -2274,4 +2308,646 @@ fn blaster_bounded_products() {
             assert!(!matches!(v, Verdict::Unknown), "undecided: {e:?}");
         }
     }
+}
+
+// ----- rules for compiler idioms of the real-world corpus ----------------------------------
+//
+// One test per rule (or family of rules), each building the shape the rule looks for with its
+// constants right and slightly off, on every input at small widths and on edge-biased inputs
+// at the widths compilers use.  Each test also checks that the rule did fire, so that a rule
+// that silently stops matching does not leave the test vacuous.
+
+/// Every assignment of three n-bit symbols (indices 0, 1, 2) and the boolean, n <= 6.
+fn all_triples(n: u8) -> Vec<REnv> {
+    (0..1u64 << (3 * n))
+        .flat_map(|a| [a, a | 1 << 62])
+        .map(|a| REnv {
+            exhaustive: Some(a),
+            ..REnv::new(0)
+        })
+        .collect()
+}
+
+fn has(tm: &Terms, t: T, pred: &dyn Fn(&Node, u8) -> bool) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![t];
+    while let Some(u) = stack.pop() {
+        if seen.insert(u) {
+            if pred(tm.node(u), tm.width(u)) {
+                return true;
+            }
+            stack.extend(Prover::children_of(tm.node(u)));
+        }
+    }
+    false
+}
+
+/// sext(x) * Y for products wider than a word, n < w <= 2n, Y an extension of any width
+/// (`widening_mul`), and bits of such products.
+#[test]
+fn widening_products_of_any_width() {
+    let mut r = Rng::new(seed(40));
+    let mut fired = 0u32;
+    for i in 0..iters(3000) {
+        let w = r.pick(&[33u8, 40, 48, 48, 63, 64, 64, 64]);
+        let half = w.div_ceil(2);
+        let n = (half + r.below((w - half) as u64) as u8).min(w - 1);
+        let m = 1 + r.below(w as u64 - 1) as u8;
+        let x = if r.below(4) == 0 {
+            sub(Sym(n, 0), Sym(n, 1))
+        } else {
+            Sym(n, 0)
+        };
+        let y = if m == n && r.below(3) == 0 {
+            Sym(n, 1)
+        } else {
+            Sym(m, 2)
+        };
+        let ys = Ext(r.below(2) == 0, bx(y), w);
+        let xs = sxt(x, w);
+        let p = if r.below(2) == 0 {
+            bin(B::Mul, xs, ys)
+        } else {
+            bin(B::Mul, ys, xs)
+        };
+        let e = match r.below(3) {
+            0 => p,
+            1 => {
+                let lo = r.below(w as u64 - 1) as u8;
+                let len = 1 + r.below((w - lo) as u64) as u8;
+                Extract(bx(p), lo, len)
+            }
+            _ => add(p, Sym(w, 3)),
+        };
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        assert_sound(
+            &e,
+            &mut tm,
+            &mut sy,
+            &envs(i, 32),
+            &format!("widening product w={w} n={n} m={m}"),
+        );
+        let t = build(&e, &mut tm, &mut sy);
+        let signed_product = |nd: &Node, wd: u8| {
+            // A sign mask (the extension of one bit) is the correction term's own operand.
+            matches!(nd, Node::Mul(a, b) if wd > 32
+                && [*a, *b].iter().any(|&o| matches!(*tm.node(o), Node::SExt(v) if tm.width(v) > 1)))
+        };
+        fired += !has(&tm, t, &signed_product) as u32;
+    }
+    // Small widths do not reach the rule (w > 32): the identity it rests on is checked here on
+    // every input for n < w <= 2n <= 12 and extensions of up to 6 bits.
+    for n in 3u8..=6 {
+        for w in n + 1..=2 * n {
+            for m in 1..=w.min(6) {
+                for ysig in [false, true] {
+                    for x in 0..1u64 << n {
+                        for y in 0..1u64 << m {
+                            let yv = if ysig { sx(y, m) as u64 } else { y } & mk(w);
+                            let want = (sx(x, n) as u64).wrapping_mul(yv) & mk(w);
+                            let sext_s = if x >> (n - 1) & 1 == 1 { mk(n) } else { 0 };
+                            let corr = (yv & mk(n)).wrapping_mul(sext_s) & mk(n);
+                            let got = x.wrapping_mul(yv).wrapping_add(corr << n) & mk(w);
+                            assert_eq!(got, want, "n={n} w={w} m={m} x={x} y={y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        fired > iters(3000) as u32 / 2,
+        "the widening rule fired only {fired} times"
+    );
+}
+
+/// A double-word addition done in halves, (R + carry(S)) :: S[0..n] (`concat_carry`), with
+/// near misses: the carry of another sum, a sum that can wrap, the wrong bit.
+fn carry_shape(r: &mut Rng, n: u8, wh: u8) -> E {
+    let (a, b) = (Sym(n, 0), Sym(n, 1));
+    let k = match r.below(3) {
+        0 => 0,
+        1 => r.below(4),
+        _ => edge(r, n),
+    };
+    let wide = |r: &mut Rng, a: &E, b: &E, k: u64| -> E {
+        let c = if r.below(4) == 0 { 2 } else { 1 };
+        let mut ts = vec![(zx(a.clone(), n + 1), 1), (zx(b.clone(), n + 1), c)];
+        if r.below(3) == 0 {
+            ts.push((zx(Sym(1, 0), n + 1), 1));
+        }
+        Sum(n + 1, ts, k)
+    };
+    let s = wide(r, &a, &b, k);
+    let other = if r.below(5) == 0 {
+        wide(r, &b, &a, k ^ 1)
+    } else {
+        s.clone()
+    };
+    let bitpos = if r.below(6) == 0 { n - 1 } else { n };
+    let carry = zx(Extract(bx(other), bitpos, 1), wh);
+    let hi_rest = match r.below(4) {
+        0 => Const(wh, 0),
+        1 => Sym(wh, 3),
+        2 => add(Sym(wh, 3), Const(wh, r.below(5))),
+        _ => sub(zx(Extract(bx(Sym(2 * n, 0)), n, n.min(wh)), wh), Sym(wh, 3)),
+    };
+    let hi = if r.below(2) == 0 {
+        add(hi_rest, carry)
+    } else {
+        add(carry, hi_rest)
+    };
+    let lo = Extract(bx(s), 0, n);
+    Concat(bx(hi), bx(lo))
+}
+
+#[test]
+fn add_with_carry_halves() {
+    let mut r = Rng::new(seed(41));
+    let mut fired = 0u32;
+    for n in [2u8, 3, 4] {
+        let all = all_triples(n);
+        for _ in 0..iters(200) {
+            let wh = 1 + r.below(n as u64) as u8;
+            let e = carry_shape(&mut r, n, wh);
+            let mut tm = Terms::new();
+            let mut sy = Syms::new();
+            assert_sound(&e, &mut tm, &mut sy, &all, &format!("carry n={n} wh={wh}"));
+            let t = build(&e, &mut tm, &mut sy);
+            fired += !has(&tm, t, &|nd, _| matches!(nd, Node::Concat(..))) as u32;
+        }
+    }
+    for i in 0..iters(2000) {
+        let e = carry_shape(&mut r, 32, 32);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 32), "carry n=32");
+    }
+    assert!(fired > 100, "the carry rule fired only {fired} times");
+}
+
+/// A reciprocal multiplied into an operand that the normaliser has expanded
+/// (`magic_factored`): M * zext(x mod d1) and, for operands bounded by d1, the same within
+/// one word; with M, the shift and the bound right or off.
+fn factored_shape(r: &mut Rng, n: u8) -> (E, Option<u64>) {
+    let x = Sym(n, 0);
+    let d1 = 3 + r.below(mk(n.min(12)) - 3);
+    let rem = bin(B::URem, x, Const(n, d1));
+    let d2 = 2 + r.below(d1.max(3) - 1);
+    let wide = r.below(2) == 0;
+    let (bits, w) = if wide {
+        (n as u32, 2 * n)
+    } else {
+        // The operand is below d1, or (one time in four) the bound is taken one bit short.
+        let b = 64 - (d1 - 1).leading_zeros();
+        (if r.below(4) == 0 { b.saturating_sub(1).max(1) } else { b }, n)
+    };
+    // The smallest (M, s) for `bits`-bit operands, within the shifts a product of this width allows.
+    let Some((mut m, mut s)) = (bits..w as u32).find_map(|s| {
+        let p = 1u128 << s;
+        let m = p.div_ceil(d2 as u128);
+        (m * d2 as u128 - p <= 1u128 << (s - bits)).then_some((m, s))
+    }) else {
+        return (Const(1, 0), None);
+    };
+    let exact = r.below(3) != 0;
+    if !exact {
+        match r.below(4) {
+            0 => m += 1,
+            1 => m -= 1,
+            2 => s += 1,
+            _ => s = s.saturating_sub(1).max(1),
+        }
+    }
+    if s >= w as u32 || m == 0 {
+        return (Const(1, 0), None);
+    }
+    let op = if wide { zx(rem, w) } else { rem };
+    let p = Scale(bx(op), m as u64);
+    let len = 1 + r.below((w as u32 - s) as u64) as u8;
+    (Extract(bx(p), s as u8, len), exact.then_some(m as u64))
+}
+
+#[test]
+fn reciprocals_of_expanded_operands() {
+    let mut r = Rng::new(seed(42));
+    let mut fired = 0u32;
+    for n in [5u8, 6, 8, 12, 12] {
+        let all: Vec<REnv> = pinned(0..=mk(n));
+        for _ in 0..iters(400) {
+            let (e, exact) = factored_shape(&mut r, n);
+            let mut tm = Terms::new();
+            let mut sy = Syms::new();
+            assert_sound(&e, &mut tm, &mut sy, &all, &format!("factored reciprocal n={n}"));
+            let t = build(&e, &mut tm, &mut sy);
+            // The multiplication by the reciprocal is gone.
+            if let Some(m) = exact {
+                let mul = |nd: &Node, _| matches!(nd, Node::Sum(ts, _) if ts.iter().any(|&(_, c)| c == m));
+                fired += (m > 1 && !has(&tm, t, &mul)) as u32;
+            }
+        }
+    }
+    for i in 0..iters(1500) {
+        let n = r.pick(&[16u8, 32, 32]);
+        let (e, _) = factored_shape(&mut r, n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        let mut inputs = pinned(div_inputs(&mut r, 7, n));
+        inputs.extend(envs(i, 8));
+        assert_sound(&e, &mut tm, &mut sy, &inputs, &format!("factored reciprocal n={n}"));
+    }
+    // Within one word, operands bounded so that M * bound lands just below or just above 2^n
+    // (the rule asks for no wrap-around; the bits it reads would survive one anyway), on
+    // every input.
+    for n in [8u8, 10, 12] {
+        let all: Vec<REnv> = pinned(0..=mk(n));
+        for _ in 0..iters(150) {
+            let d2 = 3 + r.below(20);
+            let s = 4 + r.below(n as u64 - 4) as u32;
+            let m = (1u64 << s).div_ceil(d2) | 1;
+            let d1 = ((1u64 << n) / m + r.below(5)).saturating_sub(2).clamp(3, mk(n));
+            let rem = bin(B::URem, Sym(n, 0), Const(n, d1));
+            let len = 1 + r.below((n as u32 - s) as u64) as u8;
+            let e = Extract(bx(Scale(bx(rem), m)), s as u8, len);
+            let mut tm = Terms::new();
+            let mut sy = Syms::new();
+            assert_sound(
+                &e,
+                &mut tm,
+                &mut sy,
+                &all,
+                &format!("bounded reciprocal n={n} d1={d1} M={m} s={s}"),
+            );
+        }
+    }
+    assert!(fired > 50, "the factored reciprocal rule fired only {fired} times");
+}
+
+/// Shifted terms, rotations written with shifts, the SHA-2 choice and majority functions in
+/// their written and compiled forms, `or` with a constant, and if-then-else chains on one
+/// term (`extract`, `rotation`, `xor_of_ands`, `masked_by_complements`, `or`, `ite`).
+fn bitwise_shape(r: &mut Rng, n: u8) -> E {
+    let (a, b, c) = (Sym(n, 0), Sym(n, 1), Sym(n, 2));
+    let pick = |r: &mut Rng| -> E {
+        match r.below(6) {
+            0 => Sym(n, 0),
+            1 => Sym(n, 1),
+            2 => Sym(n, 2),
+            3 => add(Sym(n, 0), Sym(n, 1)),
+            4 => Sum(n, vec![(Sym(n, 2), 1), (Sym(n, 1), mk(n))], r.below(3)),
+            _ => Un(U::Not, bx(Sym(n, r.below(3) as u8))),
+        }
+    };
+    let and = |x: E, y: E| bin(B::And, x, y);
+    let xor = |x: E, y: E| bin(B::Xor, x, y);
+    match r.below(10) {
+        0 => {
+            let j = r.below(n as u64) as u32;
+            let lo = r.below(n as u64) as u8;
+            let len = 1 + r.below((n - lo) as u64) as u8;
+            Extract(bx(Scale(bx(pick(r)), 1 << j)), lo, len)
+        }
+        1 => {
+            let x = pick(r);
+            let k = 1 + r.below(n as u64 - 1) as u32;
+            let k2 = if r.below(5) == 0 {
+                n as u32 - k + 1
+            } else {
+                n as u32 - k
+            };
+            let y = if r.below(6) == 0 { pick(r) } else { x.clone() };
+            let op = r.pick(&[B::Or, B::Xor, B::Add]);
+            let (p, q) = (ShC(1, bx(x), k), ShC(0, bx(y), k2));
+            if r.below(2) == 0 { bin(op, p, q) } else { bin(op, q, p) }
+        }
+        2 => {
+            // maj(x, y, z) as written and as compiled, operands possibly repeated.
+            let (x, y, z) = (pick(r), pick(r), pick(r));
+            match r.below(4) {
+                0 => xor(xor(and(x.clone(), y.clone()), and(x, z.clone())), and(y, z)),
+                1 => xor(and(x.clone(), y.clone()), and(z, xor(x, y))),
+                2 => xor(and(xor(y.clone(), z.clone()), x), and(y, z)),
+                _ => xor(and(x.clone(), y.clone()), and(xor(x, z.clone()), z)),
+            }
+        }
+        3 => {
+            // ch(x, y, z), the complement as `not` or as a sum, combined by ^, | or +.
+            let x = pick(r);
+            let nx = match r.below(3) {
+                0 => Un(U::Not, bx(x.clone())),
+                1 => sub(Const(n, mk(n)), x.clone()),
+                _ => sub(Const(n, 0), x.clone()), // not a complement
+            };
+            let op = r.pick(&[B::Xor, B::Or, B::Add]);
+            bin(op, and(x, pick(r)), and(pick(r), nx))
+        }
+        4 => xor(and(pick(r), c.clone()), and(pick(r), c.clone())),
+        5 | 6 => {
+            // A chain of tests of one term against constants, some repeated.
+            let l = if r.below(2) == 0 {
+                sub(a.clone(), b.clone())
+            } else {
+                a.clone()
+            };
+            let mut e = pick(r);
+            for _ in 0..1 + r.below(4) {
+                let k = r.below(4);
+                let cond = if r.below(4) == 0 {
+                    bin(B::Ult, l.clone(), Const(n, k))
+                } else {
+                    bin(B::Eq, l.clone(), Const(n, k))
+                };
+                e = if r.below(3) == 0 {
+                    Ite(bx(cond), bx(e), bx(pick(r)))
+                } else {
+                    Ite(bx(cond), bx(pick(r)), bx(e))
+                };
+            }
+            e
+        }
+        7 => {
+            // Nested tests of the same term.
+            let cond = bin(B::Eq, sub(a.clone(), c.clone()), Const(n, r.below(3)));
+            let other = bin(B::Eq, sub(a.clone(), c.clone()), Const(n, r.below(3)));
+            let inner = Ite(bx(other), bx(pick(r)), bx(pick(r)));
+            if r.below(2) == 0 {
+                Ite(bx(cond), bx(inner), bx(pick(r)))
+            } else {
+                Ite(bx(cond), bx(pick(r)), bx(inner))
+            }
+        }
+        8 => bin(
+            B::Or,
+            bin(B::URem, a, Const(n, 2 + r.below(5))),
+            Const(n, r.next() & mk(n)),
+        ),
+        _ => bin(
+            B::Or,
+            bin(B::And, b, Const(n, r.next() & mk(n))),
+            Const(n, r.next() & mk(n)),
+        ),
+    }
+}
+
+#[test]
+fn bitwise_normal_forms() {
+    let mut r = Rng::new(seed(43));
+    for n in [3u8, 4] {
+        let all = all_triples(n);
+        for _ in 0..iters(600) {
+            let e = bitwise_shape(&mut r, n);
+            let mut tm = Terms::new();
+            let mut sy = Syms::new();
+            assert_sound(&e, &mut tm, &mut sy, &all, &format!("bitwise n={n}"));
+        }
+    }
+    for i in 0..iters(3000) {
+        let n = r.pick(&[8u8, 16, 32, 32]);
+        let e = bitwise_shape(&mut r, n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 24), &format!("bitwise n={n}"));
+    }
+    // The rules fire: majority as written and as compiled meet, choice with ^ and with + meet,
+    // a rotation written with shifts meets the rotate instruction's form.
+    let mut tm = Terms::new();
+    let mut sy = Syms::new();
+    let (x, y, z) = (Sym(32, 0), Sym(32, 1), add(Sym(32, 2), Sym(32, 0)));
+    let and = |p: E, q: E| bin(B::And, p, q);
+    let xor = |p: E, q: E| bin(B::Xor, p, q);
+    let maj1 = xor(
+        xor(and(x.clone(), y.clone()), and(x.clone(), z.clone())),
+        and(y.clone(), z.clone()),
+    );
+    let maj2 = xor(and(x.clone(), y.clone()), and(z.clone(), xor(x.clone(), y.clone())));
+    assert_eq!(
+        build(&maj1, &mut tm, &mut sy),
+        build(&maj2, &mut tm, &mut sy),
+        "majority"
+    );
+    let nz = sub(Const(32, mk(32)), z.clone());
+    let ch1 = xor(and(z.clone(), x.clone()), and(Un(U::Not, bx(z.clone())), y.clone()));
+    let ch2 = add(and(z.clone(), x.clone()), and(nz, y.clone()));
+    assert_eq!(build(&ch1, &mut tm, &mut sy), build(&ch2, &mut tm, &mut sy), "choice");
+    let rot1 = bin(B::Or, ShC(1, bx(z.clone()), 7), ShC(0, bx(z.clone()), 25));
+    let rot2 = Concat(bx(Extract(bx(z.clone()), 0, 7)), bx(Extract(bx(z), 7, 25)));
+    assert_eq!(
+        build(&rot1, &mut tm, &mut sy),
+        build(&rot2, &mut tm, &mut sy),
+        "rotation"
+    );
+}
+
+/// Quotients divided again, tested against zero and compared with constants (`as_quotient`,
+/// `eq_const`, `ult`).
+fn quotient_shape(r: &mut Rng, n: u8) -> E {
+    let x = if r.below(4) == 0 {
+        AddConst(bx(Sym(n, 0)), r.below(9))
+    } else {
+        Sym(n, 0)
+    };
+    let d = |r: &mut Rng| match r.below(4) {
+        0 => 1 + r.below(4),
+        1 => r.pick(DIVS) & mk(n),
+        2 => 1u64 << r.below(n as u64),
+        _ => edge(r, n),
+    };
+    let q1 = match r.below(3) {
+        0 => bin(B::UDiv, x.clone(), Const(n, d(r))),
+        1 => ShC(1, bx(bin(B::UDiv, x.clone(), Const(n, d(r)))), r.below(n as u64) as u32),
+        _ => bin(B::UDiv, ShC(1, bx(x.clone()), r.below(n as u64) as u32), Const(n, d(r))),
+    };
+    let q = if r.below(3) != 0 {
+        bin(B::UDiv, q1, Const(n, d(r)))
+    } else {
+        q1
+    };
+    let c = match r.below(4) {
+        0 => 0,
+        1 => 1 + r.below(12),
+        2 => mk(n) - r.below(3),
+        _ => edge(r, n),
+    };
+    match r.below(6) {
+        0 => bin(B::Eq, q, Const(n, 0)),
+        1 => bin(B::Ne, Const(n, 0), q),
+        2 => bin(B::Ult, q, Const(n, c)),
+        3 => bin(B::Ult, Const(n, c), q),
+        4 => bin(B::Ule, q, Const(n, c)),
+        _ => q,
+    }
+}
+
+#[test]
+fn nested_quotients_and_their_tests() {
+    let mut r = Rng::new(seed(44));
+    let mut fired = 0u32;
+    for n in [4u8, 6, 8] {
+        let all: Vec<REnv> = pinned(0..=mk(n));
+        for _ in 0..iters(800) {
+            let e = quotient_shape(&mut r, n);
+            let mut tm = Terms::new();
+            let mut sy = Syms::new();
+            assert_sound(&e, &mut tm, &mut sy, &all, &format!("quotients n={n}"));
+            let t = build(&e, &mut tm, &mut sy);
+            // Tests and double divisions keep at most one division.
+            let mut count = 0;
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![t];
+            while let Some(u) = stack.pop() {
+                if seen.insert(u) {
+                    count += matches!(tm.node(u), Node::UDiv(..)) as u32;
+                    stack.extend(Prover::children_of(tm.node(u)));
+                }
+            }
+            fired += (count <= 1) as u32;
+        }
+    }
+    for i in 0..iters(2000) {
+        let n = r.pick(&[16u8, 32, 32, 64]);
+        let e = quotient_shape(&mut r, n);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        let mut inputs = pinned(div_inputs(&mut r, 10, n));
+        inputs.extend(envs(i, 8));
+        assert_sound(&e, &mut tm, &mut sy, &inputs, &format!("quotients n={n}"));
+    }
+    assert!(
+        fired > iters(2400) as u32 / 2,
+        "the quotient rules fired only {fired} times"
+    );
+}
+
+/// The theorem behind the chunked double-word remainder, on every value of 14 bits: with
+/// 2^b == 1 (mod d), x is congruent modulo d to the sum of its b-bit chunks.  (The rule
+/// itself, for chunks of 17 to 31 bits, is fuzzed by `double_word_division`.)
+#[test]
+fn chunked_remainder_theorem() {
+    for d in (3u64..200).step_by(2) {
+        for b in 2u32..=10 {
+            if (1u64 << b) % d != 1 {
+                continue;
+            }
+            for x in 0u64..1 << 14 {
+                let (mut s, mut v) = (0u64, x);
+                while v != 0 {
+                    s += v & ((1 << b) - 1);
+                    v >>= b;
+                }
+                assert_eq!(s % d, x % d, "d={d} b={b} x={x}");
+            }
+        }
+    }
+}
+
+/// The memory model's reads through a write log whose addresses are related only through the
+/// path (`Ctx::mem_read`): aligned accesses of one size, each either the same or disjoint, and
+/// single bytes picked from a wider store by testing the offset.  Every read is checked on
+/// concrete inputs that satisfy the path against a byte array written in the same order.
+#[test]
+fn memory_reads_through_unrelated_stores() {
+    use cverif::sym::{Ctx, Limits, Mem};
+    let mut r = Rng::new(seed(45));
+    let mut aligned_reads = 0u32;
+    for i in 0..iters(400) {
+        let mut ctx = Ctx::new(Limits::default());
+        let (p, q) = (ctx.tm.sym("p", 32), ctx.tm.sym("q", 32));
+        let aligned = r.below(3) != 0;
+        if aligned {
+            for b in [p, q] {
+                let low = ctx.tm.extract(b, 0, 2);
+                let z = ctx.tm.konst(2, 0);
+                let c = ctx.tm.eq(low, z);
+                ctx.pc.push(c);
+            }
+        }
+        let mut mem = Mem::default();
+        // (base is q, offset, size, value symbol)
+        let mut writes: Vec<(bool, u64, u8, T)> = Vec::new();
+        for k in 0..2 + r.below(6) {
+            let size = r.pick(&[1u8, 2, 4, 4]);
+            let off = if aligned && size == 4 {
+                4 * r.below(4)
+            } else {
+                r.below(14)
+            };
+            let on_q = r.below(2) == 0;
+            let base = if on_q { q } else { p };
+            let addr = ctx.tm.add_const(base, off);
+            let v = ctx.tm.sym(&format!("v{k}"), size * 8);
+            ctx.mem_write(&mut mem, addr, size, v);
+            writes.push((on_q, off, size, v));
+        }
+        let mut reads = Vec::new();
+        for _ in 0..4 {
+            let size = r.pick(&[1u8, 2, 4, 4]);
+            let off = if aligned && size == 4 {
+                4 * r.below(4)
+            } else {
+                r.below(14)
+            };
+            let on_q = r.below(2) == 0;
+            let base = if on_q { q } else { p };
+            let addr = ctx.tm.add_const(base, off);
+            let t = ctx.mem_read(&mem, addr, size, &mut |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(0, a, s));
+            aligned_reads += (aligned && size == 4 && matches!(ctx.tm.node(t), Node::Ite(..))) as u32;
+            reads.push((on_q, off, size, t));
+        }
+        // Concrete inputs on the path: q close to p (so that stores overlap) or far from it.
+        for j in 0..24u64 {
+            let mut env = Env::default();
+            let mut rr = Rng::new(mix(i * 64 + j));
+            let pv = (rr.next() as u32 as u64) & if aligned { !3 } else { !0 };
+            let delta = match rr.below(3) {
+                0 => 0x1000,
+                _ => rr.below(17).wrapping_sub(8),
+            };
+            let qv = pv.wrapping_add(delta & if aligned { !3 } else { !0 }) & 0xffff_ffff;
+            let ids: Vec<(T, u64)> = vec![(p, pv), (q, qv)];
+            let mut bytes: HashMap<u64, u8> = HashMap::new();
+            for a in 0..40u64 {
+                for base in [pv, qv] {
+                    let addr = base.wrapping_add(a) & 0xffff_ffff;
+                    let b = mix(i ^ j << 20 ^ addr) as u8;
+                    bytes.insert(addr, b);
+                    env.mem.insert((0, addr), b);
+                }
+            }
+            for (t, v) in ids {
+                if let Node::Sym(id) = *ctx.tm.node(t) {
+                    env.syms.insert(id, v);
+                }
+            }
+            for &(on_q, off, size, v) in &writes {
+                let val = rr.next() & mk(size * 8);
+                if let Node::Sym(id) = *ctx.tm.node(v) {
+                    env.syms.insert(id, val);
+                }
+                let base = if on_q { qv } else { pv };
+                for k in 0..size as u64 {
+                    bytes.insert(base.wrapping_add(off + k) & 0xffff_ffff, (val >> (8 * k)) as u8);
+                }
+            }
+            for &(on_q, off, size, t) in &reads {
+                let base = if on_q { qv } else { pv };
+                let mut want = 0u64;
+                for k in (0..size as u64).rev() {
+                    want = want << 8 | bytes[&(base.wrapping_add(off + k) & 0xffff_ffff)] as u64;
+                }
+                let got = ctx.tm.eval(t, &env, &mut HashMap::new());
+                assert_eq!(
+                    got,
+                    want,
+                    "read of {size} at {}+{off} (aligned: {aligned}, p={pv:#x} q={qv:#x}): {}",
+                    if on_q { "q" } else { "p" },
+                    ctx.tm.show(t)
+                );
+            }
+        }
+    }
+    assert!(
+        aligned_reads > 50,
+        "aligned reads were resolved word by word only {aligned_reads} times"
+    );
 }

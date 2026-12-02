@@ -5,8 +5,11 @@
 //!
 //! Every function must be proved.  The exceptions are listed per module: `loops` may be
 //! proved up to the exploration bound only (their trip count depends on the input), and
-//! `gaps` are functions whose proof currently exceeds the work budget (wide multiplies,
-//! division by constants, long unrolled digit loops).  A gap may be bounded or inconclusive;
+//! `gaps` are functions whose proof currently exceeds the work budget: `isqrt32` where the
+//! compiler unrolls its sixteen data-dependent iterations (fully, or eight at a time with
+//! conditional moves, or rotated at -O1 by clang for Cortex-M0+), and `pid_update`, whose
+//! clamps at their exact boundaries leave the solver to show two different multiplier
+//! circuits equal.  A gap may be bounded or inconclusive;
 //! nothing may ever be a mismatch or unsupported.  Shrink the `gaps` lists as the prover improves.
 //!
 //! The tests skip themselves when a compiler is not installed.
@@ -54,17 +57,17 @@ const MODULES: &[Module] = &[
             "my_strcmp",
             "my_strnlen",
         ],
-        gaps: &["copy16", "fmt_i32", "fmt_u32"],
+        gaps: &[],
     },
     Module {
         file: "rw_fixed.c",
         loops: &[],
-        gaps: &["isqrt32", "pid_update", "q16_lerp", "sin_q15"],
+        gaps: &["isqrt32", "pid_update"],
     },
     Module {
         file: "rw_cipher.c",
         loops: &[],
-        gaps: &["sha256_rounds4"],
+        gaps: &[],
     },
     Module {
         file: "rw_proto.c",
@@ -79,7 +82,7 @@ const MODULES: &[Module] = &[
     Module {
         file: "rw_time.c",
         loops: &[],
-        gaps: &["ms_to_ticks", "split_time_of_day"],
+        gaps: &[],
     },
     Module {
         file: "rw_gnu.c",

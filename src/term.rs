@@ -612,7 +612,7 @@ impl Terms {
             // by c is multiplying by the inverse of c modulo 2^w.  Used where the remainder has
             // a cheap form of its own (see `urem`), which is how compilers divide double words;
             // the dividend is written in the same 32-bit words.
-            if w > 32 && c >= 3 && c & 1 == 1 && mask(32).is_multiple_of(c) && self.ubound(a, 0) > mask(32) {
+            if w > 32 && Self::folds(w, c) && self.ubound(a, 0) > mask(32) {
                 let r = self.urem(a, b);
                 let inv = Self::inverse(c, w);
                 let (lo, hi) = (self.extract(a, 0, 32), self.extract(a, 32, w - 32));
@@ -650,7 +650,7 @@ impl Terms {
             if tz > 0 {
                 let hi = self.extract(a, tz as u8, w - tz as u8);
                 let odd = c >> tz;
-                if w > 32 && odd >= 3 && mask(32).is_multiple_of(odd) && self.ubound(hi, 0) > mask(32) {
+                if w > 32 && Self::folds(w, odd) && self.ubound(hi, 0) > mask(32) {
                     // Stay at this width for the double-word form above.
                     let hi = self.zext(hi, w);
                     let k = self.konst(w, odd);
@@ -1098,8 +1098,31 @@ impl Terms {
         let w = self.width(a);
         if w > 32
             && let Some(d) = self.as_const(b)
-            && d >= 3
-            && mask(32).is_multiple_of(d)
+            && let Some(bits) = Self::fold_bits(d)
+            && bits < 32
+            && self.ubound(a, 0) > mask(32)
+            && Self::chunk_sum_fits(w, bits)
+        {
+            // The same with 2^bits == 1 (mod d) for some bits < 32 (7, 9, 11, 13, 25, ...):
+            // x is the sum of its bits-wide chunks times powers of 2^bits, each 1 modulo d, so
+            //     x == x[0..b] + x[b..2b] + x[2b..]  (mod d),
+            // a sum that fits in 32 bits (b >= 17 and w <= 64).
+            let mut chunks = Vec::new();
+            let mut at = 0u8;
+            while at < w {
+                let n = bits.min(w - at);
+                let c = self.extract(a, at, n);
+                chunks.push((self.zext(c, 32), 1));
+                at += n;
+            }
+            let s = self.mk_sum(32, chunks, 0);
+            let dk = self.konst(32, d);
+            let r = self.urem(s, dk);
+            return self.zext(r, w);
+        }
+        if w > 32
+            && let Some(d) = self.as_const(b)
+            && Self::fold_bits(d) == Some(32)
             && self.ubound(a, 0) > mask(32)
         {
             let n = 32u8;
@@ -1140,6 +1163,37 @@ impl Terms {
             return;
         }
         self.rem_facts.insert(r, (x, d, signed));
+    }
+
+    /// For an odd divisor d >= 3, the largest b in 17..=32 with 2^b == 1 (mod d): a
+    /// double word is congruent modulo d to the sum of its b-bit chunks, which fits in a word
+    /// (the form GCC divides double words by).  None if there is no such b.
+    fn fold_bits(d: u64) -> Option<u8> {
+        if d < 3 || d & 1 == 0 || d > mask(32) {
+            return None;
+        }
+        (17..=32u8).rev().find(|&b| (1u128 << b) % d as u128 == 1)
+    }
+
+    /// `urem` has a word-sized form for a `w`-bit value modulo `d` (and `udiv` the exact
+    /// division built on it).
+    fn folds(w: u8, d: u64) -> bool {
+        match Self::fold_bits(d) {
+            Some(32) => true,
+            Some(bits) => Self::chunk_sum_fits(w, bits),
+            None => false,
+        }
+    }
+
+    /// The sum of the `bits`-wide chunks of a `w`-bit value is below 2^32.
+    fn chunk_sum_fits(w: u8, bits: u8) -> bool {
+        let (mut at, mut max) = (0u32, 0u128);
+        while at < w as u32 {
+            let n = (bits as u32).min(w as u32 - at);
+            max += (1u128 << n) - 1;
+            at += n;
+        }
+        max <= mask(32) as u128
     }
 
     /// Multiplicative inverse of an odd number modulo 2^w.
@@ -1915,9 +1969,28 @@ impl Terms {
                     out.push((self.zext(u, w), cu << wl));
                 }
             }
-            return Some(self.mk_sum(w, out, sk.wrapping_add(hk << wl)));
+            let r = self.mk_sum(w, out, sk.wrapping_add(hk << wl));
+            // Only when that settles the carries: a sum still holding the carry of another
+            // half-word addition (a chain of them) is left as the concatenation, which the
+            // prover compares adder for adder.
+            let (rts, _) = self.linear(r);
+            if rts.iter().any(|&(u, _)| self.is_carry_bit(u)) {
+                return None;
+            }
+            return Some(r);
         }
         None
+    }
+
+    /// `t` is (an extension of) the top bit of a sum: the carry out of an addition.
+    fn is_carry_bit(&self, t: T) -> bool {
+        let b = match *self.node(t) {
+            Node::ZExt(b) => b,
+            _ => t,
+        };
+        matches!(*self.node(b), Node::Extract(s, lo) if self.width(b) == 1
+            && lo as u32 + 1 == self.width(s) as u32
+            && matches!(self.node(s), Node::Sum(..)))
     }
 
     /// Little-endian load of `size` bytes from memory snapshot `mem`.

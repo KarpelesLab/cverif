@@ -975,8 +975,25 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   side is concerned, until the next external call even if its scope has ended.
 - `malloc` and friends are ordinary external functions: the freshness of the
   memory they return is not known.
-- Some compiler arithmetic is beyond the prover, for example 64-bit division
-  by a constant expanded inline.
+- Some compiler arithmetic is beyond the prover. 64-bit division and
+  remainder by a constant are proved when they go through
+  `__aeabi_uldivmod` / `__aeabi_ldivmod` (any divisor), and when expanded
+  inline for an unsigned dividend and an odd divisor d with 2^b = 1 (mod d)
+  for some b from 17 to 32 (3, 5, 7, 9, 11, 13, 15, 17, 25, ...: the sum of the
+  b-bit chunks, then multiplication by the inverse), including clang's
+  `(x >> k) / d` for even divisors. GCC's inline forms for an even divisor
+  (`(x / d) >> k`, e.g. `x / 10`, `x / 100`, `x % 10` at `-O1` and above on
+  Cortex-M3/M4) and for signed 64-bit operands are not, nor are 64-bit
+  multiplications by a constant done as shifts and subtractions across the two
+  words: these are reported `BOUNDED` or `INCONCLUSIVE`.
+- Fully unrolled loops with a data-dependent branch in every iteration (an
+  integer square root unrolled sixteen times has 2^16 paths), and loops
+  unrolled several times per machine iteration with the branches turned into
+  conditional moves, are explored to a bound.
+- Products whose operands the path pins to a value only through a pair of
+  comparisons (a clamp at its exact boundary, where source and binary choose
+  different but equal values) can exceed the work budget: proving two
+  different multiplier circuits equal is hard for the SAT solver.
 - Targets other than Thumb (Cortex-M0, M3, M4, M4F, M7, M33 and M35P are
   tested).
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,

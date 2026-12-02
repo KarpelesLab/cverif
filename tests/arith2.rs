@@ -190,6 +190,43 @@ impl Toolchain {
         }
     }
 
+    /// Everything in `div64.c` (64-bit division and remainder by constants) is proved at every
+    /// level, bar the forms GCC expands inline for even divisors and signed operands on cores
+    /// with a long multiply, and its 64-bit multiplication by shifts.
+    fn expect_div64(&self) {
+        if !self.available() {
+            return;
+        }
+        const GCC_INLINE: &[&str] = &[
+            "ud64_10",
+            "ud64_100",
+            "um64_10_32",
+            "last_digit",
+            "sd64_3",
+            "sd64_10",
+            "sm64_10",
+            "ticks_to_us",
+        ];
+        let long_multiply = self.cc == GCC && !self.flags.iter().any(|f| f.contains("cortex-m0"));
+        let src = corpus("div64.c");
+        for level in ALL_LEVELS {
+            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            let ctx = format!("div64.c {} {level}", self.name);
+            assert!(r.funcs.len() >= 20, "{ctx}: only {} functions", r.funcs.len());
+            assert!(!r.has_mismatch(), "{ctx}:\n{}", describe(&r));
+            for f in &r.funcs {
+                let ok = match &f.status {
+                    Status::Proved => true,
+                    Status::Inconclusive(_) | Status::Bounded(_) => {
+                        long_multiply && GCC_INLINE.contains(&f.name.as_str())
+                    }
+                    _ => false,
+                };
+                assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
+            }
+        }
+    }
+
     /// Each mutant is found, in the function it changes and nowhere else.
     fn expect_rejected(&self) {
         if !self.available() {
@@ -261,4 +298,24 @@ matrix! {
     clang_m0plus_proved, clang_m0plus_mutants => CLANG_M0PLUS;
     clang_m3_proved, clang_m3_mutants => CLANG_M3;
     clang_m35p_proved, clang_m35p_mutants => CLANG_M35P;
+}
+
+#[test]
+fn div64_gcc_m3() {
+    GCC_M3.expect_div64();
+}
+
+#[test]
+fn div64_gcc_m0() {
+    GCC_M0.expect_div64();
+}
+
+#[test]
+fn div64_clang_m0plus() {
+    CLANG_M0PLUS.expect_div64();
+}
+
+#[test]
+fn div64_clang_m3() {
+    CLANG_M3.expect_div64();
 }
