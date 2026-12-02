@@ -357,7 +357,12 @@ impl Program {
     pub fn returns_param(&self, fid: u32) -> Option<usize> {
         let f = &self.funcs[fid as usize];
         let body = f.body.as_ref()?;
-        if f.opaque || f.unsupported.is_some() || f.variadic_def || !self.is_scalar(f.ty.ret) || self.bits(f.ty.ret) != 32 {
+        if f.opaque
+            || f.unsupported.is_some()
+            || f.variadic_def
+            || !self.is_scalar(f.ty.ret)
+            || self.bits(f.ty.ret) != 32
+        {
             return None;
         }
         fn strip(p: &Program, e: &Expr) -> Option<u32> {

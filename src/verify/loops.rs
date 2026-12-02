@@ -216,7 +216,10 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
         .into_iter()
         .map(|(mut cands, inside)| {
             let head = *cands.last().expect("the head");
-            let inner = |b: usize| sets.iter().any(|o| o.len() < inside.len() && o.contains(&b) && o.is_subset(&inside));
+            let inner = |b: usize| {
+                sets.iter()
+                    .any(|o| o.len() < inside.len() && o.contains(&b) && o.is_subset(&inside))
+            };
             let mut more: Vec<usize> = Vec::new();
             for &b in &inside {
                 if cands.contains(&b) || inner(b) {
@@ -224,7 +227,9 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
                 }
                 let latch = succ[b].contains(&head);
                 let joined = preds[b].iter().filter(|q| inside.contains(q)).count() >= 2;
-                let after_br = preds[b].iter().any(|&q| inside.contains(&q) && matches!(body.blocks[q].term, Term::Br(..)));
+                let after_br = preds[b]
+                    .iter()
+                    .any(|&q| inside.contains(&q) && matches!(body.blocks[q].term, Term::Br(..)));
                 if latch || joined || after_br {
                     more.push(b);
                 }
@@ -987,7 +992,13 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
         }
     }
     (0..cut.exprs.len())
-        .map(|k| if used[k] { value_of(ctx, job, mem, &cut.exprs[k]) } else { None })
+        .map(|k| {
+            if used[k] {
+                value_of(ctx, job, mem, &cut.exprs[k])
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -1449,7 +1460,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                 // With several loops, the likeliest cut of each together comes first: a loop
                 // without a cut point can only be unrolled.
                 let first: Vec<Pair> = per_loop.iter().map(|p| p[0]).collect();
-                if (0..first.len()).all(|i| (0..i).all(|j| first[i].pc != first[j].pc && first[i].block != first[j].block)) {
+                if (0..first.len())
+                    .all(|i| (0..i).all(|j| first[i].pc != first[j].pc && first[i].block != first[j].block))
+                {
                     plans.insert(0, first);
                 }
                 let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
