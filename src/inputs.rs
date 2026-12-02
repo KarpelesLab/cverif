@@ -722,6 +722,7 @@ pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image
     }
     img.segments.sort_by_key(|s| s.addr);
     img.symbols = info.symbols.clone();
+    img.soft_bounds = info.contributions.is_empty();
     img.finish();
     Ok(img)
 }

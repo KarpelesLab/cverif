@@ -142,7 +142,7 @@ pub fn image_init<'a>(
             for (i, &b) in bytes.iter().enumerate() {
                 v |= (b as u64) << (8 * i);
             }
-            if image.segment_at(a as u32).is_some_and(|s| s.exec)
+            if (image.soft_bounds || image.segment_at(a as u32).is_some_and(|s| s.exec))
                 && let Some(dc) = data_covered.as_deref_mut()
             {
                 dc.push((a as u32, size));

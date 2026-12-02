@@ -249,7 +249,6 @@ fn code_appended_to_the_image_with_a_map() {
 /// sized symbol) are taken to be anonymous read-only data and leave the coverage total.  A
 /// link map closes the gap (previous test).
 #[test]
-#[ignore = "known gap: unexplained bytes of a raw image with symbols only are assumed to be data"]
 fn code_appended_to_the_image_with_symbols_only() {
     let Some(b) = build("append-nm") else { return };
     let tables = [b.nm.clone()];
@@ -272,7 +271,6 @@ fn code_appended_to_the_image_with_symbols_only() {
 ///
 /// KNOWN GAP, as above: the bytes are assumed to be data.  With a map they are code.
 #[test]
-#[ignore = "known gap: unexplained bytes of a raw image with symbols only are assumed to be data"]
 fn function_missing_from_the_symbol_table() {
     let Some(b) = build("missing") else { return };
     let base = check(inputs::load(&b.bin, FLASH, &[], std::slice::from_ref(&b.nm), None).unwrap());

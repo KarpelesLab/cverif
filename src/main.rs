@@ -39,6 +39,10 @@ OPTIONS:
     --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
                            link map; may be repeated (a map also names the object files)
     --base <HEX>           Load address of a raw binary (default 0)
+    --data <HEX>-<HEX>     Declare an address range (end exclusive) of a raw image to be data.
+                           Without a link map nothing says what the bytes outside the functions
+                           are: they count as unproved unless a proved path reads them or they
+                           match the source's data.  Declared ranges are listed, not counted
     --load <FILE>@<HEX>    A further memory image (raw at the address, HEX or S-record); may be repeated
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
@@ -115,6 +119,7 @@ struct Args {
     dump_all: bool,
     dump_binary: Vec<String>,
     full: bool,
+    data: Vec<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -168,6 +173,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         dump_all: false,
         dump_binary: Vec::new(),
         full: false,
+        data: Vec::new(),
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -255,6 +261,16 @@ fn parse_args() -> Result<Option<Args>, String> {
                     mmio_given = true;
                 }
                 a.opts.mmio.push(range);
+            }
+            "--data" => {
+                let v = it.next().ok_or("--data needs a range")?;
+                let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+                let range = v
+                    .split_once('-')
+                    .and_then(|(lo, hi)| Some((hex(lo)?, hex(hi)?)))
+                    .filter(|(lo, hi)| lo < hi)
+                    .ok_or("--data needs a range of hex addresses: START-END")?;
+                a.data.push(range);
             }
             "--base" => {
                 let v = it.next().ok_or("--base needs an address")?;
@@ -387,8 +403,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     for p in &a.symbols {
         symtabs.push(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
-    let image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
+    let mut image = cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
         .map_err(|e| format!("{}: {e}", a.binary.display()))?;
+    for &(lo, hi) in &a.data {
+        image.set_aside.push((lo, hi, "declared by the user (--data)".into()));
+    }
     let style = if a.full {
         cverif::explain::Style::full()
     } else {
@@ -529,6 +548,19 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.bin.0,
         r.bin.1
     );
+    if r.unexplained > 0 {
+        println!(
+            "  {} bytes outside the known code are unaccounted for (no proved path reads them, no source \
+             object has their value): counted as unproved (-v lists them; see --data and --discover)",
+            r.unexplained
+        );
+    }
+    for (lo, hi, why) in &r.set_aside {
+        println!(
+            "  not counted: {lo:#x}-{hi:#x} ({} bytes) taken to be data: {why}",
+            hi - lo
+        );
+    }
     let objects = cverif::report::object_coverage(r, image);
     if objects.len() > 1 {
         // Directories of object files and archives say nothing here.
@@ -644,7 +676,12 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
         };
         println!();
         println!(
-            "  unproved machine code {:#x}-{:#x}{at} ({} bytes):",
+            "  {} {:#x}-{:#x}{at} ({} bytes):",
+            if image.segment_at(b.start).is_none_or(|s| s.exec) {
+                "unproved machine code"
+            } else {
+                "unaccounted bytes (code or data, shown as code)"
+            },
             b.start,
             b.end,
             b.end - b.start

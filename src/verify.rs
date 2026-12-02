@@ -134,7 +134,12 @@ pub struct Report {
     /// Every source coverage point (a statement or a branch condition), in source order.
     pub src_points: Vec<SrcPoint>,
     /// The executable segments as maximal address ranges of one state, in address order.
+    /// Where the image does not say what is code (`Image::soft_bounds`), every loaded byte.
     pub bin_ranges: Vec<BinRange>,
+    /// Ranges left out of the binary total because someone says they are data: (start, end, why).
+    pub set_aside: Vec<(u32, u32, String)>,
+    /// Bytes outside the known code that nothing accounts for (counted as unproved).
+    pub unexplained: usize,
 }
 
 /// One source coverage point and whether a proved path goes through it.
@@ -154,6 +159,9 @@ pub enum ByteState {
     Unproved,
     /// Alignment padding between functions; not counted in the coverage.
     Padding,
+    /// Taken to be data on somebody's word (declared by the user, or classified by discovery
+    /// with evidence): listed with the reason in `Report::set_aside`, not counted.
+    SetAside,
 }
 
 impl ByteState {
@@ -162,6 +170,7 @@ impl ByteState {
             ByteState::Proved => "proved",
             ByteState::Unproved => "unproved",
             ByteState::Padding => "padding",
+            ByteState::SetAside => "set-aside",
         }
     }
 }
@@ -2012,9 +2021,30 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     }
 
     // Binary coverage: code bytes are everything in executable segments except alignment padding.
+    // Where the boundaries between code and data are not authoritative, the other loaded bytes
+    // count as well unless something accounts for them: a proved path reads them, they equal
+    // the source's initial value of an object or a string literal, or they were set aside.
     let mut total = 0usize;
     let mut proved = 0usize;
-    for seg in image.segments.iter().filter(|s| s.exec) {
+    if image.soft_bounds {
+        for (i, g) in prog.globals.iter().enumerate() {
+            if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
+                && image.read(addr, expect.len() as u32) == Some(&expect[..])
+            {
+                bytes.extend(addr..addr + expect.len() as u32);
+            }
+        }
+        for (addr, expect) in &env.rom {
+            if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
+                bytes.extend(*addr..*addr + expect.len() as u32);
+            }
+        }
+    }
+    let aside = |a: u32| image.set_aside.iter().find(|r| a >= r.0 && a < r.1);
+    for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
+        if !seg.exec && seg.writable && seg.load_addr.is_none() {
+            continue; // zero-initialised memory: not in the files
+        }
         let in_func = |a: u32| {
             image
                 .symbols
@@ -2031,14 +2061,25 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
                 seg.data[o] as u16
             };
             let covered = (0..n as u32).filter(|i| bytes.contains(&(a + i))).count();
-            let padding = covered == 0 && !in_func(a) && matches!(hw, 0 | 0xbf00 | 0x46c0);
-            if !padding {
+            let fill = if seg.exec {
+                matches!(hw, 0 | 0xbf00 | 0x46c0)
+            } else {
+                matches!(hw, 0 | 0xffff) || (n == 1 && matches!(hw, 0 | 0xff))
+            };
+            let padding = covered == 0 && !in_func(a) && fill;
+            let set_aside = !padding && (0..n as u32).all(|i| !bytes.contains(&(a + i)) && aside(a + i).is_some());
+            if !padding && !set_aside {
                 total += n;
                 proved += covered;
+                if !seg.exec {
+                    report.unexplained += n - covered;
+                }
             }
             for i in 0..n as u32 {
                 let state = if padding {
                     ByteState::Padding
+                } else if set_aside {
+                    ByteState::SetAside
                 } else if bytes.contains(&(a + i)) {
                     ByteState::Proved
                 } else {
@@ -2057,6 +2098,12 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
         }
     }
     report.bin = (proved, total);
+    for r in &report.bin_ranges {
+        if r.state == ByteState::SetAside {
+            let why = aside(r.start).map(|x| x.2.clone()).unwrap_or_default();
+            report.set_aside.push((r.start, r.end, why));
+        }
+    }
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size > 0) {
         if image.segment_at(s.addr).is_some() && !(s.addr..s.addr + s.size).any(|a| bytes.contains(&a)) {
             let verified = report.funcs.iter().any(|f| f.name == s.name);
