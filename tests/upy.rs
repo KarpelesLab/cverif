@@ -112,14 +112,19 @@ impl Toolchain {
 
     /// The file built with `-D<define>`, as a binary that differs from its source.
     fn compile_with(&self, file: &str, level: &str, define: &str) -> PathBuf {
+        self.compile_flag(file, level, &format!("-D{define}"))
+    }
+
+    /// The file built with one more compiler option.
+    fn compile_flag(&self, file: &str, level: &str, flag: &str) -> PathBuf {
         let src = corpus(file);
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let obj = tmp(&format!("{stem}-{}{level}-{define}.o", self.name));
+        let obj = tmp(&format!("{stem}-{}{level}-{}.o", self.name, flag.trim_start_matches("-D")));
         build(
             Command::new(self.cc)
                 .args(self.flags)
                 .args(["-std=gnu99", "-g", "-c", level])
-                .arg(format!("-D{define}"))
+                .arg(flag)
                 .arg(&src),
             &obj,
         )
@@ -289,6 +294,95 @@ fn guessed_targets_and_null_paths() {
                 "{ctx}\n{}",
                 describe(&r)
             );
+        }
+    }
+}
+
+/// Accesses through lvalues of different types that the compiler reorders, and side
+/// effects the language leaves unordered.  The default holds the source to strict aliasing
+/// the way GCC and clang implement it, and says which proofs needed that; the reorderings
+/// that no rule excuses are differences in every mode.
+#[test]
+fn strict_aliasing_as_compilers_implement_it() {
+    use cverif::c::exec::Aliasing;
+    const FUNCS: [&str; 12] = [
+        "trace_get",
+        "bind",
+        "transfer",
+        "append",
+        "push",
+        "two_words",
+        "swap_in",
+        "word_and_byte",
+        "byte_then_word",
+        "through_union",
+        "signed_unsigned",
+        "indexed_by_call",
+    ];
+    const MUTANTS: [(u32, &str); 7] = [
+        (1, "two_words"),
+        (2, "swap_in"),
+        (3, "word_and_byte"),
+        (4, "byte_then_word"),
+        (5, "through_union"),
+        (6, "signed_unsigned"),
+        (7, "indexed_by_call"),
+    ];
+    let mode = |aliasing| Options { aliasing, ..budget() };
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("aliasing.c {} {level}", tc.name);
+            let obj = tc.compile("aliasing.c", level);
+            let r = check(&obj, &["aliasing.c"], budget());
+            for name in FUNCS {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // Only reordered accesses of different types rest on the compilers' model.
+            for f in &r.funcs {
+                let relies = f.assumes.iter().any(|a| a == "strict-aliasing");
+                assert!(
+                    !relies || ["trace_get", "bind", "transfer"].contains(&f.name.as_str()),
+                    "{ctx}: {} needs strict aliasing\n{}",
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // Without it nothing is proved that should not be, and the unordered side
+            // effects are still no difference: that is the standard's own rule.
+            for aliasing in [Aliasing::Standard, Aliasing::Off] {
+                let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                for name in &FUNCS[3..] {
+                    assert_eq!(*status(&r, name), Status::Proved, "{ctx} {aliasing:?}: {name}\n{}", describe(&r));
+                }
+                assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx} {aliasing:?}");
+            }
+            for (n, name) in MUTANTS {
+                let obj = tc.compile_with("aliasing.c", level, &format!("MUTANT={n}"));
+                for aliasing in [Aliasing::Compiler, Aliasing::Standard, Aliasing::Off] {
+                    let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx} {aliasing:?}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
+                    for f in r.funcs.iter().filter(|f| f.name != name) {
+                        assert!(
+                            !matches!(f.status, Status::Mismatch(_)) || aliasing != Aliasing::Compiler,
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Built without strict aliasing, the binary matches the source as written.
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        let obj = tc.compile_flag("aliasing.c", "-Os", "-fno-strict-aliasing");
+        let r = check(&obj, &["aliasing.c"], mode(Aliasing::Off));
+        for name in FUNCS {
+            assert_eq!(*status(&r, name), Status::Proved, "{} -fno-strict-aliasing: {name}\n{}", tc.name, describe(&r));
         }
     }
 }

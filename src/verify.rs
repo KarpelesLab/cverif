@@ -42,10 +42,9 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
-    /// Assume that memory is only ever accessed with one type (no storage is reused for
-    /// another type by storing to it): what compilers that do not implement the C rule
-    /// for allocated storage rely on when they reorder two stores of different types.
-    pub typed_memory: bool,
+    /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
+    /// them off).
+    pub aliasing: crate::c::exec::Aliasing,
 }
 
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
@@ -64,7 +63,7 @@ impl Default for Options {
             dump: 0,
             deadline: None,
             modular: true,
-            typed_memory: false,
+            aliasing: Default::default(),
             check_solver: false,
             mmio: DEFAULT_MMIO.to_vec(),
         }
@@ -127,6 +126,13 @@ pub struct FuncReport {
     pub modulo: Vec<(String, String)>,
     /// Proved, and so is (in the same sense) everything in `modulo`.
     pub unconditional: bool,
+    /// Assumptions beyond the letter of the C standard that a proof of this function needed:
+    /// `strict-aliasing` is the compilers' reading of the aliasing rules (see
+    /// `c::exec::Aliasing::Compiler`).
+    pub assumes: Vec<String>,
+    /// The function was only verified for the argument values its callers pass (a function
+    /// with internal linkage whose address is not taken): which ones, in words.
+    pub given: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2239,6 +2245,8 @@ fn verify_attempt(
             detail: None,
             modulo: Vec::new(),
             unconditional: false,
+            assumes: Vec::new(),
+            given: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -2666,6 +2674,9 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    if ctx.model_used {
+        out.report.assumes.push("strict-aliasing".into());
+    }
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
@@ -2861,7 +2872,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     if opts.modular {
         env.callable = callable(prog, image, &env);
     }
-    env.typed_memory = opts.typed_memory;
+    env.aliasing = opts.aliasing;
     let env = env;
     let mut report = Report::default();
     let mut cov: BTreeSet<u32> = BTreeSet::new();

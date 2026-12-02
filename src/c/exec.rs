@@ -44,8 +44,26 @@ pub struct CEnv<'a> {
     pub callable: Vec<bool>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
-    /// Memory keeps the type it is first accessed with (see `verify::Options`).
-    pub typed_memory: bool,
+    /// Which type-based aliasing rules the source is held to.
+    pub aliasing: Aliasing,
+}
+
+/// How much of "an object is only accessed with its own type" the source is held to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Aliasing {
+    /// Nothing: the code was compiled with `-fno-strict-aliasing`.
+    Off,
+    /// What C11 6.5p6-7 says: a declared object has its declared type, and memory is not read
+    /// with a type incompatible with the one it was last stored with.  Allocated storage may
+    /// be given a new type by storing to it.
+    Standard,
+    /// What GCC and clang implement under `-fstrict-aliasing`: in addition, two accesses
+    /// through incompatible types, one of them a store, do not touch the same memory in
+    /// whatever order they come.  This is how the compilers justify moving a store across a
+    /// load or another store, and it is all they know: they do not track which stores give
+    /// allocated storage a new type.
+    #[default]
+    Compiler,
 }
 
 /// Which symbol of the image each source function and object is.
@@ -538,7 +556,7 @@ impl<'a> CEnv<'a> {
             data_notes,
             callable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
-            typed_memory: false,
+            aliasing: Aliasing::default(),
         };
         for &i in &frozen_ids {
             if let (Some(addr), Some(bytes)) = (env.global_addr[i], env.init_bytes(i as u32)) {
@@ -999,6 +1017,8 @@ struct Access {
     base: TypeId,
     refty: TypeId,
     store: bool,
+    /// Number of sequence points passed when the access was made.
+    sp: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1061,6 +1081,11 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
 /// May two lvalues designate overlapping memory as far as their types are concerned
 /// (C11 6.5p7, read the way GCC and clang implement it)?
 fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        // Some type of the program is declared `may_alias`: which accesses go through it is
+        // not tracked, so no access is told apart from another by its type.
+        return true;
+    }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
     if rx == Class::Char || ry == Class::Char || rx == Class::Other || ry == Class::Other {
         return true;
@@ -1149,6 +1174,8 @@ pub struct CExec<'a> {
     pending_masks: Vec<(usize, u64)>,
     plain: Vec<(T, u32)>,
     access_seq: u64,
+    /// Sequence points passed so far inside expressions (C11 6.5p2, Annex C).
+    seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
     /// Blocks of the outermost function at which a proof segment may end (loop cut points).
@@ -1238,6 +1265,7 @@ impl<'a> CExec<'a> {
             pending_masks: Vec::new(),
             plain: Vec::new(),
             access_seq: 0,
+            seq_points: 0,
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
             cut_stop: usize::MAX,
@@ -1255,6 +1283,9 @@ impl<'a> CExec<'a> {
     /// declared type (C11 6.5p6), and compilers rely on it.
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
+        if self.env.aliasing == Aliasing::Off || p.may_alias {
+            return;
+        }
         let gty = p.globals[g as usize].ty;
         let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
             return;
@@ -1315,6 +1346,8 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if let (Some(class), Some(&decl)) = (class, self.obj_types.get(&e.base))
+                && self.env.aliasing != Aliasing::Off
+                && !self.prog().may_alias
                 && !may_hold(self.prog(), decl, class)
             {
                 self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
@@ -1348,14 +1381,43 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    /// An assignment is about to store to `addr`.  The stores its operands made as side
+    /// effects (`a[i++] = v`) with no sequence point since are unsequenced relative to it,
+    /// and two unsequenced side effects on one scalar object are undefined (C11 6.5p2):
+    /// compilers order them as they please.
+    fn unsequenced(&mut self, ctx: &mut Ctx, seq0: u64, addr: T, ty: TypeId) -> R<()> {
+        if ctx.region(addr).is_some() {
+            return Ok(());
+        }
+        let Some(size) = self.prog().size_of(ty) else { return Ok(()) };
+        let sp = self.seq_points;
+        let side: Vec<(T, u32)> = (self.accesses.iter())
+            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr)
+            .map(|y| (y.addr, y.size))
+            .collect();
+        for (a, n) in side {
+            // Where the two are known to lie relative to each other (members of one object)
+            // there is nothing to assume.
+            if ctx.tm.const_diff(addr, a).is_some() {
+                continue;
+            }
+            self.assume_disjoint(ctx, addr, size, a, n)?;
+        }
+        Ok(())
+    }
+
     fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
+        let ok = self.disjoint(ctx, a, an, b, bn);
+        ctx.assume(ok)
+    }
+
+    fn disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> T {
         let d1 = ctx.tm.sub(a, b);
         let d2 = ctx.tm.sub(b, a);
         let (kb, ka) = (ctx.tm.konst(32, bn as u64), ctx.tm.konst(32, an as u64));
         let c1 = ctx.tm.ule(kb, d1);
         let c2 = ctx.tm.ule(ka, d2);
-        let ok = ctx.tm.and(c1, c2);
-        ctx.assume(ok)
+        ctx.tm.and(c1, c2)
     }
 
     /// Record an access to world memory and add what the language guarantees about it:
@@ -1384,15 +1446,17 @@ impl<'a> CExec<'a> {
             base,
             refty,
             store,
+            sp: self.seq_points,
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
+        let typed = self.env.aliasing != Aliasing::Off;
         'outer: for (i, y) in earlier.iter().enumerate() {
             if y.addr == x.addr || ctx.tm.const_diff(x.addr, y.addr).is_some() {
                 continue;
             }
             // Type-based rule: this load against an earlier store.
-            if !x.store && y.store && !types_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !types_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
                     .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
@@ -1404,19 +1468,12 @@ impl<'a> CExec<'a> {
                     continue;
                 }
             }
-            // On request: no two accesses of incompatible types touch the same memory.
-            if self.env.typed_memory && (x.store || y.store) && !types_may_alias(p, &x, y) {
-                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
-                if result.is_err() {
-                    break 'outer;
-                }
-                continue;
-            }
             // The same rule the other way round: this store against an earlier load.  The
             // stored-to object was already accessed with this store's type before that
             // load, with no store in between that could have given it another type; had the
             // load read it with its incompatible type, that would have been undefined.
-            if x.store
+            if typed
+                && x.store
                 && !y.store
                 && !types_may_alias(p, &x, y)
                 && earlier[..i]
@@ -1426,6 +1483,19 @@ impl<'a> CExec<'a> {
                     .any(|z| z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base)
             {
                 result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // The compilers' model: no two accesses of incompatible types, one of them a
+            // store, touch the same memory.  The cases above are the part of it that the
+            // standard states; the rest (a store after a load or after another store, which
+            // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
+            // means in GCC and clang, and is kept apart so that a proof resting on it says so.
+            if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                let ok = self.disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                result = ctx.assume_model(ok);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -1902,6 +1972,8 @@ impl<'a> CExec<'a> {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
                         } else if let Some(osize) = p.size_of(ty)
+                            && self.env.aliasing != Aliasing::Off
+                            && !p.may_alias
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
                         {
@@ -2174,6 +2246,7 @@ impl<'a> CExec<'a> {
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
                 let va = self.eval(ctx, a)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
@@ -2184,6 +2257,7 @@ impl<'a> CExec<'a> {
             }
             EK::Cond(c, a, b) => {
                 let vc = self.eval(ctx, c)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, vc, c.ty);
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
@@ -2193,9 +2267,11 @@ impl<'a> CExec<'a> {
             }
             EK::Comma(a, b) => {
                 self.eval(ctx, a)?;
+                self.seq_points += 1;
                 self.eval(ctx, b)
             }
             EK::Assign(lv, rv) => {
+                let seq0 = self.access_seq;
                 let v = self.eval(ctx, rv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
                     if p.is_volatile(lv.ty) {
@@ -2217,6 +2293,7 @@ impl<'a> CExec<'a> {
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
+                self.unsequenced(ctx, seq0, addr, lv.ty)?;
                 self.note_lvalue(ctx, lv, addr, true)?;
                 self.store(ctx, addr, lv.ty, bounds, v)?;
                 Ok(v)
@@ -2235,6 +2312,7 @@ impl<'a> CExec<'a> {
                     let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv?)?;
                     return Ok(if *post { old } else { nv });
                 }
+                let seq0 = self.access_seq;
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
                 let vol = self.observable(ctx, lv, addr);
                 let old = if vol {
@@ -2250,13 +2328,20 @@ impl<'a> CExec<'a> {
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
+                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
                     self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, nv)?;
                 }
                 Ok(if *post { old } else { nv })
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
-            EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::Call(callee, args) => {
+                // The callee runs after its arguments are evaluated, and nothing in the
+                // calling expression is interleaved with it.
+                let r = self.call(ctx, e, callee, args);
+                self.seq_points += 1;
+                r
+            }
             EK::VaStart(ap) => {
                 let (a, _) = self.lvalue(ctx, ap)?;
                 let Some(base) = self.frames.last().and_then(|f| f.va) else {

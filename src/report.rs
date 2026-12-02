@@ -260,6 +260,14 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             f.undefined_paths,
             f.millis
         );
+        let _ = write!(o, ",\"assumes\":[");
+        for (j, a) in f.assumes.iter().enumerate() {
+            let _ = write!(o, "{}{}", if j > 0 { "," } else { "" }, json_str(a));
+        }
+        let _ = write!(o, "]");
+        if let Some(g) = &f.given {
+            let _ = write!(o, ",\"given\":{}", json_str(g));
+        }
         let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
         for (j, m) in f.modulo.iter().enumerate() {
             let _ = write!(
