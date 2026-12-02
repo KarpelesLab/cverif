@@ -1,0 +1,2156 @@
+//! Thumb-2 instruction decoder.
+//!
+//! Decodes the ARMv7-M (Cortex-M3/M4, integer only) Thumb-2 instruction set into a
+//! small semantic IR ([`Op`]) that the symbolic executor consumes. Encodings that are
+//! valid but not modelled decode to [`Op::Unsupported`] with the correct length.
+
+use std::fmt;
+
+/// Register number, 0..=15; 13 = sp, 14 = lr, 15 = pc.
+pub type Reg = u8;
+
+/// Condition code, in encoding order 0..=14.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cond {
+    Eq,
+    Ne,
+    Cs,
+    Cc,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+}
+
+impl Cond {
+    /// Decode a 4-bit condition field. Both 0b1110 and 0b1111 map to `Al`.
+    pub fn from_bits(b: u8) -> Cond {
+        match b & 15 {
+            0 => Cond::Eq,
+            1 => Cond::Ne,
+            2 => Cond::Cs,
+            3 => Cond::Cc,
+            4 => Cond::Mi,
+            5 => Cond::Pl,
+            6 => Cond::Vs,
+            7 => Cond::Vc,
+            8 => Cond::Hi,
+            9 => Cond::Ls,
+            10 => Cond::Ge,
+            11 => Cond::Lt,
+            12 => Cond::Gt,
+            13 => Cond::Le,
+            _ => Cond::Al,
+        }
+    }
+
+    /// The opposite condition (`Al` stays `Al`).
+    pub fn invert(self) -> Cond {
+        match self {
+            Cond::Eq => Cond::Ne,
+            Cond::Ne => Cond::Eq,
+            Cond::Cs => Cond::Cc,
+            Cond::Cc => Cond::Cs,
+            Cond::Mi => Cond::Pl,
+            Cond::Pl => Cond::Mi,
+            Cond::Vs => Cond::Vc,
+            Cond::Vc => Cond::Vs,
+            Cond::Hi => Cond::Ls,
+            Cond::Ls => Cond::Hi,
+            Cond::Ge => Cond::Lt,
+            Cond::Lt => Cond::Ge,
+            Cond::Gt => Cond::Le,
+            Cond::Le => Cond::Gt,
+            Cond::Al => Cond::Al,
+        }
+    }
+
+    /// Assembly suffix (`""` for `Al`).
+    fn suffix(self) -> &'static str {
+        match self {
+            Cond::Eq => "eq",
+            Cond::Ne => "ne",
+            Cond::Cs => "cs",
+            Cond::Cc => "cc",
+            Cond::Mi => "mi",
+            Cond::Pl => "pl",
+            Cond::Vs => "vs",
+            Cond::Vc => "vc",
+            Cond::Hi => "hi",
+            Cond::Ls => "ls",
+            Cond::Ge => "ge",
+            Cond::Lt => "lt",
+            Cond::Gt => "gt",
+            Cond::Le => "le",
+            Cond::Al => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+    Rrx,
+}
+
+impl Shift {
+    fn name(self) -> &'static str {
+        match self {
+            Shift::Lsl => "lsl",
+            Shift::Lsr => "lsr",
+            Shift::Asr => "asr",
+            Shift::Ror => "ror",
+            Shift::Rrx => "rrx",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operand {
+    /// Immediate. `carry` is Some(c) when a flag-setting *logical* op must set C to c
+    /// (Thumb modified-immediate with rotation: C = bit 31 of the value); None = C unchanged.
+    Imm { value: u32, carry: Option<bool> },
+    /// Register with immediate shift. No shift = Lsl by 0. `amount` is the real amount
+    /// (1..=32 for Lsr/Asr: the encoded 0 is decoded to 32; Rrx has amount 1).
+    Reg { rm: Reg, shift: Shift, amount: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpOp {
+    And,
+    Eor,
+    Orr,
+    Orn,
+    Bic,
+    Add,
+    Adc,
+    Sub,
+    Sbc,
+    Rsb,
+    Mov,
+    Mvn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offset {
+    Imm(i32),
+    /// `shift` is the LSL amount, 0..=3.
+    Reg {
+        rm: Reg,
+        shift: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addr {
+    /// PC-relative literal; `0` is the absolute address already computed: Align(pc+4, 4) +/- imm.
+    Lit(u32),
+    /// index=true: access at rn+offset (offset or pre-indexed). index=false: access at rn (post-indexed).
+    /// wback=true: rn = rn + offset afterwards.
+    Base {
+        rn: Reg,
+        offset: Offset,
+        index: bool,
+        wback: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Generic data processing. rd=None for compare forms (CMP=Sub, CMN=Add, TST=And, TEQ=Eor, always s=true).
+    /// rn=None for Mov/Mvn. Includes ADD/SUB with sp or 12-bit plain immediates (ADDW/SUBW), MOVW (Mov, Imm, s=false),
+    /// NEG/RSBS #0, immediate shifts and RRX (encoded as Mov with a shifted Reg operand; for flag-setting shifts
+    /// the executor derives carry from the shift), 16-bit and 32-bit forms alike.
+    Dp {
+        op: DpOp,
+        s: bool,
+        rd: Option<Reg>,
+        rn: Option<Reg>,
+        src: Operand,
+    },
+    /// Register-controlled shift: rd = rn <shift> (rm & 0xff). shift is one of Lsl, Lsr, Asr, Ror.
+    ShiftReg {
+        shift: Shift,
+        s: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Movt {
+        rd: Reg,
+        imm: u16,
+    },
+    /// rd = absolute address (Align(pc+4,4) +/- imm, already computed). 16-bit ADR and 32-bit ADR/ADDW pc forms.
+    Adr {
+        rd: Reg,
+        target: u32,
+    },
+    Mul {
+        s: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// rd = ra + rn*rm
+    Mla {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
+    /// rd = ra - rn*rm
+    Mls {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
+    /// 64-bit multiplies. accumulate=true for UMLAL/SMLAL.
+    MulLong {
+        signed: bool,
+        accumulate: bool,
+        rdlo: Reg,
+        rdhi: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Div {
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// size in bytes: 1, 2 or 4. signed = sign-extend the loaded value (LDRSB/LDRSH).
+    Load {
+        rt: Reg,
+        size: u8,
+        signed: bool,
+        addr: Addr,
+    },
+    Store {
+        rt: Reg,
+        size: u8,
+        addr: Addr,
+    },
+    /// LDRD/STRD. addr is never Offset::Reg. LDRD literal uses Addr::Lit.
+    LoadDual {
+        rt: Reg,
+        rt2: Reg,
+        addr: Addr,
+    },
+    StoreDual {
+        rt: Reg,
+        rt2: Reg,
+        addr: Addr,
+    },
+    /// LDM/STM/PUSH/POP. regs = bitmask (bit i = register i). before=false: increment-after (LDMIA/STMIA/POP);
+    /// before=true: decrement-before (LDMDB/STMDB/PUSH). Single-register 32-bit PUSH/POP (encoded as
+    /// STR rt,[sp,#-4]! / LDR rt,[sp],#4) are decoded as Store/Load.
+    LoadMulti {
+        rn: Reg,
+        regs: u16,
+        wback: bool,
+        before: bool,
+    },
+    StoreMulti {
+        rn: Reg,
+        regs: u16,
+        wback: bool,
+        before: bool,
+    },
+    /// Branch targets are absolute addresses with bit 0 clear. cond = Al for unconditional.
+    B {
+        cond: Cond,
+        target: u32,
+    },
+    Bl {
+        target: u32,
+    },
+    Bx {
+        rm: Reg,
+    },
+    Blx {
+        rm: Reg,
+    },
+    Cbz {
+        nonzero: bool,
+        rn: Reg,
+        target: u32,
+    },
+    /// TBB/TBH [rn, rm(, lsl #1)]
+    TableBranch {
+        rn: Reg,
+        rm: Reg,
+        half: bool,
+    },
+    /// IT block header: firstcond and the raw 4-bit mask field.
+    It {
+        cond: Cond,
+        mask: u8,
+    },
+    Bfi {
+        rd: Reg,
+        rn: Reg,
+        lsb: u8,
+        width: u8,
+    },
+    Bfc {
+        rd: Reg,
+        lsb: u8,
+        width: u8,
+    },
+    /// UBFX/SBFX
+    Bfx {
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        lsb: u8,
+        width: u8,
+    },
+    /// SXTB/SXTH/UXTB/UXTH (rn=None) and SXTAB/SXTAH/UXTAB/UXTAH (rn=Some). size in bytes (1 or 2).
+    /// rotation in bits (0, 8, 16, 24). rd = [rn +] extend(ror(rm, rotation))
+    Extend {
+        signed: bool,
+        size: u8,
+        rd: Reg,
+        rn: Option<Reg>,
+        rm: Reg,
+        rotation: u8,
+    },
+    Clz {
+        rd: Reg,
+        rm: Reg,
+    },
+    Rbit {
+        rd: Reg,
+        rm: Reg,
+    },
+    Rev {
+        rd: Reg,
+        rm: Reg,
+    },
+    Rev16 {
+        rd: Reg,
+        rm: Reg,
+    },
+    Revsh {
+        rd: Reg,
+        rm: Reg,
+    },
+    /// SSAT/USAT: rd = saturate(shifted rn) to `bits` bits (sat_imm+1 for SSAT, sat_imm for USAT); shift is Lsl or Asr.
+    Sat {
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        bits: u8,
+        shift: Shift,
+        amount: u8,
+    },
+    Nop,
+    Bkpt(u8),
+    Svc(u8),
+    Udf,
+    /// Recognised as a valid length but not modelled (cpsid, mrs/msr, coprocessor/FP, ldrex, etc). Holds raw encoding
+    /// (16-bit: the halfword; 32-bit: first halfword in the high 16 bits).
+    Unsupported(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Insn {
+    /// Length in bytes: 2 or 4.
+    pub len: u8,
+    pub op: Op,
+}
+
+/// Decode one instruction. `bytes` starts at the instruction (little-endian halfwords) and may be longer than needed.
+/// `pc` is the instruction's address (bit 0 clear). `in_it` says whether the instruction is inside an IT block:
+/// the 16-bit data-processing encodings set flags (s=true) only OUTSIDE an IT block (CMP/CMN/TST always set flags;
+/// 16-bit `ADD rd, rm` high-register form, `MOV rd, rm` high-register form, ADD/SUB sp never set flags).
+/// Returns None if fewer bytes are available than the instruction needs.
+pub fn decode(bytes: &[u8], pc: u32, in_it: bool) -> Option<Insn> {
+    let hw1 = u32::from(u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]));
+    if hw1 >> 11 >= 0b11101 {
+        let hw2 = u32::from(u16::from_le_bytes([*bytes.get(2)?, *bytes.get(3)?]));
+        let op = decode32(hw1, hw2, pc).unwrap_or(Op::Unsupported((hw1 << 16) | hw2));
+        Some(Insn { len: 4, op })
+    } else {
+        let op = decode16(hw1, pc, in_it).unwrap_or(Op::Unsupported(hw1));
+        Some(Insn { len: 2, op })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// helpers
+
+fn sext(v: u32, bits: u32) -> i32 {
+    let sh = 32 - bits;
+    ((v << sh) as i32) >> sh
+}
+
+fn align4(pc: u32) -> u32 {
+    pc.wrapping_add(4) & !3
+}
+
+fn imm_op(value: u32) -> Operand {
+    Operand::Imm { value, carry: None }
+}
+
+fn reg_op(rm: Reg) -> Operand {
+    Operand::Reg {
+        rm,
+        shift: Shift::Lsl,
+        amount: 0,
+    }
+}
+
+fn base_imm(rn: Reg, imm: i32) -> Addr {
+    Addr::Base {
+        rn,
+        offset: Offset::Imm(imm),
+        index: true,
+        wback: false,
+    }
+}
+
+fn branch_target(pc: u32, off: i32) -> u32 {
+    pc.wrapping_add(4).wrapping_add(off as u32) & !1
+}
+
+/// DecodeImmShift: (type, imm5) -> (shift, amount).
+fn decode_imm_shift(ty: u32, imm5: u32) -> (Shift, u8) {
+    match ty & 3 {
+        0 => (Shift::Lsl, imm5 as u8),
+        1 => (Shift::Lsr, if imm5 == 0 { 32 } else { imm5 as u8 }),
+        2 => (Shift::Asr, if imm5 == 0 { 32 } else { imm5 as u8 }),
+        _ => {
+            if imm5 == 0 {
+                (Shift::Rrx, 1)
+            } else {
+                (Shift::Ror, imm5 as u8)
+            }
+        }
+    }
+}
+
+/// ThumbExpandImm_C: returns the value and Some(carry) when the rotated form is used.
+fn thumb_expand_imm(imm12: u32) -> (u32, Option<bool>) {
+    let imm8 = imm12 & 0xff;
+    if imm12 & 0xc00 == 0 {
+        let v = match (imm12 >> 8) & 3 {
+            0 => imm8,
+            1 => (imm8 << 16) | imm8,
+            2 => (imm8 << 24) | (imm8 << 8),
+            _ => (imm8 << 24) | (imm8 << 16) | (imm8 << 8) | imm8,
+        };
+        (v, None)
+    } else {
+        let unrotated = 0x80 | (imm12 & 0x7f);
+        let v = unrotated.rotate_right(imm12 >> 7);
+        (v, Some(v >> 31 != 0))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 16-bit encodings
+
+fn decode16(hw: u32, pc: u32, in_it: bool) -> Option<Op> {
+    let s = !in_it;
+    let r = |lo: u32| ((hw >> lo) & 7) as Reg;
+    let imm8 = hw & 0xff;
+    let imm5 = (hw >> 6) & 31;
+    Some(match hw >> 11 {
+        0b00000..=0b00010 => {
+            let (shift, amount) = decode_imm_shift(hw >> 11, imm5);
+            Op::Dp {
+                op: DpOp::Mov,
+                s,
+                rd: Some(r(0)),
+                rn: None,
+                src: Operand::Reg {
+                    rm: r(3),
+                    shift,
+                    amount,
+                },
+            }
+        }
+        0b00011 => {
+            let op = if hw & 0x200 != 0 {
+                DpOp::Sub
+            } else {
+                DpOp::Add
+            };
+            let src = if hw & 0x400 != 0 {
+                imm_op((hw >> 6) & 7)
+            } else {
+                reg_op(r(6))
+            };
+            Op::Dp {
+                op,
+                s,
+                rd: Some(r(0)),
+                rn: Some(r(3)),
+                src,
+            }
+        }
+        0b00100 => Op::Dp {
+            op: DpOp::Mov,
+            s,
+            rd: Some(r(8)),
+            rn: None,
+            src: imm_op(imm8),
+        },
+        0b00101 => Op::Dp {
+            op: DpOp::Sub,
+            s: true,
+            rd: None,
+            rn: Some(r(8)),
+            src: imm_op(imm8),
+        },
+        0b00110 | 0b00111 => Op::Dp {
+            op: if hw & 0x800 != 0 {
+                DpOp::Sub
+            } else {
+                DpOp::Add
+            },
+            s,
+            rd: Some(r(8)),
+            rn: Some(r(8)),
+            src: imm_op(imm8),
+        },
+        0b01000 => {
+            if hw & 0x400 == 0 {
+                decode16_dp(hw, s)
+            } else {
+                return decode16_special(hw);
+            }
+        }
+        0b01001 => Op::Load {
+            rt: r(8),
+            size: 4,
+            signed: false,
+            addr: Addr::Lit(align4(pc).wrapping_add(imm8 << 2)),
+        },
+        0b01010 | 0b01011 => {
+            let addr = Addr::Base {
+                rn: r(3),
+                offset: Offset::Reg { rm: r(6), shift: 0 },
+                index: true,
+                wback: false,
+            };
+            let rt = r(0);
+            match (hw >> 9) & 7 {
+                0 => Op::Store { rt, size: 4, addr },
+                1 => Op::Store { rt, size: 2, addr },
+                2 => Op::Store { rt, size: 1, addr },
+                3 => Op::Load {
+                    rt,
+                    size: 1,
+                    signed: true,
+                    addr,
+                },
+                4 => Op::Load {
+                    rt,
+                    size: 4,
+                    signed: false,
+                    addr,
+                },
+                5 => Op::Load {
+                    rt,
+                    size: 2,
+                    signed: false,
+                    addr,
+                },
+                6 => Op::Load {
+                    rt,
+                    size: 1,
+                    signed: false,
+                    addr,
+                },
+                _ => Op::Load {
+                    rt,
+                    size: 2,
+                    signed: true,
+                    addr,
+                },
+            }
+        }
+        0b01100..=0b10001 => {
+            let size: u8 = match hw >> 12 {
+                0b0110 => 4,
+                0b0111 => 1,
+                _ => 2,
+            };
+            let addr = base_imm(r(3), (imm5 * u32::from(size)) as i32);
+            let rt = r(0);
+            if hw & 0x800 != 0 {
+                Op::Load {
+                    rt,
+                    size,
+                    signed: false,
+                    addr,
+                }
+            } else {
+                Op::Store { rt, size, addr }
+            }
+        }
+        0b10010 => Op::Store {
+            rt: r(8),
+            size: 4,
+            addr: base_imm(13, (imm8 << 2) as i32),
+        },
+        0b10011 => Op::Load {
+            rt: r(8),
+            size: 4,
+            signed: false,
+            addr: base_imm(13, (imm8 << 2) as i32),
+        },
+        0b10100 => Op::Adr {
+            rd: r(8),
+            target: align4(pc).wrapping_add(imm8 << 2),
+        },
+        0b10101 => Op::Dp {
+            op: DpOp::Add,
+            s: false,
+            rd: Some(r(8)),
+            rn: Some(13),
+            src: imm_op(imm8 << 2),
+        },
+        0b10110 | 0b10111 => return decode16_misc(hw, pc),
+        0b11000 => {
+            if imm8 == 0 {
+                return None;
+            }
+            Op::StoreMulti {
+                rn: r(8),
+                regs: imm8 as u16,
+                wback: true,
+                before: false,
+            }
+        }
+        0b11001 => {
+            if imm8 == 0 {
+                return None;
+            }
+            let rn = r(8);
+            Op::LoadMulti {
+                rn,
+                regs: imm8 as u16,
+                wback: imm8 & (1 << rn) == 0,
+                before: false,
+            }
+        }
+        0b11010 | 0b11011 => match (hw >> 8) & 15 {
+            14 => Op::Udf,
+            15 => Op::Svc(imm8 as u8),
+            c => Op::B {
+                cond: Cond::from_bits(c as u8),
+                target: branch_target(pc, sext(imm8 << 1, 9)),
+            },
+        },
+        0b11100 => Op::B {
+            cond: Cond::Al,
+            target: branch_target(pc, sext((hw & 0x7ff) << 1, 12)),
+        },
+        _ => return None,
+    })
+}
+
+/// 010000 xxxx: register data processing.
+fn decode16_dp(hw: u32, s: bool) -> Op {
+    let rm = ((hw >> 3) & 7) as Reg;
+    let rdn = (hw & 7) as Reg;
+    let dp = |op: DpOp| Op::Dp {
+        op,
+        s,
+        rd: Some(rdn),
+        rn: Some(rdn),
+        src: reg_op(rm),
+    };
+    let cmp = |op: DpOp| Op::Dp {
+        op,
+        s: true,
+        rd: None,
+        rn: Some(rdn),
+        src: reg_op(rm),
+    };
+    let shift = |shift: Shift| Op::ShiftReg {
+        shift,
+        s,
+        rd: rdn,
+        rn: rdn,
+        rm,
+    };
+    match (hw >> 6) & 15 {
+        0 => dp(DpOp::And),
+        1 => dp(DpOp::Eor),
+        2 => shift(Shift::Lsl),
+        3 => shift(Shift::Lsr),
+        4 => shift(Shift::Asr),
+        5 => dp(DpOp::Adc),
+        6 => dp(DpOp::Sbc),
+        7 => shift(Shift::Ror),
+        8 => cmp(DpOp::And),
+        9 => Op::Dp {
+            op: DpOp::Rsb,
+            s,
+            rd: Some(rdn),
+            rn: Some(rm),
+            src: imm_op(0),
+        },
+        10 => cmp(DpOp::Sub),
+        11 => cmp(DpOp::Add),
+        12 => dp(DpOp::Orr),
+        13 => Op::Mul {
+            s,
+            rd: rdn,
+            rn: rm,
+            rm: rdn,
+        },
+        14 => dp(DpOp::Bic),
+        _ => Op::Dp {
+            op: DpOp::Mvn,
+            s,
+            rd: Some(rdn),
+            rn: None,
+            src: reg_op(rm),
+        },
+    }
+}
+
+/// 010001 xx: high-register ADD/CMP/MOV and BX/BLX.
+fn decode16_special(hw: u32) -> Option<Op> {
+    let rm = ((hw >> 3) & 15) as Reg;
+    let rdn = (((hw >> 4) & 8) | (hw & 7)) as Reg;
+    Some(match (hw >> 8) & 3 {
+        0 => Op::Dp {
+            op: DpOp::Add,
+            s: false,
+            rd: Some(rdn),
+            rn: Some(rdn),
+            src: reg_op(rm),
+        },
+        1 => Op::Dp {
+            op: DpOp::Sub,
+            s: true,
+            rd: None,
+            rn: Some(rdn),
+            src: reg_op(rm),
+        },
+        2 => Op::Dp {
+            op: DpOp::Mov,
+            s: false,
+            rd: Some(rdn),
+            rn: None,
+            src: reg_op(rm),
+        },
+        _ => {
+            if hw & 7 != 0 {
+                return None; // should-be-zero bits
+            }
+            if hw & 0x80 != 0 {
+                Op::Blx { rm }
+            } else {
+                Op::Bx { rm }
+            }
+        }
+    })
+}
+
+/// 1011 xxxx: miscellaneous 16-bit instructions.
+fn decode16_misc(hw: u32, pc: u32) -> Option<Op> {
+    let imm8 = hw & 0xff;
+    let rm = ((hw >> 3) & 7) as Reg;
+    let rd = (hw & 7) as Reg;
+    // CBZ / CBNZ: 1011 o0i1 iiii irrr
+    if hw & 0x0500 == 0x0100 {
+        let off = ((hw >> 3) & 0x40) | ((hw >> 2) & 0x3e);
+        return Some(Op::Cbz {
+            nonzero: hw & 0x800 != 0,
+            rn: rd,
+            target: branch_target(pc, off as i32),
+        });
+    }
+    Some(match (hw >> 8) & 15 {
+        0b0000 => Op::Dp {
+            op: if hw & 0x80 != 0 { DpOp::Sub } else { DpOp::Add },
+            s: false,
+            rd: Some(13),
+            rn: Some(13),
+            src: imm_op((hw & 0x7f) << 2),
+        },
+        0b0010 => {
+            let sel = (hw >> 6) & 3;
+            Op::Extend {
+                signed: sel & 2 == 0,
+                size: if sel & 1 == 0 { 2 } else { 1 },
+                rd,
+                rn: None,
+                rm,
+                rotation: 0,
+            }
+        }
+        0b0100 | 0b0101 => {
+            let regs = (imm8 | ((hw & 0x100) << 6)) as u16;
+            if regs == 0 {
+                return None;
+            }
+            Op::StoreMulti {
+                rn: 13,
+                regs,
+                wback: true,
+                before: true,
+            }
+        }
+        0b1010 => match (hw >> 6) & 3 {
+            0 => Op::Rev { rd, rm },
+            1 => Op::Rev16 { rd, rm },
+            3 => Op::Revsh { rd, rm },
+            _ => return None,
+        },
+        0b1100 | 0b1101 => {
+            let regs = (imm8 | ((hw & 0x100) << 7)) as u16;
+            if regs == 0 {
+                return None;
+            }
+            Op::LoadMulti {
+                rn: 13,
+                regs,
+                wback: true,
+                before: false,
+            }
+        }
+        0b1110 => Op::Bkpt(imm8 as u8),
+        0b1111 => {
+            let mask = (hw & 15) as u8;
+            let first = ((hw >> 4) & 15) as u8;
+            if mask != 0 {
+                if first == 15 {
+                    return None;
+                }
+                Op::It {
+                    cond: Cond::from_bits(first),
+                    mask,
+                }
+            } else if first == 0 {
+                Op::Nop
+            } else {
+                // YIELD / WFE / WFI / SEV and unallocated hints.
+                return None;
+            }
+        }
+        // CPS and unallocated encodings.
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 32-bit encodings
+
+fn decode32(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+    match (hw1 >> 11) & 3 {
+        0b01 => {
+            if hw1 & 0x0400 != 0 {
+                None // coprocessor / FP
+            } else if hw1 & 0x0200 != 0 {
+                decode32_dp_shifted_reg(hw1, hw2)
+            } else if hw1 & 0x0040 != 0 {
+                decode32_dual(hw1, hw2, pc)
+            } else {
+                decode32_multi(hw1, hw2)
+            }
+        }
+        0b10 => {
+            if hw2 & 0x8000 != 0 {
+                decode32_branch(hw1, hw2, pc)
+            } else if hw1 & 0x0200 == 0 {
+                decode32_dp_mod_imm(hw1, hw2)
+            } else {
+                decode32_dp_plain_imm(hw1, hw2, pc)
+            }
+        }
+        0b11 => {
+            if hw1 & 0x0400 != 0 {
+                None // coprocessor / FP
+            } else if hw1 & 0x0200 == 0 {
+                decode32_load_store(hw1, hw2, pc)
+            } else if hw1 & 0x0100 == 0 {
+                decode32_dp_reg(hw1, hw2)
+            } else {
+                decode32_mul(hw1, hw2)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Build the Dp op for the shared 32-bit data-processing opcode table
+/// (modified immediate and shifted register forms).
+fn dp32(op: u32, s: bool, rd: Reg, rn: Reg, mut src: Operand) -> Option<Op> {
+    let (dop, has_cmp) = match op {
+        0 => (DpOp::And, true),
+        1 => (DpOp::Bic, false),
+        2 => (DpOp::Orr, false),
+        3 => (DpOp::Orn, false),
+        4 => (DpOp::Eor, true),
+        8 => (DpOp::Add, true),
+        10 => (DpOp::Adc, false),
+        11 => (DpOp::Sbc, false),
+        13 => (DpOp::Sub, true),
+        14 => (DpOp::Rsb, false),
+        _ => return None,
+    };
+    if matches!(
+        dop,
+        DpOp::Add | DpOp::Adc | DpOp::Sub | DpOp::Sbc | DpOp::Rsb
+    ) && let Operand::Imm { carry, .. } = &mut src
+    {
+        *carry = None;
+    }
+    if rd == 15 && has_cmp {
+        if !s {
+            return None;
+        }
+        return Some(Op::Dp {
+            op: dop,
+            s: true,
+            rd: None,
+            rn: Some(rn),
+            src,
+        });
+    }
+    if rn == 15 && matches!(dop, DpOp::Orr | DpOp::Orn) {
+        return Some(Op::Dp {
+            op: if dop == DpOp::Orr {
+                DpOp::Mov
+            } else {
+                DpOp::Mvn
+            },
+            s,
+            rd: Some(rd),
+            rn: None,
+            src,
+        });
+    }
+    Some(Op::Dp {
+        op: dop,
+        s,
+        rd: Some(rd),
+        rn: Some(rn),
+        src,
+    })
+}
+
+/// 1110 101x: data processing (shifted register).
+fn decode32_dp_shifted_reg(hw1: u32, hw2: u32) -> Option<Op> {
+    if hw2 & 0x8000 != 0 {
+        return None;
+    }
+    let op = (hw1 >> 5) & 15;
+    let s = hw1 & 0x10 != 0;
+    let rn = (hw1 & 15) as Reg;
+    let rd = ((hw2 >> 8) & 15) as Reg;
+    let rm = (hw2 & 15) as Reg;
+    let imm5 = ((hw2 >> 10) & 0x1c) | ((hw2 >> 6) & 3);
+    let (shift, amount) = decode_imm_shift(hw2 >> 4, imm5);
+    dp32(op, s, rd, rn, Operand::Reg { rm, shift, amount })
+}
+
+/// 1111 0x0x, hw2 bit 15 clear: data processing (modified immediate).
+fn decode32_dp_mod_imm(hw1: u32, hw2: u32) -> Option<Op> {
+    let op = (hw1 >> 5) & 15;
+    let s = hw1 & 0x10 != 0;
+    let rn = (hw1 & 15) as Reg;
+    let rd = ((hw2 >> 8) & 15) as Reg;
+    let imm12 = ((hw1 & 0x400) << 1) | ((hw2 >> 4) & 0x700) | (hw2 & 0xff);
+    let (value, carry) = thumb_expand_imm(imm12);
+    dp32(op, s, rd, rn, Operand::Imm { value, carry })
+}
+
+/// 1111 0x1x, hw2 bit 15 clear: data processing (plain binary immediate).
+fn decode32_dp_plain_imm(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+    let rn = (hw1 & 15) as Reg;
+    let rd = ((hw2 >> 8) & 15) as Reg;
+    let imm12 = ((hw1 & 0x400) << 1) | ((hw2 >> 4) & 0x700) | (hw2 & 0xff);
+    let lsb = (((hw2 >> 10) & 0x1c) | ((hw2 >> 6) & 3)) as u8;
+    let low5 = (hw2 & 31) as u8;
+    Some(match (hw1 >> 4) & 31 {
+        op @ (0b00000 | 0b01010) => {
+            let sub = op != 0;
+            if rn == 15 {
+                let base = align4(pc);
+                Op::Adr {
+                    rd,
+                    target: if sub {
+                        base.wrapping_sub(imm12)
+                    } else {
+                        base.wrapping_add(imm12)
+                    },
+                }
+            } else {
+                Op::Dp {
+                    op: if sub { DpOp::Sub } else { DpOp::Add },
+                    s: false,
+                    rd: Some(rd),
+                    rn: Some(rn),
+                    src: imm_op(imm12),
+                }
+            }
+        }
+        0b00100 => Op::Dp {
+            op: DpOp::Mov,
+            s: false,
+            rd: Some(rd),
+            rn: None,
+            src: imm_op((rn as u32) << 12 | imm12),
+        },
+        0b01100 => Op::Movt {
+            rd,
+            imm: ((rn as u32) << 12 | imm12) as u16,
+        },
+        _ if hw1 & 0x400 != 0 || hw2 & 0x20 != 0 => return None, // should-be-zero bits
+        op @ (0b10000 | 0b10010 | 0b11000 | 0b11010) => {
+            let asr = op & 2 != 0;
+            if asr && lsb == 0 {
+                return None; // SSAT16 / USAT16
+            }
+            let signed = op & 8 == 0;
+            Op::Sat {
+                signed,
+                rd,
+                rn,
+                bits: if signed { low5 + 1 } else { low5 },
+                shift: if asr { Shift::Asr } else { Shift::Lsl },
+                amount: lsb,
+            }
+        }
+        op @ (0b10100 | 0b11100) => Op::Bfx {
+            signed: op & 8 == 0,
+            rd,
+            rn,
+            lsb,
+            width: low5 + 1,
+        },
+        0b10110 => {
+            if low5 < lsb {
+                return None;
+            }
+            let width = low5 - lsb + 1;
+            if rn == 15 {
+                Op::Bfc { rd, lsb, width }
+            } else {
+                Op::Bfi { rd, rn, lsb, width }
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// 1111 0xxx, hw2 bit 15 set: branches and miscellaneous control.
+fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+    let s = (hw1 >> 10) & 1;
+    let j1 = (hw2 >> 13) & 1;
+    let j2 = (hw2 >> 11) & 1;
+    let imm11 = hw2 & 0x7ff;
+    let wide = || {
+        let i1 = (j1 ^ s) ^ 1;
+        let i2 = (j2 ^ s) ^ 1;
+        let imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3ff) << 12) | (imm11 << 1);
+        branch_target(pc, sext(imm, 25))
+    };
+    match (hw2 & 0x4000 != 0, hw2 & 0x1000 != 0) {
+        (false, false) => {
+            let cond = (hw1 >> 6) & 15;
+            if cond < 14 {
+                let imm = (s << 20) | (j2 << 19) | (j1 << 18) | ((hw1 & 0x3f) << 12) | (imm11 << 1);
+                Some(Op::B {
+                    cond: Cond::from_bits(cond as u8),
+                    target: branch_target(pc, sext(imm, 21)),
+                })
+            } else if hw1 == 0xf3af && hw2 & 0xd7ff == 0x8000 {
+                Some(Op::Nop)
+            } else if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
+                Some(Op::Udf)
+            } else {
+                None // MSR / MRS / other hints / CLREX, DSB, DMB, ISB
+            }
+        }
+        (false, true) => Some(Op::B {
+            cond: Cond::Al,
+            target: wide(),
+        }),
+        (true, true) => Some(Op::Bl { target: wide() }),
+        (true, false) => None, // BLX <label> (to ARM state)
+    }
+}
+
+/// 1110 100x x0xx: load/store multiple.
+fn decode32_multi(hw1: u32, hw2: u32) -> Option<Op> {
+    let rn = (hw1 & 15) as Reg;
+    let wback = hw1 & 0x20 != 0;
+    let load = hw1 & 0x10 != 0;
+    let before = match (hw1 >> 7) & 3 {
+        1 => false,
+        2 => true,
+        _ => return None, // SRS / RFE
+    };
+    if rn == 15 {
+        return None;
+    }
+    let regs = hw2 as u16;
+    // Should-be-zero bits: sp can never be in the list, pc cannot be stored.
+    if regs == 0 || regs & 0x2000 != 0 || (!load && regs & 0x8000 != 0) {
+        return None;
+    }
+    if load {
+        Some(Op::LoadMulti {
+            rn,
+            regs,
+            wback,
+            before,
+        })
+    } else {
+        Some(Op::StoreMulti {
+            rn,
+            regs,
+            wback,
+            before,
+        })
+    }
+}
+
+/// 1110 100x x1xx: load/store dual, exclusive, table branch.
+fn decode32_dual(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+    let p = hw1 & 0x100 != 0;
+    let u = hw1 & 0x80 != 0;
+    let w = hw1 & 0x20 != 0;
+    let load = hw1 & 0x10 != 0;
+    let rn = (hw1 & 15) as Reg;
+    if !p && !w {
+        // Exclusive access and table branches.
+        if u && load && hw2 & 0xffe0 == 0xf000 {
+            return Some(Op::TableBranch {
+                rn,
+                rm: (hw2 & 15) as Reg,
+                half: hw2 & 0x10 != 0,
+            });
+        }
+        return None;
+    }
+    let rt = ((hw2 >> 12) & 15) as Reg;
+    let rt2 = ((hw2 >> 8) & 15) as Reg;
+    let imm = ((hw2 & 0xff) << 2) as i32;
+    let imm = if u { imm } else { -imm };
+    let addr = if rn == 15 {
+        if !load || w {
+            return None;
+        }
+        Addr::Lit(align4(pc).wrapping_add(imm as u32))
+    } else {
+        Addr::Base {
+            rn,
+            offset: Offset::Imm(imm),
+            index: p,
+            wback: w,
+        }
+    };
+    Some(if load {
+        Op::LoadDual { rt, rt2, addr }
+    } else {
+        Op::StoreDual { rt, rt2, addr }
+    })
+}
+
+/// 1111 100x: single load/store (byte, halfword, word) and memory hints.
+fn decode32_load_store(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
+    let signed = hw1 & 0x100 != 0;
+    let u = hw1 & 0x80 != 0;
+    let load = hw1 & 0x10 != 0;
+    let rn = (hw1 & 15) as Reg;
+    let rt = ((hw2 >> 12) & 15) as Reg;
+    let size: u8 = match (hw1 >> 5) & 3 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => return None,
+    };
+    if signed && (!load || size == 4) {
+        return None;
+    }
+    let imm12 = (hw2 & 0xfff) as i32;
+    let addr = if rn == 15 {
+        if !load {
+            return None;
+        }
+        let off = if u { imm12 } else { -imm12 };
+        Addr::Lit(align4(pc).wrapping_add(off as u32))
+    } else if u {
+        base_imm(rn, imm12)
+    } else if hw2 & 0x800 != 0 {
+        let p = hw2 & 0x400 != 0;
+        let up = hw2 & 0x200 != 0;
+        let w = hw2 & 0x100 != 0;
+        if !p && !w {
+            return None;
+        }
+        if p && up && !w {
+            return None; // LDRT / STRT family (unprivileged)
+        }
+        let imm = (hw2 & 0xff) as i32;
+        Addr::Base {
+            rn,
+            offset: Offset::Imm(if up { imm } else { -imm }),
+            index: p,
+            wback: w,
+        }
+    } else if hw2 & 0x7c0 == 0 {
+        Addr::Base {
+            rn,
+            offset: Offset::Reg {
+                rm: (hw2 & 15) as Reg,
+                shift: ((hw2 >> 4) & 3) as u8,
+            },
+            index: true,
+            wback: false,
+        }
+    } else {
+        return None;
+    };
+    if load && rt == 15 && size != 4 {
+        // PLD / PLI and unallocated memory hints: no architectural effect.
+        return Some(Op::Nop);
+    }
+    Some(if load {
+        Op::Load {
+            rt,
+            size,
+            signed,
+            addr,
+        }
+    } else {
+        Op::Store { rt, size, addr }
+    })
+}
+
+/// 1111 1010: data processing (register): register shifts, extends, bit/byte reversal, CLZ.
+fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
+    if hw2 & 0xf000 != 0xf000 {
+        return None;
+    }
+    let rn = (hw1 & 15) as Reg;
+    let rd = ((hw2 >> 8) & 15) as Reg;
+    let rm = (hw2 & 15) as Reg;
+    if hw1 & 0x80 == 0 {
+        if hw2 & 0xf0 == 0 {
+            let shift = match (hw1 >> 5) & 3 {
+                0 => Shift::Lsl,
+                1 => Shift::Lsr,
+                2 => Shift::Asr,
+                _ => Shift::Ror,
+            };
+            return Some(Op::ShiftReg {
+                shift,
+                s: hw1 & 0x10 != 0,
+                rd,
+                rn,
+                rm,
+            });
+        }
+        if hw2 & 0xc0 == 0x80 {
+            let (signed, size) = match (hw1 >> 4) & 7 {
+                0 => (true, 2),
+                1 => (false, 2),
+                4 => (true, 1),
+                5 => (false, 1),
+                _ => return None, // SXTAB16 / UXTAB16
+            };
+            return Some(Op::Extend {
+                signed,
+                size,
+                rd,
+                rn: if rn == 15 { None } else { Some(rn) },
+                rm,
+                rotation: (((hw2 >> 4) & 3) * 8) as u8,
+            });
+        }
+        return None;
+    }
+    if hw2 & 0xc0 == 0x80 && rn == rm {
+        let op2 = (hw2 >> 4) & 3;
+        return match ((hw1 >> 4) & 7, op2) {
+            (1, 0) => Some(Op::Rev { rd, rm }),
+            (1, 1) => Some(Op::Rev16 { rd, rm }),
+            (1, 2) => Some(Op::Rbit { rd, rm }),
+            (1, 3) => Some(Op::Revsh { rd, rm }),
+            (3, 0) => Some(Op::Clz { rd, rm }),
+            _ => None, // saturating arithmetic (DSP)
+        };
+    }
+    None // parallel add/sub (DSP)
+}
+
+/// 1111 1011: multiplies and divides.
+fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
+    let rn = (hw1 & 15) as Reg;
+    let ra = ((hw2 >> 12) & 15) as Reg;
+    let rd = ((hw2 >> 8) & 15) as Reg;
+    let rm = (hw2 & 15) as Reg;
+    let op1 = (hw1 >> 4) & 7;
+    let op2 = (hw2 >> 4) & 15;
+    if hw1 & 0x80 == 0 {
+        return match (op1, op2) {
+            (0, 0) if ra == 15 => Some(Op::Mul {
+                s: false,
+                rd,
+                rn,
+                rm,
+            }),
+            (0, 0) => Some(Op::Mla { rd, rn, rm, ra }),
+            (0, 1) => Some(Op::Mls { rd, rn, rm, ra }),
+            _ => None, // DSP multiplies
+        };
+    }
+    let long = |signed: bool, accumulate: bool| {
+        Some(Op::MulLong {
+            signed,
+            accumulate,
+            rdlo: ra,
+            rdhi: rd,
+            rn,
+            rm,
+        })
+    };
+    match (op1, op2) {
+        (0, 0) => long(true, false),
+        (2, 0) => long(false, false),
+        (4, 0) => long(true, true),
+        (6, 0) => long(false, true),
+        (1, 15) if ra == 15 => Some(Op::Div {
+            signed: true,
+            rd,
+            rn,
+            rm,
+        }),
+        (3, 15) if ra == 15 => Some(Op::Div {
+            signed: false,
+            rd,
+            rn,
+            rm,
+        }),
+        _ => None, // UMAAL, SMLALxy, ...
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display
+
+struct R(Reg);
+
+impl fmt::Display for R {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            13 => f.write_str("sp"),
+            14 => f.write_str("lr"),
+            15 => f.write_str("pc"),
+            n => write!(f, "r{n}"),
+        }
+    }
+}
+
+struct RegList(u16);
+
+impl fmt::Display for RegList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("{")?;
+        let mut first = true;
+        for i in 0..16u8 {
+            if self.0 & (1 << i) != 0 {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                first = false;
+                write!(f, "{}", R(i))?;
+            }
+        }
+        f.write_str("}")
+    }
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Operand::Imm { value, .. } => write!(f, "#{value}"),
+            Operand::Reg {
+                rm,
+                shift: Shift::Lsl,
+                amount: 0,
+            } => write!(f, "{}", R(rm)),
+            Operand::Reg {
+                rm,
+                shift: Shift::Rrx,
+                ..
+            } => write!(f, "{}, rrx", R(rm)),
+            Operand::Reg { rm, shift, amount } => {
+                write!(f, "{}, {} #{}", R(rm), shift.name(), amount)
+            }
+        }
+    }
+}
+
+impl fmt::Display for Addr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Addr::Lit(a) => write!(f, "[{a:#x}]"),
+            Addr::Base {
+                rn,
+                offset,
+                index,
+                wback,
+            } => {
+                let rn = R(rn);
+                match (offset, index, wback) {
+                    (Offset::Imm(0), true, false) => write!(f, "[{rn}]"),
+                    (Offset::Imm(i), true, false) => write!(f, "[{rn}, #{i}]"),
+                    (Offset::Imm(i), true, true) => write!(f, "[{rn}, #{i}]!"),
+                    (Offset::Imm(i), false, _) => write!(f, "[{rn}], #{i}"),
+                    (Offset::Reg { rm, shift: 0 }, true, false) => write!(f, "[{rn}, {}]", R(rm)),
+                    (Offset::Reg { rm, shift }, true, false) => {
+                        write!(f, "[{rn}, {}, lsl #{shift}]", R(rm))
+                    }
+                    (Offset::Reg { rm, shift }, true, true) => {
+                        write!(f, "[{rn}, {}, lsl #{shift}]!", R(rm))
+                    }
+                    (Offset::Reg { rm, shift }, false, _) => {
+                        write!(f, "[{rn}], {}, lsl #{shift}", R(rm))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sfx = |s: bool| if s { "s" } else { "" };
+        match *self {
+            Op::Dp { op, s, rd, rn, src } => {
+                let Some(rd) = rd else {
+                    let name = match op {
+                        DpOp::Sub => "cmp",
+                        DpOp::Add => "cmn",
+                        DpOp::And => "tst",
+                        DpOp::Eor => "teq",
+                        _ => "cmp?",
+                    };
+                    return write!(f, "{name} {}, {src}", R(rn.unwrap_or(0)));
+                };
+                let name = match op {
+                    DpOp::And => "and",
+                    DpOp::Eor => "eor",
+                    DpOp::Orr => "orr",
+                    DpOp::Orn => "orn",
+                    DpOp::Bic => "bic",
+                    DpOp::Add => "add",
+                    DpOp::Adc => "adc",
+                    DpOp::Sub => "sub",
+                    DpOp::Sbc => "sbc",
+                    DpOp::Rsb => "rsb",
+                    DpOp::Mov => "mov",
+                    DpOp::Mvn => "mvn",
+                };
+                match (op, rn, src) {
+                    (
+                        DpOp::Mov,
+                        _,
+                        Operand::Reg {
+                            rm,
+                            shift: Shift::Rrx,
+                            ..
+                        },
+                    ) => write!(f, "rrx{} {}, {}", sfx(s), R(rd), R(rm)),
+                    (DpOp::Mov, _, Operand::Reg { rm, shift, amount })
+                        if !(shift == Shift::Lsl && amount == 0) =>
+                    {
+                        write!(
+                            f,
+                            "{}{} {}, {}, #{}",
+                            shift.name(),
+                            sfx(s),
+                            R(rd),
+                            R(rm),
+                            amount
+                        )
+                    }
+                    (_, Some(rn), _) => write!(f, "{name}{} {}, {}, {src}", sfx(s), R(rd), R(rn)),
+                    (_, None, _) => write!(f, "{name}{} {}, {src}", sfx(s), R(rd)),
+                }
+            }
+            Op::ShiftReg {
+                shift,
+                s,
+                rd,
+                rn,
+                rm,
+            } => write!(
+                f,
+                "{}{} {}, {}, {}",
+                shift.name(),
+                sfx(s),
+                R(rd),
+                R(rn),
+                R(rm)
+            ),
+            Op::Movt { rd, imm } => write!(f, "movt {}, #{imm}", R(rd)),
+            Op::Adr { rd, target } => write!(f, "adr {}, {target:#x}", R(rd)),
+            Op::Mul { s, rd, rn, rm } => {
+                write!(f, "mul{} {}, {}, {}", sfx(s), R(rd), R(rn), R(rm))
+            }
+            Op::Mla { rd, rn, rm, ra } => {
+                write!(f, "mla {}, {}, {}, {}", R(rd), R(rn), R(rm), R(ra))
+            }
+            Op::Mls { rd, rn, rm, ra } => {
+                write!(f, "mls {}, {}, {}, {}", R(rd), R(rn), R(rm), R(ra))
+            }
+            Op::MulLong {
+                signed,
+                accumulate,
+                rdlo,
+                rdhi,
+                rn,
+                rm,
+            } => write!(
+                f,
+                "{}{} {}, {}, {}, {}",
+                if signed { "s" } else { "u" },
+                if accumulate { "mlal" } else { "mull" },
+                R(rdlo),
+                R(rdhi),
+                R(rn),
+                R(rm)
+            ),
+            Op::Div { signed, rd, rn, rm } => write!(
+                f,
+                "{}div {}, {}, {}",
+                if signed { "s" } else { "u" },
+                R(rd),
+                R(rn),
+                R(rm)
+            ),
+            Op::Load {
+                rt,
+                size,
+                signed,
+                addr,
+            } => {
+                let name = match (size, signed) {
+                    (1, false) => "ldrb",
+                    (1, true) => "ldrsb",
+                    (2, false) => "ldrh",
+                    (2, true) => "ldrsh",
+                    _ => "ldr",
+                };
+                write!(f, "{name} {}, {addr}", R(rt))
+            }
+            Op::Store { rt, size, addr } => {
+                let name = match size {
+                    1 => "strb",
+                    2 => "strh",
+                    _ => "str",
+                };
+                write!(f, "{name} {}, {addr}", R(rt))
+            }
+            Op::LoadDual { rt, rt2, addr } => write!(f, "ldrd {}, {}, {addr}", R(rt), R(rt2)),
+            Op::StoreDual { rt, rt2, addr } => write!(f, "strd {}, {}, {addr}", R(rt), R(rt2)),
+            Op::LoadMulti {
+                rn,
+                regs,
+                wback,
+                before,
+            } => {
+                if rn == 13 && wback && !before {
+                    write!(f, "pop {}", RegList(regs))
+                } else {
+                    write!(
+                        f,
+                        "{} {}{}, {}",
+                        if before { "ldmdb" } else { "ldmia" },
+                        R(rn),
+                        if wback { "!" } else { "" },
+                        RegList(regs)
+                    )
+                }
+            }
+            Op::StoreMulti {
+                rn,
+                regs,
+                wback,
+                before,
+            } => {
+                if rn == 13 && wback && before {
+                    write!(f, "push {}", RegList(regs))
+                } else {
+                    write!(
+                        f,
+                        "{} {}{}, {}",
+                        if before { "stmdb" } else { "stmia" },
+                        R(rn),
+                        if wback { "!" } else { "" },
+                        RegList(regs)
+                    )
+                }
+            }
+            Op::B { cond, target } => write!(f, "b{} {target:#x}", cond.suffix()),
+            Op::Bl { target } => write!(f, "bl {target:#x}"),
+            Op::Bx { rm } => write!(f, "bx {}", R(rm)),
+            Op::Blx { rm } => write!(f, "blx {}", R(rm)),
+            Op::Cbz {
+                nonzero,
+                rn,
+                target,
+            } => write!(
+                f,
+                "{} {}, {target:#x}",
+                if nonzero { "cbnz" } else { "cbz" },
+                R(rn)
+            ),
+            Op::TableBranch { rn, rm, half } => {
+                if half {
+                    write!(f, "tbh [{}, {}, lsl #1]", R(rn), R(rm))
+                } else {
+                    write!(f, "tbb [{}, {}]", R(rn), R(rm))
+                }
+            }
+            Op::It { cond, mask } => {
+                f.write_str("it")?;
+                let c0 = cond as u8 & 1;
+                let len = 3 - (mask & 15).trailing_zeros().min(3);
+                for i in 0..len {
+                    let bit = (mask >> (3 - i)) & 1;
+                    f.write_str(if bit == c0 { "t" } else { "e" })?;
+                }
+                write!(
+                    f,
+                    " {}",
+                    if cond == Cond::Al {
+                        "al"
+                    } else {
+                        cond.suffix()
+                    }
+                )
+            }
+            Op::Bfi { rd, rn, lsb, width } => {
+                write!(f, "bfi {}, {}, #{lsb}, #{width}", R(rd), R(rn))
+            }
+            Op::Bfc { rd, lsb, width } => write!(f, "bfc {}, #{lsb}, #{width}", R(rd)),
+            Op::Bfx {
+                signed,
+                rd,
+                rn,
+                lsb,
+                width,
+            } => write!(
+                f,
+                "{}bfx {}, {}, #{lsb}, #{width}",
+                if signed { "s" } else { "u" },
+                R(rd),
+                R(rn)
+            ),
+            Op::Extend {
+                signed,
+                size,
+                rd,
+                rn,
+                rm,
+                rotation,
+            } => {
+                write!(
+                    f,
+                    "{}xt{}{} {}, ",
+                    if signed { "s" } else { "u" },
+                    if rn.is_some() { "a" } else { "" },
+                    if size == 1 { "b" } else { "h" },
+                    R(rd)
+                )?;
+                if let Some(rn) = rn {
+                    write!(f, "{}, ", R(rn))?;
+                }
+                write!(f, "{}", R(rm))?;
+                if rotation != 0 {
+                    write!(f, ", ror #{rotation}")?;
+                }
+                Ok(())
+            }
+            Op::Clz { rd, rm } => write!(f, "clz {}, {}", R(rd), R(rm)),
+            Op::Rbit { rd, rm } => write!(f, "rbit {}, {}", R(rd), R(rm)),
+            Op::Rev { rd, rm } => write!(f, "rev {}, {}", R(rd), R(rm)),
+            Op::Rev16 { rd, rm } => write!(f, "rev16 {}, {}", R(rd), R(rm)),
+            Op::Revsh { rd, rm } => write!(f, "revsh {}, {}", R(rd), R(rm)),
+            Op::Sat {
+                signed,
+                rd,
+                rn,
+                bits,
+                shift,
+                amount,
+            } => {
+                write!(
+                    f,
+                    "{}sat {}, #{bits}, {}",
+                    if signed { "s" } else { "u" },
+                    R(rd),
+                    R(rn)
+                )?;
+                if amount != 0 {
+                    write!(f, ", {} #{amount}", shift.name())?;
+                }
+                Ok(())
+            }
+            Op::Nop => f.write_str("nop"),
+            Op::Bkpt(n) => write!(f, "bkpt {n:#06x}"),
+            Op::Svc(n) => write!(f, "svc {n}"),
+            Op::Udf => f.write_str("udf"),
+            Op::Unsupported(raw) => write!(f, ".unsupported {raw:#x}"),
+        }
+    }
+}
+
+impl fmt::Display for Insn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.op.fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decode from halfwords (as printed by objdump).
+    fn d(hws: &[u16], pc: u32, in_it: bool) -> Insn {
+        let bytes: Vec<u8> = hws.iter().flat_map(|h| h.to_le_bytes()).collect();
+        decode(&bytes, pc, in_it).expect("enough bytes")
+    }
+
+    fn text(hws: &[u16], pc: u32) -> String {
+        d(hws, pc, false).to_string()
+    }
+
+    #[test]
+    fn cond_roundtrip() {
+        for b in 0..14u8 {
+            let c = Cond::from_bits(b);
+            assert_eq!(c as u8, b);
+            assert_eq!(c.invert() as u8, b ^ 1);
+            assert_eq!(c.invert().invert(), c);
+        }
+        assert_eq!(Cond::from_bits(14), Cond::Al);
+        assert_eq!(Cond::from_bits(15), Cond::Al);
+        assert_eq!(Cond::Al.invert(), Cond::Al);
+    }
+
+    #[test]
+    fn short_input() {
+        assert_eq!(decode(&[], 0, false), None);
+        assert_eq!(decode(&[0x00], 0, false), None);
+        assert_eq!(decode(&[0x4f, 0xf0], 0, false), None);
+        assert_eq!(decode(&[0x4f, 0xf0, 0xab], 0, false), None);
+        assert_eq!(decode(&[0x70, 0x47], 0, false).unwrap().len, 2);
+        assert_eq!(
+            decode(&[0x70, 0x47, 0xff], 0, false).unwrap().op,
+            Op::Bx { rm: 14 }
+        );
+    }
+
+    #[test]
+    fn modified_immediates() {
+        assert_eq!(thumb_expand_imm(0x0ab), (0xab, None));
+        assert_eq!(thumb_expand_imm(0x1ab), (0x00ab_00ab, None));
+        assert_eq!(thumb_expand_imm(0x2ab), (0xab00_ab00, None));
+        assert_eq!(thumb_expand_imm(0x3ab), (0xabab_abab, None));
+        assert_eq!(thumb_expand_imm(0x47f), (0xff00_0000, Some(true)));
+        assert_eq!(thumb_expand_imm(0x4ff), (0x7f80_0000, Some(false)));
+        assert_eq!(thumb_expand_imm(0xfff), (0x0000_01fe, Some(false)));
+        // mov.w r6, #0x7f800000
+        assert_eq!(
+            d(&[0xf04f, 0x46ff], 0, false).op,
+            Op::Dp {
+                op: DpOp::Mov,
+                s: false,
+                rd: Some(6),
+                rn: None,
+                src: Operand::Imm {
+                    value: 0x7f80_0000,
+                    carry: Some(false)
+                }
+            }
+        );
+        // ands.w r0, r1, #0xf0000000
+        assert_eq!(
+            d(&[0xf011, 0x4070], 0, false).op,
+            Op::Dp {
+                op: DpOp::And,
+                s: true,
+                rd: Some(0),
+                rn: Some(1),
+                src: Operand::Imm {
+                    value: 0xf000_0000,
+                    carry: Some(true)
+                }
+            }
+        );
+        // sub.w r0, r1, #0x4000: arithmetic never carries a carry-out hint
+        assert_eq!(
+            d(&[0xf5a1, 0x4080], 0, false).op,
+            Op::Dp {
+                op: DpOp::Sub,
+                s: false,
+                rd: Some(0),
+                rn: Some(1),
+                src: Operand::Imm {
+                    value: 0x4000,
+                    carry: None
+                }
+            }
+        );
+        // cmn.w r1, #0x7f0
+        assert_eq!(
+            d(&[0xf511, 0x6ffe], 0, false).op,
+            Op::Dp {
+                op: DpOp::Add,
+                s: true,
+                rd: None,
+                rn: Some(1),
+                src: Operand::Imm {
+                    value: 0x7f0,
+                    carry: None
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn flags_depend_on_it_state() {
+        // adds r0, r1, r2 / add r0, r1, r2 inside IT
+        let dp = |s| Op::Dp {
+            op: DpOp::Add,
+            s,
+            rd: Some(0),
+            rn: Some(1),
+            src: reg_op(2),
+        };
+        assert_eq!(d(&[0x1888], 0, false).op, dp(true));
+        assert_eq!(d(&[0x1888], 0, true).op, dp(false));
+        // lsrs r0, r1, #1
+        let sh = |s| Op::Dp {
+            op: DpOp::Mov,
+            s,
+            rd: Some(0),
+            rn: None,
+            src: Operand::Reg {
+                rm: 1,
+                shift: Shift::Lsr,
+                amount: 1,
+            },
+        };
+        assert_eq!(d(&[0x0848], 0, false).op, sh(true));
+        assert_eq!(d(&[0x0848], 0, true).op, sh(false));
+        // movs r1, r2 is LSL #0
+        assert_eq!(
+            d(&[0x0011], 0, false).op,
+            Op::Dp {
+                op: DpOp::Mov,
+                s: true,
+                rd: Some(1),
+                rn: None,
+                src: reg_op(2)
+            }
+        );
+        // add r0, pc / add sp, #508 / cmp never depend on IT
+        for in_it in [false, true] {
+            assert_eq!(
+                d(&[0x4478], 0, in_it).op,
+                Op::Dp {
+                    op: DpOp::Add,
+                    s: false,
+                    rd: Some(0),
+                    rn: Some(0),
+                    src: reg_op(15)
+                }
+            );
+            assert_eq!(
+                d(&[0xb07f], 0, in_it).op,
+                Op::Dp {
+                    op: DpOp::Add,
+                    s: false,
+                    rd: Some(13),
+                    rn: Some(13),
+                    src: imm_op(508)
+                }
+            );
+            assert_eq!(
+                d(&[0x2805], 0, in_it).op,
+                Op::Dp {
+                    op: DpOp::Sub,
+                    s: true,
+                    rd: None,
+                    rn: Some(0),
+                    src: imm_op(5)
+                }
+            );
+        }
+        // negs r0, r1
+        assert_eq!(
+            d(&[0x4248], 0, false).op,
+            Op::Dp {
+                op: DpOp::Rsb,
+                s: true,
+                rd: Some(0),
+                rn: Some(1),
+                src: imm_op(0)
+            }
+        );
+    }
+
+    #[test]
+    fn wide_data_processing() {
+        assert_eq!(text(&[0xf601, 0x70ff], 0), "add r0, r1, #4095");
+        assert_eq!(text(&[0xf6a1, 0x0001], 0), "sub r0, r1, #2049");
+        assert_eq!(
+            d(&[0xf6ca, 0x30cd], 0, false).op,
+            Op::Movt { rd: 0, imm: 0xabcd }
+        );
+        assert_eq!(text(&[0xeb18, 0x0f02], 0), "cmn r8, r2");
+        // mov.w r0, r1, asr #32
+        assert_eq!(
+            d(&[0xea4f, 0x0021], 0, false).op,
+            Op::Dp {
+                op: DpOp::Mov,
+                s: false,
+                rd: Some(0),
+                rn: None,
+                src: Operand::Reg {
+                    rm: 1,
+                    shift: Shift::Asr,
+                    amount: 32
+                }
+            }
+        );
+        assert_eq!(
+            d(&[0xfa41, 0xf002], 0, false).op,
+            Op::ShiftReg {
+                shift: Shift::Asr,
+                s: false,
+                rd: 0,
+                rn: 1,
+                rm: 2
+            }
+        );
+        assert_eq!(text(&[0xfb01, 0x3012], 0), "mls r0, r1, r2, r3");
+        assert_eq!(text(&[0xfbe2, 0x0103], 0), "umlal r0, r1, r2, r3");
+        assert_eq!(text(&[0xfb91, 0xf0f2], 0), "sdiv r0, r1, r2");
+        assert_eq!(text(&[0xf3c1, 0x0000], 0), "ubfx r0, r1, #0, #1");
+        assert_eq!(text(&[0xf36f, 0x001f], 0), "bfc r0, #0, #32");
+        assert_eq!(text(&[0xf301, 0x0000], 0), "ssat r0, #1, r1");
+        assert_eq!(text(&[0xfa51, 0xf0a2], 0), "uxtab r0, r1, r2, ror #16");
+    }
+
+    #[test]
+    fn memory() {
+        assert_eq!(text(&[0x6808], 0), "ldr r0, [r1]");
+        assert_eq!(text(&[0x5888], 0), "ldr r0, [r1, r2]");
+        assert_eq!(text(&[0xf8c1, 0x0fff], 0), "str r0, [r1, #4095]");
+        assert_eq!(
+            d(&[0xf84d, 0xed04], 0, false).op,
+            Op::Store {
+                rt: 14,
+                size: 4,
+                addr: Addr::Base {
+                    rn: 13,
+                    offset: Offset::Imm(-4),
+                    index: true,
+                    wback: true
+                }
+            }
+        );
+        assert_eq!(
+            d(&[0xf9b1, 0x0006], 0, false).op,
+            Op::Load {
+                rt: 0,
+                size: 2,
+                signed: true,
+                addr: base_imm(1, 6)
+            }
+        );
+        assert_eq!(text(&[0xe952, 0x01ff], 0), "ldrd r0, r1, [r2, #-1020]");
+        assert_eq!(text(&[0xe942, 0x0101], 0), "strd r0, r1, [r2, #-4]");
+        // ldrd r0, r1, [pc, #24] at 0x3e0 -> 0x3fc
+        assert_eq!(
+            d(&[0xe9df, 0x0106], 0x3e0, false).op,
+            Op::LoadDual {
+                rt: 0,
+                rt2: 1,
+                addr: Addr::Lit(0x3fc)
+            }
+        );
+        // adr r1, 0x404 at 0x3f8; ldr r3, [pc, #16] at 0x8002 -> 0x8014 (Align(pc+4, 4))
+        assert_eq!(
+            d(&[0xa102], 0x3f8, false).op,
+            Op::Adr {
+                rd: 1,
+                target: 0x404
+            }
+        );
+        assert_eq!(
+            d(&[0x4b04], 0x8002, false).op,
+            Op::Load {
+                rt: 3,
+                size: 4,
+                signed: false,
+                addr: Addr::Lit(0x8014)
+            }
+        );
+        assert_eq!(text(&[0xb401], 0), "push {r0}");
+        assert_eq!(
+            d(&[0xb5f0], 0, false).op,
+            Op::StoreMulti {
+                rn: 13,
+                regs: 0x40f0,
+                wback: true,
+                before: true
+            }
+        );
+        assert_eq!(
+            d(&[0xbdf0], 0, false).op,
+            Op::LoadMulti {
+                rn: 13,
+                regs: 0x80f0,
+                wback: true,
+                before: false
+            }
+        );
+        assert_eq!(text(&[0xc80e], 0), "ldmia r0!, {r1, r2, r3}");
+        // ldmia r0, {r0, r1}: no writeback when rn is in the list
+        assert_eq!(text(&[0xc803], 0), "ldmia r0, {r0, r1}");
+    }
+
+    #[test]
+    fn branches() {
+        assert_eq!(
+            d(&[0xf7ff, 0xbffc], 0x460, false).op,
+            Op::B {
+                cond: Cond::Al,
+                target: 0x45c
+            }
+        );
+        assert_eq!(
+            d(&[0xd0fa], 0x464, false).op,
+            Op::B {
+                cond: Cond::Eq,
+                target: 0x45c
+            }
+        );
+        assert_eq!(
+            d(&[0xf47f, 0xaff9], 0x466, false).op,
+            Op::B {
+                cond: Cond::Ne,
+                target: 0x45c
+            }
+        );
+        assert_eq!(
+            d(&[0xf7ff, 0xfff7], 0x46a, false).op,
+            Op::Bl { target: 0x45c }
+        );
+        assert_eq!(
+            d(&[0xf7fe, 0xfd9d], 0x191e, false).op,
+            Op::Bl { target: 0x45c }
+        );
+        assert_eq!(
+            d(&[0xb130], 0x4a0, false).op,
+            Op::Cbz {
+                nonzero: false,
+                rn: 0,
+                target: 0x4b0
+            }
+        );
+        assert_eq!(
+            d(&[0xe8d0, 0xf011], 0, false).op,
+            Op::TableBranch {
+                rn: 0,
+                rm: 1,
+                half: true
+            }
+        );
+        assert_eq!(
+            d(&[0xbf35], 0, false).op,
+            Op::It {
+                cond: Cond::Cc,
+                mask: 5
+            }
+        );
+        assert_eq!(text(&[0xbf35], 0), "itete cc");
+        assert_eq!(d(&[0x4770], 0, false).op, Op::Bx { rm: 14 });
+        assert_eq!(d(&[0x4798], 0, false).op, Op::Blx { rm: 3 });
+        // blx <label> switches to ARM state: not modelled
+        assert_eq!(
+            d(&[0xf000, 0xe800], 0, false),
+            Insn {
+                len: 4,
+                op: Op::Unsupported(0xf000_e800)
+            }
+        );
+    }
+
+    #[test]
+    fn misc() {
+        assert_eq!(d(&[0xbf00], 0, false).op, Op::Nop);
+        assert_eq!(d(&[0xf3af, 0x8000], 0, false).op, Op::Nop);
+        assert_eq!(d(&[0xbeab], 0, false).op, Op::Bkpt(0xab));
+        assert_eq!(d(&[0xdf01], 0, false).op, Op::Svc(1));
+        assert_eq!(d(&[0xde00], 0, false).op, Op::Udf);
+        assert_eq!(d(&[0xf7f0, 0xa000], 0, false).op, Op::Udf);
+        assert_eq!(d(&[0xb672], 0, false).op, Op::Unsupported(0xb672)); // cpsid i
+        assert_eq!(d(&[0xbf30], 0, false).op, Op::Unsupported(0xbf30)); // wfi
+        assert_eq!(
+            d(&[0xf3ef, 0x8010], 0, false).op,
+            Op::Unsupported(0xf3ef_8010)
+        ); // mrs
+        assert_eq!(d(&[0xee07, 0x0a90], 0, false).len, 4); // vmov
+    }
+
+    /// Every 16-bit encoding and a large sample of 32-bit ones decode (and print) without panicking,
+    /// with the length determined by the first halfword only.
+    #[test]
+    fn never_panics() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for hw1 in 0..=0xffffu32 {
+            let wide = hw1 >> 11 >= 0b11101;
+            let rounds = if wide { 64 } else { 1 };
+            for _ in 0..rounds {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hw2 = (seed >> 24) as u16;
+                let pc = (seed as u32) & !1;
+                for in_it in [false, true] {
+                    let insn = d(&[hw1 as u16, hw2], pc, in_it);
+                    assert_eq!(insn.len, if wide { 4 } else { 2 });
+                    assert!(!insn.to_string().is_empty());
+                    match insn.op {
+                        Op::B { target, .. } | Op::Bl { target } | Op::Cbz { target, .. } => {
+                            assert_eq!(target & 1, 0)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
