@@ -112,6 +112,26 @@ pub struct Func {
     pub unsupported: Option<String>,
     /// Number of fixed parameters is `nparams`; this one also takes variable arguments.
     pub variadic_def: bool,
+    /// Written in assembly (a `naked` function, or a body that is nothing but inline assembly
+    /// the front end has no meaning for): the function itself cannot be verified, but its
+    /// callers treat it like a function defined elsewhere.
+    pub opaque: bool,
+}
+
+/// One instruction of an inline assembly statement that the front end knows the meaning of: an
+/// observable event the binary must reproduce with the same instruction.
+#[derive(Clone, Debug)]
+pub struct AsmInsn {
+    /// The instruction without its register operand: `cpsid i`, `wfi`, `bkpt 3`, `mrs primask`,
+    /// `msr basepri`.
+    pub name: Rc<str>,
+    /// The value an MSR writes.
+    pub input: Option<Expr>,
+    /// The instruction produces a value (MRS): it is the value of the expression.
+    pub output: bool,
+    /// The statement lists `memory` among the things it clobbers: as far as memory is concerned
+    /// it is a call to an unknown function.
+    pub memory: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +213,12 @@ pub enum EK {
     VaStart(Box<Expr>),
     /// `va_arg(ap, type)`: the operand is the `va_list` lvalue, the expression type is `type`.
     VaArg(Box<Expr>),
+    /// The address of a new object with automatic storage whose size in bytes is the operand
+    /// (`alloca`, and the storage of a variable-length array).  The object lives until the
+    /// function returns.
+    Alloca(Box<Expr>),
+    /// A modelled inline assembly instruction; the value is what an MRS reads (32 bits).
+    Asm(Box<AsmInsn>),
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +321,8 @@ pub struct Program {
     pub int_enums: bool,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
+    /// Names of functions declared `__attribute__((returns_twice))`.
+    pub returns_twice: std::collections::HashSet<Rc<str>>,
     /// `restrict`-qualified pointer parameters of function definitions: (function, parameter).
     pub restrict_params: std::collections::HashSet<(u32, u32)>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.

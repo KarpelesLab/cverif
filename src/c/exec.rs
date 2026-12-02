@@ -339,7 +339,13 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
             | EK::BitNot(a)
             | EK::VaStart(a)
             | EK::VaArg(a)
+            | EK::Alloca(a)
             | EK::LogNot(a) => rv(a, out),
+            EK::Asm(a) => {
+                if let Some(x) = &a.input {
+                    rv(x, out);
+                }
+            }
             EK::Bin(_, a, b)
             | EK::PtrAdd(a, b, _)
             | EK::PtrDiff(a, b, _)
@@ -962,6 +968,11 @@ pub struct VolAccess {
     pub event: usize,
 }
 
+/// Functions that may return a second time, besides those declared `returns_twice`: the
+/// standard ones (which compilers recognise by name) and MicroPython's `nlr_push`, an
+/// assembly routine with the same contract.
+pub const RETURNS_TWICE: &[&str] = &["setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "vfork", "nlr_push"];
+
 /// Event name of a call through a pointer to unknown code.
 pub const INDIRECT: &str = "<indirect call>";
 
@@ -1265,6 +1276,11 @@ impl<'a> CExec<'a> {
     /// Read memory as the C program sees it at this point.
     pub fn read_bytes(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
         self.read(ctx, addr, size)
+    }
+
+    /// A new object of `n` bytes with automatic storage (`alloca`, a variable-length array).
+    fn alloca(&mut self, _ctx: &mut Ctx, _n: T) -> R<T> {
+        Err(Stop::Unsupported("alloca".into()))
     }
 
     /// A fresh private object for a temporary (structure results, compound literals).
@@ -1918,6 +1934,44 @@ impl<'a> CExec<'a> {
                 ctx.mem_write(&mut self.mem, a, 4, next);
                 Ok(ctx.tm.trunc(raw, p.bits(e.ty)))
             }
+            EK::Alloca(size) => {
+                let n = self.eval(ctx, size)?;
+                self.alloca(ctx, n)
+            }
+            EK::Asm(a) => {
+                let mut args = Vec::new();
+                if let Some(x) = &a.input {
+                    args.push((self.eval(ctx, x)?, false));
+                }
+                self.pending_masks.clear();
+                let name = format!("asm:{}", a.name);
+                let ret = a.output.then_some((32, false));
+                let r = if a.memory {
+                    // Like a call to an unknown function, as far as memory is concerned.
+                    self.event(ctx, &name, args, ret, false)
+                } else {
+                    let k = self.events.len();
+                    let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
+                    self.events.push(Event {
+                        name,
+                        args,
+                        arg_masks: Vec::new(),
+                        writes: Vec::new(),
+                        epoch: self.mem.epoch,
+                        ret,
+                        noreturn: false,
+                        escaped: Vec::new(),
+                        exposed: self.mem.exposed.clone(),
+                        asm: Some(false),
+                        returns_twice: false,
+                    });
+                    ret.map(|r| r.0)
+                };
+                if let Some(ev) = self.events.last_mut() {
+                    ev.asm = Some(a.memory);
+                }
+                Ok(r.unwrap_or_else(|| ctx.tm.konst(32, 0)))
+            }
         }
     }
 
@@ -2098,7 +2152,7 @@ impl<'a> CExec<'a> {
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
-        if f.body.is_some() {
+        if f.body.is_some() && !f.opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -2269,9 +2323,21 @@ impl<'a> CExec<'a> {
             return Ok(t);
         }
         let ret = self.event_ret(e, ret_ty)?.filter(|_| !noreturn);
+        let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
+        if twice && self.frames.len() > 1 {
+            // The frame that would be re-entered is the binary's, and which function of the
+            // binary that is depends on what the compiler inlined.
+            return Err(Stop::Unsupported(format!(
+                "call to {}, which may return twice, from a function inlined into the one under verification",
+                f.name
+            )));
+        }
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
             return Err(Stop::Halt);
+        }
+        if twice && let Some(ev) = self.events.last_mut() {
+            ev.returns_twice = true;
         }
         self.event_result(ctx, ret_ty, r)
     }
@@ -2417,6 +2483,8 @@ impl<'a> CExec<'a> {
             noreturn,
             escaped,
             exposed: self.mem.exposed.clone(),
+            asm: None,
+            returns_twice: false,
         });
         // The callee may have changed any world memory.
         self.mem.epoch += 1;

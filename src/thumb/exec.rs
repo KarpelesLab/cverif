@@ -4,7 +4,7 @@
 //! decided through [`Ctx::branch`], so a path forks exactly where the path
 //! condition does not determine the outcome.
 
-use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, decode};
+use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
 use crate::term::T;
@@ -18,6 +18,15 @@ pub enum Exit {
     Trap,
     /// Stopped on arrival at a cut address (a loop head chosen by the driver).
     Cut(u32),
+    /// A system instruction (`cpsid i`, `wfi`, `mrs r0, primask`, ...): an observable event the
+    /// source must make with the same inline assembly statement.  `name` is the instruction
+    /// without its register operand, `arg` the value of the register an MSR writes, `out` the
+    /// register an MRS loads.  Execution resumes at the next instruction.
+    Asm {
+        name: String,
+        arg: Option<T>,
+        out: Option<Reg>,
+    },
 }
 
 pub enum Callee {
@@ -90,6 +99,21 @@ pub struct Machine {
     pub at_start: bool,
     /// Targets of backward jumps taken so far.
     pub back_targets: Vec<u32>,
+    /// Number of events (calls, system instructions) matched so far; kept by the driver.
+    pub nev: u32,
+    /// Accesses to the function's stack since tracing was switched on.
+    pub trace: Option<Vec<StackAcc>>,
+}
+
+/// One access to the stack frame.
+#[derive(Clone, Copy, Debug)]
+pub struct StackAcc {
+    pub write: bool,
+    /// Offset from the entry stack pointer; None when it is not a constant.
+    pub off: Option<i64>,
+    pub size: u8,
+    /// Number of events that preceded the access.
+    pub ev: u32,
 }
 
 /// The machine state when control reached a cut address.
@@ -199,6 +223,22 @@ impl Machine {
             cut_snaps: Vec::new(),
             at_start: false,
             back_targets: Vec::new(),
+            nev: 0,
+            trace: None,
+        }
+    }
+
+    fn trace_stack(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
+        if self.trace.is_none() || ctx.region(addr) != ctx.region(self.sp0) {
+            return;
+        }
+        let off = match ctx.private_split(addr) {
+            Some((base, off)) if base == self.sp0 => ctx.tm.as_const(off).map(|d| d as u32 as i32 as i64),
+            _ => None,
+        };
+        let ev = self.nev;
+        if let Some(t) = &mut self.trace {
+            t.push(StackAcc { write, off, size, ev });
         }
     }
 
@@ -836,6 +876,7 @@ impl Machine {
             self.vol_pos += 1;
             return self.vol[self.vol_pos - 1].val;
         }
+        self.trace_stack(ctx, addr, size, false);
         load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
     }
 
@@ -883,6 +924,7 @@ impl Machine {
             return;
         }
         self.check_stack_write(ctx, addr, size);
+        self.trace_stack(ctx, addr, size, true);
         ctx.mem_write(&mut self.mem, addr, size, val);
     }
 
@@ -1306,7 +1348,36 @@ impl Machine {
             }
             Op::Nop => Flow::Next,
             Op::Udf => Flow::Exit(Exit::Trap),
-            Op::Bkpt(_) | Op::Svc(_) | Op::Unsupported(_) => {
+            Op::Bkpt(n) => Flow::Exit(Exit::Asm {
+                name: format!("bkpt {n}"),
+                arg: None,
+                out: None,
+            }),
+            Op::Svc(n) => Flow::Exit(Exit::Asm {
+                name: format!("svc {n}"),
+                arg: None,
+                out: None,
+            }),
+            Op::Sys(op) => {
+                let Some(name) = op.event_name() else {
+                    return Err(Stop::Unsupported(format!("instruction `{insn}` at {:#x}", self.pc)));
+                };
+                let (arg, out) = match op {
+                    SysOp::Mrs { rd, .. } => (None, Some(rd)),
+                    // A write to a stack pointer or to CONTROL (which selects the stack) changes
+                    // the stack under the running function.
+                    SysOp::Msr { sysm: 8 | 9 | 20, .. } => {
+                        return Err(Stop::Unsupported(format!(
+                            "instruction `{insn}` at {:#x}: switching stacks is not modelled",
+                            self.pc
+                        )));
+                    }
+                    SysOp::Msr { rn, .. } => (Some(self.reg(ctx, rn)), None),
+                    _ => (None, None),
+                };
+                Flow::Exit(Exit::Asm { name, arg, out })
+            }
+            Op::Unsupported(_) => {
                 return Err(Stop::Unsupported(format!("instruction `{insn}` at {:#x}", self.pc)));
             }
         })
@@ -1539,7 +1610,12 @@ impl Machine {
                 }
                 Flow::Jump(t) => self.jump(ctx, image, t, lr0, classify, None)?,
                 Flow::CallTo(t) => self.jump(ctx, image, t, lr0, classify, Some(next))?,
-                Flow::Exit(e) => Some(e),
+                Flow::Exit(e) => {
+                    if matches!(e, Exit::Asm { .. }) {
+                        self.pc = next;
+                    }
+                    Some(e)
+                }
             };
             if let Some(e) = exit {
                 return Ok(e);

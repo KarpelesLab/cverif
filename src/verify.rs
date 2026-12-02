@@ -240,6 +240,116 @@ struct Job<'a> {
     ret_slot: Option<T>,
     lr0: T,
     mmio: &'a [(u32, u32)],
+    /// What the paths explored so far do to the stack frame after calls that may return twice.
+    rt: std::cell::RefCell<Vec<RtPath>>,
+}
+
+/// Calls that may return a second time (`setjmp`, MicroPython's `nlr_push`).
+///
+/// Such a call is modelled as an ordinary call to unknown code that returns an unknown value,
+/// and each path that continues from it is proved like any other.  That proof is about the
+/// *first* return.  The second return — a callee of a later call jumps back — resumes the same
+/// code in a state that differs from the one the proof started from, and the proof carries
+/// over only as far as the two states agree on what the path uses:
+///
+/// * Callee-saved registers and the stack pointer are those of the first return: restoring
+///   them is the contract of the routine (assumed, it is assembly).  Caller-saved registers
+///   and flags are unknown in both.
+/// * World memory is whatever the code that ran in between left there.  The proof assumes
+///   nothing about it (every call havocs it), and the two sides agree on it because the paths
+///   that ran in between were proved up to the call that jumped.
+/// * Locals whose address the callee can reach hold unknown but equal contents on both sides.
+/// * The source's other locals hold their values of the first return if the program did not
+///   modify them since, and indeterminate values otherwise (C11 7.13.2.1p3): assuming the old
+///   values, as the proof does, is one of the behaviours the standard allows.
+/// * The binary's stack frame is *not* restored.  A slot the path reads after the call must
+///   therefore still hold what it held at the first return: no path may store to it between
+///   the first return and a later call.  This is checked here, across all paths of the
+///   function; a function for which it fails (a `volatile` local kept across the jump, or a
+///   compiler unaware of the second return reusing a slot) is not reported as proved.
+struct RtPath {
+    /// Address the call returns to.
+    site: u32,
+    name: String,
+    /// Stack ranges (offset from the entry stack pointer, size) the path reads after the call
+    /// without having written them since, if the call may have returned a non-zero value on
+    /// it (a second return never yields zero).
+    reads: Vec<(i64, u8)>,
+    reads_unknown: bool,
+    /// Stack ranges the path stores to after the call and before a later call.
+    writes: Vec<(i64, u8)>,
+    writes_unknown: bool,
+}
+
+/// Record what a finished path did to the frame after each call that may return twice.
+fn record_rt(ctx: &mut Ctx, job: &Job, m: &Machine, esc: &Escapes, sites: &[(u32, usize, String, Option<T>)], k: usize) {
+    let Some(trace) = &m.trace else { return };
+    for (site, start, name, ret) in sites {
+        let reader = match ret {
+            Some(r) => {
+                let z = ctx.tm.konst(ctx.tm.width(*r), 0);
+                let zero = ctx.tm.eq(*r, z);
+                !ctx.implied(zero)
+            }
+            None => true,
+        };
+        let mut p = RtPath {
+            site: *site,
+            name: name.clone(),
+            reads: Vec::new(),
+            reads_unknown: false,
+            writes: Vec::new(),
+            writes_unknown: false,
+        };
+        let mut written: Vec<(i64, i64)> = Vec::new();
+        for a in &trace[*start..] {
+            match (a.write, a.off) {
+                (true, Some(o)) => {
+                    written.push((o, o + a.size as i64));
+                    if (a.ev as usize) < k {
+                        p.writes.push((o, a.size));
+                    }
+                }
+                (true, None) => p.writes_unknown |= (a.ev as usize) < k,
+                (false, Some(o)) => {
+                    let end = o + a.size as i64;
+                    // Contents of objects the callee can reach are unknown-but-equal in the model.
+                    let escaped = esc.map.values().any(|&(_, d, size)| o >= d && end <= d + size as i64);
+                    if reader && !escaped && !written.iter().any(|&(lo, hi)| o >= lo && end <= hi) {
+                        p.reads.push((o, a.size));
+                    }
+                }
+                (false, None) => p.reads_unknown |= reader,
+            }
+        }
+        job.rt.borrow_mut().push(p);
+    }
+}
+
+/// Does some path read, after a call that may return twice, a stack slot that a path
+/// overwrites between the first return and a later call?
+fn rt_conflict(paths: &[RtPath]) -> Option<String> {
+    for p in paths {
+        let same = || paths.iter().filter(|q| q.site == p.site);
+        let any_write = same().any(|q| q.writes_unknown || !q.writes.is_empty());
+        let hit = if p.reads_unknown && any_write || !p.reads.is_empty() && same().any(|q| q.writes_unknown) {
+            Some("a computed stack address".to_string())
+        } else {
+            p.reads.iter().find_map(|&(o, n)| {
+                same()
+                    .flat_map(|q| q.writes.iter())
+                    .any(|&(w, wn)| o < w + wn as i64 && w < o + n as i64)
+                    .then(|| format!("offset {o} from the entry stack pointer"))
+            })
+        };
+        if let Some(at) = hit {
+            return Some(format!(
+                "{} may return a second time: the code after it reads the stack frame at {at}, which the function overwrites before a later call (the frame is not restored by the jump back)",
+                p.name
+            ));
+        }
+    }
+    None
 }
 
 /// The memory the caller provides for a structure result ends with the structure: the binary
@@ -586,6 +696,14 @@ fn match_value(
     }
 }
 
+/// What the source does at an event, for messages: "calling f", "executing `cpsid i`".
+fn doing(ev: &Event) -> String {
+    match ev.name.strip_prefix("asm:") {
+        Some(insn) if ev.asm.is_some() => format!("executing `{insn}`"),
+        _ => format!("calling {}", ev.name),
+    }
+}
+
 fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     let sp = m.regs[13];
@@ -615,6 +733,12 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
         };
         match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
     }
+    match_memory(ctx, job, cx, esc, m, ev, k)
+}
+
+/// Memory as the callee of event `k` sees it must be the same on both sides.
+fn match_memory(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
+    let sp = m.regs[13];
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
     compare_world(
         ctx,
@@ -665,15 +789,7 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
 /// written to every local it can reach (both sides continue with the same fresh contents) and to
 /// its own stack arguments.
 fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usize) {
-    for obj in &ev.escaped {
-        let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
-            continue;
-        };
-        for &(off, size, v) in &obj.post {
-            let a = ctx.tm.add_const(bb, off as u64);
-            ctx.mem_write(&mut m.mem, a, size, v);
-        }
-    }
+    after_escaped(ctx, esc, m, ev);
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     let sp = m.regs[13];
     for loc in arg_locs(&widths) {
@@ -687,6 +803,20 @@ fn after_call(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event, k: usiz
             let v = ctx.event_sym(&format!("clob{k}.stk{off}"), 32);
             let a = ctx.tm.add_const(sp, off as u64);
             ctx.mem_write(&mut m.mem, a, 4, v);
+        }
+    }
+}
+
+/// The callee of an event may have written to every local it can reach: both sides continue
+/// with the same fresh contents.
+fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
+    for obj in &ev.escaped {
+        let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
+            continue;
+        };
+        for &(off, size, v) in &obj.post {
+            let a = ctx.tm.add_const(bb, off as u64);
+            ctx.mem_write(&mut m.mem, a, size, v);
         }
     }
 }
@@ -1095,7 +1225,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let has_body = p
                     .funcs
                     .iter()
-                    .any(|f| f.body.is_some() && *f.name == *base_name(&s.name));
+                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name));
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 if has_body || s.name.starts_with("OUTLINED_FUNCTION_") {
@@ -1138,8 +1268,71 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut k = 0usize;
     let mut helper_calls = 0usize;
     let mut esc = Escapes::default();
+    // Calls that may return twice made so far: (return address, position in the machine's
+    // trace of stack accesses, callee, the symbol standing for the value returned).
+    let mut rt_sites: Vec<(u32, usize, String, Option<T>)> = Vec::new();
+    // The binary's copies of the locals the outside world can reach after an event.
+    let exposed_in_binary = |esc: &Escapes, ev: &Event| -> Vec<Exposed> {
+        ev.exposed
+            .iter()
+            .filter_map(|e| {
+                esc.map.get(&e.base).map(|&(bb, _, size)| Exposed {
+                    base: bb,
+                    size,
+                    since: e.since,
+                })
+            })
+            .collect()
+    };
     loop {
+        m.nev = k as u32;
         match m.run(ctx, job.image, job.lr0, &classify)? {
+            Exit::Asm { name, arg, out } => {
+                check_result_slot(ctx, job, &m)?;
+                let full = format!("asm:{name}");
+                let Some(ev) = cx.events.get(k).filter(|ev| ev.asm.is_some() && ev.name == full) else {
+                    return Err(Stop::Mismatch(
+                        match cx.events.get(k) {
+                            Some(ev) => format!("binary executes `{name}` where the source is {}", doing(ev)),
+                            None => format!("binary executes `{name}`, which the source does not do at this point"),
+                        },
+                        None,
+                    ));
+                };
+                check_volatile(ctx, &cx, &m, k)?;
+                match (arg, ev.args.first()) {
+                    (Some(got), Some(&(want, _))) => {
+                        let want = ctx.tm.resize(want, 32, false);
+                        prove_eq(ctx, want, got, &format!("value written by `{name}` (event #{})", k + 1))?;
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(Stop::Mismatch(
+                            format!("binary executes `{name}` with different operands than the source"),
+                            None,
+                        ));
+                    }
+                }
+                if ev.asm == Some(true) {
+                    // The statement clobbers memory: what was stored before it must be in
+                    // place, and nothing read before it is known afterwards.
+                    match_memory(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
+                    m.mem.world.clear();
+                    m.mem.epoch = ev.epoch + 1;
+                    m.mem.exposed = exposed_in_binary(&esc, ev);
+                    after_escaped(ctx, &esc, &mut m, ev);
+                }
+                if let Some(rd) = out {
+                    let Some((sym, _)) = ev.ret else {
+                        return Err(Stop::Mismatch(
+                            format!("binary executes `{name}` with different operands than the source"),
+                            None,
+                        ));
+                    };
+                    m.regs[rd as usize] = ctx.tm.resize(sym, 32, false);
+                }
+                k += 1;
+            }
             Exit::Call { name } => {
                 check_result_slot(ctx, job, &m)?;
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
@@ -1159,9 +1352,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         None,
                     ));
                 };
-                if ev.name != name {
+                if ev.name != name || ev.asm.is_some() {
                     return Err(Stop::Mismatch(
-                        format!("binary calls {name} where the source calls {}", ev.name),
+                        format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
                     ));
                 }
@@ -1178,18 +1371,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
                 m.mem.world.clear();
                 m.mem.epoch = ev.epoch + 1;
-                // The binary's copies of the locals the outside world can now reach.
-                m.mem.exposed = ev
-                    .exposed
-                    .iter()
-                    .filter_map(|e| {
-                        esc.map.get(&e.base).map(|&(bb, _, size)| Exposed {
-                            base: bb,
-                            size,
-                            since: e.since,
-                        })
-                    })
-                    .collect();
+                m.mem.exposed = exposed_in_binary(&esc, ev);
                 k += 1;
                 if ev.noreturn {
                     break;
@@ -1206,6 +1388,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 };
                 after_call(ctx, &esc, &mut m, ev, k - 1);
                 m.finish_call(ctx, k - 1, lo, hi);
+                if ev.returns_twice {
+                    if ctl.init.is_some() || !ctl.c_cuts.is_empty() || !ctl.m_cuts.is_empty() {
+                        return Err(cut_error("the loop calls a function that may return twice"));
+                    }
+                    let at = m.trace.get_or_insert_with(Vec::new).len();
+                    rt_sites.push((m.resume_pc(), at, ev.name.clone(), ev.ret.map(|r| r.0)));
+                }
             }
             Exit::Cut(pc) => {
                 let Some(b) = c_cut else {
@@ -1242,7 +1431,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 };
                 if ev.name != "<trap>" {
                     return Err(Stop::Mismatch(
-                        format!("binary traps (udf) where the source calls {}", ev.name),
+                        format!("binary traps (udf) where the source is {}", doing(ev)),
                         None,
                     ));
                 }
@@ -1267,10 +1456,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }
                 if let Some(ev) = cx.events.get(k) {
-                    return Err(Stop::Mismatch(
-                        format!("binary returns without calling {}", ev.name),
-                        None,
-                    ));
+                    return Err(Stop::Mismatch(format!("binary returns without {}", doing(ev)), None));
                 }
                 if halted {
                     return Err(Stop::Mismatch(
@@ -1369,6 +1555,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         &format!("callee-saved register {name} at return"),
                     )?;
                 }
+                record_rt(ctx, job, &m, &esc, &rt_sites, k);
                 let res = PathResult {
                     cov: cx.cov.clone(),
                     insns: m.covered.clone(),
@@ -1388,6 +1575,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             None,
         ));
     }
+    record_rt(ctx, job, &m, &esc, &rt_sites, k);
     let res = PathResult {
         cov: cx.cov.clone(),
         insns: m.covered.clone(),
@@ -1589,6 +1777,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         ret_slot,
         lr0,
         mmio: &opts.mmio,
+        rt: Default::default(),
     };
     let mut bounded: Option<String> = None;
     let mut inconclusive: Option<String> = None;
@@ -1610,6 +1799,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         inconclusive = None;
         why_inconclusive = None;
         crate::explain::report::begin_round();
+        job.rt.borrow_mut().clear();
         out.report.paths = 0;
         out.report.undefined_paths = 0;
         loop {
@@ -1765,7 +1955,9 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     }
     out.report.paths = out.report.paths.max(best_paths);
     if out.report.status == Status::Proved {
-        if let Some(why) = inconclusive {
+        if let Some(why) = rt_conflict(&job.rt.borrow()) {
+            out.report.status = Status::Inconclusive(why);
+        } else if let Some(why) = inconclusive {
             out.report.status = Status::Inconclusive(why);
         } else if let Some(why) = bounded {
             out.report.status = Status::Bounded(format!("{why}; {} paths proved", out.report.paths));

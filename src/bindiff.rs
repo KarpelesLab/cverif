@@ -1504,6 +1504,7 @@ fn describe(e: &Exit) -> String {
         Exit::Trap => "traps".into(),
         Exit::Call { name } => format!("calls {name}"),
         Exit::Cut(a) => format!("stops at {a:#x}"),
+        Exit::Asm { name, .. } => format!("executes `{name}`"),
     }
 }
 
@@ -1888,6 +1889,32 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                     break;
                 }
                 after_call(ctx, job, facts, &mut p, na, k);
+                k += 1;
+            }
+            (
+                Exit::Asm {
+                    name: na,
+                    arg: aa,
+                    out: oa,
+                },
+                Exit::Asm {
+                    name: nb,
+                    arg: ab,
+                    out: ob,
+                },
+            ) if na == nb && aa.is_some() == ab.is_some() && oa.is_some() == ob.is_some() => {
+                // A system instruction: the same one on both sides, with everything observable
+                // done before it in place, the same value written and the same unknown value read.
+                let what = format!("at `{na}` (event #{})", k + 1);
+                compare_effects(ctx, job, facts, &mut p, &what)?;
+                if let (Some(va), Some(vb)) = (*aa, *ab) {
+                    prove_same(ctx, sp, va, vb, &format!("value written {what}"))?;
+                }
+                if let (Some(ra), Some(rb)) = (*oa, *ob) {
+                    let v = ctx.named_sym(&format!("ret{k}:asm:{na}"), 32);
+                    p.m[0].regs[ra as usize] = v;
+                    p.m[1].regs[rb as usize] = v;
+                }
                 k += 1;
             }
             _ => {

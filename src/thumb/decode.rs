@@ -165,6 +165,64 @@ pub enum Addr {
     },
 }
 
+/// System instructions of the M profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysOp {
+    /// CPSIE (`enable`) / CPSID on PRIMASK (`i`) and FAULTMASK (`f`).
+    Cps { enable: bool, i: bool, f: bool },
+    Wfi,
+    Wfe,
+    Sev,
+    Yield,
+    /// Barriers; the option field is `sy` (the only one the M profile defines).
+    Dsb,
+    Dmb,
+    Isb,
+    /// rd = special register `sysm`.
+    Mrs { rd: Reg, sysm: u8 },
+    /// Special register `sysm` = rn.
+    Msr { rn: Reg, sysm: u8 },
+}
+
+/// Name of the special register an MRS / MSR selects, for those that are modelled.
+pub fn sysm_name(sysm: u8) -> Option<&'static str> {
+    Some(match sysm {
+        5 => "ipsr",
+        8 => "msp",
+        9 => "psp",
+        16 => "primask",
+        17 => "basepri",
+        18 => "basepri_max",
+        19 => "faultmask",
+        20 => "control",
+        _ => return None,
+    })
+}
+
+impl SysOp {
+    /// The instruction as an assembler writes it, operands excluded for MRS / MSR: the name
+    /// under which the instruction is an observable event.
+    pub fn event_name(self) -> Option<String> {
+        Some(match self {
+            SysOp::Cps { enable, i, f } => format!(
+                "cps{} {}{}",
+                if enable { "ie" } else { "id" },
+                if i { "i" } else { "" },
+                if f { "f" } else { "" }
+            ),
+            SysOp::Wfi => "wfi".into(),
+            SysOp::Wfe => "wfe".into(),
+            SysOp::Sev => "sev".into(),
+            SysOp::Yield => "yield".into(),
+            SysOp::Dsb => "dsb".into(),
+            SysOp::Dmb => "dmb".into(),
+            SysOp::Isb => "isb".into(),
+            SysOp::Mrs { sysm, .. } => format!("mrs {}", sysm_name(sysm)?),
+            SysOp::Msr { sysm, .. } => format!("msr {}", sysm_name(sysm)?),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Generic data processing. rd=None for compare forms (CMP=Sub, CMN=Add, TST=And, TEQ=Eor, always s=true).
@@ -370,7 +428,10 @@ pub enum Op {
     Bkpt(u8),
     Svc(u8),
     Udf,
-    /// Recognised as a valid length but not modelled (cpsid, mrs/msr, coprocessor/FP, ldrex, etc). Holds raw encoding
+    /// A system instruction whose only effect is on processor state outside the registers and
+    /// memory a C program sees.
+    Sys(SysOp),
+    /// Recognised as a valid length but not modelled (coprocessor/FP, ldrex, etc). Holds raw encoding
     /// (16-bit: the halfword; 32-bit: first halfword in the high 16 bits).
     Unsupported(u32),
 }
@@ -839,14 +900,25 @@ fn decode16_misc(hw: u32, pc: u32) -> Option<Op> {
                     cond: Cond::from_bits(first),
                     mask,
                 }
-            } else if first == 0 {
-                Op::Nop
             } else {
-                // YIELD / WFE / WFI / SEV and unallocated hints.
-                return None;
+                match first {
+                    0 => Op::Nop,
+                    1 => Op::Sys(SysOp::Yield),
+                    2 => Op::Sys(SysOp::Wfe),
+                    3 => Op::Sys(SysOp::Wfi),
+                    4 => Op::Sys(SysOp::Sev),
+                    // unallocated hints
+                    _ => return None,
+                }
             }
         }
-        // CPS and unallocated encodings.
+        // CPS: 1011 0110 011 im 0 A I F (the A bit does not exist in the M profile).
+        0b0110 if hw & 0xffec == 0xb660 && hw & 3 != 0 => Op::Sys(SysOp::Cps {
+            enable: hw & 0x10 == 0,
+            i: hw & 2 != 0,
+            f: hw & 1 != 0,
+        }),
+        // unallocated encodings
         _ => return None,
     })
 }
@@ -1068,12 +1140,40 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                     cond: Cond::from_bits(cond as u8),
                     target: branch_target(pc, sext(imm, 21)),
                 })
-            } else if hw1 == 0xf3af && hw2 == 0x8000 {
-                Some(Op::Nop)
+            } else if hw1 == 0xf3af && hw2 & 0xff00 == 0x8000 {
+                match hw2 & 0xff {
+                    0 => Some(Op::Nop),
+                    1 => Some(Op::Sys(SysOp::Yield)),
+                    2 => Some(Op::Sys(SysOp::Wfe)),
+                    3 => Some(Op::Sys(SysOp::Wfi)),
+                    4 => Some(Op::Sys(SysOp::Sev)),
+                    _ => None,
+                }
             } else if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
                 Some(Op::Udf)
+            } else if hw1 == 0xf3bf && hw2 & 0xff0f == 0x8f0f {
+                // Barriers with the full-system option; CLREX and other options are not modelled.
+                match (hw2 >> 4) & 15 {
+                    4 => Some(Op::Sys(SysOp::Dsb)),
+                    5 => Some(Op::Sys(SysOp::Dmb)),
+                    6 => Some(Op::Sys(SysOp::Isb)),
+                    _ => None,
+                }
+            } else if hw1 == 0xf3ef && hw2 & 0xf000 == 0x8000 {
+                let rd = ((hw2 >> 8) & 15) as Reg;
+                (rd != 13 && rd != 15).then_some(Op::Sys(SysOp::Mrs {
+                    rd,
+                    sysm: (hw2 & 0xff) as u8,
+                }))
+            } else if hw1 & 0xfff0 == 0xf380 && hw2 & 0xf300 == 0x8000 {
+                // MSR: the mask field (bits 11:10) selects APSR bits and is `10` for the others.
+                let rn = (hw1 & 15) as Reg;
+                (rn != 13 && rn != 15 && hw2 & 0x0c00 == 0x0800).then_some(Op::Sys(SysOp::Msr {
+                    rn,
+                    sysm: (hw2 & 0xff) as u8,
+                }))
             } else {
-                None // MSR / MRS / other hints / CLREX, DSB, DMB, ISB
+                None // other hints, CLREX
             }
         }
         (false, true) => Some(Op::B {
@@ -1670,6 +1770,17 @@ impl fmt::Display for Op {
             Op::Bkpt(n) => write!(f, "bkpt {n:#06x}"),
             Op::Svc(n) => write!(f, "svc {n}"),
             Op::Udf => f.write_str("udf"),
+            Op::Sys(op) => match op {
+                SysOp::Mrs { rd, sysm } => match sysm_name(sysm) {
+                    Some(n) => write!(f, "mrs {}, {n}", R(rd)),
+                    None => write!(f, "mrs {}, sysm{sysm}", R(rd)),
+                },
+                SysOp::Msr { rn, sysm } => match sysm_name(sysm) {
+                    Some(n) => write!(f, "msr {n}, {}", R(rn)),
+                    None => write!(f, "msr sysm{sysm}, {}", R(rn)),
+                },
+                other => f.write_str(&other.event_name().unwrap_or_default()),
+            },
             Op::Unsupported(raw) => write!(f, ".unsupported {raw:#x}"),
         }
     }
@@ -2053,9 +2164,32 @@ mod tests {
         assert_eq!(d(&[0xdf01], 0, false).op, Op::Svc(1));
         assert_eq!(d(&[0xde00], 0, false).op, Op::Udf);
         assert_eq!(d(&[0xf7f0, 0xa000], 0, false).op, Op::Udf);
-        assert_eq!(d(&[0xb672], 0, false).op, Op::Unsupported(0xb672)); // cpsid i
-        assert_eq!(d(&[0xbf30], 0, false).op, Op::Unsupported(0xbf30)); // wfi
-        assert_eq!(d(&[0xf3ef, 0x8010], 0, false).op, Op::Unsupported(0xf3ef_8010)); // mrs
+        assert_eq!(
+            d(&[0xb672], 0, false).op,
+            Op::Sys(SysOp::Cps {
+                enable: false,
+                i: true,
+                f: false
+            })
+        );
+        assert_eq!(
+            d(&[0xb661], 0, false).op,
+            Op::Sys(SysOp::Cps {
+                enable: true,
+                i: false,
+                f: true
+            })
+        );
+        assert_eq!(d(&[0xb670], 0, false).op, Op::Unsupported(0xb670)); // cpsid with no flag
+        assert_eq!(d(&[0xbf30], 0, false).op, Op::Sys(SysOp::Wfi));
+        assert_eq!(d(&[0xbf20], 0, false).op, Op::Sys(SysOp::Wfe));
+        assert_eq!(d(&[0xbf40], 0, false).op, Op::Sys(SysOp::Sev));
+        assert_eq!(d(&[0xf3bf, 0x8f4f], 0, false).op, Op::Sys(SysOp::Dsb));
+        assert_eq!(d(&[0xf3bf, 0x8f6f], 0, false).op, Op::Sys(SysOp::Isb));
+        assert_eq!(d(&[0xf3bf, 0x8f2f], 0, false).op, Op::Unsupported(0xf3bf_8f2f)); // clrex
+        assert_eq!(d(&[0xf3ef, 0x8010], 0, false).op, Op::Sys(SysOp::Mrs { rd: 0, sysm: 16 }));
+        assert_eq!(d(&[0xf383, 0x8810], 0, false).op, Op::Sys(SysOp::Msr { rn: 3, sysm: 16 }));
+        assert_eq!(d(&[0xf383, 0x8811], 0, false).op, Op::Sys(SysOp::Msr { rn: 3, sysm: 17 }));
         assert_eq!(d(&[0xee07, 0x0a90], 0, false).len, 4); // vmov
     }
 

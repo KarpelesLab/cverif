@@ -817,4 +817,11 @@ pub struct Event {
     pub escaped: Vec<Escaped>,
     /// The source's exposed objects once the call has been made.
     pub exposed: Vec<Exposed>,
+    /// The event is an inline assembly instruction rather than a call (the name starts with
+    /// `asm:`); the flag tells whether the statement clobbers memory.  Without that, world
+    /// memory is neither compared nor considered changed at the event: the compiler may move
+    /// ordinary stores across the statement.
+    pub asm: Option<bool>,
+    /// The callee may return a second time (`setjmp`): see `verify::RtLog`.
+    pub returns_twice: bool,
 }
