@@ -563,7 +563,9 @@ read:
      with; character types, unions and compatible types excepted) is assumed
      like any other "no undefined behaviour" condition;
   2. the rest of the compilers' model (store after load, store after store,
-     structures of unrelated types are distinct objects) is tried last, never
+     structures of unrelated types are distinct objects, and members of two
+     structure types are told apart by the structure types even when the
+     members themselves have the same type or a character type) is tried last, never
      on a path where the source provably accesses one object with both
      types, and every result that needed it says `(assuming strict-aliasing)`
      (`"assumes"` in the JSON, and a count in the summary).
@@ -586,7 +588,9 @@ read:
   when it still differs on its own it is verified again through its callers
   with its code followed on both sides (`as called from ...`). This is sound
   because each caller is itself verified to pass what the source passes, and
-  nothing else can reach the function. Nothing of the kind is done for a
+  nothing else can reach the function: the function's line therefore lists its
+  callers among what it rests on (`modulo c: MISMATCH` when a caller is not
+  proved). Nothing of the kind is done for a
   function with external linkage, one whose address is taken, or one in a
   unit with a function the front end could not read.
 
