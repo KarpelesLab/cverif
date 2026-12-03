@@ -399,7 +399,7 @@ fn pure_conditions(p: &Program, e: &Expr, want: bool, out: &mut Vec<(Expr, bool)
 
 /// Both polarities of every comparison between local variables and constants that the
 /// function branches on.  Evaluating one reads only local variables and cannot be undefined.
-fn simple_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
+fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     fn leaf(p: &Program, e: &Expr) -> bool {
         match &e.kind {
             EK::Const(_) => true,
@@ -430,8 +430,41 @@ fn simple_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    // A variable a `switch` selects on, as a state machine's state: it may stay within the
+    // values the cases name (the compiler is free to treat the rest alike, and its code then
+    // stores one of them where the source keeps whatever the variable held).
+    for b in &body.blocks {
+        if let Term::Switch(e, cases, _) = &b.term
+            && leaf(p, e)
+            && !matches!(e.kind, EK::Const(_))
+            && !cases.is_empty()
+            && out.len() < 8
+        {
+            let signed = p.is_signed(e.ty);
+            let key = |v: u64| if signed { (v as i64) as i128 } else { v as i128 };
+            let (Some(lo), Some(hi)) = (
+                cases.iter().map(|c| c.0).min_by_key(|&v| key(v)),
+                cases.iter().map(|c| c.1).max_by_key(|&v| key(v)),
+            ) else {
+                continue;
+            };
+            let konst = |v: u64| Expr {
+                kind: EK::Const(v),
+                ty: e.ty,
+                loc: e.loc,
+            };
+            let cmp = |op: BinOp, a: Expr, b: Expr| Expr {
+                kind: EK::Bin(op, Box::new(a), Box::new(b)),
+                ty: crate::c::ast::INT,
+                loc: e.loc,
+            };
+            out.push((cmp(BinOp::Le, e.clone(), konst(hi)), true));
+            out.push((cmp(BinOp::Lt, e.clone(), konst(lo)), false));
+        }
+    }
+    out.extend(constant_ranges(p, fid, body));
     for e in found {
-        if seen.insert(format!("{:?}", e.kind)) && out.len() < 40 {
+        if seen.insert(format!("{:?}", e.kind)) && out.len() < 56 {
             out.push((e.clone(), true));
             out.push((e.clone(), false));
             // A loop counting up to a bound keeps `i <= n`, though it tests `i < n`.
@@ -443,6 +476,118 @@ fn simple_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
                 out.push((weak, false));
             }
         }
+    }
+    out
+}
+
+/// Locals that are only ever given constant values (the state of a state machine): each
+/// stays between the least and the greatest of them, once it has been given one.  As every
+/// fact these are guesses, proved or dropped with the rest of the relation.
+fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
+    fn op_loc(items: &[(u32, Expr)]) -> crate::c::lex::Loc {
+        items.first().map(|i| i.1.loc).unwrap_or_default()
+    }
+    // variable -> (its type and where, the constants assigned), None once anything else is done to it
+    let mut vars: BTreeMap<u32, Option<(Expr, Vec<u64>)>> = BTreeMap::new();
+    fn constant(e: &Expr) -> Option<u64> {
+        match &e.kind {
+            EK::Const(k) => Some(*k),
+            EK::Cast(x) => constant(x),
+            _ => None,
+        }
+    }
+    fn walk(e: &Expr, vars: &mut BTreeMap<u32, Option<(Expr, Vec<u64>)>>) {
+        match &e.kind {
+            EK::Assign(l, r) if matches!(l.kind, EK::Local(_)) => {
+                let EK::Local(v) = l.kind else { unreachable!() };
+                match (
+                    constant(r),
+                    vars.entry(v).or_insert_with(|| Some(((**l).clone(), Vec::new()))),
+                ) {
+                    (Some(k), Some((_, ks))) => ks.push(k),
+                    (_, slot) => *slot = None,
+                }
+                walk(r, vars);
+            }
+            // (read)
+            EK::Load(x) if matches!(x.kind, EK::Local(_)) => {}
+            // (anything else done with the variable: its address taken, modified in place)
+            EK::Local(v) => {
+                vars.insert(*v, None);
+            }
+            _ => e.children().into_iter().for_each(|c| walk(c, vars)),
+        }
+    }
+    for b in &body.blocks {
+        for op in &b.ops {
+            match &op.kind {
+                crate::c::ast::OpKind::Eval(e) => walk(e, &mut vars),
+                crate::c::ast::OpKind::Init { var, items, zero } => {
+                    let local = &p.funcs[fid as usize].locals[*var as usize];
+                    let lv = Expr {
+                        kind: EK::Local(*var),
+                        ty: local.ty,
+                        loc: op_loc(items),
+                    };
+                    let k = match &items[..] {
+                        [] if *zero => Some(0),
+                        [(0, e)] => constant(e),
+                        _ => None,
+                    };
+                    match (k, vars.entry(*var).or_insert_with(|| Some((lv, Vec::new())))) {
+                        (Some(k), Some((_, ks))) => ks.push(k),
+                        (_, slot) => *slot = None,
+                    }
+                    items.iter().for_each(|i| walk(&i.1, &mut vars));
+                }
+            }
+        }
+        match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(e, &mut vars),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (lv, ks) in vars.into_values().flatten() {
+        let w = p.size_of(lv.ty).unwrap_or(0) * 8;
+        if ks.len() < 2 || !(8..=32).contains(&w) || p.is_volatile(lv.ty) || p.is_float(lv.ty) || out.len() >= 8 {
+            continue;
+        }
+        let signed = p.is_signed(lv.ty);
+        let key = |v: u64| {
+            let v = v & crate::term::mask(w as u8);
+            if signed {
+                crate::term::sext64(v, w as u8) as i128
+            } else {
+                v as i128
+            }
+        };
+        let (lo, hi) = (
+            ks.iter().copied().min_by_key(|&v| key(v)).expect("two constants"),
+            ks.iter().copied().max_by_key(|&v| key(v)).expect("two constants"),
+        );
+        let ty = lv.ty;
+        let loc = lv.loc;
+        let load = Expr {
+            kind: EK::Load(Box::new(lv)),
+            ty,
+            loc,
+        };
+        let cmp = |op: BinOp, k: u64| Expr {
+            kind: EK::Bin(
+                op,
+                Box::new(load.clone()),
+                Box::new(Expr {
+                    kind: EK::Const(k),
+                    ty,
+                    loc,
+                }),
+            ),
+            ty: crate::c::ast::INT,
+            loc,
+        };
+        out.push((cmp(BinOp::Le, hi), true));
+        out.push((cmp(BinOp::Lt, lo), false));
     }
     out
 }
@@ -1436,7 +1581,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         pred,
         pred_exprs,
         exprs,
-        facts: simple_facts(p, f.body.as_ref()?),
+        facts: simple_facts(p, job.fid, f.body.as_ref()?),
         fail_facts: BTreeSet::new(),
         assumed: Vec::new(),
         world_same,
@@ -1768,6 +1913,12 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             _ => false,
         };
         if !ok {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && !cut.fail_facts.contains(&k) && k < 2 {
+                eprintln!(
+                    "    fact {k} refuted: {:?} clean {clean}",
+                    v.as_ref().map(|v| ctx.tm.show(*v))
+                );
+            }
             cut.fail_facts.insert(k);
         }
     }
