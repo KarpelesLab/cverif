@@ -387,6 +387,9 @@ impl<'a> Cache<'a> {
         }
         for &g in &globals {
             let at = self.env.global_addr[g as usize];
+            if let Some(parts) = self.env.split.get(&g) {
+                let _ = write!(d, "split {parts:?};");
+            }
             let _ = write!(
                 d,
                 "G{g} {} unit {:?} at {at:?} frozen {:?};",

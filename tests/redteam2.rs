@@ -416,3 +416,10 @@ fn two_allocations_are_two_blocks() {
 fn objects_handed_to_a_callee_are_aligned() {
     case("align", &["f", "f2", "f3"], &[]);
 }
+
+/// A structure the compiler broke up into one object per member (LLVM's `st.0`, `st.1`,
+/// ...) is located member by member; a binary that reads another member is wrong.
+#[test]
+fn structure_split_into_its_members() {
+    case("split", &["get2", "get3"], &["set", "get"]);
+}

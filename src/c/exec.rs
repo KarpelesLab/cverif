@@ -13,6 +13,10 @@ use std::collections::{HashMap, HashSet};
 pub struct CEnv<'a> {
     pub prog: &'a Program,
     pub global_addr: Vec<Option<u32>>,
+    /// Structures the compiler broke up into one object per member (LLVM's `name.0`,
+    /// `name.1`, ...): (offset in the structure, size, address) of each part.  Such a structure
+    /// has no address; only its members do.
+    pub split: HashMap<u32, Vec<(u32, u32, u32)>>,
     pub func_addr: Vec<Option<u32>>,
     pub str_addr: Vec<Option<u32>>,
     /// Read-only data as the *source* defines it: (address, bytes).
@@ -603,6 +607,7 @@ impl<'a> CEnv<'a> {
         }
         let mut env = CEnv {
             prog,
+            split: split_globals(prog, image, &global_addr),
             global_addr,
             func_addr,
             str_addr,
@@ -2175,6 +2180,25 @@ impl<'a> CExec<'a> {
                 Ok((a, bounds))
             }
             EK::Member(b, off) => {
+                // A member of a structure the compiler broke up: the part that holds it.
+                let (mut root, mut total) = (&**b, *off);
+                while let EK::Member(inner, o) = &root.kind {
+                    (root, total) = (&**inner, total + *o);
+                }
+                if let EK::Global(g) = root.kind
+                    && let Some(parts) = self.env.split.get(&g)
+                {
+                    let size = p.size_of(e.ty).unwrap_or(u32::MAX);
+                    let Some(&(o, n, addr)) = (parts.iter()).find(|x| total >= x.0 && (total - x.0).saturating_add(size) <= x.1)
+                    else {
+                        return self.unsupported(
+                            "member of a structure that the compiler broke up into separate objects and did not keep",
+                            e,
+                        );
+                    };
+                    let base = ctx.tm.konst(32, addr as u64);
+                    return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
+                }
                 let (a, bounds) = self.lvalue(ctx, b)?;
                 Ok((ctx.tm.add_const(a, *off as u64), bounds))
             }
@@ -3702,4 +3726,108 @@ impl<'a> CExec<'a> {
             }
         }
     }
+}
+
+/// The scalar and array members of structure type `ty`, nested structures flattened:
+/// (offset, size).  None if it has a union, a bit-field or an incomplete member.
+fn leaves(prog: &Program, ty: TypeId, base: u32, out: &mut Vec<(u32, u32)>) -> Option<()> {
+    match prog.ty(ty) {
+        Type::Record(r) => {
+            let r = &prog.records[*r as usize];
+            if r.is_union || !r.complete {
+                return None;
+            }
+            for f in &r.fields {
+                if f.bits.is_some() {
+                    return None;
+                }
+                leaves(prog, f.ty, base + f.offset, out)?;
+            }
+        }
+        _ => out.push((base, prog.size_of(ty)?)),
+    }
+    Some(())
+}
+
+/// Structures with static storage that have no symbol of their own but whose members do:
+/// LLVM replaces a structure whose address is never used as a whole by one object per member
+/// that the program uses, named `name.N` in the order of the members.  A part is bound to a
+/// member only if the sizes leave a single way to do it, and if its initial contents in the
+/// image are the member's in the source.
+fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> HashMap<u32, Vec<(u32, u32, u32)>> {
+    let mut out = HashMap::new();
+    let mut parts: HashMap<&str, Vec<(u32, &crate::image::Symbol)>> = HashMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind != crate::image::SymKind::Func) {
+        if let Some((base, n)) = s.name.rsplit_once('.')
+            && let Ok(n) = n.parse::<u32>()
+        {
+            parts.entry(base).or_default().push((n, s));
+        }
+    }
+    if parts.is_empty() {
+        return out;
+    }
+    for (i, g) in prog.globals.iter().enumerate() {
+        if global_addr[i].is_some() || !g.defined || g.is_volatile || image.object(&g.name).is_some() {
+            continue;
+        }
+        // (Two objects of the name, in two files: which parts are whose is not known.)
+        if prog.globals.iter().filter(|o| o.defined && o.name == g.name).count() != 1 {
+            continue;
+        }
+        let Some(syms) = parts.get(&*g.name) else { continue };
+        let mut syms = syms.clone();
+        syms.sort_by_key(|s| s.0);
+        if syms.windows(2).any(|w| w[0].0 == w[1].0) {
+            continue;
+        }
+        let mut fields = Vec::new();
+        if !matches!(prog.ty(g.ty), Type::Record(_)) || leaves(prog, g.ty, 0, &mut fields).is_none() {
+            continue;
+        }
+        // Order-preserving assignments of the parts to members of the same size: ways[k][j] =
+        // number of ways to place parts k.. on members j.. (capped at 2).
+        let (np, nf) = (syms.len(), fields.len());
+        if np > nf {
+            continue;
+        }
+        let mut ways = vec![vec![0u8; nf + 2]; np + 1];
+        ways[np] = vec![1; nf + 2];
+        for k in (0..np).rev() {
+            for j in (0..nf).rev() {
+                let here = if syms[k].1.size == fields[j].1 { ways[k + 1][j + 1] } else { 0 };
+                ways[k][j] = (here + ways[k][j + 1]).min(2);
+            }
+        }
+        if ways[0][0] != 1 {
+            continue;
+        }
+        let mut bound = Vec::new();
+        let mut j = 0;
+        for (k, (_, sym)) in syms.iter().enumerate() {
+            while !(sym.size == fields[j].1 && ways[k + 1][j + 1] == 1) {
+                j += 1;
+            }
+            bound.push((fields[j].0, fields[j].1, sym.addr));
+            j += 1;
+        }
+        // Initial contents.  (An address in the initialiser is not compared here: refuse.)
+        let init = g.init.as_ref();
+        if init.is_some_and(|x| !x.relocs.is_empty()) {
+            continue;
+        }
+        let same = bound.iter().all(|&(off, size, addr)| {
+            let want: Vec<u8> = (off..off + size)
+                .map(|o| init.and_then(|x| x.bytes.get(o as usize).copied()).unwrap_or(0))
+                .collect();
+            match image.read(addr, size) {
+                Some(have) => have == &want[..],
+                None => want.iter().all(|&b| b == 0),
+            }
+        });
+        if same {
+            out.insert(i as u32, bound);
+        }
+    }
+    out
 }
