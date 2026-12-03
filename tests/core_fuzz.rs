@@ -1943,7 +1943,9 @@ fn normal_form_shape(r: &mut Rng, n: u8) -> E {
         // Disjoint or overlapping bits.
         13 => {
             let j = 1 + r.below(n as u64 - 1) as u8;
-            let lo = zx(Extract(bx(b), 0, j + r.below(2) as u8 - r.below(2) as u8), n);
+            // (One bit more or fewer than j, but never none: there is no value of width 0.)
+            let lw = (j + r.below(2) as u8 - r.below(2) as u8).max(1);
+            let lo = zx(Extract(bx(b), 0, lw), n);
             bin(B::Or, ShC(0, bx(a), j as u32), lo)
         }
         // A wide value put back together from its halves, with and without a correction.
