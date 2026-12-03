@@ -199,11 +199,19 @@ impl Terms {
         // Flatten operands that are themselves sums or constants.
         if terms
             .iter()
-            .any(|&(t, _)| matches!(self.node(t), Node::Sum(..) | Node::Const(_)))
+            .any(|&(t, _)| matches!(self.node(t), Node::Sum(..) | Node::Const(_)) || (w > 1 && matches!(self.node(t), Node::Not(_))))
         {
             let mut flat = Vec::with_capacity(terms.len() + 4);
             for (t, c) in terms {
                 match self.node(t) {
+                    // In a sum, `~x` is `-x - 1` (two's complement, any width; no side
+                    // condition): `a + ~b` and `a - b - 1` are one term.
+                    Node::Not(x) if w > 1 => {
+                        let (ts, k2) = self.linear(*x);
+                        let nc = c.wrapping_neg();
+                        flat.extend(ts.iter().map(|&(y, cy)| (y, cy.wrapping_mul(nc))));
+                        k = k.wrapping_add(k2.wrapping_add(1).wrapping_mul(nc));
+                    }
                     Node::Sum(ts, k2) => {
                         flat.extend(ts.iter().map(|&(x, cx)| (x, cx.wrapping_mul(c))));
                         k = k.wrapping_add(k2.wrapping_mul(c));
@@ -1933,6 +1941,91 @@ impl Terms {
         }
         let z = self.konst(w, 0);
         self.ne(t, z)
+    }
+
+    // ----- substitution -------------------------------------------------------
+
+    /// `t` with every occurrence of a key of `map` replaced by its value (of the same width),
+    /// rebuilt through the constructors so that what the replacement makes trivial folds
+    /// away.  The result equals `t` wherever each key equals its value.  (Loads and
+    /// floating-point operations are left as they are.)
+    pub fn subst(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
+        let mut stack = vec![(t, false)];
+        while let Some((x, ready)) = stack.pop() {
+            if memo.contains_key(&x) {
+                continue;
+            }
+            if let Some(&v) = map.get(&x) {
+                memo.insert(x, v);
+                continue;
+            }
+            let (node, w) = (self.node(x).clone(), self.width(x));
+            let kids: Vec<T> = match &node {
+                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) => Vec::new(),
+                Node::Sum(ts, _) => ts.iter().map(|p| p.0).collect(),
+                Node::Mul(a, b)
+                | Node::UDiv(a, b)
+                | Node::SDiv(a, b)
+                | Node::And(a, b)
+                | Node::Or(a, b)
+                | Node::Xor(a, b)
+                | Node::Shl(a, b)
+                | Node::LShr(a, b)
+                | Node::AShr(a, b)
+                | Node::Eq(a, b)
+                | Node::Ult(a, b)
+                | Node::Slt(a, b)
+                | Node::Concat(a, b) => vec![*a, *b],
+                Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Clz(a) => vec![*a],
+                Node::Ite(c, a, b) => vec![*c, *a, *b],
+            };
+            if !ready && !kids.is_empty() {
+                stack.push((x, true));
+                stack.extend(kids.iter().filter(|k| !memo.contains_key(k)).map(|&k| (k, false)));
+                continue;
+            }
+            if kids.iter().all(|k| memo[k] == *k) {
+                memo.insert(x, x);
+                continue;
+            }
+            let m = |k: &T| memo[k];
+            let r = match &node {
+                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) => x,
+                Node::Sum(ts, k) => {
+                    let mut acc = self.konst(w, *k);
+                    for (a, c) in ts.iter() {
+                        let c = self.konst(w, *c);
+                        let p = self.mul(m(a), c);
+                        acc = self.add(acc, p);
+                    }
+                    acc
+                }
+                Node::Mul(a, b) => self.mul(m(a), m(b)),
+                Node::UDiv(a, b) => self.udiv(m(a), m(b)),
+                Node::SDiv(a, b) => self.sdiv(m(a), m(b)),
+                Node::And(a, b) => self.and(m(a), m(b)),
+                Node::Or(a, b) => self.or(m(a), m(b)),
+                Node::Xor(a, b) => self.xor(m(a), m(b)),
+                Node::Shl(a, b) => self.shl(m(a), m(b)),
+                Node::LShr(a, b) => self.lshr(m(a), m(b)),
+                Node::AShr(a, b) => self.ashr(m(a), m(b)),
+                Node::Eq(a, b) => self.eq(m(a), m(b)),
+                Node::Ult(a, b) => self.ult(m(a), m(b)),
+                Node::Slt(a, b) => self.slt(m(a), m(b)),
+                Node::Concat(a, b) => self.concat(m(a), m(b)),
+                Node::Not(a) => self.not(m(a)),
+                Node::Extract(a, lo) => self.extract(m(a), *lo, w),
+                Node::ZExt(a) => self.zext(m(a), w),
+                Node::SExt(a) => self.sext(m(a), w),
+                Node::Clz(a) => self.clz(m(a)),
+                Node::Ite(c, a, b) => self.ite(m(c), m(a), m(b)),
+            };
+            debug_assert_eq!(self.width(r), w);
+            // (A constructor that gives another width than the node had would be a defect
+            // here: keep the original rather than build an ill-formed term.)
+            memo.insert(x, if self.width(r) == w { r } else { x });
+        }
+        memo[&t]
     }
 
     // ----- evaluation ---------------------------------------------------------

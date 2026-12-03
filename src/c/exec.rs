@@ -701,7 +701,12 @@ impl<'a> CEnv<'a> {
             }
         }
         if merged.len() <= 4 {
+            // (Constants the source has and the image does not are placed outside it.)
+            let outside: Vec<(u32, u32)> = (self.rom_ranges.iter().copied())
+                .filter(|r| !merged.iter().any(|s| r.0 >= s.0 && r.1 <= s.1))
+                .collect();
             self.no_store = merged;
+            self.no_store.extend(outside);
             return;
         }
         for i in 0..self.rom_ranges.len() {
@@ -3546,6 +3551,16 @@ impl<'a> CExec<'a> {
             if let Some(size) = p.size_of(l.ty) {
                 self.local_shapes
                     .insert(base, (size, p.align_of(l.ty).clamp(1, 8), name.clone()));
+            }
+            // A variable is aligned as its type requires (C11 6.2.8); where the binary keeps
+            // it is checked against that when the two are identified.
+            let align = p.align_of(l.ty).clamp(1, 8);
+            if align > 1 && align.is_power_of_two() {
+                let bits = align.trailing_zeros() as u8;
+                let low = ctx.tm.extract(base, 0, bits);
+                let zero = ctx.tm.konst(bits, 0);
+                let ok = ctx.tm.eq(low, zero);
+                ctx.assume(ok)?;
             }
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             self.obj_types.insert(base, l.ty);

@@ -948,6 +948,14 @@ fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
     if ctx.check(never).is_ok() {
         return Ok(());
     }
+    if std::env::var("CVERIF_DEBUG").is_ok_and(|v| v == "2") {
+        eprintln!("cannot bind {} to {}:", ctx.tm.show(base), ctx.tm.show(bb));
+        for (n, l) in [("pc", ctx.pc.clone()), ("ub", ctx.ub.clone())] {
+            for t in l {
+                eprintln!("  {n}: {}", ctx.tm.show(t));
+            }
+        }
+    }
     Err(Stop::Unsupported(format!(
         "{what}: the binary keeps {name} at {}, which contradicts what the source assumes about that address (its alignment, or that other pointers differ from it)",
         ctx.tm.show(bb)
@@ -2878,11 +2886,16 @@ fn verify_following(
 ) -> FuncOutcome {
     // Callees followed on both sides when comparing their calls does not do: all but those
     // the linker may replace, and those the model cannot execute (inline assembly, an
-    // unmodelled construct) where the binary has them under their own symbol: their calls
+    // unmodelled construct, assembly compared as a block, which is looked for in that
+    // function's own code) where the binary has them under their own symbol: their calls
     // stay events whatever the mode, and they are reported on their own as unverified.
     let pinned = |f: usize| {
         env.replaceable.get(f).copied().unwrap_or(false)
-            || (f as u32 != fid && prog.funcs[f].unsupported.is_some() && env.callable.get(f).copied().unwrap_or(false))
+            || (f as u32 != fid
+                && (prog.funcs[f].unsupported.is_some()
+                    || prog.funcs[f].asm.is_some()
+                    || !prog.funcs[f].asm_blocks.is_empty())
+                && env.callable.get(f).copied().unwrap_or(false))
     };
     let none = std::sync::Arc::new((0..prog.funcs.len()).map(pinned).collect::<Vec<bool>>());
     if std::env::var_os("CVERIF_DEBUG").is_some() {

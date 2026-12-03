@@ -1,0 +1,81 @@
+//! Functions that used to end without a verdict: goals the prover gave up on at any budget,
+//! and source shapes the model refused.  Own reproducers of what MicroPython has.
+//!
+//! Needs `arm-none-eabi-gcc`; skipped without it.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const GCC: &str = "arm-none-eabi-gcc";
+
+fn have_gcc() -> bool {
+    Command::new(GCC).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/gaps").join(name)
+}
+
+/// Compile under a name of its own, so that tests running at the same time share nothing.
+fn build(src: &Path, flags: &[&str]) -> Image {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gaps");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!("{}-{}.o", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+    let out = Command::new(GCC)
+        .args(["-mthumb", "-ffreestanding", "-c"])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    image
+}
+
+fn check(image: &Image, src: &Path) -> Report {
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(image)).expect("parse C");
+    let opts = Options {
+        work_limit: 30_000,
+        jobs: 2,
+        ..Default::default()
+    };
+    verify(&prog, image, &opts)
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter()).map(|f| format!("  {:?} {}: {}\n", f.status, f.name, f.status.detail())).collect()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name}")).status
+}
+
+#[test]
+fn sign_masks_and_complements_in_sums() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("arith.c");
+    for flags in [["-mcpu=cortex-m3", "-Os"], ["-mcpu=cortex-m3", "-O2"], ["-mcpu=cortex-m0plus", "-Os"]] {
+        let r = check(&build(&src, &flags), &src);
+        for f in ["floor_div", "not_in_sum", "gather"] {
+            assert_eq!(*status(&r, f), Status::Proved, "{flags:?}: {f}\n{}", describe(&r));
+        }
+        for (mutant, f) in [(1, "floor_div"), (2, "floor_div"), (3, "not_in_sum"), (4, "gather")] {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{flags:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

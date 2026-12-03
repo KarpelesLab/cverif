@@ -786,6 +786,68 @@ fn constructors_small_widths_exhaustive() {
     }
 }
 
+/// `Terms::subst`: replacing a term by the constant it equals under an assignment, and a
+/// one-bit term by its truth value, changes no value under that assignment.  This is what
+/// the prover's use of path facts rests on (`Ctx::check`).  Random trees at machine widths,
+/// and every assignment at small widths.
+#[test]
+fn substitution_of_known_terms() {
+    let mut r = Rng::new(seed(7));
+    for round in 0..iters(60) {
+        let small = round % 2 == 0;
+        let w = if small { r.pick(&[2u8, 3, 4]) } else { r.pick(&[8u8, 16, 32]) };
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: true,
+            maxw: 2 * w,
+        };
+        let all: Vec<REnv> = if small {
+            (0..1u64 << (2 * w))
+                .flat_map(|a| [a, a | 1 << 62])
+                .map(|a| REnv {
+                    exhaustive: Some(a),
+                    ..REnv::new(0)
+                })
+                .collect()
+        } else {
+            envs(round, 24)
+        };
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for _ in 0..60 {
+            let (ew, d0) = (r.pick(&cfg.widths), 2 + r.below(3) as u32);
+            let e = generate(&mut r, ew, d0, &cfg);
+            // What is "known": two terms of the same symbols, one of them a condition.
+            let (d1, d2) = (1 + r.below(2) as u32, 1 + r.below(2) as u32);
+            let known = [generate(&mut r, 1, d1, &cfg), generate(&mut r, w, d2, &cfg)];
+            let t = build(&e, &mut tm, &mut sy);
+            let kt: Vec<T> = known.iter().map(|k| build(k, &mut tm, &mut sy)).collect();
+            for env in &all {
+                let (vals, tenv) = reference(&[&e, &known[0], &known[1]], env, &tm, &sy);
+                let mut map = HashMap::new();
+                for (i, &k) in kt.iter().enumerate() {
+                    if !matches!(tm.node(k), Node::Const(_)) {
+                        let c = tm.konst(tm.width(k), vals[i + 1]);
+                        map.insert(k, c);
+                    }
+                }
+                let t2 = tm.subst(t, &map, &mut HashMap::new());
+                assert_eq!(tm.width(t2), tm.width(t));
+                let got = tm.eval(t2, &tenv, &mut HashMap::new());
+                assert_eq!(
+                    got,
+                    vals[0],
+                    "substitution changed a value\n  term: {}\n  after: {}",
+                    tm.show(t),
+                    tm.show(t2)
+                );
+            }
+        }
+    }
+}
+
 /// Loads, their pieces and their reassembly: the rules that split and merge memory reads.
 #[test]
 fn constructors_memory_shapes() {
