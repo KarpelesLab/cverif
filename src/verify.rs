@@ -533,6 +533,12 @@ fn asm_keeps(image: &Image, addr: u32) -> u16 {
 ///   the first return and a later call.  This is checked here, across all paths of the
 ///   function; a function for which it fails (a `volatile` local kept across the jump, or a
 ///   compiler unaware of the second return reusing a slot) is not reported as proved.
+/// * The call may be made by a function inlined into the one under verification (or followed
+///   into, on both sides).  The argument is the same, with one more fact: once the source
+///   activation that made the call has ended, jumping back to it is undefined (C11
+///   7.13.2.1p2).  So only stores and calls made before that activation ends can precede a
+///   second return; what the code does to the stack afterwards is not held against it.  The
+///   reads after the call are all checked, whichever activation makes them.
 struct RtPath {
     /// Address the call returns to.
     site: u32,
@@ -556,11 +562,15 @@ fn record_rt(
     job: &Job,
     m: &Machine,
     esc: &Escapes,
-    sites: &[(u32, usize, String, Option<T>)],
+    sites: &[(u32, usize, String, Option<T>, usize)],
+    ended: &[(usize, usize)],
     k: usize,
 ) {
     let Some(trace) = &m.trace else { return };
-    for (site, start, name, ret) in sites {
+    for (site, start, name, ret, ev) in sites {
+        // Once the activation that made the call has ended in the source, a jump back to it
+        // is undefined: only what happens before that can precede a second return.
+        let k = (ended.iter().find(|e| e.0 == *ev)).map_or(k, |e| e.1.min(k));
         let reader = match ret {
             Some(r) => {
                 let z = ctx.tm.konst(ctx.tm.width(*r), 0);
@@ -582,7 +592,11 @@ fn record_rt(
         for a in &trace[*start..] {
             match (a.write, a.off) {
                 // A later call (see `mark_call`): the stack pointer there.
-                (true, Some(o)) if a.size == 0 => p.freed = p.freed.max(o),
+                (true, Some(o)) if a.size == 0 => {
+                    if (a.ev as usize) < k {
+                        p.freed = p.freed.max(o)
+                    }
+                }
                 (true, Some(o)) => {
                     written.push((o, o + a.size as i64));
                     if (a.ev as usize) < k {
@@ -1965,7 +1979,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut esc = Escapes::default();
     // Calls that may return twice made so far: (return address, position in the machine's
     // trace of stack accesses, callee, the symbol standing for the value returned).
-    let mut rt_sites: Vec<(u32, usize, String, Option<T>)> = Vec::new();
+    let mut rt_sites: Vec<(u32, usize, String, Option<T>, usize)> = Vec::new();
     // The binary's copies of the locals the outside world can reach after an event.
     let exposed_in_binary = |esc: &Escapes, ev: &Event| -> Vec<Exposed> {
         ev.exposed
@@ -2215,7 +2229,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         return Err(cut_error("the loop calls a function that may return twice"));
                     }
                     let at = m.trace.get_or_insert_with(Vec::new).len();
-                    rt_sites.push((m.resume_pc(), at, ev.name.clone(), ev.ret.map(|r| r.0)));
+                    rt_sites.push((m.resume_pc(), at, ev.name.clone(), ev.ret.map(|r| r.0), k - 1));
                 }
             }
             Exit::Cut(pc) => {
@@ -2394,7 +2408,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         &format!("callee-saved register {name} at return"),
                     )?;
                 }
-                record_rt(ctx, job, &m, &esc, &rt_sites, k);
+                record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
                 let res = PathResult {
                     cov: cx.cov.clone(),
                     insns: m.covered.clone(),
@@ -2414,7 +2428,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             None,
         ));
     }
-    record_rt(ctx, job, &m, &esc, &rt_sites, k);
+    record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
     let res = PathResult {
         cov: cx.cov.clone(),
         insns: m.covered.clone(),

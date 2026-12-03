@@ -357,6 +357,14 @@ fn second_return_reads_a_slot_the_function_gave_up() {
     case("rt2", &["f2"], &[]);
 }
 
+/// The same when the call that may return twice is made by a function inlined into the one
+/// under verification.  An activation that has ended cannot be jumped back to (C11
+/// 7.13.2.1p2), so what the caller does to the stack after it is no concern: `h` is right.
+#[test]
+fn second_return_into_an_inlined_function() {
+    case("rt3", &["f2", "f3"], &["f", "h"]);
+}
+
 /// A caller may rely on the registers an assembly routine leaves alone, as the compiler
 /// does: the routine looked at must be the one the call reaches, not another of that name.
 /// (Found in this pass: the first symbol of the name was analysed.)

@@ -1234,6 +1234,12 @@ pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     pub mem: Mem,
     pub events: Vec<Event>,
+    /// Calls that may return twice, made from an activation that has since ended: (index of
+    /// the event, number of events made when the activation ended).  A second return after
+    /// that is undefined (C11 7.13.2.1p2).
+    pub rt_ended: Vec<(usize, usize)>,
+    /// Such calls made from activations still running: (index of the event, depth).
+    rt_open: Vec<(usize, usize)>,
     /// Coverage points reached on this path.
     pub cov: Vec<u32>,
     frames: Vec<Frame>,
@@ -1380,6 +1386,8 @@ impl<'a> CExec<'a> {
             env,
             mem: Mem::default(),
             events: Vec::new(),
+            rt_ended: Vec::new(),
+            rt_open: Vec::new(),
             cov: Vec::new(),
             frames: Vec::new(),
             prev: Vec::new(),
@@ -2306,6 +2314,16 @@ impl<'a> CExec<'a> {
                 if e.ty == VOID {
                     return Ok(v);
                 }
+                // A structure passed to a function defined in another translation unit: the two
+                // units' declarations of the type must be compatible (C11 6.2.7), so it is the
+                // same object representation.
+                if matches!(p.ty(e.ty), Type::Record(_))
+                    && matches!(p.ty(x.ty), Type::Record(_))
+                    && p.size_of(e.ty).is_some()
+                    && p.size_of(e.ty) == p.size_of(x.ty)
+                {
+                    return Ok(v);
+                }
                 if !p.is_scalar(e.ty) || !p.is_scalar(x.ty) {
                     return self.unsupported("cast of a non-scalar value", e);
                 }
@@ -3067,14 +3085,6 @@ impl<'a> CExec<'a> {
                 vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
             });
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
-        if twice && self.frames.len() > 1 {
-            // The frame that would be re-entered is the binary's, and which function of the
-            // binary that is depends on what the compiler inlined.
-            return Err(Stop::Unsupported(format!(
-                "call to {}, which may return twice, from a function inlined into the one under verification",
-                f.name
-            )));
-        }
         if opaque
             && !twice
             // (a definition the linker may replace says nothing about the one that runs)
@@ -3106,6 +3116,7 @@ impl<'a> CExec<'a> {
         }
         if twice && let Some(ev) = self.events.last_mut() {
             ev.returns_twice = true;
+            self.rt_open.push((self.events.len() - 1, self.frames.len()));
         }
         self.event_result(ctx, ret_ty, r)
     }
@@ -3566,6 +3577,11 @@ impl<'a> CExec<'a> {
             self.va_areas.remove(&base);
             self.escaped.retain(|&e| e != base);
             self.mem.exposed.retain(|e| e.base != base);
+        }
+        let depth = self.frames.len();
+        while let Some(&(ev, _)) = self.rt_open.last().filter(|o| o.1 >= depth) {
+            self.rt_open.pop();
+            self.rt_ended.push((ev, self.events.len()));
         }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
