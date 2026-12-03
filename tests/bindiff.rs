@@ -7,7 +7,7 @@
 //! assertions are about what may never happen (a difference reported in an unchanged pure
 //! function) and the measured rates are printed, not asserted.
 
-use cverif::bindiff::{Assumptions, Comparison, Options, Verdict, compare};
+use cverif::bindiff::{Assumptions, Comparison, Options, Route, Verdict, compare};
 use cverif::image::Image;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -888,7 +888,15 @@ fn two_sources() {
         .join()
         .unwrap();
     assert_eq!(c.source_changed, ["patched", "shift_code"], "{}", describe(&c));
-    assert_eq!(c.source_affected, ["caller"], "{}", describe(&c));
+    // `caller` calls the patched function: its own code is unchanged, and the report says
+    // what it rests on.
+    assert!(c.source_affected.is_empty(), "{}", describe(&c));
+    let caller = c.func("caller").unwrap();
+    assert!(
+        caller.is_equivalent() && caller.modulo.iter().any(|m| m.0 == "patched" && m.1 == "DIFFERENT"),
+        "{}",
+        describe(&c)
+    );
     let p = c.func("patched").unwrap();
     assert!(matches!(p.verdict, Verdict::Different(_)), "{}", describe(&c));
     assert!(
@@ -907,6 +915,119 @@ fn two_sources() {
         );
     }
     assert!(got_only(&c, &["patched", "caller"]), "{}", describe(&c));
+}
+
+/// A review with one source per image (tests/corpus/bindiff/review.c): what the sources say
+/// differently is found exactly, and each function is decided by the cheapest means that
+/// decides it.
+#[test]
+fn two_source_review() {
+    let tc = GCC_M3;
+    if !tc.available() {
+        return;
+    }
+    // The two versions as two files, as a reviewer has them: the lines under `#ifdef NEW`
+    // are in the new one only, those under its `#else` in the old one only.
+    let version = |new: bool| -> PathBuf {
+        let text = std::fs::read_to_string(corpus("bindiff/review.c")).unwrap();
+        let mut keep = true;
+        let mut o = String::new();
+        for l in text.lines() {
+            match l.trim() {
+                "#ifdef NEW" => keep = new,
+                "#else" => keep = !new,
+                "#endif" => keep = true,
+                _ if keep => {
+                    o.push_str(l);
+                    o.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let dir = tmp(&format!(
+            "review-{}-{}",
+            if new { "new" } else { "old" },
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("review.c");
+        std::fs::write(&path, o).unwrap();
+        path
+    };
+    let (src_old, src_new) = (version(false), version(true));
+    for level in ["-Os", "-O2"] {
+        let (old, new) = (
+            tc.build(&src_old, level, &["-DOLD"]),
+            tc.build(&src_new, level, &["-DNEW"]),
+        );
+        let (a, b) = (load(&old), load(&new));
+        let (src_old, src_new) = (src_old.clone(), src_new.clone());
+        let c = std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let parse = |image: &Image, file: &Path| {
+                    let copts = cverif::c::Options {
+                        include_dirs: vec![corpus("include")],
+                        short_enums: image.short_enums,
+                        ..Default::default()
+                    };
+                    cverif::c::parse_files(&[file.to_path_buf()], &copts).expect("parse C")
+                };
+                let (pa, pb) = (parse(&a, &src_old), parse(&b, &src_new));
+                compare(&a, &b, Some((&pa, &pb)), &options(Assumptions::default()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let text = format!("{level}\n{}\n{}", describe(&c), c.render());
+        // White space, comments and position are no change; a line number is one, and is
+        // named as such; assembly is compared as text.
+        assert_eq!(
+            c.source_changed,
+            ["asm_changed", "lined", "patched", "quiet", "soft"],
+            "{text}"
+        );
+        let via = |n: &str| c.func(n).unwrap().via_source.clone().unwrap_or_default();
+        assert!(via("lined").contains("line numbers"), "{text}");
+        assert!(!via("patched").contains("line numbers"), "{text}");
+        let verdict = |n: &str| &c.func(n).unwrap().verdict;
+        for n in ["asm_changed", "patched", "inliner", "reads_knob"] {
+            assert!(matches!(verdict(n), Verdict::Different(_)), "{n}\n{text}");
+        }
+        // (The line number is an argument of a function the images do not define.)
+        assert!(
+            matches!(verdict("lined"), Verdict::Different(_) | Verdict::MayDiffer(_)),
+            "{text}"
+        );
+        for n in ["moved", "asm_same", "plain"] {
+            assert!(c.func(n).unwrap().is_equivalent(), "{n}\n{text}");
+        }
+        // The caller of a changed function is equivalent through the source, and says so:
+        // it was not compared as machine code.
+        let caller = c.func("caller").unwrap();
+        assert!(caller.is_equivalent(), "{text}");
+        assert!(caller.modulo.iter().any(|m| m.0 == "patched"), "{text}");
+        assert!(caller.route != Route::Machine, "{text}");
+        // ... but not where it has the changed code in place, with or without a symbol for
+        // the function it came from; nor where a constant or a declaration changed.
+        for n in ["inliner", "reads_knob", "uses_stop"] {
+            assert!(c.source_affected.iter().any(|x| x == n), "{n}\n{text}");
+            assert!(c.func(n).unwrap().route != Route::Source, "{n}\n{text}");
+        }
+        let sc = c.func("soft_caller").unwrap();
+        let calls_soft = sc.modulo.iter().any(|m| m.0 == "soft");
+        assert!(
+            matches!(sc.verdict, Verdict::Different(_)) || (sc.is_equivalent() && calls_soft),
+            "{text}"
+        );
+        if level == "-O2" {
+            assert!(matches!(sc.verdict, Verdict::Different(_)), "{text}");
+        }
+        assert!(
+            !c.source_affected.iter().any(|x| x == "caller" || x == "plain"),
+            "{text}"
+        );
+    }
 }
 
 fn got_only(c: &Comparison, allowed: &[&str]) -> bool {

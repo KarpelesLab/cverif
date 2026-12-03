@@ -160,6 +160,21 @@ pub enum Verdict {
     Removed,
 }
 
+/// How a pair of functions was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Both images match the source, and the two sources say the same about the function
+    /// and everything its proofs followed.
+    Source,
+    /// The same instructions, calling the same functions and holding the same addresses:
+    /// nothing was explored.
+    SameInstructions,
+    /// The machine code of the two was compared path by path.
+    Machine,
+    /// Not compared (only one image has the function).
+    None,
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncDiff {
     pub name: String,
@@ -177,6 +192,8 @@ pub struct FuncDiff {
     pub inlined: bool,
     /// How the source was used (three-way mode).
     pub via_source: Option<String>,
+    /// What settled the verdict.
+    pub route: Route,
     pub paths: usize,
     pub millis: u128,
     /// With `Options::explain`: the difference in detail and both listings.
@@ -239,9 +256,13 @@ pub struct Comparison {
     pub assume: Assumptions,
     pub with_source: bool,
     /// With one source per image: the functions whose definition differs between the two,
-    /// and those that call one of them (directly or not).
+    /// and the unchanged ones that depend on a change otherwise than through a call that
+    /// their proofs compared as a call (see `SrcDelta::through_source`).
     pub source_changed: Vec<String>,
     pub source_affected: Vec<String>,
+    /// With sources: pairs that consist of the same instructions and were for that reason
+    /// not checked against the source.
+    pub source_unchecked: usize,
 }
 
 impl Comparison {
@@ -355,6 +376,21 @@ impl Comparison {
                 "machine code against machine code, no source"
             }
         );
+        let by = |r: Route| self.funcs.iter().filter(|f| f.route == r).count();
+        let _ = writeln!(
+            o,
+            "decided by:      {} through the source (both images match it, and it says the same in both versions), {} by having the same instructions, {} by comparing the machine code",
+            by(Route::Source),
+            by(Route::SameInstructions),
+            by(Route::Machine)
+        );
+        if self.source_unchecked > 0 {
+            let _ = writeln!(
+                o,
+                "                 {} pair(s) with the same instructions are equivalent whatever the source says, and were not checked against it (verify an image against its source for that)",
+                self.source_unchecked
+            );
+        }
         if !self.source_changed.is_empty() {
             let list = |v: &[String]| {
                 let mut s = v.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
@@ -372,14 +408,14 @@ impl Comparison {
             if !self.source_affected.is_empty() {
                 let _ = writeln!(
                     o,
-                    "                 {} more call one of them: {}",
+                    "                 {} more depend on a change otherwise than through a call (the code of a changed function in place, a changed object, a changed interface): {}",
                     self.source_affected.len(),
                     list(&self.source_affected)
                 );
             }
             let _ = writeln!(
                 o,
-                "                 these are compared as machine code; every other function that matches its source in both images is equivalent through the source"
+                "                 these are compared as machine code; a function that only calls a changed one depends on it through its interface, and is equivalent through the source if it matches its source in both images"
             );
         }
         let _ = writeln!(o, "assumptions:");
@@ -451,7 +487,7 @@ impl Comparison {
             };
             let _ = writeln!(
                 o,
-                "    {{\"name\": {}, \"status\": {}, \"reason\": {reason}, \"old\": {}, \"new\": {}, \"same_code\": {}, \"inlined\": {}, \"conditions\": {}, \"modulo\": {}, \"source\": {}, \"explanation\": {}, \"paths\": {}, \"millis\": {}}}{}",
+                "    {{\"name\": {}, \"status\": {}, \"reason\": {reason}, \"old\": {}, \"new\": {}, \"same_code\": {}, \"inlined\": {}, \"conditions\": {}, \"modulo\": {}, \"source\": {}, \"route\": {}, \"explanation\": {}, \"paths\": {}, \"millis\": {}}}{}",
                 json_str(&f.name),
                 json_str(f.label()),
                 at(f.old),
@@ -466,6 +502,12 @@ impl Comparison {
                         .collect()
                 ),
                 f.via_source.as_ref().map_or("null".into(), |s| json_str(s)),
+                match f.route {
+                    Route::Source => "\"source\"",
+                    Route::SameInstructions => "\"same-instructions\"",
+                    Route::Machine => "\"machine\"",
+                    Route::None => "null",
+                },
                 f.explanation.as_ref().map_or("null".into(), |s| json_str(s)),
                 f.paths,
                 f.millis,
@@ -983,6 +1025,44 @@ fn same_instructions(sp: &Space, ea: u32, eb: u32, size: u32) -> bool {
         i += len;
     }
     i == n
+}
+
+/// The addresses outside a function that its instructions call or jump to directly.  (Words
+/// of a literal pool that happen to look like a branch give addresses nothing is at: more
+/// than there is does no harm to the callers of this.)
+fn direct_targets(img: &Image, entry: u32, size: u32) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let Some(d) = img.read(entry, size) else {
+        return out;
+    };
+    let hw = |i: usize| d.get(i..i + 2).map(|h| u16::from_le_bytes([h[0], h[1]]) as u32);
+    let mut i = 0usize;
+    while let Some(h) = hw(i) {
+        let pc = entry.wrapping_add(i as u32).wrapping_add(4);
+        let mut target = None;
+        let mut len = 2;
+        if h >= 0xe800 {
+            len = 4;
+            if let Some(h2) = hw(i + 2)
+                && h & 0xf800 == 0xf000
+                && h2 & 0x9000 == 0x9000
+            {
+                let s = h >> 10 & 1;
+                let (i1, i2) = (!(h2 >> 13 ^ s) & 1, !(h2 >> 11 ^ s) & 1);
+                let imm = s << 24 | i1 << 23 | i2 << 22 | (h & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+                target = Some(pc.wrapping_add(((imm << 7) as i32 >> 7) as u32));
+            }
+        } else if h & 0xf800 == 0xe000 {
+            target = Some(pc.wrapping_add((((h & 0x7ff) << 21) as i32 >> 20) as u32));
+        }
+        if let Some(t) = target
+            && t.wrapping_sub(entry) >= size
+        {
+            out.insert(t & !1);
+        }
+        i += len;
+    }
+    out
 }
 
 /// Code the compiler made out of parts of functions: no public interface, always followed.
@@ -2616,12 +2696,140 @@ struct Raw {
     millis: u128,
 }
 
-/// The functions defined differently in two sources (or in one of them only), and with them
-/// those from which one of these is reached through direct calls.  Definitions are compared
-/// as parsed (after preprocessing, with the types they use), without their positions: a
-/// function that only moved in its file is unchanged, one whose text is the same and that
-/// uses a changed macro or type is changed.
-fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<String>) {
+/// What two sources say differently, and what each function of them depends on.
+///
+/// Definitions are compared as parsed (after preprocessing, with the types they use), without
+/// their positions: white space, comments and the place of a definition in its file are no
+/// change, a changed macro or type that the definition uses is one.  A function written in
+/// assembly (or with a body the front end has no meaning for) is compared by its text.
+struct SrcDelta {
+    /// Functions defined differently (or by one source only), and how.
+    changed: BTreeMap<String, &'static str>,
+    /// Objects defined differently.
+    objects: BTreeSet<String>,
+    /// Functions whose callers may rely on something that differs: the signature, what is
+    /// declared about them (noreturn, returns twice, restrict), what the sources show (a
+    /// parameter only borrowed or returned unchanged, a result nobody uses, the argument
+    /// values their callers pass).
+    interface: BTreeSet<String>,
+    /// For each source, by function name: the functions and the objects its bodies name.
+    refs: [HashMap<String, (BTreeSet<String>, BTreeSet<String>)>; 2],
+    /// For each source, by object name: the objects and functions its initial value names.
+    obj_refs: [HashMap<String, BTreeSet<String>>; 2],
+}
+
+const CHANGED: &str = "CHANGED IN SOURCE";
+const CHANGED_LINES: &str = "CHANGED IN SOURCE (line numbers and file names only)";
+
+impl SrcDelta {
+    /// Is `name`, whose definition is unchanged and which matches its source in both images,
+    /// equivalent through the source?  `events`: for each image, the functions its proof
+    /// compared as calls instead of following them.  The proof of a caller depends on such a
+    /// callee through its interface only, so a change in the callee's body is none of the
+    /// caller's; a callee that was followed is part of what was proved.
+    fn through_source(&self, name: &str, events: [&HashSet<&str>; 2]) -> Result<(), String> {
+        for side in 0..2 {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            let mut objs: BTreeSet<&str> = BTreeSet::new();
+            let mut work = vec![name];
+            while let Some(f) = work.pop() {
+                if !seen.insert(f) {
+                    continue;
+                }
+                if self.interface.contains(f) {
+                    return Err(if f == name {
+                        "what its callers may rely on differs between the sources".to_string()
+                    } else {
+                        format!("what the callers of {f} may rely on differs between the sources")
+                    });
+                }
+                if f != name && events[side].contains(f) {
+                    continue;
+                }
+                if let Some(how) = self.changed.get(f) {
+                    return Err(if f == name {
+                        how.to_string()
+                    } else {
+                        format!("has the code of {f} in place, which is changed in the source")
+                    });
+                }
+                let Some((callees, globals)) = self.refs[side].get(f) else {
+                    continue;
+                };
+                work.extend(callees.iter().map(|c| c.as_str()));
+                objs.extend(globals.iter().map(|g| g.as_str()));
+            }
+            // The objects it names, and those their initial values lead to.
+            let mut work: Vec<&str> = objs.into_iter().collect();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            while let Some(g) = work.pop() {
+                if !seen.insert(g) {
+                    continue;
+                }
+                if self.objects.contains(g) {
+                    return Err(format!("uses {g}, which is defined differently in the two sources"));
+                }
+                if let Some(next) = self.obj_refs[side].get(g) {
+                    work.extend(next.iter().map(|c| c.as_str()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The text of a definition the front end did not read (assembly): from its first line to the
+/// next definition of the file, without comments and with white space collapsed.
+fn source_text(p: &Program, f: &crate::c::ast::Func) -> Option<String> {
+    let file = p.files.get(f.loc.file as usize)?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let next = (p.funcs.iter().map(|g| g.loc))
+        .chain(p.globals.iter().map(|g| g.loc))
+        .filter(|l| l.file == f.loc.file && l.line > f.loc.line)
+        .map(|l| l.line)
+        .min();
+    let mut o = String::new();
+    let mut in_comment = false;
+    for (i, line) in text.lines().enumerate() {
+        let n = i as u32 + 1;
+        if n < f.loc.line || next.is_some_and(|e| n >= e) {
+            continue;
+        }
+        let mut rest = line;
+        loop {
+            if in_comment {
+                match rest.find("*/") {
+                    Some(j) => {
+                        rest = &rest[j + 2..];
+                        in_comment = false;
+                    }
+                    None => break,
+                }
+            }
+            let (a, b) = (rest.find("/*"), rest.find("//"));
+            match (a, b) {
+                (Some(a), b) if b.is_none_or(|b| a < b) => {
+                    o.push_str(&rest[..a]);
+                    o.push(' ');
+                    rest = &rest[a + 2..];
+                    in_comment = true;
+                }
+                (_, Some(b)) => {
+                    o.push_str(&rest[..b]);
+                    break;
+                }
+                _ => {
+                    o.push_str(rest);
+                    break;
+                }
+            }
+        }
+        o.push(' ');
+    }
+    Some(o.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn source_delta(pa: &Program, pb: &Program) -> SrcDelta {
     fn type_shape(p: &Program, t: u32, depth: u8, memo: &mut HashMap<(u32, u8), String>) -> String {
         use crate::c::ast::Type;
         let key = (t, depth.min(2));
@@ -2662,17 +2870,11 @@ fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<Str
         memo.insert(key, s.clone());
         s
     }
-    // The definition as parsed, with what it refers to by number spelled out and without
-    // positions and coverage points.
-    let shape = |p: &Program, f: &crate::c::ast::Func, memo: &mut HashMap<(u32, u8), String>| -> String {
-        let text = format!("{:?} {:?} {:?}", f.locals, f.body, f.unsupported);
-        let params: Vec<String> = f.ty.params.iter().map(|&x| type_shape(p, x, 0, memo)).collect();
-        let mut o = format!(
-            "fn({};{};{}) ",
-            type_shape(p, f.ty.ret, 0, memo),
-            params.join(","),
-            f.ty.variadic
-        );
+    // Something parsed, with what it refers to by number spelled out and without positions
+    // and coverage points.  `lines`: numbers in this range are written as a line number
+    // (what `__LINE__` gave), and a string that is the name of a source file as a file name.
+    let spell = |p: &Program, text: &str, lines: Option<(u32, u32)>, memo: &mut HashMap<(u32, u8), String>| -> String {
+        let mut o = String::new();
         let b = text.as_bytes();
         let mut i = 0;
         let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -2694,9 +2896,14 @@ fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<Str
                     o.push_str(key);
                     match key {
                         "ty: " => o.push_str(&type_shape(p, v as u32, 0, memo)),
-                        "Str(" => {
-                            let _ = write!(o, "{:?}", p.strings.get(v));
-                        }
+                        "Str(" => match p.strings.get(v) {
+                            Some(s) if lines.is_some() && p.files.iter().any(|f| f.as_bytes() == &**s) => {
+                                o.push_str("<file>")
+                            }
+                            s => {
+                                let _ = write!(o, "{s:?}");
+                            }
+                        },
                         "Global(" => o.push_str(p.globals.get(v).map_or("?", |g| &g.name)),
                         "Func(" => o.push_str(p.funcs.get(v).map_or("?", |g| &g.name)),
                         _ => {}
@@ -2711,11 +2918,115 @@ fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<Str
         }
         o
     };
-    let defs = |p: &Program| -> BTreeMap<String, Vec<String>> {
+    // The lines a definition extends over, from the positions in it.
+    let extent = |text: &str, first: u32| -> (u32, u32) {
+        let mut last = first;
+        let mut rest = text;
+        while let Some(i) = rest.find("line: ") {
+            rest = &rest[i + 6..];
+            let n = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
+            if let Ok(v) = rest[..n].parse::<u32>() {
+                last = last.max(v);
+            }
+        }
+        (first, last)
+    };
+    // (exact, with line numbers and file names blanked)
+    let shape = |p: &Program, f: &crate::c::ast::Func, memo: &mut HashMap<(u32, u8), String>| -> (String, String) {
+        let params: Vec<String> = f.ty.params.iter().map(|&x| type_shape(p, x, 0, memo)).collect();
+        let head = format!(
+            "fn({};{};{}) {} {} {} {} {} ",
+            type_shape(p, f.ty.ret, 0, memo),
+            params.join(","),
+            f.ty.variadic,
+            f.is_static,
+            f.is_inline,
+            f.nparams,
+            f.variadic_def,
+            f.opaque
+        );
+        let body = format!("{:?} {:?}", f.locals, f.body);
+        if f.opaque || f.unsupported.is_some() {
+            // Not read by the front end: its text decides.
+            let text = source_text(p, f).unwrap_or_else(|| {
+                let why = f.unsupported.as_deref().unwrap_or("");
+                format!("{body} {}", why.split_once(": ").map_or(why, |w| w.1))
+            });
+            let s = format!("{head}{text}");
+            return (s.clone(), s);
+        }
+        let lines = extent(&body, f.loc.line);
+        let exact = format!("{head}{}", spell(p, &body, None, memo));
+        // Numbers that are lines of the definition, written as such.
+        let loose = spell(p, &body, Some(lines), memo);
+        let mut blank = String::with_capacity(loose.len());
+        let b = loose.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+                let n = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let end = i + n;
+                let word = end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_');
+                match loose[i..end].parse::<u32>() {
+                    Ok(v) if !word && v >= lines.0 && v <= lines.1 => blank.push_str("<line>"),
+                    _ => blank.push_str(&loose[i..end]),
+                }
+                i = end;
+            } else {
+                let c = loose[i..].chars().next().unwrap();
+                blank.push(c);
+                i += c.len_utf8();
+            }
+        }
+        (exact, format!("{head}{blank}"))
+    };
+    type Defs = BTreeMap<String, (Vec<String>, Vec<String>)>;
+    let defs = |p: &Program| -> Defs {
+        let mut m: Defs = BTreeMap::new();
+        let mut memo = HashMap::new();
+        for f in p.funcs.iter().filter(|f| f.body.is_some() || f.opaque) {
+            let (exact, loose) = shape(p, f, &mut memo);
+            let e = m.entry(f.name.to_string()).or_default();
+            e.0.push(exact);
+            e.1.push(loose);
+        }
+        for v in m.values_mut() {
+            v.0.sort();
+            v.0.dedup();
+            v.1.sort();
+            v.1.dedup();
+        }
+        m
+    };
+    let (da, db) = (defs(pa), defs(pb));
+    let mut changed: BTreeMap<String, &'static str> = BTreeMap::new();
+    for n in da.keys().chain(db.keys()) {
+        match (da.get(n), db.get(n)) {
+            (Some(x), Some(y)) if x.0 == y.0 => {}
+            (Some(x), Some(y)) if x.1 == y.1 => {
+                changed.insert(n.clone(), CHANGED_LINES);
+            }
+            _ => {
+                changed.insert(n.clone(), CHANGED);
+            }
+        }
+    }
+    // Objects: type, qualifiers, initial value.
+    let objects_of = |p: &Program| -> BTreeMap<String, Vec<String>> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut memo = HashMap::new();
-        for f in p.funcs.iter().filter(|f| f.body.is_some()) {
-            m.entry(f.name.to_string()).or_default().push(shape(p, f, &mut memo));
+        for g in p.globals.iter().filter(|g| g.defined) {
+            let text = format!(
+                "{} {} {} {} {} {:?}",
+                type_shape(p, g.ty, 0, &mut memo),
+                g.is_static,
+                g.is_local_static,
+                g.is_const,
+                g.is_volatile,
+                g.init
+            );
+            let text = spell(p, &text, None, &mut memo);
+            m.entry(g.name.to_string()).or_default().push(text);
         }
         for v in m.values_mut() {
             v.sort();
@@ -2723,32 +3034,89 @@ fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<Str
         }
         m
     };
-    let (da, db) = (defs(pa), defs(pb));
-    let changed: BTreeSet<String> = (da.keys().chain(db.keys()))
-        .filter(|n| da.get(*n) != db.get(*n))
+    let (oa, ob) = (objects_of(pa), objects_of(pb));
+    let objects: BTreeSet<String> = (oa.keys().chain(ob.keys()))
+        .filter(|n| oa.get(*n) != ob.get(*n))
         .cloned()
         .collect();
-    let mut reach = changed.clone();
-    if !changed.is_empty() {
-        loop {
-            let before = reach.len();
-            for p in [pa, pb] {
-                for (i, f) in p.funcs.iter().enumerate() {
-                    if f.body.is_none() || reach.contains(&*f.name) {
-                        continue;
-                    }
-                    let sig = crate::discover::matcher::refs(p, i as u32);
-                    if (sig.callees.iter()).any(|c| reach.contains(&*p.funcs[*c as usize].name)) {
-                        reach.insert(f.name.to_string());
-                    }
+    // What callers may rely on.
+    let interface_of = |p: &Program| -> BTreeMap<String, Vec<String>> {
+        let borrowed = crate::c::borrow::borrowed_params(p);
+        let callers = crate::c::callers::callers(p);
+        let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut memo = HashMap::new();
+        for (i, f) in p.funcs.iter().enumerate() {
+            let params: Vec<String> = f.ty.params.iter().map(|&x| type_shape(p, x, 0, &mut memo)).collect();
+            let mut restrict: Vec<u32> = (p.restrict_params.iter())
+                .filter(|r| r.0 == i as u32)
+                .map(|r| r.1)
+                .collect();
+            restrict.sort();
+            let mut who: Vec<&str> = (callers.callers.get(i).into_iter().flatten())
+                .map(|c| &*p.funcs[*c as usize].name)
+                .collect();
+            who.sort();
+            who.dedup();
+            let private = callers.private.get(i).copied().unwrap_or(false);
+            let text = format!(
+                "fn({};{};{}) body {} static {} opaque {} noreturn {} twice {} restrict {restrict:?} borrowed {:?} given {:?} private {private} callers {:?} unused {:?} returns {:?}",
+                type_shape(p, f.ty.ret, 0, &mut memo),
+                params.join(","),
+                f.ty.variadic,
+                f.body.is_some(),
+                f.is_static,
+                f.opaque,
+                p.noreturn.contains(&f.name),
+                p.returns_twice.contains(&f.name),
+                borrowed.get(i),
+                callers.given.get(i),
+                // Who calls a function matters where it is only meaningful with its callers.
+                if private { who } else { Vec::new() },
+                callers.result_unused.get(i),
+                p.returns_param(i as u32),
+            );
+            m.entry(f.name.to_string()).or_default().push(text);
+        }
+        for v in m.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        m
+    };
+    let (ia, ib) = (interface_of(pa), interface_of(pb));
+    let interface: BTreeSet<String> = (ia.keys().chain(ib.keys()))
+        .filter(|n| ia.get(*n) != ib.get(*n))
+        .cloned()
+        .collect();
+    let refs_of = |p: &Program| {
+        let mut m: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
+        for (i, f) in p.funcs.iter().enumerate() {
+            let sig = crate::discover::matcher::refs(p, i as u32);
+            let e = m.entry(f.name.to_string()).or_default();
+            e.0.extend(sig.callees.iter().map(|c| p.funcs[*c as usize].name.to_string()));
+            e.1.extend(sig.globals.iter().map(|g| p.globals[*g as usize].name.to_string()));
+        }
+        m
+    };
+    let obj_refs_of = |p: &Program| {
+        let mut m: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for g in &p.globals {
+            let e = m.entry(g.name.to_string()).or_default();
+            for (_, t, _) in g.init.iter().flat_map(|i| &i.relocs) {
+                if let crate::c::ast::SymRef::Global(x) = t {
+                    e.insert(p.globals[*x as usize].name.to_string());
                 }
             }
-            if reach.len() == before {
-                break;
-            }
         }
+        m
+    };
+    SrcDelta {
+        changed,
+        objects,
+        interface,
+        refs: [refs_of(pa), refs_of(pb)],
+        obj_refs: [obj_refs_of(pa), obj_refs_of(pb)],
     }
-    (changed, reach)
 }
 
 /// Most functions followed one at a time before every call is followed.
@@ -3008,23 +3376,46 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
     // With a source for each image: what "both match the source" says about a function
     // holds only where the two sources say the same.
-    let mut affected: HashMap<String, &'static str> = HashMap::new();
-    if let Some((pa, pb)) = src {
-        let (changed, reach) = source_changes(pa, pb);
-        out.source_changed = changed.iter().cloned().collect();
-        out.source_affected = reach.iter().filter(|n| !changed.contains(*n)).cloned().collect();
-        for n in reach {
-            let how = if changed.contains(&n) {
-                "CHANGED IN SOURCE"
-            } else {
-                "calls a function that is changed in the source"
-            };
-            affected.insert(n, how);
-        }
-    }
+    let delta = src.map(|(pa, pb)| source_delta(pa, pb));
+    // The same instructions, whose call targets and address constants designate the same
+    // things: nothing to tell the two apart, and nothing to explore or to prove.
+    let same_code: HashSet<&String> = (sp.paired.iter())
+        .filter(|(_, [ea, eb])| {
+            let size = |img: &Image, e: u32| img.func_at(e).map_or(0, |s| s.size);
+            let (sa, sb) = (size(a, *ea), size(b, *eb));
+            sa == sb && same_instructions(&sp, *ea, *eb, sa)
+        })
+        .map(|(n, _)| n)
+        .collect();
+    let lazy = std::env::var_os("CVERIF_COMPARE_FULL").is_none();
     let mut src_status: HashMap<String, String> = HashMap::new();
-    if let Some((pa, pb)) = src {
-        let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
+    // Callees of a function settled through the source that its proofs compared as calls.
+    let mut src_events: HashMap<String, Vec<String>> = HashMap::new();
+    if let (Some((pa, pb)), Some(delta)) = (src, &delta) {
+        out.source_changed = delta.changed.keys().cloned().collect();
+        // Only what the instructions do not settle is checked against the source.
+        let mut vopts = opts.verify.clone();
+        let mut none = false;
+        if lazy && vopts.only.is_empty() {
+            let (mut rest, mut left_out) = (BTreeSet::new(), 0);
+            for f in pa.funcs.iter().chain(pb.funcs.iter()).filter(|f| f.body.is_some()) {
+                if same_code.contains(&f.name.to_string()) {
+                    left_out += 1;
+                } else {
+                    rest.insert(f.name.to_string());
+                }
+            }
+            if left_out > 0 {
+                none = rest.is_empty();
+                vopts.only = rest.into_iter().collect();
+                out.source_unchecked = same_code.len();
+            }
+        }
+        let (ra, rb) = if none {
+            Default::default()
+        } else {
+            (verify(pa, a, &vopts), verify(pb, b, &vopts))
+        };
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
             voids.insert(f.name.to_string(), f.ty.ret == VOID);
         }
@@ -3032,7 +3423,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let Some(fb) = rb.funcs.iter().find(|f| f.name == fa.name) else {
                 continue;
             };
-            if let Some(how) = affected.get(fa.name.as_str()) {
+            fn events(r: &crate::verify::FuncReport) -> HashSet<&str> {
+                r.modulo.iter().map(|m| m.0.as_str()).collect()
+            }
+            let (ea, eb) = (events(fa), events(fb));
+            if let Err(how) = delta.through_source(&fa.name, [&ea, &eb]) {
                 // Each image against its own source says nothing about the two together:
                 // the machine code decides.
                 let word = |s: &Status| match s {
@@ -3041,6 +3436,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     Status::Mismatch(why) => format!("MISMATCH ({why})"),
                     _ => "not established".to_string(),
                 };
+                if !delta.changed.contains_key(&fa.name) {
+                    out.source_affected.push(fa.name.clone());
+                }
                 src_status.insert(
                     fa.name.clone(),
                     format!(
@@ -3051,8 +3449,18 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 );
                 continue;
             }
+            let mut called: Vec<String> = ea.union(&eb).map(|c| c.to_string()).collect();
+            called.sort();
+            src_events.insert(fa.name.clone(), called);
             let r = match (&fa.status, &fb.status) {
-                (Status::Proved, Status::Proved) => (Verdict::Equivalent, "both match the source".to_string()),
+                (Status::Proved, Status::Proved) => (
+                    Verdict::Equivalent,
+                    if delta.changed.is_empty() {
+                        "both match the source".to_string()
+                    } else {
+                        "both match the source, which says the same in both versions".to_string()
+                    },
+                ),
                 // One side does not match the source.  The source side follows calls, so the
                 // difference may lie in a callee: the machine code is compared as well.
                 (Status::Proved, Status::Mismatch(why)) => {
@@ -3117,7 +3525,38 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         })
     };
     let all: Vec<u32> = (0..names.len() as u32).collect();
-    let mut raw: Vec<Raw> = run(&all, false);
+    // A pair with the same instructions is only analysed when what a function that differs
+    // does with it has to be known (which argument words it reads, whether its callers read
+    // its result).
+    let same: Vec<bool> = names.iter().map(|n| same_code.contains(*n)).collect();
+    let mut skipped: Vec<bool> = same.iter().map(|s| *s && lazy).collect();
+    // The paired functions each one calls or jumps to directly (old image).
+    let direct: Vec<BTreeSet<String>> = (names.iter())
+        .map(|n| {
+            let ea = sp.paired[*n][0];
+            let size = a.func_at(ea).map_or(0, |s| s.size);
+            direct_targets(a, ea, size)
+                .into_iter()
+                .filter_map(|t| sp.fn_key[0].get(&t).cloned())
+                .collect()
+        })
+        .collect();
+    let mut raw: Vec<Raw> = (0..names.len())
+        .map(|i| Raw {
+            verdict: Verdict::Equivalent,
+            facts: Facts {
+                calls: if skipped[i] { direct[i].clone() } else { BTreeSet::new() },
+                ..Default::default()
+            },
+            inline: false,
+            paths: 0,
+            millis: 0,
+        })
+        .collect();
+    let active: Vec<u32> = all.iter().copied().filter(|&i| !skipped[i as usize]).collect();
+    for (i, r) in active.iter().zip(run(&active, false)) {
+        raw[*i as usize] = r;
+    }
     let mut notes: Vec<Option<String>> = vec![None; names.len()];
     // A difference found while calls were matched one to one may only be a difference in which
     // calls are made: decide with the callees followed on both sides.
@@ -3182,7 +3621,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
 
     // Which argument words each function reads, and whose results are read.
     let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let solve_with = |raw: &[Raw], passed_on: bool| -> (Vec<u8>, Vec<[bool; 2]>) {
+    let solve_with = |raw: &[Raw], skipped: &[bool], passed_on: bool| -> (Vec<u8>, Vec<[bool; 2]>) {
         let n = raw.len();
         let mut uses = vec![0u8; n];
         let mut read = vec![[false; 2]; n];
@@ -3194,7 +3633,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let mut changed = false;
             for (i, r) in raw.iter().enumerate() {
                 let f = &r.facts;
-                let mut u = if complete(&r.verdict) {
+                let mut u = if complete(&r.verdict) && !skipped[i] {
                     f.in_always | f.in_r0
                 } else {
                     0xff
@@ -3243,8 +3682,107 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             }
         }
     };
-    let solve = |raw: &[Raw]| solve_with(raw, true);
-    let (mut uses, mut read) = solve(&raw);
+    let solve = |raw: &[Raw], skipped: &[bool]| solve_with(raw, skipped, true);
+    // Pairs left aside whose facts are needed after all: a callee that is passed different
+    // values (does it read them?) or passes arguments on, and the callers of a function whose
+    // result differs (do they read it?), with those that hand such a result on.
+    loop {
+        let mut wanted: BTreeSet<usize> = BTreeSet::new();
+        let mut differs: BTreeSet<&str> = BTreeSet::new();
+        // (A pair left aside is taken to read every argument word.)
+        let uses = solve(&raw, &skipped).0;
+        for (i, r) in raw.iter().enumerate().filter(|(i, _)| !skipped[*i]) {
+            let f = &r.facts;
+            if f.ret0_diff.is_some() || f.ret1_diff {
+                differs.insert(names[i].as_str());
+            }
+            // Words that differ at a call and that the callee reads as far as is known: does
+            // it, or the function it passes them on to?
+            let mut work: Vec<(usize, u8)> = (f.needs.iter())
+                .filter_map(|(c, (mask, _))| Some((*index.get(c.as_str())?, *mask)))
+                .collect();
+            let mut seen: BTreeSet<(usize, u8)> = BTreeSet::new();
+            while let Some((j, mask)) = work.pop() {
+                if mask & uses[j] == 0 || !seen.insert((j, mask)) {
+                    continue;
+                }
+                if skipped[j] {
+                    wanted.insert(j);
+                    continue;
+                }
+                for (h, word, m) in &raw[j].facts.in_arg {
+                    if m & mask != 0
+                        && let Some(&k) = index.get(h.as_str())
+                    {
+                        work.push((k, 1 << word));
+                    }
+                }
+            }
+        }
+        loop {
+            let before = differs.len();
+            for (i, r) in raw.iter().enumerate().filter(|(i, _)| !skipped[*i]) {
+                let f = &r.facts;
+                if (f.ret_r0.iter().chain(f.ret_r1.iter())).any(|id| differs.contains(f.ret_syms[id].0.as_str())) {
+                    differs.insert(names[i].as_str());
+                }
+            }
+            if differs.len() == before {
+                break;
+            }
+        }
+        // A result that differs and is passed on to a function left aside: does that one read it?
+        for r in raw.iter().enumerate().filter(|(i, _)| !skipped[*i]).map(|x| x.1) {
+            let f = &r.facts;
+            for (callee, _, id) in &f.ret_arg {
+                if differs.contains(f.ret_syms[id].0.as_str())
+                    && let Some(&j) = index.get(callee.as_str())
+                    && skipped[j]
+                {
+                    wanted.insert(j);
+                }
+            }
+        }
+        for (i, d) in direct.iter().enumerate() {
+            if skipped[i] && d.iter().any(|c| differs.contains(c.as_str())) {
+                wanted.insert(i);
+            }
+        }
+        if wanted.is_empty() {
+            break;
+        }
+        let which: Vec<u32> = wanted.iter().map(|&i| i as u32).collect();
+        for (i, r) in which.iter().zip(run(&which, false)) {
+            raw[*i as usize] = r;
+            skipped[*i as usize] = false;
+        }
+        let again: Vec<u32> = which
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let r = &raw[i as usize];
+                !complete(&r.verdict) && *r.facts.saw_internal.borrow()
+            })
+            .collect();
+        if !again.is_empty() {
+            redo(&mut raw, &mut notes, again);
+        }
+    }
+    let skipped = skipped;
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!(
+            "compare: {} pairs, {} with the same instructions, {} of them analysed all the same",
+            names.len(),
+            same.iter().filter(|s| **s).count(),
+            (0..names.len()).filter(|&i| same[i] && !skipped[i]).count()
+        );
+        for (i, n) in names.iter().enumerate() {
+            if !same[i] {
+                eprintln!("compare: {n}: not the same instructions");
+            }
+        }
+    }
+    let (mut uses, mut read) = solve(&raw, &skipped);
     // Argument words some call site shows the callee does not read.
     let dead_of = |raw: &[Raw], callee: &str| -> u8 {
         let m = raw
@@ -3313,11 +3851,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             break;
         }
         redo(&mut raw, &mut notes, again);
-        (uses, read) = solve(&raw);
+        (uses, read) = solve(&raw, &skipped);
     }
 
     // Results some caller computes with, as opposed to leaving them where the call put them.
-    let used = solve_with(&raw, false).1;
+    let used = solve_with(&raw, &skipped, false).1;
     // Verdicts.
     let mut diffs: Vec<FuncDiff> = Vec::new();
     // Functions whose only possible difference is r0 at return.
@@ -3337,6 +3875,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             modulo: Vec::new(),
             inlined: r.inline,
             via_source: None,
+            route: Route::Machine,
             paths: r.paths,
             millis: r.millis,
             explanation: None,
@@ -3452,7 +3991,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         // The same instructions, whose call targets and address constants designate the same
         // things: nothing to tell the two apart, whatever the path-by-path comparison made of
         // it (a function that restores the stack pointer from memory, for one).
-        if !matches!(d.verdict, Verdict::Equivalent) && sa == sb && same_instructions(&sp, ea, eb, sa) {
+        if same[i] && (skipped[i] || !matches!(d.verdict, Verdict::Equivalent)) {
+            d.route = Route::SameInstructions;
             d.verdict = Verdict::Equivalent;
             d.conditions.clear();
             d.modulo.clear();
@@ -3528,6 +4068,15 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         let [ea, eb] = sp.paired.get(&n).copied().unwrap_or([0, 0]);
         let at = |img: &Image, e: u32| img.func_at(e).or_else(|| img.func(&n)).map(|s| (s.addr, s.size));
         let (old, new) = (at(a, ea), at(b, eb));
+        // Like any equivalence here, this one holds for the function's own code: what it
+        // calls is listed where it is not equivalent itself.
+        let modulo: Vec<(String, String)> = (src_events.get(&n).into_iter().flatten())
+            .filter(|c| **c != n)
+            .filter_map(|c| match status.get(c.as_str()).copied() {
+                Some("EQUIVALENT" | "IDENTICAL" | "MOVED" | "MAY-DIFFER") | None => None,
+                Some(s) => Some((c.clone(), s.to_string())),
+            })
+            .collect();
         diffs.push(FuncDiff {
             same_code: match (old, new) {
                 (Some(x), Some(y)) => x.1 == y.1 && x.1 > 0 && a.read(x.0, x.1) == b.read(y.0, y.1),
@@ -3538,9 +4087,10 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             new,
             verdict: v,
             conditions: Vec::new(),
-            modulo: Vec::new(),
+            modulo,
             inlined: false,
             via_source: Some(how),
+            route: Route::Source,
             paths: 0,
             millis: 0,
             explanation: None,
@@ -3564,6 +4114,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 modulo: Vec::new(),
                 inlined: false,
                 via_source: None,
+                route: Route::None,
                 paths: 0,
                 millis: 0,
                 explanation: None,
