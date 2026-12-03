@@ -971,12 +971,54 @@ Stores to the function's own local objects are not compared, even when their
 address was given away earlier. A
 call to a function declared `noreturn` ends the path in the same way.
 
-### Inline assembly
+### Assembly
 
-A function written in assembly — `__attribute__((naked))`, or a body that is
-nothing but assembly statements the front end has no meaning for — has no C
-semantics to compare with: it is `UNSUPPORTED` ("assembly: ..."), its code
-counts as unverified, and its callers treat it like any external function. A
+**Assembly sources.** A `.s` or `.S` file on the command line (GNU `as`
+syntax, Thumb; preprocessor directives are not interpreted, so a `.S` file
+that uses them must be preprocessed first), and an `__attribute__((naked))`
+C function whose body is nothing but assembly statements, is verified without
+semantics:
+no assembler runs and nothing is executed, the binary is decoded and compared
+with what the source says, instruction by instruction. Every instruction of
+the binary must be the source's (the same operation on the same operands,
+whatever encoding the assembler chose), every branch must go where the
+source's label is, every `ldr rX, =value` must load that value, data
+directives must be the bytes of the image, and the routine must end where the
+source ends (bytes after an instruction that never falls through are neither
+compared nor counted). The result is `PROVED` with `(assembly: every
+instruction is the source's)` and `"assembly": true` in the JSON; a
+difference is a `MISMATCH` at the address; an instruction or directive the
+front end does not know is `UNSUPPORTED`, never equal. Callers treat the
+routine as an external function, as before.
+
+Supported: labels, numeric local labels, `.equ`/`.set`, the data directives
+(`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii .asciz
+.string`), `.align .balign .p2align`, `.pool .ltorg`, the directives that
+emit nothing, and the instructions of the Thumb decoder: data processing with
+immediate, register and shifted-register operands, `movw movt mul mla mls udiv
+sdiv`, loads and stores in every addressing mode, `push pop ldm stm`,
+branches, `cbz cbnz`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
+the system instructions of the table below. In the older divided syntax
+(`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
+without `s` is the flag-setting one. Not supported: macros, conditional
+assembly, expressions beyond symbol ± constant, ARM state, floating point.
+
+**Assembly statements inside a C function** are compared as a block in two
+cases. A statement that never falls through (it ends in `b`, `bx` or
+`pop {..., pc}`: MicroPython's `nlr_jump` restores the registers from a buffer
+and returns through the saved link register) ends the path like a call to a
+function that does not return: the binary must reach these instructions, with
+the statement's input operand in a register and with the memory the source
+has at that point. `ldr sp, =symbol` as the first statement of a naked
+function (a reset handler) is a stack switch, after which the C body is
+verified for any stack. In both cases the instructions must be in the
+function's code exactly once, nothing may jump into their middle, and such a
+function is never followed into from a caller. A naked function whose C body
+runs off its end stops there, with everything it did compared.
+
+A body made of assembly statements in a function that is *not* naked (the
+compiler adds a frame around it) remains `UNSUPPORTED` ("assembly: ..."), its
+code counts as unverified, and its callers treat it like any external function. A
 compiler that sees such a routine in the same translation unit may rely on the
 registers its clobber lists leave out; cverif grants a caller exactly the
 caller-saved registers the routine's code leaves unchanged on its single path
@@ -1017,9 +1059,16 @@ the code following a possibly non-zero return reads before writing it, nor
 releases that slot (raises the stack pointer above it) before a later call,
 which may then use it; cverif checks that over all paths and reports the
 function `INCONCLUSIVE` otherwise, with none of its paths counted as coverage
-(typically a `volatile` local updated before the jump and read after it). Such
-a call in an inlined callee or inside a loop proved by induction is
-`UNSUPPORTED`.
+(typically a `volatile` local updated before the jump and read after it).
+
+When the call is in a function the compiler inlined (`nlr_push` called from a
+small wrapper), the same argument is made for the function under verification,
+whose frame it is, with one more condition from C11 7.13.2.1p2: the second
+return is only defined while the activation that made the call is alive. Once
+the source's inlined callee has returned, a jump back is undefined behaviour
+and nothing is required of the binary; until then the frame slots read after
+a non-zero return are checked as above. Such a call inside a loop proved by
+induction is `UNSUPPORTED`.
 
 ## Current limits
 
@@ -1061,8 +1110,15 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
     names are one address, is a `MISMATCH` for the function that compares
     them.
 - Variadic function definitions and volatile bit-fields.
-- Inline assembly other than the system instructions listed above; functions
-  written in assembly are not verified, only called.
+- Inline assembly other than the system instructions and the two block forms
+  described above. Assembly is compared, not understood: a routine proved
+  "instruction by instruction" does what its source does, and nothing is said
+  about what that is. Macros and conditional assembly are not read.
+- A GCC clone (`f.isra.0`, `f.constprop.0`) is verified on its own only when
+  its interface is the source's with at most one parameter left out; other
+  clones, and the pieces of a function (`.part`, `.cold`), are verified as
+  part of their callers. A wrong clone is reported `UNSUPPORTED` (no
+  interface fits), and as a `MISMATCH` in its callers.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see above).
 - A callee compared as a call that receives the address of a local is taken
@@ -1114,6 +1170,11 @@ proved, and require deliberately altered builds to be rejected. They cover:
   clang for `-mcpu=cortex-m3 -frwpi` and
   `-mcpu=cortex-m35p+nodsp -msoft-float -frwpi`, and GCC for
   `cortex-m35p+nodsp`, each at `-Oz -Os -O0 -O1 -O2 -O3`.
+
+`tests/asm_src.rs` compares assembly files, naked functions and assembly
+blocks with what GCC assembles from them (Cortex-M3 and M0+), with a mutant
+of every kind of line; `tests/gaps.rs` holds reproducers of goals the prover
+used to give up on and of GCC's function clones.
 
 `tests/vla_asm.rs` covers variable-length arrays, `alloca` and inline
 assembly with GCC and clang for Cortex-M0+ and M3 at `-O0 -Os -O2`, with
