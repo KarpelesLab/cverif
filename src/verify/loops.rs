@@ -3030,7 +3030,7 @@ fn prove_loops(
         // The first path explored and its pairings, by loop (see below).
         let mut kept: Option<(Explored, Vec<Vec<Pair>>)> = None;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            let ex = match explore(ctx, job, &chains, pre, &loops, range, depths, &[]) {
+            let ex = match explore(ctx, job, chains, pre, &loops, range, depths, &[]) {
                 Ok(ex) => ex,
                 Err(f) => {
                     note(f, &mut worst);
@@ -3116,7 +3116,7 @@ fn prove_loops(
                 let mut cuts = Vec::new();
                 for (id, &pair) in plan.iter().enumerate() {
                     let group: Vec<u32> = plan.iter().filter(|q| q.block == pair.block).map(|q| q.pc).collect();
-                    let Some(cut) = build_cut(ctx, job, &chains, &ex, id, pair, &group) else {
+                    let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &group) else {
                         break;
                     };
                     cuts.push(cut);
@@ -3172,7 +3172,7 @@ fn prove_loops(
                     }
                 }
                 let fresh = cuts.clone();
-                let mut r = attempt(ctx, job, &chains, pre, &mut cuts, 16);
+                let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
                 if r.is_err() && !sizes.is_empty() {
                     // Once more with what the size limit of objects says about the loops
                     // the cut points are in.
@@ -3187,7 +3187,7 @@ fn prove_loops(
                         }
                     }
                     if any {
-                        r = attempt(ctx, job, &chains, pre, &mut cuts, 16);
+                        r = attempt(ctx, job, chains, pre, &mut cuts, 16);
                     }
                 }
                 match r {
@@ -3208,7 +3208,7 @@ fn prove_loops(
         // explored passed only one (the compiler made a copy of the loop for each way into
         // it): a path through another, and both together.
         if let Some((ex0, pairs0)) = kept.take()
-            && let Ok(ex1) = explore(ctx, job, &chains, pre, &loops, range, &[3, 5, 8], &ex0.back)
+            && let Ok(ex1) = explore(ctx, job, chains, pre, &loops, range, &[3, 5, 8], &ex0.back)
         {
             let mut tries = 0;
             for (li, l) in loops.iter().enumerate() {
@@ -3229,13 +3229,13 @@ fn prove_loops(
                         tries += 1;
                         let group = [p0.pc, p1.pc];
                         let (Some(a), Some(b)) = (
-                            build_cut(ctx, job, &chains, &ex0, 0, *p0, &group),
-                            build_cut(ctx, job, &chains, &ex1, 1, *p1, &group),
+                            build_cut(ctx, job, chains, &ex0, 0, *p0, &group),
+                            build_cut(ctx, job, chains, &ex1, 1, *p1, &group),
                         ) else {
                             continue;
                         };
                         let mut cuts = vec![a, b];
-                        match attempt(ctx, job, &chains, pre, &mut cuts, 16) {
+                        match attempt(ctx, job, chains, pre, &mut cuts, 16) {
                             Ok(proof) => return Some(proof),
                             Err(e) => {
                                 if debug {
@@ -3258,9 +3258,9 @@ fn prove_loops(
             ctx.set_budget(whole.0.max(more), whole.1, whole.2);
             ctx.prover.forget_unknown();
         }
-        let r = prefix_plan(ctx, job, &chains, pre, &loops, range, debug).map(|cuts| {
+        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|cuts| {
             let mut all = cuts.clone();
-            let r = attempt(ctx, job, &chains, pre, &mut all, 16);
+            let r = attempt(ctx, job, chains, pre, &mut all, 16);
             // (A cut point paired wrongly spoils the others: then each alone, those of loops
             // of callees too, whose prefixes are the least reliable.)
             if r.is_err() && cuts.len() >= 2 && cuts.iter().any(|c| c.c_block >> CHAIN_SHIFT != 0) {
@@ -3269,7 +3269,7 @@ fn prove_loops(
                         break;
                     }
                     let mut one = vec![cut.clone()];
-                    match attempt(ctx, job, &chains, pre, &mut one, 16) {
+                    match attempt(ctx, job, chains, pre, &mut one, 16) {
                         Ok(proof) => return Ok(proof),
                         Err(e) if debug => eprintln!("loop proof with cut {i} from a path prefix failed: {e:?}"),
                         Err(_) => {}
