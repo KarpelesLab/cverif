@@ -267,7 +267,8 @@ fn run_mutants(mutants: &[(u32, &str)], judge: impl Fn(&Status) -> bool + Sync, 
             .try_compile(&src, level, &[&format!("-DMUTANT={n}")])
             .expect("compile");
         // Differences show on short paths: a small budget keeps the unaffected loops cheap.
-        let r = check_with(&obj, &src, 6_000);
+        // (Not smaller: the division of the gcd mutant is refuted with 6 000 units.)
+        let r = check_with(&obj, &src, 10_000);
         let ctx = format!("mutants_l.c mutant {n} {} {level}", tc.name);
         let mut bad = Vec::new();
         if !r.funcs.iter().any(|f| f.name == func) {

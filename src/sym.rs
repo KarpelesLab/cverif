@@ -420,17 +420,13 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        // (Only where that settles the question: the solver is asked about the goal as it
-        // was, which it has seen parts of before.)
-        let plain = self.under_path_facts(goal);
-        if self.tm.is_true(plain) {
+        // The goal as the path condition makes it (see `under_path_facts`): often true as
+        // it stands, and otherwise the question the solver is asked, since a table read at
+        // `base` is, where the path says `base == 10`, the read the other side made at 10.
+        let goal = self.under_path_facts(goal);
+        if self.tm.is_true(goal) {
             return Ok(());
         }
-        let goal = if std::env::var_os("CVERIF_WIDE2").is_some() {
-            plain
-        } else {
-            goal
-        };
         // (Not first without the assumptions: most questions are answered "no", and a
         // counterexample that ignores them answers nothing.  Only the compilers' model is
         // kept apart, because its use is reported.)
@@ -476,12 +472,17 @@ impl Ctx {
         }
     }
 
-    /// The goal with what the path condition says outright about single bits put in: a bit
-    /// the path asserts or denies is that constant.  The result is equivalent to the goal on this path (anything that satisfies
+    /// The goal with what the path condition says outright put in: a one-bit term the path
+    /// asserts or denies is that constant, and a term it equates with a constant is that
+    /// constant.  The result is equivalent to the goal on this path (anything that satisfies
     /// the path condition gives both the same value), and may be far easier: a compiler that
     /// tests a sign with a shift and masks with the result leaves `x & ~sext(y[31])` where
     /// the source, on the path where `y >= 0`, has `x`; no solver should have to compare two
     /// dividers to see that.
+    ///
+    /// (The solver then meets terms it has not seen while the path was explored, and can
+    /// take longer over a goal that is false: the gcd mutant of `tests/loops.rs` is found
+    /// with a third more work.  On MicroPython nothing is lost and three functions gained.)
     fn under_path_facts(&mut self, goal: T) -> T {
         if self.pc.is_empty() {
             return goal;
@@ -492,29 +493,19 @@ impl Ctx {
             if self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
                 continue;
             }
-            // (Single bits only, which is how a sign test reaches a mask.  Wider facts are
-            // left to the solver: taking them here changes which loops are tried by
-            // induction, and a difference found by unrolling was then not found.)
             let (t, v) = match *self.tm.node(h) {
                 crate::term::Node::Not(t) => (t, 0),
                 _ => (h, 1),
             };
-            if std::env::var_os("CVERIF_WIDE").is_some() {
-                if let crate::term::Node::Eq(a, b) = *self.tm.node(h) {
-                    if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
-                        facts.insert(a, b);
-                    } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
-                        facts.insert(b, a);
-                    }
+            if let crate::term::Node::Eq(a, b) = *self.tm.node(h) {
+                if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
+                    facts.insert(a, b);
+                } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
+                    facts.insert(b, a);
                 }
-                let k = self.tm.konst(1, v);
-                facts.insert(t, k);
-                continue;
             }
-            if matches!(self.tm.node(t), crate::term::Node::Extract(..)) {
-                let k = self.tm.konst(1, v);
-                facts.insert(t, k);
-            }
+            let k = self.tm.konst(1, v);
+            facts.insert(t, k);
         }
         if facts.is_empty() {
             return goal;
