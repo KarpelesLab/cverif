@@ -189,6 +189,9 @@ pub struct Discovery {
     pub notes: Vec<String>,
     /// Objects located for the source (name, address): a guess confirmed by the proofs that use them.
     pub objects: Vec<(String, u32, u32)>,
+    /// Symbols the source only declares (linker-script symbols) whose value was inferred:
+    /// (name, address, from what).
+    pub inferred: Vec<(String, u32, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2532,6 +2535,62 @@ pub fn provenance(table: &str) -> Vec<(u32, String, String)> {
     out
 }
 
+/// What a verification rests on when its symbol table came from `--emit-symbols`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rests {
+    /// Proved functions, those among them whose name the user did not give, and those whose
+    /// name is not proved either.
+    pub proved: usize,
+    pub found: usize,
+    pub soft: usize,
+    /// Code bytes of the functions in `soft`.
+    pub soft_bytes: u64,
+    /// Binary coverage as reported, and with the proved bytes of the functions in `soft`
+    /// left out: code under a name that nobody gave and nothing proves is not proved to be
+    /// the code of that source function.  (proved bytes, total)
+    pub bin: (usize, usize),
+    pub bin_firm: (usize, usize),
+}
+
+/// Recount a report by the provenance of the names it was made with (`provenance`).
+pub fn rests_on(report: &crate::verify::Report, prov: &[(u32, String, String)]) -> Rests {
+    use crate::verify::{ByteState, Status};
+    let of = |f: &crate::verify::FuncReport| {
+        prov.iter()
+            .find(|p| p.0 == f.addr & !1 && p.1 == f.name)
+            .map(|p| p.2.as_str())
+    };
+    let mut r = Rests {
+        bin: report.bin,
+        ..Default::default()
+    };
+    let mut soft: Vec<(u32, u32)> = Vec::new();
+    for f in report.funcs.iter().filter(|f| matches!(f.status, Status::Proved)) {
+        r.proved += 1;
+        let Some(p) = of(f) else { continue };
+        if p.starts_with("given") || p.starts_with("corrected") {
+            continue;
+        }
+        r.found += 1;
+        if !provenance_is_firm(p) {
+            r.soft += 1;
+            r.soft_bytes += f.size as u64;
+            soft.push((f.addr & !1, (f.addr & !1) + f.size));
+        }
+    }
+    let mut lost = 0usize;
+    for b in report.bin_ranges.iter().filter(|b| b.state == ByteState::Proved) {
+        for &(lo, hi) in &soft {
+            let (x, y) = (b.start.max(lo), b.end.min(hi));
+            if x < y {
+                lost += (y - x) as usize;
+            }
+        }
+    }
+    r.bin_firm = (report.bin.0.saturating_sub(lost), report.bin.1);
+    r
+}
+
 /// Is a provenance one that the user's own table or a proof stands behind?
 pub fn provenance_is_firm(prov: &str) -> bool {
     let mut parts = prov.split(',').map(str::trim);
@@ -2602,7 +2661,9 @@ impl Discovery {
                 (_, true) => 'D',
                 (_, false) => 'R',
             };
-            let prov = if self.objects.iter().any(|o| o.0 == s.name) {
+            let prov = if self.inferred.iter().any(|o| o.0 == s.name) {
+                "inferred (a linker symbol)"
+            } else if self.objects.iter().any(|o| o.0 == s.name) {
                 "located by the proofs that use it"
             } else {
                 "given"
@@ -2744,6 +2805,38 @@ impl Discovery {
                 self.not_found.len(),
                 self.binary_only.len()
             );
+            // What stands between the conditional names and a proof: the functions they
+            // call whose own name is not proved, by how many rest on each.
+            let mut blockers: BTreeMap<&str, usize> = BTreeMap::new();
+            for m in self.matches.iter().filter(|m| m.how == "conditional") {
+                if let Some((_, rest)) = m.detail.split_once("not proved for: ") {
+                    for b in rest.split(", ") {
+                        *blockers.entry(b.trim()).or_default() += 1;
+                    }
+                }
+            }
+            if !blockers.is_empty() {
+                let how_of = |name: &str| {
+                    (self.matches.iter())
+                        .find(|m| m.source == name)
+                        .map_or("not found", |m| m.how)
+                };
+                let mut v: Vec<(&str, usize)> = blockers.into_iter().collect();
+                v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(y.0)));
+                let shown: Vec<String> = (v.iter().take(12))
+                    .map(|(b, n)| format!("{b} ({}; {n})", how_of(b)))
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  conditional on: {}{} (the name each rests on, how that name stands, and how many conditional names rest on it; a proof of one of these makes its callers proved)",
+                    shown.join(", "),
+                    if v.len() > 12 {
+                        format!(", ... ({} in all)", v.len())
+                    } else {
+                        String::new()
+                    }
+                );
+            }
             for m in &self.matches {
                 if m.how == "given" && !verbose {
                     continue;
@@ -2770,7 +2863,16 @@ impl Discovery {
                 );
             }
             for (name, addr, _) in &self.objects {
+                if self.inferred.iter().any(|i| i.0 == *name) {
+                    continue;
+                }
                 let _ = writeln!(o, "  object     {addr:#x} = {name} (located by the proofs that use it)");
+            }
+            for (name, addr, how) in &self.inferred {
+                let _ = writeln!(
+                    o,
+                    "  inferred   {name} = {addr:#x} (declared in the source and defined by the linker; {how})"
+                );
             }
             for (i, s) in self.not_found.iter().enumerate() {
                 match self.not_found_why.get(i).filter(|_| verbose) {

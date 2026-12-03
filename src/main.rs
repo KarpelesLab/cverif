@@ -646,28 +646,22 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             }
         }
         if !prov.is_empty() {
-            let of = |f: &cverif::verify::FuncReport| {
-                prov.iter()
-                    .find(|p| p.0 == f.addr & !1 && p.1 == f.name)
-                    .map(|p| p.2.as_str())
-            };
-            let proved = |f: &&cverif::verify::FuncReport| matches!(f.status, cverif::verify::Status::Proved);
-            let found: Vec<_> = (report.funcs.iter())
-                .filter(proved)
-                .filter(|f| of(f).is_some_and(|p| !p.starts_with("given") && !p.starts_with("corrected")))
-                .collect();
-            let soft: Vec<_> = (found.iter())
-                .filter(|f| of(f).is_some_and(|p| !cverif::discover::provenance_is_firm(p)))
-                .collect();
+            let r = cverif::discover::rests_on(&report, &prov);
+            let pct = |x: (usize, usize)| if x.1 == 0 { 0.0 } else { 100.0 * x.0 as f64 / x.1 as f64 };
             println!(
                 "note: the symbol table carries the provenance column of --discover: {} of the {} proved functions \
                  rest on names that the user did not give, {} of them ({} code bytes) on names that are not proved \
-                 either (conditional, bounded, by-data, by-calls, ambiguous, speculative): those results, and the \
-                 coverage counted for them, hold if the names are right",
-                found.len(),
-                report.funcs.iter().filter(proved).count(),
-                soft.len(),
-                soft.iter().map(|f| f.size as u64).sum::<u64>()
+                 either (conditional, bounded, by-data, by-calls, ambiguous, speculative): those results hold if the \
+                 names are right.  Binary coverage without the code under such names: {:.1}% ({} of {} bytes), \
+                 against {:.1}% as counted above",
+                r.found,
+                r.proved,
+                r.soft,
+                r.soft_bytes,
+                pct(r.bin_firm),
+                r.bin_firm.0,
+                r.bin_firm.1,
+                pct(r.bin)
             );
         }
     }

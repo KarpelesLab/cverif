@@ -281,11 +281,12 @@ fn proved_set(r: &Report) -> BTreeSet<String> {
     r.funcs
         .iter()
         // The start-up code (two loops over linker symbols, then an endless loop) is proved
-        // with the linker's table and only bounded after a discovery.  The cause: its loops
-        // run between `_sdata`, `_edata`, `_sbss`, `_ebss` and `_sidata`, which the source
-        // only declares; they have no contents to find them by, so discovery does not place
-        // them ("uses 5 objects that have not been located"), and the loop bounds stay
-        // unknown addresses.  Left out of the comparison of the two.
+        // with the ELF file and only bounded on the raw image, also when `_sdata`, `_edata`,
+        // `_sbss`, `_ebss` and `_sidata` are given with --symbols ("path limit; 0 paths
+        // proved"): the symbols are not what is missing.  Discovery solves for such symbols
+        // among the constants of the code (see `emitted_table_round_trip` for `_estack`),
+        // which needs a proof to confirm them, so they are not inferred here either.  Left
+        // out of the comparison of the two.
         .filter(|f| f.name != "Reset_Handler")
         .filter(|f| f.status == Status::Proved)
         .map(|f| f.name.clone())
@@ -485,6 +486,70 @@ fn stripped_firmware_is_rediscovered() {
     if ran > 0 {
         eprintln!("\n{}\n", table.join("\n"));
     }
+}
+
+/// The table `--emit-symbols` writes, read back: every name carries how it was obtained, a
+/// verification with that table says how much of what it proves rests on names nobody gave,
+/// and code under a name that is not proved does not count as proved coverage.
+#[test]
+fn emitted_table_round_trip() {
+    let Some(b) = fw(GCC_M3, "-Os", "roundtrip") else {
+        return;
+    };
+    let o = analyse(&b.bin, &[], &[corpus().join("link/fw")], false);
+    let text = o.d.symbols_text(&o.image);
+    let prov = discover::provenance(&text);
+    // Every function discovery named is in the table, with its provenance.
+    for m in o.d.matches.iter().filter(|m| m.how != "weak") {
+        assert!(
+            prov.iter().any(|p| p.0 == m.addr & !1 && p.1 == m.source),
+            "{} at {:#x} ({}) is not in the emitted table:\n{text}",
+            m.source,
+            m.addr,
+            m.how
+        );
+    }
+    let r = plain(&b.bin, &text);
+    assert!(no_mismatch(&r), "{:?}", r.data_issues);
+    let rests = discover::rests_on(&r, &prov);
+    eprintln!("read back: {rests:?}");
+    assert_eq!(
+        rests.proved,
+        r.funcs.iter().filter(|f| f.status == Status::Proved).count()
+    );
+    // Nothing was given: every proved function rests on a name that was found.
+    assert_eq!(rests.found, rests.proved, "{text}");
+    let weak: BTreeSet<&str> = (o.d.matches.iter())
+        .filter(|m| !matches!(m.how, "proved" | "given"))
+        .map(|m| m.source.as_str())
+        .collect();
+    let soft = (r.funcs.iter())
+        .filter(|f| f.status == Status::Proved && weak.contains(f.name.as_str()))
+        .count();
+    assert_eq!(rests.soft, soft, "{text}");
+    assert!(rests.bin_firm.0 <= rests.bin.0 && rests.bin_firm.1 == rests.bin.1);
+    assert_eq!(rests.bin_firm.0 == rests.bin.0, rests.soft == 0);
+    // A symbol the source only declares and the linker defines is inferred where the data
+    // gives it away: the first word of the vector table is the top of the stack.
+    assert!(
+        o.d.inferred.iter().any(|i| i.0 == "_estack" && i.1 == 0x2000_2000),
+        "{:?}",
+        o.d.inferred
+    );
+    // A name that is not proved takes its code out of the proved coverage.
+    let victim = r
+        .funcs
+        .iter()
+        .find(|f| f.status == Status::Proved && f.size > 0)
+        .unwrap();
+    let mut prov2 = prov.clone();
+    for p in prov2.iter_mut().filter(|p| p.1 == victim.name) {
+        p.2 = "discovered, by-calls".into();
+    }
+    let rests2 = discover::rests_on(&r, &prov2);
+    assert_eq!(rests2.soft, rests.soft + 1);
+    assert!(rests2.bin_firm.0 < rests.bin_firm.0, "{rests2:?} {rests:?}");
+    assert!(rests.bin_firm.0 - rests2.bin_firm.0 <= victim.size as usize);
 }
 
 /// (i) Single translation units linked to a bare image: no vector table, no symbol, so every

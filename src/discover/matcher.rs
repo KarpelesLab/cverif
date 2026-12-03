@@ -416,6 +416,9 @@ pub struct Outcome {
     pub matches: Vec<Match>,
     /// Objects located for the source: (name, address, size).
     pub objects: Vec<(String, u32, u32)>,
+    /// Symbols the source only declares (a linker script defines them) whose value was
+    /// inferred: (name, address, from what).
+    pub inferred: Vec<(String, u32, String)>,
     /// Candidates each unmatched source function was tried against without success.
     pub tried: HashMap<u32, BTreeSet<u32>>,
     /// What the attempt at the best-ranked candidate ended in, for each of them.
@@ -915,9 +918,11 @@ pub fn run(
             match &t.hit {
                 Some((addr, _, _, objs)) => {
                     // Two functions of this round may want the same code or the same object.
+                    // (A symbol the source only declares owns no storage: it may share its address.)
+                    let owns = |g: u32| prog.globals[g as usize].defined;
                     let clash_obj = objs.iter().any(|(g, a)| {
                         bound_objs.get(g).is_some_and(|x| x != a)
-                            || bound_objs.iter().any(|(g2, a2)| g2 != g && a2 == a)
+                            || (owns(*g) && bound_objs.iter().any(|(g2, a2)| g2 != g && a2 == a && owns(*g2)))
                     });
                     let clash_fn = claimed.get(addr).is_some_and(|c| !c.is_empty()) && round < 4 && !t.also.is_empty();
                     if clash_obj || clash_fn {
@@ -927,6 +932,16 @@ pub fn run(
                     for &(g, at) in objs {
                         if bound_objs.insert(g, at).is_none() {
                             env.set_global(&image, g, at);
+                            if !prog.globals[g as usize].defined {
+                                out.inferred.push((
+                                    prog.globals[g as usize].name.to_string(),
+                                    at,
+                                    format!(
+                                        "from the constants of {}, whose proof against the source needs it",
+                                        prog.funcs[fid as usize].name
+                                    ),
+                                ));
+                            }
                         }
                     }
                     let c = claimed.entry(*addr).or_default();
@@ -1159,11 +1174,25 @@ pub fn run(
             });
         }
     }
-    let obj_size = |g: usize| prog.size_of(prog.globals[g].ty).unwrap_or(0);
+    let obj_size = |g: usize| {
+        if prog.globals[g].defined {
+            prog.size_of(prog.globals[g].ty).unwrap_or(0)
+        } else {
+            0
+        }
+    };
     for (g, at) in &bound_objs {
         out.preset.globals.push((*g, *at));
         out.objects
             .push((prog.globals[*g as usize].name.to_string(), *at, obj_size(*g as usize)));
+        let name = prog.globals[*g as usize].name.to_string();
+        if !prog.globals[*g as usize].defined && !out.inferred.iter().any(|i| i.0 == name) {
+            out.inferred.push((
+                name,
+                *at,
+                "the image holds this address where the initialised data of the source holds the symbol".to_string(),
+            ));
+        }
     }
     for (fid, t) in &done {
         if t.hit.is_none() {
@@ -1351,7 +1380,13 @@ fn try_function(
         .copied()
         .filter(|g| env.global_addr[*g as usize].is_none())
         .collect();
-    if unbound.len() > 3 {
+    // Symbols the source only declares (a linker script defines them: `_sdata`, `_ebss`, the
+    // top of the stack) have no contents to find them by and own no storage.  Their
+    // addresses are among the constants of the code that uses them: they are solved for,
+    // as the unknowns of the proof.
+    let linker = |g: u32| !prog.globals[g as usize].defined;
+    let n_linker = unbound.iter().filter(|g| linker(**g)).count();
+    if unbound.len() - n_linker > 3 || n_linker > 6 {
         t.last = format!("uses {} objects that have not been located", unbound.len());
         return t;
     }
@@ -1445,9 +1480,17 @@ fn try_function(
         (true, false) => 3,
         _ => 48,
     };
-    ranked.truncate(keep);
+    // (Solving for linker symbols multiplies the trials: only the best candidates, briefly.)
+    ranked.truncate(if n_linker > 0 { keep.min(2) } else { keep });
 
-    let deadline = Instant::now() + Duration::from_secs(if big { 20 } else { 60 });
+    let deadline = Instant::now()
+        + Duration::from_secs(if n_linker > 0 {
+            10
+        } else if big {
+            20
+        } else {
+            60
+        });
     for &(_, _, addr) in &ranked {
         if Instant::now() > deadline {
             break;
@@ -1487,7 +1530,15 @@ fn try_function(
         for &g in &unbound {
             let gl = &prog.globals[g as usize];
             let mut c: Vec<u32> = Vec::new();
-            if gl.is_const && gl.defined {
+            if linker(g) {
+                // Any address the candidate holds: of the image, or of memory.  (Two such
+                // symbols may be one address: an empty section.)
+                c.extend(consts.iter().copied().filter(|a| {
+                    a.is_multiple_of(prog.align_of(gl.ty).max(1))
+                        && (image.segment_at(*a).is_some() || (0x1000_0000..0x4000_0000).contains(a))
+                }));
+                c.truncate(8);
+            } else if gl.is_const && gl.defined {
                 // By content, among the addresses the candidate uses.
                 c.extend(consts.iter().copied().filter(|a| env.matches_at(image, g, *a)));
             } else {
@@ -1519,8 +1570,65 @@ fn try_function(
         if choices.iter().any(|c| c.is_empty()) {
             continue;
         }
-        // Enumerate assignments (distinct addresses), a bounded number of them.
-        let mut idx = vec![0usize; choices.len()];
+        // (Symbols come in pairs at most: a start and an end.  Code with fewer addresses
+        // than half of them is not the code that uses them.)
+        let addresses: BTreeSet<u32> = (unbound.iter().zip(&choices))
+            .filter(|(g, _)| linker(**g))
+            .flat_map(|(_, c)| c.iter().copied())
+            .collect();
+        if n_linker > 0 && addresses.len() * 2 < n_linker {
+            continue;
+        }
+        // Enumerate assignments (distinct addresses), a bounded number of them.  With linker
+        // symbols there are many: only those that give the symbols rising addresses in the
+        // order of their declaration are tried (start before end, data before bss), and a
+        // match that is only bounded does not end the search for one that is proved.
+        let mut order: Vec<Vec<usize>> = Vec::new();
+        if n_linker > 0 {
+            let mut idx = vec![0usize; choices.len()];
+            'all: loop {
+                order.push(idx.clone());
+                if order.len() >= 40_000 {
+                    break;
+                }
+                let mut i = 0;
+                loop {
+                    if i == idx.len() {
+                        break 'all;
+                    }
+                    idx[i] += 1;
+                    if idx[i] < choices[i].len() {
+                        break;
+                    }
+                    idx[i] = 0;
+                    i += 1;
+                }
+            }
+            let rising = |idx: &Vec<usize>| {
+                let at: Vec<u32> = (unbound.iter().zip(idx).enumerate())
+                    .filter(|(_, (g, _))| linker(**g))
+                    .map(|(i, (_, k))| choices[i][*k])
+                    .collect();
+                at.windows(2).all(|w| w[0] <= w[1])
+            };
+            order.retain(rising);
+            order.reverse();
+            if order.is_empty() {
+                continue;
+            }
+            // Code that holds an address uses it: the assignments that leave none of the
+            // addresses out are tried first (they are few).
+            let all = |idx: &Vec<usize>| {
+                let used: BTreeSet<u32> = (unbound.iter().zip(idx).enumerate())
+                    .filter(|(_, (g, _))| linker(**g))
+                    .map(|(i, (_, k))| choices[i][*k])
+                    .collect();
+                used.len() == addresses.len()
+            };
+            order.sort_by_key(all);
+        }
+        let max_trials = if n_linker > 0 { 12 } else { 16 };
+        let mut idx = order.pop().unwrap_or_else(|| vec![0usize; choices.len()]);
         let mut tried = 0usize;
         'assign: loop {
             let mut pick: Vec<(u32, u32)> = unbound
@@ -1530,7 +1638,8 @@ fn try_function(
                 .map(|(i, (g, k))| (*g, choices[i][*k]))
                 .collect();
             pick.extend(fixed.iter().copied());
-            let distinct = pick.iter().map(|p| p.1).collect::<BTreeSet<_>>().len() == pick.len();
+            let storage: Vec<u32> = pick.iter().filter(|p| !linker(p.0)).map(|p| p.1).collect();
+            let distinct = storage.iter().collect::<BTreeSet<_>>().len() == storage.len();
             if distinct {
                 let mut e = env.clone();
                 for &(g, at) in &pick {
@@ -1569,13 +1678,18 @@ fn try_function(
                                     t.hit = Some((addr, proved, paths, pick.clone()));
                                     t.modulo = modulo;
                                     t.bound = bound;
-                                    t.also.push(old);
+                                    if old != addr {
+                                        t.also.push(old);
+                                    }
                                 } else if *first != addr && !t.also.contains(&addr) {
                                     t.also.push(addr);
                                 }
                             }
                         }
-                        break 'assign;
+                        // (Linker symbols: another assignment may be the one that is proved.)
+                        if proved || n_linker == 0 {
+                            break 'assign;
+                        }
                     }
                     None => {
                         if given == Some(addr) || t.last.is_empty() {
@@ -1585,9 +1699,19 @@ fn try_function(
                 }
             }
             // Next assignment.
+            if tried >= max_trials || Instant::now() > deadline {
+                break 'assign;
+            }
+            if n_linker > 0 {
+                match order.pop() {
+                    Some(next) => idx = next,
+                    None => break 'assign,
+                }
+                continue;
+            }
             let mut i = 0;
             loop {
-                if i == idx.len() || tried >= 16 {
+                if i == idx.len() {
                     break 'assign;
                 }
                 idx[i] += 1;
@@ -1613,6 +1737,7 @@ fn try_function(
 pub fn apply(d: &mut Discovery, out: &Outcome) {
     d.matches = out.matches.clone();
     d.objects = out.objects.clone();
+    d.inferred = out.inferred.clone();
     d.findings.extend(out.findings.iter().cloned());
     d.not_found = out.not_found.iter().map(|n| n.0.clone()).collect();
     d.not_found_why = out.not_found.iter().map(|n| n.1.clone()).collect();
@@ -1750,8 +1875,24 @@ fn by_data(
                 SymRef::Global(o) if env.global_addr[*o as usize].is_none() => {
                     env.set_global(given, *o, w);
                     out.preset.globals.push((*o, w));
-                    let size = prog.size_of(prog.globals[*o as usize].ty).unwrap_or(0);
-                    out.objects.push((prog.globals[*o as usize].name.to_string(), w, size));
+                    let og = &prog.globals[*o as usize];
+                    let size = if og.defined {
+                        prog.size_of(og.ty).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if !og.defined {
+                        out.inferred.push((
+                            og.name.to_string(),
+                            w,
+                            format!(
+                                "the source stores its address at {}+{off}, found at {:#x}",
+                                g.name,
+                                at + off
+                            ),
+                        ));
+                    }
+                    out.objects.push((og.name.to_string(), w, size));
                 }
                 _ => {}
             }
