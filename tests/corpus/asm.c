@@ -251,8 +251,9 @@ u32 as_try_cleanup(u32 x) {
     return 0;
 }
 
-/* A volatile local updated before the jump and read after it: defined behaviour in C, but
- * its slot in the frame changes between the two returns, which the model does not follow. */
+/* A volatile local updated before the jump and read after it: defined behaviour in C, and
+ * its slot in the frame changes between the two returns: proved only where the binary's slot
+ * holds the local at every call that may jump back. */
 u32 as_try_volatile(u32 x) {
     jb_t b;
     volatile u32 stage = 0;

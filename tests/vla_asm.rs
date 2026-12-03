@@ -420,9 +420,11 @@ fn asm_baseline(tc: &Toolchain, level: &str) -> Report {
             ("as_raw", _) => false,
             // A naked function made of assembly: compared instruction by instruction.
             ("as_naked", s) => *s == Status::Proved && f.assembly,
-            // A frame slot changes between the two returns of the routine: not followed.
+            // A frame slot changes between the two returns of the routine: proved where the
+            // slot holds the volatile local at every call (its value at the second return is
+            // modelled), not otherwise.
             ("as_try_volatile", Status::Inconclusive(_)) => detail.contains("return"),
-            ("as_try_volatile", _) => false,
+            ("as_try_volatile", s) => *s == Status::Proved,
             // Whether the frame is the same at both returns is the compiler's choice.
             (n, Status::Inconclusive(_)) if n.starts_with("as_try") => detail.contains("return"),
             (_, s) => *s == Status::Proved,
