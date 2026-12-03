@@ -195,9 +195,15 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
 fn replays_hold(c: &Comparison) {
     use cverif::bindiff::replay::Replay;
     for f in &c.funcs {
+        // (Nothing in the corpus is different in a way that execution does not show.)
+        assert!(
+            !matches!(f.verdict, Verdict::Different(_)) || f.replay.is_some(),
+            "{}: DIFFERENT without a counterexample that was run",
+            f.name
+        );
         match &f.replay {
             Some(Replay::NotReproduced(how)) => panic!(
-                "{}: DIFFERENT ({}), and running both functions on the counterexample shows no difference: {how}",
+                "{}: {}: running both functions on the counterexample shows no difference: {how}",
                 f.name,
                 f.detail()
             ),

@@ -25,6 +25,10 @@ pub struct Model {
     pub syms: HashMap<String, u64>,
     /// (memory snapshot, address) -> byte.
     pub mem: HashMap<(u32, u64), u8>,
+    /// The analysis it is from followed every call into the code of the images.
+    pub inline: bool,
+    /// The functions that analysis followed on both sides although it compared calls as calls.
+    pub follow: Vec<String>,
 }
 
 /// What became of a counterexample when it was run.
@@ -39,7 +43,7 @@ pub enum Replay {
 }
 
 const RET: u32 = 0xffff_fff0;
-const STEPS: usize = 200_000;
+const STEPS: usize = 50_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum End {
@@ -169,9 +173,11 @@ impl Bus for Mem<'_> {
     }
 }
 
-fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Result<Run, String> {
+fn run(sp: &Space, side: usize, entry: u32, model: &Model) -> Result<Run, String> {
     let img = if side == 0 { sp.a } else { sp.b };
     let size = img.func_at(entry).map_or(0, |s| s.size);
+    // The functions being executed: the one compared, and the callees that are followed.
+    let mut frames: Vec<(u32, u32)> = vec![(entry & !1, size)];
     let mut cpu = Cpu::new();
     let sym = |n: &str| model.syms.get(n).map(|v| *v as u32);
     let sp0 = sym("r13").or(sym("sp")).unwrap_or(0x2000_8000);
@@ -185,8 +191,8 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
         io: 0,
         frame: (sp0, sp0),
     };
-    for i in 0..13 {
-        cpu.r[i] = mem.to_new(sym(&format!("r{i}")).unwrap_or(0));
+    for (i, r) in cpu.r.iter_mut().enumerate().take(13) {
+        *r = mem.to_new(sym(&format!("r{i}")).unwrap_or(0));
     }
     cpu.r[13] = sp0;
     cpu.r[14] = RET | 1;
@@ -203,7 +209,6 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
     }
     let entry_writes = mem.written.clone();
     let mut events: Vec<Event> = Vec::new();
-    let mut depth = 0u32;
     // World memory written since the last event.
     let world = |mem: &Mem, entry_writes: &HashMap<u32, u8>| -> BTreeMap<u32, u8> {
         (mem.written.iter())
@@ -221,14 +226,25 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
                 written: world(&mem, &entry_writes),
             });
         }
-        let inside = pc.wrapping_sub(entry & !1) < size;
-        if !inside && depth == 0 {
-            // Control left the function: a call, or a jump to another function.
+        let within = |f: &(u32, u32)| pc.wrapping_sub(f.0) < f.1;
+        if !frames.last().is_some_and(within) && frames.iter().any(within) {
+            // Back in a caller.
+            while !frames.last().is_some_and(within) {
+                frames.pop();
+            }
+        }
+        let inside = frames.last().is_some_and(within);
+        if !inside {
+            // Control left the code being executed: a call, or a jump to another function.
             let known = img.func_at(pc).filter(|f| f.addr == pc);
-            let follow = inline && known.is_some() && img.segment_at(pc).is_some_and(|s| s.exec);
-            if follow {
-                depth = 1;
-                // (Runs until it comes back to the function or to its caller.)
+            let key = sp.fn_key[side].get(&pc);
+            let follow = known.is_some()
+                && img.segment_at(pc).is_some_and(|s| s.exec)
+                && (model.inline
+                    || key.is_some_and(|k| model.follow.contains(k))
+                    || super::is_fragment(&known.unwrap().name));
+            if let (true, Some(f)) = (follow, known) {
+                frames.push((f.addr, f.size));
             } else {
                 let name = match (sp.fn_key[side].get(&pc), known, img.externals.get(&(pc | 1))) {
                     (Some(n), _, _) => n.clone(),
@@ -271,14 +287,23 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
                 cpu.pc = back & !1;
                 continue;
             }
-        } else if inside && depth > 0 {
-            depth = 0;
         }
         let first = img.read(pc, 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         mem.fetch = (pc, if first >= 0xe800 { 4 } else { 2 });
         // A call through a register is an event of its own kind.
         let indirect = first & 0xff87 == 0x4780 || (first & 0xff87 == 0x4700 && (first >> 3 & 0xf) != 14);
-        let r = cpu.step(&mut mem);
+        // (The target of a call through a pointer may be anything in a counterexample: the
+        // call is made here, not by the interpreter, which would fault on a bad address.)
+        let r = if indirect {
+            let target = cpu.r[(first >> 3 & 0xf) as usize];
+            if first & 0xff87 == 0x4780 {
+                cpu.r[14] = (pc + 2) | 1;
+            }
+            cpu.pc = target & !1;
+            Ok(())
+        } else {
+            cpu.step(&mut mem)
+        };
         mem.fetch = (0, 0);
         match r {
             Ok(()) => {}
@@ -289,9 +314,14 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
                     written: world(&mem, &entry_writes),
                 });
             }
-            Err(e) => return Err(format!("{} image at {pc:#x}: {e:?}", if side == 0 { "old" } else { "new" })),
+            Err(e) => {
+                return Err(format!(
+                    "{} image at {pc:#x}: {e:?}",
+                    if side == 0 { "old" } else { "new" }
+                ));
+            }
         }
-        if indirect && depth == 0 && cpu.pc != RET && cpu.pc.wrapping_sub(entry & !1) >= size {
+        if indirect && cpu.pc != RET && !frames.iter().any(|f| cpu.pc.wrapping_sub(f.0) < f.1) {
             // Compared as a call whatever the target is.
             let target = cpu.pc;
             let k = events.len();
@@ -302,7 +332,12 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
                     .map(|(_, v)| *v as u32)
             };
             events.push(Event {
-                name: "<indirect call>".into(),
+                // A call through a pointer to a function both images have is a call to
+                // that function, as a direct call is.
+                name: match sp.fn_key[side].get(&target) {
+                    Some(n) => n.clone(),
+                    None => "<indirect call>".into(),
+                },
                 target: if side == 0 {
                     target
                 } else {
@@ -340,9 +375,27 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model, inline: bool) -> Resu
 
 /// Do two memories written by the two runs differ?  A word that holds corresponding pointers
 /// is the same.
-fn memory_differs(sp: &Space, x: &BTreeMap<u32, u8>, y: &BTreeMap<u32, u8>) -> Option<String> {
+fn memory_differs(
+    sp: &Space,
+    model: &Model,
+    epoch: u32,
+    x: &BTreeMap<u32, u8>,
+    y: &BTreeMap<u32, u8>,
+) -> Option<String> {
+    // What a byte holds that a run did not write.
+    let initial = |k: u32| -> u8 {
+        (0..=epoch)
+            .rev()
+            .find_map(|e| model.mem.get(&(e, k as u64)).copied())
+            .or_else(|| sp.da.read(k, 1).map(|b| b[0]))
+            .unwrap_or(0)
+    };
     for k in x.keys().chain(y.keys()) {
-        if x.get(k) == y.get(k) {
+        let (bx, by) = (
+            x.get(k).copied().unwrap_or_else(|| initial(*k)),
+            y.get(k).copied().unwrap_or_else(|| initial(*k)),
+        );
+        if bx == by {
             continue;
         }
         let base = k & !3;
@@ -355,19 +408,14 @@ fn memory_differs(sp: &Space, x: &BTreeMap<u32, u8>, y: &BTreeMap<u32, u8>) -> O
         {
             continue;
         }
-        let show = |v: Option<&u8>| v.map_or("not written".to_string(), |v| format!("{v:#04x}"));
-        return Some(format!(
-            "the byte at {k:#x}: old {}, new {}",
-            show(x.get(k)),
-            show(y.get(k))
-        ));
+        return Some(format!("the byte at {k:#x}: old {bx:#04x}, new {by:#04x}"));
     }
     None
 }
 
 /// Run the counterexample on both functions and look for what `why` says differs.
-pub(super) fn replay(sp: &Space, entry: [u32; 2], model: &Model, inline: bool, why: &str) -> Replay {
-    let (ra, rb) = match (run(sp, 0, entry[0], model, inline), run(sp, 1, entry[1], model, inline)) {
+pub(super) fn replay(sp: &Space, entry: [u32; 2], model: &Model, why: &str) -> Replay {
+    let (ra, rb) = match (run(sp, 0, entry[0], model), run(sp, 1, entry[1], model)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return Replay::NotModelled(e),
     };
@@ -410,10 +458,12 @@ pub(super) fn replay(sp: &Space, entry: [u32; 2], model: &Model, inline: bool, w
         });
     let stores = (ra.events.iter().zip(&rb.events))
         .enumerate()
-        .find_map(|(i, (x, y))| memory_differs(sp, &x.written, &y.written).map(|d| format!("at call #{}, {d}", i + 1)))
+        .find_map(|(i, (x, y))| {
+            memory_differs(sp, model, i as u32, &x.written, &y.written).map(|d| format!("at call #{}, {d}", i + 1))
+        })
         .or_else(|| {
             (na == nb && kind(&ra) == kind(&rb))
-                .then(|| memory_differs(sp, &ra.written, &rb.written))
+                .then(|| memory_differs(sp, model, na.len() as u32, &ra.written, &rb.written))
                 .flatten()
                 .map(|d| format!("at the end, {d}"))
         });
@@ -435,7 +485,10 @@ pub(super) fn replay(sp: &Space, entry: [u32; 2], model: &Model, inline: bool, w
         calls.clone().or(targets.clone())
     } else {
         // (A verdict in other words, as one taken from the comparison with the source.)
-        (calls.clone()).or(targets.clone()).or(result.clone()).or(stores.clone())
+        (calls.clone())
+            .or(targets.clone())
+            .or(result.clone())
+            .or(stores.clone())
     };
     match wanted {
         Some(d) => Replay::Reproduced(d),

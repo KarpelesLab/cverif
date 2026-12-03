@@ -200,8 +200,9 @@ pub struct FuncDiff {
     pub via_source: Option<String>,
     /// What settled the verdict.
     pub route: Route,
-    /// With `CVERIF_REPLAY` set (or `compare_replayed`): what became of the counterexample
-    /// of a DIFFERENT verdict when both functions were run on it (see `replay`).
+    /// What became of the counterexample of a DIFFERENT verdict when both functions were run
+    /// on it (see `replay`).  One that does not reproduce makes the verdict INCONCLUSIVE and
+    /// is kept here; the others are kept with `CVERIF_REPLAY` set or from `compare_replayed`.
     pub replay: Option<replay::Replay>,
     pub paths: usize,
     pub millis: u128,
@@ -316,9 +317,7 @@ impl Comparison {
                 Some(replay::Replay::Reproduced(how)) => {
                     let _ = write!(line, "  {{run on that input: {how}}}");
                 }
-                Some(replay::Replay::NotReproduced(how)) => {
-                    let _ = write!(line, "  {{NOT REPRODUCED when run on that input: {how}}}");
-                }
+                Some(replay::Replay::NotReproduced(_)) => {}
                 Some(replay::Replay::NotModelled(how)) => {
                     let _ = write!(line, "  {{not run on that input: {how}}}");
                 }
@@ -398,7 +397,8 @@ impl Comparison {
             }
         );
         if self.funcs.iter().any(|f| f.replay.is_some()) {
-            let n = |p: fn(&replay::Replay) -> bool| self.funcs.iter().filter(|f| f.replay.as_ref().is_some_and(p)).count();
+            let n =
+                |p: fn(&replay::Replay) -> bool| self.funcs.iter().filter(|f| f.replay.as_ref().is_some_and(p)).count();
             let _ = writeln!(
                 o,
                 "counterexamples: {} reproduced by running both functions, {} not reproduced, {} not run",
@@ -1719,13 +1719,15 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
     let text = witness_text(ctx, env);
     MODELS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() < 32 {
+        if m.len() < 1024 && !m.iter().any(|x| x.text == text) {
             m.push(replay::Model {
                 text: text.clone(),
                 syms: (env.syms.iter())
                     .map(|(id, v)| (ctx.tm.sym_name(*id).to_string(), *v))
                     .collect(),
                 mem: env.mem.clone(),
+                inline: false,
+                follow: Vec::new(),
             });
         }
     });
@@ -2751,6 +2753,9 @@ struct Raw {
     models: Vec<(replay::Model, bool)>,
 }
 
+/// The functions and the objects a function of the source names.
+type SrcRefs = (BTreeSet<String>, BTreeSet<String>);
+
 /// What two sources say differently, and what each function of them depends on.
 ///
 /// Definitions are compared as parsed (after preprocessing, with the types they use), without
@@ -2768,7 +2773,7 @@ struct SrcDelta {
     /// values their callers pass).
     interface: BTreeSet<String>,
     /// For each source, by function name: the functions and the objects its bodies name.
-    refs: [HashMap<String, (BTreeSet<String>, BTreeSet<String>)>; 2],
+    refs: [HashMap<String, SrcRefs>; 2],
     /// For each source, by object name: the objects and functions its initial value names.
     obj_refs: [HashMap<String, BTreeSet<String>>; 2],
 }
@@ -3144,7 +3149,7 @@ fn source_delta(pa: &Program, pb: &Program) -> SrcDelta {
         .cloned()
         .collect();
     let refs_of = |p: &Program| {
-        let mut m: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
+        let mut m: HashMap<String, SrcRefs> = HashMap::new();
         for (i, f) in p.funcs.iter().enumerate() {
             let sig = crate::discover::matcher::refs(p, i as u32);
             let e = m.entry(f.name.to_string()).or_default();
@@ -3355,7 +3360,15 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, 
         inline,
         paths,
         millis: start.elapsed().as_millis(),
-        models: MODELS.with(|m| m.borrow_mut().drain(..).map(|m| (m, inline)).collect()),
+        models: MODELS.with(|m| {
+            (m.borrow_mut().drain(..))
+                .map(|mut m| {
+                    m.inline = inline;
+                    m.follow = follow.iter().cloned().collect();
+                    (m, inline)
+                })
+                .collect()
+        }),
     }
 }
 
@@ -4197,22 +4210,39 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             });
         }
     }
-    if REPLAY.with(|r| r.get()) || std::env::var_os("CVERIF_REPLAY").is_some() {
+    // Every counterexample is run on the two functions by an interpreter that shares nothing
+    // with the comparison.  One that shows no difference there does not stand: whatever let
+    // the prover find it (a pointer compared in a way the two layouts were not matched for,
+    // say), DIFFERENT is not established.
+    let show = REPLAY.with(|r| r.get()) || std::env::var_os("CVERIF_REPLAY").is_some();
+    {
         for d in diffs.iter_mut() {
             let Verdict::Different(why) = &d.verdict else { continue };
             let Some(&i) = index.get(d.name.as_str()) else { continue };
             // The counterexample the verdict prints.
+            // (Of two with the same text, the one from the analysis the verdict is from:
+            // with the callees followed, or with calls compared as calls.)
             let found = (raw[i].models.iter())
                 .filter(|(m, _)| m.text != "any input" && why.contains(&m.text))
-                .max_by_key(|(m, _)| m.text.len())
+                .max_by_key(|(m, inline)| (m.text.len(), *inline == d.inlined))
                 .or_else(|| raw[i].models.iter().find(|(m, _)| why.contains(&m.text)));
             d.replay = Some(match found {
                 _ if src_diff.contains_key(&d.name) => replay::Replay::NotModelled(
                     "the verdict and its counterexample come from the comparison with the source".into(),
                 ),
-                Some((m, inline)) => replay::replay(&sp, sp.paired[&d.name], m, *inline, why),
+                Some((m, _)) => replay::replay(&sp, sp.paired[&d.name], m, why),
                 None => replay::Replay::NotModelled("the verdict has no counterexample of the machine code".into()),
             });
+            if let Some(replay::Replay::NotReproduced(how)) = &d.replay {
+                d.verdict = Verdict::Inconclusive(format!(
+                    "the prover finds a difference ({why}) that running the old and the new code on that input does not show: {how}"
+                ));
+                d.modulo.clear();
+                d.conditions.clear();
+            }
+            if !show && !matches!(d.replay, Some(replay::Replay::NotReproduced(_))) {
+                d.replay = None;
+            }
         }
     }
     diffs.sort_by(|x, y| {
