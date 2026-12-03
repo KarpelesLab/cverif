@@ -711,7 +711,7 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
 |---|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 566 | 77 | 0 | 0 | 81.8% | 78.8% | 67 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 565 | 78 | 0 | 0 | 82.0% | 79.0% | 67 s at 4 jobs |
 | GCC `-O2` | 602 | 463 | 139 | 0 | 0 | 77.7% | 77.0% | 108 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
 | clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 605 | 116 | 0 | 0 | 78.8% | 80.1% | 96 s at 4 jobs |
@@ -729,7 +729,7 @@ of the source and 62.6% of the bytes for the same proofs.
 Merging conditionals (see "Conditionals that join again") is on in these runs,
 except in the Cortex-M0+ GCC row, which was measured before it. It accounts for
 at most two functions per build and 0.2% of the bytes (1.1% under clang), for
-20 to 25% more time (`--no-merge`: 564, 463 and 604 proved, 81.6%, 77.5% and
+20 to 25% more time (`--no-merge`: 563, 463 and 604 proved, 81.8%, 77.5% and
 77.7% of the bytes): what stays `BOUNDED` in MicroPython is conditionals with a
 call on one side, loops and one very large `switch`, none of which it reaches.
 
