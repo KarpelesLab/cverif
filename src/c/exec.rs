@@ -2031,31 +2031,38 @@ impl<'a> CExec<'a> {
                 }
                 continue;
             }
-            // Two members of one structure type that do not share a byte: the structures
-            // they belong to are the same object or two objects, which do not overlap in
-            // part, so the members are apart whatever their types.  The compilers tell such
-            // accesses apart by their paths (GCC's component references, clang's
-            // structure-path type information), character-typed members included.
-            if self.env.aliasing == Aliasing::Compiler
-                && (x.store || y.store)
-                && !p.may_alias
-                && let (Some(ox), Some(oy)) = (x.off, y.off)
-                && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
-                && a == b
-                && (ox + x.size <= oy || oy + y.size <= ox)
-            {
-                result = self.assume_apart(ctx, &x, y, true);
-                if result.is_err() {
-                    break 'outer;
-                }
-                continue;
-            }
             // The compilers' model: no two accesses of incompatible types, one of them a
             // store, touch the same memory.  The cases above are the part of it that the
             // standard states; the rest (a store after a load or after another store, which
             // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
             // means in GCC and clang, and is kept apart so that a proof resting on it says so.
             if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                result = self.assume_apart(ctx, &x, y, true);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // Where the types do not tell them apart, two members of one structure type
+            // that do not share a byte: the structures
+            // they belong to are the same object or two objects, which do not overlap in
+            // part, so the members are apart whatever their types.  The compilers tell such
+            // accesses apart by their paths (GCC's component references, clang's
+            // structure-path type information), character-typed members included.
+            // (Used for a load against a store where one of them has a character type,
+            // which is where the types say nothing and a compiler's reordering shows: for
+            // every pair of members it made the conditions of a path several times larger.)
+            if self.env.aliasing == Aliasing::Compiler
+                && x.store != y.store
+                && [x.refty, y.refty]
+                    .iter()
+                    .any(|&t| matches!(p.unqual(t), UCHAR | SCHAR | BOOL) || p.size_of(t) == Some(1))
+                && !p.may_alias
+                && let (Some(ox), Some(oy)) = (x.off, y.off)
+                && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
+                && a == b
+                && (ox + x.size <= oy || oy + y.size <= ox)
+            {
                 result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;

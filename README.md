@@ -757,8 +757,9 @@ read:
   2. the rest of the compilers' model (store after load, store after store,
      structures of unrelated types are distinct objects, and members of two
      structure types are told apart by the structure types even when the
-     members themselves have the same type or a character type; two members
-     of *one* structure type that share no byte are apart too, since two
+     members themselves have the same type or a character type; a load and a
+     store of two members of *one* structure type that share no byte, one of
+     them of a character type, are apart too, since two
      structures of a type coincide or do not overlap, which is why
      `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
      on a path where the source provably accesses one object with both
