@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/KarpelesLab/cverif/compare/v0.0.5...v0.0.6) - 2026-12-03
+
+### Other
+
+- first MicroPython row on the final tip
+- MicroPython rows with merging, against the current master
+- Cache format 7: the merge switch is part of the key
+- MicroPython rows with merging, measured on the rebased tree
+- A dump explores path by path
+- State merging: README, scoreboard, floor of the MicroPython test
+- State merging: settle merged addresses, resolve decided choices, fall back to paths
+- State merging: small conditional regions without calls become if-then-else terms
+- Profile where the paths of a function come from (CVERIF_DEBUG)
+- Whole values the path fixes are put into the goal
+- Internal functions given narrow unsigned values; a guess at a callee to follow does not replace the result
+- Counts added to pointers stay inside an object; volatile locals across a second return
+- Calls and objects are read through the declaration of the unit that uses them
+- Internal errors name the caller that built an ill-formed term, and the way there
+- Copies of assembly routines; a copy per translation unit test
+- Names at several addresses: aliases of a copy, undecided copies, compiler clones; README
+- A name at several addresses: each call is compared at the copy it reaches
+- function count of the first row
+- README scoreboard and MicroPython floor measured on the rebased tree
+- clang row measured again
+- The object-size assumption does not apply to volatile counters
+- MicroPython floor and scoreboard after the loop work
+- Ask the prover about a constant source value only when the next arrival agrees
+- Counted loops tested with an end pointer: the object-size assumption
+- BOUNDED tells a loop in a callee from no loop at all
+- A path loops when it passes the loop head three times
+- Loop relations over two moving source variables
+- Loop relations: bases read from the source state, equalities the terms do not show
+- Induction across a loop with locals visible to external code
+- BOUNDED says why induction found no proof
+- tests, README: floors for the patch review, discovery numbers and limits
+- an internal error has no counterexample to replay
+- compare routes, replayed counterexamples, measured numbers
+- inferred linker symbols, what conditional names rest on, coverage recount
+- a counterexample that does not reproduce makes the verdict INCONCLUSIVE
+- run the counterexample of a DIFFERENT verdict on both functions
+- decide each pair by the cheapest means that decides it
+- a function that follows a referenced table is not data
+- what is not proved on MicroPython, after this branch
+- Cache format 6
+- Path facts about single bits only, and only where they settle a goal; clones no interface fits stay unlisted
+- The alignment of a local is stated for arrays and structures only
+- A call through a pointer to a function the binary has no symbol for is that function
+- Formatting; a name for the map of assembly blocks
+- assembly sources and blocks, second returns into inlined callers, clones
+- Functions GCC keeps only as a clone are verified against the clone
+- Path facts in goals, complements in sums, aligned locals, pinned assembly callees
+- Unreachable bytes after an assembly routine that never falls through are not a difference
+- Inline assembly inside C functions, compared as blocks of instructions
+- Routines written in assembly are compared with their source instruction by instruction
+- Values computed from the address of a local; pointers into locals stay inside them
+- Structures that LLVM splits into one object per member are located member by member
+- Second returns into inlined functions; a structure passed across translation units
+- divisions of one width; timing mark for the library contracts
+- Internal errors are per-function results in compare and discovery too; ledger in the scoreboard
+- Count each definition once, only what has code; compare fortify flags, hang stores, library definitions
+- Changelog without merge entries
+
 ## [0.0.5](https://github.com/KarpelesLab/cverif/compare/v0.0.4...v0.0.5) - 2026-12-03
 
 ### Other
