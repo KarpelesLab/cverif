@@ -3604,6 +3604,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 inline,
                 paths: 0,
                 millis: 0,
+                models: Vec::new(),
             })
         })
     };
