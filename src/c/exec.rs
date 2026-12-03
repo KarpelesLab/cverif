@@ -52,6 +52,10 @@ pub struct CEnv<'a> {
     /// Per function and parameter, the values its callers pass when the function can only
     /// be entered from them (see `c::callers`; filled in by the verifier).
     pub callers: crate::c::callers::Callers,
+    /// Functions the binary only has as a clone GCC specialised for its callers
+    /// (`f.isra.0`, `f.constprop.0`): the clone's symbol (filled in by the verifier, which
+    /// says how such code is compared).
+    pub clones: HashMap<u32, String>,
     /// A function the source only declares whose symbol is at the address of a function the
     /// source defines (`__attribute__((alias))`, a linker-script alias): another name of
     /// that definition, and a call to it is a call to the definition.
@@ -624,6 +628,7 @@ impl<'a> CEnv<'a> {
             callable: Vec::new(),
             library: Vec::new(),
             callers: Default::default(),
+            clones: HashMap::new(),
             alias_of: Vec::new(),
             canon: HashMap::new(),
             borrowed: Vec::new(),

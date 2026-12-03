@@ -79,3 +79,51 @@ fn sign_masks_and_complements_in_sums() {
         }
     }
 }
+
+/// A static function the binary only has as `f.isra.0` or `f.constprop.0` is verified
+/// against that clone, with the parameter the clone is not handed left out.
+#[test]
+fn clones_with_a_parameter_removed() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("clones.c");
+    let flags = ["-mcpu=cortex-m3", "-O2"];
+    let image = build(&src, &flags);
+    let r = check(&image, &src);
+    let mut seen = 0;
+    for f in ["walk", "scale"] {
+        // (Whether a clone is made is the compiler's choice: nothing to check without one.)
+        let cloned = image.symbols.iter().any(|s| s.name.starts_with(&format!("{f}.")));
+        if !cloned {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+        let given = r.funcs.iter().find(|x| x.name == f).unwrap().given.clone().unwrap_or_default();
+        assert!(given.contains(&format!("as {f}.")), "{f}: {given}");
+    }
+    for f in ["use_a", "use_b"] {
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+    }
+    // A clone that is not the function is the function under no interface.
+    for (mutant, f) in [(1, "walk"), (2, "scale")] {
+        let m = format!("-DMUTANT={mutant}");
+        let image = build(&src, &[flags[0], flags[1], &m]);
+        let r = check(&image, &src);
+        if image.symbols.iter().any(|s| s.name.starts_with(&format!("{f}."))) {
+            assert!(
+                matches!(status(&r, f), Status::Unsupported(_) | Status::Mismatch(_)),
+                "mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+        // Their callers follow the clone's code, and see the difference.
+        assert!(
+            ["use_a", "use_b"].iter().all(|c| matches!(status(&r, c), Status::Mismatch(_))),
+            "mutant {mutant}\n{}",
+            describe(&r)
+        );
+    }
+    eprintln!("clones.c: {seen} clones verified");
+}

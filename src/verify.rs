@@ -17,6 +17,9 @@ mod loops;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub limits: Limits,
+    /// (Set by the verifier.)  The function is compared with a clone that is not handed
+    /// this parameter: see `bind_clones`.
+    pub dropped: Option<u32>,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
     /// Assembly source files (name, text): the routines they define are compared with the
@@ -60,6 +63,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             limits: Limits::default(),
+            dropped: None,
             only: Vec::new(),
             asm_sources: Vec::new(),
             time_limit: Duration::from_secs(300),
@@ -3198,20 +3202,26 @@ fn verify_attempt(
     } else {
         None
     };
-    let shapes: Vec<(u32, bool)> =
-        f.ty.params
-            .iter()
-            .map(|&t| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
-            .collect();
+    // (A clone that is not handed one of the parameters: the others are where the calling
+    // convention puts them without it, and the source's parameter is any value.)
+    let dropped = opts.dropped.map(|d| d as usize);
+    let shapes: Vec<(u32, bool)> = (f.ty.params.iter().enumerate())
+        .filter(|(i, _)| Some(*i) != dropped)
+        .map(|(_, &t)| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
+        .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
-    for (i, (&ty, locs)) in
-        f.ty.params
-            .iter()
-            .zip(arg_words(&shapes, ret_slot.is_some() as u8))
-            .enumerate()
-    {
+    let mut places = arg_words(&shapes, ret_slot.is_some() as u8).into_iter();
+    for (i, &ty) in f.ty.params.iter().enumerate() {
+        if Some(i) == dropped {
+            let w = prog.bits(ty);
+            let vw = if ty == crate::c::ast::BOOL { 1 } else { w };
+            let narrow = ctx.named_sym(&format!("unpassed{i}:{vw}"), vw);
+            args.push(ctx.tm.resize(narrow, w, false));
+            continue;
+        }
+        let Some(locs) = places.next() else { break };
         let words: Vec<T> = locs
             .iter()
             .map(|loc| match *loc {
@@ -3790,6 +3800,99 @@ fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
     }
 }
 
+/// A function GCC kept only as a clone with another interface (`f.isra.0`: a parameter
+/// dropped or replaced by what it points to; `f.constprop.0`: a parameter that is the same
+/// constant at every call removed) is verified against that clone.
+///
+/// What is claimed.  Callers do not rely on it: a caller of a clone follows the clone's
+/// code as part of its own (see `classify`), so the proof of the clone only vouches for the
+/// clone's own instructions, and the claim is "this code is the source function, entered
+/// with the remaining arguments in the registers the calling convention gives them, for
+/// any value of the parameter that is not passed" (any value its callers pass, when the
+/// source shows them all: `c::callers`).  The interface is not recorded in the image, so
+/// the candidates are tried: every parameter passed, or one not passed.  A wrong candidate
+/// makes a different claim, which is false and found false unless the source does not
+/// depend on the difference.  A clone whose interface is none of these stays what it was:
+/// code followed from its callers.
+///
+/// Only for a function that cannot be entered from outside its translation unit, with one
+/// definition of that name and one clone of it in the image; not for the pieces of a
+/// function (`.part`, `.cold`), which are not functions.
+fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_none()
+            || env.func_addr[fid].is_some()
+            || !env.callers.private.get(fid).copied().unwrap_or(false)
+            || f.variadic_def
+            || !f.asm_blocks.is_empty()
+            || prog.funcs.iter().filter(|g| g.body.is_some() && g.name == f.name).count() != 1
+        {
+            continue;
+        }
+        let mut clones = image.symbols.iter().filter(|s| {
+            s.kind == SymKind::Func
+                && s.size > 0
+                && s.name.strip_prefix(&*f.name).is_some_and(|rest| {
+                    let mut parts = rest.split('.');
+                    parts.next() == Some("")
+                        && rest.len() > 1
+                        && parts.all(|p| p == "isra" || p == "constprop" || p.bytes().all(|b| b.is_ascii_digit()))
+                })
+        });
+        let (Some(c), None) = (clones.next(), clones.next()) else { continue };
+        if env.addr_to_func.contains_key(&c.addr) {
+            continue;
+        }
+        env.func_addr[fid] = Some(c.addr);
+        env.clones.insert(fid as u32, c.name.clone());
+    }
+}
+
+/// Verify a function against its clone (`bind_clones`): the first interface under which
+/// the code is the function.
+fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let f = &prog.funcs[fid as usize];
+    let n = f.ty.params.len() as u32;
+    let mut first = None;
+    for dropped in std::iter::once(None).chain((0..n).rev().map(Some)) {
+        if let Some(d) = dropped
+            && (prog.size_of(f.ty.params[d as usize]).unwrap_or(8) > 4 || !prog.is_scalar(f.ty.params[d as usize]))
+        {
+            continue;
+        }
+        let trial = Options { dropped, ..opts.clone() };
+        let mut o = verify_function(prog, image, env, fid, &trial);
+        let good = match o.report.status {
+            Status::Proved => true,
+            Status::Bounded(_) => o.report.paths > 0,
+            _ => false,
+        };
+        if good {
+            let how = match dropped {
+                Some(d) => format!(
+                    "as {}, which is not passed {}",
+                    env.clones[&fid],
+                    f.locals.get(d as usize).map_or_else(|| format!("argument {}", d + 1), |l| l.name.to_string())
+                ),
+                None => format!("as {}", env.clones[&fid]),
+            };
+            o.report.given = Some(match o.report.given.take() {
+                Some(g) => format!("{how}; {g}"),
+                None => how,
+            });
+            return o;
+        }
+        first.get_or_insert(o);
+    }
+    let mut o = first.expect("one candidate at least");
+    // (Under no interface tried: nothing is known about this code but that callers reach it.)
+    o.report.status = Status::Unsupported(format!(
+        "the binary has this function as {}, a clone whose interface could not be determined",
+        env.clones[&fid]
+    ));
+    o
+}
+
 /// Internal-linkage functions that several symbols of the image could be (the same static name
 /// in several translation units, and no record of which file a symbol comes from): try each
 /// candidate and keep the assignment under which the code proves to be the function.
@@ -4068,6 +4171,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         })
         .collect();
     env.callers = crate::c::callers::callers_except(prog, &exported);
+    bind_clones(prog, image, &mut env);
     let env = env;
     let mut report = Report {
         aliasing: match opts.aliasing {
@@ -4113,7 +4217,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         // (Not kept for a function with assembly blocks: their literals may lie outside
         // the code the key covers.)
         let key = (cache.as_ref())
-            .filter(|_| prog.funcs[fid as usize].asm_blocks.is_empty())
+            .filter(|_| prog.funcs[fid as usize].asm_blocks.is_empty() && !env.clones.contains_key(&fid))
             .and_then(|c| c.key(fid));
         if let (Some(c), Some(k)) = (&cache, &key)
             && let Some(e) = c.get(k)
@@ -4135,7 +4239,11 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
                 bytes: e.bytes,
             };
         }
-        let o = verify_function(prog, image, &env, fid, opts);
+        let o = if env.clones.contains_key(&fid) {
+            verify_clone(prog, image, &env, fid, opts)
+        } else {
+            verify_function(prog, image, &env, fid, opts)
+        };
         // A difference or an undecided proof comes with an explanation that is not stored:
         // those are established afresh every time.
         if let (Some(c), Some(k)) = (&cache, &key)
