@@ -9,7 +9,9 @@
 //! compiler unrolls its sixteen data-dependent iterations (fully, or eight at a time with
 //! conditional moves, or rotated at -O1 by clang for Cortex-M0+), and `pid_update`, whose
 //! clamps at their exact boundaries leave the solver to show two different multiplier
-//! circuits equal.  A gap may be bounded or inconclusive;
+//! circuits equal; with LLVM's clang 22, also `sin_q15` and `split_time_of_day` (wide
+//! multiplies and divisions by constants that run out of budget, before and after the
+//! merge of the loop work alike).  A gap may be bounded or inconclusive;
 //! nothing may ever be a mismatch or unsupported.  Shrink the `gaps` lists as the prover improves.
 //!
 //! The tests skip themselves when a compiler is not installed.
@@ -55,7 +57,7 @@ const MODULES: &[Module] = &[
     Module {
         file: "rw_fixed.c",
         loops: &[],
-        gaps: &["isqrt32", "pid_update"],
+        gaps: &["isqrt32", "pid_update", "sin_q15"],
     },
     Module {
         file: "rw_cipher.c",
@@ -75,7 +77,7 @@ const MODULES: &[Module] = &[
     Module {
         file: "rw_time.c",
         loops: &[],
-        gaps: &[],
+        gaps: &["split_time_of_day"],
     },
     Module {
         file: "rw_gnu.c",
