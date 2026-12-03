@@ -3400,6 +3400,27 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     };
     let mut outs = run_jobs(&todo, opts.jobs, one);
     private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    // A function verified for what its callers pass (or without its result) is only as good
+    // as the proofs that the binary's callers pass what the source passes: it rests on them.
+    for (o, &fid) in outs.iter_mut().zip(&todo) {
+        if o.report.given.is_none() {
+            continue;
+        }
+        let (mut seen, mut stack) = (HashSet::new(), env.callers.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
+            }
+            if env.func_addr[c as usize].is_some() {
+                let name = prog.funcs[c as usize].name.to_string();
+                if !o.report.modulo.iter().any(|m| m.0 == name) {
+                    o.report.modulo.push((name, String::new()));
+                }
+            } else {
+                stack.extend(env.callers.callers[c as usize].iter().copied());
+            }
+        }
+    }
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);

@@ -1170,6 +1170,24 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     }
 }
 
+/// The same by the letter of C11 6.5p7 alone: only the types of the two lvalues count.  A
+/// member of character type, or two members of the same scalar type in two structure types,
+/// may be the same bytes (telling them apart by the structure types is the compilers'
+/// reading, see `types_may_alias`).
+fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        return true;
+    }
+    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
+    types_may_alias(p, x, y)
+        || rx == Class::Char
+        || ry == Class::Char
+        || rx == Class::Other
+        || ry == Class::Other
+        || rx == ry
+}
+
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
 fn access_base(e: &Expr) -> TypeId {
@@ -1566,10 +1584,10 @@ impl<'a> CExec<'a> {
                 continue;
             }
             // Type-based rule: this load against an earlier store.
-            if typed && !x.store && y.store && !types_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
-                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
+                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
                 if !superseded {
                     result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
                     if result.is_err() {
@@ -1585,7 +1603,7 @@ impl<'a> CExec<'a> {
             if typed
                 && x.store
                 && !y.store
-                && !types_may_alias(p, &x, y)
+                && !lvalues_may_alias(p, &x, y)
                 && earlier[..i]
                     .iter()
                     .rev()
