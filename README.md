@@ -1318,6 +1318,13 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   within the budget is not proved, nor is one whose exit test the compiler
   replaced by a comparison of pointers that is only equivalent because no
   object is larger than half the address space.
+  A dispatch loop (an interpreter's `switch` over opcodes, a scanner driven by
+  a state variable) is the same proof with one path of the step per arm; every
+  arm must be proved for the function to be `PROVED`, and a function with
+  some arms unproved stays `BOUNDED` with no part of it counted as proved.
+  A dispatch loop that calls a function that may return twice (an interpreter
+  inside its exception region) and one whose head the compiler split into
+  several by threading jumps are not proved yet.
   Loops unrolled with a remainder loop, vectorised, or replaced by a closed
   form or a library call, loops in callees followed from their caller, and
   recursion are explored to a bound and reported `BOUNDED`; the text after the

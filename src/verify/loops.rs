@@ -18,7 +18,43 @@
 //! replaced by a fresh unknown at the start of the step, so the step really covers every state
 //! the relation admits.  Any difficulty makes the attempt fail, leaving the function to the
 //! bounded exploration; nothing found here is ever reported as a difference.
-
+//!
+//! # Dispatch loops
+//!
+//! A loop whose body is a `switch` or an if-chain of independent arms, each going back to the
+//! head (an interpreter, a lexer, a scanner over a format string) is the same proof: the step
+//! from the head is one segment per arm, and the arms are the paths of the step.  Nothing is
+//! assumed about an arm that is not proved: the function is PROVED only when every path of
+//! the step from every cut arrives or leaves correctly, and no credit is given for a part of
+//! the arms (a relation that only some arms preserve is not a relation, so "the arms proved"
+//! would be proved from states the others may never produce).  Three things make it work:
+//!
+//! * **All the candidates of a location at once.**  The one path the relation is guessed from
+//!   goes through one or two arms, and what those arms leave alone looks constant, or equal
+//!   to something it is unrelated to.  Every candidate still standing is part of the relation:
+//!   the step starts from states that satisfy them all and each arrival is asked for each of
+//!   them, so a round removes exactly the candidates some path breaks.  (Tried one after the
+//!   other instead, a wrong candidate lets the step start in states no execution reaches, and
+//!   right candidates of other locations are refuted there.)  A path of the step that fails
+//!   outright (a mismatch, a solver that gives up) while candidates are still being refuted
+//!   proves nothing either way, since it may start from such a state: the failure is reported
+//!   only if it is still there in the round that refutes nothing.
+//! * **Cuts from a path prefix.**  Guessing wants a path that reaches the loop and goes round
+//!   it twice.  In a large function no *whole* path of that kind is found within the budget
+//!   (it would also have to leave the loop and reach a return), so when that search fails the
+//!   source is run until it has arrived twice at a loop head and the machine code until its
+//!   first backward jump after the same events (`SegCtl::prefix`).  Such a run proves nothing
+//!   and nothing is concluded from it but where to cut and what to guess.
+//! * **Ranges of state variables.**  A variable only ever given constants stays within them
+//!   (`constant_ranges`); compilers thread the jumps between the arms of a state machine and
+//!   keep in a register only the values the arms store.  As every fact, proved or dropped.
+//!
+//! The source side decides a `switch` of more than four ordered cases by halving, so an arm is
+//! a path of depth log2(cases), not of depth cases.
+//!
+//! Not done: a loop that calls a function that may return twice (a bytecode interpreter inside
+//! its exception region), several addresses of the binary for one loop head of the source
+//! (jump threading at `-O2`), and loops inside a callee the binary inlined.
 //!
 //! # What is assumed rather than guessed
 //!
