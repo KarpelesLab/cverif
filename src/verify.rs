@@ -1730,6 +1730,20 @@ fn aligned(ctx: &mut Ctx, bb: T, align: u32, name: &str, what: &str) -> R<()> {
     if align <= 1 {
         return Ok(());
     }
+    // A constant distance from a stack pointer the path condition keeps 8-byte aligned (at
+    // the entry of the function): settled without the solver, which on a long path may not
+    // have the budget left for it.
+    if align <= 8
+        && let Some((base, off)) = ctx.private_split(bb)
+        && let Some(d) = ctx.tm.as_const(off)
+    {
+        let low = ctx.tm.extract(base, 0, 3);
+        let z3 = ctx.tm.konst(3, 0);
+        let eight = ctx.tm.eq(low, z3);
+        if ctx.pc.contains(&eight) && d % align as u64 == 0 {
+            return Ok(());
+        }
+    }
     let mask = ctx.tm.konst(32, align as u64 - 1);
     let low = ctx.tm.and(bb, mask);
     let zero = ctx.tm.konst(32, 0);
