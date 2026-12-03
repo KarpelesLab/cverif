@@ -2378,6 +2378,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 thread_local! {
     /// Where the last panic of this thread happened and what it said (see `guarded`).
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// This thread is inside `guarded`: its panics are caught and reported there.
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A defect of the verifier itself must not take the whole run down, nor pass for a result:
@@ -2395,6 +2397,11 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                 .location()
                 .map(|l| format!(" at {}:{}", l.file(), l.line()))
                 .unwrap_or_default();
+            // (Any other panic, such as a failed assertion of a test that uses this
+            // library, is reported as usual.)
+            if !GUARDED.with(|g| g.get()) {
+                return usual(info);
+            }
             LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}")));
             if std::env::var_os("CVERIF_DEBUG").is_some() {
                 usual(info);
@@ -2402,7 +2409,10 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
         }));
     });
     let start = Instant::now();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+    let outer = GUARDED.with(|g| g.replace(true));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    GUARDED.with(|g| g.set(outer));
+    match caught {
         Ok(o) => o,
         Err(_) => {
             let what = LAST_PANIC
