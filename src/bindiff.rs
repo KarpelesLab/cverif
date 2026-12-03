@@ -1305,6 +1305,7 @@ impl<'a> Space<'a> {
             (d.discovery.funcs.iter())
                 .filter(|f| f.noreturn)
                 .map(|f| f.addr)
+                .chain(never_return(img))
                 .collect()
         };
         let (na, nb) = (stuck(a), stuck(b));
@@ -1428,6 +1429,9 @@ struct Job<'a> {
 struct Facts {
     /// Functions of the images called as one shared event.
     calls: BTreeSet<String>,
+    /// Callees after a call to which the old code decides on what the call left in a
+    /// scratch register: taken not to return.
+    stuck: BTreeSet<String>,
     saw_internal: RefCell<bool>,
     ret0_diff: Option<String>,
     ret1_diff: bool,
@@ -1789,8 +1793,17 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
     let cl = |addr: u32| classify(job, side, facts, addr);
     let who = if side == 0 { "old image" } else { "new image" };
     loop {
+        ctx.dead_garbage = true;
+        ctx.dead_hit = false;
         let e = match m.run(ctx, image, job.lr0, &cl) {
             Ok(e) => e,
+            // Only the new code goes on to decide on what a call left behind: it knows that
+            // the call does not return, the old code did not.
+            Err(Stop::Halt) if ctx.dead_hit && side == 1 => {
+                return Err(Stop::Unsupported(format!(
+                    "{who}: the code after a call decides on a register the call may clobber (the old code does not)"
+                )));
+            }
             // A machine that breaks the rules on its own: the old code is the reference, so
             // nothing can be said if it does; the new code differs if only it does.
             Err(Stop::Mismatch(why, env)) => {
@@ -1820,10 +1833,54 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
 /// The compiler then knew that the callee does not return.
 fn last_insn(img: &Image, pc: u32) -> bool {
     let site = pc.wrapping_sub(1);
+    // (Padding before a literal pool is not an instruction that follows the call.)
+    let mut pc = pc;
+    while pc & 2 != 0 && matches!(img.read(pc, 2), Some([0x00, 0xbf] | [0xc0, 0x46])) {
+        pc += 2;
+    }
     img.is_data_in_code(pc)
         || img.symbols.iter().any(|s| {
             s.kind == SymKind::Func && s.size > 0 && site.wrapping_sub(s.addr) < s.size && pc - s.addr >= s.size
         })
+}
+
+/// Entries of the functions some call to which is the last instruction of the caller: the
+/// compiler knew that they do not return.
+fn never_return(img: &Image) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for f in img.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size >= 4) {
+        let Some(d) = img.read(f.addr, f.size) else { continue };
+        let hw = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]) as u32;
+        let mut i = 0usize;
+        while i + 2 <= d.len() {
+            let at = f.addr + i as u32;
+            if img.is_data_in_code(at) {
+                i += 2;
+                continue;
+            }
+            let h1 = hw(i);
+            if h1 < 0xe800 {
+                i += 2;
+                continue;
+            }
+            if i + 4 > d.len() {
+                break;
+            }
+            let h2 = hw(i + 2);
+            if h1 & 0xf800 == 0xf000 && h2 & 0xd000 == 0xd000 {
+                let s = h1 >> 10 & 1;
+                let (i1, i2) = (!(h2 >> 13 ^ s) & 1, !(h2 >> 11 ^ s) & 1);
+                let imm = s << 24 | i1 << 23 | i2 << 22 | (h1 & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+                let imm = ((imm << 7) as i32 >> 7) as u32;
+                let target = at.wrapping_add(4).wrapping_add(imm);
+                if last_insn(img, at + 4) {
+                    out.insert(target);
+                }
+            }
+            i += 4;
+        }
+    }
+    out
 }
 
 fn describe(e: &Exit) -> String {
@@ -2221,9 +2278,20 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
     };
     let mut helpers = [0usize, 2000];
     let mut k = 0usize;
+    let mut last: Option<String> = None;
     loop {
         let [ma, mb] = &mut p.m;
-        let ea = run_side(ctx, job, facts, 0, ma, &mut helpers[0])?;
+        let ea = match run_side(ctx, job, facts, 0, ma, &mut helpers[0]) {
+            // Code that decides on what a call left in a scratch register is not reached:
+            // the call does not return, and nothing after it is compared.
+            Err(Stop::Halt) if ctx.dead_hit => {
+                if let Some(callee) = last.take() {
+                    facts.stuck.insert(callee);
+                }
+                return Err(Stop::Halt);
+            }
+            r => r?,
+        };
         let eb = run_side(ctx, job, facts, 1, mb, &mut helpers[1])?;
         match (&ea, &eb) {
             (Exit::Return, Exit::Return) => {
@@ -2276,6 +2344,11 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
             (Exit::Call { name: na }, Exit::Call { name: nb }) if na == nb => {
                 let what = format!("at call #{} ({na})", k + 1);
                 if let (Some(ta), Some(tb)) = (p.m[0].indirect.take(), p.m[1].indirect.take()) {
+                    // A jump through what a call left in a scratch register: likewise.
+                    if ctx.mentions_garbage(ta) && last.is_some() {
+                        facts.stuck.extend(last.take());
+                        return Err(Stop::Halt);
+                    }
                     prove_same(ctx, sp, ta, tb, &format!("target of the call through a pointer {what}"))?;
                     facts.always(ctx, ta);
                     facts.always(ctx, tb);
@@ -2292,6 +2365,7 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                     break;
                 }
                 after_call(ctx, job, facts, &mut p, na, k);
+                last = Some(na.clone());
                 k += 1;
             }
             (
@@ -2321,9 +2395,15 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 k += 1;
             }
             _ => {
+                // An input that takes this path.
+                let f = ctx.tm.fals();
+                let on = match ctx.check(f) {
+                    Err(Some(env)) => format!(" for {}", witness(ctx, &env)),
+                    _ => String::new(),
+                };
                 return Err(Stop::Mismatch(
                     format!(
-                        "after {k} matching call(s): old {}, new {}",
+                        "after {k} matching call(s): old {}, new {}{on}",
                         describe(&ea),
                         describe(&eb)
                     ),
@@ -2638,7 +2718,16 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             // Tried: what the call-by-call comparison established stands otherwise.
             notes[i] = Some(String::new());
             if decisive {
+                // Different either way: the difference seen in the function's own calls is
+                // the one to report.
+                let own = match (&raw[i].verdict, &r.verdict) {
+                    (Verdict::Different(why), Verdict::Different(_)) => Some(why.clone()),
+                    _ => None,
+                };
                 raw[i] = r;
+                if let Some(why) = own {
+                    raw[i].verdict = Verdict::Different(why);
+                }
             } else if !matches!(raw[i].verdict, Verdict::Different(_)) {
                 // Keep the call-by-call result and what it says about the callees.
             } else {
@@ -2842,6 +2931,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                         words.join(", ")
                     ));
                 }
+            }
+            for callee in &f.stuck {
+                d.conditions.push(format!(
+                    "{callee} does not return here (the old code after the call decides on a register the call may clobber)"
+                ));
             }
             if let Some(why) = &f.slot_diff {
                 weak.push(format!("{why} (not a difference outside the object it was given)"));
