@@ -168,6 +168,12 @@ impl<'a> Cache<'a> {
             // Who calls what, and with which constants: a function fitted to its callers is
             // verified for those only (conservative: any change here discards everything).
             &env.callers,
+            &env.alias_of,
+            {
+                let mut c: Vec<_> = env.canon.iter().collect();
+                c.sort();
+                c
+            },
             &env.ambiguous,
         ));
         base.debug(&(

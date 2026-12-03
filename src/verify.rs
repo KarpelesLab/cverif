@@ -385,16 +385,62 @@ impl Job<'_> {
     }
 }
 
+/// Function symbols that share an address are names of one piece of code, and a call is
+/// identified by the code it reaches, not by the name written at the call site.
+///
+/// A function the source only declares, whose symbol is where a function the source defines
+/// was placed, is that definition under another name (`__attribute__((alias))`, an alias made
+/// by the linker): calls to it are calls to the definition.  Where no definition is known,
+/// every name of the address stands for the first one in the symbol table, which is how the
+/// binary's side of a call is named.  A weak symbol is left alone: the linker may still put
+/// other code behind that name.
+fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
+    let funcs = || image.symbols.iter().filter(|s| s.kind == SymKind::Func);
+    let weak = |n: &str| image.meta.weak_funcs.iter().any(|w| w == n);
+    let mut count: HashMap<&str, u32> = HashMap::new();
+    let mut first: HashMap<u32, &str> = HashMap::new();
+    for s in funcs() {
+        *count.entry(s.name.as_str()).or_default() += 1;
+        first.entry(s.addr).or_insert(s.name.as_str());
+    }
+    for s in funcs() {
+        let to = first[&s.addr];
+        if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
+            env.canon.insert(s.name.clone(), to.to_string());
+        }
+    }
+    env.alias_of = vec![None; prog.funcs.len()];
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() || f.is_static || weak(&f.name) {
+            continue;
+        }
+        if count.get(&*f.name) != Some(&1) {
+            continue;
+        }
+        let Some(addr) = image.func(&f.name).map(|s| s.addr) else {
+            continue;
+        };
+        let Some(&def) = env.addr_to_func.get(&addr) else {
+            continue;
+        };
+        let d = &prog.funcs[def as usize];
+        if def as usize != fid && d.body.is_some() && prog.funcs_may_be_compatible(&f.ty, &d.ty, 0) {
+            env.alias_of[fid] = Some(def);
+        }
+    }
+}
+
 /// Functions a caller may treat as an observable call instead of following their code: the
 /// source defines them, the binary has their code under a symbol of exactly that name (not
 /// a clone the compiler specialised, whose interface differs), and no other function symbol
 /// shares the name.  Each is verified on its own against the standard calling convention.
 fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
     let mut count: HashMap<&str, u32> = HashMap::new();
-    let mut at: HashMap<u32, &str> = HashMap::new();
+    // (Every name the code at an address has: aliases share it.)
+    let mut at: HashSet<(u32, &str)> = HashSet::new();
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         *count.entry(s.name.as_str()).or_default() += 1;
-        at.entry(s.addr).or_insert(s.name.as_str());
+        at.insert((s.addr, s.name.as_str()));
     }
     prog.funcs
         .iter()
@@ -402,7 +448,7 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
         .map(|(fid, f)| {
             f.body.is_some()
                 && f.ty.proto
-                && env.func_addr[fid].is_some_and(|a| at.get(&a) == Some(&&*f.name))
+                && env.func_addr[fid].is_some_and(|a| at.contains(&(a, &*f.name)))
                 && count.get(&*f.name) == Some(&1)
         })
         .collect()
@@ -1788,7 +1834,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let has_body = p
                     .funcs
                     .iter()
-                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name));
+                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name))
+                    // (The first symbol at the address may be another name of that code.)
+                    || (job.env.addr_to_func.get(&addr))
+                        .is_some_and(|&f| p.funcs[f as usize].body.is_some() && !p.funcs[f as usize].opaque);
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 // The same goes for code that discovery found and nothing names.
@@ -3288,6 +3337,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
+    aliases(prog, image, &mut env);
     crate::timing::mark("resolve ambiguous");
     let events = callable(prog, image, &env);
     env.library = (events.iter().enumerate())
