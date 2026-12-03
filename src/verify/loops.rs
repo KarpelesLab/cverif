@@ -386,6 +386,10 @@ struct Cut {
     /// The base case stops the source at the first of its arrivals that agrees with the
     /// machine's first arrival in the value of an induction variable, not after `lead` arrivals.
     sync: bool,
+    /// The source may run on to its next arrival at a cut point when the binary goes on to
+    /// leave the function (the exit test a rotated loop makes before its head): see
+    /// `SegCtl::finish` and `retry_finishing`.
+    finish: bool,
     /// Conditions on the source's state that hold at this point in every execution without
     /// undefined behaviour (`size_assumption`): assumed at the start of the step, not proved.
     assumed: Vec<(Expr, bool)>,
@@ -1916,6 +1920,7 @@ fn build_cut(
         vfacts,
         fail_vfacts: BTreeSet::new(),
         sync: plan.sync,
+        finish: false,
         assumed: Vec::new(),
         world_same,
         c_world: c1.mem.world.clone(),
@@ -2861,8 +2866,14 @@ fn attempt_in(
                     },
                     m_stop: 1,
                     // A remainder (or the exit test a rotated loop makes before its head) is
-                    // shorter than one round of the machine loop.
-                    finish: cuts.iter().map(|c| c.ratio).max().unwrap_or(1),
+                    // shorter than one round of the machine loop.  (With one iteration per
+                    // round, letting the source run on mostly delays the failure of a wrong
+                    // pairing: only in the retries of `retry_finishing`.)
+                    finish: if eager {
+                        cuts.iter().map(|c| c.ratio).max().unwrap_or(1)
+                    } else {
+                        usize::from(cuts.iter().any(|c| c.finish))
+                    },
                     sync: key_fn.as_ref().map(|f| f as &SyncKey),
                     visits: false,
                     prefix: None,
@@ -3465,23 +3476,62 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
+    let mut deferred = Vec::new();
     if own.is_empty() {
-        return prove_loops(ctx, job, pre, range, inlined, &chains);
+        let r = prove_loops(ctx, job, pre, range, inlined, &chains, &mut deferred);
+        return r.or_else(|f| retry_finishing(ctx, job, pre, &chains, deferred).ok_or(f));
     }
     // The function's own loops alone first, as they are most of the time all there is to it;
     // with those of its callees if that fails.
-    let first = prove_loops(ctx, job, pre, range, own.clone(), &Chains::new(job.fid));
+    let alone = Chains::new(job.fid);
+    let first = prove_loops(ctx, job, pre, range, own.clone(), &alone, &mut deferred);
     let Err(f) = first else { return first };
     if inlined.is_empty() || ctx.check_deadline().is_err() {
-        return Err(f);
+        return retry_finishing(ctx, job, pre, &alone, deferred).ok_or(f);
     }
     let mut all = own;
     all.extend(inlined);
-    match prove_loops(ctx, job, pre, range, all, &chains) {
-        Ok(proof) => Ok(proof),
-        Err(g) if g.rank > f.rank => Err(g),
-        Err(_) => Err(f),
+    let mut deferred_all = Vec::new();
+    let r = match prove_loops(ctx, job, pre, range, all, &chains, &mut deferred_all) {
+        Ok(proof) => return Ok(proof),
+        Err(g) if g.rank > f.rank => g,
+        Err(_) => f,
+    };
+    if let Some(proof) = retry_finishing(ctx, job, pre, &alone, deferred) {
+        return Ok(proof);
     }
+    retry_finishing(ctx, job, pre, &chains, deferred_all).ok_or(r)
+}
+
+/// The attempts that failed because the binary left the function where the source went round
+/// once more, again with the source allowed to run on to its next arrival (`Cut::finish`).
+/// Last, after every other attempt: where the pairing is wrong, the retry gets further before
+/// it fails, and would take the budget from the other pairings.  The base case and the step
+/// still have to hold on every path: running the source on only chooses where its arrival is
+/// compared, and an arrival that is not the binary's fails like any other.
+fn retry_finishing(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains, list: Vec<Vec<Cut>>) -> Option<Proof> {
+    let saved = (ctx.limits, ctx.seg);
+    let mut out = None;
+    for mut cuts in list {
+        if ctx.check_deadline().is_err() {
+            break;
+        }
+        match attempt(ctx, job, chains, pre, &mut cuts, 16) {
+            Ok(proof) => {
+                out = Some(proof);
+                break;
+            }
+            Err(e) => {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("loop proof with the source running on failed: {e:?}");
+                }
+            }
+        }
+    }
+    ctx.limits = saved.0;
+    ctx.seg = saved.1;
+    ctx.decisions.clear();
+    out
 }
 
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
@@ -3492,6 +3542,7 @@ fn prove_loops(
     range: (u32, u32),
     loops: Vec<CLoop>,
     chains: &Chains,
+    deferred: &mut Vec<Vec<Cut>>,
 ) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG").is_some();
     let sizes: Vec<(usize, (Expr, bool))> = (0..loops.len())
@@ -3661,6 +3712,22 @@ fn prove_loops(
                 }
                 let fresh = cuts.clone();
                 let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
+                // The binary leaves the function where the source goes round once more: a
+                // rotated loop's exit test before its head, which the source makes after it.
+                // Tried again at the end, letting the source run on (`retry_finishing`).
+                if let Err(e) = &r
+                    && e.code == "events"
+                    && e.detail
+                        .contains("the binary returns where the source reaches a loop head")
+                    && fresh.iter().all(|c| c.ratio == 1 && !c.sync)
+                    && deferred.len() < 4
+                {
+                    let mut again = fresh.clone();
+                    for c in again.iter_mut() {
+                        c.finish = true;
+                    }
+                    deferred.push(again);
+                }
                 if r.is_err() && !sizes.is_empty() {
                     // Once more with what the size limit of objects says about the loops
                     // the cut points are in.
