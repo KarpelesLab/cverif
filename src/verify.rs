@@ -2355,7 +2355,79 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    verify_following(prog, image, env, fid, opts, &[])
+    guarded(prog, env, fid, || {
+        // (For the tests of `guarded`.)
+        if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
+            panic!("requested by CVERIF_TEST_PANIC");
+        }
+        verify_following(prog, image, env, fid, opts, &[])
+    })
+}
+
+thread_local! {
+    /// Where the last panic of this thread happened and what it said (see `guarded`).
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A defect of the verifier itself must not take the whole run down, nor pass for a result:
+/// the function it was working on is INCONCLUSIVE with the defect named, and the others are
+/// verified as usual.  (`CVERIF_DEBUG` keeps the usual panic report and backtrace as well.)
+fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}")));
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                usual(info);
+            }
+        }));
+    });
+    let start = Instant::now();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(o) => o,
+        Err(_) => {
+            let what = LAST_PANIC
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or_else(|| "panic".to_string());
+            let f = &prog.funcs[fid as usize];
+            let addr = env.func_addr[fid as usize].unwrap_or(0);
+            FuncOutcome {
+                report: FuncReport {
+                    name: f.name.to_string(),
+                    addr,
+                    size: 0,
+                    status: Status::Inconclusive(format!(
+                        "internal error in cverif {} ({what}); this is a defect of the verifier, not a \
+                         property of the function: please report it",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    paths: 0,
+                    undefined_paths: 0,
+                    millis: start.elapsed().as_millis(),
+                    sat_calls: 0,
+                    conflicts: 0,
+                    work: 0,
+                    detail: None,
+                    modulo: Vec::new(),
+                    unconditional: false,
+                    cached: false,
+                    assumes: Vec::new(),
+                    given: None,
+                    hazards: Vec::new(),
+                },
+                cov: BTreeSet::new(),
+                bytes: BTreeSet::new(),
+            }
+        }
+    }
 }
 
 /// The same with the callees in `follow` never compared as calls.
