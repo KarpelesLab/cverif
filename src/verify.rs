@@ -20,6 +20,9 @@ pub struct Options {
     /// (Set by the verifier.)  The function is compared with a clone that is not handed
     /// this parameter: see `bind_clones`.
     pub dropped: Option<u32>,
+    /// (Set by the verifier.)  Verify the copy of the function that the image has at this
+    /// address instead of the one the function is bound to: see `resolve_ambiguous`.
+    pub at: Option<u32>,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
     /// Assembly source files (name, text): the routines they define are compared with the
@@ -64,6 +67,7 @@ impl Default for Options {
         Options {
             limits: Limits::default(),
             dropped: None,
+            at: None,
             only: Vec::new(),
             asm_sources: Vec::new(),
             time_limit: Duration::from_secs(300),
@@ -325,6 +329,11 @@ struct Job<'a> {
     targets: std::cell::RefCell<Vec<(usize, T)>>,
     /// Every opaque function some path of the source called.
     used: std::cell::RefCell<BTreeSet<u32>>,
+    /// The further copies of opaque functions (see `CEnv::copies`) that some path of the
+    /// binary called, by address.
+    used_at: std::cell::RefCell<BTreeSet<u32>>,
+    /// Names given to several addresses (see `CEnv::one_name`) under which a call was compared.
+    one_name_used: std::cell::RefCell<BTreeSet<String>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -490,9 +499,19 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
                     // that code in calls; the others are followed.)
                     at.contains(&(a, &*f.name)) && env.addr_to_func.get(&a) == Some(&(fid as u32))
                 })
-                && count.get(&*f.name) == Some(&1)
+                && (count.get(&*f.name) == Some(&1)
+                    // (Several symbols of that name, each a copy of this function that is
+                    // verified on its own: see `resolve_ambiguous`.)
+                    || (image.symbols.iter())
+                        .filter(|s| s.kind == SymKind::Func && s.name == *f.name)
+                        .all(|s| env.func_addr[fid] == Some(s.addr) || env.copies.get(&s.addr) == Some(&(fid as u32))))
         })
         .collect()
+}
+
+/// How a further copy of a function is listed: `name @ address`.
+pub(crate) fn copy_name(name: &str, addr: u32) -> String {
+    format!("{name} @ {addr:#x}")
 }
 
 /// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
@@ -781,6 +800,19 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
             crate::explain::report::note_goal(c, b);
             let mut memo = Default::default();
             let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
+            // The source's pointer to a function and the binary's pointer to another copy
+            // of it (see `resolve_ambiguous`): the same function, but not the same value.
+            // Whether the program can tell (it compares or stores such pointers) is not
+            // examined.
+            let group =
+                |v: u64| COPIES.with(|c| c.borrow().iter().find(|g| g.0 == (v as u32 & !1)).map(|g| g.1.clone()));
+            if let (Some(g), Some(h)) = (group(cv), group(bv))
+                && g == h
+            {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: the binary uses the address {bv:#x} of `{g}`, which the image has at several addresses, where the source's `{g}` is {cv:#x}"
+                )));
+            }
             Err(Stop::Mismatch(
                 format!(
                     "{what}: source gives {cv:#x}, binary gives {bv:#x} for {}",
@@ -1016,7 +1048,7 @@ fn bind_dangling(
             .wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
         let d = d as u32 as i32 as i64;
         let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
-        let depth = (job.env.func_addr[job.fid as usize]).map_or(0, |a| frame_depth(job.image, a));
+        let depth = frame_depth(job.image, job.entry);
         if d + size as i64 > top
             || d < -depth
             || esc
@@ -2108,9 +2140,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
         *job.targets.borrow_mut() = cx.indirect.clone();
-        job.used
-            .borrow_mut()
-            .extend((cx.events.iter()).filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied()));
+        // (A function the image has several copies of rests on the copy the binary calls:
+        // that is noted where the binary's call is matched.)
+        job.used.borrow_mut().extend(
+            (cx.events.iter())
+                .filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
+                .filter(|f| !job.env.copies.values().any(|c| c == f)),
+        );
         job.trace.borrow_mut().0 = (cx.events.iter())
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
@@ -2120,7 +2156,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         if let Some(name) = job.image.externals.get(&addr) {
             return Callee::External(name.clone());
         }
-        if let Some(&fid) = job.env.addr_to_func.get(&addr)
+        // (Also at any further address the image has that function's code under its name:
+        // the call is the one the source makes whichever copy it reaches.)
+        if let Some(&fid) = (job.env.addr_to_func.get(&addr)).or_else(|| job.env.copies.get(&addr))
             && job.opaque[fid as usize]
         {
             return Callee::External(p.funcs[fid as usize].name.to_string());
@@ -2401,6 +2439,27 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
                     ));
+                }
+                // Which code the proof rests on, where the name stands for several addresses.
+                if let Some(&fid) = job.opaque_names.get(name.as_str())
+                    && job.env.copies.values().any(|&c| c == fid)
+                {
+                    match called {
+                        Some(a) if job.env.copies.get(&a) == Some(&fid) => {
+                            job.used_at.borrow_mut().insert(a);
+                        }
+                        Some(a) if job.env.func_addr[fid as usize] == Some(a) => {
+                            job.used.borrow_mut().insert(fid);
+                        }
+                        _ => {
+                            job.used.borrow_mut().insert(fid);
+                            let all = (job.env.copies.iter()).filter(|c| *c.1 == fid).map(|c| *c.0);
+                            job.used_at.borrow_mut().extend(all);
+                        }
+                    }
+                }
+                if job.env.one_name.contains_key(name.as_str()) {
+                    job.one_name_used.borrow_mut().insert(name.clone());
                 }
                 check_volatile(ctx, &cx, &m, k)?;
                 if ctx.tm.const_diff(m.regs[13], job.regs[13]).is_none() {
@@ -2918,6 +2977,9 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 }
 
 thread_local! {
+    /// The functions the image has at several addresses, for the function being verified
+    /// on this thread: (address, name) of every copy.
+    static COPIES: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Where the last panic of this thread happened and what it said (see `guarded`).
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// This thread is inside `guarded`: its panics are caught and reported there.
@@ -3216,13 +3278,23 @@ fn verify_attempt(
     (opaque, modular): (std::sync::Arc<Vec<bool>>, bool),
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
-    let sym = env.func_addr[fid as usize]
+    COPIES.with(|c| {
+        *c.borrow_mut() = (env.copies.iter())
+            .flat_map(|(&a, &f)| [Some(a), env.func_addr[f as usize]].map(|x| (x, f)))
+            .filter_map(|(a, f)| Some((a?, prog.funcs[f as usize].name.to_string())))
+            .chain(env.several.iter().cloned())
+            .collect();
+    });
+    let sym = (opts.at.or(env.func_addr[fid as usize]))
         .and_then(|a| image.func_at(a))
         .expect("entry has a symbol");
     let start = Instant::now();
     let mut out = FuncOutcome {
         report: FuncReport {
-            name: f.name.to_string(),
+            name: match opts.at {
+                Some(a) if env.func_addr[fid as usize] != Some(a) => copy_name(&f.name, a),
+                _ => f.name.to_string(),
+            },
             addr: sym.addr,
             size: sym.size,
             status: Status::Proved,
@@ -3489,6 +3561,8 @@ fn verify_attempt(
         stray: Default::default(),
         targets: Default::default(),
         used: Default::default(),
+        used_at: Default::default(),
+        one_name_used: Default::default(),
         call_map: Default::default(),
         result_unused,
         rt: Default::default(),
@@ -3823,6 +3897,16 @@ fn verify_attempt(
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
+    for &a in job.used_at.borrow().iter() {
+        let name = copy_name(&prog.funcs[env.copies[&a] as usize].name, a);
+        out.report.modulo.push((name, String::new()));
+    }
+    for name in job.one_name_used.borrow().iter() {
+        out.report.assumes.push(format!(
+            "the {} addresses named {name} are one function",
+            env.one_name[name]
+        ));
+    }
     (out, retry)
 }
 
@@ -4073,31 +4157,161 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         time_limit: opts.time_limit.min(Duration::from_secs(5)),
         ..opts.clone()
     };
-    let mut fits: Vec<(u32, Vec<u32>)> = Vec::new();
+    // Per function: the candidates the short trial finds to be the function, and those it
+    // leaves undecided (a function too large for the trial, or one the model cannot execute).
+    let mut fits: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
     for (fid, cands) in &pending {
-        let mut ok = Vec::new();
+        let (mut ok, mut open) = (Vec::new(), Vec::new());
         for &a in cands {
             env.func_addr[*fid as usize] = Some(a);
             let o = verify_function(prog, image, env, *fid, &trial);
-            let good = match o.report.status {
-                Status::Proved => true,
-                Status::Bounded(_) => o.report.paths > 0,
-                _ => false,
-            };
-            if good {
-                ok.push(a);
+            match o.report.status {
+                Status::Proved => ok.push(a),
+                Status::Bounded(_) if o.report.paths > 0 => ok.push(a),
+                Status::Mismatch(_) => {}
+                _ => open.push(a),
             }
         }
         env.func_addr[*fid as usize] = None;
-        fits.push((*fid, ok));
+        fits.push((*fid, ok, open));
     }
     // Most constrained first; identical bodies may fit several symbols, any pairing will do.
-    fits.sort_by_key(|f| f.1.len());
+    fits.sort_by_key(|f| (f.1.len(), f.2.len()));
     let mut taken: HashSet<u32> = HashSet::new();
-    for (fid, ok) in fits {
+    for (fid, ok, _) in &fits {
         if let Some(&a) = ok.iter().find(|a| !taken.contains(a)) {
             taken.insert(a);
-            env.bind_func(fid, a);
+            env.bind_func(*fid, a);
+        }
+    }
+    // The only function of its name, with candidates the trial could not decide: one of
+    // them is where the function is verified in full, rather than nowhere.
+    let unique = |fid: u32| {
+        let name = &prog.funcs[fid as usize].name;
+        prog.funcs
+            .iter()
+            .filter(|g| g.body.is_some() && g.name == *name)
+            .count()
+            == 1
+    };
+    for (fid, _, open) in &fits {
+        if env.func_addr[*fid as usize].is_none()
+            && unique(*fid)
+            && let Some(&a) = open.iter().find(|a| !taken.contains(a))
+        {
+            taken.insert(a);
+            env.bind_func(*fid, a);
+        }
+    }
+    // The other symbols of that name: the image has the function's code more than once (a
+    // copy per translation unit, a symbol table that calls several addresses by the one
+    // name).  Each such address is verified against the source on its own (`verify_with`,
+    // listed as `name @ address`), and a call the binary makes to any of them is the call
+    // the source makes to the function: the proof of the caller then rests on the verdict
+    // of the copy its call reaches, as it rests on the verdict of any callee compared as a
+    // call.  An address the trial found *not* to be the function (a clone specialised for
+    // some callers, or wrong code) is no copy: it has no verdict of its own, calls to it
+    // are followed, and the callers are what they are with that code.
+    for (fid, ok, open) in &fits {
+        if env.func_addr[*fid as usize].is_none() {
+            continue;
+        }
+        for &a in ok.iter().chain(open.iter().filter(|_| unique(*fid))) {
+            if taken.insert(a) {
+                env.copies.insert(a, *fid);
+            }
+        }
+    }
+}
+
+/// Do the `size` bytes at `a` and at `b` hold the same instructions: equal bytes, except that
+/// a `bl` or `b.w` goes to the same place (the same absolute address outside the code, the
+/// same offset inside it)?  A literal load must stay inside the code compared.
+fn same_code(image: &Image, a: u32, b: u32, size: u32) -> bool {
+    let (Some(x), Some(y)) = (image.read(a, size), image.read(b, size)) else {
+        return false;
+    };
+    if size < 2 {
+        return false;
+    }
+    // (What a load relative to the pc reads depends on the alignment of the instruction.)
+    let aligned = (a ^ b) & 3 == 0;
+    let hw = |d: &[u8], i: usize| d.get(i..i + 2).map(|h| u16::from_le_bytes([h[0], h[1]]) as u32);
+    let target = |h1: u32, h2: u32, at: u32| {
+        let (sbit, j1, j2) = (h1 >> 10 & 1, h2 >> 13 & 1, h2 >> 11 & 1);
+        let (i1, i2) = (1 - (j1 ^ sbit), 1 - (j2 ^ sbit));
+        let imm = sbit << 24 | i1 << 23 | i2 << 22 | (h1 & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+        at.wrapping_add(4).wrapping_add(((imm << 7) as i32 >> 7) as u32)
+    };
+    let mut i = 0usize;
+    while i + 2 <= size as usize {
+        let (Some(h1), Some(g1)) = (hw(x, i), hw(y, i)) else {
+            return false;
+        };
+        if h1 >> 11 < 0x1d {
+            // (`ldr rX, [pc, #n]`: the literal must be part of what is compared.)
+            if h1 & 0xf800 == 0x4800 || h1 & 0xf800 == 0xa000 {
+                let lit = ((i as u32 + 4) & !3) + (h1 & 0xff) * 4;
+                if !aligned || lit + 4 > size {
+                    return false;
+                }
+            }
+            if h1 != g1 {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        let (Some(h2), Some(g2)) = (hw(x, i + 2), hw(y, i + 2)) else {
+            return false;
+        };
+        if h1 & 0xf800 == 0xf000 && h2 & 0x9000 == 0x9000 && g1 & 0xf800 == 0xf000 && g2 & 0x9000 == 0x9000 {
+            let (ta, tb) = (target(h1, h2, a + i as u32), target(g1, g2, b + i as u32));
+            let inside = |t: u32, base: u32| t >= base && t < base + size;
+            let same = if inside(ta, a) || inside(tb, b) {
+                ta.wrapping_sub(a) == tb.wrapping_sub(b)
+            } else {
+                ta == tb
+            };
+            if !same || (h2 ^ g2) & 0x5000 != 0 {
+                return false;
+            }
+        } else if (h1, h2) != (g1, g2) || h1 & 0xff7f == 0xf85f || h1 & 0xfbff == 0xf20f || h1 & 0xfbff == 0xf2af {
+            // (Anything else is the same bytes; a literal load or address relative to
+            // the pc in a wide encoding is not followed: not the same.)
+            return false;
+        }
+        i += 4;
+    }
+    true
+}
+
+/// Names the symbol table gives to several addresses where the source defines no function
+/// of that name (`CEnv::one_name`).
+///
+/// A call the source makes to `f` and a call the binary makes to an address named `f` are
+/// compared by that name.  With several addresses under the name, that takes them for one
+/// function.  Where they hold the same instructions they are; otherwise the names are the
+/// only evidence, and every result that compares a call under the name says so.
+fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv) {
+    let mut by_name: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        let at = by_name.entry(s.name.as_str()).or_default();
+        if !at.iter().any(|x| x.0 == s.addr) {
+            at.push((s.addr, s.size));
+        }
+    }
+    for (name, at) in by_name {
+        if at.len() < 2 || prog.funcs.iter().any(|f| f.body.is_some() && *f.name == *name) {
+            continue;
+        }
+        env.several.extend(at.iter().map(|x| (x.0, name.to_string())));
+        let (a, size) = at[0];
+        if !at[1..]
+            .iter()
+            .all(|&(b, sz)| sz == size && same_code(image, a, b, size))
+        {
+            env.one_name.insert(name.to_string(), at.len() as u32);
         }
     }
 }
@@ -4288,6 +4502,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
     aliases(prog, image, &mut env);
+    several_addresses(prog, image, &mut env);
     crate::timing::mark("resolve ambiguous");
     let events = callable(prog, image, &env);
     env.library = (events.iter().enumerate())
@@ -4327,13 +4542,14 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     env.aliasing = opts.aliasing;
     // A function with internal linkage that another, global symbol names as well (an alias)
     // can be called from anywhere.
-    let exported: Vec<bool> = (env.func_addr.iter())
-        .map(|a| {
+    let exported: Vec<bool> = (env.func_addr.iter().enumerate())
+        .map(|(fid, a)| {
             a.is_some_and(|a| {
-                image
-                    .symbols
-                    .iter()
-                    .any(|s| s.global && s.addr == a && s.kind == crate::image::SymKind::Func)
+                image.symbols.iter().any(|s| {
+                    s.global
+                        && s.kind == crate::image::SymKind::Func
+                        && (s.addr == a || env.copies.get(&s.addr) == Some(&(fid as u32)))
+                })
             })
         })
         .collect();
@@ -4455,7 +4671,23 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     private_conventions(prog, image, &env, opts, &todo, &mut outs);
     // A function verified for what its callers pass (or without its result) is only as good
     // as the proofs that the binary's callers pass what the source passes: it rests on them.
-    for (o, &fid) in outs.iter_mut().zip(&todo) {
+    // The further copies of functions the image has more than once, each against the source.
+    let mut more: Vec<(u32, u32)> = (env.copies.iter())
+        .filter(|c| todo.contains(c.1))
+        .map(|(&a, &f)| (a, f))
+        .collect();
+    more.sort_unstable();
+    let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
+    let copies = run_jobs(&addrs, opts.jobs, |a| {
+        let at = Options {
+            at: Some(a),
+            ..opts.clone()
+        };
+        verify_function(prog, image, &env, env.copies[&a], &at)
+    });
+    let fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
+    outs.extend(copies);
+    for (o, &fid) in outs.iter_mut().zip(&fids) {
         if o.report.given.is_none() {
             continue;
         }

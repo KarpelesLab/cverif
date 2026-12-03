@@ -1,0 +1,318 @@
+//! One name, several addresses.
+//!
+//! The image has the code of a function more than once, or the symbol table calls several
+//! addresses by one name: within one function the source's `foo(); bar(); foo();` may be
+//! `bl A; bl bar; bl B` in the binary.  Each call is compared with the call the source makes
+//! whichever of the addresses it reaches, every address is verified against the source on
+//! its own, and a caller rests on the copies its calls reach.
+//!
+//! The program is built from `build.c`, `fa.c`, `fb.c` (two functions `foo_a`, `foo_b`) and
+//! verified against `app.c` (one function `foo`) as a raw image whose symbol table names
+//! both addresses `foo`: no compiler has to be coaxed into duplicating anything.
+
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Tc {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const TCS: &[Tc] = &[
+    Tc {
+        name: "gcc-m0p",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mcpu=cortex-m0plus", "-mthumb"],
+    },
+    Tc {
+        name: "gcc-m3",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mcpu=cortex-m3", "-mthumb"],
+    },
+    Tc {
+        name: "clang-m0p",
+        cc: "clang",
+        flags: &["--target=armv6m-none-eabi", "-mcpu=cortex-m0plus", "-mthumb"],
+    },
+    Tc {
+        name: "clang-m3",
+        cc: "clang",
+        flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"],
+    },
+];
+
+const BASE: u32 = 0x8000;
+
+fn corpus(f: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/ambiguous")
+        .join(f)
+}
+
+fn run(cmd: &mut Command) -> Option<Vec<u8>> {
+    let o = cmd.output().ok()?;
+    o.status.success().then_some(o.stdout)
+}
+
+/// The raw image and its symbol table, in which `foo_a`/`foo_b` are both `foo` and
+/// `scale_a`/`scale_b` both `scale`.  (Files are built under names of their own: tests run
+/// in parallel.)
+fn build(tc: &Tc, level: &str, mutant: u32) -> Option<(Vec<u8>, String)> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ambiguous");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uniq = format!(
+        "{}{level}-m{mutant}-{}-{}",
+        tc.name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut objs = Vec::new();
+    for f in ["fa.c", "fb.c", "build.c", "bar.c"] {
+        let o = dir.join(format!("{uniq}-{f}.o"));
+        run(Command::new(tc.cc)
+            .args(tc.flags)
+            .args(["-ffreestanding", "-fno-inline", "-c", level])
+            .arg(format!("-DMUTANT={mutant}"))
+            .arg(corpus(f))
+            .arg("-o")
+            .arg(&o))?;
+        objs.push(o);
+    }
+    let elf = dir.join(format!("{uniq}.elf"));
+    run(Command::new("arm-none-eabi-ld")
+        .args([
+            "-Ttext=0x8000",
+            "-Tdata=0x20000000",
+            "-Tbss=0x20000100",
+            "-e",
+            "some_fn",
+        ])
+        .args(&objs)
+        .arg("-o")
+        .arg(&elf))?;
+    let bin = dir.join(format!("{uniq}.bin"));
+    run(Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(&elf)
+        .arg(&bin))?;
+    let nm = String::from_utf8(run(Command::new("arm-none-eabi-nm").arg("-S").arg(&elf))?).ok()?;
+    let syms: String = nm
+        .lines()
+        .map(|l| {
+            let l = l.replace(" foo_a", " foo").replace(" foo_b", " foo");
+            l.replace(" scale_a", " scale").replace(" scale_b", " scale") + "\n"
+        })
+        .collect();
+    Some((std::fs::read(&bin).ok()?, syms))
+}
+
+fn check(built: &(Vec<u8>, String), modular: bool, defs: &[&str]) -> Report {
+    let image = cverif::inputs::load(&built.0, BASE, &[], std::slice::from_ref(&built.1), None).unwrap();
+    let mut copts = cverif::c::Options::for_image(&image);
+    for d in defs {
+        copts.defines.push((d.to_string(), "1".to_string()));
+    }
+    let prog = cverif::c::parse_files(&[corpus("app.c")], &copts).expect("parse C");
+    let opts = Options {
+        jobs: 2,
+        work_limit: 30_000,
+        modular,
+        ..Default::default()
+    };
+    verify(&prog, &image, &opts)
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
+    r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} not verified"))
+}
+
+fn each(mutant: u32, mut f: impl FnMut(&str, &(Vec<u8>, String))) {
+    let mut ran = 0;
+    for tc in TCS {
+        for level in ["-Os", "-O2"] {
+            let Some(b) = build(tc, level, mutant) else {
+                eprintln!("skipping: {} {level} cannot build", tc.name);
+                continue;
+            };
+            ran += 1;
+            f(&format!("{} {level} mutant {mutant}", tc.name), &b);
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no ARM toolchain");
+    }
+}
+
+/// `foo(); bar(); foo();` against `bl A; bl bar; bl B`: each call is the source's call, both
+/// addresses are verified, and each caller rests on the copies it reaches.
+#[test]
+fn each_call_site_reaches_its_own_copy() {
+    each(0, |what, b| {
+        for modular in [true, false] {
+            let r = check(b, modular, &[]);
+            let copies: Vec<&str> = (r.funcs.iter())
+                .filter(|f| f.name.starts_with("foo @ "))
+                .map(|f| f.name.as_str())
+                .collect();
+            assert_eq!(copies.len(), 1, "{what}: copies of foo {copies:?}");
+            for name in [
+                "foo", copies[0], "some_fn", "only_a", "only_b", "scaled", "scale", "through",
+            ] {
+                let f = func(&r, name);
+                assert!(
+                    matches!(f.status, Status::Proved),
+                    "{what} modular={modular}: {name} is {:?}",
+                    f.status
+                );
+                assert!(f.assumes.is_empty(), "{what}: {name} assumes {:?}", f.assumes);
+            }
+            if modular {
+                // Both copies are behind some_fn; one each behind only_a and only_b.
+                let rests = |n: &str| -> Vec<String> { func(&r, n).modulo.iter().map(|m| m.0.clone()).collect() };
+                let mut both = rests("some_fn");
+                both.sort();
+                assert_eq!(both, ["foo", copies[0]], "{what}");
+                let (a, b) = (rests("only_a"), rests("only_b"));
+                assert_eq!(a.len(), 1, "{what}: only_a rests on {a:?}");
+                assert_eq!(b.len(), 1, "{what}: only_b rests on {b:?}");
+                assert_ne!(a, b, "{what}");
+                assert!(func(&r, "some_fn").unconditional, "{what}");
+            }
+            // The code of both copies counts as proved.
+            for f in r.funcs.iter().filter(|f| f.name.starts_with("foo")) {
+                assert!(f.size > 0 && f.addr >= BASE, "{what}: {} at {:#x}", f.name, f.addr);
+            }
+        }
+    });
+}
+
+/// The second call goes to an address that is not named `foo` and is not the same function.
+#[test]
+fn call_to_another_function_is_a_difference() {
+    each(1, |what, b| {
+        for modular in [true, false] {
+            let r = check(b, modular, &[]);
+            let s = &func(&r, "some_fn").status;
+            assert!(
+                matches!(s, Status::Mismatch(_)),
+                "{what} modular={modular}: some_fn is {s:?}"
+            );
+            assert!(matches!(func(&r, "only_a").status, Status::Proved), "{what}");
+        }
+    });
+}
+
+/// One of the addresses named `foo` holds code that is not `foo`: exactly the callers that
+/// reach it are affected.
+#[test]
+fn wrong_copy_taints_the_callers_that_reach_it() {
+    each(2, |what, b| {
+        for modular in [true, false] {
+            let r = check(b, modular, &[]);
+            for name in ["some_fn", "only_b", "through"] {
+                let f = func(&r, name);
+                let rests_on_bad = f.modulo.iter().any(|m| m.1 != "PROVED");
+                assert!(
+                    matches!(f.status, Status::Mismatch(_)) || (rests_on_bad && !f.unconditional),
+                    "{what} modular={modular}: {name} is {:?} modulo {:?}",
+                    f.status,
+                    f.modulo
+                );
+            }
+            let f = func(&r, "only_a");
+            assert!(
+                matches!(f.status, Status::Proved) && f.unconditional == modular || !modular,
+                "{what}: only_a"
+            );
+            assert!(matches!(f.status, Status::Proved), "{what}: only_a is {:?}", f.status);
+            // No address is reported as a proved copy of foo unless it is one.
+            let proved = (r.funcs.iter())
+                .filter(|f| f.name.starts_with("foo") && matches!(f.status, Status::Proved))
+                .count();
+            assert_eq!(proved, 1, "{what}");
+        }
+    });
+}
+
+/// Two addresses named `scale`, one of them a version that only fits callers passing 5: it
+/// is no copy of `scale`, calls to it are followed, and a caller that reaches it with
+/// another constant differs.
+#[test]
+fn specialised_code_under_the_name() {
+    each(0, |what, b| {
+        let r = check(b, true, &[]);
+        assert!(matches!(func(&r, "scaled").status, Status::Proved), "{what}");
+        assert!(!r.funcs.iter().any(|f| f.name.starts_with("scale @ ")), "{what}");
+    });
+    each(3, |what, b| {
+        for modular in [true, false] {
+            let r = check(b, modular, &[]);
+            let s = &func(&r, "scaled").status;
+            assert!(
+                matches!(s, Status::Mismatch(_)),
+                "{what} modular={modular}: scaled is {s:?}"
+            );
+        }
+    });
+}
+
+/// The source's pointer to `foo` is one value; the binary's may be the address of either
+/// copy.  Never proved equal, and not called a difference either.
+#[test]
+fn pointer_to_another_copy() {
+    each(0, |what, b| {
+        for defs in [&[][..], &["FOO_ELSEWHERE"][..]] {
+            let r = check(b, true, defs);
+            let (a, b) = (&func(&r, "get_a").status, &func(&r, "get_b").status);
+            let n = [a, b].iter().filter(|s| matches!(s, Status::Proved)).count();
+            let u = [a, b]
+                .iter()
+                .filter(|s| matches!(s, Status::Unsupported(w) if w.contains("several addresses")))
+                .count();
+            assert_eq!((n, u), (1, 1), "{what} {defs:?}: get_a {a:?}, get_b {b:?}");
+        }
+    });
+}
+
+/// `foo` is not defined in the source.  Two addresses under the name with the same
+/// instructions are one function; with different instructions the names are all there is,
+/// and every result that compares a call under the name says what it assumes.
+#[test]
+fn name_without_source() {
+    each(0, |what, b| {
+        let r = check(b, true, &["FOO_ELSEWHERE"]);
+        for name in ["some_fn", "only_a", "only_b"] {
+            let f = func(&r, name);
+            assert!(matches!(f.status, Status::Proved), "{what}: {name} is {:?}", f.status);
+            // (clang -O2 may align the two copies differently or pad them: then they are
+            // not provably the same code and the assumption is named.)
+            assert!(
+                f.assumes.is_empty() || f.assumes.iter().any(|a| a.contains("addresses named foo")),
+                "{what}: {name} assumes {:?}",
+                f.assumes
+            );
+        }
+    });
+    each(2, |what, b| {
+        let r = check(b, true, &["FOO_ELSEWHERE"]);
+        for name in ["some_fn", "only_a", "only_b"] {
+            let f = func(&r, name);
+            assert!(
+                f.assumes
+                    .iter()
+                    .any(|a| a == "the 2 addresses named foo are one function"),
+                "{what}: {name} is {:?} assuming {:?}",
+                f.status,
+                f.assumes
+            );
+        }
+        assert!(func(&r, "scaled").assumes.is_empty(), "{what}");
+    });
+}

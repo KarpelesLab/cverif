@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 9;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -180,6 +180,19 @@ impl<'a> Cache<'a> {
                 c
             },
             &env.ambiguous,
+        ));
+        // Names that stand for several addresses: which code a call may reach.
+        base.debug(&(
+            {
+                let mut c: Vec<_> = env.copies.iter().collect();
+                c.sort();
+                c
+            },
+            {
+                let mut c: Vec<_> = env.one_name.iter().collect();
+                c.sort();
+                c
+            },
         ));
         base.debug(&(
             &env.replaceable,

@@ -37,6 +37,19 @@ pub struct CEnv<'a> {
     pub targets: Vec<(u32, u32)>,
     /// Source functions that several symbols of the image could be: (function, candidate addresses).
     pub ambiguous: Vec<(u32, Vec<u32>)>,
+    /// Further addresses at which the image has the code of a source function under the
+    /// function's own name, beyond `func_addr` (filled in by the verifier, see
+    /// `verify::resolve_ambiguous`): address -> function.  Each is verified against the
+    /// source on its own, and a call the binary makes to any of them is the call the source
+    /// makes to the function.
+    pub copies: HashMap<u32, u32>,
+    /// Names without a definition in the source that the symbol table gives to several
+    /// addresses whose code is not the same instructions: (name -> number of addresses).
+    /// A call compared under such a name assumes that they are one function.
+    pub one_name: HashMap<String, u32>,
+    /// Every address of a name without a definition in the source that the symbol table
+    /// gives to several addresses: (address, name).
+    pub several: Vec<(u32, String)>,
     /// Initialised pointers to string literals that do not point to the literal's bytes.
     pub data_notes: Vec<String>,
     /// Objects with internal linkage that the program never writes and whose address it never
@@ -624,6 +637,9 @@ impl<'a> CEnv<'a> {
             targets,
             frozen: Vec::new(),
             ambiguous: binding.ambiguous,
+            copies: HashMap::new(),
+            one_name: HashMap::new(),
+            several: Vec::new(),
             data_notes,
             callable: Vec::new(),
             library: Vec::new(),
