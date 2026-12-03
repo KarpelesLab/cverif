@@ -293,7 +293,7 @@ const VA_STACK_WORDS: u32 = 8;
 
 struct Job<'a> {
     /// Where the function's assembly blocks are in its code (see `Machine::blocks`).
-    blocks: std::sync::Arc<HashMap<u32, (String, Option<u8>, u32)>>,
+    blocks: std::sync::Arc<crate::thumb::exec::Blocks>,
     prog: &'a Program,
     image: &'a Image,
     env: &'a CEnv<'a>,
@@ -977,7 +977,15 @@ fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
 /// and then the two addresses are one: every later comparison on the path uses the same place.
 /// The candidate may be a wrong guess when the value does not determine the place: a
 /// difference found after binding is therefore not reported as one (see `eq_at_return`).
-fn bind_dangling(ctx: &mut Ctx, job: &Job, cx: &crate::c::exec::CExec, esc: &mut Escapes, c: T, b: T, what: &str) -> R<()> {
+fn bind_dangling(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    c: T,
+    b: T,
+    what: &str,
+) -> R<()> {
     for _ in 0..4 {
         let mut found = None;
         let (mut seen, mut stack) = (HashSet::new(), vec![c]);
@@ -997,16 +1005,24 @@ fn bind_dangling(ctx: &mut Ctx, job: &Job, cx: &crate::c::exec::CExec, esc: &mut
         };
         let name = name.trim_start_matches('&');
         let differ = ctx.tm.ne(c, b);
-        let Err(Some(env)) = ctx.check(differ) else { return Ok(()) };
+        let Err(Some(env)) = ctx.check(differ) else {
+            return Ok(());
+        };
         let sp0 = job.regs[13];
         let mut memo = Default::default();
-        let d = ctx.tm.eval(base, &env, &mut memo).wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
+        let d = ctx
+            .tm
+            .eval(base, &env, &mut memo)
+            .wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
         let d = d as u32 as i32 as i64;
         let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
         let depth = (job.env.func_addr[job.fid as usize]).map_or(0, |a| frame_depth(job.image, a));
         if d + size as i64 > top
             || d < -depth
-            || esc.map.values().any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
+            || esc
+                .map
+                .values()
+                .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
         {
             return Ok(());
         }
@@ -1036,19 +1052,54 @@ fn frame_depth(image: &Image, addr: u32) -> i64 {
             a += 2;
             continue;
         }
-        let Some(insn) = image.read(a, 4).or_else(|| image.read(a, 2)).and_then(|b| decode(b, a, false)) else {
+        let Some(insn) = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))
+        else {
             break;
         };
         match insn.op {
-            Op::StoreMulti { rn: 13, regs, wback: true, .. } => depth += 4 * regs.count_ones() as i64,
-            Op::Dp { op: DpOp::Sub, rd: Some(13), rn: Some(13), src: Operand::Imm { value, .. }, .. } => {
-                depth += value as i64
+            Op::StoreMulti {
+                rn: 13,
+                regs,
+                wback: true,
+                ..
+            } => depth += 4 * regs.count_ones() as i64,
+            Op::Dp {
+                op: DpOp::Sub,
+                rd: Some(13),
+                rn: Some(13),
+                src: Operand::Imm { value, .. },
+                ..
+            } => depth += value as i64,
+            Op::Dp {
+                op: DpOp::Add,
+                rd: Some(13),
+                rn: Some(13),
+                src: Operand::Imm { .. },
+                ..
+            } => {}
+            Op::Store {
+                addr:
+                    Addr::Base {
+                        rn: 13,
+                        offset: Offset::Imm(o),
+                        wback: true,
+                        ..
+                    },
+                ..
             }
-            Op::Dp { op: DpOp::Add, rd: Some(13), rn: Some(13), src: Operand::Imm { .. }, .. } => {}
-            Op::Store { addr: Addr::Base { rn: 13, offset: Offset::Imm(o), wback: true, .. }, .. }
-            | Op::StoreDual { addr: Addr::Base { rn: 13, offset: Offset::Imm(o), wback: true, .. }, .. } => {
-                depth += (-(o as i64)).max(0)
-            }
+            | Op::StoreDual {
+                addr:
+                    Addr::Base {
+                        rn: 13,
+                        offset: Offset::Imm(o),
+                        wback: true,
+                        ..
+                    },
+                ..
+            } => depth += (-(o as i64)).max(0),
             Op::Dp { rd: Some(13), .. } | Op::Load { rt: 13, .. } => return FRAME_SPAN as i64,
             _ => {}
         }
@@ -1058,7 +1109,15 @@ fn frame_depth(image: &Image, addr: u32) -> i64 {
 }
 
 /// Compare a value the function leaves behind, which may depend on where a local lives.
-fn eq_at_return(ctx: &mut Ctx, job: &Job, cx: &crate::c::exec::CExec, esc: &mut Escapes, c: T, b: T, what: &str) -> R<()> {
+fn eq_at_return(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    c: T,
+    b: T,
+    what: &str,
+) -> R<()> {
     if !ctx.mentions_unbound_private(c) {
         return prove_eq(ctx, c, b, what);
     }
@@ -2696,7 +2755,9 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
                 .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
         };
         for i in 0..src.lines.len() {
-            let Item::Label(name) = &src.lines[i].item else { continue };
+            let Item::Label(name) = &src.lines[i].item else {
+                continue;
+            };
             let Some(sym) = is_func(name) else { continue };
             if defined(name) || !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
                 continue;
@@ -2754,7 +2815,11 @@ fn locate_blocks(
             return Err(format!(
                 "inline assembly {}: {} in the code of {}",
                 b.name,
-                if found.is_empty() { "these instructions are not" } else { "these instructions are more than once" },
+                if found.is_empty() {
+                    "these instructions are not"
+                } else {
+                    "these instructions are more than once"
+                },
                 f.name
             ));
         };
@@ -2766,7 +2831,9 @@ fn locate_blocks(
         }
         let first_end = m.ranges.first().map_or(*a, |r| r.1);
         for &(lo, _) in m.ranges.iter().filter(|r| r.0 > *a && r.0 < m.end) {
-            blocks.entry(lo).or_insert(("<the middle of an assembly statement>".to_string(), None, lo));
+            blocks
+                .entry(lo)
+                .or_insert(("<the middle of an assembly statement>".to_string(), None, lo));
         }
         blocks.insert(*a, (b.name.to_string(), *r, if b.sets_sp { first_end } else { *a }));
         bytes.extend(m.ranges.iter().copied());
@@ -3825,7 +3892,12 @@ fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
             || !env.callers.private.get(fid).copied().unwrap_or(false)
             || f.variadic_def
             || !f.asm_blocks.is_empty()
-            || prog.funcs.iter().filter(|g| g.body.is_some() && g.name == f.name).count() != 1
+            || prog
+                .funcs
+                .iter()
+                .filter(|g| g.body.is_some() && g.name == f.name)
+                .count()
+                != 1
         {
             continue;
         }
@@ -3839,7 +3911,9 @@ fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
                         && parts.all(|p| p == "isra" || p == "constprop" || p.bytes().all(|b| b.is_ascii_digit()))
                 })
         });
-        let (Some(c), None) = (clones.next(), clones.next()) else { continue };
+        let (Some(c), None) = (clones.next(), clones.next()) else {
+            continue;
+        };
         if env.addr_to_func.contains_key(&c.addr) {
             continue;
         }
@@ -3860,7 +3934,10 @@ fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
         {
             continue;
         }
-        let trial = Options { dropped, ..opts.clone() };
+        let trial = Options {
+            dropped,
+            ..opts.clone()
+        };
         let mut o = verify_function(prog, image, env, fid, &trial);
         let good = match o.report.status {
             Status::Proved => true,
@@ -3872,7 +3949,9 @@ fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
                 Some(d) => format!(
                     "as {}, which is not passed {}",
                     env.clones[&fid],
-                    f.locals.get(d as usize).map_or_else(|| format!("argument {}", d + 1), |l| l.name.to_string())
+                    f.locals
+                        .get(d as usize)
+                        .map_or_else(|| format!("argument {}", d + 1), |l| l.name.to_string())
                 ),
                 None => format!("as {}", env.clones[&fid]),
             };

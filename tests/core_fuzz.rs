@@ -795,7 +795,11 @@ fn substitution_of_known_terms() {
     let mut r = Rng::new(seed(7));
     for round in 0..iters(60) {
         let small = round % 2 == 0;
-        let w = if small { r.pick(&[2u8, 3, 4]) } else { r.pick(&[8u8, 16, 32]) };
+        let w = if small {
+            r.pick(&[2u8, 3, 4])
+        } else {
+            r.pick(&[8u8, 16, 32])
+        };
         let cfg = Cfg {
             widths: vec![1, w, w + 1, 2 * w],
             sym_widths: vec![1, w],

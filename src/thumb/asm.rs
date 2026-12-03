@@ -282,7 +282,8 @@ impl Parser {
         }
         let ok = !s.is_empty()
             && !s.starts_with(|c: char| c.is_ascii_digit())
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
         ok.then(|| s.to_string())
     }
 
@@ -415,7 +416,9 @@ impl Parser {
                 Some((a, b)) => (reg(a), reg(b)),
                 None => (reg(part), reg(part)),
             };
-            let (Some(a), Some(b)) = (a, b) else { return bad("register list") };
+            let (Some(a), Some(b)) = (a, b) else {
+                return bad("register list");
+            };
             if a > b {
                 return bad("register list");
             }
@@ -501,12 +504,17 @@ impl Parser {
         let (base, s, c) = mnemonic(m).ok_or("unknown instruction")?;
         let a = operands(rest);
         let r = |i: usize| -> Result<Reg, String> {
-            a.get(i).and_then(|x| reg(x)).ok_or_else(|| "register expected".to_string())
+            a.get(i)
+                .and_then(|x| reg(x))
+                .ok_or_else(|| "register expected".to_string())
         };
         let plain = |op: Op| Ok(Item::Insn(op, None));
         let dp = |op: DpOp| -> Result<Item, String> {
             // three operands, or two with the destination as first source
-            let three = a.len() >= 3 && reg(a[1]).is_some() && shift_kind(a[2].split_whitespace().next().unwrap_or("")).is_none() && a[2] != "rrx";
+            let three = a.len() >= 3
+                && reg(a[1]).is_some()
+                && shift_kind(a[2].split_whitespace().next().unwrap_or("")).is_none()
+                && a[2] != "rrx";
             let (rd, rn, src) = if three {
                 (r(0)?, r(1)?, self.operand2(&a[2..])?)
             } else {
@@ -577,12 +585,7 @@ impl Parser {
             }
             Ok(Item::Insn(
                 if load {
-                    Op::Load {
-                        rt,
-                        size,
-                        signed,
-                        addr,
-                    }
+                    Op::Load { rt, size, signed, addr }
                 } else {
                     Op::Store { rt, size, addr }
                 },
@@ -626,7 +629,11 @@ impl Parser {
         let two = |f: fn(Reg, Reg) -> Op| -> Result<Item, String> { plain(f(r(0)?, r(1)?)) };
         let small = |max: u32| -> Result<u8, String> {
             let v = self.imm(a.first().ok_or("operand expected")?)?;
-            if v > max { bad("operand out of range") } else { Ok(v as u8) }
+            if v > max {
+                bad("operand out of range")
+            } else {
+                Ok(v as u8)
+            }
         };
         let none = |op: Op| -> Result<Item, String> { if a.is_empty() { plain(op) } else { bad("operands") } };
         let barrier = |op: Op| -> Result<Item, String> {
@@ -664,7 +671,10 @@ impl Parser {
                 if v > 0xffff {
                     return bad("operand out of range");
                 }
-                plain(Op::Movt { rd: r(0)?, imm: v as u16 })
+                plain(Op::Movt {
+                    rd: r(0)?,
+                    imm: v as u16,
+                })
             }
             "add" => dp(DpOp::Add),
             "adc" => dp(DpOp::Adc),
@@ -692,7 +702,11 @@ impl Parser {
             "asr" => shift(Shift::Asr),
             "ror" => shift(Shift::Ror),
             "mul" => {
-                let (rd, rn, rm) = if a.len() == 2 { (r(0)?, r(0)?, r(1)?) } else { (r(0)?, r(1)?, r(2)?) };
+                let (rd, rn, rm) = if a.len() == 2 {
+                    (r(0)?, r(0)?, r(1)?)
+                } else {
+                    (r(0)?, r(1)?, r(2)?)
+                };
                 plain(Op::Mul { s, rd, rn, rm })
             }
             "mla" => plain(Op::Mla {
@@ -708,7 +722,11 @@ impl Parser {
                 ra: r(3)?,
             }),
             "udiv" | "sdiv" => {
-                let (rd, rn, rm) = if a.len() == 2 { (r(0)?, r(0)?, r(1)?) } else { (r(0)?, r(1)?, r(2)?) };
+                let (rd, rn, rm) = if a.len() == 2 {
+                    (r(0)?, r(0)?, r(1)?)
+                } else {
+                    (r(0)?, r(1)?, r(2)?)
+                };
                 plain(Op::Div {
                     signed: base == "sdiv",
                     rd,
@@ -864,14 +882,20 @@ pub fn parse(text: &str) -> Result<Source, String> {
             if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()) || rest.starts_with("line") {
                 continue;
             }
-            return Err(format!("line {line}: `{}`: preprocessor directives are not interpreted", full.trim()));
+            return Err(format!(
+                "line {line}: `{}`: preprocessor directives are not interpreted",
+                full.trim()
+            ));
         }
         for stmt in full.split(';') {
             let mut s = stmt.trim();
             // labels
             while let Some(colon) = s.find(':') {
                 let name = s[..colon].trim();
-                let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+                let ok = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
                 if !ok {
                     break;
                 }
@@ -935,7 +959,10 @@ pub fn parse(text: &str) -> Result<Source, String> {
                     }
                     "space" | "skip" | "zero" => {
                         let a = operands(rest);
-                        let n = a.first().ok_or_else(|| fail("size expected".into())).and_then(|x| p.imm(x).map_err(&fail))?;
+                        let n = a
+                            .first()
+                            .ok_or_else(|| fail("size expected".into()))
+                            .and_then(|x| p.imm(x).map_err(&fail))?;
                         let fill = match a.get(1) {
                             Some(x) => p.imm(x).map_err(&fail)?,
                             None => 0,
@@ -980,7 +1007,11 @@ pub fn parse(text: &str) -> Result<Source, String> {
                         if a.len() > 1 && p.imm(a[1]).map_err(&fail)? != 0 {
                             return Err(fail("fill value".into()));
                         }
-                        let bytes = if d == "balign" { n } else { 1u32.checked_shl(n).unwrap_or(0) };
+                        let bytes = if d == "balign" {
+                            n
+                        } else {
+                            1u32.checked_shl(n).unwrap_or(0)
+                        };
                         if bytes == 0 || bytes > 4096 || !bytes.is_power_of_two() {
                             return Err(fail("alignment".into()));
                         }
@@ -1000,8 +1031,8 @@ pub fn parse(text: &str) -> Result<Source, String> {
                         }
                     }
                     "thumb" | "code" | "cpu" | "arch" | "fpu" | "file" | "ident" | "size" | "weak" | "local"
-                    | "func" | "endfunc" | "fnstart" | "fnend" | "cantunwind" | "end" | "eabi_attribute"
-                    | "extern" | "hidden" | "force_thumb" | "loc" => {
+                    | "func" | "endfunc" | "fnstart" | "fnend" | "cantunwind" | "end" | "eabi_attribute" | "extern"
+                    | "hidden" | "force_thumb" | "loc" => {
                         if d == "code" && rest.trim() != "16" {
                             return Err(fail("ARM (32-bit) code is not supported".into()));
                         }
@@ -1012,7 +1043,9 @@ pub fn parse(text: &str) -> Result<Source, String> {
                 continue;
             }
             // Symbols keep their case; register names may be written in capitals.
-            let item = p.insn(&lower, rest).or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e));
+            let item = p
+                .insn(&lower, rest)
+                .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e));
             push(item.map_err(&fail)?);
         }
     }
@@ -1050,11 +1083,12 @@ fn canon(op: Op) -> Op {
             s: false,
             rd: Some(8),
             rn: None,
-            src: Operand::Reg {
-                rm: 8,
-                shift: Shift::Lsl,
-                amount: 0,
-            },
+            src:
+                Operand::Reg {
+                    rm: 8,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
         } => Op::Nop,
         Op::Dp { op, s, rd, rn, src } => {
             let src = match src {
@@ -1269,10 +1303,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                     Val::Imm(v) => {
                         let mask = if *size == 4 { u32::MAX } else { (1 << (8 * *size)) - 1 };
                         if have != v & mask {
-                            return Err(Fail::Differs(format!(
-                                "{}: the binary has {have:#x} at {pc:#x}",
-                                at(l)
-                            )));
+                            return Err(Fail::Differs(format!("{}: the binary has {have:#x} at {pc:#x}", at(l))));
                         }
                     }
                     Val::Sym(..) if *size == 4 => literals.push((val, pc, l)),
@@ -1317,10 +1348,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                         Val::Imm(v),
                     ) if r == *rt && !value == *v => {}
                     (have, _) => {
-                        return Err(Fail::Differs(format!(
-                            "{}: the binary has `{have}` at {pc:#x}",
-                            at(l)
-                        )));
+                        return Err(Fail::Differs(format!("{}: the binary has `{have}` at {pc:#x}", at(l))));
                     }
                 }
                 m.closed = false;
@@ -1428,7 +1456,10 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             return Err(Fail::Differs(format!(
                 "{}: in the binary it refers to {t:#x}, in the source to {}",
                 at(l),
-                c.iter().map(|x| format!("{:#x}", x & !(code as u32))).collect::<Vec<_>>().join(" or ")
+                c.iter()
+                    .map(|x| format!("{:#x}", x & !(code as u32)))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
             )));
         }
     }

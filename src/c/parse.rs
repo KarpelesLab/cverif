@@ -2311,7 +2311,10 @@ impl<'a> Parser<'a> {
         };
         let src = parse(&asm_operand(text, "r0")).map_err(|e| format!(": {e}"))?;
         let items: Vec<&Item> = src.lines.iter().map(|l| &l.item).collect();
-        if items.iter().any(|i| !matches!(i, Item::Insn(..) | Item::LoadLit(..) | Item::Label(_))) {
+        if items
+            .iter()
+            .any(|i| !matches!(i, Item::Insn(..) | Item::LoadLit(..) | Item::Label(_)))
+        {
             return Err(": data or directives in the statement".into());
         }
         let terminal = match items.last() {

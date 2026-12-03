@@ -57,6 +57,10 @@ enum Flow {
     Exit(Exit),
 }
 
+/// Where assembly blocks are in the code being run: address -> (name, operand register,
+/// where execution goes on).  See `Machine::blocks`.
+pub type Blocks = HashMap<u32, (String, Option<Reg>, u32)>;
+
 pub struct Machine {
     pub regs: [T; 16],
     pub mem: Mem,
@@ -104,7 +108,7 @@ pub struct Machine {
     /// starts, the name of its event, the register of its operand and where execution goes
     /// on.  The block is not executed.  (An address inside a block is there too, under a name
     /// no event has: nothing may jump into the middle of one.)
-    pub blocks: std::sync::Arc<HashMap<u32, (String, Option<Reg>, u32)>>,
+    pub blocks: std::sync::Arc<Blocks>,
     pub cuts: Vec<u32>,
     /// Number of arrivals at cut addresses after which execution stops.
     pub cut_stop: usize,

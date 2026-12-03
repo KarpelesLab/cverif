@@ -23,7 +23,9 @@ fn have_gcc() -> bool {
 }
 
 fn corpus(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/asm_src").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/asm_src")
+        .join(name)
 }
 
 /// Build an object from `text` (assembly, or C with `lang` "c").  Written under a name of
@@ -34,7 +36,10 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
     std::fs::create_dir_all(&dir).unwrap();
     let n = SERIAL.fetch_add(1, Ordering::Relaxed);
     let stem = dir.join(format!("{}-{n}", std::process::id()));
-    let (src, obj) = (stem.with_extension(if lang == "c" { "c" } else { "s" }), stem.with_extension("o"));
+    let (src, obj) = (
+        stem.with_extension(if lang == "c" { "c" } else { "s" }),
+        stem.with_extension("o"),
+    );
     std::fs::write(&src, text).unwrap();
     let out = Command::new(GCC)
         .args(["-mthumb", "-ffreestanding", "-Os", "-c"])
@@ -93,7 +98,11 @@ fn assembly_files_are_proved_instruction_by_instruction() {
             "-mcpu=cortex-m3",
             &["save_ctx", "load_consts", "sum_bytes", "mixed", "system", "startup"][..],
         ),
-        ("thumb1.s", "-mcpu=cortex-m0plus", &["save_ctx", "sum_bytes", "startup"][..]),
+        (
+            "thumb1.s",
+            "-mcpu=cortex-m0plus",
+            &["save_ctx", "sum_bytes", "startup"][..],
+        ),
     ] {
         let text = std::fs::read_to_string(corpus(file)).unwrap();
         let image = build(&text, "s", &[cpu]);
@@ -102,7 +111,12 @@ fn assembly_files_are_proved_instruction_by_instruction() {
             assert_eq!(*status(&r, f), Status::Proved, "{file}: {f}\n{}", describe(&r));
         }
         assert!(r.funcs.iter().all(|f| f.assembly), "{}", describe(&r));
-        assert_eq!(r.bin.0, r.bin.1, "{file}: every byte is accounted for\n{}", describe(&r));
+        assert_eq!(
+            r.bin.0,
+            r.bin.1,
+            "{file}: every byte is accounted for\n{}",
+            describe(&r)
+        );
     }
 }
 
@@ -117,7 +131,11 @@ const MUTANTS: &[(&str, &str, &str)] = &[
         "        str     r6, [r0, #20]\n        str     r5, [r0, #16]\n",
     ),
     ("save_ctx", "b       save_tail", "b       other_tail"),
-    ("save_ctx", "str     lr, [r0, #8]", "str     lr, [r0, #8]\n        adds r0, #1"),
+    (
+        "save_ctx",
+        "str     lr, [r0, #8]",
+        "str     lr, [r0, #8]\n        adds r0, #1",
+    ),
     ("load_consts", "=0x12345678", "=0x12345679"),
     ("load_consts", "ldr     r1, =table", "ldr     r1, =table+4"),
     ("load_consts", "=ext_var+4", "=ext_var"),
@@ -129,8 +147,16 @@ const MUTANTS: &[(&str, &str, &str)] = &[
     ("sum_bytes", "cbz     r1, 2f", "cbz     r1, 1f"),
     ("sum_bytes", "ldrb    r3, [r0], #1", "ldrb    r3, [r0, #1]!"),
     ("sum_bytes", "add     r2, r3", "add     r2, r2"),
-    ("mixed", "it      lt\n        movlt   r0, #10", "it      gt\n        movgt   r0, #10"),
-    ("mixed", "moveq   r1, #1\n        movne   r1, #2", "moveq   r1, #2\n        movne   r1, #1"),
+    (
+        "mixed",
+        "it      lt\n        movlt   r0, #10",
+        "it      gt\n        movgt   r0, #10",
+    ),
+    (
+        "mixed",
+        "moveq   r1, #1\n        movne   r1, #2",
+        "moveq   r1, #2\n        movne   r1, #1",
+    ),
     ("mixed", "push    {r4-r7, lr}", "push    {r4-r6, lr}"),
     ("mixed", "orr     r0, r0, r4, lsl #3", "orr     r0, r0, r4, lsl #4"),
     ("mixed", "lsr     r6, r4, r5", "asr     r6, r4, r5"),
@@ -229,7 +255,11 @@ fn assembly_statements_inside_c_functions() {
             let r = check(&image, &[corpus("blocks.c")], &[]);
             let s = status(&r, f);
             // (A block that is not in the binary is not found there: unsupported, not proved.)
-            let ok = if mismatch { matches!(s, Status::Mismatch(_)) } else { matches!(s, Status::Unsupported(_)) };
+            let ok = if mismatch {
+                matches!(s, Status::Mismatch(_))
+            } else {
+                matches!(s, Status::Unsupported(_))
+            };
             assert!(ok, "{cpu} mutant {mutant}: {f}\n{}", describe(&r));
         }
     }
@@ -244,5 +274,11 @@ fn what_the_front_end_does_not_know_is_unsupported() {
     let text = ".syntax unified\n.cpu cortex-m4\n.thumb\n.text\n.global f\n.type f,%function\n.thumb_func\nf: ldrex r0, [r1]\n bx lr\n";
     let image = build(text, "s", &[]);
     let r = check(&image, &no_c(), &[("f.s", text)]);
-    assert!(r.funcs.iter().all(|f| f.name != "f" || !matches!(f.status, Status::Proved)), "{}", describe(&r));
+    assert!(
+        r.funcs
+            .iter()
+            .all(|f| f.name != "f" || !matches!(f.status, Status::Proved)),
+        "{}",
+        describe(&r)
+    );
 }

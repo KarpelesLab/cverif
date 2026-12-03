@@ -197,10 +197,9 @@ impl Terms {
             self.same_width("sum", w, t);
         }
         // Flatten operands that are themselves sums or constants.
-        if terms
-            .iter()
-            .any(|&(t, _)| matches!(self.node(t), Node::Sum(..) | Node::Const(_)) || (w > 1 && matches!(self.node(t), Node::Not(_))))
-        {
+        if terms.iter().any(|&(t, _)| {
+            matches!(self.node(t), Node::Sum(..) | Node::Const(_)) || (w > 1 && matches!(self.node(t), Node::Not(_)))
+        }) {
             let mut flat = Vec::with_capacity(terms.len() + 4);
             for (t, c) in terms {
                 match self.node(t) {

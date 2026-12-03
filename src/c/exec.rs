@@ -2230,7 +2230,8 @@ impl<'a> CExec<'a> {
                     && let Some(parts) = self.env.split.get(&g)
                 {
                     let size = p.size_of(e.ty).unwrap_or(u32::MAX);
-                    let Some(&(o, n, addr)) = (parts.iter()).find(|x| total >= x.0 && (total - x.0).saturating_add(size) <= x.1)
+                    let Some(&(o, n, addr)) =
+                        (parts.iter()).find(|x| total >= x.0 && (total - x.0).saturating_add(size) <= x.1)
                     else {
                         return self.unsupported(
                             "member of a structure that the compiler broke up into separate objects and did not keep",
@@ -3868,7 +3869,11 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
         ways[np] = vec![1; nf + 2];
         for k in (0..np).rev() {
             for j in (0..nf).rev() {
-                let here = if syms[k].1.size == fields[j].1 { ways[k + 1][j + 1] } else { 0 };
+                let here = if syms[k].1.size == fields[j].1 {
+                    ways[k + 1][j + 1]
+                } else {
+                    0
+                };
                 ways[k][j] = (here + ways[k][j + 1]).min(2);
             }
         }
