@@ -2375,8 +2375,13 @@ pub fn settle(
                 })
             };
             let callee = d.matches.iter().find(|m| {
-                matches!(m.how, "bounded" | "by-data" | "by-calls") && m.source != f.name && word(why, &m.source)
+                matches!(m.how, "bounded" | "ambiguous" | "by-data" | "by-calls")
+                    && m.source != f.name
+                    && word(why, &m.source)
             });
+            // (Unless this function's own name is no better founded.)
+            let own = guess(&f.name, f.addr).map_or("", |m| m.how);
+            let callee = callee.filter(|_| matches!(own, "proved" | "conditional"));
             let (name, addr, text) = match callee {
                 Some(m) => (
                     m.source.clone(),
@@ -2386,13 +2391,18 @@ pub fn settle(
                         m.how, f.name
                     ),
                 ),
-                None => (f.name.clone(), f.addr, format!("verification against this code fails: {why}")),
+                None => (
+                    f.name.clone(),
+                    f.addr,
+                    format!("verification against this code fails: {why}"),
+                ),
             };
             if !drop.iter().any(|x| x.0 == name && x.1 == addr) {
                 drop.push((name, addr, text));
             }
         }
-        if drop.is_empty() || round >= MAX_RETRACTIONS || vopts.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        if drop.is_empty() || round >= MAX_RETRACTIONS || vopts.deadline.is_some_and(|d| std::time::Instant::now() > d)
+        {
             return (report, retracted);
         }
         eprintln!(
@@ -2475,7 +2485,8 @@ impl Discovery {
                 .iter()
                 .filter(|s| s.kind == SymKind::Func && s.addr == f.addr)
             {
-                if !names.iter().any(|n| n.0 == s.name) {
+                let weak = (self.matches.iter()).any(|m| m.how == "weak" && m.addr == f.addr && m.source == s.name);
+                if !weak && !names.iter().any(|n| n.0 == s.name) {
                     names.push((s.name.clone(), "given".to_string()));
                 }
             }
@@ -2604,6 +2615,13 @@ impl Discovery {
         }
         if !self.matches.is_empty() || !self.not_found.is_empty() {
             let n = |how: &str| self.matches.iter().filter(|m| m.how == how).count();
+            if n("ambiguous") > 0 {
+                let _ = writeln!(
+                    o,
+                    "ambiguous matches: {} source function(s) are proved at more than one address (functions that behave alike): the name is one of several that fit",
+                    n("ambiguous")
+                );
+            }
             if n("weak") > 0 {
                 let _ = writeln!(
                     o,

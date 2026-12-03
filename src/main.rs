@@ -253,9 +253,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             s if s.starts_with("--old-") || s.starts_with("--new-") => {
                 let side = &mut a.sides[s.starts_with("--new-") as usize];
                 match &s[6..] {
-                    "source" => side
-                        .sources
-                        .push(it.next().ok_or_else(|| format!("{s} needs a file or directory"))?.into()),
+                    "source" => side.sources.push(
+                        it.next()
+                            .ok_or_else(|| format!("{s} needs a file or directory"))?
+                            .into(),
+                    ),
                     "root" => side.root = Some(it.next().ok_or_else(|| format!("{s} needs a directory"))?.into()),
                     "symbols" | "map" => side
                         .symbols
@@ -604,12 +606,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         let n = (report.funcs.iter())
             .filter(|f| matches!(f.status, cverif::verify::Status::Mismatch(_)) && guessed(f))
             .count();
-        let weak = |how: &str| matches!(how, "conditional" | "bounded" | "by-data" | "by-calls" | "recognised");
+        let weak = |how: &str| {
+            matches!(
+                how,
+                "conditional" | "ambiguous" | "bounded" | "by-data" | "by-calls" | "recognised"
+            )
+        };
         let hyp = d.matches.iter().filter(|m| weak(m.how)).count();
         if hyp > 0 {
             println!(
                 "note: the results above hold for the recovered symbol table, in which {hyp} name(s) are not proved \
-                 (conditional, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
+                 (conditional, ambiguous, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
                  calls such a function rests on its name"
             );
         }

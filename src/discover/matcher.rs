@@ -256,6 +256,8 @@ pub(crate) struct SrcSig {
     pub(crate) callees: BTreeSet<u32>,
     /// It calls through a pointer.
     pub(crate) indirect: bool,
+    /// It assigns to something (a local included), or has inline assembly.
+    pub(crate) stores: bool,
 }
 
 /// What the body of function `fid` itself refers to.
@@ -268,6 +270,12 @@ pub(crate) fn refs(prog: &Program, fid: u32) -> SrcSig {
 }
 
 fn walk_expr(e: &Expr, sig: &mut SrcSig) {
+    if matches!(
+        e.kind,
+        EK::Assign(..) | EK::AssignOp(..) | EK::Asm(_) | EK::VaStart(_) | EK::Compound { .. }
+    ) {
+        sig.stores = true;
+    }
     match &e.kind {
         EK::Const(c) => {
             if *c >= 0x100 {
@@ -1192,17 +1200,12 @@ pub fn run(
     out
 }
 
-/// A source function that returns nothing, calls nothing, names no object and has no pointer
-/// to store through: any code without effects is "equivalent" to it.
+/// A source function that returns nothing, calls nothing and assigns to nothing: any code
+/// without effects is "equivalent" to it.
 fn vacuous(prog: &Program, fid: u32) -> bool {
     let f = &prog.funcs[fid as usize];
     let sig = refs(prog, fid);
-    f.ty.ret == crate::c::ast::VOID
-        && !f.ty.variadic
-        && f.ty.params.iter().all(|&t| !prog.is_ptr(t))
-        && sig.callees.is_empty()
-        && !sig.indirect
-        && sig.globals.is_empty()
+    f.ty.ret == crate::c::ast::VOID && !f.ty.variadic && sig.callees.is_empty() && !sig.indirect && !sig.stores
 }
 
 /// Names that the proofs do not single out are not given as proved: a match of a function
@@ -1214,7 +1217,7 @@ fn settle_names(prog: &Program, out: &mut Outcome) {
         "given" => 5,
         "proved" => 4,
         "conditional" => 3,
-        "bounded" => 2,
+        "bounded" | "ambiguous" => 2,
         "by-data" | "by-calls" => 1,
         _ => 0,
     };
@@ -1229,6 +1232,14 @@ fn settle_names(prog: &Program, out: &mut Outcome) {
                 m.detail
             );
             unplace.push((m.source.clone(), m.addr));
+        }
+    }
+    // A proof that succeeds at several addresses names none of them: the source has
+    // functions that behave alike (or the linker folded them), and which is which is not
+    // something a proof of equivalence can say.
+    for m in out.matches.iter_mut() {
+        if matches!(m.how, "proved" | "conditional") && !m.also.is_empty() {
+            m.how = "ambiguous";
         }
     }
     let mut best: HashMap<u32, i32> = HashMap::new();
@@ -1253,16 +1264,29 @@ fn settle_names(prog: &Program, out: &mut Outcome) {
         }
     }
     out.matches = kept;
-    // Several functions proved at one address are one piece of code (identical functions
-    // folded by the linker, or indistinguishable ones): each is an alias of the others.
+    // Several functions proved at one address behave alike (identical functions folded by
+    // the linker, or one of them inlined everywhere and the other kept): the code is one of
+    // them, and the proofs do not say which.
     let mut at: HashMap<u32, Vec<String>> = HashMap::new();
-    for m in out.matches.iter().filter(|m| matches!(m.how, "proved" | "conditional")) {
+    for m in out
+        .matches
+        .iter()
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "ambiguous"))
+    {
         at.entry(m.addr).or_default().push(m.source.clone());
     }
-    for m in out.matches.iter_mut().filter(|m| matches!(m.how, "proved" | "conditional")) {
-        let others: Vec<&str> = (at[&m.addr].iter()).filter(|n| **n != m.source).map(|n| n.as_str()).collect();
-        if !others.is_empty() && !m.detail.contains("same code as") {
-            m.detail = format!("{}; same code as {}: aliases", m.detail, others.join(", "));
+    for m in out
+        .matches
+        .iter_mut()
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "ambiguous"))
+    {
+        let others: Vec<&str> = (at[&m.addr].iter())
+            .filter(|n| **n != m.source)
+            .map(|n| n.as_str())
+            .collect();
+        if !others.is_empty() {
+            m.how = "ambiguous";
+            m.detail = format!("{}; also proved here: {}", m.detail, others.join(", "));
         }
     }
     out.preset.funcs.retain(|(fid, addr)| {
@@ -1270,7 +1294,8 @@ fn settle_names(prog: &Program, out: &mut Outcome) {
             .iter()
             .any(|(n, a)| a == addr && *n == *prog.funcs[*fid as usize].name)
     });
-    out.new_entries.retain(|(addr, name)| !unplace.iter().any(|(n, a)| a == addr && n == name));
+    out.new_entries
+        .retain(|(addr, name)| !unplace.iter().any(|(n, a)| a == addr && n == name));
 }
 
 #[allow(clippy::too_many_arguments)]

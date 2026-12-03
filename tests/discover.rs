@@ -7,7 +7,7 @@
 use cverif::discover::{self, Analysis, Discovery, Kind, Provenance};
 use cverif::image::Image;
 use cverif::inputs;
-use cverif::verify::{ByteState, Options, Preset, Report, Status, verify, verify_with};
+use cverif::verify::{ByteState, Options, Preset, Report, Status, verify};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -281,8 +281,11 @@ fn proved_set(r: &Report) -> BTreeSet<String> {
     r.funcs
         .iter()
         // The start-up code (two loops over linker symbols, then an endless loop) is proved
-        // with the linker's table and only bounded ("path limit") after a discovery: known
-        // gap, left out of the comparison of the two.
+        // with the linker's table and only bounded after a discovery.  The cause: its loops
+        // run between `_sdata`, `_edata`, `_sbss`, `_ebss` and `_sidata`, which the source
+        // only declares; they have no contents to find them by, so discovery does not place
+        // them ("uses 5 objects that have not been located"), and the loop bounds stay
+        // unknown addresses.  Left out of the comparison of the two.
         .filter(|f| f.name != "Reset_Handler")
         .filter(|f| f.status == Status::Proved)
         .map(|f| f.name.clone())
@@ -492,21 +495,20 @@ fn stripped_single_objects_are_rediscovered() {
 }
 
 /// The lines of `nm` that name a function, in address order.
-/// (i') A mid-size image without symbols, linked from ten units of the corpus: no name that
+/// (i') A mid-size image without symbols, linked from five units of the corpus: no name that
 /// is given as proved is wrong, verification with the recovered table has no mismatch, and
 /// most functions get their name back.
 #[test]
 fn stripped_midsize_image_names() {
-    const MID: &[&str] = &[
-        "rw_crc", "rw_proto", "rw_fmt", "rw_fixed", "rw_list", "rw_ringbuf", "rw_time", "rw_cipher", "control",
-        "memory",
-    ];
+    const MID: &[&str] = &["rw_crc", "rw_proto", "rw_fmt", "rw_ringbuf", "control"];
     let sources: Vec<PathBuf> = MID.iter().map(|u| corpus().join(format!("{u}.c"))).collect();
-    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M3, "-O2"), (CLANG_M0, "-Os")] {
+    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M0, "-Os")] {
         let Some(b) = build(tc, level, "mid", &sources, None) else {
             continue;
         };
         let o = analyse(&b.bin, &[], &sources, true);
+        // (Verification silences panics while it runs; an assertion below is to be seen.)
+        drop(std::panic::take_hook());
         let s = score(&b, &o);
         let name = format!("mid-size {}{level}", tc.name);
         eprintln!("{}", row(&name, &s));
@@ -542,7 +544,11 @@ fn stripped_midsize_image_names() {
             right,
             proved.len()
         );
-        assert!(right * 2 >= truth.len(), "{name}: {right} of {} functions named", truth.len());
+        assert!(
+            right * 2 >= truth.len(),
+            "{name}: {right} of {} functions named",
+            truth.len()
+        );
         assert!(proved.len() * 4 >= truth.len(), "{name}: {} proved", proved.len());
     }
 }

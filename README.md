@@ -394,7 +394,57 @@ result of a function nothing in the file calls), 1 a data difference, 4 undecide
 unsupported, 1 bounded); none is called equivalent and nothing is reported in any other
 function.  With the source all of them are `DIFFERENT`.
 
-Limits of the comparison: loops are explored up to the usual bounds (`BOUNDED`), not proved
+#### Reviewing a patch, and a source per image
+
+A release that differs from the last one by a patch moves code and constant data, and
+nothing else should change. Measured on MicroPython v1.29.0 (`ports/minimal`, 640 functions)
+against a build with one condition of `list_pop` changed (`-j 4`, 90 s, no source): 628
+`EQUIVALENT`, 10 `BOUNDED`, and
+
+    DIFFERENT    list_pop    120 -> 124 bytes  after 0 matching call(s): old calls mp_get_index, new calls mp_raise_msg for r0=0x80000001 ...
+    MAY-DIFFER   pyexec_friendly_repl          r0 at the call to mp_hal_stdout_tx_str: old gives 0x800e54b, new gives 0x800e54f, which do not designate the same thing ...
+
+The second is real as well: the version banner of the patched tree differs (two data objects
+are reported for it). What it takes to get there, each with a test reduced from it in
+`tests/bindiff.rs`: a pointer of the new image is the old image's pointer to the same thing
+wherever it is compared, stored and read back, one of several values or an entry of a table;
+nothing follows a call to a function that cannot return (found from the code: no path
+returns, or some call to it is the last instruction of its caller), and code that decides on
+a register such a call clobbers is dead; where one image calls a function and the other has
+its code in place, that function alone is followed on both sides.
+
+Two builds may order a load and a store made through different pointers differently (the
+language lets them when the types differ). Such a pair differs only when the two overlap:
+`MAY-DIFFER ..., only when a load overlaps a store made through another address`, and the
+callers that call the function are not reported for it. MicroPython `-Os` against `-O2`
+without sources: of 595 paired functions 268 `EQUIVALENT`, 159 `MAY-DIFFER`, 35 `DIFFERENT`,
+62 `BOUNDED`, 71 `UNSUPPORTED` (frames laid out differently around an escaping local); the
+35 are not all examined, and include code after inlining that the comparison does not line
+up.
+
+With the sources, `--old-root DIR --new-root DIR` (or `--old-source`/`--new-source`) gives
+each image its own tree; relative sources and `-I` paths are taken from it:
+
+    cverif --compare old/firmware.elf new/firmware.elf --old-root old/ports/minimal \
+        --new-root new/ports/minimal ../../py ... -I. -I../.. -Ibuild
+
+Each image is verified against its own source. A function whose definition is the same in
+both sources (compared as parsed, with the types and macros it uses) and that is proved in
+both is equivalent through the source. One that changed, or calls one that did, is reported
+with `CHANGED IN SOURCE` and what each image is against its own source, and is decided by its
+machine code. On the patched MicroPython the summary reads `2 function(s) changed between the
+two sources` (`list_pop` and the function that prints the banner), and the verdicts are those
+above.
+
+Names that are one piece of code in one image (aliases, identical functions folded by the
+linker, a division routine under two ABI names) are one callee: functions folded in one
+image and separate in the other are paired by name and reported `EQUIVALENT` with
+`folded: one piece of code with ...`.
+
+Limits of the comparison: a pointer constant that is stored, partly overwritten and compared
+without a compare instruction is compared by its number (`MAY-DIFFER`); the overlap rule
+looks at loads and stores, not at what the language allows for their types;
+loops are explored up to the usual bounds (`BOUNDED`), not proved
 by induction; the address of a local stored in a global (rather than passed to the callee)
 is not followed; an access `a[i - 1]` whose constant part falls outside its object is attributed
 to the neighbour; an integer constant that happens to equal an address inside an image is
@@ -505,14 +555,30 @@ each name how it was obtained:
   its callees, some of which are not proved; `bounded` means no difference on the paths
   explored within the budget.
 
-Only `proved` is a proof. The verification that follows uses the recovered table as a
-hypothesis and says so; a `MISMATCH` under a name that discovery chose may mean that the
-name is wrong. Measured on the stripped MicroPython image (`-j 8`, 157 s): 467 functions
-named, 461 of them correctly; 72 `proved`, 202 `conditional`, 51 `bounded`, 83 `by-data`,
-62 `by-calls`. The six wrong names are five `bounded` ones and one `proved`:
-`check_is_str_or_bytes`, a `void` function whose body is empty in this configuration, is
-proved at the address of `mp_obj_get_type`, which has no effect either (that address also
-gets its right name). A proof of equivalence says what the code does, not what it was called.
+Only `proved` is a proof, and a proof says what code does, not what it was called. Three
+kinds of match are therefore not given as names by proof: `weak`, a source function that
+returns nothing, calls nothing and assigns nothing (any code without effects fits it; no
+address is named after it); `ambiguous`, a function proved at an address where another one
+is proved too, or at several addresses (functions that behave alike, or folded by the
+linker: all the names are listed); and an unproved match at an address where another
+function is proved, which is dropped.
+
+The verification that follows uses the recovered table as a hypothesis. A `MISMATCH` under a
+name that discovery chose takes that name back (or the unproved name of the callee the
+mismatch is about), and verification runs again until no such mismatch is left; the names
+taken back are listed. `--emit-symbols` is written (atomically) when matching ends and again
+after names were taken back, so an interrupted run leaves a whole table; progress is
+reported on stderr round by round, and `--timeout` ends matching with the names found so far.
+
+Measured on the stripped MicroPython image (`-j 4`, 305 s): 427 functions named, 422 of them
+correctly; 64 `proved`, 164 `conditional`, 106 `bounded`, 58 `by-data`, 33 `by-calls`, 2
+`weak`. Two names were taken back; verification with the table then gives 322 proved and no
+mismatch (before these rules: 318 proved, 10 mismatches, and `check_is_str_or_bytes`, whose
+body is empty in this configuration, "proved" at the address of `mp_obj_get_type`). The
+wrong names that remain are `bounded` ones and one alias (`arg_looks_numeric` is the same
+code as `arg_looks_integer` in this configuration). Not found by content: objects that the
+source only declares and the linker defines (`_sdata`, `_ebss`, ...), which leaves start-up
+code bounded after a discovery where it is proved with the linker's table.
 
 ## Trying it on real firmware: MicroPython
 

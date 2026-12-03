@@ -767,7 +767,9 @@ fn layout_shift_patch() {
     let (old, new) = (build_fw("shift-base", &[]), build_fw("shift-m6", &["-DMUTANT=6"]));
     let c = run(&old.join("fw.elf"), &new.join("fw.elf"), None);
     assert!(
-        c.funcs.iter().any(|f| matches!((f.old, f.new), (Some(a), Some(b)) if a.0 != b.0)),
+        c.funcs
+            .iter()
+            .any(|f| matches!((f.old, f.new), (Some(a), Some(b)) if a.0 != b.0)),
         "the patch moves nothing\n{}",
         describe(&c)
     );
@@ -817,7 +819,8 @@ fn moved_code_and_data() {
         let what = format!("moved and patched, {}", tc.name);
         let got = flagged(&c);
         assert!(
-            got.iter().all(|g| ["patched", "caller"].contains(g) || limit.contains(g)),
+            got.iter()
+                .all(|g| ["patched", "caller"].contains(g) || limit.contains(g)),
             "{what}\n{}",
             describe(&c)
         );
@@ -861,7 +864,10 @@ fn two_sources() {
         return;
     }
     let src = causes_src();
-    let (old, new) = (tc.build(&src, "-Os", &[]), tc.build(&src, "-Os", &["-DSHIFT", "-DPATCH"]));
+    let (old, new) = (
+        tc.build(&src, "-Os", &[]),
+        tc.build(&src, "-Os", &["-DSHIFT", "-DPATCH"]),
+    );
     let (a, b) = (load(&old), load(&new));
     let c = std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -886,13 +892,19 @@ fn two_sources() {
     let p = c.func("patched").unwrap();
     assert!(matches!(p.verdict, Verdict::Different(_)), "{}", describe(&c));
     assert!(
-        p.via_source.as_deref().is_some_and(|s| s.starts_with("CHANGED IN SOURCE")),
+        p.via_source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("CHANGED IN SOURCE")),
         "{}",
         describe(&c)
     );
     for name in ["is_empty", "pick", "checked", "shifted", "dispatch", "store_and_read"] {
         let f = c.func(name).unwrap();
-        assert!(!matches!(f.verdict, Verdict::Different(_) | Verdict::MayDiffer(_)), "{name}\n{}", describe(&c));
+        assert!(
+            !matches!(f.verdict, Verdict::Different(_) | Verdict::MayDiffer(_)),
+            "{name}\n{}",
+            describe(&c)
+        );
     }
     assert!(got_only(&c, &["patched", "caller"]), "{}", describe(&c));
 }
@@ -925,6 +937,134 @@ fn micropython_patch() {
     assert_eq!(different, ["list_pop"], "{}", describe(&c));
     assert!(got_only(&c, &["list_pop", "pyexec_friendly_repl"]), "{}", describe(&c));
     assert!(equivalent(&c) * 10 >= paired(&c) * 9, "{}", describe(&c));
+}
+
+/// Several names for one piece of code.  Identical functions that the linker folds in one
+/// image and not in the other are paired by name and are equivalent, not added, removed or
+/// different, and so are their callers; a change in a caller is still found.  A run-time
+/// routine under two ABI names is one callee.
+#[test]
+fn folded_functions_and_aliases() {
+    let dir = tmp("alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = |cmd: &mut Command| cmd.output().is_ok_and(|o| o.status.success());
+    let alias = |f: &str| corpus("alias").join(f);
+    let cc = |src: &Path, out: &Path, extra: &[&str]| {
+        ok(Command::new(GCC)
+            .args(GCC_M3.flags)
+            .args(["-ffreestanding", "-c"])
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(out))
+    };
+    let uniq = std::process::id();
+    if !have(GCC) {
+        eprintln!("skipping: no GNU cross toolchain");
+        return;
+    }
+    // The division routines: the same callers at two levels, then a changed one.
+    let lib = dir.join(format!("divmod-{uniq}.o"));
+    assert!(cc(&alias("divmod.S"), &lib, &[]));
+    let div = |tag: &str, flags: &[&str]| -> PathBuf {
+        let (o, all) = (
+            dir.join(format!("div-{tag}-{uniq}.o")),
+            dir.join(format!("divall-{tag}-{uniq}.o")),
+        );
+        assert!(cc(&alias("div.c"), &o, flags));
+        assert!(ok(Command::new("arm-none-eabi-ld")
+            .arg("-r")
+            .arg(&o)
+            .arg(&lib)
+            .arg("-o")
+            .arg(&all)));
+        all
+    };
+    let base = div("os", &["-Os"]);
+    let c = run(&base, &div("o2", &["-O2"]), None);
+    assert!(
+        !c.funcs
+            .iter()
+            .any(|f| matches!(f.verdict, Verdict::Different(_) | Verdict::Added | Verdict::Removed)),
+        "division routines\n{}",
+        describe(&c)
+    );
+    let c = run(&base, &div("m1", &["-Os", "-DMUTANT=1"]), None);
+    assert_eq!(flagged(&c), ["qr"], "division routines, mutant\n{}", describe(&c));
+
+    // Folding at link time.
+    if !ok(Command::new("ld.lld").arg("--version")) {
+        eprintln!("skipping the folded functions: no ld.lld");
+        return;
+    }
+    let ext = dir.join(format!("ext-{uniq}.o"));
+    assert!(cc(&alias("ext.c"), &ext, &["-Os"]));
+    let link = |tag: &str, mutant: u32, fold: bool| -> Option<PathBuf> {
+        let (o, elf) = (
+            dir.join(format!("folded-{tag}-{uniq}.o")),
+            dir.join(format!("folded-{tag}-{uniq}.elf")),
+        );
+        let m = format!("-DMUTANT={mutant}");
+        assert!(cc(
+            &alias("folded.c"),
+            &o,
+            &[
+                "-Os",
+                "-fno-inline",
+                "-fno-ipa-icf",
+                "-ffunction-sections",
+                "-DNO_SAME",
+                &m
+            ]
+        ));
+        let mut ld = Command::new("ld.lld");
+        if fold {
+            ld.arg("--icf=all");
+        }
+        ok(ld.args(["-e", "g1"]).arg(&o).arg(&ext).arg("-o").arg(&elf)).then_some(elf)
+    };
+    let (Some(plain), Some(folded), Some(changed)) =
+        (link("plain", 0, false), link("icf", 0, true), link("icf-m1", 1, true))
+    else {
+        eprintln!("skipping the folded functions: ld.lld cannot link for this target");
+        return;
+    };
+    let at = |p: &Path, n: &str| load(p).func(n).map(|s| s.addr);
+    assert_eq!(
+        at(&folded, "f1"),
+        at(&folded, "f2"),
+        "the linker was expected to fold f1 and f2"
+    );
+    assert_ne!(at(&plain, "f1"), at(&plain, "f2"));
+    for (old, new, what) in [
+        (&plain, &folded, "folded in the new image"),
+        (&folded, &plain, "folded in the old image"),
+    ] {
+        let c = run(old, new, None);
+        assert!(flagged(&c).is_empty(), "{what}\n{}", describe(&c));
+        assert!(
+            !c.funcs
+                .iter()
+                .any(|f| matches!(f.verdict, Verdict::Added | Verdict::Removed)),
+            "{what}\n{}",
+            describe(&c)
+        );
+        for name in ["f1", "f2", "g1", "g2", "h"] {
+            let f = c
+                .func(name)
+                .unwrap_or_else(|| panic!("{what}: no {name}\n{}", describe(&c)));
+            assert!(f.is_equivalent(), "{what}: {name}\n{}", describe(&c));
+        }
+        let f1 = c.func("f1").unwrap();
+        assert!(
+            f1.via_source.as_deref().is_some_and(|s| s.starts_with("folded")),
+            "{what}: {:?}\n{}",
+            f1.via_source,
+            describe(&c)
+        );
+    }
+    let c = run(&plain, &changed, None);
+    assert_eq!(flagged(&c), ["g2"], "folded and changed\n{}", describe(&c));
 }
 
 // ----- command line -------------------------------------------------------------------------

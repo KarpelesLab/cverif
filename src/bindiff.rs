@@ -1062,6 +1062,8 @@ struct Space<'a> {
     paired: BTreeMap<String, [u32; 2]>,
     /// Entry -> name of the paired functions of each image.
     fn_key: [HashMap<u32, String>; 2],
+    /// Paired functions that share their code with another name in one image only.
+    folded: HashMap<String, String>,
     /// Data objects both images define: (name, old, new).
     obj_pairs: Vec<(String, Named, Named)>,
     /// Names each image leaves undefined.
@@ -1324,9 +1326,61 @@ impl<'a> Space<'a> {
         let mut paired = BTreeMap::new();
         let mut fn_key = [HashMap::new(), HashMap::new()];
         for (name, i, j) in pair_up(&fa, &fb) {
-            fn_key[0].insert(fa[i].addr, name.clone());
-            fn_key[1].insert(fb[j].addr, name.clone());
             paired.insert(name, [fa[i].addr, fb[j].addr]);
+        }
+        // Names that are one piece of code in one of the images (aliases, identical
+        // functions folded by the linker, a run-time routine with two ABI names) are one
+        // callee: a call is the event of the first name of its group, in both images.
+        let mut group: HashMap<String, String> = paired.keys().map(|n| (n.clone(), n.clone())).collect();
+        let mut folded: HashMap<String, String> = HashMap::new();
+        loop {
+            let mut changed = false;
+            for side in 0..2 {
+                let mut at: HashMap<u32, String> = HashMap::new();
+                for (n, e) in &paired {
+                    let g = group[n].clone();
+                    match at.get(&e[side]) {
+                        Some(first) if *first != g => {
+                            let (lo, hi) = if *first < g {
+                                (first.clone(), g)
+                            } else {
+                                (g, first.clone())
+                            };
+                            for v in group.values_mut().filter(|v| **v == hi) {
+                                *v = lo.clone();
+                            }
+                            at.insert(e[side], lo);
+                            changed = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            at.insert(e[side], g);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (n, e) in &paired {
+            fn_key[0].insert(e[0], group[n].clone());
+            fn_key[1].insert(e[1], group[n].clone());
+            let others: Vec<&str> = (paired.iter())
+                .filter(|(m, x)| *m != n && (x[0] == e[0]) != (x[1] == e[1]))
+                .map(|(m, x)| (m.as_str(), x))
+                .filter(|(m, _)| group[*m] == group[n])
+                .map(|(m, _)| m)
+                .collect();
+            if !others.is_empty() {
+                folded.insert(
+                    n.clone(),
+                    format!(
+                        "folded: one piece of code with {} in one of the images",
+                        others.join(", ")
+                    ),
+                );
+            }
         }
         let stuck = |img: &Image| -> HashSet<u32> {
             let d = crate::discover::discover(
@@ -1361,6 +1415,7 @@ impl<'a> Space<'a> {
             layout,
             values,
             paired,
+            folded,
             fn_key,
             obj_pairs,
             ext_names: [
@@ -2710,7 +2765,13 @@ fn analyse_calls(sp: &Space, entry: [u32; 2], opts: &Options) -> Raw {
             eprintln!("compare: {:#x} following {follow:?}: {:?}", entry[0], r.verdict);
         }
         let more: Vec<String> = match &r.verdict {
-            Verdict::Different(_) => r.facts.culprits.iter().filter(|c| !follow.contains(*c)).cloned().collect(),
+            Verdict::Different(_) => r
+                .facts
+                .culprits
+                .iter()
+                .filter(|c| !follow.contains(*c))
+                .cloned()
+                .collect(),
             _ => Vec::new(),
         };
         if more.is_empty() || follow.len() + more.len() > MAX_FOLLOWED {
@@ -3095,7 +3156,10 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         .collect();
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         for &i in &first {
-            eprintln!("compare: {} call by call: {:?}", names[i as usize], raw[i as usize].verdict);
+            eprintln!(
+                "compare: {} call by call: {:?}",
+                names[i as usize], raw[i as usize].verdict
+            );
         }
     }
     if !first.is_empty() {
@@ -3144,8 +3208,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 for (callee, word, id) in &f.ret_arg {
                     if passed_on
                         && index
-                        .get(callee.as_str())
-                        .is_some_and(|&j| complete(&raw[j].verdict) && uses[j] >> word & 1 != 0)
+                            .get(callee.as_str())
+                            .is_some_and(|&j| complete(&raw[j].verdict) && uses[j] >> word & 1 != 0)
                     {
                         hit.push(*id);
                     }
@@ -3157,7 +3221,6 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     {
                         read[j][*high as usize] = true;
                         changed = true;
-
                     }
                 }
             }
@@ -3198,7 +3261,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         for (i, r) in raw.iter().enumerate() {
             let f = &r.facts;
             let who = |ids: &BTreeSet<u32>| -> Vec<String> {
-                ids.iter().map(|id| format!("{}{}", f.ret_syms[id].0, if f.ret_syms[id].1 { ":hi" } else { "" })).collect()
+                ids.iter()
+                    .map(|id| format!("{}{}", f.ret_syms[id].0, if f.ret_syms[id].1 { ":hi" } else { "" }))
+                    .collect()
             };
             eprintln!(
                 "compare: {} inputs {:#x}/{:#x}/{:#x} {:?} complete={} reads results always {:?}, if its r0 is read {:?}, if its r1 is read {:?}",
@@ -3386,6 +3451,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     }
     for d in diffs.iter_mut() {
         if let Some(how) = src_status.get(&d.name) {
+            d.via_source = Some(how.clone());
+        } else if let (Some(how), None) = (sp.folded.get(&d.name), &d.via_source) {
             d.via_source = Some(how.clone());
         }
     }

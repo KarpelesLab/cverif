@@ -872,7 +872,11 @@ impl Machine {
                 };
             }
             // (A pointer told from a constant one by exclusive or.)
-            let (x, y) = if op == DpOp::Eor { self.told_apart(ctx, x, y) } else { (x, y) };
+            let (x, y) = if op == DpOp::Eor {
+                self.told_apart(ctx, x, y)
+            } else {
+                (x, y)
+            };
             let tm = &mut ctx.tm;
             let res = match op {
                 DpOp::And => tm.and(x, y),
