@@ -684,9 +684,11 @@ fn pairs(
         // Cheaply first (terms and samples of the inputs), then with the prover for the few
         // best addresses: what one path pins down (a flag that is a constant on it) the
         // binary may hold as a term equal to it on that path only.
-        let mut cheap: Vec<((bool, i64, i64, i64), u32, Vec<usize>)> = Vec::new();
+        // ((arrivals, progress, live locals held), address, arrivals per sample)
+        type Rank = (i64, i64, i64);
+        let mut cheap: Vec<(Rank, u32, Vec<usize>)> = Vec::new();
         for &a in m_pts {
-            let (mut n, mut progress_sum, mut held_sum, mut missing) = (0i64, 0i64, 0i64, false);
+            let (mut n, mut progress_sum, mut held_sum) = (0i64, 0i64, 0i64);
             let mut whole = true;
             let mut covered = vec![0usize; samples.len()];
             for (k, (ex, model)) in samples.iter().enumerate() {
@@ -696,7 +698,7 @@ fn pairs(
                 };
                 covered[k] = pairs.len();
                 for (c, m) in pairs {
-                    let (_, held, miss) = likeness(ctx, job, info, model, c, m);
+                    let (_, held, _) = likeness(ctx, job, info, model, c, m);
                     // How far the binary got since the last event: of the addresses that keep
                     // what the source has, the one it reaches first (a later one may be past a
                     // branch the source has yet to take, or past the next point's work).
@@ -706,12 +708,10 @@ fn pairs(
                     n += 1;
                     progress_sum += progress;
                     held_sum += held as i64;
-                    missing |= !miss.is_empty();
                 }
             }
             if whole && n > 0 {
-                let _ = missing;
-                cheap.push(((false, -n, 16 * progress_sum / n, -held_sum), a, covered));
+                cheap.push(((-n, 16 * progress_sum / n, -held_sum), a, covered));
             }
         }
         cheap.sort();
@@ -728,7 +728,8 @@ fn pairs(
         // depends on the way it came, not on where it goes next: every arrival from one
         // predecessor of the point must be at the same address (an address past a branch the
         // source takes after the point splits the arrivals by that branch instead).
-        let froms = |a: u32| -> Option<(BTreeSet<Option<usize>>, BTreeSet<Option<usize>>)> {
+        type Froms = BTreeSet<Option<usize>>;
+        let froms = |a: u32| -> Option<(Froms, Froms)> {
             let (mut here, mut elsewhere) = (BTreeSet::new(), BTreeSet::new());
             for (ex, _) in samples {
                 let pairs = aligned(ex, s, a)?;
