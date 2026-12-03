@@ -1391,6 +1391,21 @@ impl Terms {
         self.mk_sum(w, terms, 0)
     }
 
+    /// Parity of the set bits, as one bit: the halves of the value are folded onto each
+    /// other by exclusive or down to one bit, which is also how compilers compute it.
+    pub fn parity(&mut self, a: T) -> T {
+        let mut x = a;
+        let mut half = self.width(a).next_power_of_two() / 2;
+        while half >= 1 {
+            if half < self.width(x) {
+                let hi = self.lshr_c(x, half as u32);
+                x = self.xor(x, hi);
+            }
+            half /= 2;
+        }
+        self.extract(x, 0, 1)
+    }
+
     /// Byte reversal (the width must be a multiple of 8).
     pub fn bswap(&mut self, a: T) -> T {
         let n = self.width(a) / 8;

@@ -430,6 +430,12 @@ const PREDEFINED: &str = "\
 #define __builtin_add_overflow(a, b, r) __cverif_overflow(+, long long, a, b, r)\n\
 #define __builtin_sub_overflow(a, b, r) __cverif_overflow(-, long long, a, b, r)\n\
 #define __builtin_mul_overflow(a, b, r) __cverif_overflow(*, unsigned long long, a, b, r)\n\
+#define __builtin_add_overflow_p(a, b, c) ({ typeof(c) __cv_p; __builtin_add_overflow(a, b, &__cv_p); })\n\
+#define __builtin_sub_overflow_p(a, b, c) ({ typeof(c) __cv_p; __builtin_sub_overflow(a, b, &__cv_p); })\n\
+#define __builtin_mul_overflow_p(a, b, c) ({ typeof(c) __cv_p; __builtin_mul_overflow(a, b, &__cv_p); })\n\
+#define __builtin_popcountg(x) __builtin_popcountll(x)\n\
+#define __builtin_ctzg(x) (sizeof(x) <= 4 ? __builtin_ctz(x) : __builtin_ctzll(x))\n\
+#define __builtin_clzg(x) (sizeof(x) <= 4 ? __builtin_clz(x) - (32 - 8 * (int)sizeof(x)) : __builtin_clzll(x))\n\
 #define __cverif_overflow(op, wide, a, b, r) ({ typeof(a) __cv_a; typeof(b) __cv_b; (void)((__cv_a = (a)) + (__cv_b = (b))); typeof(r) __cv_r = (r); \
 _Static_assert(sizeof(__cv_a) <= 4 && sizeof(__cv_b) <= 4 && sizeof(*__cv_r) <= 4, \"64-bit overflow built-ins are not modelled\"); \
 wide __cv_t = (wide)(long long)__cv_a op (wide)(long long)__cv_b; *__cv_r = (typeof(*__cv_r))__cv_t; \

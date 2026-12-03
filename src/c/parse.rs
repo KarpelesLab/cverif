@@ -155,6 +155,24 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_ffsl", INT, &[INT]),
     ("__builtin_parity", INT, &[UINT]),
     ("__builtin_parityl", INT, &[UINT]),
+    ("__builtin_parityll", INT, &[ULLONG]),
+    ("__builtin_ffsll", INT, &[LLONG]),
+    ("__builtin_clrsb", INT, &[INT]),
+    ("__builtin_clrsbl", INT, &[INT]),
+    ("__builtin_clrsbll", INT, &[LLONG]),
+    ("__builtin_llabs", LLONG, &[LLONG]),
+    ("__builtin_imaxabs", LLONG, &[LLONG]),
+    ("__builtin_isdigit", INT, &[INT]),
+    ("__builtin_isascii", INT, &[INT]),
+    ("__builtin_toascii", INT, &[INT]),
+    ("__builtin_rotateleft8", UCHAR, &[UCHAR, UCHAR]),
+    ("__builtin_rotateleft16", USHORT, &[USHORT, USHORT]),
+    ("__builtin_rotateleft32", UINT, &[UINT, UINT]),
+    ("__builtin_rotateleft64", ULLONG, &[ULLONG, ULLONG]),
+    ("__builtin_rotateright8", UCHAR, &[UCHAR, UCHAR]),
+    ("__builtin_rotateright16", USHORT, &[USHORT, USHORT]),
+    ("__builtin_rotateright32", UINT, &[UINT, UINT]),
+    ("__builtin_rotateright64", ULLONG, &[ULLONG, ULLONG]),
     ("__builtin_labs", INT, &[INT]),
     ("__builtin_abs", INT, &[INT]),
     ("__builtin_fabsf", FLOAT, &[FLOAT]),
@@ -3295,13 +3313,25 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         return Ok(self.konst(off as u64, UINT, loc));
                     }
-                    "__builtin_expect" => {
+                    // The value of the first argument; the others are hints (and evaluated
+                    // by no compiler when they have no side effects, which hints have not).
+                    "__builtin_expect" | "__builtin_expect_with_probability" | "__builtin_assume_aligned" => {
                         self.expect("(")?;
                         let e = self.assign()?;
-                        self.expect(",")?;
-                        self.assign()?;
+                        while self.eat(",") {
+                            self.assign()?;
+                        }
                         self.expect(")")?;
                         return Ok(self.rval(e));
+                    }
+                    "__builtin_prefetch" => {
+                        self.expect("(")?;
+                        self.assign()?;
+                        while self.eat(",") {
+                            self.assign()?;
+                        }
+                        self.expect(")")?;
+                        return Ok(self.konst(0, VOID, loc));
                     }
                     "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_arg" | "__builtin_va_copy" => {
                         self.expect("(")?;

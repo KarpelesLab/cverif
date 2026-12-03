@@ -1888,6 +1888,15 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
             };
             ctx.tm.konst(32, s.len() as u64)
         }
+        "strchr" => {
+            let (Some(s), Some(c)) = (rom(ctx, r0).and_then(c_str).map(|s| s.to_vec()), ctx.unique_value(r1)) else {
+                return false;
+            };
+            match crate::c::exec::strchr_index(&s, c) {
+                Some(i) => ctx.tm.add_const(r0, i as u64),
+                None => ctx.tm.konst(32, 0),
+            }
+        }
         "strcmp" => {
             let (Some(a), Some(b)) = (rom(ctx, r0).and_then(c_str), rom(ctx, r1).and_then(c_str)) else {
                 return false;
@@ -2063,8 +2072,21 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
         "__popcountsi2" => out[0] = Some(tm.popcount(r[0])),
         "__bswapsi2" => out[0] = Some(tm.bswap(r[0])),
         "__paritysi2" => {
-            let c = tm.popcount(r[0]);
-            let b = tm.extract(c, 0, 1);
+            let b = tm.parity(r[0]);
+            out[0] = Some(tm.zext(b, 32));
+        }
+        "__ffsdi2" => {
+            let v = tm.concat(r[1], r[0]);
+            out[0] = Some(crate::c::exec::ffs(tm, v));
+        }
+        "__clrsbsi2" => out[0] = Some(crate::c::exec::clrsb(tm, r[0])),
+        "__clrsbdi2" => {
+            let v = tm.concat(r[1], r[0]);
+            out[0] = Some(crate::c::exec::clrsb(tm, v));
+        }
+        "__paritydi2" => {
+            let v = tm.concat(r[1], r[0]);
+            let b = tm.parity(v);
             out[0] = Some(tm.zext(b, 32));
         }
         "__ffssi2" => {

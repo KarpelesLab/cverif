@@ -1010,6 +1010,37 @@ pub fn library_value(ctx: &mut Ctx, name: &str, v: T) -> Option<T> {
     })
 }
 
+/// One plus the index of the lowest set bit, zero for zero, as a 32-bit count.
+pub fn ffs(tm: &mut crate::term::Terms, v: T) -> T {
+    let nz = tm.nonzero(v);
+    let c = tm.ctz(v);
+    let c = tm.resize(c, 32, false);
+    let c1 = tm.add_const(c, 1);
+    let zero = tm.konst(32, 0);
+    tm.ite(nz, c1, zero)
+}
+
+/// The number of leading bits equal to the sign bit, less the sign bit itself, as a 32-bit
+/// count.
+pub fn clrsb(tm: &mut crate::term::Terms, v: T) -> T {
+    let w = tm.width(v);
+    let sign = tm.ashr_c(v, w as u32 - 1);
+    let y = tm.xor(v, sign);
+    let nz = tm.nonzero(y);
+    let lz = tm.clz(y);
+    let lz = tm.resize(lz, 32, false);
+    let lz1 = tm.add_const(lz, u32::MAX as u64);
+    let all = tm.konst(32, w as u64 - 1);
+    tm.ite(nz, lz1, all)
+}
+
+/// Where `strchr(s, c)` finds `c` in the string `s` (given without its terminator, which is
+/// part of what is searched).
+pub fn strchr_index(s: &[u8], c: u64) -> Option<usize> {
+    let c = c as u8;
+    if c == 0 { Some(s.len()) } else { s.iter().position(|&b| b == c) }
+}
+
 /// `memcmp` of one byte, as the compilers expand it: the difference of the two bytes.
 pub fn byte_difference(ctx: &mut Ctx, a: T, b: T) -> T {
     let (a, b) = (ctx.tm.zext(a, 32), ctx.tm.zext(b, 32));
@@ -1220,6 +1251,8 @@ struct Access {
     /// to, or the declared type), and type of the lvalue itself.
     base: TypeId,
     refty: TypeId,
+    /// Where in that object the lvalue is, for a path of members only (`p->a.b`).
+    off: Option<u32>,
     store: bool,
     /// Number of sequence points passed when the access was made.
     sp: u64,
@@ -1348,6 +1381,21 @@ fn access_base(e: &Expr) -> TypeId {
             }
         }
         _ => e.ty,
+    }
+}
+
+/// Where the lvalue lies in the object its access path starts from (see `access_base`), if
+/// the path is made of members only.
+fn access_offset(e: &Expr) -> Option<u32> {
+    match &e.kind {
+        EK::Member(b, off) => Some(access_offset(b)? + off),
+        EK::BitField(..) => None,
+        EK::Deref(ptr) => match &ptr.kind {
+            EK::PtrAdd(..) => None,
+            EK::Addr(inner) => access_offset(inner),
+            _ => Some(0),
+        },
+        _ => Some(0),
     }
 }
 
@@ -1903,7 +1951,14 @@ impl<'a> CExec<'a> {
     ///
     /// Like other conditions for defined behaviour these are only used where the plain path
     /// condition does not settle a question.
-    fn note_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, base: TypeId, refty: TypeId, store: bool) -> R<()> {
+    fn note_access(
+        &mut self,
+        ctx: &mut Ctx,
+        (addr, size): (T, u32),
+        (base, off): (TypeId, Option<u32>),
+        refty: TypeId,
+        store: bool,
+    ) -> R<()> {
         if ctx.region(addr).is_some() || size == 0 {
             return Ok(());
         }
@@ -1918,6 +1973,7 @@ impl<'a> CExec<'a> {
             size,
             base,
             refty,
+            off,
             store,
             sp: self.seq_points,
             guard: None,
@@ -1955,6 +2011,25 @@ impl<'a> CExec<'a> {
                 })
             {
                 result = self.assume_apart(ctx, &x, y, false);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // Two members of one structure type that do not share a byte: the structures
+            // they belong to are the same object or two objects, which do not overlap in
+            // part, so the members are apart whatever their types.  The compilers tell such
+            // accesses apart by their paths (GCC's component references, clang's
+            // structure-path type information), character-typed members included.
+            if self.env.aliasing == Aliasing::Compiler
+                && (x.store || y.store)
+                && !p.may_alias
+                && let (Some(ox), Some(oy)) = (x.off, y.off)
+                && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
+                && a == b
+                && (ox + x.size <= oy || oy + y.size <= ox)
+            {
+                result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -2026,7 +2101,7 @@ impl<'a> CExec<'a> {
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
         let size = self.prog().size_of(lv.ty).unwrap_or(0);
-        self.note_access(ctx, addr, size, access_base(lv), lv.ty, store)
+        self.note_access(ctx, (addr, size), (access_base(lv), access_offset(lv)), lv.ty, store)
     }
 
     /// The access being made dereferences the pointers collected while its lvalue was
@@ -2328,7 +2403,7 @@ impl<'a> CExec<'a> {
     fn copy(&mut self, ctx: &mut Ctx, dst: T, src: T, size: u32) {
         // An untyped copy gives the destination a new effective type: remember it as a
         // character-typed store, which is compatible with every later load.
-        let _ = self.note_access(ctx, dst, size, UCHAR, UCHAR, true);
+        let _ = self.note_access(ctx, (dst, size), (UCHAR, None), UCHAR, true);
         let mut off = 0;
         let mut chunks = Vec::new();
         while off < size {
@@ -3493,6 +3568,7 @@ impl<'a> CExec<'a> {
         // calls are calls.  The `__builtin_` ones have the types the compiler gives them.)
         let as_library = f.name.starts_with("__builtin_")
             || f.name.starts_with("fabs")
+            || matches!(&*f.name, "llabs" | "imaxabs" | "ffsll")
             || (vals.iter().all(|v| ctx.tm.width(v.0) == 32) && (ret_ty == VOID || p.bits(ret_ty) == 32));
         match if (opaque && !library) || !as_library {
             ""
@@ -3526,10 +3602,63 @@ impl<'a> CExec<'a> {
                 let c = ctx.tm.popcount(vals[0].0);
                 return Ok(ctx.tm.trunc(c, 32));
             }
-            "__builtin_parity" if vals.len() == 1 => {
-                let c = ctx.tm.popcount(vals[0].0);
-                let b = ctx.tm.extract(c, 0, 1);
+            "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" if vals.len() == 1 => {
+                let b = ctx.tm.parity(vals[0].0);
                 return Ok(ctx.tm.zext(b, 32));
+            }
+            "__builtin_ffsl" | "__builtin_ffsll" | "ffsll" if vals.len() == 1 => {
+                return Ok(ffs(&mut ctx.tm, vals[0].0));
+            }
+            "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" if vals.len() == 1 => {
+                return Ok(clrsb(&mut ctx.tm, vals[0].0));
+            }
+            "__builtin_llabs" | "__builtin_imaxabs" | "llabs" | "imaxabs"
+                if vals.len() == 1 && ctx.tm.width(vals[0].0) == 64 =>
+            {
+                let v = vals[0].0;
+                let min = ctx.tm.konst(64, 1 << 63);
+                let ok = ctx.tm.ne(v, min);
+                ctx.assume(ok)?;
+                let z = ctx.tm.konst(64, 0);
+                let neg = ctx.tm.slt(v, z);
+                let n = ctx.tm.neg(v);
+                return Ok(ctx.tm.ite(neg, n, v));
+            }
+            n if (n.starts_with("__builtin_rotateleft") || n.starts_with("__builtin_rotateright"))
+                && vals.len() == 2 =>
+            {
+                let (v, by) = (vals[0].0, vals[1].0);
+                let w = ctx.tm.width(v);
+                let by = ctx.tm.resize(by, w, false);
+                let m = ctx.tm.konst(w, w as u64 - 1);
+                let k = ctx.tm.and(by, m);
+                let nk = ctx.tm.neg(k);
+                let back = ctx.tm.and(nk, m);
+                let (k, back) = if n.contains("left") { (k, back) } else { (back, k) };
+                let hi = ctx.tm.shl(v, k);
+                let lo = ctx.tm.lshr(v, back);
+                return Ok(ctx.tm.or(hi, lo));
+            }
+            // A string constant searched for a known character: a hosted program's
+            // compiler does the search.
+            "strchr" if vals.len() == 2 && self.env.hosted => {
+                let known = (self.literal(ctx, vals[0].0).and_then(c_str))
+                    .map(|s| s.to_vec())
+                    .or_else(|| self.constant_string(ctx, vals[0].0));
+                if let Some(s) = known
+                    && let Some(c) = ctx.tm.as_const(vals[1].0)
+                {
+                    return Ok(match strchr_index(&s, c) {
+                        Some(i) => {
+                            // (A pointer into the string, which is not a null pointer.)
+                            let at = ctx.tm.add_const(vals[0].0, i as u64);
+                            let ok = ctx.tm.nonzero(at);
+                            ctx.assume(ok)?;
+                            at
+                        }
+                        None => ctx.tm.konst(32, 0),
+                    });
+                }
             }
             "__builtin_ffs" if vals.len() == 1 => {
                 // One plus the index of the lowest set bit; zero for zero.
@@ -3621,15 +3750,6 @@ impl<'a> CExec<'a> {
             }
             "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
                 return Ok(popcount(ctx, vals[0].0));
-            }
-            "__builtin_parity" | "__builtin_parityl" if vals.len() == 1 => {
-                let v = vals[0].0;
-                let mut acc = ctx.tm.extract(v, 0, 1);
-                for i in 1..ctx.tm.width(v) {
-                    let b = ctx.tm.extract(v, i, 1);
-                    acc = ctx.tm.xor(acc, b);
-                }
-                return Ok(ctx.tm.zext(acc, 32));
             }
             // What a hosted program's compiler computes in place of the call.
             "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl" if vals.len() == 1 && self.env.hosted => {
@@ -3908,6 +4028,23 @@ impl<'a> CExec<'a> {
     }
 
     /// The rest of the string literal `ptr` points into, if it is a constant pointer into one.
+    /// The string at `ptr` (without its terminator) if every byte of it is a constant of the
+    /// program: a `const` array as well as a string literal.
+    fn constant_string(&mut self, ctx: &mut Ctx, ptr: T) -> Option<Vec<u8>> {
+        let mut s = Vec::new();
+        for i in 0..256u64 {
+            let a = ctx.tm.add_const(ptr, i);
+            let loads = self.loads;
+            let b = self.read(ctx, a, 1);
+            self.loads = loads;
+            match ctx.tm.as_const(b)? {
+                0 => return Some(s),
+                c => s.push(c as u8),
+            }
+        }
+        None
+    }
+
     fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
         let p = self.prog();
         if let Some(a) = ctx.tm.as_const(ptr) {
