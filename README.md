@@ -1117,8 +1117,8 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - A GCC clone (`f.isra.0`, `f.constprop.0`) is verified on its own only when
   its interface is the source's with at most one parameter left out; other
   clones, and the pieces of a function (`.part`, `.cold`), are verified as
-  part of their callers. A wrong clone is reported `UNSUPPORTED` (no
-  interface fits), and as a `MISMATCH` in its callers.
+  part of their callers. A wrong clone has no verdict of its own (no
+  interface fits) and is a `MISMATCH` in its callers.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see above).
 - A callee compared as a call that receives the address of a local is taken

@@ -409,8 +409,10 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        let goal = self.under_path_facts(goal);
-        if self.tm.is_true(goal) {
+        // (Only where that settles the question: the solver is asked about the goal as it
+        // was, which it has seen parts of before.)
+        let plain = self.under_path_facts(goal);
+        if self.tm.is_true(plain) {
             return Ok(());
         }
         // (Not first without the assumptions: most questions are answered "no", and a
@@ -458,9 +460,8 @@ impl Ctx {
         }
     }
 
-    /// The goal with what the path condition says outright put in: a one-bit term the path
-    /// asserts or denies is that constant, and a term the path equates with a constant is the
-    /// constant.  The result is equivalent to the goal on this path (anything that satisfies
+    /// The goal with what the path condition says outright about single bits put in: a bit
+    /// the path asserts or denies is that constant.  The result is equivalent to the goal on this path (anything that satisfies
     /// the path condition gives both the same value), and may be far easier: a compiler that
     /// tests a sign with a shift and masks with the result leaves `x & ~sext(y[31])` where
     /// the source, on the path where `y >= 0`, has `x`; no solver should have to compare two
@@ -475,24 +476,16 @@ impl Ctx {
             if self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
                 continue;
             }
-            match *self.tm.node(h) {
-                crate::term::Node::Not(t) => {
-                    let zero = self.tm.konst(1, 0);
-                    facts.insert(t, zero);
-                }
-                crate::term::Node::Eq(a, b) => {
-                    if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
-                        facts.insert(a, b);
-                    } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
-                        facts.insert(b, a);
-                    }
-                    let one = self.tm.konst(1, 1);
-                    facts.insert(h, one);
-                }
-                _ => {
-                    let one = self.tm.konst(1, 1);
-                    facts.insert(h, one);
-                }
+            // (Single bits only, which is how a sign test reaches a mask.  Wider facts are
+            // left to the solver: taking them here changes which loops are tried by
+            // induction, and a difference found by unrolling was then not found.)
+            let (t, v) = match *self.tm.node(h) {
+                crate::term::Node::Not(t) => (t, 0),
+                _ => (h, 1),
+            };
+            if matches!(self.tm.node(t), crate::term::Node::Extract(..)) {
+                let k = self.tm.konst(1, v);
+                facts.insert(t, k);
             }
         }
         if facts.is_empty() {

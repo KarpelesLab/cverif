@@ -4251,6 +4251,27 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .collect();
     env.callers = crate::c::callers::callers_except(prog, &exported);
     bind_clones(prog, image, &mut env);
+    // A clone that is the function under no interface tried stays what it was before:
+    // code its callers follow, with no verdict of its own.
+    let trial = Options {
+        only: Vec::new(),
+        time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        ..opts.clone()
+    };
+    let mut bound: Vec<u32> = env.clones.keys().copied().collect();
+    bound.sort_unstable();
+    for fid in bound {
+        let listed = opts.only.is_empty() || opts.only.iter().any(|n| **n == *prog.funcs[fid as usize].name);
+        if !listed
+            || matches!(
+                verify_clone(prog, image, &env, fid, &trial).report.status,
+                Status::Unsupported(_)
+            )
+        {
+            env.func_addr[fid as usize] = None;
+            env.clones.remove(&fid);
+        }
+    }
     let env = env;
     let mut report = Report {
         aliasing: match opts.aliasing {

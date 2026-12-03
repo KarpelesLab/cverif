@@ -145,13 +145,12 @@ fn clones_with_a_parameter_removed() {
         let m = format!("-DMUTANT={mutant}");
         let image = build(&src, &[flags[0], flags[1], &m]);
         let r = check(&image, &src);
-        if image.symbols.iter().any(|s| s.name.starts_with(&format!("{f}."))) {
-            assert!(
-                matches!(status(&r, f), Status::Unsupported(_) | Status::Mismatch(_)),
-                "mutant {mutant}: {f}\n{}",
-                describe(&r)
-            );
-        }
+        // (It has no verdict of its own then.)
+        assert!(
+            r.funcs.iter().all(|x| x.name != f),
+            "mutant {mutant}: {f}\n{}",
+            describe(&r)
+        );
         // Their callers follow the clone's code, and see the difference.
         assert!(
             ["use_a", "use_b"]
