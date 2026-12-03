@@ -7417,15 +7417,28 @@ fn private_conventions(
             continue;
         }
         // The callers that exist in the binary; a caller that does not (it was inlined) is
-        // part of its own callers.
+        // part of its own callers.  So is a caller that is itself only entered from its own
+        // callers and is not proved on its own: the compiler may have specialised it to them
+        // as well, and followed with this function it would differ for the same reason it
+        // differs alone.  It is followed from its callers too.
+        let unproved = |c: u32| {
+            todo.iter()
+                .position(|&t| t == c)
+                .is_some_and(|k| outs[k].report.status != Status::Proved)
+        };
+        let mut follow = vec![fid];
         let (mut callers, mut seen, mut stack) = (Vec::new(), HashSet::new(), info.callers[fid as usize].clone());
         while let Some(c) = stack.pop() {
             if c == fid || !seen.insert(c) {
                 continue;
             }
-            if verified(c) {
+            let private = info.private.get(c as usize).copied().unwrap_or(false);
+            if verified(c) && !(private && unproved(c)) {
                 callers.push(c);
             } else {
+                if verified(c) {
+                    follow.push(c);
+                }
                 stack.extend(info.callers[c as usize].iter().copied());
             }
         }
@@ -7434,7 +7447,7 @@ fn private_conventions(
         }
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
-            guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &[fid]))
+            guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &follow))
         });
         if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
             continue;
