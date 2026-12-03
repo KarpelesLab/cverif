@@ -3542,9 +3542,10 @@ impl<'a> Parser<'a> {
                             && let Some(s) = self.lookup(plain)
                         {
                             s.clone()
-                        } else if self.is("(") {
+                        } else if self.is("(") && !name.starts_with("__builtin_") {
                             // A call of a function never declared: `int name()`, as the
-                            // compilers that accept it read it.
+                            // compilers that accept it read it.  (Not a built-in this
+                            // front end does not know: that one has a meaning of its own.)
                             let ft = Rc::new(FuncType {
                                 ret: INT,
                                 params: Vec::new(),
