@@ -142,8 +142,7 @@ fn merged_regions_are_proved() {
                 assert!(r.funcs.len() >= 12, "{} {level}: {} functions", tc.name, r.funcs.len());
                 for f in &r.funcs {
                     assert!(
-                        matches!(f.status, Status::Proved)
-                            || (!is_merged && matches!(f.status, Status::Bounded(_))),
+                        matches!(f.status, Status::Proved) || (!is_merged && matches!(f.status, Status::Bounded(_))),
                         "{} {level}: {} is {:?}",
                         tc.name,
                         f.name,
@@ -184,10 +183,7 @@ fn merged_regions_are_proved() {
         return;
     }
     eprintln!("total: paths {plain_paths} -> {merged_paths}, work {plain_work} -> {merged_work}");
-    assert!(
-        merged_paths * 4 <= plain_paths,
-        "paths {plain_paths} -> {merged_paths}"
-    );
+    assert!(merged_paths * 4 <= plain_paths, "paths {plain_paths} -> {merged_paths}");
 }
 
 /// A binary that differs from the source on one combination of arms, or only where an arm

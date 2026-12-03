@@ -864,8 +864,9 @@ impl Ctx {
         while !left.is_empty() {
             if let Some(env) = witness.take() {
                 let mut memo = HashMap::new();
-                let (taken, rest): (Vec<Arm>, Vec<Arm>) =
-                    left.into_iter().partition(|a| self.tm.eval(a.guard, &env, &mut memo) == 1);
+                let (taken, rest): (Vec<Arm>, Vec<Arm>) = left
+                    .into_iter()
+                    .partition(|a| self.tm.eval(a.guard, &env, &mut memo) == 1);
                 out.extend(taken);
                 left = rest;
             }

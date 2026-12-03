@@ -3623,11 +3623,11 @@ impl<'a> CExec<'a> {
                 // Calling a function through a pointer to an incompatible type is undefined.
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
-            } else if {
+            } else {
                 ctx.fork_kind = 5;
-                ctx.branch(c)?
-            } {
-                return Ok(Some(id));
+                if ctx.branch(c)? {
+                    return Ok(Some(id));
+                }
             }
         }
         Ok(None)

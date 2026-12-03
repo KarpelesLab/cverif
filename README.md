@@ -726,6 +726,13 @@ versions did (every copy of a header's inline functions, functions without
 code, and data in the text section as unproved code) the first row read 16.5%
 of the source and 62.6% of the bytes for the same proofs.
 
+Merging conditionals (see "Conditionals that join again") is on in these runs,
+except in the Cortex-M0+ GCC row, which was measured before it. It accounts for
+one or two functions and a few tenths of a percent per build, for 15 to 30%
+more time (`--no-merge`: 548, 448 and 573 proved in 55, 90 and 77 s): what
+stays `BOUNDED` in MicroPython is conditionals with a call on one side, loops
+and one very large `switch`, none of which it reaches.
+
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
 left under GCC for Cortex-M0+ (`closure_call`: a value kept across a `memcpy`
@@ -948,6 +955,47 @@ therefore never relies on reassociation, on a reciprocal, or on any other
 arithmetic before it is reported. Which NaN (sign, payload) an operation
 returns is left open, as in C; whether a value is a NaN is exact. Converting an
 out-of-range value to an integer is undefined behaviour.
+
+### Conditionals that join again
+
+Exploring one path per way through a function makes the number of paths the
+product of its conditionals: eight independent `if (flags & X) n += …;` are
+256 paths of a few instructions each. Where a conditional is small, has no
+calls and its sides meet again, both executors run the two sides once from the
+same state and continue with one state in which every value the sides left
+different is an if-then-else term on the condition:
+
+- in the source, `&&`, `||` and `?:` whose operands have no side effects other
+  than plain reads and writes, and `if`/`else` regions of up to 12 basic blocks
+  without calls, loops, `switch`, variable-length arrays or inline assembly
+  (nested conditionals inside are merged the same way);
+- in the machine code, the instructions under an `IT` block and forward
+  conditional branches (`B<cond>`, `CBZ`/`CBNZ`) over at most 40 instructions
+  that come back together, without calls or changes of the stack pointer.
+
+Registers, flags and the memory either side wrote (at most 24 stores) are
+joined; a store made on one side only keeps the old value on the other. What
+the source must not do on one side (a division by zero, an out-of-range
+shift, an access outside an object) is assumed only where that side is taken:
+the condition recorded is "not taken, or defined". A side that is undefined
+outright leaves the other side and the assumption that it is the one taken. A
+merged value that ends up in an address is decided by an ordinary branch at
+that point, and a later branch on the same condition removes the choice from
+what is still to be proved.
+
+Nothing is assumed about a merged region that would not hold on each path
+through it; the two executors need not merge the same regions. Coverage stays
+per side taken: the statements and instructions of a side count only if the
+merged path was proved *and* some defined execution of that path takes the
+side (a side nothing can take is reported as not covered, as before).
+
+Merging trades paths for larger terms, and one large question can be harder
+for the prover than many small ones. So merging is tried first with a quarter
+of the function's budget; anything short of a proof is then decided by the
+exploration path by path with the whole budget, and a difference is only ever
+reported from that one. `--no-merge` turns merging off. What it does not
+reach: regions with calls (the usual shape in MicroPython: a test, then a call
+on one side), loops whose bodies fork, and `switch`.
 
 ### Variable-length arrays and `alloca`
 

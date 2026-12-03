@@ -878,7 +878,11 @@ fn merged_choices_exhaustive() {
         let mut tm = Terms::new();
         let mut sy = Syms::new();
         for _ in 0..120 {
-            let c = if r.below(3) == 0 { Sym(1, 0) } else { gen_cmp(&mut r, 1, &cfg) };
+            let c = if r.below(3) == 0 {
+                Sym(1, 0)
+            } else {
+                gen_cmp(&mut r, 1, &cfg)
+            };
             let tw = r.pick(&[w, w, 1]);
             let g = |r: &mut Rng, w: u8| {
                 let d = r.below(3) as u32;
@@ -893,7 +897,11 @@ fn merged_choices_exhaustive() {
                 3 => pick(g(&mut r, 1), k(&mut r, 1)),
                 4 => bin(B::Eq, pick(k(&mut r, w), g(&mut r, w)), k(&mut r, w)),
                 5 => bin(B::Eq, pick(g(&mut r, w), k(&mut r, w)), k(&mut r, w)),
-                6 => bin(B::Add, pick(g(&mut r, tw), g(&mut r, tw)), pick(g(&mut r, tw), g(&mut r, tw))),
+                6 => bin(
+                    B::Add,
+                    pick(g(&mut r, tw), g(&mut r, tw)),
+                    pick(g(&mut r, tw), g(&mut r, tw)),
+                ),
                 7 => {
                     let both = bin(B::And, c.clone(), gen_cmp(&mut r, 1, &cfg));
                     Ite(bx(both), bx(pick(g(&mut r, tw), g(&mut r, tw))), bx(g(&mut r, tw)))
@@ -903,7 +911,11 @@ fn merged_choices_exhaustive() {
                     bx(g(&mut r, tw)),
                     bx(pick(g(&mut r, tw), g(&mut r, tw))),
                 ),
-                _ => bin(B::Ult, pick(g(&mut r, w), g(&mut r, w)), pick(k(&mut r, w), g(&mut r, w))),
+                _ => bin(
+                    B::Ult,
+                    pick(g(&mut r, w), g(&mut r, w)),
+                    pick(k(&mut r, w), g(&mut r, w)),
+                ),
             };
             let what = format!("merged choice w={w} round {round}");
             assert_sound(&e, &mut tm, &mut sy, &all, &what);

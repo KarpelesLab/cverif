@@ -1977,7 +1977,11 @@ impl Terms {
             Node::Const(_) | Node::Sym(_) | Node::Fp(..) => t,
             Node::Sum(ts, k) => {
                 let new: Vec<(T, u64)> = ts.iter().map(|&(x, c)| (go(self, x), c)).collect();
-                if new.iter().zip(ts.iter()).all(|(a, b)| a.0 == b.0) { t } else { self.mk_sum(w, new, k) }
+                if new.iter().zip(ts.iter()).all(|(a, b)| a.0 == b.0) {
+                    t
+                } else {
+                    self.mk_sum(w, new, k)
+                }
             }
             Node::Ite(c, a, b) => {
                 let c2 = go(self, c);
@@ -1986,7 +1990,11 @@ impl Terms {
                     Some(_) => go(self, b),
                     None => {
                         let (a2, b2) = (go(self, a), go(self, b));
-                        if (c2, a2, b2) == (c, a, b) { t } else { self.ite(c2, a2, b2) }
+                        if (c2, a2, b2) == (c, a, b) {
+                            t
+                        } else {
+                            self.ite(c2, a2, b2)
+                        }
                     }
                 }
             }
