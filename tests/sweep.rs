@@ -250,6 +250,7 @@ fn correct_builds_are_never_a_difference() {
     let mut bad = Vec::new();
     let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut counts = (0, 0);
+    let mut built = false;
     let configs = if full { CONFIGS } else { &CONFIGS[..3] };
     for cfg in configs {
         let levels: &[&str] = match (full, cfg.cc == GCC) {
@@ -262,6 +263,7 @@ fn correct_builds_are_never_a_difference() {
                 eprintln!("skipping {} {opt}", cfg.name);
                 continue;
             };
+            built = true;
             let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
             let opts = Options {
                 work_limit: 30_000,
@@ -303,5 +305,6 @@ fn correct_builds_are_never_a_difference() {
         bad.len(),
         bad.join("\n")
     );
-    assert!(counts.0 > 0);
+    // Without a cross compiler nothing is built and there is nothing to check.
+    assert!(!built || counts.0 > 0);
 }
