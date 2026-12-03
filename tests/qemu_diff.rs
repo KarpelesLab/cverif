@@ -925,6 +925,7 @@ fn run_exec(
     let mut env = Env {
         syms: HashMap::new(),
         mem: HashMap::new(),
+        seed: 0,
     };
     for (&a, &b) in reads {
         env.mem.insert((0, a as u64), b);
