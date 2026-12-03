@@ -151,7 +151,8 @@ pub struct Finding {
     pub addr: u32,
     pub name: String,
     /// `missing`, `wrong-size`, `wrong-address`, `mid-instruction`, `data-covers-code`,
-    /// `overlap`, `not-code`, `proof-fails`, `swapped`.
+    /// `overlap`, `not-code`, `proof-fails`, `swapped`, `data-or-code` (bytes referenced as
+    /// data that decode as code).
     pub kind: &'static str,
     pub text: String,
 }
@@ -1799,6 +1800,17 @@ fn classify_gap(img: &Image, start: u32, data: &[u8], referenced: Option<u32>, k
                 && d.chunks(2)
                     .all(|c| matches!(u16::from_le_bytes([c[0], c[1]]), 0xbf00 | 0x46c0 | 0)))
     };
+    // A reference says where an object starts, not where it ends: a function nothing reaches
+    // may follow the object in the same gap.  A prologue that saves the return address, from
+    // which the bytes to the end of the gap decode as a function that returns, ends the object.
+    if referenced.is_some()
+        && let Some(cut) = code_tail(img, start, end, known)
+    {
+        let at = (cut - start) as usize;
+        out.extend(classify_gap(img, start, &data[..at], referenced, known));
+        out.extend(classify_gap(img, cut, &data[at..], None, known));
+        return out;
+    }
     let refd = referenced.map(|at| format!("its address is loaded at {at:#x}"));
     if fill(data) && referenced.is_none() {
         out.push(mk(start, end, Kind::Padding, false, "fill bytes".into(), None));
@@ -1879,10 +1891,63 @@ fn classify_gap(img: &Image, start: u32, data: &[u8], referenced: Option<u32>, k
     out
 }
 
+/// Where, inside a gap whose first byte is referenced as data, code begins: the first
+/// `push {.., lr}` at an even address after the start from which a function decodes cleanly,
+/// returns and stays inside the gap.
+fn code_tail(img: &Image, start: u32, end: u32, known: &BTreeSet<u32>) -> Option<u32> {
+    let mut scan = Scan::new(img);
+    for &k in known {
+        scan.entries.insert(k, (String::new(), true));
+    }
+    let mut pc = (start + 1).next_multiple_of(2);
+    while pc + 4 <= end {
+        if img.read_const(pc, 2).is_some_and(|w| w[1] == 0xb5) {
+            scan.entries.insert(pc, (String::new(), false));
+            let b = scan.explore(pc, true);
+            scan.entries.remove(&pc);
+            let inside = |a: u32| a >= pc && a < end;
+            if b.bad.is_none()
+                && b.returns
+                && b.unresolved.is_empty()
+                && b.insns.len() >= 3
+                && b.insns.iter().all(|(a, n)| inside(*a) && a + *n as u32 <= end)
+                && b.pools.iter().all(|p| inside(p.0) && p.0 + p.1 <= end)
+                && b.tails.iter().all(|(_, t)| known.contains(t) || inside(*t))
+                && (b.calls.iter()).all(|(_, t)| known.contains(t) || inside(*t) || scan.plausible(*t, known))
+            {
+                return Some(pc);
+            }
+        }
+        pc += 2;
+    }
+    None
+}
+
 /// Compare the symbol table that was given with what discovery found.
 fn audit(img: &Image, opts: &Options, d: &mut Discovery, byte: &BTreeMap<u32, (Kind, u32)>) {
     let any_given = img.symbols.iter().any(|s| s.kind != SymKind::Other);
     let func_at = |d: &Discovery, a: u32| d.funcs.iter().position(|f| f.addr == a);
+    // Bytes whose address is loaded as data and that decode as a function all the same: the
+    // two readings contradict each other, and which one holds is not ours to decide.
+    for r in &d.ranges {
+        if matches!(r.kind, Kind::DataRef | Kind::PointerTable | Kind::String)
+            && r.certain
+            && r.score.is_some_and(|s| s >= 0.7)
+        {
+            d.findings.push(Finding {
+                addr: r.start,
+                name: String::new(),
+                kind: "data-or-code",
+                text: format!(
+                    "{:#x}-{:#x} is classified {} and decodes as code as well: {}; not counted as data",
+                    r.start,
+                    r.end,
+                    r.kind.label(),
+                    r.evidence
+                ),
+            });
+        }
+    }
     for s in img.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         let Some(i) = func_at(d, s.addr) else { continue };
         let f = &d.funcs[i];

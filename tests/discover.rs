@@ -343,7 +343,16 @@ fn score(b: &Build, o: &Outcome) -> Score {
             .count(),
         bounded: o.d.matches.iter().filter(|m| m.how == "bounded").count(),
     };
-    let kind_at = |a: u32| o.d.ranges.iter().find(|r| r.start <= a && a < r.end).map(|r| r.kind);
+    // A range the tool itself reports as contradictory (referenced as data, decodes as code) is
+    // a finding, not a claim that the bytes are data.
+    let kind_at = |a: u32| {
+        (o.d.ranges.iter())
+            .find(|r| r.start <= a && a < r.end)
+            .map(|r| match r.kind {
+                Kind::DataRef | Kind::PointerTable if r.score.is_some_and(|s| s >= 0.7) => Kind::Unknown,
+                k => k,
+            })
+    };
     for i in 0..b.bin.len() as u32 {
         let a = FLASH + i;
         let truth = b.code.get(&a).copied().unwrap_or(false);
@@ -362,6 +371,9 @@ fn score(b: &Build, o: &Outcome) -> Score {
                 Some(Kind::Pool | Kind::DataRef | Kind::PointerTable | Kind::Vectors)
             )
         {
+            if s.code_as_data < 8 {
+                eprintln!("code as data: {a:#x} called {kind:?}");
+            }
             s.code_as_data += 1;
         }
     }
@@ -390,6 +402,16 @@ const HEADER: &str = "image                      fns fnd  start(certain)  start(
 fn sound(name: &str, b: &Build, o: &Outcome, s: &Score) {
     // Nothing that is an instruction may be called data on the strength of "evidence".
     assert_eq!(s.code_as_data, 0, "{name}: instructions classified as data");
+    // ... and where the evidence contradicts itself, the report says so, with the address.
+    for r in &o.d.ranges {
+        if matches!(r.kind, Kind::DataRef | Kind::PointerTable) && r.certain && r.score.is_some_and(|s| s >= 0.7) {
+            assert!(
+                (o.d.findings.iter()).any(|f| f.kind == "data-or-code" && f.addr == r.start),
+                "{name}: {:#x} is data and code at once, and no finding says so",
+                r.start
+            );
+        }
+    }
     // Code that is called certain is code.
     assert!(
         ratio(s.both, s.said_code) >= 0.995,
@@ -505,7 +527,7 @@ fn stripped_single_objects_are_rediscovered() {
 fn stripped_midsize_image_names() {
     const MID: &[&str] = &["rw_crc", "rw_proto", "rw_fmt", "rw_ringbuf", "control"];
     let sources: Vec<PathBuf> = MID.iter().map(|u| corpus().join(format!("{u}.c"))).collect();
-    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M0, "-Os")] {
+    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M0, "-Os"), (CLANG_M0, "-Os")] {
         let Some(b) = build(tc, level, "mid", &sources, None) else {
             continue;
         };
