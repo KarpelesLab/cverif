@@ -325,6 +325,15 @@ fn below_the_stack_pointer_across_an_exception() {
     case("below", &["g1", "g2", "g3", "g4"], &["g6"]);
 }
 
+/// Open, by design: a plain store before a loop that never ends is not compared, so a
+/// binary that leaves another value in the variable is accepted.  An interrupt handler or
+/// a debugger reading it after the hang sees the difference.
+#[test]
+#[ignore = "plain stores before an endless loop are not compared (documented)"]
+fn plain_store_before_an_endless_loop() {
+    case("hang", &["h1"], &[]);
+}
+
 // ----- the proof cache --------------------------------------------------------------------------
 
 /// A result is not reused when the source gains a `may_alias` type (no access is then told
