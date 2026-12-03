@@ -711,10 +711,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
 |---|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 79.7% | 76.5% | 55 s at 4 jobs |
-| GCC `-O2` | 598 | 448 | 143 | 7 | 0 | 75.4% | 74.8% | 90 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 556 | 77 | 7 | 0 | 79.7% | 76.5% | 55 s at 4 jobs |
+| GCC `-O2` | 598 | 455 | 136 | 7 | 0 | 75.4% | 74.8% | 90 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 573 | 136 | 12 | 0 | 72.8% | 74.4% | 77 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 580 | 129 | 12 | 0 | 72.8% | 74.4% | 77 s at 4 jobs |
 
 The two coverage columns count what
 [the coverage section](#what-the-two-coverage-figures-count) says. In the
