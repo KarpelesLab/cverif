@@ -7,7 +7,7 @@
 use cverif::discover::{self, Analysis, Discovery, Kind, Provenance};
 use cverif::image::Image;
 use cverif::inputs;
-use cverif::verify::{ByteState, Options, Preset, Report, Status, verify, verify_with};
+use cverif::verify::{ByteState, Options, Preset, Report, Status, verify};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -247,8 +247,9 @@ fn analyse(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: bool
                 files.extend(cverif::c::collect_sources(s).expect("sources"));
             }
             let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
-            let (found, preset) = discover::discover_with_source(&image, &prog, &dopts, &vopts());
-            let report = verify_with(&prog, &found.image, &vopts(), &preset);
+            let (mut found, mut preset) = discover::discover_with_source(&image, &prog, &dopts, &vopts());
+            // As the command line does: verify, take back the names verification refutes.
+            let (report, _) = discover::settle(&prog, &mut found, &mut preset, &vopts());
             Outcome {
                 d: found.discovery,
                 image: found.image,
@@ -280,8 +281,11 @@ fn proved_set(r: &Report) -> BTreeSet<String> {
     r.funcs
         .iter()
         // The start-up code (two loops over linker symbols, then an endless loop) is proved
-        // with the linker's table and only bounded ("path limit") after a discovery: known
-        // gap, left out of the comparison of the two.
+        // with the linker's table and only bounded after a discovery.  The cause: its loops
+        // run between `_sdata`, `_edata`, `_sbss`, `_ebss` and `_sidata`, which the source
+        // only declares; they have no contents to find them by, so discovery does not place
+        // them ("uses 5 objects that have not been located"), and the loop bounds stay
+        // unknown addresses.  Left out of the comparison of the two.
         .filter(|f| f.name != "Reset_Handler")
         .filter(|f| f.status == Status::Proved)
         .map(|f| f.name.clone())
@@ -333,7 +337,10 @@ fn score(b: &Build, o: &Outcome) -> Score {
         true_code: 0,
         both: 0,
         code_as_data: 0,
-        proved: o.d.matches.iter().filter(|m| m.how == "proved").count(),
+        // (A proof that fits several functions that behave alike is a proof all the same.)
+        proved: (o.d.matches.iter())
+            .filter(|m| matches!(m.how, "proved" | "ambiguous"))
+            .count(),
         bounded: o.d.matches.iter().filter(|m| m.how == "bounded").count(),
     };
     let kind_at = |a: u32| o.d.ranges.iter().find(|r| r.start <= a && a < r.end).map(|r| r.kind);
@@ -491,6 +498,64 @@ fn stripped_single_objects_are_rediscovered() {
 }
 
 /// The lines of `nm` that name a function, in address order.
+/// (i') A mid-size image without symbols, linked from five units of the corpus: no name that
+/// is given as proved is wrong, verification with the recovered table has no mismatch, and
+/// most functions get their name back.
+#[test]
+fn stripped_midsize_image_names() {
+    const MID: &[&str] = &["rw_crc", "rw_proto", "rw_fmt", "rw_ringbuf", "control"];
+    let sources: Vec<PathBuf> = MID.iter().map(|u| corpus().join(format!("{u}.c"))).collect();
+    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M0, "-Os")] {
+        let Some(b) = build(tc, level, "mid", &sources, None) else {
+            continue;
+        };
+        let o = analyse(&b.bin, &[], &sources, true);
+        // (Verification silences panics while it runs; an assertion below is to be seen.)
+        drop(std::panic::take_hook());
+        let s = score(&b, &o);
+        let name = format!("mid-size {}{level}", tc.name);
+        eprintln!("{}", row(&name, &s));
+        sound(&name, &b, &o, &s);
+        // The names of the ELF file, by address (several for identical functions folded).
+        let mut truth: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+        for l in function_lines(&b.nm) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if let (Some(a), Some(n)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) {
+                truth.entry(a & !1).or_default().push(n);
+            }
+        }
+        let is = |addr: u32, src: &str| {
+            truth
+                .get(&(addr & !1))
+                .is_some_and(|ns| ns.iter().any(|n| *n == src || n.split('.').next() == Some(src)))
+        };
+        let proved: Vec<_> = o.d.matches.iter().filter(|m| m.how == "proved").collect();
+        let wrong: Vec<_> = (proved.iter())
+            .filter(|m| !is(m.addr, &m.source))
+            .map(|m| (&m.source, m.addr, truth.get(&(m.addr & !1))))
+            .collect();
+        assert!(wrong.is_empty(), "{name}: wrong names given as proved: {wrong:?}");
+        let right = (o.d.matches.iter())
+            .filter(|m| m.how != "weak" && is(m.addr, &m.source))
+            .count();
+        let named_wrong = (o.d.matches.iter())
+            .filter(|m| m.how != "weak" && m.how != "recognised" && !is(m.addr, &m.source))
+            .count();
+        eprintln!(
+            "{name}: {} functions, {} named right ({} proved), {named_wrong} named wrong (none of them proved)",
+            truth.len(),
+            right,
+            proved.len()
+        );
+        assert!(
+            right * 2 >= truth.len(),
+            "{name}: {right} of {} functions named",
+            truth.len()
+        );
+        assert!(proved.len() * 4 >= truth.len(), "{name}: {} proved", proved.len());
+    }
+}
+
 fn function_lines(nm: &str) -> Vec<&str> {
     let mut v: Vec<&str> = nm
         .lines()

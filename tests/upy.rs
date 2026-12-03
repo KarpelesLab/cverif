@@ -911,3 +911,89 @@ fn cc_fortify_level() -> Option<String> {
         .find_map(|l| l.strip_prefix("#define _FORTIFY_SOURCE "))
         .map(|v| v.trim().to_string())
 }
+
+/// The same firmware without its symbol table (`build/firmware.bin`): the functions are found
+/// and named from the sources, verification takes back the names it refutes, and what is
+/// left has no mismatch and no wrong name among those given as proved.
+#[test]
+#[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
+fn micropython_stripped() {
+    let Some(root) = std::env::var_os("CVERIF_MICROPYTHON").map(PathBuf::from) else {
+        eprintln!("skipping: CVERIF_MICROPYTHON is not set");
+        return;
+    };
+    let port = root.join("ports/minimal");
+    let truth = Image::from_elf(&std::fs::read(port.join("build/firmware.elf")).expect("firmware.elf")).expect("ELF");
+    let bin = std::fs::read(port.join("build/firmware.bin")).expect("build/firmware.bin");
+    let files = micropython_sources(&port);
+    let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
+    if let Ok(o) = Command::new(GCC).args(["-E", "-Wp,-v", "-xc", "/dev/null"]).output() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        include_dirs.extend(
+            err.lines()
+                .skip_while(|l| !l.starts_with("#include <...>"))
+                .skip(1)
+                .take_while(|l| l.starts_with(' '))
+                .map(|l| PathBuf::from(l.trim())),
+        );
+    }
+    let mut defines = vec![
+        ("NDEBUG".to_string(), "1".to_string()),
+        ("MICROPY_ROM_TEXT_COMPRESSION".to_string(), "1".to_string()),
+    ];
+    if let Some(level) = cc_fortify_level() {
+        defines.push(("_FORTIFY_SOURCE".into(), level));
+    }
+    let base = truth.segments.iter().map(|s| s.addr).min().unwrap();
+    let (d, r) = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let mut dopts = cverif::discover::Options::default();
+            let image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
+            let copts = cverif::c::Options {
+                include_dirs,
+                defines,
+                ..cverif::c::Options::for_image(&image)
+            };
+            let (prog, _) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
+            let opts = Options {
+                jobs: 4,
+                work_limit: 30_000,
+                ..Default::default()
+            };
+            let (mut found, mut preset) = cverif::discover::discover_with_source(&image, &prog, &dopts, &opts);
+            let (r, _) = cverif::discover::settle(&prog, &mut found, &mut preset, &opts);
+            (found.discovery, r)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    drop(std::panic::take_hook());
+    let is = |addr: u32, name: &str| {
+        (truth.symbols.iter())
+            .any(|s| s.addr & !1 == addr & !1 && (s.name == name || s.name.split('.').next() == Some(name)))
+    };
+    let named: Vec<_> = (d.matches.iter())
+        .filter(|m| !matches!(m.how, "weak" | "recognised"))
+        .collect();
+    let right = named.iter().filter(|m| is(m.addr, &m.source)).count();
+    let wrong_proved: Vec<_> = (d.matches.iter())
+        .filter(|m| m.how == "proved" && !is(m.addr, &m.source))
+        .map(|m| (&m.source, m.addr))
+        .collect();
+    let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
+    let proved = count(|s| matches!(s, Status::Proved));
+    let mismatched = count(|s| matches!(s, Status::Mismatch(_)));
+    eprintln!(
+        "micropython stripped: {} names, {right} right; verification with them: {proved} proved, {mismatched} mismatched",
+        named.len()
+    );
+    assert!(wrong_proved.is_empty(), "wrong names given as proved: {wrong_proved:?}");
+    assert_eq!(mismatched, 0, "mismatches under names that discovery chose");
+    assert!(
+        right >= 380 && right * 100 >= named.len() * 97,
+        "{right} of {} names right",
+        named.len()
+    );
+    assert!(proved >= 290, "{proved} proved with the recovered table");
+}

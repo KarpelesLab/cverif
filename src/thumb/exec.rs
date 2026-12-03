@@ -153,6 +153,9 @@ pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
 pub struct Remap {
     /// Translation applied to the address of every data access.
     pub addr: AddrMap,
+    /// Translation applied to the operands of a comparison: a constant that is a pointer of
+    /// this machine's image, as the pointer to the same thing in the common address space.
+    pub value: AddrMap,
     /// The image data is read from, in the translated address space.
     pub data: std::sync::Arc<Image>,
 }
@@ -614,6 +617,28 @@ impl Machine {
         }
     }
 
+    /// The operands of a comparison, as a machine under comparison with another sees them.
+    fn compared(&self, ctx: &mut Ctx, x: T, y: T) -> (T, T) {
+        match &self.remap {
+            Some(r) => ((r.value)(ctx, x), (r.value)(ctx, y)),
+            None => (x, y),
+        }
+    }
+
+    /// The operands of a subtraction or exclusive or of a value that is not a constant with
+    /// one that is: a comparison written without the flags (`p - &object` is zero when the
+    /// two are equal), so the constant is seen as `compared` sees it.  A constant minus a
+    /// constant is arithmetic on an address of this image and stays what it is.
+    fn told_apart(&self, ctx: &mut Ctx, x: T, y: T) -> (T, T) {
+        if self.remap.is_none() || ctx.tm.width(x) != 32 {
+            return (x, y);
+        }
+        match (ctx.tm.as_const(x).is_some(), ctx.tm.as_const(y).is_some()) {
+            (false, true) | (true, false) => self.compared(ctx, x, y),
+            _ => (x, y),
+        }
+    }
+
     fn nzcv(&self, ctx: &mut Ctx) -> (T, T, T, T) {
         match self.flags {
             Flags::Nzcv(n, z, c, v) => (n, z, c, v),
@@ -846,6 +871,12 @@ impl Machine {
                     None => Flow::Next,
                 };
             }
+            // (A pointer told from a constant one by exclusive or.)
+            let (x, y) = if op == DpOp::Eor {
+                self.told_apart(ctx, x, y)
+            } else {
+                (x, y)
+            };
             let tm = &mut ctx.tm;
             let res = match op {
                 DpOp::And => tm.and(x, y),
@@ -870,14 +901,18 @@ impl Machine {
             match op {
                 DpOp::Sub => {
                     if s {
-                        self.flags = Flags::Cmp(x, y);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cx, cy);
                     }
+                    let (x, y) = self.told_apart(ctx, x, y);
                     ctx.tm.sub(x, y)
                 }
                 DpOp::Rsb => {
                     if s {
-                        self.flags = Flags::Cmp(y, x);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cy, cx);
                     }
+                    let (x, y) = self.told_apart(ctx, x, y);
                     ctx.tm.sub(y, x)
                 }
                 DpOp::Add => {

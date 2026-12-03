@@ -37,6 +37,15 @@ ARGS:
 OPTIONS:
     -I <DIR>               Add an include directory
     -D <NAME>[=<VALUE>]    Define a preprocessor macro
+    --old-source <PATH>, --new-source <PATH>
+                           With --compare: a source of one image only (may be repeated)
+    --old-root <DIR>, --new-root <DIR>
+                           With --compare: the source tree of each image; relative <SOURCE>
+                           and -I paths are taken from it.  With a source per image, a function
+                           whose definition is the same in both and that is proved against it
+                           in both is equivalent through the source; one that changed (or calls
+                           one that did) is reported as changed in the source, with what each
+                           image is against its own source, and compared as machine code
     --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
                            link map; may be repeated (a map also names the object files)
     --base <HEX>           Load address of a raw binary (default 0)
@@ -150,6 +159,10 @@ struct Args {
 
 #[derive(Default)]
 struct Side {
+    /// Sources of this image only, and the directory its relative sources and include
+    /// directories are taken from.
+    sources: Vec<PathBuf>,
+    root: Option<PathBuf>,
     symbols: Vec<PathBuf>,
     loads: Vec<(PathBuf, u32)>,
     base: Option<u32>,
@@ -240,6 +253,12 @@ fn parse_args() -> Result<Option<Args>, String> {
             s if s.starts_with("--old-") || s.starts_with("--new-") => {
                 let side = &mut a.sides[s.starts_with("--new-") as usize];
                 match &s[6..] {
+                    "source" => side.sources.push(
+                        it.next()
+                            .ok_or_else(|| format!("{s} needs a file or directory"))?
+                            .into(),
+                    ),
+                    "root" => side.root = Some(it.next().ok_or_else(|| format!("{s} needs a directory"))?.into()),
                     "symbols" | "map" => side
                         .symbols
                         .push(it.next().ok_or_else(|| format!("{s} needs a file"))?.into()),
@@ -395,22 +414,31 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
         images.push(image);
     }
-    let mut files = Vec::new();
-    for s in &a.sources[1..] {
-        files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
-    }
+    // The sources of each image: those given for both, taken from the image's own tree when
+    // it has one, and its own.
     let mut progs = Vec::new();
-    if !files.is_empty() {
-        for image in &images {
+    let any = a.sources.len() > 1 || a.sides.iter().any(|s| !s.sources.is_empty());
+    if any {
+        for (image, side) in images.iter().zip(&a.sides) {
+            let at = |p: &PathBuf| match &side.root {
+                Some(r) if p.is_relative() => r.join(p),
+                _ => p.clone(),
+            };
+            let mut files = Vec::new();
+            for s in a.sources[1..].iter().map(at).chain(side.sources.iter().cloned()) {
+                files.extend(cverif::c::collect_sources(&s).map_err(|e| format!("{}: {e}", s.display()))?);
+            }
+            if files.is_empty() {
+                return Err("no C source files found".into());
+            }
             let mut copts = a.copts.clone();
+            copts.include_dirs = copts.include_dirs.iter().map(at).collect();
             if copts.short_enums.is_none() {
                 copts.short_enums = image.short_enums;
             }
             copts.target = cverif::c::target::Target::for_image(image);
             progs.push(cverif::c::parse_files(&files, &copts)?);
         }
-    } else if a.sources.len() > 1 {
-        return Err("no C source files found".into());
     }
     let opts = cverif::bindiff::Options {
         verify: a.opts.clone(),
@@ -464,7 +492,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         let found = cverif::discover::discover(&image, &a.dopts);
         print!("{}", found.discovery.render(a.verbose));
         if let Some(p) = &a.emit_symbols {
-            std::fs::write(p, found.discovery.symbols_text(&found.image))
+            cverif::discover::write_atomic(p, found.discovery.symbols_text(&found.image).as_bytes())
                 .map_err(|e| format!("{}: {e}", p.display()))?;
         }
         if let Some(p) = &a.json {
@@ -520,25 +548,46 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();
-    if a.discover {
-        let (found, p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
-        print!("{}", found.discovery.render(a.verbose));
-        println!();
-        if let Some(p) = &a.emit_symbols {
-            std::fs::write(p, found.discovery.symbols_text(&found.image))
-                .map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-        image = found.image;
-        discovery = Some(found.discovery);
-        preset = p;
-    }
-    let image = image;
     // (An explanation is not kept in the cache: with --explain everything is established afresh.)
     if a.explain.is_some() {
         a.opts.cache = None;
     }
+    let mut settled: Option<cverif::verify::Report> = None;
+    if a.discover {
+        let (mut found, mut p) = cverif::discover::discover_with_source(&image, &prog, &a.dopts, &a.opts);
+        let emit = |found: &cverif::discover::Analysis| -> Result<(), String> {
+            match &a.emit_symbols {
+                Some(path) => {
+                    cverif::discover::write_atomic(path, found.discovery.symbols_text(&found.image).as_bytes())
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                }
+                None => Ok(()),
+            }
+        };
+        // The table as matching leaves it is on disk before verification starts: what an
+        // interrupted run leaves behind is whole.
+        emit(&found)?;
+        cverif::timing::mark("discover");
+        let (report, retracted) = cverif::discover::settle(&prog, &mut found, &mut p, &a.opts);
+        if !retracted.is_empty() {
+            emit(&found)?;
+        }
+        print!("{}", found.discovery.render(a.verbose));
+        for (name, addr, why) in &retracted {
+            println!("  name taken back: {name} at {addr:#x} ({why})");
+        }
+        println!();
+        image = found.image;
+        discovery = Some(found.discovery);
+        preset = p;
+        settled = Some(report);
+    }
+    let image = image;
     cverif::timing::mark("discover");
-    let mut report = cverif::verify::verify_with(&prog, &image, &a.opts, &preset);
+    let mut report = match settled {
+        Some(r) => r,
+        None => cverif::verify::verify_with(&prog, &image, &a.opts, &preset),
+    };
     cverif::timing::mark("coverage accounting");
     report.skipped_sources = skipped
         .iter()
@@ -557,12 +606,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         let n = (report.funcs.iter())
             .filter(|f| matches!(f.status, cverif::verify::Status::Mismatch(_)) && guessed(f))
             .count();
-        let weak = |how: &str| matches!(how, "conditional" | "bounded" | "by-data" | "by-calls" | "recognised");
+        let weak = |how: &str| {
+            matches!(
+                how,
+                "conditional" | "ambiguous" | "bounded" | "by-data" | "by-calls" | "recognised"
+            )
+        };
         let hyp = d.matches.iter().filter(|m| weak(m.how)).count();
         if hyp > 0 {
             println!(
                 "note: the results above hold for the recovered symbol table, in which {hyp} name(s) are not proved \
-                 (conditional, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
+                 (conditional, ambiguous, bounded, by-data, by-calls, recognised: see the discovery above); a result that \
                  calls such a function rests on its name"
             );
         }
@@ -574,15 +628,38 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         }
     }
     // A table that `--discover --emit-symbols` wrote is not a symbol table from the build:
-    // the names in it are discovery's, and say so only in their comments.
-    for p in &a.symbols {
-        let recovered =
-            std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("# symbol table recovered by cverif --discover"));
-        if recovered && discovery.is_none() {
+    // each name in it is as good as the provenance written after it, with or without the
+    // header line of the file.  (A table without that column is the user's own statement.)
+    if discovery.is_none() {
+        let mut prov: Vec<(u32, String, String)> = Vec::new();
+        for p in &a.symbols {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                prov.extend(cverif::discover::provenance(&t));
+            }
+        }
+        if !prov.is_empty() {
+            let of = |f: &cverif::verify::FuncReport| {
+                prov.iter()
+                    .find(|p| p.0 == f.addr & !1 && p.1 == f.name)
+                    .map(|p| p.2.as_str())
+            };
+            let proved = |f: &&cverif::verify::FuncReport| matches!(f.status, cverif::verify::Status::Proved);
+            let found: Vec<_> = (report.funcs.iter())
+                .filter(proved)
+                .filter(|f| of(f).is_some_and(|p| !p.starts_with("given") && !p.starts_with("corrected")))
+                .collect();
+            let soft: Vec<_> = (found.iter())
+                .filter(|f| of(f).is_some_and(|p| !cverif::discover::provenance_is_firm(p)))
+                .collect();
             println!(
-                "note: {} is a symbol table recovered by --discover, not one from the build: names and \
-                 function boundaries in it are only as good as its provenance column says",
-                p.display()
+                "note: the symbol table carries the provenance column of --discover: {} of the {} proved functions \
+                 rest on names that the user did not give, {} of them ({} code bytes) on names that are not proved \
+                 either (conditional, bounded, by-data, by-calls, ambiguous, speculative): those results, and the \
+                 coverage counted for them, hold if the names are right",
+                found.len(),
+                report.funcs.iter().filter(proved).count(),
+                soft.len(),
+                soft.iter().map(|f| f.size as u64).sum::<u64>()
             );
         }
     }

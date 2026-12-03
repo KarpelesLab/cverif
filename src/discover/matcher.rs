@@ -256,6 +256,8 @@ pub(crate) struct SrcSig {
     pub(crate) callees: BTreeSet<u32>,
     /// It calls through a pointer.
     pub(crate) indirect: bool,
+    /// It assigns to something (a local included), or has inline assembly.
+    pub(crate) stores: bool,
 }
 
 /// What the body of function `fid` itself refers to.
@@ -268,6 +270,12 @@ pub(crate) fn refs(prog: &Program, fid: u32) -> SrcSig {
 }
 
 fn walk_expr(e: &Expr, sig: &mut SrcSig) {
+    if matches!(
+        e.kind,
+        EK::Assign(..) | EK::AssignOp(..) | EK::Asm(_) | EK::VaStart(_) | EK::Compound { .. }
+    ) {
+        sig.stores = true;
+    }
     match &e.kind {
         EK::Const(c) => {
             if *c >= 0x100 {
@@ -845,11 +853,16 @@ pub fn run(
             tried_with.insert(f, key(&env, f));
             *attempts.entry(f).or_default() += 1;
         }
-        if std::env::var_os("CVERIF_TIMING").is_some() {
+        if vopts.deadline.is_some_and(|d| Instant::now() > d) {
+            eprintln!("discover: time is up after {round} round(s): the names found so far are kept");
+            break;
+        }
+        if big || std::env::var_os("CVERIF_TIMING").is_some() {
             eprintln!(
-                "discover: round {round}: {} of {} unmatched functions tried",
+                "discover: round {round}: {} of {} unmatched functions tried, {} matched so far",
                 batch.len(),
-                pending.len()
+                pending.len(),
+                done.values().filter(|t| t.hit.is_some()).count()
             );
         }
         let waiting: Vec<u32> = pending.iter().copied().filter(|f| !batch.contains(f)).collect();
@@ -1183,7 +1196,106 @@ pub fn run(
             out.objects.push((g.name.to_string(), at, obj_size(i)));
         }
     }
+    settle_names(prog, &mut out);
     out
+}
+
+/// A source function that returns nothing, calls nothing and assigns to nothing: any code
+/// without effects is "equivalent" to it.
+fn vacuous(prog: &Program, fid: u32) -> bool {
+    let f = &prog.funcs[fid as usize];
+    let sig = refs(prog, fid);
+    f.ty.ret == crate::c::ast::VOID && !f.ty.variadic && sig.callees.is_empty() && !sig.indirect && !sig.stores
+}
+
+/// Names that the proofs do not single out are not given as proved: a match of a function
+/// without observable behaviour is `weak` (it places nothing), and of several source
+/// functions matched to one address the unproved ones give way to the proved one.
+fn settle_names(prog: &Program, out: &mut Outcome) {
+    let fid_of = |name: &str| prog.funcs.iter().position(|f| &*f.name == name && f.body.is_some());
+    let strength = |how: &str| match how {
+        "given" => 5,
+        "proved" => 4,
+        "conditional" => 3,
+        "bounded" | "ambiguous" => 2,
+        "by-data" | "by-calls" => 1,
+        _ => 0,
+    };
+    let mut unplace: Vec<(String, u32)> = Vec::new();
+    for m in out.matches.iter_mut() {
+        if matches!(m.how, "proved" | "conditional" | "bounded")
+            && fid_of(&m.source).is_some_and(|f| vacuous(prog, f as u32))
+        {
+            m.how = "weak";
+            m.detail = format!(
+                "the source function has no observable behaviour, and so has any code without effects: not a name for this address; {}",
+                m.detail
+            );
+            unplace.push((m.source.clone(), m.addr));
+        }
+    }
+    // A proof that succeeds at several addresses names none of them: the source has
+    // functions that behave alike (or the linker folded them), and which is which is not
+    // something a proof of equivalence can say.
+    for m in out.matches.iter_mut() {
+        if matches!(m.how, "proved" | "conditional") && !m.also.is_empty() {
+            m.how = "ambiguous";
+        }
+    }
+    let mut best: HashMap<u32, i32> = HashMap::new();
+    for m in out.matches.iter().filter(|m| m.how != "weak" && m.how != "recognised") {
+        let e = best.entry(m.addr).or_insert(0);
+        *e = (*e).max(strength(m.how));
+    }
+    let mut kept = Vec::new();
+    for m in std::mem::take(&mut out.matches) {
+        let top = best.get(&m.addr).copied().unwrap_or(0);
+        if m.how != "weak" && m.how != "recognised" && strength(m.how) < top && top >= 3 {
+            out.not_found.push((
+                m.source.clone(),
+                format!(
+                    "the {} match at {:#x} gives way to a proved match of another function there",
+                    m.how, m.addr
+                ),
+            ));
+            unplace.push((m.source.clone(), m.addr));
+        } else {
+            kept.push(m);
+        }
+    }
+    out.matches = kept;
+    // Several functions proved at one address behave alike (identical functions folded by
+    // the linker, or one of them inlined everywhere and the other kept): the code is one of
+    // them, and the proofs do not say which.
+    let mut at: HashMap<u32, Vec<String>> = HashMap::new();
+    for m in out
+        .matches
+        .iter()
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "ambiguous"))
+    {
+        at.entry(m.addr).or_default().push(m.source.clone());
+    }
+    for m in out
+        .matches
+        .iter_mut()
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "ambiguous"))
+    {
+        let others: Vec<&str> = (at[&m.addr].iter())
+            .filter(|n| **n != m.source)
+            .map(|n| n.as_str())
+            .collect();
+        if !others.is_empty() {
+            m.how = "ambiguous";
+            m.detail = format!("{}; also proved here: {}", m.detail, others.join(", "));
+        }
+    }
+    out.preset.funcs.retain(|(fid, addr)| {
+        !unplace
+            .iter()
+            .any(|(n, a)| a == addr && *n == *prog.funcs[*fid as usize].name)
+    });
+    out.new_entries
+        .retain(|(addr, name)| !unplace.iter().any(|(n, a)| a == addr && n == name));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1491,7 +1603,7 @@ pub fn apply(d: &mut Discovery, out: &Outcome) {
     d.findings.extend(out.findings.iter().cloned());
     d.not_found = out.not_found.iter().map(|n| n.0.clone()).collect();
     d.not_found_why = out.not_found.iter().map(|n| n.1.clone()).collect();
-    for m in &out.matches {
+    for m in out.matches.iter().filter(|m| m.how != "weak") {
         let Some(f) = d.funcs.iter_mut().find(|f| f.addr == m.addr) else {
             continue;
         };

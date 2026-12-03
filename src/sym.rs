@@ -3,7 +3,7 @@
 //! and the machine-code executors.
 
 use crate::bv::{Prover, Verdict};
-use crate::term::{Env, T, Terms};
+use crate::term::{Env, Node, T, Terms};
 use std::collections::{HashMap, HashSet};
 
 /// Why a path stopped before producing a comparable result.
@@ -137,6 +137,17 @@ pub struct Ctx {
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
+    /// Deciding on what a call left in a scratch register ends the path (`Stop::Halt`) and
+    /// sets `dead_hit`: for a machine compared with another machine, whose callee does not
+    /// return if the code after the call does that.
+    pub dead_garbage: bool,
+    pub dead_hit: bool,
+    /// Differences set aside by a comparison of two machines, with the reason.
+    pub notes: Vec<String>,
+    /// Conditions under which a byte read is one that a store through another address
+    /// expression wrote, when `track_overlaps` is set.
+    pub track_overlaps: bool,
+    pub overlaps: Vec<T>,
     pub decisions: Vec<bool>,
     pub pos: usize,
     pub steps: u64,
@@ -180,6 +191,11 @@ impl Ctx {
             model_used: false,
             library_used: false,
             model_sat: None,
+            dead_garbage: false,
+            dead_hit: false,
+            notes: Vec::new(),
+            track_overlaps: false,
+            overlaps: Vec::new(),
             decisions: Vec::new(),
             pos: 0,
             steps: 0,
@@ -489,6 +505,10 @@ impl Ctx {
         if self.pc.contains(&n) {
             return Ok(false);
         }
+        if self.dead_garbage && self.mentions_garbage(cond) {
+            self.dead_hit = true;
+            return Err(Stop::Halt);
+        }
         if self.implied(cond) {
             return Ok(true);
         }
@@ -507,6 +527,25 @@ impl Ctx {
         self.pos += 1;
         self.pc.push(if d { cond } else { n });
         Ok(d)
+    }
+
+    /// Does the term depend on what a call left in a register it may clobber?
+    pub fn mentions_garbage(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 2000 {
+                continue;
+            }
+            let n = self.tm.node(x);
+            if let Node::Sym(id) = n
+                && self.tm.sym_name(*id).starts_with("clob")
+            {
+                return true;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        false
     }
 
     /// Record that the C program is only defined when `cond` holds.
@@ -744,6 +783,14 @@ impl Ctx {
         let d = self.tm.sub(addr, e.addr);
         let sz = self.tm.konst(w, e.size as u64);
         let inside = self.tm.ult(d, sz);
+        if self.track_overlaps
+            && self.overlaps.len() < 256
+            && !self.tm.is_true(inside)
+            && !self.tm.is_false(inside)
+            && !self.overlaps.contains(&inside)
+        {
+            self.overlaps.push(inside);
+        }
         let sel = if e.size == 1 {
             e.val
         } else {

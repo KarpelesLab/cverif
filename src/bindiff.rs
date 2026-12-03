@@ -119,7 +119,7 @@ impl Assumptions {
 /// Assumptions of the model itself: they cannot be switched off.
 pub const MODEL_ASSUMPTIONS: [&str; 7] = [
     "a callee does not read an argument register that some caller leaves holding what an earlier call clobbered, nor a stack word some caller never wrote",
-    "a call that is the last instruction of a function does not return",
+    "a call that is the last instruction of a function does not return, nor does a function all of whose paths end in such a call or in an endless loop",
     "results are returned in r0 (r0:r1); r4-r11 and sp are compared as outputs, r2, r3, r12 and the flags are not",
     "pointers received from the caller do not point into the function's own stack frame or its stack arguments",
     "behaviour does not depend on the numeric value of addresses: a value that designates the same symbol and offset in both images is the same pointer",
@@ -238,6 +238,10 @@ pub struct Comparison {
     pub data_removed: Vec<String>,
     pub assume: Assumptions,
     pub with_source: bool,
+    /// With one source per image: the functions whose definition differs between the two,
+    /// and those that call one of them (directly or not).
+    pub source_changed: Vec<String>,
+    pub source_affected: Vec<String>,
 }
 
 impl Comparison {
@@ -351,6 +355,33 @@ impl Comparison {
                 "machine code against machine code, no source"
             }
         );
+        if !self.source_changed.is_empty() {
+            let list = |v: &[String]| {
+                let mut s = v.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+                if v.len() > 12 {
+                    let _ = write!(s, ", ... ({} in all)", v.len());
+                }
+                s
+            };
+            let _ = writeln!(
+                o,
+                "source:          {} function(s) changed between the two sources: {}",
+                self.source_changed.len(),
+                list(&self.source_changed)
+            );
+            if !self.source_affected.is_empty() {
+                let _ = writeln!(
+                    o,
+                    "                 {} more call one of them: {}",
+                    self.source_affected.len(),
+                    list(&self.source_affected)
+                );
+            }
+            let _ = writeln!(
+                o,
+                "                 these are compared as machine code; every other function that matches its source in both images is equivalent through the source"
+            );
+        }
         let _ = writeln!(o, "assumptions:");
         for (name, on, what) in self.assume.list() {
             let _ = writeln!(o, "  {} {name:<10} {what}", if on { "[x]" } else { "[ ]" });
@@ -536,6 +567,8 @@ struct Layout {
 
 /// Most values a pointer read from a constant table may take for it to be followed.
 const MAX_TABLE_VALUES: usize = 32;
+/// Most pairs of corresponding pointers set aside one by one when two values are compared.
+const MAX_POINTER_PAIRS: usize = 400;
 
 /// Every value `t` can take on the current path, if there are few.
 fn enumerate(ctx: &mut Ctx, t: T, max: usize) -> Option<Vec<u32>> {
@@ -875,8 +908,12 @@ fn same_instructions(sp: &Space, ea: u32, eb: u32, size: u32) -> bool {
             // tbb, tbh: the table follows, its entries are offsets.
             return Ok(None);
         }
-        let pc_operand =
-            h & 0xf == 0xf && matches!(h & 0xfe00, 0xe800 | 0xe400 | 0xea00 | 0xec00 | 0xee00 | 0xf800 | 0xfa00);
+        // (In a data-processing instruction on a shifted register, 1111 as the first operand
+        // of ORR or ORN is no operand: those are MOV and MVN.)
+        let mov = h & 0xfe00 == 0xea00 && matches!(h >> 5 & 0xf, 2 | 3);
+        let pc_operand = h & 0xf == 0xf
+            && !mov
+            && matches!(h & 0xfe00, 0xe800 | 0xe400 | 0xea00 | 0xec00 | 0xee00 | 0xf800 | 0xfa00);
         if pc_operand || h & 0xfbff == 0xf20f || h & 0xfbff == 0xf2af || (h & 0xfe00 == 0xea00 && h2 & 0xf == 0xf) {
             return Err(());
         }
@@ -1020,15 +1057,22 @@ struct Space<'a> {
     da: Arc<Image>,
     db: Arc<Image>,
     layout: Arc<Layout>,
+    values: Arc<Values>,
     /// Functions both images define: name -> entry in each.
     paired: BTreeMap<String, [u32; 2]>,
     /// Entry -> name of the paired functions of each image.
     fn_key: [HashMap<u32, String>; 2],
+    /// Paired functions that share their code with another name in one image only.
+    folded: HashMap<String, String>,
     /// Data objects both images define: (name, old, new).
     obj_pairs: Vec<(String, Named, Named)>,
     /// Names each image leaves undefined.
     ext_names: [HashSet<String>; 2],
     mmio: Vec<(u32, u32)>,
+    /// Paired functions that cannot return: in one of the images no path through their code
+    /// reaches a return (it ends in a call that is the last instruction, or in a loop), or
+    /// a call to them is the last instruction of its function.
+    noreturn: HashSet<String>,
     /// Lowest and highest address of the segments of both images.
     span: (u32, u32),
     /// With `Options::explain`: the reported differences (message, detail).
@@ -1055,32 +1099,79 @@ fn funcs_of(img: &Image) -> Vec<Named> {
     v
 }
 
-impl<'a> Space<'a> {
+/// What a pointer value of the new image is in the old one.
+struct Values {
+    layout: Arc<Layout>,
+    /// Entry of each paired function in the new image -> its entry in the old one.
+    fns: HashMap<u32, u32>,
+}
+
+impl Values {
     /// `t`, a value of the new image, with the constants it chooses among replaced by the old
     /// image's address of the same object or function.
     fn revalue(&self, ctx: &mut Ctx, t: T, seen: &mut usize) -> T {
+        let mut memo = HashMap::new();
+        self.revalue_in(ctx, t, seen, &mut memo)
+    }
+
+    /// Only positions that hold (parts of) the value are entered: both arms of a choice, the
+    /// pieces of a concatenation, what is shifted or cut.  Conditions and the addresses of
+    /// loads are in the common address space already.
+    fn revalue_in(&self, ctx: &mut Ctx, t: T, seen: &mut usize, memo: &mut HashMap<T, T>) -> T {
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
         *seen += 1;
-        if *seen > 256 || ctx.tm.width(t) != 32 {
+        if *seen > 4096 {
             return t;
         }
-        match *ctx.tm.node(t) {
-            Node::Const(k) => {
+        let w = ctx.tm.width(t);
+        let r = match *ctx.tm.node(t) {
+            Node::Const(k) if w == 32 => {
                 let k = k as u32;
                 let to = self.layout.value(k).or_else(|| {
-                    let name = self.fn_key[1].get(&(k & !1))?;
-                    Some(self.paired.get(name)?[0] | (k & 1))
+                    let entry = self.fns.get(&(k & !1))?;
+                    Some(entry | (k & 1))
                 });
                 match to {
-                    Some(m) if m != k && self.same_const(m, k) => ctx.tm.konst(32, m as u64),
+                    Some(m) if m != k => ctx.tm.konst(32, m as u64),
                     _ => t,
                 }
             }
             Node::Ite(c, x, y) => {
-                let (x2, y2) = (self.revalue(ctx, x, seen), self.revalue(ctx, y, seen));
+                let (x2, y2) = (self.revalue_in(ctx, x, seen, memo), self.revalue_in(ctx, y, seen, memo));
                 if (x2, y2) == (x, y) { t } else { ctx.tm.ite(c, x2, y2) }
             }
+            Node::Concat(x, y) => {
+                let (x2, y2) = (self.revalue_in(ctx, x, seen, memo), self.revalue_in(ctx, y, seen, memo));
+                if (x2, y2) == (x, y) { t } else { ctx.tm.concat(x2, y2) }
+            }
+            Node::Extract(x, lo) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.extract(x2, lo, w) }
+            }
+            Node::ZExt(x) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.zext(x2, w) }
+            }
+            Node::LShr(x, n) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.lshr(x2, n) }
+            }
+            Node::Shl(x, n) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.shl(x2, n) }
+            }
             _ => t,
-        }
+        };
+        memo.insert(t, r);
+        r
+    }
+}
+
+impl<'a> Space<'a> {
+    fn revalue(&self, ctx: &mut Ctx, t: T, seen: &mut usize) -> T {
+        self.values.revalue(ctx, t, seen)
     }
 
     fn new(a: &'a Image, b: &'a Image, mmio: &[(u32, u32)]) -> Space<'a> {
@@ -1235,17 +1326,96 @@ impl<'a> Space<'a> {
         let mut paired = BTreeMap::new();
         let mut fn_key = [HashMap::new(), HashMap::new()];
         for (name, i, j) in pair_up(&fa, &fb) {
-            fn_key[0].insert(fa[i].addr, name.clone());
-            fn_key[1].insert(fb[j].addr, name.clone());
             paired.insert(name, [fa[i].addr, fb[j].addr]);
         }
+        // Names that are one piece of code in one of the images (aliases, identical
+        // functions folded by the linker, a run-time routine with two ABI names) are one
+        // callee: a call is the event of the first name of its group, in both images.
+        let mut group: HashMap<String, String> = paired.keys().map(|n| (n.clone(), n.clone())).collect();
+        let mut folded: HashMap<String, String> = HashMap::new();
+        loop {
+            let mut changed = false;
+            for side in 0..2 {
+                let mut at: HashMap<u32, String> = HashMap::new();
+                for (n, e) in &paired {
+                    let g = group[n].clone();
+                    match at.get(&e[side]) {
+                        Some(first) if *first != g => {
+                            let (lo, hi) = if *first < g {
+                                (first.clone(), g)
+                            } else {
+                                (g, first.clone())
+                            };
+                            for v in group.values_mut().filter(|v| **v == hi) {
+                                *v = lo.clone();
+                            }
+                            at.insert(e[side], lo);
+                            changed = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            at.insert(e[side], g);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (n, e) in &paired {
+            fn_key[0].insert(e[0], group[n].clone());
+            fn_key[1].insert(e[1], group[n].clone());
+            let others: Vec<&str> = (paired.iter())
+                .filter(|(m, x)| *m != n && (x[0] == e[0]) != (x[1] == e[1]))
+                .map(|(m, x)| (m.as_str(), x))
+                .filter(|(m, _)| group[*m] == group[n])
+                .map(|(m, _)| m)
+                .collect();
+            if !others.is_empty() {
+                folded.insert(
+                    n.clone(),
+                    format!(
+                        "folded: one piece of code with {} in one of the images",
+                        others.join(", ")
+                    ),
+                );
+            }
+        }
+        let stuck = |img: &Image| -> HashSet<u32> {
+            let d = crate::discover::discover(
+                img,
+                &crate::discover::Options {
+                    no_vectors: true,
+                    ..Default::default()
+                },
+            );
+            (d.discovery.funcs.iter())
+                .filter(|f| f.noreturn)
+                .map(|f| f.addr)
+                .chain(never_return(img))
+                .collect()
+        };
+        let (na, nb) = (stuck(a), stuck(b));
+        let noreturn: HashSet<String> = (paired.iter())
+            // (What one compiler knew about a function holds for the function.)
+            .filter(|(_, e)| na.contains(&e[0]) || nb.contains(&e[1]))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let layout = Arc::new(layout);
+        let values = Arc::new(Values {
+            layout: layout.clone(),
+            fns: paired.values().map(|e| (e[1], e[0])).collect(),
+        });
         Space {
             a,
             b,
             da: Arc::new(da),
             db: Arc::new(db),
-            layout: Arc::new(layout),
+            layout,
+            values,
             paired,
+            folded,
             fn_key,
             obj_pairs,
             ext_names: [
@@ -1253,6 +1423,7 @@ impl<'a> Space<'a> {
                 b.externals.values().cloned().collect(),
             ],
             mmio: mmio.to_vec(),
+            noreturn,
             span: a.segments.iter().chain(&b.segments).fold((u32::MAX, 0), |(lo, hi), s| {
                 (lo.min(s.addr), hi.max(s.addr + s.data.len() as u32))
             }),
@@ -1339,6 +1510,9 @@ struct Job<'a> {
     stack: Vec<(u32, T)>,
     /// Follow every call into the code of the image instead of matching calls one to one.
     inline: bool,
+    /// Functions followed on both sides although calls are matched one to one: one image
+    /// calls them where the other has their code in place.
+    follow: &'a HashSet<String>,
     /// Compare the stack at and above the entry stack pointer (assumption `caller-stack`).
     caller_stack: bool,
 }
@@ -1348,6 +1522,13 @@ struct Job<'a> {
 struct Facts {
     /// Functions of the images called as one shared event.
     calls: BTreeSet<String>,
+    /// Callees after a call to which the old code decides on what the call left in a
+    /// scratch register: taken not to return.
+    stuck: BTreeSet<String>,
+    /// A difference that needs a load to overlap a store made through another address.
+    overlap: Option<String>,
+    /// Functions one image called where the other did something else.
+    culprits: BTreeSet<String>,
     saw_internal: RefCell<bool>,
     ret0_diff: Option<String>,
     ret1_diff: bool,
@@ -1506,13 +1687,43 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
             "old gives {x:#x}, new gives {y:#x}, which do not designate the same thing in the two images"
         )));
     }
-    let e = ctx.tm.eq(va, vb);
+    // Equal, or a pair of pointers to the same thing: an input for which the two are such
+    // a pair is no counterexample, and is set aside (a large table of pointers, or one
+    // indexed without a visible bound).
+    let mut e = ctx.tm.eq(va, vb);
+    for round in 0.. {
+        let env = match ctx.check(e) {
+            Ok(()) => return Ok(None),
+            Err(Some(env)) => env,
+            Err(None) => break,
+        };
+        let mut memo = Default::default();
+        let (x, y) = (ctx.tm.eval(va, &env, &mut memo), ctx.tm.eval(vb, &env, &mut memo));
+        if ctx.tm.width(va) != 32 || x == y || !sp.same_const(x as u32, y as u32) {
+            break;
+        }
+        if round >= MAX_POINTER_PAIRS {
+            return Err(Stop::Truncated(format!(
+                "{what}: more than {MAX_POINTER_PAIRS} pairs of corresponding pointers"
+            )));
+        }
+        let (kx, ky) = (ctx.tm.konst(32, x), ctx.tm.konst(32, y));
+        let (ex, ey) = (ctx.tm.eq(va, kx), ctx.tm.eq(vb, ky));
+        let pair = ctx.tm.and(ex, ey);
+        e = ctx.tm.or(e, pair);
+    }
     match ctx.check(e) {
         Ok(()) => Ok(None),
         Err(Some(env)) => {
             let mut memo = Default::default();
             let (x, y) = (ctx.tm.eval(va, &env, &mut memo), ctx.tm.eval(vb, &env, &mut memo));
             let how = format!("old gives {x:#x}, new gives {y:#x} for {}", witness(ctx, &env));
+            if overlap_only(ctx, va, vb) {
+                if ctx.notes.len() < 4 {
+                    ctx.notes.push(format!("{what}: {how}"));
+                }
+                return Ok(None);
+            }
             if sp.explain {
                 let note = explain_terms(ctx, sp, va, vb, &env);
                 sp.notes
@@ -1524,6 +1735,51 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
         }
         Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
     }
+}
+
+/// Do two values differ only for inputs where a load overlaps a store made through another
+/// address expression?  Both compilers may order such a pair as they like when the language
+/// says the two are distinct objects, which machine code does not show.
+fn overlap_only(ctx: &mut Ctx, va: T, vb: T) -> bool {
+    let base = ctx.pc.len();
+    if !assume_no_overlap(ctx) {
+        return false;
+    }
+    let f = ctx.tm.fals();
+    let e = ctx.tm.eq(va, vb);
+    // (A path that itself needs an overlap is one too.)
+    let sat = ctx.check(f);
+    let same = ctx.check(e);
+    let only = sat.is_ok() || (matches!(sat, Err(Some(_))) && same.is_ok());
+    ctx.pc.truncate(base);
+    only
+}
+
+/// Is the path taken only by inputs for which a load overlaps such a store?
+fn path_needs_overlap(ctx: &mut Ctx) -> bool {
+    let base = ctx.pc.len();
+    if !assume_no_overlap(ctx) {
+        return false;
+    }
+    let f = ctx.tm.fals();
+    let only = ctx.check(f).is_ok();
+    ctx.pc.truncate(base);
+    only
+}
+
+/// Add to the path condition that no byte read was one a store through another address
+/// expression wrote; false (and nothing added) when there was no such possibility.  (Where
+/// the path itself says that two such addresses are one, what differs there does need them
+/// to be.)
+fn assume_no_overlap(ctx: &mut Ctx) -> bool {
+    let base = ctx.pc.len();
+    for c in ctx.overlaps.clone() {
+        let no = ctx.tm.not(c);
+        if !ctx.pc.contains(&no) {
+            ctx.pc.push(no);
+        }
+    }
+    ctx.pc.len() > base
 }
 
 /// The two values that differ as expressions over the inputs, with their values under the
@@ -1586,8 +1842,13 @@ fn classify(job: &Job, side: usize, facts: &Facts, addr: u32) -> Callee {
         return Callee::External(s.name.clone());
     }
     if let Some(key) = job.sp.fn_key[side].get(&addr) {
+        // Nothing follows a call to a function that cannot return: it is the last event of
+        // the path, and the function is compared on its own.
+        if job.sp.noreturn.contains(key) {
+            return Callee::External(key.clone());
+        }
         *facts.saw_internal.borrow_mut() = true;
-        if !job.inline {
+        if !job.inline && !job.follow.contains(key) {
             return Callee::External(key.clone());
         }
     }
@@ -1704,8 +1965,17 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
     let cl = |addr: u32| classify(job, side, facts, addr);
     let who = if side == 0 { "old image" } else { "new image" };
     loop {
+        ctx.dead_garbage = true;
+        ctx.dead_hit = false;
         let e = match m.run(ctx, image, job.lr0, &cl) {
             Ok(e) => e,
+            // Only the new code goes on to decide on what a call left behind: it knows that
+            // the call does not return, the old code did not.
+            Err(Stop::Halt) if ctx.dead_hit && side == 1 => {
+                return Err(Stop::Unsupported(format!(
+                    "{who}: the code after a call decides on a register the call may clobber (the old code does not)"
+                )));
+            }
             // A machine that breaks the rules on its own: the old code is the reference, so
             // nothing can be said if it does; the new code differs if only it does.
             Err(Stop::Mismatch(why, env)) => {
@@ -1735,10 +2005,54 @@ fn run_side(ctx: &mut Ctx, job: &Job, facts: &Facts, side: usize, m: &mut Machin
 /// The compiler then knew that the callee does not return.
 fn last_insn(img: &Image, pc: u32) -> bool {
     let site = pc.wrapping_sub(1);
+    // (Padding before a literal pool is not an instruction that follows the call.)
+    let mut pc = pc;
+    while pc & 2 != 0 && matches!(img.read(pc, 2), Some([0x00, 0xbf] | [0xc0, 0x46])) {
+        pc += 2;
+    }
     img.is_data_in_code(pc)
         || img.symbols.iter().any(|s| {
             s.kind == SymKind::Func && s.size > 0 && site.wrapping_sub(s.addr) < s.size && pc - s.addr >= s.size
         })
+}
+
+/// Entries of the functions some call to which is the last instruction of the caller: the
+/// compiler knew that they do not return.
+fn never_return(img: &Image) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for f in img.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size >= 4) {
+        let Some(d) = img.read(f.addr, f.size) else { continue };
+        let hw = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]) as u32;
+        let mut i = 0usize;
+        while i + 2 <= d.len() {
+            let at = f.addr + i as u32;
+            if img.is_data_in_code(at) {
+                i += 2;
+                continue;
+            }
+            let h1 = hw(i);
+            if h1 < 0xe800 {
+                i += 2;
+                continue;
+            }
+            if i + 4 > d.len() {
+                break;
+            }
+            let h2 = hw(i + 2);
+            if h1 & 0xf800 == 0xf000 && h2 & 0xd000 == 0xd000 {
+                let s = h1 >> 10 & 1;
+                let (i1, i2) = (!(h2 >> 13 ^ s) & 1, !(h2 >> 11 ^ s) & 1);
+                let imm = s << 24 | i1 << 23 | i2 << 22 | (h1 & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+                let imm = ((imm << 7) as i32 >> 7) as u32;
+                let target = at.wrapping_add(4).wrapping_add(imm);
+                if last_insn(img, at + 4) {
+                    out.insert(target);
+                }
+            }
+            i += 4;
+        }
+    }
+    out
 }
 
 fn describe(e: &Exit) -> String {
@@ -1817,6 +2131,7 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
         }
     }
     p.io_pos = n;
+    let mut revalued: Option<Vec<crate::sym::Write>> = None;
     let mut seen: HashSet<(T, u8)> = HashSet::new();
     let entries: Vec<(T, u8)> = p.m[0]
         .mem
@@ -1838,6 +2153,32 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
             return Err(Stop::Unsupported(format!(
                 "{what}: a stack address is stored at {at} (the extent of stack objects is unknown without the source)"
             )));
+        }
+        // Pointers the new image stored, read back in parts or through an address that may
+        // be another's: with every stored pointer replaced by the old image's pointer to the
+        // same thing, the bytes must be the old image's bytes.  (The result is not revalued
+        // again: it is in the old image's terms already.)
+        if !sp.corr(ctx, va, vb) {
+            let log = revalued.get_or_insert_with(|| {
+                let mut log = p.m[1].mem.world.clone();
+                for w in &mut log {
+                    if w.havoc.is_none() && w.size == 4 {
+                        w.val = sp.revalue(ctx, w.val, &mut 0);
+                    }
+                }
+                log
+            });
+            let mut ib = image_init(&sp.db, p.m[1].mem.epoch, None);
+            let vr = ctx.read_world(log, addr, size, &mut ib);
+            if vr != vb && {
+                let e = ctx.tm.eq(va, vr);
+                va == vr || ctx.check(e).is_ok()
+            } {
+                for t in [addr, va, vb] {
+                    facts.always(ctx, t);
+                }
+                continue;
+            }
         }
         prove_same(ctx, sp, va, vb, &format!("{what}: {size}-byte value stored at {at}"))?;
         for t in [addr, va, vb] {
@@ -2076,7 +2417,15 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
     let mk = |ctx: &mut Ctx, side: usize| {
         let mut m = Machine::new(ctx, job.entry[side], job.regs[side]);
         let layout = sp.layout.clone();
+        let values = sp.values.clone();
         m.remap = Some(Remap {
+            // What the new code compares is compared as the old image's pointer to the same
+            // thing: an input is the same pointer for both.
+            value: if side == 0 {
+                Arc::new(|_: &mut Ctx, t: T| t)
+            } else {
+                Arc::new(move |ctx: &mut Ctx, t: T| values.revalue(ctx, t, &mut 0))
+            },
             addr: if side == 0 {
                 Arc::new(|_: &mut Ctx, t: T| t)
             } else {
@@ -2101,9 +2450,20 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
     };
     let mut helpers = [0usize, 2000];
     let mut k = 0usize;
+    let mut last: Option<String> = None;
     loop {
         let [ma, mb] = &mut p.m;
-        let ea = run_side(ctx, job, facts, 0, ma, &mut helpers[0])?;
+        let ea = match run_side(ctx, job, facts, 0, ma, &mut helpers[0]) {
+            // Code that decides on what a call left in a scratch register is not reached:
+            // the call does not return, and nothing after it is compared.
+            Err(Stop::Halt) if ctx.dead_hit => {
+                if let Some(callee) = last.take() {
+                    facts.stuck.insert(callee);
+                }
+                return Err(Stop::Halt);
+            }
+            r => r?,
+        };
         let eb = run_side(ctx, job, facts, 1, mb, &mut helpers[1])?;
         match (&ea, &eb) {
             (Exit::Return, Exit::Return) => {
@@ -2156,6 +2516,11 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
             (Exit::Call { name: na }, Exit::Call { name: nb }) if na == nb => {
                 let what = format!("at call #{} ({na})", k + 1);
                 if let (Some(ta), Some(tb)) = (p.m[0].indirect.take(), p.m[1].indirect.take()) {
+                    // A jump through what a call left in a scratch register: likewise.
+                    if ctx.mentions_garbage(ta) && last.is_some() {
+                        facts.stuck.extend(last.take());
+                        return Err(Stop::Halt);
+                    }
                     prove_same(ctx, sp, ta, tb, &format!("target of the call through a pointer {what}"))?;
                     facts.always(ctx, ta);
                     facts.always(ctx, tb);
@@ -2165,10 +2530,14 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 if sp.paired.contains_key(na.as_str()) {
                     facts.calls.insert(na.clone());
                 }
-                if NORETURN.contains(&na.as_str()) || (0..2).any(|s| last_insn(sp.image(s), p.m[s].resume_pc())) {
+                if NORETURN.contains(&na.as_str())
+                    || sp.noreturn.contains(na.as_str())
+                    || (0..2).any(|s| last_insn(sp.image(s), p.m[s].resume_pc()))
+                {
                     break;
                 }
                 after_call(ctx, job, facts, &mut p, na, k);
+                last = Some(na.clone());
                 k += 1;
             }
             (
@@ -2198,9 +2567,32 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 k += 1;
             }
             _ => {
+                if path_needs_overlap(ctx) {
+                    if ctx.notes.len() < 4 {
+                        ctx.notes.push(format!(
+                            "after {k} matching call(s): old {}, new {}",
+                            describe(&ea),
+                            describe(&eb)
+                        ));
+                    }
+                    return Err(Stop::Halt);
+                }
+                for e in [&ea, &eb] {
+                    if let Exit::Call { name } = e
+                        && sp.paired.contains_key(name.as_str())
+                    {
+                        facts.culprits.insert(name.clone());
+                    }
+                }
+                // An input that takes this path.
+                let f = ctx.tm.fals();
+                let on = match ctx.check(f) {
+                    Err(Some(env)) => format!(" for {}", witness(ctx, &env)),
+                    _ => String::new(),
+                };
                 return Err(Stop::Mismatch(
                     format!(
-                        "after {k} matching call(s): old {}, new {}",
+                        "after {k} matching call(s): old {}, new {}{on}",
                         describe(&ea),
                         describe(&eb)
                     ),
@@ -2224,7 +2616,172 @@ struct Raw {
     millis: u128,
 }
 
-fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
+/// The functions defined differently in two sources (or in one of them only), and with them
+/// those from which one of these is reached through direct calls.  Definitions are compared
+/// as parsed (after preprocessing, with the types they use), without their positions: a
+/// function that only moved in its file is unchanged, one whose text is the same and that
+/// uses a changed macro or type is changed.
+fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<String>) {
+    fn type_shape(p: &Program, t: u32, depth: u8, memo: &mut HashMap<(u32, u8), String>) -> String {
+        use crate::c::ast::Type;
+        let key = (t, depth.min(2));
+        if let Some(s) = memo.get(&key) {
+            return s.clone();
+        }
+        let s = match p.ty(t) {
+            Type::Ptr(u) => format!("*{}", type_shape(p, *u, depth + 1, memo)),
+            Type::Array(u, n) => format!("[{n:?}]{}", type_shape(p, *u, depth, memo)),
+            Type::Func(ft) => {
+                let ps: Vec<String> = ft.params.iter().map(|&x| type_shape(p, x, depth + 1, memo)).collect();
+                format!(
+                    "fn({};{}{})",
+                    type_shape(p, ft.ret, depth + 1, memo),
+                    ps.join(","),
+                    if ft.variadic { ",..." } else { "" }
+                )
+            }
+            Type::Record(r) => {
+                let rec = &p.records[*r as usize];
+                let mut o = format!("rec {:?} {} {}", rec.name, rec.size, rec.align);
+                if depth < 2 {
+                    for f in &rec.fields {
+                        let _ = write!(
+                            o,
+                            " {}@{}{:?}:{}",
+                            f.name,
+                            f.offset,
+                            f.bits,
+                            type_shape(p, f.ty, depth + 1, memo)
+                        );
+                    }
+                }
+                format!("{{{o}}}")
+            }
+            other => format!("{other:?}"),
+        };
+        memo.insert(key, s.clone());
+        s
+    }
+    // The definition as parsed, with what it refers to by number spelled out and without
+    // positions and coverage points.
+    let shape = |p: &Program, f: &crate::c::ast::Func, memo: &mut HashMap<(u32, u8), String>| -> String {
+        let text = format!("{:?} {:?} {:?}", f.locals, f.body, f.unsupported);
+        let params: Vec<String> = f.ty.params.iter().map(|&x| type_shape(p, x, 0, memo)).collect();
+        let mut o = format!(
+            "fn({};{};{}) ",
+            type_shape(p, f.ty.ret, 0, memo),
+            params.join(","),
+            f.ty.variadic
+        );
+        let b = text.as_bytes();
+        let mut i = 0;
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        'scan: while i < b.len() {
+            if text[i..].starts_with("Loc {") {
+                i += text[i..].find('}').map_or(text.len() - i, |j| j + 1);
+                continue;
+            }
+            if i == 0 || !id(b[i - 1]) {
+                for key in ["ty: ", "term_cov: ", "cov: ", "Str(", "Global(", "Func("] {
+                    if !text[i..].starts_with(key) {
+                        continue;
+                    }
+                    let from = i + key.len();
+                    let n = b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    let Ok(v) = text[from..from + n].parse::<usize>() else {
+                        continue;
+                    };
+                    o.push_str(key);
+                    match key {
+                        "ty: " => o.push_str(&type_shape(p, v as u32, 0, memo)),
+                        "Str(" => {
+                            let _ = write!(o, "{:?}", p.strings.get(v));
+                        }
+                        "Global(" => o.push_str(p.globals.get(v).map_or("?", |g| &g.name)),
+                        "Func(" => o.push_str(p.funcs.get(v).map_or("?", |g| &g.name)),
+                        _ => {}
+                    }
+                    i = from + n;
+                    continue 'scan;
+                }
+            }
+            let c = text[i..].chars().next().unwrap();
+            o.push(c);
+            i += c.len_utf8();
+        }
+        o
+    };
+    let defs = |p: &Program| -> BTreeMap<String, Vec<String>> {
+        let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut memo = HashMap::new();
+        for f in p.funcs.iter().filter(|f| f.body.is_some()) {
+            m.entry(f.name.to_string()).or_default().push(shape(p, f, &mut memo));
+        }
+        for v in m.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        m
+    };
+    let (da, db) = (defs(pa), defs(pb));
+    let changed: BTreeSet<String> = (da.keys().chain(db.keys()))
+        .filter(|n| da.get(*n) != db.get(*n))
+        .cloned()
+        .collect();
+    let mut reach = changed.clone();
+    if !changed.is_empty() {
+        loop {
+            let before = reach.len();
+            for p in [pa, pb] {
+                for (i, f) in p.funcs.iter().enumerate() {
+                    if f.body.is_none() || reach.contains(&*f.name) {
+                        continue;
+                    }
+                    let sig = crate::discover::matcher::refs(p, i as u32);
+                    if (sig.callees.iter()).any(|c| reach.contains(&*p.funcs[*c as usize].name)) {
+                        reach.insert(f.name.to_string());
+                    }
+                }
+            }
+            if reach.len() == before {
+                break;
+            }
+        }
+    }
+    (changed, reach)
+}
+
+/// Most functions followed one at a time before every call is followed.
+const MAX_FOLLOWED: usize = 8;
+
+/// Calls matched one to one; where one image calls a function and the other does something
+/// else (it has the function's code in place, say), that function is followed on both sides
+/// and the comparison starts again.
+fn analyse_calls(sp: &Space, entry: [u32; 2], opts: &Options) -> Raw {
+    let mut follow: HashSet<String> = HashSet::new();
+    loop {
+        let r = analyse(sp, entry, false, &follow, opts);
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("compare: {:#x} following {follow:?}: {:?}", entry[0], r.verdict);
+        }
+        let more: Vec<String> = match &r.verdict {
+            Verdict::Different(_) => r
+                .facts
+                .culprits
+                .iter()
+                .filter(|c| !follow.contains(*c))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        if more.is_empty() || follow.len() + more.len() > MAX_FOLLOWED {
+            return r;
+        }
+        follow.extend(more);
+    }
+}
+
+fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, opts: &Options) -> Raw {
     let v = &opts.verify;
     let start = Instant::now();
     let mut ctx = Ctx::new(v.limits);
@@ -2236,6 +2793,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         deadline = deadline.min(d);
     }
     ctx.set_budget(v.work_limit, v.max_terms, Some(deadline));
+    ctx.track_overlaps = true;
     ctx.prover.rom = sp
         .db
         .segments
@@ -2279,6 +2837,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         lr0: shared[14],
         stack,
         inline,
+        follow,
         caller_stack: opts.assume.caller_stack,
     };
     let mut verdict = Verdict::Equivalent;
@@ -2365,6 +2924,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
             verdict = Verdict::Bounded(format!("{why}; {paths} paths compared"));
         }
     }
+    facts.overlap = ctx.notes.first().cloned();
     Raw {
         verdict,
         facts,
@@ -2446,6 +3006,23 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     // on which the source check said nothing: (no mismatch, some bound).
     let mut in_source: HashMap<String, (bool, bool)> = HashMap::new();
     let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
+    // With a source for each image: what "both match the source" says about a function
+    // holds only where the two sources say the same.
+    let mut affected: HashMap<String, &'static str> = HashMap::new();
+    if let Some((pa, pb)) = src {
+        let (changed, reach) = source_changes(pa, pb);
+        out.source_changed = changed.iter().cloned().collect();
+        out.source_affected = reach.iter().filter(|n| !changed.contains(*n)).cloned().collect();
+        for n in reach {
+            let how = if changed.contains(&n) {
+                "CHANGED IN SOURCE"
+            } else {
+                "calls a function that is changed in the source"
+            };
+            affected.insert(n, how);
+        }
+    }
+    let mut src_status: HashMap<String, String> = HashMap::new();
     if let Some((pa, pb)) = src {
         let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
@@ -2455,6 +3032,25 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let Some(fb) = rb.funcs.iter().find(|f| f.name == fa.name) else {
                 continue;
             };
+            if let Some(how) = affected.get(fa.name.as_str()) {
+                // Each image against its own source says nothing about the two together:
+                // the machine code decides.
+                let word = |s: &Status| match s {
+                    Status::Proved => "PROVED".to_string(),
+                    Status::Bounded(_) => "BOUNDED".to_string(),
+                    Status::Mismatch(why) => format!("MISMATCH ({why})"),
+                    _ => "not established".to_string(),
+                };
+                src_status.insert(
+                    fa.name.clone(),
+                    format!(
+                        "{how}; against its own source the old image is {}, the new image is {}",
+                        word(&fa.status),
+                        word(&fb.status)
+                    ),
+                );
+                continue;
+            }
             let r = match (&fa.status, &fb.status) {
                 (Status::Proved, Status::Proved) => (Verdict::Equivalent, "both match the source".to_string()),
                 // One side does not match the source.  The source side follows calls, so the
@@ -2499,7 +3095,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let run = |which: &[u32], inline: bool| -> Vec<Raw> {
         run_jobs(which, opts.verify.jobs, |i| {
             let n = names[i as usize];
-            analyse(&sp, sp.paired[n], inline, opts)
+            if inline {
+                analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
+            } else {
+                analyse_calls(&sp, sp.paired[n], opts)
+            }
         })
     };
     let all: Vec<u32> = (0..names.len() as u32).collect();
@@ -2515,7 +3115,16 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             // Tried: what the call-by-call comparison established stands otherwise.
             notes[i] = Some(String::new());
             if decisive {
+                // Different either way: the difference seen in the function's own calls is
+                // the one to report.
+                let own = match (&raw[i].verdict, &r.verdict) {
+                    (Verdict::Different(why), Verdict::Different(_)) => Some(why.clone()),
+                    _ => None,
+                };
                 raw[i] = r;
+                if let Some(why) = own {
+                    raw[i].verdict = Verdict::Different(why);
+                }
             } else if !matches!(raw[i].verdict, Verdict::Different(_)) {
                 // Keep the call-by-call result and what it says about the callees.
             } else {
@@ -2545,13 +3154,21 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             !complete(&r.verdict) && *r.facts.saw_internal.borrow()
         })
         .collect();
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        for &i in &first {
+            eprintln!(
+                "compare: {} call by call: {:?}",
+                names[i as usize], raw[i as usize].verdict
+            );
+        }
+    }
     if !first.is_empty() {
         redo(&mut raw, &mut notes, first);
     }
 
     // Which argument words each function reads, and whose results are read.
     let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let solve = |raw: &[Raw]| -> (Vec<u8>, Vec<[bool; 2]>) {
+    let solve_with = |raw: &[Raw], passed_on: bool| -> (Vec<u8>, Vec<[bool; 2]>) {
         let n = raw.len();
         let mut uses = vec![0u8; n];
         let mut read = vec![[false; 2]; n];
@@ -2589,9 +3206,10 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 }
                 // Only what a callee is known to read shows that a result is read.
                 for (callee, word, id) in &f.ret_arg {
-                    if index
-                        .get(callee.as_str())
-                        .is_some_and(|&j| complete(&raw[j].verdict) && uses[j] >> word & 1 != 0)
+                    if passed_on
+                        && index
+                            .get(callee.as_str())
+                            .is_some_and(|&j| complete(&raw[j].verdict) && uses[j] >> word & 1 != 0)
                     {
                         hit.push(*id);
                     }
@@ -2611,6 +3229,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             }
         }
     };
+    let solve = |raw: &[Raw]| solve_with(raw, true);
     let (mut uses, mut read) = solve(&raw);
     // Argument words some call site shows the callee does not read.
     let dead_of = |raw: &[Raw], callee: &str| -> u8 {
@@ -2638,6 +3257,28 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             None => mask,
         }
     };
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        for (i, r) in raw.iter().enumerate() {
+            let f = &r.facts;
+            let who = |ids: &BTreeSet<u32>| -> Vec<String> {
+                ids.iter()
+                    .map(|id| format!("{}{}", f.ret_syms[id].0, if f.ret_syms[id].1 { ":hi" } else { "" }))
+                    .collect()
+            };
+            eprintln!(
+                "compare: {} inputs {:#x}/{:#x}/{:#x} {:?} complete={} reads results always {:?}, if its r0 is read {:?}, if its r1 is read {:?}",
+                names[i],
+                f.in_always,
+                f.in_r0,
+                f.in_r1,
+                f.in_arg,
+                complete(&r.verdict),
+                who(&f.ret_always),
+                who(&f.ret_r0),
+                who(&f.ret_r1)
+            );
+        }
+    }
     for _ in 0..names.len() {
         // A function that passes different values in a word its callee reads is decided with
         // the callee followed.
@@ -2661,6 +3302,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         (uses, read) = solve(&raw);
     }
 
+    // Results some caller computes with, as opposed to leaving them where the call put them.
+    let used = solve_with(&raw, false).1;
     // Verdicts.
     let mut diffs: Vec<FuncDiff> = Vec::new();
     // Functions whose only possible difference is r0 at return.
@@ -2715,6 +3358,16 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     ));
                 }
             }
+            for callee in &f.stuck {
+                d.conditions.push(format!(
+                    "{callee} does not return here (the old code after the call decides on a register the call may clobber)"
+                ));
+            }
+            if let Some(why) = &f.overlap {
+                weak.push(format!(
+                    "{why}, only when a load overlaps a store made through another address (not a difference if the two are distinct objects)"
+                ));
+            }
             if let Some(why) = &f.slot_diff {
                 weak.push(format!("{why} (not a difference outside the object it was given)"));
             }
@@ -2736,8 +3389,16 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 }
             }
             if f.ret1_diff && hard.is_none() {
-                if read[i][1] {
+                if used[i][1] {
                     hard = Some("r1 differs at return and callers read it".into());
+                } else if read[i][1] {
+                    // A caller that leaves r1 as a call left it and calls a function that
+                    // reads r1: code after a call that does not return, or a caller that
+                    // knows which registers its callee keeps.
+                    weak.push(
+                        "r1 differs at return, and some caller leaves it in place for its next call (not a difference unless it returns a 64-bit value or a caller relies on the registers it keeps)"
+                            .into(),
+                    );
                 } else if !opts.assume.ret32 {
                     weak.push("r1 differs at return (not a difference unless it returns a 64-bit value)".into());
                 } else if !voids.contains_key(n.as_str()) {
@@ -2787,6 +3448,13 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             );
         }
         diffs.push(d);
+    }
+    for d in diffs.iter_mut() {
+        if let Some(how) = src_status.get(&d.name) {
+            d.via_source = Some(how.clone());
+        } else if let (Some(how), None) = (sp.folded.get(&d.name), &d.via_source) {
+            d.via_source = Some(how.clone());
+        }
     }
     // Callees assumed equivalent that are not proved so.
     let status: HashMap<String, &'static str> = diffs
