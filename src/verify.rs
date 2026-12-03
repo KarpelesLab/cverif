@@ -3010,7 +3010,8 @@ pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
             if !GUARDED.with(|g| g.get()) {
                 return usual(info);
             }
-            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}")));
+            let via = call_chain(&std::backtrace::Backtrace::force_capture().to_string());
+            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}{via}")));
             if std::env::var_os("CVERIF_DEBUG").is_some() {
                 usual(info);
             }
@@ -3024,6 +3025,40 @@ pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
             .with(|p| p.borrow_mut().take())
             .unwrap_or_else(|| "panic".to_string())
     })
+}
+
+/// The verifier's own functions on the way to a panic, innermost first (", called from a <
+/// b < c"), out of a backtrace's text: what tells one defect from another when only the
+/// message comes back in a report.  Empty when the executable carries no symbol names.
+fn call_chain(backtrace: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for line in backtrace.lines() {
+        // Frame lines read "  12: path::to::function"; the "at file:line" lines are skipped.
+        let Some((n, name)) = line.trim().split_once(": ") else { continue };
+        if n.parse::<u32>().is_err() || !name.starts_with("cverif::") {
+            continue;
+        }
+        let name = name.trim_start_matches("cverif::");
+        let name = name.split("::{{closure}}").next().unwrap_or(name);
+        // (The hook itself, and the constructors whose caller is already named.)
+        if name.starts_with("verify::caught") || name.starts_with("verify::guarded") {
+            if names.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if names.last() != Some(&name) {
+            names.push(name);
+        }
+        if names.len() == 8 {
+            break;
+        }
+    }
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(", called from {}", names.join(" < "))
+    }
 }
 
 /// What is said of a function the verifier failed on (see `caught`).
@@ -5123,5 +5158,25 @@ fn has_float(prog: &Program, t: crate::c::ast::TypeId) -> bool {
         Type::Array(e, _) => has_float(prog, *e),
         Type::Record(r) => prog.records[*r as usize].fields.iter().any(|f| has_float(prog, f.ty)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// An ill-formed term is reported where it was built, not where the constructor checks
+    /// it, with the functions that led there.
+    #[test]
+    fn ill_formed_term_names_its_caller() {
+        let what = super::caught(|| {
+            let mut tm = crate::term::Terms::new();
+            let byte = tm.konst(8, 0x5a);
+            tm.extract(byte, 0, 32)
+        })
+        .expect_err("a 32-bit slice of a byte is refused");
+        assert!(what.contains("bits 0..32 taken from a 8-bit value"), "{what}");
+        assert!(what.contains(concat!(" at ", file!(), ":")), "the caller's place: {what}");
+        assert!(!what.contains("term.rs"), "not the constructor's: {what}");
+        let chain = super::call_chain("   3: cverif::c::exec::load\n   4: cverif::verify::caught::<x>\n");
+        assert_eq!(chain, ", called from c::exec::load");
     }
 }

@@ -124,11 +124,13 @@ impl Terms {
     /// from its cause (and a failure here is reported for the one function, see
     /// `verify::guarded`).
     #[inline]
+    #[track_caller]
     fn same_width(&self, op: &str, w: u8, b: T) {
         let wb = self.width(b);
         assert!(w == wb, "ill-formed term: {op} of a {w}-bit and a {wb}-bit value");
     }
 
+    #[track_caller]
     fn intern(&mut self, n: Node, w: u8) -> T {
         assert!((1..=64).contains(&w), "ill-formed term: a value of {w} bits");
         if let Some(&t) = self.map.get(&(n.clone(), w)) {
@@ -191,6 +193,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
         for &(t, _) in &terms {
@@ -451,6 +454,7 @@ impl Terms {
         None
     }
 
+    #[track_caller]
     pub fn add(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("add", w, b);
@@ -491,6 +495,7 @@ impl Terms {
         self.as_const(d)
     }
 
+    #[track_caller]
     pub fn mul(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("mul", w, b);
@@ -582,6 +587,7 @@ impl Terms {
         acc
     }
 
+    #[track_caller]
     pub fn udiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("udiv", w, b);
@@ -776,6 +782,7 @@ impl Terms {
         n >= 64 || (lo >= -(1i64 << (n - 1)) && hi < (1i64 << (n - 1)))
     }
 
+    #[track_caller]
     pub fn sdiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("sdiv", w, b);
@@ -1103,6 +1110,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn and(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("and", w, b);
@@ -1149,6 +1157,7 @@ impl Terms {
         self.intern(Node::And(a, b), w)
     }
 
+    #[track_caller]
     pub fn or(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("or", w, b);
@@ -1213,6 +1222,7 @@ impl Terms {
         (z | !mask((64 - ub.leading_zeros()) as u8)) & mask(w)
     }
 
+    #[track_caller]
     pub fn xor(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("xor", w, b);
@@ -1389,6 +1399,7 @@ impl Terms {
 
     // ----- width changes ----------------------------------------------------
 
+    #[track_caller]
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
         let wa = self.width(a);
         // (Checked in release builds too: an ill-formed term would otherwise only fail far
@@ -1515,6 +1526,7 @@ impl Terms {
         self.extract(a, 0, w)
     }
 
+    #[track_caller]
     pub fn zext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
         assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
@@ -1547,6 +1559,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn sext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
         assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
@@ -1588,6 +1601,7 @@ impl Terms {
     }
 
     /// Resize: truncate, or extend according to `signed`.
+    #[track_caller]
     pub fn resize(&mut self, a: T, w: u8, signed: bool) -> T {
         let wa = self.width(a);
         if w <= wa {
@@ -1599,6 +1613,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn concat(&mut self, hi: T, lo: T) -> T {
         let (wh, wl) = (self.width(hi), self.width(lo));
         let w = wh + wl;
@@ -1656,6 +1671,7 @@ impl Terms {
 
     // ----- predicates -------------------------------------------------------
 
+    #[track_caller]
     pub fn eq(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("eq", w, b);
@@ -1812,6 +1828,7 @@ impl Terms {
         self.not(e)
     }
 
+    #[track_caller]
     pub fn ult(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("ult", w, b);
@@ -1852,6 +1869,7 @@ impl Terms {
         self.intern(Node::Ult(a, b), 1)
     }
 
+    #[track_caller]
     pub fn slt(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("slt", w, b);
@@ -1903,6 +1921,7 @@ impl Terms {
         self.not(r)
     }
 
+    #[track_caller]
     pub fn ite(&mut self, c: T, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("ite", w, b);
