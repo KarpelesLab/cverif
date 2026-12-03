@@ -171,6 +171,12 @@ impl<'a> Cache<'a> {
             // verified for those only (conservative: any change here discards everything).
             &env.callers,
             &env.borrowed,
+            &env.alias_of,
+            {
+                let mut c: Vec<_> = env.canon.iter().collect();
+                c.sort();
+                c
+            },
             &env.ambiguous,
         ));
         base.debug(&(

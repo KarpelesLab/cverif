@@ -48,6 +48,14 @@ pub struct CEnv<'a> {
     /// Per function and parameter, the values its callers pass when the function can only
     /// be entered from them (see `c::callers`; filled in by the verifier).
     pub callers: crate::c::callers::Callers,
+    /// A function the source only declares whose symbol is at the address of a function the
+    /// source defines (`__attribute__((alias))`, a linker-script alias): another name of
+    /// that definition, and a call to it is a call to the definition.
+    pub alias_of: Vec<Option<u32>>,
+    /// For a function symbol that shares its address with others: the one name by which
+    /// calls to that code are compared (the first in the symbol table, which is the name
+    /// the binary's side of a call gets).
+    pub canon: HashMap<String, String>,
     /// For each function and parameter: a pointer the function only borrows (see
     /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
     pub borrowed: Vec<Vec<bool>>,
@@ -606,6 +614,8 @@ impl<'a> CEnv<'a> {
             callable: Vec::new(),
             library: Vec::new(),
             callers: Default::default(),
+            alias_of: Vec::new(),
+            canon: HashMap::new(),
             borrowed: Vec::new(),
             replaceable: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
@@ -2822,6 +2832,7 @@ impl<'a> CExec<'a> {
                 }
             }
         };
+        let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
@@ -3220,6 +3231,7 @@ impl<'a> CExec<'a> {
         ret: Option<(u8, bool)>,
         noreturn: bool,
     ) -> Option<T> {
+        let name = self.env.canon.get(name).map_or(name, |n| n.as_str());
         let k = self.events.len();
         let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         let escaped = self.escapes(ctx, &args, k, noreturn);
