@@ -385,16 +385,69 @@ impl Job<'_> {
     }
 }
 
+/// Function symbols that share an address are names of one piece of code, and a call is
+/// identified by the code it reaches, not by the name written at the call site.
+///
+/// A function the source only declares, whose symbol is where a function the source defines
+/// was placed, is that definition under another name (`__attribute__((alias))`, an alias made
+/// by the linker): calls to it are calls to the definition.  Where no definition is known,
+/// every name of the address stands for the first one in the symbol table, which is how the
+/// binary's side of a call is named.  A weak symbol is left alone: the linker may still put
+/// other code behind that name.
+fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
+    let funcs = || image.symbols.iter().filter(|s| s.kind == SymKind::Func);
+    let weak = |n: &str| image.meta.weak_funcs.iter().any(|w| w == n);
+    let mut count: HashMap<&str, u32> = HashMap::new();
+    let mut first: HashMap<u32, &str> = HashMap::new();
+    for s in funcs() {
+        *count.entry(s.name.as_str()).or_default() += 1;
+        // (The name `Image::func_at` gives: the one the binary's side of a call gets.)
+        if let Some(f) = image.func_at(s.addr) {
+            first.entry(s.addr).or_insert(f.name.as_str());
+        }
+    }
+    for s in funcs() {
+        let to = first[&s.addr];
+        // (Code the source defines is known by the function placed there, not by a name.)
+        if env.addr_to_func.contains_key(&s.addr) {
+            continue;
+        }
+        if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
+            env.canon.insert(s.name.clone(), to.to_string());
+        }
+    }
+    env.alias_of = vec![None; prog.funcs.len()];
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() || f.is_static || weak(&f.name) {
+            continue;
+        }
+        if count.get(&*f.name) != Some(&1) {
+            continue;
+        }
+        let Some(addr) = image.func(&f.name).map(|s| s.addr) else {
+            continue;
+        };
+        let Some(&def) = env.addr_to_func.get(&addr) else {
+            continue;
+        };
+        let d = &prog.funcs[def as usize];
+        if def as usize != fid && d.body.is_some() && prog.funcs_may_be_compatible(&f.ty, &d.ty, 0) {
+            env.alias_of[fid] = Some(def);
+        }
+    }
+}
+
 /// Functions a caller may treat as an observable call instead of following their code: the
 /// source defines them, the binary has their code under a symbol of exactly that name (not
 /// a clone the compiler specialised, whose interface differs), and no other function symbol
 /// shares the name.  Each is verified on its own against the standard calling convention.
 fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
     let mut count: HashMap<&str, u32> = HashMap::new();
-    let mut at: HashMap<u32, &str> = HashMap::new();
+    // (Every name the code at an address has: aliases share it.)
+    let mut at: HashSet<(u32, &str)> = HashSet::new();
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         *count.entry(s.name.as_str()).or_default() += 1;
-        at.entry(s.addr).or_insert(s.name.as_str());
+        at.insert((s.addr, s.name.as_str()));
     }
     prog.funcs
         .iter()
@@ -402,7 +455,11 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
         .map(|(fid, f)| {
             f.body.is_some()
                 && f.ty.proto
-                && env.func_addr[fid].is_some_and(|a| at.get(&a) == Some(&&*f.name))
+                && env.func_addr[fid].is_some_and(|a| {
+                    // (Of identical functions folded into one piece of code, one stands for
+                    // that code in calls; the others are followed.)
+                    at.contains(&(a, &*f.name)) && env.addr_to_func.get(&a) == Some(&(fid as u32))
+                })
                 && count.get(&*f.name) == Some(&1)
         })
         .collect()
@@ -1788,7 +1845,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let has_body = p
                     .funcs
                     .iter()
-                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name));
+                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name))
+                    // (The first symbol at the address may be another name of that code.)
+                    || (job.env.addr_to_func.get(&addr))
+                        .is_some_and(|&f| p.funcs[f as usize].body.is_some() && !p.funcs[f as usize].opaque);
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 // The same goes for code that discovery found and nothing names.
@@ -2306,7 +2366,79 @@ struct FuncOutcome {
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    verify_following(prog, image, env, fid, opts, &[])
+    guarded(prog, env, fid, || {
+        // (For the tests of `guarded`.)
+        if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
+            panic!("requested by CVERIF_TEST_PANIC");
+        }
+        verify_following(prog, image, env, fid, opts, &[])
+    })
+}
+
+thread_local! {
+    /// Where the last panic of this thread happened and what it said (see `guarded`).
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A defect of the verifier itself must not take the whole run down, nor pass for a result:
+/// the function it was working on is INCONCLUSIVE with the defect named, and the others are
+/// verified as usual.  (`CVERIF_DEBUG` keeps the usual panic report and backtrace as well.)
+fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}")));
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                usual(info);
+            }
+        }));
+    });
+    let start = Instant::now();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(o) => o,
+        Err(_) => {
+            let what = LAST_PANIC
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or_else(|| "panic".to_string());
+            let f = &prog.funcs[fid as usize];
+            let addr = env.func_addr[fid as usize].unwrap_or(0);
+            FuncOutcome {
+                report: FuncReport {
+                    name: f.name.to_string(),
+                    addr,
+                    size: 0,
+                    status: Status::Inconclusive(format!(
+                        "internal error in cverif {} ({what}); this is a defect of the verifier, not a \
+                         property of the function: please report it",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    paths: 0,
+                    undefined_paths: 0,
+                    millis: start.elapsed().as_millis(),
+                    sat_calls: 0,
+                    conflicts: 0,
+                    work: 0,
+                    detail: None,
+                    modulo: Vec::new(),
+                    unconditional: false,
+                    cached: false,
+                    assumes: Vec::new(),
+                    given: None,
+                    hazards: Vec::new(),
+                },
+                cov: BTreeSet::new(),
+                bytes: BTreeSet::new(),
+            }
+        }
+    }
 }
 
 /// The same with the callees in `follow` never compared as calls.
@@ -3288,6 +3420,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
+    aliases(prog, image, &mut env);
     crate::timing::mark("resolve ambiguous");
     let events = callable(prog, image, &env);
     env.library = (events.iter().enumerate())

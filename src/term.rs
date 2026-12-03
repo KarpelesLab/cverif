@@ -1369,7 +1369,13 @@ impl Terms {
 
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= 1 && lo as u32 + w as u32 <= wa as u32, "extract {lo}+{w} of {wa}");
+        // (Checked in release builds too: an ill-formed term would otherwise only fail far
+        // from its cause, in the bit-blaster.)
+        assert!(
+            w >= 1 && lo as u32 + w as u32 <= wa as u32,
+            "ill-formed term: bits {lo}..{} taken from a {wa}-bit value",
+            lo as u32 + w as u32
+        );
         if lo == 0 && w == wa {
             return a;
         }
