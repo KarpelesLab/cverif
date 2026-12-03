@@ -153,6 +153,9 @@ pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
 pub struct Remap {
     /// Translation applied to the address of every data access.
     pub addr: AddrMap,
+    /// Translation applied to the operands of a comparison: a constant that is a pointer of
+    /// this machine's image, as the pointer to the same thing in the common address space.
+    pub value: AddrMap,
     /// The image data is read from, in the translated address space.
     pub data: std::sync::Arc<Image>,
 }
@@ -614,6 +617,14 @@ impl Machine {
         }
     }
 
+    /// The operands of a comparison, as a machine under comparison with another sees them.
+    fn compared(&self, ctx: &mut Ctx, x: T, y: T) -> (T, T) {
+        match &self.remap {
+            Some(r) => ((r.value)(ctx, x), (r.value)(ctx, y)),
+            None => (x, y),
+        }
+    }
+
     fn nzcv(&self, ctx: &mut Ctx) -> (T, T, T, T) {
         match self.flags {
             Flags::Nzcv(n, z, c, v) => (n, z, c, v),
@@ -870,13 +881,15 @@ impl Machine {
             match op {
                 DpOp::Sub => {
                     if s {
-                        self.flags = Flags::Cmp(x, y);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cx, cy);
                     }
                     ctx.tm.sub(x, y)
                 }
                 DpOp::Rsb => {
                     if s {
-                        self.flags = Flags::Cmp(y, x);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cy, cx);
                     }
                     ctx.tm.sub(y, x)
                 }

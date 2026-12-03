@@ -119,7 +119,7 @@ impl Assumptions {
 /// Assumptions of the model itself: they cannot be switched off.
 pub const MODEL_ASSUMPTIONS: [&str; 7] = [
     "a callee does not read an argument register that some caller leaves holding what an earlier call clobbered, nor a stack word some caller never wrote",
-    "a call that is the last instruction of a function does not return",
+    "a call that is the last instruction of a function does not return, nor does a function all of whose paths end in such a call or in an endless loop",
     "results are returned in r0 (r0:r1); r4-r11 and sp are compared as outputs, r2, r3, r12 and the flags are not",
     "pointers received from the caller do not point into the function's own stack frame or its stack arguments",
     "behaviour does not depend on the numeric value of addresses: a value that designates the same symbol and offset in both images is the same pointer",
@@ -875,8 +875,12 @@ fn same_instructions(sp: &Space, ea: u32, eb: u32, size: u32) -> bool {
             // tbb, tbh: the table follows, its entries are offsets.
             return Ok(None);
         }
-        let pc_operand =
-            h & 0xf == 0xf && matches!(h & 0xfe00, 0xe800 | 0xe400 | 0xea00 | 0xec00 | 0xee00 | 0xf800 | 0xfa00);
+        // (In a data-processing instruction on a shifted register, 1111 as the first operand
+        // of ORR or ORN is no operand: those are MOV and MVN.)
+        let mov = h & 0xfe00 == 0xea00 && matches!(h >> 5 & 0xf, 2 | 3);
+        let pc_operand = h & 0xf == 0xf
+            && !mov
+            && matches!(h & 0xfe00, 0xe800 | 0xe400 | 0xea00 | 0xec00 | 0xee00 | 0xf800 | 0xfa00);
         if pc_operand || h & 0xfbff == 0xf20f || h & 0xfbff == 0xf2af || (h & 0xfe00 == 0xea00 && h2 & 0xf == 0xf) {
             return Err(());
         }
@@ -1020,6 +1024,7 @@ struct Space<'a> {
     da: Arc<Image>,
     db: Arc<Image>,
     layout: Arc<Layout>,
+    values: Arc<Values>,
     /// Functions both images define: name -> entry in each.
     paired: BTreeMap<String, [u32; 2]>,
     /// Entry -> name of the paired functions of each image.
@@ -1029,6 +1034,9 @@ struct Space<'a> {
     /// Names each image leaves undefined.
     ext_names: [HashSet<String>; 2],
     mmio: Vec<(u32, u32)>,
+    /// Paired functions that cannot return in either image: no path through their code
+    /// reaches a return (it ends in a call that is the last instruction, or in a loop).
+    noreturn: HashSet<String>,
     /// Lowest and highest address of the segments of both images.
     span: (u32, u32),
     /// With `Options::explain`: the reported differences (message, detail).
@@ -1055,32 +1063,79 @@ fn funcs_of(img: &Image) -> Vec<Named> {
     v
 }
 
-impl<'a> Space<'a> {
+/// What a pointer value of the new image is in the old one.
+struct Values {
+    layout: Arc<Layout>,
+    /// Entry of each paired function in the new image -> its entry in the old one.
+    fns: HashMap<u32, u32>,
+}
+
+impl Values {
     /// `t`, a value of the new image, with the constants it chooses among replaced by the old
     /// image's address of the same object or function.
     fn revalue(&self, ctx: &mut Ctx, t: T, seen: &mut usize) -> T {
+        let mut memo = HashMap::new();
+        self.revalue_in(ctx, t, seen, &mut memo)
+    }
+
+    /// Only positions that hold (parts of) the value are entered: both arms of a choice, the
+    /// pieces of a concatenation, what is shifted or cut.  Conditions and the addresses of
+    /// loads are in the common address space already.
+    fn revalue_in(&self, ctx: &mut Ctx, t: T, seen: &mut usize, memo: &mut HashMap<T, T>) -> T {
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
         *seen += 1;
-        if *seen > 256 || ctx.tm.width(t) != 32 {
+        if *seen > 4096 {
             return t;
         }
-        match *ctx.tm.node(t) {
-            Node::Const(k) => {
+        let w = ctx.tm.width(t);
+        let r = match *ctx.tm.node(t) {
+            Node::Const(k) if w == 32 => {
                 let k = k as u32;
                 let to = self.layout.value(k).or_else(|| {
-                    let name = self.fn_key[1].get(&(k & !1))?;
-                    Some(self.paired.get(name)?[0] | (k & 1))
+                    let entry = self.fns.get(&(k & !1))?;
+                    Some(entry | (k & 1))
                 });
                 match to {
-                    Some(m) if m != k && self.same_const(m, k) => ctx.tm.konst(32, m as u64),
+                    Some(m) if m != k => ctx.tm.konst(32, m as u64),
                     _ => t,
                 }
             }
             Node::Ite(c, x, y) => {
-                let (x2, y2) = (self.revalue(ctx, x, seen), self.revalue(ctx, y, seen));
+                let (x2, y2) = (self.revalue_in(ctx, x, seen, memo), self.revalue_in(ctx, y, seen, memo));
                 if (x2, y2) == (x, y) { t } else { ctx.tm.ite(c, x2, y2) }
             }
+            Node::Concat(x, y) => {
+                let (x2, y2) = (self.revalue_in(ctx, x, seen, memo), self.revalue_in(ctx, y, seen, memo));
+                if (x2, y2) == (x, y) { t } else { ctx.tm.concat(x2, y2) }
+            }
+            Node::Extract(x, lo) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.extract(x2, lo, w) }
+            }
+            Node::ZExt(x) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.zext(x2, w) }
+            }
+            Node::LShr(x, n) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.lshr(x2, n) }
+            }
+            Node::Shl(x, n) => {
+                let x2 = self.revalue_in(ctx, x, seen, memo);
+                if x2 == x { t } else { ctx.tm.shl(x2, n) }
+            }
             _ => t,
-        }
+        };
+        memo.insert(t, r);
+        r
+    }
+}
+
+impl<'a> Space<'a> {
+    fn revalue(&self, ctx: &mut Ctx, t: T, seen: &mut usize) -> T {
+        self.values.revalue(ctx, t, seen)
     }
 
     fn new(a: &'a Image, b: &'a Image, mmio: &[(u32, u32)]) -> Space<'a> {
@@ -1239,12 +1294,36 @@ impl<'a> Space<'a> {
             fn_key[1].insert(fb[j].addr, name.clone());
             paired.insert(name, [fa[i].addr, fb[j].addr]);
         }
+        let stuck = |img: &Image| -> HashSet<u32> {
+            let d = crate::discover::discover(
+                img,
+                &crate::discover::Options {
+                    no_vectors: true,
+                    ..Default::default()
+                },
+            );
+            (d.discovery.funcs.iter())
+                .filter(|f| f.noreturn)
+                .map(|f| f.addr)
+                .collect()
+        };
+        let (na, nb) = (stuck(a), stuck(b));
+        let noreturn: HashSet<String> = (paired.iter())
+            .filter(|(_, e)| na.contains(&e[0]) && nb.contains(&e[1]))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let layout = Arc::new(layout);
+        let values = Arc::new(Values {
+            layout: layout.clone(),
+            fns: paired.values().map(|e| (e[1], e[0])).collect(),
+        });
         Space {
             a,
             b,
             da: Arc::new(da),
             db: Arc::new(db),
-            layout: Arc::new(layout),
+            layout,
+            values,
             paired,
             fn_key,
             obj_pairs,
@@ -1253,6 +1332,7 @@ impl<'a> Space<'a> {
                 b.externals.values().cloned().collect(),
             ],
             mmio: mmio.to_vec(),
+            noreturn,
             span: a.segments.iter().chain(&b.segments).fold((u32::MAX, 0), |(lo, hi), s| {
                 (lo.min(s.addr), hi.max(s.addr + s.data.len() as u32))
             }),
@@ -1586,6 +1666,11 @@ fn classify(job: &Job, side: usize, facts: &Facts, addr: u32) -> Callee {
         return Callee::External(s.name.clone());
     }
     if let Some(key) = job.sp.fn_key[side].get(&addr) {
+        // Nothing follows a call to a function that cannot return: it is the last event of
+        // the path, and the function is compared on its own.
+        if job.sp.noreturn.contains(key) {
+            return Callee::External(key.clone());
+        }
         *facts.saw_internal.borrow_mut() = true;
         if !job.inline {
             return Callee::External(key.clone());
@@ -1817,6 +1902,7 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
         }
     }
     p.io_pos = n;
+    let mut revalued: Option<Vec<crate::sym::Write>> = None;
     let mut seen: HashSet<(T, u8)> = HashSet::new();
     let entries: Vec<(T, u8)> = p.m[0]
         .mem
@@ -1838,6 +1924,32 @@ fn compare_effects(ctx: &mut Ctx, job: &Job, facts: &mut Facts, p: &mut Pair, wh
             return Err(Stop::Unsupported(format!(
                 "{what}: a stack address is stored at {at} (the extent of stack objects is unknown without the source)"
             )));
+        }
+        // Pointers the new image stored, read back in parts or through an address that may
+        // be another's: with every stored pointer replaced by the old image's pointer to the
+        // same thing, the bytes must be the old image's bytes.  (The result is not revalued
+        // again: it is in the old image's terms already.)
+        if !sp.corr(ctx, va, vb) {
+            let log = revalued.get_or_insert_with(|| {
+                let mut log = p.m[1].mem.world.clone();
+                for w in &mut log {
+                    if w.havoc.is_none() && w.size == 4 {
+                        w.val = sp.revalue(ctx, w.val, &mut 0);
+                    }
+                }
+                log
+            });
+            let mut ib = image_init(&sp.db, p.m[1].mem.epoch, None);
+            let vr = ctx.read_world(log, addr, size, &mut ib);
+            if vr != vb && {
+                let e = ctx.tm.eq(va, vr);
+                va == vr || ctx.check(e).is_ok()
+            } {
+                for t in [addr, va, vb] {
+                    facts.always(ctx, t);
+                }
+                continue;
+            }
         }
         prove_same(ctx, sp, va, vb, &format!("{what}: {size}-byte value stored at {at}"))?;
         for t in [addr, va, vb] {
@@ -2076,7 +2188,15 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
     let mk = |ctx: &mut Ctx, side: usize| {
         let mut m = Machine::new(ctx, job.entry[side], job.regs[side]);
         let layout = sp.layout.clone();
+        let values = sp.values.clone();
         m.remap = Some(Remap {
+            // What the new code compares is compared as the old image's pointer to the same
+            // thing: an input is the same pointer for both.
+            value: if side == 0 {
+                Arc::new(|_: &mut Ctx, t: T| t)
+            } else {
+                Arc::new(move |ctx: &mut Ctx, t: T| values.revalue(ctx, t, &mut 0))
+            },
             addr: if side == 0 {
                 Arc::new(|_: &mut Ctx, t: T| t)
             } else {
@@ -2165,7 +2285,10 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 if sp.paired.contains_key(na.as_str()) {
                     facts.calls.insert(na.clone());
                 }
-                if NORETURN.contains(&na.as_str()) || (0..2).any(|s| last_insn(sp.image(s), p.m[s].resume_pc())) {
+                if NORETURN.contains(&na.as_str())
+                    || sp.noreturn.contains(na.as_str())
+                    || (0..2).any(|s| last_insn(sp.image(s), p.m[s].resume_pc()))
+                {
                     break;
                 }
                 after_call(ctx, job, facts, &mut p, na, k);
@@ -2545,6 +2668,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             !complete(&r.verdict) && *r.facts.saw_internal.borrow()
         })
         .collect();
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        for &i in &first {
+            eprintln!("compare: {} call by call: {:?}", names[i as usize], raw[i as usize].verdict);
+        }
+    }
     if !first.is_empty() {
         redo(&mut raw, &mut notes, first);
     }
