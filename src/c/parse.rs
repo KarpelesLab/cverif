@@ -77,6 +77,9 @@ pub struct Parser<'a> {
     local_inlines: HashMap<u32, bool>,
     /// Likewise the `naked` and `returns_twice` attributes.
     naked_seen: bool,
+    /// Inside a `naked` function made of assembly statements only: the templates so far, or
+    /// None once a statement has operands (then the text alone does not say what the code is).
+    asm_text: Option<Option<String>>,
     returns_twice_seen: bool,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
@@ -199,6 +202,7 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         gnu_inline_seen: false,
         local_inlines: HashMap::new(),
         naked_seen: false,
+        asm_text: None,
         returns_twice_seen: false,
         aligned: 0,
         knr_types: HashMap::new(),
@@ -1056,7 +1060,15 @@ impl<'a> Parser<'a> {
                     // (which then are not ones the front end has a meaning for, see below).
                     let naked = self.naked_seen;
                     let asm_body = naked || self.body_is_asm();
+                    if naked && self.body_is_asm() {
+                        self.asm_text = Some(Some(String::new()));
+                    }
                     let parsed = self.func_body(id, &ft, &d);
+                    if let Some(text) = self.asm_text.take()
+                        && parsed.is_ok()
+                    {
+                        self.prog.funcs[id as usize].asm = text.map(|t| t.into());
+                    }
                     if parsed.is_ok() && naked {
                         let file = self.prog.files.get(d.loc.file as usize).cloned().unwrap_or_default();
                         let f = &mut self.prog.funcs[id as usize];
@@ -1189,6 +1201,7 @@ impl<'a> Parser<'a> {
                     unsupported: None,
                     variadic_def: false,
                     opaque: false,
+                    asm: None,
                 });
                 id
             }
@@ -2109,6 +2122,20 @@ impl<'a> Parser<'a> {
         }
         self.expect(")")?;
         self.expect(";")?;
+        if let Some(all) = &mut self.asm_text {
+            // The body of a function written in assembly: kept as text (see `Func::asm`).
+            match all {
+                Some(t) if lists.iter().all(|l| l.is_empty()) => {
+                    t.push_str(&text);
+                    t.push('\n');
+                }
+                _ => *all = None,
+            }
+            return Ok(Stmt {
+                kind: SK::Block(Vec::new()),
+                loc,
+            });
+        }
         let [outs, ins, clobbers] = lists;
         let memory = clobbers.iter().any(|c| c.1 == "memory");
         // Which operand a `%0` / `%[name]` reference designates: outputs first, then inputs.

@@ -531,6 +531,14 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     for s in &a.sources {
         files.extend(cverif::c::collect_sources(s).map_err(|e| format!("{}: {e}", s.display()))?);
     }
+    // Assembly sources (`.S`, `.s`) named on the command line are compared with the binary
+    // instruction by instruction; they are not C.
+    let is_asm = |f: &std::path::PathBuf| f.extension().is_some_and(|e| e == "S" || e == "s");
+    for f in files.iter().filter(|f| is_asm(f)) {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        a.opts.asm_sources.push((f.display().to_string(), text));
+    }
+    files.retain(|f| !is_asm(f));
     if files.is_empty() {
         return Err("no C source files found".into());
     }
@@ -757,6 +765,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             .collect();
         if !open.is_empty() && matches!(f.status, Status::Proved | Status::Bounded(_)) {
             line.push_str(&format!("  (modulo {})", open.join(", ")));
+        }
+        if f.assembly && matches!(f.status, Status::Proved) {
+            line.push_str("  (assembly: every instruction is the source's)");
         }
         if matches!(f.status, Status::Proved | Status::Bounded(_)) {
             if let Some(g) = &f.given {

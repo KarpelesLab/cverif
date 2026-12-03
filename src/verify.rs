@@ -19,6 +19,9 @@ pub struct Options {
     pub limits: Limits,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
+    /// Assembly source files (name, text): the routines they define are compared with the
+    /// binary instruction by instruction.
+    pub asm_sources: Vec<(String, String)>,
     /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
     /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
@@ -58,6 +61,7 @@ impl Default for Options {
         Options {
             limits: Limits::default(),
             only: Vec::new(),
+            asm_sources: Vec::new(),
             time_limit: Duration::from_secs(300),
             jobs: 0,
             work_limit: 500_000,
@@ -140,6 +144,9 @@ pub struct FuncReport {
     pub given: Option<String>,
     /// Accesses below the stack pointer on the paths explored (see `sym::Hazard`).
     pub hazards: Vec<crate::sym::Hazard>,
+    /// The function is written in assembly and was compared instruction by instruction with
+    /// its source (see `thumb::asm`), not as C.
+    pub assembly: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2548,6 +2555,131 @@ struct FuncOutcome {
     bytes: BTreeSet<u32>,
 }
 
+fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges: &[(u32, u32)]) -> FuncOutcome {
+    FuncOutcome {
+        report: FuncReport {
+            name: name.to_string(),
+            addr,
+            size: image.func_at(addr & !1).map_or(0, |s| s.size),
+            paths: matches!(status, Status::Proved) as usize,
+            status,
+            undefined_paths: 0,
+            millis: 0,
+            sat_calls: 0,
+            conflicts: 0,
+            work: 0,
+            detail: None,
+            modulo: Vec::new(),
+            unconditional: false,
+            cached: false,
+            assumes: Vec::new(),
+            given: None,
+            hazards: Vec::new(),
+            assembly: true,
+        },
+        cov: BTreeSet::new(),
+        bytes: ranges.iter().flat_map(|&(a, b)| a..b).collect(),
+    }
+}
+
+/// Compare the routine at `addr` with the assembly statements `lines` (see `thumb::asm`):
+/// PROVED when every instruction, branch target, literal and data byte of the binary is the
+/// source's and the binary has nothing more, MISMATCH with the first difference otherwise.
+fn assembly_outcome(
+    image: &Image,
+    name: &str,
+    addr: u32,
+    src: &crate::thumb::asm::Source,
+    lines: &[crate::thumb::asm::Line],
+) -> FuncOutcome {
+    use crate::thumb::asm::Fail;
+    let addr = addr & !1;
+    // The older syntax (which GCC uses for inline assembly on processors without Thumb-2)
+    // writes the flag-setting 16-bit instructions without the `s`.
+    let lenient = !src.unified && image.thumb1_only();
+    let m = match crate::thumb::asm::compare(image, lines, addr, lenient) {
+        Ok(m) => m,
+        Err(Fail::Differs(why)) => return assembly_report(image, name, addr, Status::Mismatch(why), &[]),
+        Err(Fail::Unsupported(why)) => {
+            return assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {why}")), &[]);
+        }
+    };
+    // What the symbol covers beyond the source's statements: literals that were compared,
+    // or padding.
+    let end = addr + image.func_at(addr).map_or(0, |s| s.size);
+    let mut ranges = m.ranges.clone();
+    let mut a = m.end;
+    while a < end {
+        if m.ranges.iter().any(|r| a >= r.0 && a < r.1) {
+            a += 1;
+            continue;
+        }
+        let n = if a & 1 == 0 && a + 1 < end { 2 } else { 1 };
+        let fill = image.read(a, n).is_some_and(|b| {
+            b.iter().all(|&x| x == 0) || (n == 2 && matches!(u16::from_le_bytes([b[0], b[1]]), 0xbf00 | 0x46c0))
+        });
+        if !fill {
+            return assembly_report(
+                image,
+                name,
+                addr,
+                Status::Mismatch(format!(
+                    "the binary has code or data at {a:#x} that the assembly source does not have"
+                )),
+                &[],
+            );
+        }
+        ranges.push((a, a + n));
+        a += n;
+    }
+    assembly_report(image, name, addr, Status::Proved, &ranges)
+}
+
+/// The routines of the assembly source files given: every label that is a function of the
+/// image and that the C sources do not define.
+fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> Vec<FuncOutcome> {
+    use crate::thumb::asm::Item;
+    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for (file, text) in &opts.asm_sources {
+        let src = match crate::thumb::asm::parse(text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cverif: warning: {file}: {e}; its routines are not verified");
+                continue;
+            }
+        };
+        let is_func = |n: &str| image.func(n).filter(|s| s.kind == SymKind::Func);
+        let defined = |n: &str| {
+            (prog.funcs.iter().enumerate())
+                .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
+        };
+        for i in 0..src.lines.len() {
+            let Item::Label(name) = &src.lines[i].item else { continue };
+            let Some(sym) = is_func(name) else { continue };
+            if defined(name) || !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
+                continue;
+            }
+            // Several names for one entry (aliases): one routine.
+            if !seen.insert(sym.addr) {
+                continue;
+            }
+            // Up to the next routine: a label that is a function at another address, or a
+            // change of section.
+            let mut j = i + 1;
+            while j < src.lines.len() {
+                match &src.lines[j].item {
+                    Item::Section => break,
+                    Item::Label(n) if is_func(n).is_some_and(|s| s.addr != sym.addr) => break,
+                    _ => j += 1,
+                }
+            }
+            out.push(assembly_outcome(image, name, sym.addr, &src, &src.lines[i..j]));
+        }
+    }
+    out
+}
+
 /// Verify one function.  Calls to functions that are verified on their own are first
 /// compared as events; where that fails because the compiler did not treat a callee as a
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
@@ -2644,6 +2776,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     assumes: Vec::new(),
                     given: None,
                     hazards: Vec::new(),
+                    assembly: false,
                 },
                 cov: BTreeSet::new(),
                 bytes: BTreeSet::new(),
@@ -2878,6 +3011,7 @@ fn verify_attempt(
             assumes: Vec::new(),
             given: None,
             hazards: Vec::new(),
+            assembly: false,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -3862,6 +3996,14 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     };
     crate::timing::mark("cache keys");
     let one = |fid: u32| {
+        // (A routine written in assembly: compared with its text, which costs nothing.)
+        if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
+            let name = &prog.funcs[fid as usize].name;
+            return match crate::thumb::asm::parse(text) {
+                Ok(src) => assembly_outcome(image, name, addr, &src, &src.lines),
+                Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
+            };
+        }
         let key = cache.as_ref().and_then(|c| c.key(fid));
         if let (Some(c), Some(k)) = (&cache, &key)
             && let Some(e) = c.get(k)
@@ -3928,6 +4070,10 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     for o in outs {
         cov.extend(o.cov);
+        bytes.extend(o.bytes);
+        report.funcs.push(o.report);
+    }
+    for o in assembly_files(prog, image, &env, opts) {
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }

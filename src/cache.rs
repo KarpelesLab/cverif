@@ -529,6 +529,7 @@ fn parse(text: &str) -> Option<Entry> {
         assumes: Vec::new(),
         given: None,
         hazards: Vec::new(),
+        assembly: false,
     };
     let (mut cov, mut bytes) = (BTreeSet::new(), BTreeSet::new());
     let mut complete = false;

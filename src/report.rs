@@ -329,6 +329,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if let Some(g) = &f.given {
             let _ = write!(o, ",\"given\":{}", json_str(g));
         }
+        if f.assembly {
+            let _ = write!(o, ",\"assembly\":true");
+        }
         let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
         for (j, m) in f.modulo.iter().enumerate() {
             let _ = write!(

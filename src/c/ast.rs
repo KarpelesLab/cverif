@@ -116,6 +116,9 @@ pub struct Func {
     /// the front end has no meaning for): the function itself cannot be verified, but its
     /// callers treat it like a function defined elsewhere.
     pub opaque: bool,
+    /// The whole body in assembly, statement after statement (a `naked` function made of
+    /// assembly statements without operands): what its machine code must consist of.
+    pub asm: Option<Rc<str>>,
 }
 
 /// One instruction of an inline assembly statement that the front end knows the meaning of: an

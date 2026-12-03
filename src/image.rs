@@ -675,6 +675,12 @@ impl Image {
         )
     }
 
+    /// Built for a processor with the 16-bit Thumb instruction set only (ARMv6-M), by the
+    /// build attributes.
+    pub fn thumb1_only(&self) -> bool {
+        matches!(aeabi_attribute(&self.meta.attributes, 6), Some(11 | 12))
+    }
+
     pub fn object(&self, name: &str) -> Option<&Symbol> {
         self.symbols.iter().find(|s| s.kind != SymKind::Func && s.name == name)
     }
