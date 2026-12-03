@@ -1290,6 +1290,10 @@ pub struct CExec<'a> {
     pub fell_off: bool,
     /// Such calls made from activations still running: (index of the event, depth).
     rt_open: Vec<(usize, usize)>,
+    /// After such a call the path (reads, writes) a volatile local.  Unlike other locals it
+    /// has, after the second return, the value last stored: not the one of the first return
+    /// that the proof of the path assumes.
+    pub rt_volatile: (bool, bool),
     /// Coverage points reached on this path.
     pub cov: Vec<u32>,
     frames: Vec<Frame>,
@@ -1441,6 +1445,7 @@ impl<'a> CExec<'a> {
             rt_ended: Vec::new(),
             fell_off: false,
             rt_open: Vec::new(),
+            rt_volatile: (false, false),
             cov: Vec::new(),
             frames: Vec::new(),
             prev: Vec::new(),
@@ -1923,6 +1928,16 @@ impl<'a> CExec<'a> {
         self.prog().is_volatile(lv.ty) && ctx.region(addr).is_none()
     }
 
+    /// Note an access to a volatile local made after a call that may return twice.
+    fn note_rt_volatile(&mut self, lv: &Expr, write: bool) {
+        if (!self.rt_open.is_empty() || !self.rt_ended.is_empty()) && self.prog().is_volatile(lv.ty) {
+            match write {
+                true => self.rt_volatile.1 = true,
+                false => self.rt_volatile.0 = true,
+            }
+        }
+    }
+
     fn volatile_size(&self, lv: &Expr) -> R<u8> {
         match self.prog().size_of(lv.ty) {
             Some(n @ (1 | 2 | 4)) if self.prog().is_scalar(lv.ty) && !matches!(lv.kind, EK::BitField(..)) => {
@@ -2307,6 +2322,27 @@ impl<'a> CExec<'a> {
                     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }
+                    // Nor is any object larger than PTRDIFF_MAX bytes (GCC and clang create
+                    // none, and compile `p + n` as an offset that has a sign): a count that
+                    // reaches further leaves every object the pointer could point into.
+                    let most = ctx.tm.konst(32, (i32::MAX as u64) / (*es).max(1) as u64);
+                    let ok = ctx.tm.ule(iv, most);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                } else if let Some(c) = ctx.tm.as_const(iv)
+                    && ctx.region(pv).is_none()
+                    && c != 0
+                {
+                    // A step by a known count stays on its side of the pointer: `--s` does
+                    // not come out above `s` (nor `s + 1` below it).
+                    let ok = match (c as u32 as i32) < 0 {
+                        true => ctx.tm.ule(sum, pv),
+                        false => ctx.tm.ule(pv, sum),
+                    };
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
                 }
                 Ok((sum, bounds))
             }
@@ -2383,6 +2419,7 @@ impl<'a> CExec<'a> {
                 if self.observable(ctx, lv, addr) {
                     return self.volatile_read(ctx, lv, addr);
                 }
+                self.note_rt_volatile(lv, false);
                 match p.ty(e.ty) {
                     Type::Record(_) => Ok(addr),
                     _ => {
@@ -2545,6 +2582,7 @@ impl<'a> CExec<'a> {
                     self.volatile_write(ctx, lv, addr, v)?;
                     return Ok(v);
                 }
+                self.note_rt_volatile(lv, true);
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     no_partial_overlap(ctx, addr, v, size);
@@ -2574,6 +2612,10 @@ impl<'a> CExec<'a> {
                 let seq0 = self.access_seq;
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
                 let vol = self.observable(ctx, lv, addr);
+                if !vol {
+                    self.note_rt_volatile(lv, false);
+                    self.note_rt_volatile(lv, true);
+                }
                 let old = if vol {
                     self.volatile_read(ctx, lv, addr)?
                 } else {

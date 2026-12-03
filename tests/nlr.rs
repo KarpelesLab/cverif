@@ -1,0 +1,173 @@
+//! Scans from the end of a buffer (a false alarm on MicroPython's `mp_repl_autocomplete`
+//! built by clang) and protected calls in the style of MicroPython's `nlr_push`: controls
+//! that are proved and binaries with one change that are not.
+//!
+//! Needs `arm-none-eabi-gcc`; the clang configurations run when `clang` is installed.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const CONFIGS: [&[&str]; 4] = [
+    &["arm-none-eabi-gcc", "-mcpu=cortex-m3", "-Os"],
+    &["arm-none-eabi-gcc", "-mcpu=cortex-m0plus", "-O2"],
+    &["clang", "--target=armv6m-none-eabi", "-mcpu=cortex-m0plus", "-Os"],
+    &["clang", "--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-O2"],
+];
+
+fn have(cc: &str) -> bool {
+    Command::new(cc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/nlr")
+        .join(name)
+}
+
+/// Compile under a name of its own, so that tests running at the same time share nothing.
+fn build(src: &Path, config: &[&str], mutant: u32) -> Image {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nlr");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!(
+        "{}-{}.o",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let out = Command::new(config[0])
+        .args(&config[1..])
+        .args(["-mthumb", "-ffreestanding", "-c"])
+        .arg(format!("-DMUTANT={mutant}"))
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    image
+}
+
+fn check(image: &Image, src: &Path) -> Report {
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(image)).expect("parse C");
+    let opts = Options {
+        work_limit: 30_000,
+        jobs: 2,
+        ..Default::default()
+    };
+    verify(&prog, image, &opts)
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| format!("  {:?} {}: {}\n", f.status, f.name, f.status.detail()))
+        .collect()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .status
+}
+
+/// `for (s = str + len; --s >= str;)`: clang tests the sign of `len` first.  That is the
+/// source's loop because the count added to a pointer stays within an object, none of which
+/// is larger than PTRDIFF_MAX, and because a step back does not wrap around address zero.
+#[test]
+fn scan_back_from_the_end() {
+    let src = corpus("scan.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in ["scan_back", "last_set"] {
+            assert!(
+                matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+                "{config:?}: {f}\n{}",
+                describe(&r)
+            );
+        }
+        if config[0] == "clang" && config.contains(&"-Os") {
+            assert_eq!(*status(&r, "scan_back"), Status::Proved, "{config:?}\n{}", describe(&r));
+        }
+        for (mutant, f) in [(1, "scan_back"), (2, "scan_back"), (3, "last_set")] {
+            let r = check(&build(&src, config, mutant), &src);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{config:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// Protected calls: the right binary is proved, and no binary with one change is.  `counted`
+/// keeps a volatile local across the jump back, which the comparison of the first return
+/// cannot vouch for: it is never proved, and the binary that returns the value of the first
+/// return (mutant 4) must not be either.  (Found here: it was, when it kept that value in a
+/// register and so never read the frame.)
+#[test]
+fn protected_calls() {
+    let src = corpus("nlr.c");
+    let controls = [
+        "guarded", "popped", "ordered", "kept", "through", "member", "called", "after",
+    ];
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in controls {
+            assert_eq!(*status(&r, f), Status::Proved, "{config:?}: {f}\n{}", describe(&r));
+        }
+        assert!(
+            matches!(status(&r, "counted"), Status::Inconclusive(_)),
+            "{config:?}\n{}",
+            describe(&r)
+        );
+        for (mutant, f) in [
+            (1, "guarded"),
+            (2, "popped"),
+            (3, "ordered"),
+            (4, "counted"),
+            (5, "kept"),
+            (7, "member"),
+            (8, "called"),
+            (9, "after"),
+        ] {
+            let r = check(&build(&src, config, mutant), &src);
+            let s = status(&r, f);
+            assert!(
+                match mutant {
+                    4 => matches!(s, Status::Inconclusive(_) | Status::Mismatch(_)),
+                    _ => matches!(s, Status::Mismatch(_)),
+                },
+                "{config:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+        // The protected region is in a function of its own, inline or not: one of the two
+        // is wrong.
+        let r = check(&build(&src, config, 6), &src);
+        let wrong = |f: &str| {
+            r.funcs
+                .iter()
+                .any(|x| x.name == f && matches!(x.status, Status::Mismatch(_)))
+        };
+        assert!(
+            wrong("protect") || wrong("through"),
+            "{config:?} mutant 6\n{}",
+            describe(&r)
+        );
+    }
+}

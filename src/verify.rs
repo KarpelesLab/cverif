@@ -342,6 +342,9 @@ struct Job<'a> {
     result_unused: bool,
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
+    /// Some path (reads, writes) a volatile local of the source after such a call (see
+    /// `CExec::rt_volatile`).
+    rt_volatile: std::cell::Cell<(bool, bool)>,
     /// Routines written in assembly: the caller-saved registers each provably leaves alone.
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
 }
@@ -2723,6 +2726,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     )?;
                 }
                 record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
+                let (r, w) = job.rt_volatile.get();
+                job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
                 let res = PathResult {
                     cov: cx.cov.clone(),
                     insns: m.covered.clone(),
@@ -2750,6 +2755,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         ));
     }
     record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
+    let (r, w) = job.rt_volatile.get();
+    job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
     let res = PathResult {
         cov: cx.cov.clone(),
         insns: m.covered.clone(),
@@ -3604,6 +3611,7 @@ fn verify_attempt(
         call_map: Default::default(),
         result_unused,
         rt: Default::default(),
+        rt_volatile: Default::default(),
         asm_keeps: Default::default(),
     };
     let mut retry: Option<u32> = None;
@@ -3629,6 +3637,7 @@ fn verify_attempt(
         why_inconclusive = None;
         crate::explain::report::begin_round();
         job.rt.borrow_mut().clear();
+        job.rt_volatile.set((false, false));
         out.report.paths = 0;
         out.report.undefined_paths = 0;
         loop {
@@ -3843,6 +3852,15 @@ fn verify_attempt(
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
             // The proofs of the paths hold for the first return only: none of them counts.
             out.report.status = Status::Inconclusive(why);
+            out.cov.clear();
+            out.bytes.clear();
+        } else if job.rt_volatile.get() == (true, true) {
+            // A binary that does not read the frame there (it took the value of the first
+            // return from a register) passes the check above and is wrong.
+            out.report.status = Status::Inconclusive(
+                "a call may return a second time: the source reads a volatile local after it and stores to one before a later call, so the value read is the stored one, which the comparison of the first return does not show"
+                    .into(),
+            );
             out.cov.clear();
             out.bytes.clear();
         } else if let Some(why) = inconclusive {
