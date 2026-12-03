@@ -677,7 +677,14 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
         if !image.segment_at(lo).is_some_and(|s| s.exec) {
             continue;
         }
-        let mut ctx = Ctx::new(Limits::default());
+        // A stub makes no decision: the run stops at the first branch that needs one (a
+        // small function with a loop over its inputs would otherwise be followed round the
+        // loop with a solver call per iteration and no budget).
+        let mut ctx = Ctx::new(Limits {
+            max_depth: 0,
+            max_steps: 256,
+            ..Limits::default()
+        });
         let mut regs = [0 as T; 16];
         for (i, r) in regs.iter_mut().enumerate().take(13) {
             *r = ctx.named_sym(&format!("r{i}"), 32);
@@ -734,7 +741,11 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
 /// With `certify`, the solver's answers on the way are checked like those of a proof: a
 /// rejected one is no answer, and the routine then keeps nothing.
 fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
-    let mut ctx = Ctx::new(Limits::default());
+    // (one path without decisions: the run stops at the first branch that needs one)
+    let mut ctx = Ctx::new(Limits {
+        max_depth: 0,
+        ..Limits::default()
+    });
     if certify {
         ctx.prover = crate::bv::Prover::configured(false, true);
     }
