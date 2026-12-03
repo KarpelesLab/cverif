@@ -576,14 +576,15 @@ impl Ctx {
     /// the source, on the path where `y >= 0`, has `x`; no solver should have to compare two
     /// dividers to see that.
     ///
-    /// (The solver then meets terms it has not seen while the path was explored, and can
-    /// take longer over a goal that is false: the gcd mutant of `tests/loops.rs` is found
-    /// with a third more work.  On MicroPython nothing is lost and three functions gained.)
+    /// (With whole values put in, the solver meets terms it has not seen while the path was
+    /// explored, and takes longer over them: they are used where they settle the goal or
+    /// fold a read of memory, see below.)
     fn under_path_facts(&mut self, goal: T) -> T {
         if self.pc.is_empty() {
             return goal;
         }
         let mut facts: HashMap<T, T> = HashMap::new();
+        let mut wide: HashMap<T, T> = HashMap::new();
         for i in 0..self.pc.len() {
             let h = self.pc[i];
             if self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
@@ -595,9 +596,9 @@ impl Ctx {
             };
             if let crate::term::Node::Eq(a, b) = *self.tm.node(h) {
                 if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
-                    facts.insert(a, b);
+                    wide.insert(a, b);
                 } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
-                    facts.insert(b, a);
+                    wide.insert(b, a);
                 }
             }
             let k = self.tm.konst(1, v);
@@ -606,7 +607,39 @@ impl Ctx {
         if facts.is_empty() {
             return goal;
         }
-        self.tm.subst(goal, &facts, &mut HashMap::new())
+        let bits = self.tm.subst(goal, &facts, &mut HashMap::new());
+        if wide.is_empty() || self.tm.is_true(bits) {
+            return bits;
+        }
+        // Whole values are put in where that settles the goal, or folds a read of memory
+        // (the table read at `base`).  Elsewhere the solver is better asked about the terms
+        // it met while the path was explored: the same question about fresh ones cost
+        // twice the work on functions with long paths.
+        facts.extend(wide);
+        let all = self.tm.subst(goal, &facts, &mut HashMap::new());
+        if self.tm.is_true(all) || self.loads(all) < self.loads(bits) {
+            all
+        } else {
+            bits
+        }
+    }
+
+    /// Number of distinct reads of memory in a term (up to a few thousand nodes).
+    fn loads(&self, t: T) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        let mut n = 0;
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let node = self.tm.node(x);
+            if matches!(node, crate::term::Node::Load(..)) {
+                n += 1;
+            }
+            stack.extend(Prover::children_of(node));
+        }
+        n
     }
 
     /// The solver gave up with the assumptions: they can be in its way, and what follows from
