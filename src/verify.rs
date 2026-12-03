@@ -5595,7 +5595,6 @@ fn verify_attempt(
             }
         }
     }
-    let _ = &join_failure;
     let mut induction_note: Option<(&'static str, String)> = None;
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
@@ -5626,8 +5625,10 @@ fn verify_attempt(
             };
             induction_note = Some((code, detail.clone()));
             let sep = if detail.is_empty() { "" } else { ": " };
+            // (and why cutting the function at its joins did not prove it)
+            let joins = join_failure.map_or(String::new(), |f| format!("; joins {}", f.code));
             out.report.status = Status::Bounded(format!(
-                "{why}; {} paths proved; induction {code}{sep}{detail}",
+                "{why}; {} paths proved; induction {code}{sep}{detail}{joins}",
                 out.report.paths
             ));
         }

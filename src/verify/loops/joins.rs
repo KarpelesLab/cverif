@@ -39,7 +39,7 @@ use crate::c::exec::{point, point_parts};
 
 /// Paths sampled to choose the cut points: at least, and at most (as the budget allows).
 const SAMPLES: usize = 12;
-const MAX_SAMPLES: usize = 48;
+const MAX_SAMPLES: usize = 160;
 
 /// Most paths of one segment.
 const MAX_SEGMENT_PATHS: usize = 400;
@@ -366,7 +366,77 @@ fn machine_points(image: &Image, range: (u32, u32)) -> Vec<u32> {
             _ => work.push(next),
         }
     }
-    seen.into_iter().collect()
+    // (A segment starts with the flags unknown: not where the code still tests flags an earlier
+    // instruction set.)
+    seen.into_iter().filter(|&a| !flags_live(image, a, range)).collect()
+}
+
+/// Whether the instructions from `a` on may read a condition flag before setting it (followed
+/// along the way the code falls through).
+fn flags_live(image: &Image, mut a: u32, range: (u32, u32)) -> bool {
+    use crate::thumb::decode::{Cond, DpOp, Op, decode};
+    const N: u8 = 1;
+    const Z: u8 = 2;
+    const C: u8 = 4;
+    const V: u8 = 8;
+    let mut set = 0u8;
+    for _ in 0..24 {
+        if set == N | Z | C | V {
+            return false;
+        }
+        if a < range.0 || a >= range.1 || image.is_data_in_code(a) {
+            return true;
+        }
+        let Some(insn) = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))
+        else {
+            return true;
+        };
+        let next = a.wrapping_add(insn.len as u32);
+        match insn.op {
+            Op::B { cond: Cond::Al, target } => {
+                a = target;
+                continue;
+            }
+            Op::B { cond, .. } => {
+                let reads = match cond {
+                    Cond::Eq | Cond::Ne => Z,
+                    Cond::Mi | Cond::Pl => N,
+                    Cond::Cs | Cond::Cc => C,
+                    Cond::Vs | Cond::Vc => V,
+                    Cond::Hi | Cond::Ls => C | Z,
+                    Cond::Ge | Cond::Lt => N | V,
+                    Cond::Gt | Cond::Le => N | Z | V,
+                    Cond::Al => 0,
+                };
+                if reads & !set != 0 {
+                    return true;
+                }
+            }
+            Op::It { .. } => return true,
+            Op::Dp {
+                op: DpOp::Adc | DpOp::Sbc,
+                ..
+            } => return true,
+            Op::Dp {
+                op: DpOp::Add | DpOp::Sub | DpOp::Rsb,
+                s: true,
+                ..
+            } => set |= N | Z | C | V,
+            Op::Dp { s: true, .. } | Op::ShiftReg { s: true, .. } => set |= N | Z | C,
+            Op::Mul { s: true, .. } => set |= N | Z,
+            // (A call leaves them undefined; a return ends the function.)
+            Op::Bl { .. } | Op::Blx { .. } | Op::Bx { .. } => return false,
+            Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => return false,
+            Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => return false,
+            Op::TableBranch { .. } | Op::Udf | Op::Unsupported(_) => return true,
+            _ => {}
+        }
+        a = next;
+    }
+    true
 }
 
 /// Branch decisions of the `i`-th sampled path: first every branch taken, then none, then
@@ -405,7 +475,7 @@ fn sample(
     let w0 = ctx.work();
     let share = ctx.work_limit.saturating_sub(w0) / 3;
     for i in 0..MAX_SAMPLES {
-        if ctx.check_deadline().is_err() || ctx.work() - w0 > share || (i >= SAMPLES && out.len() >= SAMPLES * 2) {
+        if ctx.check_deadline().is_err() || ctx.work() - w0 > share || out.len() >= SAMPLES * 8 {
             break;
         }
         ctx.limits.max_depth = 64;
@@ -1062,10 +1132,15 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
             ));
         }
         // Every loop needs a cut point inside it, or the segments through it are unbounded.
-        if loops
+        if let Some(l) = loops
             .iter()
-            .any(|l| !chosen.iter().any(|c| l.inside.contains(&point_parts(c.0).0)))
+            .find(|l| !chosen.iter().any(|c| l.inside.contains(&point_parts(c.0).0)))
         {
+            if debug {
+                let blk = &body.blocks[l.head];
+                let line = blk.ops.first().map_or(blk.term_loc.line, |o| o.loc.line);
+                eprintln!("join cuts: no cut in the loop at block {} (line {line})", l.head);
+            }
             return Err(Failure::new("no-cut-pair", "a loop of the source has no cut point", 2));
         }
         let mut cuts: Vec<Cut> = Vec::new();
