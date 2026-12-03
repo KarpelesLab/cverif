@@ -20,7 +20,7 @@
 //! peripheral register, exclusive accesses, operands wider than a register.
 
 use super::*;
-use crate::thumb::asm::{self as tasm, Kind, Opnd, Stmt, Syntax, Target};
+use crate::thumb::assembler::{self as tasm, Kind, Opnd, Stmt, Syntax, Target};
 use crate::thumb::decode::{Addr, Op, Reg, SysOp, decode};
 use crate::thumb::exec::{Callee, Exit, Machine};
 

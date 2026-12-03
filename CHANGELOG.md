@@ -7,21 +7,172 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/KarpelesLab/cverif/compare/v0.0.6...v0.0.7) - 2026-12-03
+
+### Other
+
+- MicroPython rows and floor after the loop relation changes
+- Cuts from path prefixes have a work allowance of their own; the search for a whole path keeps its budget
+- Dispatch loops: tests, mutants and the argument written down; cache format 12
+- Loop facts: a variable only ever given constants stays within them
+- Loop relations hold all their candidates at once; large switches decided by halving; cuts from path prefixes
+- Members of one structure type: only a load against a store with a character type
+- An unknown built-in is not an undeclared function
+- A pointer pinned to one function keeps its inlined-target reading; the bounded sweep always holds what once failed
+- An order that cannot be decided is not a difference; README on library values and evaluation orders; cache format 14
+- A wider sweep as a test; static locals of one name, Boolean results of pointer calls, returned structures aligned below a word
+- Calls of undeclared functions; regression tests for the false alarms, each with wrong binaries
+- A direct call in the binary where the source calls through a pointer: follow the callee if it is not the pointer's target
+- Members of one structure type are apart or the same; more built-ins; strchr in a constant string
+- Orders of evaluation the language leaves open are tried before a difference is reported
+- Library calls a hosted compiler computes itself: isdigit, isascii, toascii, ffs, one-byte memcmp, strchr as memchr
+- A load written [pc, #n] is the literal load the binary has
+- merging after path by path; MicroPython rows on this tip
+- Merging is tried after the exploration path by path, and only where it can pay
+- A library copy whose length a merged region chose is settled by a branch
+- Whole-value path facts only where they settle the goal or fold a read
+
+## [0.0.6](https://github.com/KarpelesLab/cverif/compare/v0.0.5...v0.0.6) - 2026-12-03
+
+### Other
+
+- first MicroPython row on the final tip
+- MicroPython rows with merging, against the current master
+- Cache format 7: the merge switch is part of the key
+- MicroPython rows with merging, measured on the rebased tree
+- A dump explores path by path
+- State merging: README, scoreboard, floor of the MicroPython test
+- State merging: settle merged addresses, resolve decided choices, fall back to paths
+- State merging: small conditional regions without calls become if-then-else terms
+- Profile where the paths of a function come from (CVERIF_DEBUG)
+- Whole values the path fixes are put into the goal
+- Internal functions given narrow unsigned values; a guess at a callee to follow does not replace the result
+- Counts added to pointers stay inside an object; volatile locals across a second return
+- Calls and objects are read through the declaration of the unit that uses them
+- Internal errors name the caller that built an ill-formed term, and the way there
+- Copies of assembly routines; a copy per translation unit test
+- Names at several addresses: aliases of a copy, undecided copies, compiler clones; README
+- A name at several addresses: each call is compared at the copy it reaches
+- function count of the first row
+- README scoreboard and MicroPython floor measured on the rebased tree
+- clang row measured again
+- The object-size assumption does not apply to volatile counters
+- MicroPython floor and scoreboard after the loop work
+- Ask the prover about a constant source value only when the next arrival agrees
+- Counted loops tested with an end pointer: the object-size assumption
+- BOUNDED tells a loop in a callee from no loop at all
+- A path loops when it passes the loop head three times
+- Loop relations over two moving source variables
+- Loop relations: bases read from the source state, equalities the terms do not show
+- Induction across a loop with locals visible to external code
+- BOUNDED says why induction found no proof
+- tests, README: floors for the patch review, discovery numbers and limits
+- an internal error has no counterexample to replay
+- compare routes, replayed counterexamples, measured numbers
+- inferred linker symbols, what conditional names rest on, coverage recount
+- a counterexample that does not reproduce makes the verdict INCONCLUSIVE
+- run the counterexample of a DIFFERENT verdict on both functions
+- decide each pair by the cheapest means that decides it
+- a function that follows a referenced table is not data
+- what is not proved on MicroPython, after this branch
+- Cache format 6
+- Path facts about single bits only, and only where they settle a goal; clones no interface fits stay unlisted
+- The alignment of a local is stated for arrays and structures only
+- A call through a pointer to a function the binary has no symbol for is that function
+- Formatting; a name for the map of assembly blocks
+- assembly sources and blocks, second returns into inlined callers, clones
+- Functions GCC keeps only as a clone are verified against the clone
+- Path facts in goals, complements in sums, aligned locals, pinned assembly callees
+- Unreachable bytes after an assembly routine that never falls through are not a difference
+- Inline assembly inside C functions, compared as blocks of instructions
+- Routines written in assembly are compared with their source instruction by instruction
+- Values computed from the address of a local; pointers into locals stay inside them
+- Structures that LLVM splits into one object per member are located member by member
+- Second returns into inlined functions; a structure passed across translation units
+- divisions of one width; timing mark for the library contracts
+- Internal errors are per-function results in compare and discovery too; ledger in the scoreboard
+- Count each definition once, only what has code; compare fortify flags, hang stores, library definitions
+- Changelog without merge entries
+
+## [0.0.5](https://github.com/KarpelesLab/cverif/compare/v0.0.4...v0.0.5) - 2026-12-03
+
+### Other
+
+- test module last
+- The verifier's panic hook leaves other panics alone
+- MicroPython scoreboard after the alias-query work
+- the provenance column of a recovered table is read back; README numbers
+- names that share code are one callee; discover: ambiguous matches, retraction prefers the unproved name; tests and README
+- When the solver gives up with the no-UB assumptions, what the path alone proves stands
+- mid-size stripped image test; tests verify as the command line does
+- tests reduced from the patch review (moved code and data, load/store order, a source per image, a patch that moves the layout); flagless pointer comparisons
+- differences that need overlapping accesses, tables of pointers, callees followed one at a time, a source per image; discover: weak matches, names taken back by verification
+- Folded functions and shared run-time routines; fuzz generator fix
+- the generator of overlapping bit fields does not ask for an extract of no bits
+- A panic while verifying one function is an INCONCLUSIVE 'internal error' for it
+- identical functions folded by the compiler or the linker
+- Ask with the no-UB assumptions from the start; equality of a sum with a constant stays bitwise
+- Aliased function symbols: calls are compared by the code they reach, not by name
+- A static function with a global alias is not fitted to the calls in its unit
+- sums share one base, comparisons with a constant are intervals of it
+- Name the assumption when a call to the program's own memcpy is read as the library's
+- ignored reproducer for a plain store before an endless loop
+- character members of two structure types are the compilers' reading; README
+- calls whose return address is padding before data do not return; code that decides on call garbage is dead; a witness for differing calls
+- the cache directory is trusted; stores before an endless loop
+- Memory below the stack pointer does not survive an instruction that takes an exception
+- pointers of the new image in comparisons, composite values and stored words; functions that cannot return
+- fitted functions, aliasing tiers, callee facts, endless loops, cache
+- Returned-parameter fact not for replaceable callees; cache key covers may_alias, coverage points and borrowed parameters; note on recovered symbol tables
+- Callers' constants converted as the call converts them; fitted functions rest on their callers; struct-type aliasing only in the compilers' model
+- Internal functions fitted to their callers: an unused unreadable helper does not disable it
+
+## [0.0.4](https://github.com/KarpelesLab/cverif/compare/v0.0.3...v0.0.4) - 2026-12-02
+
+### Other
+
+- MicroPython scoreboard with the loop work on the merged tree
+- MicroPython numbers and floors on the merged tree
+- clang scoreboard after the strict-aliasing default
+- CHANGELOG is generated by release-plz: drop the manual entries
+- Loop work: lint, MicroPython numbers and floors, README limits
+- README, changelog: cache and discovery at scale
+- read-only objects equal up to pointers as a greatest fixpoint; same-instructions check; width-specific names for escaped slots
+- Callees not in the image are compared as calls; an attempt that is not retried has no culprit
+- Return values: keep the two-input probe, on a small budget; discovery comparison leaves out the start-up code
+- firmware loop shapes with 21 mutants over four toolchains
+- Coverage by directory and by object at scale; notes on unproved names; lint
+- Discovery at scale, proof cache, faster startup
+- aligned accesses of one size are the same bytes or disjoint
+- Report the aliasing rules the source was held to; README: strict aliasing, internal functions, library names
+- Callees compared as calls: a returned parameter is known, struct padding is not compared, strcmp of literals
+- Program-defined memcpy/memset as library calls, __aeabi_memclr, literal labels, frozen pointers
+- clang builds are verified under the typed-memory assumption
+- hazards, endless loops, sizeof of variable type names, MicroPython numbers
+- Objects whose address a callee receives must be aligned for their type
+- Accesses below the stack pointer are hazards, not mismatches; --strict-stack
+- Weak definitions in object files are never followed nor relied upon
+- Endless loops are an end of the path on both sides
+- Registers an assembly routine keeps: analyse the routine the call reaches
+- scope of the structure and fortified-call assumptions; mutate: defines from the environment
+- Loop proofs: deeper exploration when shallow paths are cut short, cut points at any block boundary, facts about source expressions
+- Borrowed pointer parameters; callees the model cannot execute stay call events
+- Internal functions fitted to their callers
+- Second red-team pass: storage reused for another structure type, coverage of setjmp refusals, tests
+- Strict aliasing as compilers implement it is the default; unsequenced side effects
+- function pointers in data reached from code, adr+ldr pc tables, indirect tail calls; phase timings
+- The binary's value is only asked of the solver once the source value is a literal address
+- Fortified calls: the size argument must not stop a defined call; setjmp: stack released before a later call; vacuity audit
+- sizeof of a type name with a variable array bound
+
 ## [0.0.3](https://github.com/KarpelesLab/cverif/compare/v0.0.2...v0.0.3) - 2026-12-02
 
 ### Other
 
 - MicroPython numbers after the merge
-- Merge master (VLAs, alloca, inline assembly, returns-twice) into wt-upy
-- Merge branch 'wt-vla'
-- Merge fixes: formatting, lint, MicroPython floors
-- Merge branch 'master' into wt-upy
 - trying cverif on MicroPython
-- Merge remote-tracking branch 'origin/master'
-- Merge master into wt-upy
 - Addresses within one local object compare by offset
 - walk the new expression kinds (alloca, assembly events)
-- Merge master into wt-vla
 - Report what each modular result rests on; mutant tests for calls compared as calls and for cross-unit type compatibility
 - Structural type compatibility across units, store-against-load aliasing, pointer arithmetic does not wrap, --typed-memory, --no-modular
 - 16-bit branch relocations at the end of a section
@@ -52,92 +203,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Unknown helper results are a function of the helper's arguments
 - compare-mode pairs; object files written under unique names
-- Merge master into wt-redteam
 - build objects atomically (parallel tests raced on the same file)
 - keep the l_crc8 mutant as a regression object
 - Loop-step paths measure the frame from the entry stack pointer
 - explanations, nested stack escapes, return garbage, tests and README
-- Merge master (a5bdeeb) into wt-bin2bin
-- Merge master into wt-redteam
 - step budget, README section
-- Merge branch 'master' into wt-redteam
-- Merge branch 'master' into wt-bin2bin
 - Binary-to-binary comparison: tests, pairing of statics, table pointers, three-way callers
 - parameter names for narrow arguments
-- Merge master (35932aa) into wt-explain
 - Binary-to-binary comparison: cverif --compare old new [sources]
 - no trailing padding after terms without a value
 - Fuzzing of bounded products and their ranges
 - Expose the symbolic representation: --explain, --dump, --dump-binary
-- Merge branch 'master' into wt-arith
 - Product ranges, range-decided comparisons, magic division of bounded products, narrowed signed division; realworld gaps shrunk
 - loops that go wrong late, in an unrolled copy or one step past the exit must not be proved by induction
-- Merge master (86e9855) into wt-bin2bin
-- Merge master into wt-redteam
 - Machine hooks for binary-to-binary comparison: address remapping and peripheral access log
 - parse with the ABI variant the binary records
 - Shrink verification thread stacks from 512 MB to 32 MB; README: loops by induction
 - Cap the prover's circuit size; mutation campaigns limited to 8 threads and tight budgets
-- Merge master (front end) into wt-loops; one activation path for functions and proof segments
-- Merge master into wt-arith
 - Fix overflow in the signed range of wide sums (found by the fuzzer); regression test
 - binaries that are right only under over-broad aliasing / non-null / frozen-static assumptions; far-sp stores; realistic corpus in the campaign
-- Merge branch 'master' into wt-redteam
 - A store a megabyte or more below the entry stack pointer is not in the frame
-- Merge master (memory model) into wt-loops; induction respects exposure, guards, restrict and stack clobbers
-- Merge master (8ccbd69) into wt-front
-- Merge branch 'master' into wt-redteam
 - Loop induction under work budgets: half of the remaining work and time, forget solver give-ups afterwards
-- Merge master into wt-arith
 - Targeted fuzzing of the arithmetic normal forms; pointer differences divided whole
 - Realistic corpus regression test; #if unsigned arithmetic, variadic macro arguments, offsetof subscripts
-- Merge master into wt-alias
 - lint, callee result shaping in the concrete comparison
 - Firmware inputs: .bss has no load image; refuse HEX/S-record files that give an address two values
-- Merge master into wt-front; --list-unsupported, quiet EPIPE, conformance tests
 - Helper models: keep the defined result where the path excludes the undefined case; work limits in red-team tests
-- Merge master into wt-alias; memory corpus moved to tests/corpus/memory
 - Arithmetic corpus test matrix and arithmetic mutants
-- Merge branch 'master' into wt-arith
 - Double-word division by divisors of 2^32-1, clz zero tests, linear forms for arithmetic done in halves
-- Merge branch 'master' into wt-redteam
 - Runtime helpers return an unknown value where their result is undefined
 - Exact pointer differences; structures do not overlap unrelated objects; Clang local statics
-- Merge branch 'master' into wt-loops
-- Merge performance work: parallel verification, work budgets, solver shortcuts
 - Front end: per-function unsupported, variadic definitions, statement expressions, typeof, _Generic, K&R, wide strings, aligned, preprocessor extensions
-- Merge branch 'master' into wt-redteam
 - relocation retargeting; pointer arguments, structure padding and undefined conversions in the concrete comparison
-- Merge branch 'master' into wt-loops
 - Loop induction: peeled and unrolled loops, refined linear facts, branch-condition facts, tests
 - describe the memory model and --mmio
 - Red-team tests: adversarial binaries, coverage arithmetic, sampled mutation campaign
 - Linked ELF: the section view must match what the program headers load
 - Report stores outside the structure-result object as a mismatch
 - Memory model: stack ownership, peripheral accesses, padded structure arguments
-- Merge master into wt-link; firmware tests (gcc and clang, every input form, mutants, byte patches)
-- Merge master into wt-loops
-- Merge branch 'master' into wt-perf
-- Merge branch 'master' into wt-redteam
 - Report stores into the caller's stack frame as a mismatch
 - Refuse architecturally unpredictable encodings and interworking branches to even addresses
 - Machine-code mutation campaign tool (examples/mutate)
 - build-configuration report (compiler, target, flags, contradictions)
 - Probe only arithmetic-heavy queries, with throttling; document limits
-- Merge master into wt-arith
 - fix multiplier operand roles by significant bits
-- Merge master into wt-alias
-- Merge master into wt-perf
-- Merge master into wt-detect; share one .ARM.attributes parser
 - identify compiler, target and build flags with evidence (work in progress)
-- Merge master into wt-front
 - Prove input-dependent loops by induction over a cut-point simulation relation
 - C-side aliasing guarantees: TBAA, restrict, frozen statics, non-null dereference, distinct objects
 - Const objects are not stored to; more realistic corpus modules (wip)
-- Merge branch 'master' into wt-link
 - state precisely what proofs and counterexamples rest on
 - Parallel verification, deterministic work budgets, counterexample candidates
-- Merge master into wt-link
 - String literals located through data pointers and compared by content; unlocated objects never give a mismatch
 - Remainder tests, widening multiplies, narrow arguments, disjoint-or and extract/concat merges
 - Whole-firmware inputs: per-unit symbol binding, linked ELF details, HEX/S-record/map
@@ -158,8 +273,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Firmware profiles: clang and gcc, ROPI/RWPI, Cortex-M0+/M35P, all -O levels
 - Bump actions/upload-artifact from 4 to 7 in the actions group
 - update limits and test description
-- Merge external-call work: escaping locals, runtime helpers, Cortex-M0/M4
-- Merge master; structures returned through memory by external functions
 - formatting and lint
 - Core fuzzing: memory shapes, seeds; fix mixed-width load addresses
 - Fuzz the term normaliser and the prover against a reference semantics; fix two unsound rewrites

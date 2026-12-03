@@ -1,0 +1,12 @@
+[changelog]
+# Merge commits are not changes: keep them out of the changelog.
+commit_parsers = [
+    { message = "^Merge ", skip = true },
+    { message = "^feat", group = "added" },
+    { message = "^changed", group = "changed" },
+    { message = "^deprecated", group = "deprecated" },
+    { message = "^removed", group = "removed" },
+    { message = "^fix", group = "fixed" },
+    { message = "^security", group = "security" },
+    { message = ".*", group = "other" },
+]

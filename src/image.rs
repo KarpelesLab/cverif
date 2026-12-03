@@ -735,8 +735,26 @@ impl Image {
         self.symbols.iter().find(|s| s.kind == SymKind::Func && s.name == name)
     }
 
+    /// The function symbol at `addr`.  Code may have several names; of a run-time routine
+    /// that serves as both `__aeabi_uidiv` and `__aeabi_uidivmod` (one routine that leaves
+    /// the quotient and the remainder), the name that promises more is the one to go by:
+    /// a caller may be using either result.
     pub fn func_at(&self, addr: u32) -> Option<&Symbol> {
-        self.symbols.iter().find(|s| s.kind == SymKind::Func && s.addr == addr)
+        let mut at = (self.symbols.iter()).filter(|s| s.kind == SymKind::Func && s.addr == addr);
+        let first = at.next()?;
+        if first.name.ends_with("divmod") {
+            return Some(first);
+        }
+        Some(
+            at.find(|s| s.name.starts_with("__aeabi_") && s.name.ends_with("divmod"))
+                .unwrap_or(first),
+        )
+    }
+
+    /// Built for a processor with the 16-bit Thumb instruction set only (ARMv6-M), by the
+    /// build attributes.
+    pub fn thumb1_only(&self) -> bool {
+        matches!(aeabi_attribute(&self.meta.attributes, 6), Some(11 | 12))
     }
 
     pub fn object(&self, name: &str) -> Option<&Symbol> {

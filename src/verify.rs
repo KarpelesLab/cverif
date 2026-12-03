@@ -11,7 +11,7 @@ use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod ct_hooks;
@@ -22,8 +22,17 @@ use ct_hooks::{ct_event, ct_helper};
 #[derive(Clone, Debug)]
 pub struct Options {
     pub limits: Limits,
+    /// (Set by the verifier.)  The function is compared with a clone that is not handed
+    /// this parameter: see `bind_clones`.
+    pub dropped: Option<u32>,
+    /// (Set by the verifier.)  Verify the copy of the function that the image has at this
+    /// address instead of the one the function is bound to: see `resolve_ambiguous`.
+    pub at: Option<u32>,
     /// Verify only these functions (all when empty).
     pub only: Vec<String>,
+    /// Assembly source files (name, text): the routines they define are compared with the
+    /// binary instruction by instruction.
+    pub asm_sources: Vec<(String, String)>,
     /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
     /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
@@ -47,10 +56,23 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
-    /// Assume that memory is only ever accessed with one type (no storage is reused for
-    /// another type by storing to it): what compilers that do not implement the C rule
-    /// for allocated storage rely on when they reorder two stores of different types.
-    pub typed_memory: bool,
+    /// Where the exploration path by path runs out of budget on a function whose paths
+    /// mostly come from small conditional regions without calls, try once more with those
+    /// regions merged into if-then-else terms on both sides (`--no-merge` turns it off; see
+    /// `verify_function`).
+    pub merge: bool,
+    /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
+    /// merged exploration says by itself, for measurements and for the tests of merging.
+    pub merge_only: bool,
+    /// Which of the evaluation orders the language leaves open the source is run with
+    /// (`sym::ORDER_*`).  Set by the driver: a difference found with one order is reported
+    /// only if the other orders do not prove the function.
+    pub order: u8,
+    /// Keep results in this directory and reuse those whose key still fits (see `cache`).
+    pub cache: Option<std::path::PathBuf>,
+    /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
+    /// them off).
+    pub aliasing: crate::c::exec::Aliasing,
     /// Certify every UNSAT answer: the solver logs a clausal proof and the independent
     /// checker of [`crate::certify`] must accept it (`--certify`; on by default when the
     /// environment variable `CVERIF_CERTIFY` is set).  A function for which a check fails is
@@ -79,7 +101,10 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             limits: Limits::default(),
+            dropped: None,
+            at: None,
             only: Vec::new(),
+            asm_sources: Vec::new(),
             time_limit: Duration::from_secs(300),
             jobs: 0,
             work_limit: 500_000,
@@ -87,9 +112,13 @@ impl Default for Options {
             dump: 0,
             deadline: None,
             modular: true,
-            typed_memory: false,
+            merge: true,
+            merge_only: false,
+            order: 0,
+            aliasing: Default::default(),
             check_solver: false,
             certify: certify_by_default(),
+            cache: None,
             mmio: DEFAULT_MMIO.to_vec(),
             no_snan: false,
             ct: Default::default(),
@@ -164,6 +193,24 @@ pub struct FuncReport {
     pub modulo: Vec<(String, String)>,
     /// Proved, and so is (in the same sense) everything in `modulo`.
     pub unconditional: bool,
+    /// The result was taken from the cache (see `Options::cache`), not established by this run.
+    pub cached: bool,
+    /// Assumptions beyond the letter of the C standard that a proof of this function needed:
+    /// `strict-aliasing` is the compilers' reading of the aliasing rules (see
+    /// `c::exec::Aliasing::Compiler`).
+    pub assumes: Vec<String>,
+    /// The function was only verified for the argument values its callers pass (a function
+    /// with internal linkage whose address is not taken): which ones, in words.
+    pub given: Option<String>,
+    /// Accesses below the stack pointer on the paths explored (see `sym::Hazard`).
+    pub hazards: Vec<crate::sym::Hazard>,
+    /// The function is written in assembly and was compared instruction by instruction with
+    /// its source (see `thumb::asm`), not as C.
+    pub assembly: bool,
+    /// The function is a routine of the C library or of the compiler's run-time library that
+    /// the image has without source, verified against what the name promises (see
+    /// `library`): what that is, in words.
+    pub library: Option<&'static str>,
     /// How the result was obtained when not by symbolic execution (e.g. "by identity with the
     /// asm text" for a naked function).
     pub note: Option<String>,
@@ -189,14 +236,34 @@ pub struct AsmLint {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub funcs: Vec<FuncReport>,
+    /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
+    pub aliasing: &'static str,
     /// Source coverage points: (proved, total).
     pub src: (usize, usize),
     /// Code bytes of the binary: (proved, total).
     pub bin: (usize, usize),
+    /// Of the proved bytes, those that are constants equal to the source's (initial values of
+    /// objects and string literals) rather than code or data a proved path reads.
+    pub bin_constants: usize,
+    /// Library functions the program defines itself and whose definition was found not to do
+    /// what the library's does, although its callers were compiled to rely on that.
+    pub library_differs: Vec<String>,
+    /// Library routines of the image that results rest on (see `FuncReport::modulo`) and whose
+    /// code was not verified, because cverif has no statement of what they do: (name, size).
+    pub library_trusted: Vec<(String, u32)>,
+    /// Linker stubs between a call and its target, each proved to be a jump there.
+    pub veneers: usize,
     /// Binary functions that no verified path reaches: (name, size).
     pub unmatched: Vec<(String, u32)>,
-    /// Source functions that have no symbol in the binary and were not reached through a caller.
+    /// Source functions with no code in the binary: no symbol, and nothing that has code calls
+    /// them.  Each definition once; their statements are outside the source total.
     pub absent: Vec<String>,
+    /// How many coverage points the `absent` functions have.
+    pub absent_points: usize,
+    /// Statements of functions that do have code which a constant condition rules out
+    /// (`if (0)`, a feature configured out): no code exists for them, so they are outside the
+    /// source total.  (file, line, function).
+    pub src_no_code: Vec<(String, u32, String)>,
     /// Initialised data that differs between source and binary.
     pub data_issues: Vec<String>,
     /// Number of source-defined objects whose initial contents were compared.
@@ -316,10 +383,28 @@ struct PathResult {
     data: Vec<(u32, u8)>,
 }
 
+/// What a proved path covers: what both sides executed outright, and of the regions that
+/// were merged the arms some input of the path takes.
+fn path_result(ctx: &mut Ctx, cx: &CExec, m: &Machine) -> PathResult {
+    let mut res = PathResult {
+        cov: cx.cov.clone(),
+        insns: m.covered.clone(),
+        data: m.data_covered.clone(),
+    };
+    for arm in ctx.feasible_arms() {
+        res.cov.extend(arm.cov);
+        res.insns.extend(arm.insns);
+        res.data.extend(arm.data);
+    }
+    res
+}
+
 /// Stack words of variable arguments modelled for a variadic function under verification.
 const VA_STACK_WORDS: u32 = 8;
 
 struct Job<'a> {
+    /// Where the function's assembly blocks are in its code (see `Machine::blocks`).
+    blocks: std::sync::Arc<crate::thumb::exec::Blocks>,
     prog: &'a Program,
     image: &'a Image,
     env: &'a CEnv<'a>,
@@ -357,11 +442,25 @@ struct Job<'a> {
     targets: std::cell::RefCell<Vec<(usize, T)>>,
     /// Every opaque function some path of the source called.
     used: std::cell::RefCell<BTreeSet<u32>>,
+    /// The further copies of opaque functions (see `CEnv::copies`) that some path of the
+    /// binary called, by address.
+    used_at: std::cell::RefCell<BTreeSet<u32>>,
+    /// Names given to several addresses (see `CEnv::one_name`) under which a call was compared.
+    one_name_used: std::cell::RefCell<BTreeSet<String>>,
+    /// Library routines the image has code for and no source, whose meaning some path relied
+    /// on (see `library`).
+    lib_used: std::cell::RefCell<BTreeSet<String>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
+    /// The result of the function under verification is used by none of its callers and is
+    /// not compared.
+    result_unused: bool,
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
+    /// Some path (reads, writes) a volatile local of the source after such a call (see
+    /// `CExec::rt_volatile`).
+    rt_volatile: std::cell::Cell<(bool, bool)>,
     /// Routines written in assembly: the caller-saved registers each provably leaves alone.
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
     /// Recursive calls have the value the binary's code computes (see `CExec::machine_model`).
@@ -374,11 +473,20 @@ struct Job<'a> {
 #[derive(Clone, Debug)]
 struct CallMap {
     /// For each argument of the source's call, its position among the binary's arguments
-    /// (which are all single words).
+    /// (which are all single words); `GONE` for an argument the entry point does not take
+    /// because it stands for one value of it, zero (`__aeabi_memclr`).
     pos: Vec<usize>,
     /// The entry point returns nothing: the binary cannot use the function's result.
     void: bool,
+    /// A fortified `printf` function: the register that holds its flag.
+    flag: Option<usize>,
+    /// `memchr` for `strchr` in a string constant: the third register holds the length of
+    /// the string in the first, with its terminator.
+    whole_string: bool,
 }
+
+/// See `CallMap::pos`.
+const GONE: usize = usize::MAX;
 
 impl CallMap {
     /// The entry point `name` when the source calls `plain` with `n` arguments.
@@ -387,28 +495,59 @@ impl CallMap {
             name.strip_prefix(stem)
                 .is_some_and(|rest| matches!(rest, "" | "4" | "8"))
         };
+        let mut flag = None;
         let (pos, void): (Vec<usize>, bool) = match plain {
             "memcpy" if n == 3 && aeabi("__aeabi_memcpy") => (vec![0, 1, 2], true),
             "memmove" if n == 3 && aeabi("__aeabi_memmove") => (vec![0, 1, 2], true),
             // `__aeabi_memset(dest, n, c)`.
             "memset" if n == 3 && aeabi("__aeabi_memset") => (vec![0, 2, 1], true),
+            // `__aeabi_memclr(dest, n)` is `memset(dest, 0, n)`.
+            "memset" if n == 3 && aeabi("__aeabi_memclr") => (vec![0, GONE, 1], true),
+            // `strchr(s, c)` in a string whose length the compiler knows is
+            // `memchr(s, c, strlen(s) + 1)`: the terminator is part of what `strchr` searches.
+            "strchr" if n == 2 && name == "memchr" => {
+                return Some(CallMap {
+                    pos: vec![0, 1],
+                    void: false,
+                    flag: None,
+                    whole_string: true,
+                });
+            }
             _ => {
                 // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
                 let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
                 let &(_, at) = FORTIFIED_PRINTF
                     .iter()
                     .find(|f| f.0 == plain && fortified == Some(plain))?;
+                flag = Some(at);
                 ((0..n).map(|i| if i < at { i } else { i + 2 }).collect(), false)
             }
         };
-        Some(CallMap { pos, void })
+        Some(CallMap {
+            pos,
+            void,
+            flag,
+            whole_string: false,
+        })
     }
 }
 
 impl Job<'_> {
+    /// Is `f` an internal function whose result none of its callers uses, with a local
+    /// symbol in the binary?
+    fn unused_result(&self, f: u32) -> bool {
+        unused_result(self.env, self.image, f)
+    }
+
     /// The opaque callee whose treatment as an event most likely made the current path
     /// fail: the one the binary was expected to call next, or else the last one it called.
     fn culprit(&self, ctx: &mut Ctx) -> Option<u32> {
+        // An attempt that is not to be retried has no culprit: its failures are the result.
+        // (Without this an attempt with callees the linker may replace, run to its end,
+        // stopped at the first failure and was read as having proved the function.)
+        if !self.modular {
+            return None;
+        }
         if let Some(f) = self.stray.get() {
             return Some(f);
         }
@@ -426,16 +565,70 @@ impl Job<'_> {
     }
 }
 
+/// Function symbols that share an address are names of one piece of code, and a call is
+/// identified by the code it reaches, not by the name written at the call site.
+///
+/// A function the source only declares, whose symbol is where a function the source defines
+/// was placed, is that definition under another name (`__attribute__((alias))`, an alias made
+/// by the linker): calls to it are calls to the definition.  Where no definition is known,
+/// every name of the address stands for the first one in the symbol table, which is how the
+/// binary's side of a call is named.  A weak symbol is left alone: the linker may still put
+/// other code behind that name.
+fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
+    let funcs = || image.symbols.iter().filter(|s| s.kind == SymKind::Func);
+    let weak = |n: &str| image.meta.weak_funcs.iter().any(|w| w == n);
+    let mut count: HashMap<&str, u32> = HashMap::new();
+    let mut first: HashMap<u32, &str> = HashMap::new();
+    for s in funcs() {
+        *count.entry(s.name.as_str()).or_default() += 1;
+        // (The name `Image::func_at` gives: the one the binary's side of a call gets.)
+        if let Some(f) = image.func_at(s.addr) {
+            first.entry(s.addr).or_insert(f.name.as_str());
+        }
+    }
+    for s in funcs() {
+        let to = first[&s.addr];
+        // (Code the source defines is known by the function placed there, not by a name.)
+        if env.addr_to_func.contains_key(&s.addr) || env.copies.contains_key(&s.addr) {
+            continue;
+        }
+        if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
+            env.canon.insert(s.name.clone(), to.to_string());
+        }
+    }
+    env.alias_of = vec![None; prog.funcs.len()];
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() || f.is_static || weak(&f.name) {
+            continue;
+        }
+        if count.get(&*f.name) != Some(&1) {
+            continue;
+        }
+        let Some(addr) = image.func(&f.name).map(|s| s.addr) else {
+            continue;
+        };
+        // (Also where a further copy of the definition was placed: see `resolve_ambiguous`.)
+        let Some(&def) = env.addr_to_func.get(&addr).or_else(|| env.copies.get(&addr)) else {
+            continue;
+        };
+        let d = &prog.funcs[def as usize];
+        if def as usize != fid && d.body.is_some() && prog.funcs_may_be_compatible(&f.ty, &d.ty, 0) {
+            env.alias_of[fid] = Some(def);
+        }
+    }
+}
+
 /// Functions a caller may treat as an observable call instead of following their code: the
 /// source defines them, the binary has their code under a symbol of exactly that name (not
 /// a clone the compiler specialised, whose interface differs), and no other function symbol
 /// shares the name.  Each is verified on its own against the standard calling convention.
 fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
     let mut count: HashMap<&str, u32> = HashMap::new();
-    let mut at: HashMap<u32, &str> = HashMap::new();
+    // (Every name the code at an address has: aliases share it.)
+    let mut at: HashSet<(u32, &str)> = HashSet::new();
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         *count.entry(s.name.as_str()).or_default() += 1;
-        at.entry(s.addr).or_insert(s.name.as_str());
+        at.insert((s.addr, s.name.as_str()));
     }
     prog.funcs
         .iter()
@@ -443,10 +636,90 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
         .map(|(fid, f)| {
             f.body.is_some()
                 && f.ty.proto
-                && env.func_addr[fid].is_some_and(|a| at.get(&a) == Some(&&*f.name))
-                && count.get(&*f.name) == Some(&1)
+                && env.func_addr[fid].is_some_and(|a| {
+                    // (Of identical functions folded into one piece of code, one stands for
+                    // that code in calls; the others are followed.)
+                    at.contains(&(a, &*f.name)) && env.addr_to_func.get(&a) == Some(&(fid as u32))
+                })
+                && (count.get(&*f.name) == Some(&1)
+                    // (Several symbols of that name, each a copy of this function that is
+                    // verified on its own: see `resolve_ambiguous`.)
+                    || (image.symbols.iter())
+                        .filter(|s| s.kind == SymKind::Func && s.name == *f.name)
+                        .all(|s| env.func_addr[fid] == Some(s.addr) || env.copies.get(&s.addr) == Some(&(fid as u32))))
         })
         .collect()
+}
+
+/// How a further copy of a function is listed: `name @ address`.
+pub(crate) fn copy_name(name: &str, addr: u32) -> String {
+    format!("{name} @ {addr:#x}")
+}
+
+/// Linker stubs: code the linker put between a call and a function that the call
+/// instruction cannot reach (`__f_veneer`), or any other piece of code that does nothing
+/// but go on at a fixed address.  A call to such a stub is a call to its target.
+///
+/// What makes a stub one is what its code does, not its name: run from its first
+/// instruction with every register unknown, it reaches, without a choice, a jump to one
+/// constant address outside itself, with every register but `ip` (which the procedure call
+/// standard gives to exactly this use between a call and its target), the stack pointer,
+/// the link register and the flags as they were, and having stored nothing but below the
+/// stack pointer (a scratch slot it has released again).  Whatever the target then does,
+/// it does as if called directly.
+pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    for sym in &image.symbols {
+        if sym.kind != SymKind::Func || sym.size == 0 || sym.size > 32 || image.externals.contains_key(&sym.addr) {
+            continue;
+        }
+        let (lo, hi) = (sym.addr & !1, (sym.addr & !1) + sym.size);
+        if !image.segment_at(lo).is_some_and(|s| s.exec) {
+            continue;
+        }
+        let mut ctx = Ctx::new(Limits::default());
+        let mut regs = [0 as T; 16];
+        for (i, r) in regs.iter_mut().enumerate().take(13) {
+            *r = ctx.named_sym(&format!("r{i}"), 32);
+        }
+        regs[13] = ctx.private_base("SP0");
+        regs[14] = ctx.named_sym("LR0", 32);
+        regs[15] = ctx.tm.konst(32, 0);
+        let mut m = Machine::new(&mut ctx, lo, regs);
+        let flags = m.flags_id();
+        let target = std::cell::Cell::new(None);
+        let classify = |a: u32| {
+            if (lo..hi).contains(&a) {
+                Callee::Internal
+            } else {
+                target.set(Some(a));
+                Callee::External("?".into())
+            }
+        };
+        let Ok(Exit::Call { .. }) = m.run(&mut ctx, image, regs[14], &classify) else {
+            continue;
+        };
+        let kept = (0..15).all(|i| i == 12 || m.regs[i] == regs[i]);
+        let below = |ctx: &mut Ctx, w: &crate::sym::Write| {
+            w.havoc.is_none()
+                && ctx
+                    .tm
+                    .const_diff(w.addr, regs[13])
+                    .is_some_and(|d| (d as u32 as i32) < 0)
+        };
+        let stores: Vec<crate::sym::Write> = m.mem.private.values().flatten().cloned().collect();
+        if kept
+            && ctx.decisions.is_empty()
+            && m.flags_id() == flags
+            && m.mem.world.is_empty()
+            && stores.iter().all(|w| below(&mut ctx, w))
+            && let Some(t) = target.get()
+            && image.segment_at(t & !1).is_some_and(|s| s.exec)
+        {
+            out.insert(lo, t & !1);
+        }
+    }
+    out
 }
 
 /// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
@@ -507,6 +780,12 @@ fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
 ///   the first return and a later call.  This is checked here, across all paths of the
 ///   function; a function for which it fails (a `volatile` local kept across the jump, or a
 ///   compiler unaware of the second return reusing a slot) is not reported as proved.
+/// * The call may be made by a function inlined into the one under verification (or followed
+///   into, on both sides).  The argument is the same, with one more fact: once the source
+///   activation that made the call has ended, jumping back to it is undefined (C11
+///   7.13.2.1p2).  So only stores and calls made before that activation ends can precede a
+///   second return; what the code does to the stack afterwards is not held against it.  The
+///   reads after the call are all checked, whichever activation makes them.
 struct RtPath {
     /// Address the call returns to.
     site: u32,
@@ -530,11 +809,15 @@ fn record_rt(
     job: &Job,
     m: &Machine,
     esc: &Escapes,
-    sites: &[(u32, usize, String, Option<T>)],
+    sites: &[(u32, usize, String, Option<T>, usize)],
+    ended: &[(usize, usize)],
     k: usize,
 ) {
     let Some(trace) = &m.trace else { return };
-    for (site, start, name, ret) in sites {
+    for (site, start, name, ret, ev) in sites {
+        // Once the activation that made the call has ended in the source, a jump back to it
+        // is undefined: only what happens before that can precede a second return.
+        let k = (ended.iter().find(|e| e.0 == *ev)).map_or(k, |e| e.1.min(k));
         let reader = match ret {
             Some(r) => {
                 let z = ctx.tm.konst(ctx.tm.width(*r), 0);
@@ -556,7 +839,11 @@ fn record_rt(
         for a in &trace[*start..] {
             match (a.write, a.off) {
                 // A later call (see `mark_call`): the stack pointer there.
-                (true, Some(o)) if a.size == 0 => p.freed = p.freed.max(o),
+                (true, Some(o)) if a.size == 0 => {
+                    if (a.ev as usize) < k {
+                        p.freed = p.freed.max(o)
+                    }
+                }
                 (true, Some(o)) => {
                     written.push((o, o + a.size as i64));
                     if (a.ev as usize) < k {
@@ -757,6 +1044,19 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                     "{what}: uses the address of a function or object that the binary does not contain"
                 )));
             }
+            // The source's pointer to a function and the binary's pointer to another copy
+            // of it (see `resolve_ambiguous`): the same function, but not the same value.
+            // Whether the program can tell (it compares or stores such pointers) is not
+            // examined.
+            let group =
+                |v: u64| COPIES.with(|c| c.borrow().iter().find(|g| g.0 == (v as u32 & !1)).map(|g| g.1.clone()));
+            if let (Some(g), Some(h)) = (group(cv), group(bv))
+                && g == h
+            {
+                return Err(Stop::Unsupported(format!(
+                    "{what}: the binary uses the address {bv:#x} of `{g}`, which the image has at several addresses, where the source's `{g}` is {cv:#x}"
+                )));
+            }
             Err(Stop::Mismatch(
                 format!(
                     "{what}: source gives {cv:#x}, binary gives {bv:#x} for {}",
@@ -879,6 +1179,55 @@ fn compare_world(
     Ok(())
 }
 
+/// World memory where both sides enter a loop that never ends and does nothing.
+///
+/// No part of the C program reads memory again, so a compiler may drop the plain stores made
+/// on the way in, and GCC does.  An interrupt handler or a debugger still sees that memory:
+/// what the binary does store there must be what the source stores, and where it stores
+/// nothing the result says that it relies on nobody looking (`Ctx::hang_dropped`).  Objects
+/// local to the function are not compared, whether or not their address was given away.
+fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
+    let mut seen: HashSet<(T, u8)> = HashSet::new();
+    let entries: Vec<(T, u8, bool)> = (ev.writes.iter().map(|w| (w.addr, w.size, true)))
+        .chain(m.mem.world.iter().map(|w| (w.addr, w.size, false)))
+        .collect();
+    for (addr, size, source) in entries {
+        if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
+            continue;
+        }
+        let (env, epoch) = (job.env, ev.epoch);
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let cv = ctx.read_world(&ev.writes, addr, size, &mut c_init);
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
+        if cv == bv || (size == 4 && same_literal(ctx, job, cv, bv)) {
+            continue;
+        }
+        if ev.exposed.iter().any(|e| ctx.may_point_into(addr, e)) {
+            continue; // possibly a local object
+        }
+        // The binary stores nothing here: the source's store was dropped.
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let before = ctx.read_world(&[], addr, size, &mut b_init);
+        if source && before == bv {
+            let same = ctx.tm.eq(cv, bv);
+            if !ctx.implied(same) {
+                ctx.hang_dropped = true;
+            }
+            continue;
+        }
+        crate::explain::report::note_addr(addr);
+        let at = ctx.tm.show(addr);
+        prove_eq(
+            ctx,
+            cv,
+            bv,
+            &format!("memory where the function loops for ever: {size}-byte value stored at {at}"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Where the binary keeps the C locals whose address is visible to external functions.
 #[derive(Default)]
 struct Escapes {
@@ -921,10 +1270,182 @@ fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
     if ctx.check(never).is_ok() {
         return Ok(());
     }
+    if std::env::var("CVERIF_DEBUG").is_ok_and(|v| v == "2") {
+        eprintln!("cannot bind {} to {}:", ctx.tm.show(base), ctx.tm.show(bb));
+        for (n, l) in [("pc", ctx.pc.clone()), ("ub", ctx.ub.clone())] {
+            for t in l {
+                eprintln!("  {n}: {}", ctx.tm.show(t));
+            }
+        }
+    }
     Err(Stop::Unsupported(format!(
         "{what}: the binary keeps {name} at {}, which contradicts what the source assumes about that address (its alignment, or that other pointers differ from it)",
         ctx.tm.show(bb)
     )))
+}
+
+/// A value the function leaves behind (its result, or something it stored) that is computed
+/// from the address of one of its local variables, as a routine that measures the stack does.
+/// The standard does not say where a local lives, so the source's value is whatever the
+/// implementation's choice of address makes it: the binary is right if its value is the
+/// source's for *some* place in its own frame that could hold the variable.  Such a place is
+/// looked for (an input on which the two sides agree gives the candidate), checked (a fixed
+/// offset from the entry stack pointer, inside the frame the function's code can allocate,
+/// aligned for the type, apart from the places of the other locals whose address is out),
+/// and then the two addresses are one: every later comparison on the path uses the same place.
+/// The candidate may be a wrong guess when the value does not determine the place: a
+/// difference found after binding is therefore not reported as one (see `eq_at_return`).
+fn bind_dangling(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    c: T,
+    b: T,
+    what: &str,
+) -> R<()> {
+    for _ in 0..4 {
+        let mut found = None;
+        let (mut seen, mut stack) = (HashSet::new(), vec![c]);
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if ctx.private_bases.contains(&x) && !ctx.bound.contains(&x) {
+                found = Some(x);
+                break;
+            }
+            stack.extend(crate::bv::Prover::children_of(ctx.tm.node(x)));
+        }
+        let Some(base) = found else { return Ok(()) };
+        let Some((size, align, name)) = cx.local_shapes.get(&base).cloned() else {
+            return Ok(());
+        };
+        let name = name.trim_start_matches('&');
+        let differ = ctx.tm.ne(c, b);
+        let Err(Some(env)) = ctx.check(differ) else {
+            return Ok(());
+        };
+        let sp0 = job.regs[13];
+        let mut memo = Default::default();
+        let d = ctx
+            .tm
+            .eval(base, &env, &mut memo)
+            .wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
+        let d = d as u32 as i32 as i64;
+        let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+        let depth = frame_depth(job.image, job.entry);
+        if d + size as i64 > top
+            || d < -depth
+            || esc
+                .map
+                .values()
+                .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
+        {
+            return Ok(());
+        }
+        let bb = ctx.tm.add_const(sp0, d as u64);
+        // (The stack pointer is aligned to 8 bytes at the entry of a function.)
+        if d.rem_euclid(align as i64) != 0 || can_bind(ctx, base, bb, name, what).is_err() {
+            return Ok(());
+        }
+        esc.map.insert(base, (bb, d, size));
+        let same = ctx.tm.eq(base, bb);
+        ctx.pc.push(same);
+        ctx.bound.insert(base);
+        ctx.bound.insert(sp0);
+    }
+    Ok(())
+}
+
+/// How far below its entry stack pointer the function at `addr` can bring the stack pointer
+/// by its own instructions: the sum of everything they subtract from it (an over-estimate of
+/// the frame), or the whole span when the stack pointer is set in a way this does not follow.
+fn frame_depth(image: &Image, addr: u32) -> i64 {
+    use crate::thumb::decode::{Addr, DpOp, Offset, Op, Operand, decode};
+    let Some(f) = image.func_at(addr & !1) else { return 0 };
+    let (mut a, end, mut depth) = (f.addr, f.addr + f.size, 0i64);
+    while a < end {
+        if image.is_data_in_code(a) {
+            a += 2;
+            continue;
+        }
+        let Some(insn) = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))
+        else {
+            break;
+        };
+        match insn.op {
+            Op::StoreMulti {
+                rn: 13,
+                regs,
+                wback: true,
+                ..
+            } => depth += 4 * regs.count_ones() as i64,
+            Op::Dp {
+                op: DpOp::Sub,
+                rd: Some(13),
+                rn: Some(13),
+                src: Operand::Imm { value, .. },
+                ..
+            } => depth += value as i64,
+            Op::Dp {
+                op: DpOp::Add,
+                rd: Some(13),
+                rn: Some(13),
+                src: Operand::Imm { .. },
+                ..
+            } => {}
+            Op::Store {
+                addr:
+                    Addr::Base {
+                        rn: 13,
+                        offset: Offset::Imm(o),
+                        wback: true,
+                        ..
+                    },
+                ..
+            }
+            | Op::StoreDual {
+                addr:
+                    Addr::Base {
+                        rn: 13,
+                        offset: Offset::Imm(o),
+                        wback: true,
+                        ..
+                    },
+                ..
+            } => depth += (-(o as i64)).max(0),
+            Op::Dp { rd: Some(13), .. } | Op::Load { rt: 13, .. } => return FRAME_SPAN as i64,
+            _ => {}
+        }
+        a += insn.len as u32;
+    }
+    depth
+}
+
+/// Compare a value the function leaves behind, which may depend on where a local lives.
+fn eq_at_return(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    c: T,
+    b: T,
+    what: &str,
+) -> R<()> {
+    if !ctx.mentions_unbound_private(c) {
+        return prove_eq(ctx, c, b, what);
+    }
+    bind_dangling(ctx, job, cx, esc, c, b, what)?;
+    match prove_eq(ctx, c, b, what) {
+        Err(Stop::Mismatch(..)) => Err(Stop::Unsupported(format!(
+            "{what}: the address of a local object escapes"
+        ))),
+        r => r,
+    }
 }
 
 /// The place the binary gives an object whose address a callee receives is aligned as the
@@ -1162,9 +1683,13 @@ fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
     if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
         return false;
     }
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    // The solver is asked for the binary's value only once the source's is known to be the
+    // address of a literal: `unique_value` is a query, and an expensive one on a product.
+    if c != b
+        && let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
     {
         return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
     }
@@ -1191,9 +1716,10 @@ fn match_value(
         return prove_eq(ctx, c, b, what);
     }
     // Two different constant addresses of identical read-only string contents.
-    if let (Some(ca), Some(ba)) = (ctx.tm.as_const(c), ctx.unique_value(b))
-        && ca != ba
+    if let Some(ca) = ctx.tm.as_const(c)
         && let Some(lit) = literal_at(job.env, ca as u32)
+        && let Some(ba) = ctx.unique_value(b)
+        && ca != ba
         && job.image.read_const(ba as u32, lit.len() as u32) == Some(lit)
     {
         return Ok(());
@@ -1204,7 +1730,8 @@ fn match_value(
     if let Some(&sid) = cx.str_bases.get(&base) {
         // A literal that was not located in the image by content search.
         let lit = &job.env.prog.strings[sid as usize];
-        if let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(b))
+        if let Some(o) = ctx.tm.as_const(off)
+            && let Some(ba) = ctx.unique_value(b)
             && let Some(rest) = lit.get(o as usize..)
         {
             if job.image.read_const(ba as u32, rest.len() as u32) == Some(rest) {
@@ -1405,18 +1932,21 @@ fn read_words(ctx: &mut Ctx, image: &Image, m: &mut Machine, words: &[Word]) -> 
 }
 
 /// Where the binary passes each argument of the source's call.
-fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<ArgLoc> {
+fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>> {
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     match map {
         Some(map) if map.pos.len() == widths.len() => {
-            let mut theirs = vec![32u8; map.pos.iter().max().map_or(0, |m| m + 1)];
+            let n = map.pos.iter().filter(|&&p| p != GONE).max().map_or(0, |m| m + 1);
+            let mut theirs = vec![32u8; n];
             for (&p, &w) in map.pos.iter().zip(&widths) {
-                theirs[p] = w;
+                if p != GONE {
+                    theirs[p] = w;
+                }
             }
             let locs = arg_locs(&theirs);
-            map.pos.iter().map(|&p| locs[p]).collect()
+            map.pos.iter().map(|&p| (p != GONE).then(|| locs[p])).collect()
         }
-        _ => arg_locs(&widths),
+        _ => arg_locs(&widths).into_iter().map(Some).collect(),
     }
 }
 
@@ -1425,6 +1955,18 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     let hard = hard_call_words(ctx, job, ev)?;
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
+        let Some(loc) = loc else {
+            // The entry point the binary calls stands for a zero here: a fill byte.
+            let byte = ctx.tm.trunc(val, 8);
+            let zero = ctx.tm.konst(8, 0);
+            prove_eq(
+                ctx,
+                byte,
+                zero,
+                &format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name),
+            )?;
+            continue;
+        };
         let (expect, got) = match (&hard, loc) {
             (Some(words), _) => {
                 let got = read_words(ctx, job.image, m, &words[i]);
@@ -1533,7 +2075,7 @@ fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Eve
             }));
         }
         None => {
-            for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()) {
+            for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()).into_iter().flatten() {
                 match loc {
                     ArgLoc::Stack(off) => stack_words.push(off),
                     ArgLoc::Stack64(off) => stack_words.extend([off, off + 4]),
@@ -1573,8 +2115,8 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
 /// The binary calls a memory helper the source does not call at this point (the compiler
 /// turned a loop or an aggregate copy into a library call).  With a known length it is a
 /// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
-fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
-    use crate::c::exec::{MAX_MEM_INLINE, mem_fill};
+fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
+    use crate::c::exec::{MAX_MEM_FIXED, MAX_MEM_INLINE, mem_fill};
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let zero = ctx.tm.konst(32, 0);
     // (destination, source or fill value, length, is a fill)
@@ -1584,11 +2126,19 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => (r0, zero, r1, true),
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
         | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
-        _ => return false,
+        _ => return Ok(false),
     };
-    let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_INLINE) else {
-        return false;
+    // (A length that is a choice made by a merged region is one length on each side of it.)
+    let len = ctx.settle(len)?;
+    // (A block at a fixed address may be longer: start-up code clears and copies whole
+    // sections, where the source has loops with constant bounds.)
+    // (Asked only for a long one.)
+    let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_FIXED) else {
+        return Ok(false);
     };
+    if n > MAX_MEM_INLINE && !(ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some())) {
+        return Ok(false);
+    }
     let n = n as u32;
     if fill {
         let byte = ctx.tm.trunc(arg, 8);
@@ -1612,7 +2162,7 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     // mem* return the destination; the __aeabi_ variants return nothing.
     let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
     m.finish_call(ctx, 1000 + *count, ret, None);
-    true
+    Ok(true)
 }
 
 /// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
@@ -1684,6 +2234,15 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
             };
             ctx.tm.konst(32, s.len() as u64)
         }
+        "strchr" => {
+            let (Some(s), Some(c)) = (rom(ctx, r0).and_then(c_str).map(|s| s.to_vec()), ctx.unique_value(r1)) else {
+                return false;
+            };
+            match crate::c::exec::strchr_index(&s, c) {
+                Some(i) => ctx.tm.add_const(r0, i as u64),
+                None => ctx.tm.konst(32, 0),
+            }
+        }
         "strcmp" => {
             let (Some(a), Some(b)) = (rom(ctx, r0).and_then(c_str), rom(ctx, r1).and_then(c_str)) else {
                 return false;
@@ -1701,6 +2260,40 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
             compare_result(ctx, a, b)
         }
         _ => return false,
+    };
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(v), None);
+    true
+}
+
+/// The binary calls a library function whose value the source side computed itself (see
+/// `c::exec::library_value`): the call is that value.
+fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    // (Not a function of that name the program defines: its calls are what its body says.)
+    if !job.env.hosted || job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()) {
+        return false;
+    }
+    let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
+    let v = match name {
+        "memcmp" | "bcmp" if ctx.unique_value(r2) == Some(1) => {
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let a = ctx.mem_read(&m.mem, r0, 1, &mut init);
+            let b = ctx.mem_read(&m.mem, r1, 1, &mut init);
+            ctx.library_values
+                .insert("memcmp of one byte returns the difference of the two bytes");
+            crate::c::exec::byte_difference(ctx, a, b)
+        }
+        _ => {
+            let Some(v) = crate::c::exec::library_value(ctx, name, r0) else {
+                return false;
+            };
+            match name {
+                "isdigit" => drop(ctx.library_values.insert("isdigit returns 1 for a digit")),
+                "isascii" => drop(ctx.library_values.insert("isascii returns 1 for a character below 128")),
+                _ => {}
+            }
+            v
+        }
     };
     *count += 1;
     m.finish_call(ctx, 1000 + *count, Some(v), None);
@@ -1867,8 +2460,21 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
         "__popcountsi2" => out[0] = Some(tm.popcount(r[0])),
         "__bswapsi2" => out[0] = Some(tm.bswap(r[0])),
         "__paritysi2" => {
-            let c = tm.popcount(r[0]);
-            let b = tm.extract(c, 0, 1);
+            let b = tm.parity(r[0]);
+            out[0] = Some(tm.zext(b, 32));
+        }
+        "__ffsdi2" => {
+            let v = tm.concat(r[1], r[0]);
+            out[0] = Some(crate::c::exec::ffs(tm, v));
+        }
+        "__clrsbsi2" => out[0] = Some(crate::c::exec::clrsb(tm, r[0])),
+        "__clrsbdi2" => {
+            let v = tm.concat(r[1], r[0]);
+            out[0] = Some(crate::c::exec::clrsb(tm, v));
+        }
+        "__paritydi2" => {
+            let v = tm.concat(r[1], r[0]);
+            let b = tm.parity(v);
             out[0] = Some(tm.zext(b, 32));
         }
         "__ffssi2" => {
@@ -1999,8 +2605,24 @@ struct SegInit {
     m_regs: [T; 16],
     m_fregs: [T; 32],
     m_mem: Mem,
+    /// What else is known of the start state (see `loops::start_state`).
+    also: Vec<T>,
     /// Prefix of the symbols standing for unknown flags.
     tag: String,
+    /// Locals of the source that external code can reach at the start, and where the binary
+    /// keeps them.
+    exposed: Vec<ExposedLocal>,
+}
+
+/// A local object of the source whose address external code has seen, with the place the
+/// binary gives it: `at` bytes from the stack pointer at function entry.
+#[derive(Clone, Debug, PartialEq)]
+struct ExposedLocal {
+    base: T,
+    at: i64,
+    size: u32,
+    align: u32,
+    name: String,
 }
 
 /// What a proof segment is: where it starts and where it may end besides the function's return.
@@ -2015,6 +2637,10 @@ struct SegCtl<'s> {
     stop: usize,
     /// The same for the machine code.
     m_stop: usize,
+    /// Exploration of a path prefix: the source stops at its `stop`-th arrival at this block
+    /// alone, and the machine code at the first backward jump it takes once it has made all
+    /// the source's calls.  Nothing is proved by such a path; it only shows where to cut.
+    prefix: Option<usize>,
     /// The source may run on past the cut point at which it stopped when the machine code goes
     /// on to make a call the source has not made yet, or leaves the function: the segment then
     /// ends at the return of both sides (a remainder loop, after the unrolled loop is left).
@@ -2040,6 +2666,7 @@ fn c_resume(ctx: &mut Ctx, cx: &mut CExec, b: usize, upto: usize) -> R<(Option<T
     match cx.resume(ctx, b) {
         Ok(BodyEnd::Ret(r)) => Ok((r, false, None)),
         Ok(BodyEnd::Cut(b)) => Ok((None, false, Some(b))),
+        Ok(BodyEnd::Join) => Err(Stop::Unsupported("a merged region across a loop head".into())),
         Err(Stop::Halt) => Ok((None, true, None)),
         Err(e) => Err(e),
     }
@@ -2051,6 +2678,11 @@ struct SegEnd<'a> {
     cut: Option<(usize, u32)>,
     cx: CExec<'a>,
     m: Machine,
+    /// Where the binary keeps the locals external code can reach: (object, offset from the
+    /// entry stack pointer, size).
+    bound: Vec<(T, i64, u32)>,
+    /// Objects of dynamic size were bound too.
+    bound_dynamic: bool,
 }
 
 fn cut_error(what: &str) -> Stop {
@@ -2084,6 +2716,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     {
         ct.borrow_mut().begin_entry(ctx);
     }
+    cx.cut_only = ctl.prefix;
     let c_end = match ctl.init {
         None => {
             for (base, words) in &job.struct_args {
@@ -2095,22 +2728,29 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             cx.run_segment(ctx, job.fid, Some(&job.args), 0, &[])
         }
         Some(init) => {
+            ctx.pc.extend_from_slice(&init.also);
             cx.mem = init.c_mem.clone();
+            cx.set_escaped(init.exposed.iter().map(|e| e.base).collect());
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
     let (mut ret, mut halted, mut c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
+        Ok(BodyEnd::Join) => unreachable!("a segment does not end inside a merged region"),
         Err(Stop::Halt) => (None, true, None),
         Err(e) => return Err(e),
     };
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
         *job.targets.borrow_mut() = cx.indirect.clone();
-        job.used
-            .borrow_mut()
-            .extend((cx.events.iter()).filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied()));
+        // (A function the image has several copies of rests on the copy the binary calls:
+        // that is noted where the binary's call is matched.)
+        job.used.borrow_mut().extend(
+            (cx.events.iter())
+                .filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
+                .filter(|f| !job.env.copies.values().any(|c| c == f)),
+        );
         job.trace.borrow_mut().0 = (cx.events.iter())
             .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
             .collect();
@@ -2119,10 +2759,17 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let stopped_at = cx.cut_snaps.len();
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
+        // (A call to a linker stub is a call to where the stub goes.)
+        let addr = job.env.veneers.get(&addr).copied().unwrap_or(addr);
         if let Some(name) = job.image.externals.get(&addr) {
             return Callee::External(name.clone());
         }
-        if let Some(&fid) = job.env.addr_to_func.get(&addr)
+        if job.env.follow_code {
+            return Callee::Internal;
+        }
+        // (Also at any further address the image has that function's code under its name:
+        // the call is the one the source makes whichever copy it reaches.)
+        if let Some(&fid) = (job.env.addr_to_func.get(&addr)).or_else(|| job.env.copies.get(&addr))
             && job.opaque[fid as usize]
         {
             return Callee::External(p.funcs[fid as usize].name.to_string());
@@ -2132,10 +2779,17 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let has_body = p
                     .funcs
                     .iter()
-                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name));
+                    .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name))
+                    // (The first symbol at the address may be another name of that code.)
+                    || (job.env.addr_to_func.get(&addr).or_else(|| job.env.copies.get(&addr)))
+                        .is_some_and(|&f| p.funcs[f as usize].body.is_some() && !p.funcs[f as usize].opaque);
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 // The same goes for code that discovery found and nothing names.
+                if job.modular && crate::discover::is_anonymous(&s.name) && UNIFIED.with(|u| u.borrow().is_some()) {
+                    // Discovery: which function of the source this is, is what is being found out.
+                    return Callee::External(format!("?{addr:08x}"));
+                }
                 if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
                     Callee::Internal
                 } else {
@@ -2148,6 +2802,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut m = match ctl.init {
         None => {
             let mut m = Machine::new(ctx, job.entry, job.regs);
+            m.blocks = job.blocks.clone();
             for &(off, v) in &job.stack_args {
                 let a = ctx.tm.add_const(job.regs[13], off as u64);
                 ctx.mem_write(&mut m.mem, a, 4, v);
@@ -2157,6 +2812,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         Some(init) => {
             let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
             m.fregs = init.m_fregs;
+            m.blocks = job.blocks.clone();
             m.mem = init.m_mem.clone();
             // The frame is measured from the stack pointer at function entry, not from the
             // one at the loop head this path starts at.
@@ -2173,6 +2829,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     m.cut_stop = m_stop;
     m.ct = job.ct.clone();
+    if ctl.prefix.is_some() {
+        m.halt_back = Some(cx.events.len() as u32);
+    }
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.modular = job.modular;
@@ -2183,9 +2842,32 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut k = 0usize;
     let mut helper_calls = 0usize;
     let mut esc = Escapes::default();
+    if let Some(init) = ctl.init {
+        // The segment starts with these locals already visible to external code, at the
+        // places the relation of the cut point gives them.  The source's object and the
+        // binary's stack slot are the same memory, as after the call that first exposed one.
+        for e in &init.exposed {
+            let sp0 = job.regs[13];
+            let bb = ctx.tm.add_const(sp0, e.at as u64);
+            let name = e.name.trim_start_matches('&');
+            aligned(ctx, bb, e.align, name, "loop head")?;
+            esc.map.insert(e.base, (bb, e.at, e.size));
+            can_bind(ctx, e.base, bb, name, "loop head")?;
+            let same = ctx.tm.eq(e.base, bb);
+            ctx.pc.push(same);
+            ctx.bound.insert(e.base);
+            ctx.bound.insert(sp0);
+            m.mem.exposed.push(Exposed {
+                base: bb,
+                size: e.size,
+                dyn_size: None,
+                since: 0,
+            });
+        }
+    }
     // Calls that may return twice made so far: (return address, position in the machine's
     // trace of stack accesses, callee, the symbol standing for the value returned).
-    let mut rt_sites: Vec<(u32, usize, String, Option<T>)> = Vec::new();
+    let mut rt_sites: Vec<(u32, usize, String, Option<T>, usize)> = Vec::new();
     // The binary's copies of the locals the outside world can reach after an event.
     let exposed_in_binary = |esc: &Escapes, ev: &Event| -> Vec<Exposed> {
         ev.exposed
@@ -2211,8 +2893,24 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     loop {
         job.trace.borrow_mut().1 = k;
         m.nev = k as u32;
+        if cx.fell_off && k == cx.events.len() {
+            // The source ran off the end of a naked function: the binary has done all the
+            // source did, and what either does next is not defined.
+            compare_world(
+                ctx,
+                job,
+                &cx.mem.world,
+                cx.mem.epoch,
+                &cx.mem.exposed,
+                &m,
+                "memory where the naked function ends",
+                &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+            )?;
+            break;
+        }
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Asm { name, arg, out } => {
+                m.note_read(0xffff);
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");
                 // (an `svc` event also names the registers its handler is given and returns)
@@ -2287,8 +2985,19 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     m.regs[r as usize] = ctx.event_sym(&format!("clob.asm{k}.out{j}"), 32);
                 }
                 k += 1;
+                // (A block of assembly that does not come back: see `c::ast::AsmBlock`.)
+                if ev.noreturn {
+                    break;
+                }
             }
             Exit::Call { name } => {
+                // (the callee reads its arguments)
+                m.note_read(0x000f);
+                let name = if name.starts_with('?') {
+                    unify_call(job, &name, cx.events.get(k))?
+                } else {
+                    name
+                };
                 let called = m.call_addr.take();
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
@@ -2323,6 +3032,25 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     Some(plain) if name == plain => fortified_size(ctx, job, &m, plain)?,
                     _ => None,
                 };
+                if let Some(at) = map.as_ref().and_then(|m| m.flag) {
+                    fortified_flag(ctx, job, &m, &name, at)?;
+                }
+                if map.as_ref().is_some_and(|m| m.whole_string) {
+                    let whole = (ctx.unique_value(m.regs[0]))
+                        .and_then(|a| {
+                            let a = a as u32;
+                            let s = job.image.segment_at(a).filter(|s| !s.writable)?;
+                            crate::c::exec::c_str(s.data.get((a - s.addr) as usize..)?)
+                        })
+                        .map(|s| s.len() as u64 + 1);
+                    if whole.is_none() || ctx.unique_value(m.regs[2]) != whole {
+                        return Err(Stop::Mismatch(
+                            "binary calls memchr where the source calls strchr, on other than the whole string"
+                                .to_string(),
+                            None,
+                        ));
+                    }
+                }
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
@@ -2333,12 +3061,21 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
                 }
+                // The meaning of a library routine is taken from its name: the result rests
+                // on the code the image has under that name.
+                if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
+                    job.lib_used.borrow_mut().insert(name.clone());
+                }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
-                    && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                    && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
-                        || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
+                        || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)
+                        || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
+                    if library_code(job.image, job.env, &name) {
+                        job.lib_used.borrow_mut().insert(name.clone());
+                    }
                     if let Some((dest, size)) = fortified {
                         fortified_local(ctx, job, &esc, dest, size, &name)?;
                     }
@@ -2380,7 +3117,16 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         .expect("indirect event has a target")
                         .1;
                     let got = ctx.tm.konst(32, (addr | 1) as u64);
-                    prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
+                    let same = prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1));
+                    if same.is_err() && ctx.unique_value(want).is_none() {
+                        // Not that function: then the binary calls one whose body does what
+                        // the source does here (the compiler found two functions to be the
+                        // same code and made one call the other).  Its code is followed.
+                        // (A pointer that is one function here is that function inlined: see
+                        // `culprit`.)
+                        job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    }
+                    same?;
                 } else if ev.name != name || ev.asm.is_some() {
                     if !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
@@ -2395,6 +3141,27 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
                     ));
+                }
+                // Which code the proof rests on, where the name stands for several addresses.
+                if let Some(&fid) = job.opaque_names.get(name.as_str())
+                    && job.env.copies.values().any(|&c| c == fid)
+                {
+                    match called {
+                        Some(a) if job.env.copies.get(&a) == Some(&fid) => {
+                            job.used_at.borrow_mut().insert(a);
+                        }
+                        Some(a) if job.env.func_addr[fid as usize] == Some(a) => {
+                            job.used.borrow_mut().insert(fid);
+                        }
+                        _ => {
+                            job.used.borrow_mut().insert(fid);
+                            let all = (job.env.copies.iter()).filter(|c| *c.1 == fid).map(|c| *c.0);
+                            job.used_at.borrow_mut().extend(all);
+                        }
+                    }
+                }
+                if job.env.one_name.contains_key(name.as_str()) {
+                    job.one_name_used.borrow_mut().insert(name.clone());
                 }
                 check_volatile(ctx, &cx, &m, k)?;
                 if ctx.tm.const_diff(m.regs[13], job.regs[13]).is_none() {
@@ -2442,6 +3209,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     // The entry point the binary called returns nothing in r0.
                     Some(_) if void => (None, None),
                     Some(_) if fp_ret.is_some() => (None, None),
+                    // An internal function whose result no caller uses: the binary's need
+                    // not compute it (see `c::callers`).
+                    Some(_) if (job.opaque_names.get(name.as_str())).is_some_and(|&f| job.unused_result(f)) => {
+                        (None, None)
+                    }
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {
                             (Some(ctx.tm.extract(sym, 0, 32)), Some(ctx.tm.extract(sym, 32, 32)))
@@ -2486,7 +3258,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         return Err(cut_error("the loop calls a function that may return twice"));
                     }
                     let at = m.trace.get_or_insert_with(Vec::new).len();
-                    rt_sites.push((m.resume_pc(), at, ev.name.clone(), ev.ret.map(|r| r.0)));
+                    rt_sites.push((m.resume_pc(), at, ev.name.clone(), ev.ret.map(|r| r.0), k - 1));
                 }
             }
             Exit::Cut(pc) => {
@@ -2521,19 +3293,21 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
                 }
                 check_volatile(ctx, &cx, &m, usize::MAX)?;
-                let res = PathResult {
-                    cov: cx.cov.clone(),
-                    insns: m.covered.clone(),
-                    data: m.data_covered.clone(),
-                };
+                let res = path_result(ctx, &cx, &m);
                 return Ok(SegEnd {
                     res,
                     cut: Some((b, pc)),
                     cx,
                     m,
+                    bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                    bound_dynamic: !esc.dynamic.is_empty(),
                 });
             }
-            Exit::Trap => {
+            ref e @ (Exit::Trap | Exit::Hang) => {
+                let (does, name) = match e {
+                    Exit::Trap => ("traps (udf)", "<trap>"),
+                    _ => ("loops for ever", "<hang>"),
+                };
                 check_result_slot(ctx, job, &m)?;
                 if ctl.finish > 0
                     && let Some(b) = c_cut
@@ -2541,36 +3315,39 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     c_cut = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?.2;
                 }
                 if c_cut.is_some() {
-                    return Err(cut_error("the binary traps where the source reaches a loop head"));
+                    return Err(cut_error(&format!(
+                        "the binary {does} where the source reaches a loop head"
+                    )));
                 }
                 // A UDF, or an instruction the core does not have.
-                let how = match &m.trap_why {
-                    Some(w) => format!(" ({w})"),
-                    None => " (udf)".into(),
+                let does: String = match (e, &m.trap_why) {
+                    (Exit::Trap, Some(w)) => format!("traps ({w})"),
+                    _ => does.to_string(),
                 };
                 let Some(ev) = cx.events.get(k) else {
-                    return Err(Stop::Mismatch(
-                        format!("binary traps{how} where the source does not"),
-                        None,
-                    ));
+                    return Err(Stop::Mismatch(format!("binary {does} where the source does not"), None));
                 };
-                if ev.name != "<trap>" {
+                if ev.name != name {
                     return Err(Stop::Mismatch(
-                        format!("binary traps{how} where the source is {}", doing(ev)),
+                        format!("binary {does} where the source is {}", doing(ev)),
                         None,
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
-                compare_world(
-                    ctx,
-                    job,
-                    &ev.writes,
-                    ev.epoch,
-                    &ev.exposed,
-                    &m,
-                    "memory at trap",
-                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-                )?;
+                if matches!(e, Exit::Hang) {
+                    hang_world(ctx, job, ev, &m)?;
+                } else {
+                    compare_world(
+                        ctx,
+                        job,
+                        &ev.writes,
+                        ev.epoch,
+                        &ev.exposed,
+                        &m,
+                        "memory at trap",
+                        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    )?;
+                }
                 k += 1;
                 break;
             }
@@ -2634,6 +3411,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     // The AAPCS does not require the callee to hand the result address back in r0
                     // (GCC does, clang does not), so r0 is not compared here.
                 } else if let Some(v) = ret
+                    && !job.result_unused
                     && job.hard
                     && p.is_float(f.ty.ret)
                 {
@@ -2644,7 +3422,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         m.fregs[0]
                     };
                     prove_eq_as(ctx, v, got, "return value", true)?;
-                } else if let Some(v) = ret {
+                } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     let float = p.is_float(f.ty.ret);
                     if w == 64 {
@@ -2654,7 +3432,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
                         if let Some((base, off)) = ctx.private_split(expect)
                             && let Some(&sid) = cx.str_bases.get(&base)
-                            && let (Some(o), Some(ba)) = (ctx.tm.as_const(off), ctx.unique_value(m.regs[0]))
+                            && let Some(o) = ctx.tm.as_const(off)
+                            && let Some(ba) = ctx.unique_value(m.regs[0])
                             && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
                         {
                             // A literal whose bytes are nowhere in the image as the source has them.
@@ -2667,7 +3446,20 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                                 ));
                             }
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
-                            prove_eq_as(ctx, expect, m.regs[0], "return value", float)?;
+                            {
+                                // Two inputs that take this path and give the binary different
+                                // results: the prover tries the inputs it has seen before
+                                // anything else, and a wrong result often shows on one of them.
+                                // A probe on a small budget; its answer is not used.
+                                let full = std::mem::replace(&mut ctx.prover.budget, 2_000);
+                                let _ = ctx.unique_value(m.regs[0]);
+                                ctx.prover.budget = full;
+                            }
+                            if float {
+                                prove_eq_as(ctx, expect, m.regs[0], "return value", true)?;
+                            } else {
+                                eq_at_return(ctx, job, &cx, &mut esc, expect, m.regs[0], "return value")?;
+                            }
                         }
                     }
                 }
@@ -2679,7 +3471,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     &cx.mem.exposed,
                     &m,
                     "memory at return",
-                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    &mut |ctx, c, b, what| eq_at_return(ctx, job, &cx, &mut esc, c, b, what),
                 )?;
                 for r in (4..=11).chain([13]) {
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };
@@ -2710,13 +3502,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         &format!("callee-saved register s{r} at return"),
                     )?;
                 }
-                record_rt(ctx, job, &m, &esc, &rt_sites, k);
-                let res = PathResult {
-                    cov: cx.cov.clone(),
-                    insns: m.covered.clone(),
-                    data: m.data_covered.clone(),
-                };
-                return Ok(SegEnd { res, cut: None, cx, m });
+                record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
+                let (r, w) = job.rt_volatile.get();
+                job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
+                let res = path_result(ctx, &cx, &m);
+                return Ok(SegEnd {
+                    res,
+                    cut: None,
+                    cx,
+                    m,
+                    bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                    bound_dynamic: !esc.dynamic.is_empty(),
+                });
             }
         }
     }
@@ -2730,13 +3527,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             None,
         ));
     }
-    record_rt(ctx, job, &m, &esc, &rt_sites, k);
-    let res = PathResult {
-        cov: cx.cov.clone(),
-        insns: m.covered.clone(),
-        data: m.data_covered.clone(),
-    };
-    Ok(SegEnd { res, cut: None, cx, m })
+    record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
+    let (r, w) = job.rt_volatile.get();
+    job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
+    let res = path_result(ctx, &cx, &m);
+    Ok(SegEnd {
+        res,
+        cut: None,
+        cx,
+        m,
+        bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+        bound_dynamic: !esc.dynamic.is_empty(),
+    })
 }
 
 struct FuncOutcome {
@@ -2745,12 +3547,494 @@ struct FuncOutcome {
     bytes: BTreeSet<u32>,
 }
 
-/// Verify one function.  See [`verify_modular`]; a function that calls itself and is not
+fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges: &[(u32, u32)]) -> FuncOutcome {
+    FuncOutcome {
+        report: FuncReport {
+            name: name.to_string(),
+            addr,
+            size: image.func_at(addr & !1).map_or(0, |s| s.size),
+            paths: matches!(status, Status::Proved) as usize,
+            status,
+            undefined_paths: 0,
+            millis: 0,
+            sat_calls: 0,
+            conflicts: 0,
+            work: 0,
+            detail: None,
+            modulo: Vec::new(),
+            unconditional: false,
+            cached: false,
+            assumes: Vec::new(),
+            given: None,
+            hazards: Vec::new(),
+            assembly: true,
+            library: None,
+            note: None,
+            no_snan: false,
+            constant_time: None,
+            cert: Default::default(),
+        },
+        cov: BTreeSet::new(),
+        bytes: ranges.iter().flat_map(|&(a, b)| a..b).collect(),
+    }
+}
+
+/// Compare the routine at `addr` with the assembly statements `lines` (see `thumb::asm`):
+/// PROVED when every instruction, branch target, literal and data byte of the binary is the
+/// source's and the binary has nothing more, MISMATCH with the first difference otherwise.
+fn assembly_outcome(
+    image: &Image,
+    name: &str,
+    addr: u32,
+    src: &crate::thumb::asm::Source,
+    lines: &[crate::thumb::asm::Line],
+) -> FuncOutcome {
+    use crate::thumb::asm::Fail;
+    let addr = addr & !1;
+    // The older syntax (which GCC uses for inline assembly on processors without Thumb-2)
+    // writes the flag-setting 16-bit instructions without the `s`.
+    let lenient = !src.unified && image.thumb1_only();
+    let m = match crate::thumb::asm::compare(image, lines, addr, lenient) {
+        Ok(m) => m,
+        Err(Fail::Differs(why)) => return assembly_report(image, name, addr, Status::Mismatch(why), &[]),
+        Err(Fail::Unsupported(why)) => {
+            return assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {why}")), &[]);
+        }
+    };
+    // What the symbol covers beyond the source's statements: literals that were compared,
+    // or padding.
+    let end = addr + image.func_at(addr).map_or(0, |s| s.size);
+    let mut ranges = m.ranges.clone();
+    let mut a = m.end;
+    while a < end {
+        if m.ranges.iter().any(|r| a >= r.0 && a < r.1) {
+            a += 1;
+            continue;
+        }
+        let n = if a & 1 == 0 && a + 1 < end { 2 } else { 1 };
+        let fill = image.read(a, n).is_some_and(|b| {
+            b.iter().all(|&x| x == 0) || (n == 2 && matches!(u16::from_le_bytes([b[0], b[1]]), 0xbf00 | 0x46c0))
+        });
+        // (After an instruction that never falls through, whatever the compiler left there
+        // is not reached from the routine; it is not counted as verified either.)
+        if !fill && m.closed {
+            a += n;
+            continue;
+        }
+        if !fill {
+            return assembly_report(
+                image,
+                name,
+                addr,
+                Status::Mismatch(format!(
+                    "the binary has code or data at {a:#x} that the assembly source does not have"
+                )),
+                &[],
+            );
+        }
+        ranges.push((a, a + n));
+        a += n;
+    }
+    assembly_report(image, name, addr, Status::Proved, &ranges)
+}
+
+/// The routines of the assembly source files given: every label that is a function of the
+/// image and that the C sources do not define.
+fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> Vec<FuncOutcome> {
+    use crate::thumb::asm::Item;
+    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for (file, text) in &opts.asm_sources {
+        let src = match crate::thumb::asm::parse(text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cverif: warning: {file}: {e}; its routines are not verified");
+                continue;
+            }
+        };
+        let is_func = |n: &str| image.func(n).filter(|s| s.kind == SymKind::Func);
+        let defined = |n: &str| {
+            (prog.funcs.iter().enumerate())
+                .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
+        };
+        for i in 0..src.lines.len() {
+            let Item::Label(name) = &src.lines[i].item else {
+                continue;
+            };
+            let Some(sym) = is_func(name) else { continue };
+            if defined(name) || !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
+                continue;
+            }
+            // Several names for one entry (aliases): one routine.
+            if !seen.insert(sym.addr) {
+                continue;
+            }
+            // Up to the next routine: a label that is a function at another address, or a
+            // change of section.
+            let mut j = i + 1;
+            while j < src.lines.len() {
+                match &src.lines[j].item {
+                    Item::Section => break,
+                    Item::Label(n) if is_func(n).is_some_and(|s| s.addr != sym.addr) => break,
+                    _ => j += 1,
+                }
+            }
+            out.push(assembly_outcome(image, name, sym.addr, &src, &src.lines[i..j]));
+        }
+    }
+    out
+}
+
+/// Where the inline assembly statements of `f` that are compared as blocks (see
+/// `c::ast::AsmBlock`) are in its machine code: each must be there exactly once, instruction
+/// for instruction, with some register in place of its operand.  Also the bytes they occupy.
+#[allow(clippy::type_complexity)]
+fn locate_blocks(
+    image: &Image,
+    f: &crate::c::ast::Func,
+    sym: &crate::image::Symbol,
+) -> Result<(HashMap<u32, (String, Option<u8>, u32)>, Vec<(u32, u32)>), String> {
+    let (mut blocks, mut bytes) = (HashMap::new(), Vec::new());
+    for b in &f.asm_blocks {
+        let regs: Vec<Option<u8>> = match (b.operand, b.low || image.thumb1_only()) {
+            (false, _) => vec![None],
+            (true, true) => (0..8).map(Some).collect(),
+            (true, false) => (0..13).chain([14]).map(Some).collect(),
+        };
+        let mut found = Vec::new();
+        for r in regs {
+            let text = crate::c::parse::asm_operand(&b.text, &format!("r{}", r.unwrap_or(0)));
+            let src = crate::thumb::asm::parse(&text).map_err(|e| format!("inline assembly {}: {e}", b.name))?;
+            let lenient = !src.unified && image.thumb1_only();
+            for a in (sym.addr..sym.addr + sym.size).step_by(2) {
+                if !image.is_data_in_code(a)
+                    && let Ok(m) = crate::thumb::asm::compare(image, &src.lines, a, lenient)
+                {
+                    found.push((a, r, m));
+                }
+            }
+        }
+        let [(a, r, m)] = &found[..] else {
+            return Err(format!(
+                "inline assembly {}: {} in the code of {}",
+                b.name,
+                if found.is_empty() {
+                    "these instructions are not"
+                } else {
+                    "these instructions are more than once"
+                },
+                f.name
+            ));
+        };
+        if b.sets_sp && *a != sym.addr {
+            return Err(format!(
+                "inline assembly {}: not the first thing the binary's {} does",
+                b.name, f.name
+            ));
+        }
+        let first_end = m.ranges.first().map_or(*a, |r| r.1);
+        for &(lo, _) in m.ranges.iter().filter(|r| r.0 > *a && r.0 < m.end) {
+            blocks
+                .entry(lo)
+                .or_insert(("<the middle of an assembly statement>".to_string(), None, lo));
+        }
+        blocks.insert(*a, (b.name.to_string(), *r, if b.sets_sp { first_end } else { *a }));
+        bytes.extend(m.ranges.iter().copied());
+    }
+    Ok((blocks, bytes))
+}
+
+/// Verify one function.  Calls to functions that are verified on their own are first
+/// compared as events; where that fails because the compiler did not treat a callee as a
+/// black box (it inlined it, or relied on what it does), that callee is followed on both
+/// sides instead, and as a last resort every callee is, as far as the budget goes.
+fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let outer = ORDER_SEEN.with(|m| m.replace(0));
+    let mut first = verify_in_order(prog, image, env, fid, opts);
+    let seen = ORDER_SEEN.with(|m| m.replace(outer));
+    // The language leaves some orders of evaluation open, and the compiler chose: a binary
+    // that differs from the source run in one order is the source's all the same if it is
+    // the source run in another.  The other orders are tried where they could be told apart.
+    if matches!(first.report.status, Status::Mismatch(_)) && seen != 0 && opts.order == 0 && opts.dump == 0 {
+        let mut orders: Vec<u8> = (1..16u8).filter(|o| o & !seen == 0).collect();
+        orders.sort_by_key(|o| (o.count_ones(), *o));
+        // A difference is one in every order: an order in which nothing could be decided
+        // leaves the question open, and that is then the verdict.
+        let mut undecided: Option<FuncOutcome> = None;
+        let mut chosen: Option<FuncOutcome> = None;
+        for order in orders.into_iter().take(ORDERS_TRIED) {
+            let other = verify_in_order(
+                prog,
+                image,
+                env,
+                fid,
+                &Options {
+                    order,
+                    merge: false,
+                    ..opts.clone()
+                },
+            );
+            first.report.millis += other.report.millis;
+            first.report.sat_calls += other.report.sat_calls;
+            first.report.conflicts += other.report.conflicts;
+            first.report.work += other.report.work;
+            if other.report.status == Status::Proved {
+                chosen = Some(other);
+                break;
+            }
+            if !matches!(other.report.status, Status::Mismatch(_)) && undecided.is_none() {
+                undecided = Some(other);
+            }
+        }
+        if let Some(other) = chosen.or(undecided) {
+            let spent = (
+                first.report.millis,
+                first.report.sat_calls,
+                first.report.conflicts,
+                first.report.work,
+            );
+            first = other;
+            (
+                first.report.millis,
+                first.report.sat_calls,
+                first.report.conflicts,
+                first.report.work,
+            ) = spent;
+        }
+        ORDER_SEEN.with(|m| m.set(outer));
+    }
+    first
+}
+
+/// Orders of evaluation tried after the usual one before a difference is reported.
+const ORDERS_TRIED: usize = 15;
+
+thread_local! {
+    /// The kinds of expression (`sym::ORDER_*`) where the order of evaluation could be told
+    /// apart in the attempts of the function being verified.
+    static ORDER_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let run = |opts: &Options| {
+        guarded(prog, env, fid, || {
+            // (For the tests of `guarded`.)
+            if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
+                panic!("requested by CVERIF_TEST_PANIC");
+            }
+            verify_ct(prog, image, env, fid, opts)
+        })
+    };
+    // (A dump shows what each path computes: one path per way through, then.)
+    if !opts.merge || opts.dump > 0 {
+        return run(&Options {
+            merge: false,
+            ..opts.clone()
+        });
+    }
+    if opts.merge_only {
+        let merged = run(&Options {
+            merge: true,
+            ..opts.clone()
+        });
+        // (A difference is only ever reported from an exploration path by path, whose
+        // counterexample names one way through the function.)
+        if !matches!(merged.report.status, Status::Mismatch(_)) {
+            return merged;
+        }
+        return run(&Options {
+            merge: false,
+            ..opts.clone()
+        });
+    }
+    // Merging conditional regions trades paths for larger terms, and what is then asked of
+    // the prover at once can be harder than the paths were one by one; a few things are
+    // also only recognised on a path that pins a value down.  So the exploration path by
+    // path comes first, with the whole budget, and its verdict stands whenever it is one:
+    // a proof, a difference, something unsupported.  Only where it runs out of budget and
+    // at least two thirds of the paths it opened were opened at regions that merging joins
+    // does an exploration with merging get a share of the budget on top (measured on
+    // MicroPython: every function merging proves is of that kind, one function in ten of
+    // those left open is, and trying it on all of them cost a fifth of the run time for
+    // nothing).  It counts if it is a proof, or if neither is complete and it got further.
+    MERGED.with(|m| m.set((0, 0)));
+    let plain = run(&Options {
+        merge: false,
+        ..opts.clone()
+    });
+    let (mergeable, forks) = MERGED.with(|m| m.replace((0, 0)));
+    let open = matches!(plain.report.status, Status::Bounded(_) | Status::Inconclusive(_));
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!("policy: {mergeable} of {forks} forks at regions merging joins; open {open}");
+    }
+    if !open || mergeable * 3 < forks * 2 || mergeable == 0 {
+        return plain;
+    }
+    let merged = run(&Options {
+        work_limit: opts.work_limit / MERGE_SHARE,
+        ..opts.clone()
+    });
+    let further = |o: &FuncOutcome| o.cov.len() + o.bytes.len();
+    let both_bounded =
+        matches!(merged.report.status, Status::Bounded(_)) && matches!(plain.report.status, Status::Bounded(_));
+    let better = merged.report.status == Status::Proved || (both_bounded && further(&merged) > further(&plain));
+    let (mut kept, other) = if better { (merged, plain) } else { (plain, merged) };
+    kept.report.millis += other.report.millis;
+    kept.report.sat_calls += other.report.sat_calls;
+    kept.report.conflicts += other.report.conflicts;
+    kept.report.work += other.report.work;
+    kept
+}
+
+/// The exploration with merged regions gets this fraction of a function's work budget.
+const MERGE_SHARE: u64 = 4;
+
+thread_local! {
+    /// The functions the image has at several addresses, for the function being verified
+    /// on this thread: (address, name) of every copy.
+    static COPIES: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Of the current function's exploration path by path: paths opened at regions that
+    /// merging joins, and paths opened in all (see `verify_function`).
+    static MERGED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Where the last panic of this thread happened and what it said (see `guarded`).
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// This thread is inside `guarded`: its panics are caught and reported there.
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `run`; if it panics, the message and the place of the panic instead of its result.
+///
+/// A defect of the verifier itself must not take the whole run down, nor pass for a result:
+/// whoever was working on one function reports that function as undecided with the defect
+/// named (`internal_error`), and goes on with the others.  (`CVERIF_DEBUG` keeps the usual
+/// panic report and backtrace as well.)
+pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            // (Any other panic, such as a failed assertion of a test that uses this
+            // library, is reported as usual.)
+            if !GUARDED.with(|g| g.get()) {
+                return usual(info);
+            }
+            let via = call_chain(&std::backtrace::Backtrace::force_capture().to_string());
+            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{what}{at}{via}")));
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                usual(info);
+            }
+        }));
+    });
+    let outer = GUARDED.with(|g| g.replace(true));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    GUARDED.with(|g| g.set(outer));
+    caught.map_err(|_| {
+        LAST_PANIC
+            .with(|p| p.borrow_mut().take())
+            .unwrap_or_else(|| "panic".to_string())
+    })
+}
+
+/// The verifier's own functions on the way to a panic, innermost first (", called from a <
+/// b < c"), out of a backtrace's text: what tells one defect from another when only the
+/// message comes back in a report.  Empty when the executable carries no symbol names.
+fn call_chain(backtrace: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for line in backtrace.lines() {
+        // Frame lines read "  12: path::to::function"; the "at file:line" lines are skipped.
+        let Some((n, name)) = line.trim().split_once(": ") else {
+            continue;
+        };
+        if n.parse::<u32>().is_err() || !name.starts_with("cverif::") {
+            continue;
+        }
+        let name = name.trim_start_matches("cverif::");
+        let name = name.split("::{{closure}}").next().unwrap_or(name);
+        // (The hook itself, and the constructors whose caller is already named.)
+        if name.starts_with("verify::caught") || name.starts_with("verify::guarded") {
+            if names.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if names.last() != Some(&name) {
+            names.push(name);
+        }
+        if names.len() == 8 {
+            break;
+        }
+    }
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(", called from {}", names.join(" < "))
+    }
+}
+
+/// What is said of a function the verifier failed on (see `caught`).
+pub(crate) fn internal_error(what: &str) -> String {
+    format!(
+        "internal error in cverif {} ({what}); this is a defect of the verifier, not a property of the \
+         function: please report it",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
+fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+    let start = Instant::now();
+    match caught(run) {
+        Ok(o) => o,
+        Err(what) => {
+            let f = &prog.funcs[fid as usize];
+            let addr = env.func_addr[fid as usize].unwrap_or(0);
+            FuncOutcome {
+                report: FuncReport {
+                    name: f.name.to_string(),
+                    addr,
+                    size: 0,
+                    status: Status::Inconclusive(internal_error(&what)),
+                    paths: 0,
+                    undefined_paths: 0,
+                    millis: start.elapsed().as_millis(),
+                    sat_calls: 0,
+                    conflicts: 0,
+                    work: 0,
+                    detail: None,
+                    modulo: Vec::new(),
+                    unconditional: false,
+                    cached: false,
+                    assumes: Vec::new(),
+                    given: None,
+                    hazards: Vec::new(),
+                    assembly: false,
+                    library: None,
+                    note: None,
+                    no_snan: false,
+                    constant_time: None,
+                    cert: Default::default(),
+                },
+                cov: BTreeSet::new(),
+                bytes: BTreeSet::new(),
+            }
+        }
+    }
+}
+
+/// Verify one function under its constant-time obligations, if any (see `ct_hooks::ct_settle`).
+/// See [`verify_following`]; a function that calls itself and is not
 /// proved that way is also tried with its tail calls to itself turned into the loop the
 /// binary may have made of them (see [`recursion::tail_calls_as_loop`]), and then with each
 /// recursive call given the value the binary's code computes on its arguments, for a binary
 /// that computes the recursion another way (a closed form; see `CExec::machine_model`).
-fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+fn verify_ct(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let o = verify_calls(prog, image, env, fid, opts);
     ct_hooks::ct_settle(o, || {
         let plain = Options {
@@ -2763,7 +4047,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 
 /// Verify one function: modularly, and for a recursive one by induction over the recursion.
 fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    let o = verify_modular(prog, image, env, fid, opts);
+    let o = verify_following(prog, image, env, fid, opts, &[]);
     let f = &prog.funcs[fid as usize];
     if o.report.status == Status::Proved || f.opaque || !direct_callees(prog, fid).contains(&fid) {
         return o;
@@ -2778,7 +4062,7 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     if let Some(p2) = recursion::tail_calls_as_loop(prog, fid) {
         let mut env2 = env.clone();
         env2.prog = &p2;
-        let o2 = verify_modular(&p2, image, &env2, fid, opts);
+        let o2 = verify_following(&p2, image, &env2, fid, opts, &[]);
         if o2.report.status == Status::Proved {
             return add(o2);
         }
@@ -2808,23 +4092,49 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     o
 }
 
-/// Verify one function.  Calls to functions that are verified on their own are first
-/// compared as events; where that fails because the compiler did not treat a callee as a
-/// black box (it inlined it, or relied on what it does), that callee is followed on both
-/// sides instead, and as a last resort every callee is, as far as the budget goes.
+/// The same with the callees in `follow` never compared as calls.
 ///
 /// A function that calls itself is proved by induction over the depth of recursion in the
 /// same way: its recursive calls are events, assumed to compute what the source function
 /// computes, which is what the proof establishes (partial correctness, as for loops).
-fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+fn verify_following(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    follow: &[u32],
+) -> FuncOutcome {
     // Callees followed on both sides when comparing their calls does not do: all but those
-    // the linker may replace.
-    let pinned = |f: usize| env.replaceable.get(f).copied().unwrap_or(false);
+    // the linker may replace, and those the model cannot execute (inline assembly, an
+    // unmodelled construct, assembly compared as a block, which is looked for in that
+    // function's own code) where the binary has them under their own symbol: their calls
+    // stay events whatever the mode, and they are reported on their own as unverified.
+    let pinned = |f: usize| {
+        env.replaceable.get(f).copied().unwrap_or(false)
+            || (f as u32 != fid
+                && (prog.funcs[f].unsupported.is_some()
+                    || prog.funcs[f].asm.is_some()
+                    || !prog.funcs[f].asm_blocks.is_empty())
+                && env.callable.get(f).copied().unwrap_or(false))
+    };
     let none = std::sync::Arc::new((0..prog.funcs.len()).map(pinned).collect::<Vec<bool>>());
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("verifying {}", prog.funcs[fid as usize].name);
     }
     if !opts.modular || env.callable.is_empty() {
+        // Every callee is followed, but a call to one of the program's own `memcpy`,
+        // `memmove` or `memset` is first taken for the library call the compiler may have
+        // made of it (see `CEnv::is_library`).
+        let lib: Vec<bool> = (env.library.iter().enumerate())
+            .map(|(i, &l)| l && !follow.contains(&(i as u32)))
+            .collect();
+        if lib.iter().any(|&l| l) {
+            let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(lib), true), false);
+            if culprit.is_none() {
+                return o;
+            }
+        }
         return verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
     }
     let start = Instant::now();
@@ -2832,6 +4142,9 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
     // The induction hypothesis: the binary's recursive calls go to the code being verified.
     if !prog.funcs[fid as usize].opaque && direct_callees(prog, fid).contains(&fid) {
         opaque[fid as usize] = true;
+    }
+    for &f in follow {
+        opaque[f as usize] = false;
     }
     let mut spent = (0u64, 0u64, 0u64);
     let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
@@ -2841,7 +4154,24 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
         o.report.work += spent.2;
         o
     };
+    // The callees compared as calls when the prover first gave up on a path: following the
+    // callee it had just returned from is then a guess, and where the guess leads to no
+    // verdict either (the callee may be one the model cannot follow here), that attempt is
+    // the result: it names what was not settled.
+    let mut unsettled: Option<Vec<bool>> = None;
+    let settle = |o: FuncOutcome, unsettled: Option<Vec<bool>>, spent: &mut (u64, u64, u64)| match unsettled {
+        Some(opaque) if matches!(o.report.status, Status::Unsupported(_) | Status::Inconclusive(_)) => {
+            *spent = (
+                spent.0 + o.report.sat_calls,
+                spent.1 + o.report.conflicts,
+                spent.2 + o.report.work,
+            );
+            verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0
+        }
+        _ => o,
+    };
     for _ in 0..MODULAR_RETRIES {
+        GAVE_UP.with(|g| g.set(false));
         let (o, culprit) = verify_attempt(
             prog,
             image,
@@ -2851,21 +4181,32 @@ fn verify_modular(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
             (std::sync::Arc::new(opaque.clone()), true),
             false,
         );
-        let Some(c) = culprit else { return finish(o, spent) };
+        let Some(c) = culprit else {
+            let o = settle(o, unsettled, &mut spent);
+            return finish(o, spent);
+        };
+        if unsettled.is_none() && GAVE_UP.with(|g| g.get()) {
+            unsettled = Some(opaque.clone());
+        }
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("  following {}", prog.funcs[c as usize].name);
+        }
         spent = (
             spent.0 + o.report.sat_calls,
             spent.1 + o.report.conflicts,
             spent.2 + o.report.work,
         );
         if pinned(c as usize) {
-            // The callee to follow is one the linker may replace: the attempt stands, and is
-            // run to its end (an attempt that names a callee stops early).
+            // The callee to follow is one that cannot be followed: the attempt stands, and
+            // is run to its end (an attempt that names a callee stops early).
             let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0;
+            let o = settle(o, unsettled, &mut spent);
             return finish(o, spent);
         }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
+    let o = settle(o, unsettled, &mut spent);
     finish(o, spent)
 }
 
@@ -2914,6 +4255,41 @@ fn fortified_size(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str) -> R<Optio
     Ok(Some((dest, os)))
 }
 
+/// The flag of a fortified `printf` function (`__snprintf_chk(s, n, flag, size, format, ...)`)
+/// in the binary where the source makes the plain call: above zero, the function refuses
+/// `%n` in a format held in writable memory, so the flag is part of what is called.  It must
+/// be one the source passes to the fortified form of that function; a source that only
+/// makes plain calls was not read the way it was compiled.
+fn fortified_flag(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str, at: usize) -> R<()> {
+    let wanted: Vec<Option<u32>> = (job.prog.fortify_flags.iter())
+        .filter(|f| &*f.0 == plain)
+        .map(|f| f.1)
+        .collect();
+    if wanted.is_empty() {
+        return Err(Stop::Unsupported(format!(
+            "fortified library call __{plain}_chk where the source calls {plain}: it was compiled with a _FORTIFY_SOURCE the source was not read with (pass the same -D)"
+        )));
+    }
+    if wanted.contains(&None) {
+        return Err(Stop::Unsupported(format!(
+            "fortified library call __{plain}_chk: the flag the source passes is not a constant"
+        )));
+    }
+    let got = ctx.tm.as_const(m.regs[at]);
+    if got.is_some_and(|g| wanted.contains(&Some(g as u32))) {
+        return Ok(());
+    }
+    let wanted: Vec<String> = wanted.iter().flatten().map(|w| w.to_string()).collect();
+    let got = got.map_or("a value that is not a constant".to_string(), |g| g.to_string());
+    Err(Stop::Mismatch(
+        format!(
+            "binary passes the flag {got} to __{plain}_chk where the source passes {}",
+            wanted.join(" or ")
+        ),
+        None,
+    ))
+}
+
 /// The rest of `fortified_size`, for a destination in the function's frame: once the
 /// arguments are matched, the local objects the callee can reach have a known place.
 fn fortified_local(ctx: &mut Ctx, job: &Job, esc: &Escapes, dest: T, os: u64, name: &str) -> R<()> {
@@ -2944,8 +4320,21 @@ const FORTIFIED: [&str; 10] = [
 /// the destination.
 const FORTIFIED_PRINTF: [(&str, usize); 4] = [("sprintf", 1), ("vsprintf", 1), ("snprintf", 2), ("vsnprintf", 2)];
 
+thread_local! {
+    /// The attempt in progress named a callee to follow because the prover gave up on a path
+    /// (not because the two sides differed there).
+    static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Callees followed one after the other before every callee is followed.
 const MODULAR_RETRIES: usize = 6;
+
+fn unused_result(env: &CEnv, image: &Image, f: u32) -> bool {
+    env.callers.result_unused.get(f as usize).copied().unwrap_or(false)
+        && env.func_addr[f as usize]
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| !s.global)
+}
 
 /// One attempt with the given set of opaque callees.  Also returns the callee to follow
 /// instead when the attempt failed in a way that treating it as an event could explain.
@@ -2959,13 +4348,23 @@ fn verify_attempt(
     self_model: bool,
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
-    let sym = env.func_addr[fid as usize]
+    COPIES.with(|c| {
+        *c.borrow_mut() = (env.copies.iter())
+            .flat_map(|(&a, &f)| [Some(a), env.func_addr[f as usize]].map(|x| (x, f)))
+            .filter_map(|(a, f)| Some((a?, prog.funcs[f as usize].name.to_string())))
+            .chain(env.several.iter().cloned())
+            .collect();
+    });
+    let sym = (opts.at.or(env.func_addr[fid as usize]))
         .and_then(|a| image.func_at(a))
         .expect("entry has a symbol");
     let start = Instant::now();
     let mut out = FuncOutcome {
         report: FuncReport {
-            name: f.name.to_string(),
+            name: match opts.at {
+                Some(a) if env.func_addr[fid as usize] != Some(a) => copy_name(&f.name, a),
+                _ => f.name.to_string(),
+            },
             addr: sym.addr,
             size: sym.size,
             status: Status::Proved,
@@ -2982,6 +4381,12 @@ fn verify_attempt(
             note: None,
             no_snan: false,
             constant_time: None,
+            cached: false,
+            assumes: Vec::new(),
+            given: None,
+            hazards: Vec::new(),
+            assembly: false,
+            library: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -2991,8 +4396,27 @@ fn verify_attempt(
         out.report.millis = start.elapsed().as_millis();
         return (out, None);
     }
+    let blocks = match locate_blocks(image, f, sym) {
+        Ok((blocks, ranges)) => {
+            out.bytes.extend(ranges.iter().flat_map(|&(a, b)| a..b));
+            blocks
+        }
+        Err(why) => {
+            out.report.status = Status::Unsupported(why);
+            return (out, None);
+        }
+    };
     let mut ctx = Ctx::new(opts.limits);
     ctx.no_snan = opts.no_snan;
+    ctx.merge = opts.merge;
+    ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
+    ctx.order = opts.order;
+    // (Each attempt assumes afresh which unnamed functions are which.)
+    UNIFIED.with(|u| {
+        if let Some(map) = u.borrow_mut().as_mut() {
+            map.clear();
+        }
+    });
     crate::explain::report::begin_function(opts.dump);
     // Explanations of the first path that failed in each way.
     let mut why_inconclusive: Option<crate::explain::Explanation> = None;
@@ -3026,7 +4450,7 @@ fn verify_attempt(
     // in s0-s15; variadic functions use the base convention throughout.
     let hard = image.hard_float && !f.variadic_def;
     let mut classes = Vec::new();
-    for &t in &f.ty.params {
+    for (_, &t) in (f.ty.params.iter().enumerate()).filter(|(i, _)| Some(*i) != opts.dropped.map(|d| d as usize)) {
         match crate::hardfp::hfa(prog, t) {
             Ok(Some((elem, count))) if hard => classes.push(crate::hardfp::Class::Vfp { elem, count }),
             Ok(_) => classes.push(crate::hardfp::Class::Core {
@@ -3107,11 +4531,13 @@ fn verify_attempt(
     } else {
         None
     };
-    let shapes: Vec<(u32, bool)> =
-        f.ty.params
-            .iter()
-            .map(|&t| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
-            .collect();
+    // (A clone that is not handed one of the parameters: the others are where the calling
+    // convention puts them without it, and the source's parameter is any value.)
+    let dropped = opts.dropped.map(|d| d as usize);
+    let shapes: Vec<(u32, bool)> = (f.ty.params.iter().enumerate())
+        .filter(|(i, _)| Some(*i) != dropped)
+        .map(|(_, &t)| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
+        .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
@@ -3133,7 +4559,16 @@ fn verify_attempt(
             })
             .collect()
     };
-    for (i, (&ty, locs)) in f.ty.params.iter().zip(all_locs).enumerate() {
+    let mut places = all_locs.into_iter();
+    for (i, &ty) in f.ty.params.iter().enumerate() {
+        if Some(i) == dropped {
+            let w = prog.bits(ty);
+            let vw = if ty == crate::c::ast::BOOL { 1 } else { w };
+            let narrow = ctx.named_sym(&format!("unpassed{i}:{vw}"), vw);
+            args.push(ctx.tm.resize(narrow, w, false));
+            continue;
+        }
+        let Some(locs) = places.next() else { break };
         let words: Vec<T> = locs
             .iter()
             .map(|loc| match *loc {
@@ -3193,6 +4628,61 @@ fn verify_attempt(
         }
         args.push(v);
     }
+    // A function that can only be entered from the calls in its translation unit is
+    // verified for the argument values those calls pass: the compiler specialises it for
+    // them (see `c::callers` for why that is the whole truth).
+    if !sym.global
+        && let Some(given) = env.callers.given.get(fid as usize)
+    {
+        let mut said = Vec::new();
+        for (i, set) in given.iter().enumerate() {
+            let name = || {
+                f.locals
+                    .get(i)
+                    .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string())
+            };
+            let bound = (env.callers.below.get(fid as usize)).and_then(|b| b.get(i).copied().flatten());
+            if let (None, Some(bound), Some(&v)) = (set, bound, args.get(i))
+                && ctx.tm.width(v) == 32
+            {
+                let k = ctx.tm.konst(32, bound);
+                pre.push(ctx.tm.ult(v, k));
+                said.push(format!("{} < {bound}", name()));
+            }
+            let (Some(set), Some(&v)) = (set, args.get(i)) else {
+                continue;
+            };
+            let w = ctx.tm.width(v);
+            let mut any = ctx.tm.fals();
+            for &c in set {
+                let k = ctx.tm.konst(w, c);
+                let eq = ctx.tm.eq(v, k);
+                any = ctx.tm.or(any, eq);
+            }
+            pre.push(any);
+            let vals: Vec<String> = set.iter().map(|c| c.to_string()).collect();
+            let name = f
+                .locals
+                .get(i)
+                .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string());
+            said.push(match (set.first(), set.last()) {
+                (Some(&a), Some(&b)) if set.len() > 2 && b - a + 1 == set.len() as u64 => format!("{name} in {a}..{b}"),
+                _ if set.len() == 1 => format!("{name} = {}", vals[0]),
+                _ => format!("{name} in {{{}}}", vals.join(", ")),
+            });
+        }
+        if !said.is_empty() {
+            out.report.given = Some(format!("for {}: all callers", said.join(", ")));
+        }
+    }
+    let result_unused = unused_result(env, image, fid);
+    if result_unused {
+        let said = "result not compared: no caller uses it".to_string();
+        out.report.given = Some(match out.report.given.take() {
+            Some(g) => format!("{g}; {said}"),
+            None => said,
+        });
+    }
     if f.variadic_def {
         // The variable arguments: whatever the caller left in the remaining argument
         // registers and in the first stack words after the named arguments.
@@ -3224,6 +4714,7 @@ fn verify_attempt(
         ret_slot,
         lr0,
         mmio: &opts.mmio,
+        blocks: std::sync::Arc::new(blocks),
         opaque_names: (opaque.iter().enumerate())
             .filter(|o| *o.1)
             .map(|(i, _)| (prog.funcs[i].name.to_string(), i as u32))
@@ -3235,8 +4726,13 @@ fn verify_attempt(
         stray: Default::default(),
         targets: Default::default(),
         used: Default::default(),
+        used_at: Default::default(),
+        one_name_used: Default::default(),
+        lib_used: Default::default(),
         call_map: Default::default(),
+        result_unused,
         rt: Default::default(),
+        rt_volatile: Default::default(),
         asm_keeps: Default::default(),
         self_model,
         ct,
@@ -3256,6 +4752,7 @@ fn verify_attempt(
     let mut best_paths = 0usize;
     let mut tried_induction = false;
     let mut by_induction = false;
+    let mut induction_failure: Option<loops::Failure> = None;
     'rounds: for (round, &depth) in schedule.iter().enumerate() {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
@@ -3264,6 +4761,7 @@ fn verify_attempt(
         why_inconclusive = None;
         crate::explain::report::begin_round();
         job.rt.borrow_mut().clear();
+        job.rt_volatile.set((false, false));
         out.report.paths = 0;
         out.report.undefined_paths = 0;
         loop {
@@ -3344,11 +4842,22 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
-                Err(Stop::Mismatch(..) | Stop::Unsupported(_)) if job.culprit(&mut ctx).is_some() => {
+                Err(e @ (Stop::Mismatch(..) | Stop::Unsupported(_))) if job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        match &e {
+                            Stop::Mismatch(w, _) => eprintln!("  attempt failed: mismatch: {w}"),
+                            Stop::Unsupported(w) => eprintln!("  attempt failed: unsupported: {w}"),
+                            _ => {}
+                        }
+                    }
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
-                Err(Stop::Inconclusive(_)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
+                Err(Stop::Inconclusive(why)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        eprintln!("  attempt failed: inconclusive: {why}");
+                    }
+                    GAVE_UP.with(|g| g.set(true));
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
@@ -3443,20 +4952,29 @@ fn verify_attempt(
             };
             ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
-            ctx.set_budget(saved.0, saved.1, saved.2);
+            // (The stage that cuts at path prefixes has an allowance of its own, see
+            // `loops::prove`: what it used beyond the half is not taken from the rest.)
+            let over = ctx.work().saturating_sub(half_work);
+            ctx.set_budget(saved.0.saturating_add(over), saved.1, saved.2);
             if let Some(ct) = &job.ct {
                 ct.borrow_mut().end_steps(&mut ctx);
             }
             // What the prover gave up on under the reduced budget is not settled.
             ctx.prover.forget_unknown();
-            if let Some(proof) = proof {
-                out.report.paths += proof.paths;
-                out.cov.extend(proof.cov);
-                for (a, n) in proof.bytes {
-                    out.bytes.extend(a..a + n as u32);
+            match proof {
+                Ok(proof) => {
+                    if proof.object_size {
+                        out.report.assumes.push("no object larger than PTRDIFF_MAX".into());
+                    }
+                    out.report.paths += proof.paths;
+                    out.cov.extend(proof.cov);
+                    for (a, n) in proof.bytes {
+                        out.bytes.extend(a..a + n as u32);
+                    }
+                    by_induction = true;
+                    break;
                 }
-                by_induction = true;
-                break;
+                Err(f) => induction_failure = Some(f),
             }
         }
         if last {
@@ -3464,16 +4982,40 @@ fn verify_attempt(
         }
     }
     out.report.paths = out.report.paths.max(best_paths);
+    let mut induction_note: Option<(&'static str, String)> = None;
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
             // The proofs of the paths hold for the first return only: none of them counts.
             out.report.status = Status::Inconclusive(why);
             out.cov.clear();
             out.bytes.clear();
+        } else if job.rt_volatile.get() == (true, true) {
+            // A binary that does not read the frame there (it took the value of the first
+            // return from a register) passes the check above and is wrong.
+            out.report.status = Status::Inconclusive(
+                "a call may return a second time: the source reads a volatile local after it and stores to one before a later call, so the value read is the stored one, which the comparison of the first return does not show"
+                    .into(),
+            );
+            out.cov.clear();
+            out.bytes.clear();
         } else if let Some(why) = inconclusive {
             out.report.status = Status::Inconclusive(why);
         } else if let Some(why) = bounded {
-            out.report.status = Status::Bounded(format!("{why}; {} paths proved", out.report.paths));
+            // Why the loop was not proved for every trip count.
+            let (code, detail) = match &induction_failure {
+                Some(f) => (f.code, f.detail.clone()),
+                None if tried_induction => ("unsupported-shape", String::new()),
+                None => (
+                    "not-attempted",
+                    format!("{} reached first", why.split(" (").next().unwrap_or(&why)),
+                ),
+            };
+            induction_note = Some((code, detail.clone()));
+            let sep = if detail.is_empty() { "" } else { ": " };
+            out.report.status = Status::Bounded(format!(
+                "{why}; {} paths proved; induction {code}{sep}{detail}",
+                out.report.paths
+            ));
         }
     }
     out.report.cert = ctx.prover.cert.clone();
@@ -3498,27 +5040,6 @@ fn verify_attempt(
         out.cov.clear();
         out.bytes.clear();
     }
-    // A garbage result (the address of a stack slot) of a function whose result no caller uses
-    // shows up as a local whose address escapes.
-    let specialised = match &out.report.status {
-        Status::Mismatch(why) => Some(why.clone()),
-        Status::Unsupported(why) if why.ends_with("the address of a local object escapes") => Some(why.clone()),
-        _ => None,
-    };
-    if let Some(why) = specialised
-        && internal_direct_only(prog, fid)
-    {
-        // The difference may lie outside what the callers pass or use; they are verified with
-        // this code, and a difference that matters shows up there.
-        out.report.status = Status::Inconclusive(format!(
-            "{SPECIALISED} ({why}), but a static function called only directly may be \
-             specialised to its callers: verified through them"
-        ));
-        why_inconclusive = why_mismatch.take().map(|mut e| {
-            e.outcome = "inconclusive".into();
-            e
-        });
-    }
     ct_hooks::ct_verdict(&job, &mut out, by_induction);
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
@@ -3533,6 +5054,10 @@ fn verify_attempt(
             let mut e = why_bounded.unwrap_or_else(|| crate::explain::report::limit_only(limit));
             e.reason = limit.to_string();
             e.induction = Some(tried_induction);
+            if let Some((code, detail)) = &induction_note {
+                e.induction_code = code.to_string();
+                e.induction_detail = detail.clone();
+            }
             Some(e)
         }
         _ => None,
@@ -3550,10 +5075,82 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    if ctx.model_used {
+        out.report.assumes.push("strict-aliasing".into());
+    }
+    // The program defines the function itself and its calls were compared as the library's:
+    // an assumption unless the definition was proved to be the library function.
+    let proved = |f: &u32| env.library_proved.get(*f as usize).copied().unwrap_or(false);
+    if let Some((_, how)) = (env.library_differs.iter()).find(|d| ctx.library_used.contains(&d.0)) {
+        out.report.assumes.push(format!(
+            "the library's meaning for a function the program defines, though {how}"
+        ));
+    } else if ctx.library_used.iter().any(|f| !proved(f)) {
+        out.report
+            .assumes
+            .push("the library's meaning for a function the program defines".into());
+    }
+    if !ctx.abi_calls.is_empty() {
+        let names: Vec<&str> = ctx.abi_calls.iter().map(|n| n.as_str()).collect();
+        out.report.assumes.push(format!(
+            "the calling convention's meaning for a call to {}, declared here with another type than it is defined with",
+            names.join(", ")
+        ));
+    }
+    for what in &ctx.library_values {
+        out.report.assumes.push(format!("the library's {what}"));
+    }
+    if ctx.hang_dropped {
+        out.report
+            .assumes
+            .push("nothing reads what the source stores before a loop that never ends".into());
+    }
+    out.report.hazards = ctx.hazards.iter().copied().collect();
+    let joinable = ctx.fork_whys.get(crate::c::exec::MERGEABLE).copied().unwrap_or(0);
+    MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
+    ORDER_SEEN.with(|m| m.set(m.get() | ctx.order_seen));
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!(
+            "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",
+            out.report.status,
+            out.report.millis,
+            ctx.tm.len(),
+            props / 1000,
+            sat_calls,
+            explored,
+            retry.map(|f| &*prog.funcs[f as usize].name)
+        );
+        let forks: Vec<String> = (crate::sym::FORK_KINDS.iter().zip(&ctx.forks))
+            .filter(|f| *f.1 > 0)
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect();
+        eprintln!(
+            "forks: {}; merged {} regions, gave up on {}; unmerged {:?}",
+            forks.join(", "),
+            ctx.merges.0,
+            ctx.merges.1,
+            ctx.fork_whys
+        );
+    }
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))
         .collect();
     out.report.no_snan = ctx.snan_assumed;
+    for &a in job.used_at.borrow().iter() {
+        let name = copy_name(&prog.funcs[env.copies[&a] as usize].name, a);
+        out.report.modulo.push((name, String::new()));
+    }
+    for name in job.lib_used.borrow().iter() {
+        if !out.report.modulo.iter().any(|m| m.0 == *name) && *name != *prog.funcs[fid as usize].name {
+            out.report.modulo.push((name.clone(), String::new()));
+        }
+    }
+    for name in job.one_name_used.borrow().iter() {
+        out.report.assumes.push(format!(
+            "the {} addresses named {name} are one function",
+            env.one_name[name]
+        ));
+    }
     (out, retry)
 }
 
@@ -3569,7 +5166,7 @@ fn verify_naked(
     out: &mut FuncOutcome,
 ) {
     use crate::c::ast::{EK, OpKind, Term};
-    use crate::thumb::asm::{Syntax, Target, match_identity, parse};
+    use crate::thumb::assembler::{Syntax, Target, match_identity, parse};
     let f = &prog.funcs[fid as usize];
     let body = f.body.as_ref().expect("verified functions have a body");
     let mut text = String::new();
@@ -3820,9 +5417,337 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
     }
 }
 
+/// Work units spent on a library routine that was not asked for by name (see `library_routines`).
+const LIBRARY_WORK: u64 = 4_000;
+
+/// Does the image have code under the name of a library routine, with no source for it in
+/// the program?  (An object file that only refers to the routine has no code to speak of.)
+fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
+    image.func(name).is_some_and(|s| {
+        !image.externals.contains_key(&s.addr)
+            && !env.addr_to_func.contains_key(&s.addr)
+            && !env.copies.contains_key(&s.addr)
+            && image.segment_at(s.addr).is_some_and(|g| g.exec)
+    })
+}
+
+/// Verify the library routines of the image that results rest on (`relied`), and every other
+/// one whose meaning `library` states, against that statement.
+///
+/// What a verdict means.  PROVED: for every argument the routine's contract covers, the code
+/// returns and stores what the contract says (and calls nothing else that is observable);
+/// callers that relied on the name rest on a proved function, like on any callee.  MISMATCH:
+/// the code does something else for the arguments shown; every result resting on the name
+/// says so.  Anything else (a loop the tool cannot relate to the contract, a budget) leaves
+/// the routine unverified, and the results that rest on it are not unconditional.
+///
+/// A routine whose contract only fixes the sign of the result (`library::Kind::Sign`) is
+/// compared with one conforming implementation: a proof is a proof, a difference is not a
+/// defect and is reported as no verdict.
+fn library_routines(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    relied: &BTreeSet<String>,
+) -> Vec<FuncOutcome> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let copts = crate::c::Options::for_image(image);
+    for sym in &image.symbols {
+        if sym.kind != SymKind::Func || !library_code(image, env, &sym.name) {
+            continue;
+        }
+        // One routine may have several names: it is verified under the one calls are known by.
+        let Some(known) = image.func_at(sym.addr) else { continue };
+        let name = known.name.as_str();
+        let Some(spec) = crate::library::spec(name) else {
+            continue;
+        };
+        let wanted = if opts.only.is_empty() {
+            relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name)
+        } else {
+            opts.only.iter().any(|o| o == name)
+        };
+        if !wanted || !seen.insert(sym.addr) {
+            continue;
+        }
+        let text = crate::library::source(name).expect("a routine with a text");
+        let Ok(lib) = crate::c::parse_text("<library>", &text, &copts) else {
+            continue;
+        };
+        let Some(fid) = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some()) else {
+            continue;
+        };
+        let mut lenv = CEnv::new(&lib, image);
+        lenv.aliasing = env.aliasing;
+        lenv.follow_code = true;
+        lenv.set_func(fid as u32, Some(known.addr & !1));
+        lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
+        // Not the whole budget of a function of the program, unless the routine is asked
+        // for by name: the routines that can be proved at all are proved with little, and
+        // the others (a division routine against the quotient) would take all of any.
+        let named = !opts.only.is_empty();
+        let o = Options {
+            only: Vec::new(),
+            cache: None,
+            jobs: 1,
+            dump: 0,
+            at: None,
+            work_limit: if named {
+                opts.work_limit
+            } else {
+                opts.work_limit.min(LIBRARY_WORK)
+            },
+            time_limit: if named {
+                opts.time_limit
+            } else {
+                opts.time_limit.min(Duration::from_secs(20))
+            },
+            ..opts.clone()
+        };
+        let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
+        r.cov.clear();
+        r.report.library = Some(spec.what);
+        r.report.detail = None;
+        if spec.kind == crate::library::Kind::Sign
+            && let Status::Mismatch(why) = &r.report.status
+        {
+            r.report.status = Status::Inconclusive(format!(
+                "not the reference implementation, and the contract leaves the returned value open ({why})"
+            ));
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// Plain implementations of the library functions a program may define itself, as Thumb code
+/// for any core: what the C library promises of `memset` and `memmove` for every argument,
+/// and of `memcpy` for blocks that do not overlap (copying forwards, or as `memmove` does).
+const LIBRARY_REFERENCE: [(&str, &[u16]); 4] = [
+    // r3 = 0; while (r3 != n) { d[r3] = c; r3++; } return d;
+    ("memset", &[0x2300, 0x4293, 0xd100, 0x4770, 0x54c1, 0x3301, 0xe7f9]),
+    // r3 = 0; while (r3 != n) { d[r3] = s[r3]; r3++; } return d;
+    (
+        "memcpy",
+        &[0xb510, 0x2300, 0x4293, 0xd100, 0xbd10, 0x5ccc, 0x54c4, 0x3301, 0xe7f8],
+    ),
+    // if (d - s >= n) forwards as above; else while (n) { n--; d[n] = s[n]; } return d;
+    (
+        "memmove",
+        &[
+            0xb510, 0x1a43, 0x4293, 0xd206, 0x2a00, 0xd100, 0xbd10, 0x3a01, 0x5c8c, 0x5484, 0xe7f8, 0x2300, 0x4293,
+            0xd100, 0xbd10, 0x5ccc, 0x54c4, 0x3301, 0xe7f8,
+        ],
+    ),
+    // (`memcpy` may also be a `memmove`.)
+    ("memcpy", &[]),
+];
+
+/// Does the program's own `memcpy`, `memmove` or `memset` do what the C library's does?
+///
+/// Callers of these names were compiled for the library's meaning (see `CEnv::is_library`),
+/// and their calls are compared as the library's.  That is an assumption about the program's
+/// definition, which this settles where it can: the definition is verified, like any function
+/// against its code, against a plain implementation of the library function.  Proved, the
+/// assumption is a fact; a difference found is reported with every result that relied on the
+/// function; anything else leaves the assumption standing.  (No difference is claimed for
+/// `memcpy`, which may do as it likes with overlapping blocks.)
+fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
+    env.library_proved = vec![false; prog.funcs.len()];
+    let fids: Vec<u32> = (0..prog.funcs.len() as u32)
+        .filter(|&f| env.library.get(f as usize).copied().unwrap_or(false))
+        .collect();
+    for fid in fids {
+        let name = &*prog.funcs[fid as usize].name;
+        for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
+            if *which != name {
+                continue;
+            }
+            let code = if code.is_empty() { LIBRARY_REFERENCE[2].1 } else { code };
+            const AT: u32 = 0x0800_0000;
+            let reference = Image {
+                segments: vec![crate::image::Segment {
+                    name: ".text".into(),
+                    addr: AT,
+                    data: code.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                    writable: false,
+                    exec: true,
+                    load_addr: None,
+                }],
+                symbols: vec![crate::image::Symbol {
+                    name: name.to_string(),
+                    addr: AT,
+                    size: 2 * code.len() as u32,
+                    kind: SymKind::Func,
+                    global: true,
+                    file: None,
+                }],
+                ..Default::default()
+            };
+            let mut renv = CEnv::new(prog, &reference);
+            renv.aliasing = env.aliasing;
+            if renv.func_addr[fid as usize] != Some(AT) {
+                continue;
+            }
+            let o = Options {
+                only: Vec::new(),
+                cache: None,
+                jobs: 1,
+                dump: 0,
+                time_limit: opts.time_limit.min(Duration::from_secs(10)),
+                ..opts.clone()
+            };
+            let r = verify_function(prog, &reference, &renv, fid, &o).report;
+            match r.status {
+                Status::Proved if r.assumes.is_empty() => {
+                    env.library_proved[fid as usize] = true;
+                    env.library_differs.retain(|d| d.0 != fid);
+                    break;
+                }
+                Status::Mismatch(why) if name != "memcpy" && i < 3 => {
+                    env.library_differs
+                        .push((fid, format!("the program's {name} differs from the library's ({why})")));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A function GCC kept only as a clone with another interface (`f.isra.0`: a parameter
+/// dropped or replaced by what it points to; `f.constprop.0`: a parameter that is the same
+/// constant at every call removed) is verified against that clone.
+///
+/// What is claimed.  Callers do not rely on it: a caller of a clone follows the clone's
+/// code as part of its own (see `classify`), so the proof of the clone only vouches for the
+/// clone's own instructions, and the claim is "this code is the source function, entered
+/// with the remaining arguments in the registers the calling convention gives them, for
+/// any value of the parameter that is not passed" (any value its callers pass, when the
+/// source shows them all: `c::callers`).  The interface is not recorded in the image, so
+/// the candidates are tried: every parameter passed, or one not passed.  A wrong candidate
+/// makes a different claim, which is false and found false unless the source does not
+/// depend on the difference.  A clone whose interface is none of these stays what it was:
+/// code followed from its callers.
+///
+/// Only for a function that cannot be entered from outside its translation unit, with one
+/// definition of that name and one clone of it in the image; not for the pieces of a
+/// function (`.part`, `.cold`), which are not functions.
+fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_none()
+            || env.func_addr[fid].is_some()
+            || !env.callers.private.get(fid).copied().unwrap_or(false)
+            || f.variadic_def
+            || !f.asm_blocks.is_empty()
+            || prog
+                .funcs
+                .iter()
+                .filter(|g| g.body.is_some() && g.name == f.name)
+                .count()
+                != 1
+        {
+            continue;
+        }
+        let mut clones = image.symbols.iter().filter(|s| {
+            s.kind == SymKind::Func
+                && s.size > 0
+                && s.name.strip_prefix(&*f.name).is_some_and(|rest| {
+                    let mut parts = rest.split('.');
+                    parts.next() == Some("")
+                        && rest.len() > 1
+                        && parts.all(|p| p == "isra" || p == "constprop" || p.bytes().all(|b| b.is_ascii_digit()))
+                })
+        });
+        let (Some(c), None) = (clones.next(), clones.next()) else {
+            continue;
+        };
+        if env.addr_to_func.contains_key(&c.addr) {
+            continue;
+        }
+        env.func_addr[fid] = Some(c.addr);
+        env.clones.insert(fid as u32, c.name.clone());
+    }
+}
+
+/// Verify a function against its clone (`bind_clones`): the first interface under which
+/// the code is the function.
+fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let f = &prog.funcs[fid as usize];
+    let n = f.ty.params.len() as u32;
+    let mut first = None;
+    for dropped in std::iter::once(None).chain((0..n).rev().map(Some)) {
+        if let Some(d) = dropped
+            && (prog.size_of(f.ty.params[d as usize]).unwrap_or(8) > 4 || !prog.is_scalar(f.ty.params[d as usize]))
+        {
+            continue;
+        }
+        let trial = Options {
+            dropped,
+            ..opts.clone()
+        };
+        let mut o = verify_function(prog, image, env, fid, &trial);
+        let good = match o.report.status {
+            Status::Proved => true,
+            Status::Bounded(_) => o.report.paths > 0,
+            _ => false,
+        };
+        if good {
+            let how = match dropped {
+                Some(d) => format!(
+                    "as {}, which is not passed {}",
+                    env.clones[&fid],
+                    f.locals
+                        .get(d as usize)
+                        .map_or_else(|| format!("argument {}", d + 1), |l| l.name.to_string())
+                ),
+                None => format!("as {}", env.clones[&fid]),
+            };
+            o.report.given = Some(match o.report.given.take() {
+                Some(g) => format!("{how}; {g}"),
+                None => how,
+            });
+            return o;
+        }
+        first.get_or_insert(o);
+    }
+    let mut o = first.expect("one candidate at least");
+    // (Under no interface tried: nothing is known about this code but that callers reach it.)
+    o.report.status = Status::Unsupported(format!(
+        "the binary has this function as {}, a clone whose interface could not be determined",
+        env.clones[&fid]
+    ));
+    o
+}
+
 /// Internal-linkage functions that several symbols of the image could be (the same static name
 /// in several translation units, and no record of which file a symbol comes from): try each
 /// candidate and keep the assignment under which the code proves to be the function.
+///
+/// # One name, several addresses
+///
+/// A source function may also be in the image more than once under its own name, so that no
+/// single address is "the" function: the source's `foo(); bar(); foo();` is `bl A; bl bar;
+/// bl B`.  Nothing is chosen.  One candidate becomes the function's address (`func_addr`), the
+/// others its copies (`CEnv::copies`), and:
+///
+/// * each address is verified against the source on its own, with its own verdict;
+/// * a call of the binary to any of them is, where calls are compared as calls, the event
+///   the source's call to the function is (`classify`), and the caller records which
+///   address the call went to (`Job::used`, `Job::used_at`): its proof rests on the verdicts
+///   of exactly those, like on any callee compared as a call (`modulo`).  This is the usual
+///   modular argument: "the caller does what the source does if the code its calls reach
+///   does what `foo` does", with the premise discharged per address;
+/// * where calls are followed instead, the code at the address the binary calls is
+///   executed against the source's body, which needs no premise at all;
+/// * a function fitted to its callers (`c::callers`) is fitted to the callers of the
+///   *source* function, a superset of the callers of each copy.
+///
+/// A candidate the trial refutes is not a copy: nothing is claimed about it, and a call to
+/// it is always followed.  The value of a pointer to the function is the first address on the
+/// source's side; a binary that holds another copy's address there is not proved equal
+/// (`prove_eq` reports it as unsupported).
 fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) {
     let pending = std::mem::take(&mut env.ambiguous);
     if pending.is_empty() {
@@ -3833,31 +5758,161 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         time_limit: opts.time_limit.min(Duration::from_secs(5)),
         ..opts.clone()
     };
-    let mut fits: Vec<(u32, Vec<u32>)> = Vec::new();
+    // Per function: the candidates the short trial finds to be the function, and those it
+    // leaves undecided (a function too large for the trial, or one the model cannot execute).
+    let mut fits: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
     for (fid, cands) in &pending {
-        let mut ok = Vec::new();
+        let (mut ok, mut open) = (Vec::new(), Vec::new());
         for &a in cands {
             env.func_addr[*fid as usize] = Some(a);
             let o = verify_function(prog, image, env, *fid, &trial);
-            let good = match o.report.status {
-                Status::Proved => true,
-                Status::Bounded(_) => o.report.paths > 0,
-                _ => false,
-            };
-            if good {
-                ok.push(a);
+            match o.report.status {
+                Status::Proved => ok.push(a),
+                Status::Bounded(_) if o.report.paths > 0 => ok.push(a),
+                Status::Mismatch(_) => {}
+                _ => open.push(a),
             }
         }
         env.func_addr[*fid as usize] = None;
-        fits.push((*fid, ok));
+        fits.push((*fid, ok, open));
     }
     // Most constrained first; identical bodies may fit several symbols, any pairing will do.
-    fits.sort_by_key(|f| f.1.len());
+    fits.sort_by_key(|f| (f.1.len(), f.2.len()));
     let mut taken: HashSet<u32> = HashSet::new();
-    for (fid, ok) in fits {
+    for (fid, ok, _) in &fits {
         if let Some(&a) = ok.iter().find(|a| !taken.contains(a)) {
             taken.insert(a);
-            env.bind_func(fid, a);
+            env.bind_func(*fid, a);
+        }
+    }
+    // The only function of its name, with candidates the trial could not decide: one of
+    // them is where the function is verified in full, rather than nowhere.
+    let unique = |fid: u32| {
+        let name = &prog.funcs[fid as usize].name;
+        prog.funcs
+            .iter()
+            .filter(|g| g.body.is_some() && g.name == *name)
+            .count()
+            == 1
+    };
+    for (fid, _, open) in &fits {
+        if env.func_addr[*fid as usize].is_none()
+            && unique(*fid)
+            && let Some(&a) = open.iter().find(|a| !taken.contains(a))
+        {
+            taken.insert(a);
+            env.bind_func(*fid, a);
+        }
+    }
+    // The other symbols of that name: the image has the function's code more than once (a
+    // copy per translation unit, a symbol table that calls several addresses by the one
+    // name).  Each such address is verified against the source on its own (`verify_with`,
+    // listed as `name @ address`), and a call the binary makes to any of them is the call
+    // the source makes to the function: the proof of the caller then rests on the verdict
+    // of the copy its call reaches, as it rests on the verdict of any callee compared as a
+    // call.  An address the trial found *not* to be the function (a clone specialised for
+    // some callers, or wrong code) is no copy: it has no verdict of its own, calls to it
+    // are followed, and the callers are what they are with that code.
+    for (fid, ok, open) in &fits {
+        if env.func_addr[*fid as usize].is_none() {
+            continue;
+        }
+        for &a in ok.iter().chain(open.iter().filter(|_| unique(*fid))) {
+            if taken.insert(a) {
+                env.copies.insert(a, *fid);
+            }
+        }
+    }
+}
+
+/// Do the `size` bytes at `a` and at `b` hold the same instructions: equal bytes, except that
+/// a `bl` or `b.w` goes to the same place (the same absolute address outside the code, the
+/// same offset inside it)?  A literal load must stay inside the code compared.
+fn same_code(image: &Image, a: u32, b: u32, size: u32) -> bool {
+    let (Some(x), Some(y)) = (image.read(a, size), image.read(b, size)) else {
+        return false;
+    };
+    if size < 2 {
+        return false;
+    }
+    // (What a load relative to the pc reads depends on the alignment of the instruction.)
+    let aligned = (a ^ b) & 3 == 0;
+    let hw = |d: &[u8], i: usize| d.get(i..i + 2).map(|h| u16::from_le_bytes([h[0], h[1]]) as u32);
+    let target = |h1: u32, h2: u32, at: u32| {
+        let (sbit, j1, j2) = (h1 >> 10 & 1, h2 >> 13 & 1, h2 >> 11 & 1);
+        let (i1, i2) = (1 - (j1 ^ sbit), 1 - (j2 ^ sbit));
+        let imm = sbit << 24 | i1 << 23 | i2 << 22 | (h1 & 0x3ff) << 12 | (h2 & 0x7ff) << 1;
+        at.wrapping_add(4).wrapping_add(((imm << 7) as i32 >> 7) as u32)
+    };
+    let mut i = 0usize;
+    while i + 2 <= size as usize {
+        let (Some(h1), Some(g1)) = (hw(x, i), hw(y, i)) else {
+            return false;
+        };
+        if h1 >> 11 < 0x1d {
+            // (`ldr rX, [pc, #n]`: the literal must be part of what is compared.)
+            if h1 & 0xf800 == 0x4800 || h1 & 0xf800 == 0xa000 {
+                let lit = ((i as u32 + 4) & !3) + (h1 & 0xff) * 4;
+                if !aligned || lit + 4 > size {
+                    return false;
+                }
+            }
+            if h1 != g1 {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        let (Some(h2), Some(g2)) = (hw(x, i + 2), hw(y, i + 2)) else {
+            return false;
+        };
+        if h1 & 0xf800 == 0xf000 && h2 & 0x9000 == 0x9000 && g1 & 0xf800 == 0xf000 && g2 & 0x9000 == 0x9000 {
+            let (ta, tb) = (target(h1, h2, a + i as u32), target(g1, g2, b + i as u32));
+            let inside = |t: u32, base: u32| t >= base && t < base + size;
+            let same = if inside(ta, a) || inside(tb, b) {
+                ta.wrapping_sub(a) == tb.wrapping_sub(b)
+            } else {
+                ta == tb
+            };
+            if !same || (h2 ^ g2) & 0x5000 != 0 {
+                return false;
+            }
+        } else if (h1, h2) != (g1, g2) || h1 & 0xff7f == 0xf85f || h1 & 0xfbff == 0xf20f || h1 & 0xfbff == 0xf2af {
+            // (Anything else is the same bytes; a literal load or address relative to
+            // the pc in a wide encoding is not followed: not the same.)
+            return false;
+        }
+        i += 4;
+    }
+    true
+}
+
+/// Names the symbol table gives to several addresses where the source defines no function
+/// of that name (`CEnv::one_name`).
+///
+/// A call the source makes to `f` and a call the binary makes to an address named `f` are
+/// compared by that name.  With several addresses under the name, that takes them for one
+/// function.  Where they hold the same instructions they are; otherwise the names are the
+/// only evidence, and every result that compares a call under the name says so.
+fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv) {
+    let mut by_name: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        let at = by_name.entry(s.name.as_str()).or_default();
+        if !at.iter().any(|x| x.0 == s.addr) {
+            at.push((s.addr, s.size));
+        }
+    }
+    for (name, at) in by_name {
+        if at.len() < 2 || prog.funcs.iter().any(|f| f.body.is_some() && *f.name == *name) {
+            continue;
+        }
+        env.several.extend(at.iter().map(|x| (x.0, name.to_string())));
+        let (a, size) = at[0];
+        if !at[1..]
+            .iter()
+            .all(|&(b, sz)| sz == size && same_code(image, a, b, size))
+        {
+            env.one_name.insert(name.to_string(), at.len() as u32);
         }
     }
 }
@@ -3950,9 +6005,84 @@ pub struct Preset {
 
 /// One equivalence proof of source function `fid` against the code `env` places it at, for
 /// discovery to try candidates with: the status and the number of paths proved.
-pub(crate) fn trial(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> (Status, usize) {
+///
+/// With `env.callable` set, calls to those functions are compared as calls; the last value
+/// names the callees the result rests on.
+pub(crate) fn trial(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+) -> (Status, usize, Vec<String>) {
     let o = verify_function(prog, image, env, fid, opts);
-    (o.report.status, o.report.paths)
+    let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
+    (o.report.status, o.report.paths, modulo)
+}
+
+thread_local! {
+    /// Set during [`trial_unifying`]: the functions of the source that the proof under way
+    /// took the unnamed functions of the binary for, by name.
+    static UNIFIED: std::cell::RefCell<Option<BTreeMap<String, u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`trial`] for an image in which most functions have no name yet.  A call of the binary to
+/// an unnamed function is taken for the call the source makes at that point, if that is a
+/// call to a function that has no address yet, and compared as such (same arguments, same
+/// memory); the pairs this assumes come back with the result.  The proof then says: the code
+/// is the source function *if* those functions are what the proof took them for.
+pub(crate) fn trial_unifying(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+) -> (Status, usize, Vec<String>, Vec<(String, u32)>) {
+    UNIFIED.with(|u| *u.borrow_mut() = Some(BTreeMap::new()));
+    let o = verify_function(prog, image, env, fid, opts);
+    let bound = UNIFIED.with(|u| u.borrow_mut().take()).unwrap_or_default();
+    let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
+    (o.report.status, o.report.paths, modulo, bound.into_iter().collect())
+}
+
+/// The name a call of the binary to the unnamed function `wild` (`?address`) goes by: that of
+/// the function the source calls at this point, where the two can be the same function.
+fn unify_call(job: &Job, wild: &str, ev: Option<&Event>) -> R<String> {
+    let addr = u32::from_str_radix(&wild[1..], 16).unwrap_or(0);
+    let fail = || {
+        Err(Stop::Mismatch(
+            format!(
+                "binary calls the unnamed function at {addr:#x} where the source does not call a function that has no address yet"
+            ),
+            None,
+        ))
+    };
+    let Some(ev) = ev.filter(|ev| ev.asm.is_none() && ev.name != INDIRECT) else {
+        return fail();
+    };
+    let mut named = job
+        .prog
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| *f.name == *ev.name)
+        .peekable();
+    if named.peek().is_none() || named.any(|(i, _)| job.env.func_addr[i].is_some()) {
+        return fail();
+    }
+    let ok = UNIFIED.with(|u| {
+        let mut u = u.borrow_mut();
+        let Some(map) = u.as_mut() else { return false };
+        match map.get(&ev.name) {
+            Some(a) => *a == addr,
+            None if map.values().any(|a| *a == addr) => false,
+            None => {
+                map.insert(ev.name.clone(), addr);
+                true
+            }
+        }
+    });
+    if ok { Ok(ev.name.clone()) } else { fail() }
 }
 
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
@@ -3980,8 +6110,23 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             env.set_func(f, Some(a));
         }
     }
+    // (A function of the source that only jumps to another one is a function, with an
+    // address of its own that the program may compare and store; a stub is code the source
+    // does not have.)
+    env.veneers = veneers(image);
+    env.veneers
+        .retain(|at, _| !env.addr_to_func.contains_key(at) && !env.copies.contains_key(at));
+    crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
+    aliases(prog, image, &mut env);
+    several_addresses(prog, image, &mut env);
+    crate::timing::mark("resolve ambiguous");
     let events = callable(prog, image, &env);
+    env.library = (events.iter().enumerate())
+        .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
+        .collect();
+    library_contracts(prog, &mut env, opts);
+    crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
@@ -3999,12 +6144,76 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
         None => opts,
     };
-    if opts.modular {
-        env.callable = events;
+    // A function the source defines and this image only refers to (an object of the program
+    // that is not part of it): the code the call reaches is not here, and the call is
+    // compared as a call, like one to a function that is only declared.
+    let elsewhere: Vec<bool> = (prog.funcs.iter().enumerate())
+        .map(|(i, f)| {
+            f.body.is_some()
+                && !f.is_static
+                && env.func_addr[i].is_none()
+                && image.meta.undefined.iter().any(|u| **u == *f.name)
+        })
+        .collect();
+    if elsewhere.contains(&true) {
+        env.replaceable.resize(prog.funcs.len(), false);
+        for (r, e) in env.replaceable.iter_mut().zip(&elsewhere) {
+            *r |= *e;
+        }
     }
-    env.typed_memory = opts.typed_memory;
+    if opts.modular {
+        env.borrowed = crate::c::borrow::borrowed_params_except(prog, &env.replaceable);
+    }
+    crate::timing::mark("callable");
+    if opts.modular {
+        env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
+    }
+    env.aliasing = opts.aliasing;
+    // A function with internal linkage that another, global symbol names as well (an alias)
+    // can be called from anywhere.
+    let exported: Vec<bool> = (env.func_addr.iter().enumerate())
+        .map(|(fid, a)| {
+            a.is_some_and(|a| {
+                image.symbols.iter().any(|s| {
+                    s.global
+                        && s.kind == crate::image::SymKind::Func
+                        && (s.addr == a || env.copies.get(&s.addr) == Some(&(fid as u32)))
+                })
+            })
+        })
+        .collect();
+    env.callers = crate::c::callers::callers_except(prog, &exported);
+    bind_clones(prog, image, &mut env);
+    // A clone that is the function under no interface tried stays what it was before:
+    // code its callers follow, with no verdict of its own.
+    let trial = Options {
+        only: Vec::new(),
+        time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        ..opts.clone()
+    };
+    let mut bound: Vec<u32> = env.clones.keys().copied().collect();
+    bound.sort_unstable();
+    for fid in bound {
+        let listed = opts.only.is_empty() || opts.only.iter().any(|n| **n == *prog.funcs[fid as usize].name);
+        if !listed
+            || matches!(
+                verify_clone(prog, image, &env, fid, &trial).report.status,
+                Status::Unsupported(_)
+            )
+        {
+            env.func_addr[fid as usize] = None;
+            env.clones.remove(&fid);
+        }
+    }
+    let env = env;
     let mut report = Report {
         no_snan: opts.no_snan,
+        aliasing: match opts.aliasing {
+            crate::c::exec::Aliasing::Compiler => "compiler",
+            crate::c::exec::Aliasing::Standard => "standard",
+            crate::c::exec::Aliasing::Off => "off",
+        },
+        library_differs: env.library_differs.iter().map(|d| d.1.clone()).collect(),
         ..Default::default()
     };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
@@ -4017,58 +6226,156 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
         .map(|(fid, _)| fid as u32)
         .collect();
-    // A static function called only directly may be specialised to its callers, so on its own
-    // a difference is only inconclusive (see `internal_direct_only`).  Its callers must then
-    // not compare calls to it as events: they follow its code and verify it in context, where
-    // a difference does count.  Such functions go first, until no more of them is set aside
-    // (a result that compared a call to a function set aside since is redone).
-    let specialised: HashSet<u32> = if opts.modular {
-        todo.iter()
-            .copied()
-            .filter(|&f| internal_direct_only(prog, f))
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let mut done: HashMap<u32, FuncOutcome> = HashMap::new();
-    let mut again: Vec<u32> = todo.iter().copied().filter(|f| specialised.contains(f)).collect();
-    while !again.is_empty() {
-        for (&fid, o) in again.iter().zip(run_jobs(&again, opts.jobs, |fid| {
-            verify_function(prog, image, &env, fid, opts)
-        })) {
-            done.insert(fid, o);
-        }
-        let mut aside: HashSet<String> = HashSet::new();
-        for (&fid, o) in &done {
-            if env.callable[fid as usize]
-                && matches!(&o.report.status, Status::Inconclusive(why) if why.starts_with(SPECIALISED))
-            {
-                env.callable[fid as usize] = false;
-                aside.insert(prog.funcs[fid as usize].name.to_string());
+    // Results kept from earlier runs, where everything they can depend on is unchanged.
+    // (Not when path summaries are asked for: those are not stored.)
+    let cache = match &opts.cache {
+        // (Nor under options whose results the cache does not record: certified answers,
+        // the `no-snan` assumption, constant-time obligations.)
+        Some(dir) if opts.dump == 0 && !opts.certify && !opts.no_snan && opts.ct_spec.is_none() => {
+            match crate::cache::Cache::open(dir, prog, image, &env, opts) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("cverif: warning: cache {}: {e}; not used", dir.display());
+                    None
+                }
             }
         }
-        again = (done.iter())
-            .filter(|(_, o)| o.report.modulo.iter().any(|m| aside.contains(&m.0)))
-            .map(|(&fid, _)| fid)
-            .collect();
-        again.sort_unstable();
-    }
-    let env = env;
-    let rest: Vec<u32> = todo.iter().copied().filter(|f| !specialised.contains(f)).collect();
-    for (&fid, o) in rest.iter().zip(run_jobs(&rest, opts.jobs, |fid| {
-        verify_function(prog, image, &env, fid, opts)
-    })) {
-        done.insert(fid, o);
-    }
-    let outs: Vec<FuncOutcome> = todo
-        .iter()
-        .map(|f| done.remove(f).expect("every function verified"))
+        _ => None,
+    };
+    crate::timing::mark("cache keys");
+    let one = |fid: u32| {
+        // (A routine written in assembly: compared with its text, which costs nothing.)
+        if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
+            let name = &prog.funcs[fid as usize].name;
+            return match crate::thumb::asm::parse(text) {
+                Ok(src) => assembly_outcome(image, name, addr, &src, &src.lines),
+                Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
+            };
+        }
+        // (Not kept for a function with assembly blocks: their literals may lie outside
+        // the code the key covers.)
+        let key = (cache.as_ref())
+            .filter(|_| prog.funcs[fid as usize].asm_blocks.is_empty() && !env.clones.contains_key(&fid))
+            .and_then(|c| c.key(fid));
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some(e) = c.get(k)
+            && *e.report.name == *prog.funcs[fid as usize].name
+        {
+            let mut report = e.report;
+            // (The limit that was hit is kept; the terms left undecided are not.)
+            if let Status::Bounded(why) = &report.status {
+                let limit = why.split(';').next().unwrap_or(why);
+                report.detail = Some(Box::new(crate::explain::FuncDetail {
+                    explanation: Some(crate::explain::report::limit_only(limit)),
+                    paths: Vec::new(),
+                    skipped_paths: 0,
+                }));
+            }
+            return FuncOutcome {
+                report,
+                cov: e.cov,
+                bytes: e.bytes,
+            };
+        }
+        let o = if env.clones.contains_key(&fid) {
+            verify_clone(prog, image, &env, fid, opts)
+        } else {
+            verify_function(prog, image, &env, fid, opts)
+        };
+        // A difference or an undecided proof comes with an explanation that is not stored:
+        // those are established afresh every time.
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && matches!(
+                o.report.status,
+                Status::Proved | Status::Bounded(_) | Status::Unsupported(_)
+            )
+            && o.report.note.is_none()
+        {
+            c.put(
+                k,
+                &crate::cache::Entry {
+                    report: o.report.clone(),
+                    cov: o.cov.clone(),
+                    bytes: o.bytes.clone(),
+                },
+            );
+        }
+        o
+    };
+    let mut outs = run_jobs(&todo, opts.jobs, one);
+    private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    // A function verified for what its callers pass (or without its result) is only as good
+    // as the proofs that the binary's callers pass what the source passes: it rests on them.
+    // The further copies of functions the image has more than once, each against the source.
+    let mut more: Vec<(u32, u32)> = (env.copies.iter())
+        .filter(|c| todo.contains(c.1))
+        .map(|(&a, &f)| (a, f))
         .collect();
+    more.sort_unstable();
+    let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
+    let copies = run_jobs(&addrs, opts.jobs, |a| {
+        let fid = env.copies[&a];
+        // (A routine written in assembly is compared with its text there as well.)
+        if let Some(text) = &prog.funcs[fid as usize].asm {
+            let name = copy_name(&prog.funcs[fid as usize].name, a);
+            return match crate::thumb::asm::parse(text) {
+                Ok(src) => assembly_outcome(image, &name, a, &src, &src.lines),
+                Err(e) => assembly_report(image, &name, a, Status::Unsupported(format!("assembly: {e}")), &[]),
+            };
+        }
+        let at = Options {
+            at: Some(a),
+            ..opts.clone()
+        };
+        verify_function(prog, image, &env, fid, &at)
+    });
+    let fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
+    outs.extend(copies);
+    for (o, &fid) in outs.iter_mut().zip(&fids) {
+        if o.report.given.is_none() {
+            continue;
+        }
+        let (mut seen, mut stack) = (HashSet::new(), env.callers.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
+            }
+            if env.func_addr[c as usize].is_some() {
+                let name = prog.funcs[c as usize].name.to_string();
+                if !o.report.modulo.iter().any(|m| m.0 == name) {
+                    o.report.modulo.push((name, String::new()));
+                }
+            } else {
+                stack.extend(env.callers.callers[c as usize].iter().copied());
+            }
+        }
+    }
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
+    for o in assembly_files(prog, image, &env, opts) {
+        bytes.extend(o.bytes);
+        report.funcs.push(o.report);
+    }
+    // A linker stub is proved to be one by what its code does (see `veneers`).
+    for &at in env.veneers.keys() {
+        if let Some(s) = image.func_at(at) {
+            bytes.extend(at..at + s.size);
+        }
+    }
+    report.veneers = env.veneers.len();
+    let relied: BTreeSet<String> = (report.funcs.iter())
+        .flat_map(|f| f.modulo.iter().map(|m| m.0.clone()))
+        .filter(|n| library_code(image, &env, n))
+        .collect();
+    for o in library_routines(prog, image, &env, opts, &relied) {
+        bytes.extend(o.bytes);
+        report.funcs.push(o.report);
+    }
+    crate::timing::mark("library routines");
+    crate::timing::mark("verify functions");
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))
@@ -4078,6 +6385,13 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             m.1 = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
         }
     }
+    let trusted: BTreeSet<&String> = (report.funcs.iter())
+        .flat_map(|f| f.modulo.iter().map(|m| &m.0))
+        .filter(|n| !verdict.contains_key(*n) && library_code(image, &env, n))
+        .collect();
+    report.library_trusted = (trusted.into_iter())
+        .map(|n| (n.clone(), image.func(n).map_or(0, |s| s.size)))
+        .collect();
     // Proved outright: the greatest set of proved functions closed under "calls" (a
     // recursive function rests on itself, which is the usual induction).
     let mut solid: HashSet<String> = (report.funcs.iter())
@@ -4109,36 +6423,111 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     ct_hooks::ct_callees(&mut report);
     check_data(prog, image, &env, &mut report);
     report.asm_lints = asm_lints(prog, &env, &todo);
+    crate::timing::mark("check data");
 
     // Source coverage.
-    report.src = (cov.len(), prog.ncov as usize);
+    //
+    // What is counted is each *definition* once.  A function defined in a header is one
+    // function however many translation units include it, so its copies are one set of
+    // points, proved where any copy is.  A definition that has no code in the image (no
+    // symbol, and no function that has code calls it, directly or through others without
+    // code) is outside the total and listed: the linker dropped it or nothing uses it.  One
+    // without a symbol that something with code calls was inlined: its points count, and are
+    // proved through its callers.  Statements under a condition that is a constant zero have
+    // no code either and are counted apart.
+    let nf = prog.funcs.len();
+    let mut first: Vec<u32> = vec![u32::MAX; nf];
+    let mut npoints: Vec<u32> = vec![0; nf];
+    for (c, (fid, _)) in prog.cov_info.iter().enumerate() {
+        first[*fid as usize] = first[*fid as usize].min(c as u32);
+        npoints[*fid as usize] += 1;
+    }
+    let mut rep_of: HashMap<(&str, u16, u32, u32), u32> = HashMap::new();
+    let rep: Vec<u32> = (0..nf)
+        .map(|f| {
+            let func = &prog.funcs[f];
+            *rep_of
+                .entry((&*func.name, func.loc.file, func.loc.line, npoints[f]))
+                .or_insert(f as u32)
+        })
+        .collect();
+    let point_rep = |c: u32| {
+        let f = prog.cov_info[c as usize].0 as usize;
+        first[rep[f] as usize] + (c - first[f])
+    };
+    let proved_points: HashSet<u32> = cov.iter().map(|&c| point_rep(c)).collect();
+    // Which functions have code: their own, or (found to a fixed point) inside a caller that has.
+    let mut has_code: Vec<bool> = (0..nf).map(|f| env.func_addr[f].is_some()).collect();
+    for &c in &cov {
+        has_code[prog.cov_info[c as usize].0 as usize] = true;
+    }
+    // (A function the image calls as an external one is not inlined: its code is elsewhere.)
+    let external: HashSet<&str> = image.externals.values().map(|n| n.as_str()).collect();
+    loop {
+        let mut changed = false;
+        for f in 0..nf {
+            if !has_code[f]
+                && (prog.funcs[f].is_static || !external.contains(&*prog.funcs[f].name))
+                && env
+                    .callers
+                    .callers
+                    .get(f)
+                    .is_some_and(|cs| cs.iter().any(|&c| has_code[c as usize]))
+            {
+                has_code[f] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut def_has_code = vec![false; nf];
+    for f in 0..nf {
+        def_has_code[rep[f] as usize] |= has_code[f];
+    }
     let mut lines: BTreeSet<(String, u32)> = BTreeSet::new();
     let mut hit: HashSet<(u16, u32)> = HashSet::new();
-    for &c in &cov {
+    for &c in &proved_points {
         let loc = prog.cov_info[c as usize].1;
         hit.insert((loc.file, loc.line));
     }
-    for (c, (_, loc)) in prog.cov_info.iter().enumerate() {
-        if !cov.contains(&(c as u32)) && !hit.contains(&(loc.file, loc.line)) {
-            lines.insert((prog.files.get(loc.file as usize).cloned().unwrap_or_default(), loc.line));
+    let file_of = |loc: &crate::c::lex::Loc| prog.files.get(loc.file as usize).cloned().unwrap_or_default();
+    let mut absent: Vec<(String, String, u32)> = Vec::new();
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() && rep[fid] == fid as u32 && !def_has_code[fid] {
+            absent.push((f.name.to_string(), file_of(&f.loc), npoints[fid]));
         }
     }
-    report.uncovered_lines = lines.into_iter().collect();
+    report.absent_points = absent.iter().map(|a| a.2 as usize).sum();
+    report.absent = absent.into_iter().map(|a| a.0).collect();
     for (c, (fid, loc)) in prog.cov_info.iter().enumerate() {
-        // Only functions that were candidates for verification have meaningful points.
+        let fid = *fid as usize;
+        if rep[fid] != fid as u32 || !def_has_code[fid] {
+            continue;
+        }
+        let proved = proved_points.contains(&(c as u32));
+        if !proved && prog.cov_dead.get(c).copied().unwrap_or(false) {
+            report
+                .src_no_code
+                .push((file_of(loc), loc.line, prog.funcs[fid].name.to_string()));
+            continue;
+        }
+        if !proved && !hit.contains(&(loc.file, loc.line)) {
+            lines.insert((file_of(loc), loc.line));
+        }
         report.src_points.push(SrcPoint {
-            file: prog.files.get(loc.file as usize).cloned().unwrap_or_default(),
+            file: file_of(loc),
             line: loc.line,
-            func: prog.funcs[*fid as usize].name.to_string(),
-            proved: cov.contains(&(c as u32)),
+            func: prog.funcs[fid].name.to_string(),
+            proved,
         });
     }
-    let reached_funcs: HashSet<u32> = cov.iter().map(|&c| prog.cov_info[c as usize].0).collect();
-    for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_some() && env.func_addr[fid].is_none() && !reached_funcs.contains(&(fid as u32)) {
-            report.absent.push(f.name.to_string());
-        }
-    }
+    report.uncovered_lines = lines.into_iter().collect();
+    report.src = (
+        report.src_points.iter().filter(|p| p.proved).count(),
+        report.src_points.len(),
+    );
 
     // Binary coverage: code bytes are everything in executable segments except alignment padding.
     // Where the boundaries between code and data are not authoritative, the other loaded bytes
@@ -4146,21 +6535,38 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     // the source's initial value of an object or a string literal, or they were set aside.
     let mut total = 0usize;
     let mut proved = 0usize;
-    if image.soft_bounds {
-        for (i, g) in prog.globals.iter().enumerate() {
-            if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
-                && image.read(addr, expect.len() as u32) == Some(&expect[..])
-            {
-                bytes.extend(addr..addr + expect.len() as u32);
-            }
-        }
-        for (addr, expect) in &env.rom {
-            if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
-                bytes.extend(*addr..*addr + expect.len() as u32);
-            }
+    // Constants live among the code wherever the linker script puts read-only data in the
+    // text section: a byte that equals the source's initial value of the object or string
+    // literal placed there is accounted for, as data.
+    let mut constants: HashSet<u32> = HashSet::new();
+    for (i, g) in prog.globals.iter().enumerate() {
+        if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
+            && image.read(addr, expect.len() as u32) == Some(&expect[..])
+        {
+            constants.extend(addr..addr + expect.len() as u32);
         }
     }
+    for (addr, expect) in &env.rom {
+        if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
+            constants.extend(*addr..*addr + expect.len() as u32);
+        }
+    }
+    constants.retain(|a| !bytes.contains(a));
+    report.bin_constants = (image.segments.iter())
+        .filter(|s| s.exec || image.soft_bounds)
+        .map(|s| {
+            constants
+                .iter()
+                .filter(|&&a| a >= s.addr && ((a - s.addr) as usize) < s.data.len())
+                .count()
+        })
+        .sum();
+    bytes.extend(constants);
     let aside = |a: u32| image.set_aside.iter().find(|r| a >= r.0 && a < r.1);
+    let proved_funcs: Vec<(u32, u32)> = (report.funcs.iter())
+        .filter(|f| f.status == Status::Proved)
+        .map(|f| (f.addr & !1, (f.addr & !1) + f.size))
+        .collect();
     for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
         if !seg.exec && seg.writable && seg.load_addr.is_none() {
             continue; // zero-initialised memory: not in the files
@@ -4186,17 +6592,21 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             } else {
                 matches!(hw, 0 | 0xffff) || (n == 1 && matches!(hw, 0 | 0xff))
             };
-            let padding = covered == 0 && !in_func(a) && fill;
+            // Fill between functions is padding.  Inside a function it is code like any
+            // other, with one exception: the halfword that aligns a literal pool (the image
+            // marks the pool as data right after it) in a function every path of which was
+            // explored without reaching it.
+            let dead_fill = |a: u32| {
+                a % 4 == 2
+                    && image.data_ranges.iter().any(|d| d.0 == a + 2)
+                    && proved_funcs.iter().any(|&(lo, hi)| a >= lo && a < hi)
+            };
+            let padding = covered == 0 && fill && (!in_func(a) || dead_fill(a));
             let set_aside = !padding && (0..n as u32).all(|i| !bytes.contains(&(a + i)) && aside(a + i).is_some());
-            if !padding && !set_aside {
-                total += n;
-                proved += covered;
-                if !seg.exec {
-                    report.unexplained += n - covered;
-                }
-            }
             for i in 0..n as u32 {
-                let state = if padding {
+                // A lone zero byte next to a constant aligns what follows.
+                let lone = covered == 1 && n == 2 && !in_func(a) && seg.data[o + i as usize] == 0;
+                let state = if padding || (lone && !bytes.contains(&(a + i))) {
                     ByteState::Padding
                 } else if set_aside {
                     ByteState::SetAside
@@ -4205,6 +6615,19 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
                 } else {
                     ByteState::Unproved
                 };
+                match state {
+                    ByteState::Proved => {
+                        total += 1;
+                        proved += 1;
+                    }
+                    ByteState::Unproved => {
+                        total += 1;
+                        if !seg.exec {
+                            report.unexplained += 1;
+                        }
+                    }
+                    _ => {}
+                }
                 match report.bin_ranges.last_mut() {
                     Some(r) if r.end == a + i && r.state == state => r.end += 1,
                     _ => report.bin_ranges.push(BinRange {
@@ -4305,78 +6728,125 @@ pub(crate) fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
     out
 }
 
-/// How the verdict of a function that differs on its own but may be specialised to its
-/// callers (see [`internal_direct_only`]) begins.
-const SPECIALISED: &str = "differs when called on its own";
-
-/// Is `fid` a function with internal linkage that the program only ever calls directly?  Its
-/// callers are then all in its translation unit, and compilers specialise such a function to
-/// them: they propagate the ranges of the arguments its callers pass, drop the result when no
-/// caller uses it, remove unused parameters.  Its own code is only meaningful through its
-/// callers (which follow calls into it), not for arbitrary arguments.
-fn internal_direct_only(prog: &Program, fid: u32) -> bool {
-    use crate::c::ast::{EK, Expr, OpKind, SymRef, Term};
-    fn taken(e: &Expr, fid: u32, name: &str) -> bool {
-        match &e.kind {
-            EK::Func(f) => *f == fid,
-            EK::Call(callee, args) => {
-                let direct = matches!(&callee.kind, EK::Addr(f) if matches!(f.kind, EK::Func(_)));
-                (!direct && taken(callee, fid, name)) || args.iter().any(|a| taken(a, fid, name))
+/// Functions with internal linkage that differ from their source when compared on their own.
+///
+/// How a function is called that only the calls of its translation unit can enter is the
+/// compiler's business: clang drops an argument the function does not use, or the result
+/// when every caller ignores it, and keeps the symbol's name.  Compared under the source's
+/// signature such a function differs, yet nothing is wrong.  What is meaningful is the
+/// function together with its callers, so each caller is verified again with the function
+/// followed on both sides:
+///
+/// * every caller is proved: the function does what its source says wherever it is
+///   called, and is reported proved as called;
+/// * a caller differs: the difference stands;
+/// * otherwise the function is inconclusive, since a difference in the convention and a
+///   wrong function cannot be told apart.
+fn private_conventions(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    todo: &[u32],
+    outs: &mut [FuncOutcome],
+) {
+    let info = &env.callers;
+    let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
+    for i in 0..todo.len() {
+        let fid = todo[i];
+        let Status::Mismatch(why) = &outs[i].report.status else {
+            continue;
+        };
+        let why = why.clone();
+        let local = env.func_addr[fid as usize]
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| !s.global);
+        if !local || !info.private.get(fid as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        // The callers that exist in the binary; a caller that does not (it was inlined) is
+        // part of its own callers.
+        let (mut callers, mut seen, mut stack) = (Vec::new(), HashSet::new(), info.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
             }
-            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Prev | EK::VlaLive(_) => {
-                false
-            }
-            EK::Deref(a)
-            | EK::Member(a, _)
-            | EK::BitField(a, ..)
-            | EK::Bits(a, ..)
-            | EK::Addr(a)
-            | EK::Load(a)
-            | EK::Cast(a)
-            | EK::Neg(a)
-            | EK::BitNot(a)
-            | EK::VaStart(a)
-            | EK::VaArg(a)
-            | EK::LogNot(a)
-            | EK::Alloca(a, ..) => taken(a, fid, name),
-            EK::Bin(_, a, b)
-            | EK::PtrAdd(a, b, _)
-            | EK::PtrDiff(a, b, _)
-            | EK::LogAnd(a, b)
-            | EK::LogOr(a, b)
-            | EK::Comma(a, b)
-            | EK::Assign(a, b)
-            | EK::AssignOp(a, b, _) => taken(a, fid, name) || taken(b, fid, name),
-            EK::Cond(a, b, c) => taken(a, fid, name) || taken(b, fid, name) || taken(c, fid, name),
-            EK::Compound { items, .. } => items.iter().any(|(_, x)| taken(x, fid, name)),
-            // Assembly may name the function (`bl name`) or receive its address.
-            EK::Asm(a) => {
-                a.template
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
-                    .any(|w| w == name)
-                    || a.outputs.iter().chain(&a.inputs).any(|o| taken(&o.expr, fid, name))
+            if verified(c) {
+                callers.push(c);
+            } else {
+                stack.extend(info.callers[c as usize].iter().copied());
             }
         }
+        if callers.is_empty() {
+            continue;
+        }
+        callers.sort_unstable();
+        let again = run_jobs(&callers, opts.jobs, |c| {
+            guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &[fid]))
+        });
+        if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
+            continue;
+        }
+        let names: Vec<String> = callers
+            .iter()
+            .map(|&c| prog.funcs[c as usize].name.to_string())
+            .collect();
+        if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+            let mut modulo: Vec<(String, String)> = Vec::new();
+            let mut paths = 0;
+            for (o, &c) in again.into_iter().zip(&callers) {
+                paths += o.report.paths;
+                for m in &o.report.modulo {
+                    if !modulo.contains(m) {
+                        modulo.push(m.clone());
+                    }
+                }
+                match todo.iter().position(|&t| t == c) {
+                    Some(k) => outs[k] = o,
+                    None => {
+                        outs[i].cov.extend(o.cov);
+                        outs[i].bytes.extend(o.bytes);
+                    }
+                }
+            }
+            let r = &mut outs[i].report;
+            r.status = Status::Proved;
+            r.paths = paths;
+            r.modulo = modulo;
+            r.detail = None;
+            r.given = Some(format!(
+                "as called from {}: the compiler changed how this internal function is called",
+                names.join(", ")
+            ));
+        } else {
+            let r = &mut outs[i].report;
+            r.status = Status::Inconclusive(format!(
+                "an internal function the compiler may call in its own way: on its own it differs ({why}), and followed from its callers ({}) not all of them are proved",
+                names.join(", ")
+            ));
+        }
     }
-    let f = &prog.funcs[fid as usize];
-    let name: &str = &f.name;
-    if !f.is_static {
-        return false;
-    }
-    let in_init = prog.globals.iter().any(|g| {
-        g.init
-            .as_ref()
-            .is_some_and(|i| i.relocs.iter().any(|(_, s, _)| *s == SymRef::Func(fid)))
-    });
-    if in_init {
-        return false;
-    }
-    !prog.funcs.iter().filter_map(|g| g.body.as_ref()).any(|body| {
-        body.blocks.iter().any(|b| {
-            b.ops.iter().any(|op| match &op.kind {
-                OpKind::Eval(e) => taken(e, fid, name),
-                OpKind::Init { items, .. } => items.iter().any(|(_, x)| taken(x, fid, name)),
-            }) || matches!(&b.term, Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) if taken(e, fid, name))
+}
+
+#[cfg(test)]
+mod tests {
+    /// An ill-formed term is reported where it was built, not where the constructor checks
+    /// it, with the functions that led there.
+    #[test]
+    fn ill_formed_term_names_its_caller() {
+        let what = super::caught(|| {
+            let mut tm = crate::term::Terms::new();
+            let byte = tm.konst(8, 0x5a);
+            tm.extract(byte, 0, 32)
         })
-    })
+        .expect_err("a 32-bit slice of a byte is refused");
+        assert!(what.contains("bits 0..32 taken from a 8-bit value"), "{what}");
+        assert!(
+            what.contains(concat!(" at ", file!(), ":")),
+            "the caller's place: {what}"
+        );
+        assert!(!what.contains("term.rs"), "not the constructor's: {what}");
+        let chain = super::call_chain("   3: cverif::c::exec::load\n   4: cverif::verify::caught::<x>\n");
+        assert_eq!(chain, ", called from c::exec::load");
+    }
 }

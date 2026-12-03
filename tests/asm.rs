@@ -106,9 +106,10 @@ fn expect_proved(r: &Report, what: &str, lints: &[&str]) {
     for f in &r.funcs {
         assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(r));
         if NAKED.contains(&f.name.as_str()) {
-            assert_eq!(
-                f.note.as_deref(),
-                Some("by identity with the asm text"),
+            // Assembly without operands is compared instruction by instruction; with
+            // operands, by identity with the assembled text.
+            assert!(
+                f.assembly || f.note.as_deref() == Some("by identity with the asm text"),
                 "{what}: {}",
                 f.name
             );
@@ -286,7 +287,7 @@ fn json_has_lints_and_notes() {
     assert!(j.contains("\"message\":\"inline asm could be written in C\""));
     assert!(j.contains("\"function\":\"add_carry\""));
     assert!(j.contains("\"suggestion\":\"__builtin_bswap32(x) rotated by 16"));
-    assert!(j.contains("\"note\":\"by identity with the asm text\""));
+    assert!(j.contains("\"assembly\":true") || j.contains("\"note\":\"by identity with the asm text\""));
 }
 
 /// A real CMSIS `cmsis_gcc.h` (set `CMSIS_INCLUDE` to its directory) parses and its

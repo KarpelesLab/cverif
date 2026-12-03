@@ -1,143 +1,98 @@
-//! A small Thumb assembler for the text of inline assembly.
+//! A small front end for assembly sources in GNU `as` syntax (Thumb), and the comparison of
+//! such a source with machine code.
 //!
-//! cverif gives an `asm` statement its meaning by assembling the template (after operand
-//! substitution) and executing the machine code with the same symbolic executor that runs the
-//! binary.  The assembler only has to cover what inline assembly in Cortex-M firmware uses:
-//! the integer instructions of ARMv6-M and ARMv7-M, the system instructions (`cpsid`, `mrs`,
-//! `msr`, barriers, hints, `svc`, `bkpt`), labels (numeric local labels included), `.align`,
-//! `.word` and literal pools (`ldr rX, =value`).
+//! A routine written in assembly has no C semantics to compare with; what its source says is
+//! which instructions it is made of.  The front end turns each statement into the decoder's
+//! instruction form ([`Op`]), and [`compare`] walks the binary and the source side by side:
+//! every instruction of the binary must *be* the source's (the same operation on the same
+//! operands, whatever its encoding), every branch must go to the place the source's label
+//! is at, every literal the source loads with `ldr rX, =value` must be the value, and data
+//! directives must be the bytes in the image.  What an assembler is free to choose does not
+//! count: 16- or 32-bit encodings, where literal pools go, the padding of `.align`.
 //!
-//! An instruction usually has several valid encodings (narrow and wide, or `mov.w` against a
-//! literal load for `ldr rX, =value`).  [`encode`] returns every encoding the assembler knows,
-//! in the order an assembler prefers them; the first one is used to execute the template, and
-//! a binary is accepted as "the assembled text" when its bytes are any of them (see
-//! [`match_identity`]).  Every encoding is the same operation, which the round-trip tests check
-//! against the decoder and against GNU as.
+//! No assembler runs: nothing is encoded, the binary is only decoded.  An instruction or
+//! directive the front end does not know makes the routine unsupported, never equal.
 //!
-//! Two syntaxes exist.  GCC passes inline assembly for Thumb-1 targets (ARMv6-M, ARMv8-M
-//! baseline) to the assembler in the old *divided* syntax, where `add r0, r1, r2` and `mov r0,
-//! r1` set the flags; everything else (Thumb-2 targets, clang) uses *unified* syntax, where
-//! only the `s` forms do.
+//! Supported: labels (also numeric local ones, `1:` / `1b` / `1f`); `.equ` / `.set` / `=`;
+//! `.word` / `.long` / `.4byte` / `.short` / `.hword` / `.2byte` / `.byte` / `.space` / `.skip` /
+//! `.ascii` / `.asciz` / `.string`; `.align` / `.balign` / `.p2align`; `.pool` / `.ltorg`;
+//! `.syntax`, `.thumb`, `.thumb_func`, `.global`, `.type`, `.size`, `.section`, `.text` and the
+//! other directives that emit nothing.  Instructions: the data-processing group with immediate,
+//! register and shifted-register operands (`mov mvn add adc sub sbc rsb neg and orr orn eor bic
+//! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt mul mla mls
+//! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
+//! labels and `=value`, `push pop ldm stm`, `b bl bx blx cbz cbnz` and conditional branches,
+//! `it` blocks, `adr`, `uxtb uxth sxtb sxth rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
+//! wfe sev yield dsb dmb isb cpsid cpsie mrs msr`.
 
-use super::decode::{Cond, Op, Reg, decode};
+use super::decode::*;
+use crate::image::{Image, SymKind};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Syntax {
-    Unified,
-    Divided,
+/// A value an operand or a data directive names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    Imm(u32),
+    /// Symbol plus addend.
+    Sym(String, i32),
 }
 
-/// What the text is assembled for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Target {
-    pub syntax: Syntax,
-    /// 32-bit Thumb-2 encodings are available (ARMv7-M); without, only the 16-bit set and the
-    /// few 32-bit ARMv6-M instructions (`bl`, `mrs`, `msr`, barriers).
-    pub thumb2: bool,
-}
-
-impl Target {
-    pub const V7M: Target = Target {
-        syntax: Syntax::Unified,
-        thumb2: true,
-    };
-}
-
-/// A value: a number, or a symbol plus a number.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Val {
-    pub sym: Option<String>,
-    pub add: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShiftKind {
-    Lsl,
-    Lsr,
-    Asr,
-    Ror,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MemOff {
-    Imm(i64),
-    Reg { rm: Reg, sub: bool, lsl: u8 },
-}
-
-/// An operand as written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Opnd {
-    Reg(Reg),
-    /// `rN!`
-    RegWb(Reg),
-    Imm(i64),
-    /// `{r0-r3, lr}`
-    List(u16),
-    /// `[rn, off]`, `[rn, off]!` (pre = true) or `[rn]` followed by a post-index offset.
-    Mem {
-        rn: Reg,
-        off: MemOff,
-        pre: bool,
-        wback: bool,
-    },
-    Shift(ShiftKind, u8),
-    Rrx,
-    /// An identifier that is not a register: a label, a symbol, a system register, a barrier
-    /// option, interrupt flags.  With an addend when written `name + n`.
-    Name(String, i64),
-    /// `=value` (literal pool).
-    Lit(Val),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Insn {
-    /// The statement as written (after operand substitution).
-    pub text: String,
-    /// Base mnemonic, lower case, without condition, `s` or width suffixes (`ldmia` -> `ldm`).
-    pub mnem: String,
-    pub s: bool,
-    pub cond: Cond,
-    /// `.w` (Some(true)) or `.n` (Some(false)).
-    pub wide: Option<bool>,
-    /// For `it`: the then/else pattern after the first condition (`"te"` for `itte`).
-    pub it: String,
-    pub ops: Vec<Opnd>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stmt {
+#[derive(Clone, Debug)]
+pub enum Item {
     Label(String),
-    Insn(Insn),
-    /// Align to this many bytes.
+    /// An instruction.  Where it has a target or literal address (a branch, `adr`, a
+    /// PC-relative load) that field is 0 and the value says where it points.
+    Insn(Op, Option<Val>),
+    /// `ldr rt, =value`
+    LoadLit(Reg, Val),
+    /// Data of 1, 2 or 4 bytes.
+    Data(u8, Val),
+    /// Alignment to a multiple of so many bytes.
     Align(u32),
-    /// Data of the given size per item.
-    Data(u8, Vec<Val>),
-    /// Literal pool here.
-    Ltorg,
-    /// `.syntax unified` / `.syntax divided` from here on.
-    Syntax(Syntax),
+    /// `.pool` / `.ltorg`: literals may be placed here.
+    Pool,
+    /// `.section` and the like: what follows need not be adjacent to what precedes.
+    Section,
 }
 
-// ---------------------------------------------------------------------------------------
-// Parsing
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub item: Item,
+    /// Line number within the text, from 1.
+    pub line: u32,
+    pub text: String,
+}
 
-const SFLAG: &[&str] = &[
-    "adc", "add", "and", "asr", "bic", "eor", "lsl", "lsr", "mov", "mul", "mvn", "neg", "orn", "orr", "ror", "rrx",
-    "rsb", "sbc", "sub",
-];
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    pub lines: Vec<Line>,
+    /// The text selects the unified syntax itself.
+    pub unified: bool,
+    /// Names declared `.global` / `.thumb_func` / `.type f, %function`.
+    pub funcs: Vec<String>,
+}
 
-const PLAIN: &[&str] = &[
-    "addw", "adr", "b", "bfc", "bfi", "bkpt", "bl", "blx", "bx", "cbnz", "cbz", "clz", "cmn", "cmp", "cpsid", "cpsie",
-    "dmb", "dsb", "isb", "ldm", "ldmia", "ldmfd", "ldmdb", "ldmea", "ldr", "ldrb", "ldrd", "ldrh", "ldrsb", "ldrsh",
-    "mla", "mls", "movt", "movw", "mrs", "msr", "nop", "pop", "push", "rbit", "rev", "rev16", "revsh", "sbfx", "sdiv",
-    "sev", "smlal", "smull", "ssat", "stm", "stmia", "stmea", "stmdb", "stmfd", "str", "strb", "strd", "strh", "subw",
-    "svc", "swi", "sxtab", "sxtah", "sxtb", "sxth", "tbb", "tbh", "teq", "tst", "ubfx", "udf", "udiv", "umlal",
-    "umull", "usat", "uxtab", "uxtah", "uxtb", "uxth", "wfe", "wfi", "yield", "ldrex", "strex", "ldrexb", "ldrexh",
-    "strexb", "strexh", "clrex",
-];
+fn reg(s: &str) -> Option<Reg> {
+    let s = s.trim();
+    Some(match s {
+        "sp" => 13,
+        "lr" => 14,
+        "pc" => 15,
+        "ip" => 12,
+        "fp" => 11,
+        "sl" => 10,
+        "sb" => 9,
+        _ => {
+            let n = s.strip_prefix('r')?.parse::<u8>().ok()?;
+            if n > 15 || s.len() > 3 || (s.len() == 3 && s.as_bytes()[1] == b'0') {
+                return None;
+            }
+            n
+        }
+    })
+}
 
-fn cond_of(s: &str) -> Option<Cond> {
+fn cond(s: &str) -> Option<Cond> {
     Some(match s {
         "eq" => Cond::Eq,
         "ne" => Cond::Ne,
@@ -158,1376 +113,117 @@ fn cond_of(s: &str) -> Option<Cond> {
     })
 }
 
-fn cond_bits(c: Cond) -> u32 {
-    match c {
-        Cond::Eq => 0,
-        Cond::Ne => 1,
-        Cond::Cs => 2,
-        Cond::Cc => 3,
-        Cond::Mi => 4,
-        Cond::Pl => 5,
-        Cond::Vs => 6,
-        Cond::Vc => 7,
-        Cond::Hi => 8,
-        Cond::Ls => 9,
-        Cond::Ge => 10,
-        Cond::Lt => 11,
-        Cond::Gt => 12,
-        Cond::Le => 13,
-        Cond::Al => 14,
-    }
-}
+/// Mnemonics, longest first where one is a prefix of another.  The flag says whether an `s`
+/// suffix is allowed.
+const BASES: &[(&str, bool)] = &[
+    ("cpsid", false),
+    ("cpsie", false),
+    ("ldrsb", false),
+    ("ldrsh", false),
+    ("ldmia", false),
+    ("ldmfd", false),
+    ("stmia", false),
+    ("stmdb", false),
+    ("stmfd", false),
+    ("rev16", false),
+    ("revsh", false),
+    ("yield", false),
+    ("ldrb", false),
+    ("ldrh", false),
+    ("strb", false),
+    ("strh", false),
+    ("push", false),
+    ("movw", false),
+    ("movt", false),
+    ("cbnz", false),
+    ("bkpt", false),
+    ("uxtb", false),
+    ("uxth", false),
+    ("sxtb", false),
+    ("sxth", false),
+    ("udiv", false),
+    ("sdiv", false),
+    ("rbit", false),
+    ("mov", true),
+    ("mvn", true),
+    ("add", true),
+    ("adc", true),
+    ("sub", true),
+    ("sbc", true),
+    ("rsb", true),
+    ("neg", true),
+    ("and", true),
+    ("orr", true),
+    ("orn", true),
+    ("eor", true),
+    ("bic", true),
+    ("lsl", true),
+    ("lsr", true),
+    ("asr", true),
+    ("ror", true),
+    ("mul", true),
+    ("mla", false),
+    ("mls", false),
+    ("cmp", false),
+    ("cmn", false),
+    ("tst", false),
+    ("teq", false),
+    ("ldr", false),
+    ("ldm", false),
+    ("str", false),
+    ("stm", false),
+    ("pop", false),
+    ("blx", false),
+    ("cbz", false),
+    ("adr", false),
+    ("nop", false),
+    ("svc", false),
+    ("udf", false),
+    ("wfi", false),
+    ("wfe", false),
+    ("sev", false),
+    ("dsb", false),
+    ("dmb", false),
+    ("isb", false),
+    ("mrs", false),
+    ("msr", false),
+    ("rev", false),
+    ("clz", false),
+    ("bx", false),
+    ("bl", false),
+    ("b", false),
+];
 
-/// Split a mnemonic into (base, s, cond, wide).
-fn split_mnem(m: &str) -> Option<(String, bool, Cond, Option<bool>)> {
-    let (m, wide) = if let Some(b) = m.strip_suffix(".w") {
-        (b, Some(true))
-    } else if let Some(b) = m.strip_suffix(".n") {
-        (b, Some(false))
-    } else {
-        (m, None)
-    };
-    let mut bases: Vec<(&str, bool)> = SFLAG
-        .iter()
-        .map(|b| (*b, true))
-        .chain(PLAIN.iter().map(|b| (*b, false)))
-        .collect();
-    bases.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-    for (base, sable) in bases {
+/// Split a mnemonic into its base, the `s` suffix and the condition.
+fn mnemonic(m: &str) -> Option<(&'static str, bool, Cond)> {
+    let m = m.strip_suffix(".n").or_else(|| m.strip_suffix(".w")).unwrap_or(m);
+    for &(base, may_s) in BASES {
         let Some(rest) = m.strip_prefix(base) else { continue };
-        let parsed = match rest.len() {
-            0 => Some((false, Cond::Al)),
-            1 if rest == "s" && sable => Some((true, Cond::Al)),
-            2 => cond_of(rest).map(|c| (false, c)),
-            3 if sable && rest.starts_with('s') => cond_of(&rest[1..]).map(|c| (true, c)),
-            3 if sable && rest.ends_with('s') => cond_of(&rest[..2]).map(|c| (true, c)),
-            _ => None,
-        };
-        if let Some((s, c)) = parsed {
-            let base = match base {
-                "ldmia" | "ldmfd" => "ldm",
-                "ldmea" => "ldmdb",
-                "stmia" | "stmea" => "stm",
-                "stmfd" => "stmdb",
-                "swi" => "svc",
-                b => b,
-            };
-            return Some((base.to_string(), s, c, wide));
-        }
-    }
-    None
-}
-
-pub fn reg_of(s: &str) -> Option<Reg> {
-    Some(match s {
-        "sp" => 13,
-        "lr" => 14,
-        "pc" => 15,
-        "ip" => 12,
-        "fp" => 11,
-        "sl" => 10,
-        "sb" => 9,
-        _ => {
-            let n: u8 = s.strip_prefix('r')?.parse().ok()?;
-            if n > 15 || s.len() > 3 || s[1..].starts_with('0') && s.len() > 2 {
-                return None;
-            }
-            n
-        }
-    })
-}
-
-/// Evaluate a constant expression: integers, character constants, `+ - * / % << >> & | ^ ~ ( )`.
-pub fn eval_const(s: &str) -> Option<i64> {
-    struct P<'a> {
-        b: &'a [u8],
-        i: usize,
-    }
-    impl P<'_> {
-        fn ws(&mut self) {
-            while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-                self.i += 1;
-            }
-        }
-        fn eat(&mut self, t: &str) -> bool {
-            self.ws();
-            if self.b[self.i..].starts_with(t.as_bytes()) {
-                self.i += t.len();
-                true
-            } else {
-                false
-            }
-        }
-        fn prim(&mut self) -> Option<i64> {
-            self.ws();
-            if self.eat("(") {
-                let v = self.or()?;
-                return self.eat(")").then_some(v);
-            }
-            if self.eat("-") {
-                return self.prim().map(|v| v.wrapping_neg());
-            }
-            if self.eat("+") {
-                return self.prim();
-            }
-            if self.eat("~") {
-                return self.prim().map(|v| !v);
-            }
-            if self.eat("'") {
-                let c = *self.b.get(self.i)? as i64;
-                self.i += 1;
-                return self.eat("'").then_some(c);
-            }
-            let start = self.i;
-            while self.i < self.b.len() && (self.b[self.i].is_ascii_alphanumeric() || self.b[self.i] == b'_') {
-                self.i += 1;
-            }
-            let t = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_ascii_lowercase();
-            let t = t.trim_end_matches(['u', 'l']);
-            if let Some(h) = t.strip_prefix("0x") {
-                i64::from_str_radix(h, 16).ok()
-            } else if let Some(b) = t.strip_prefix("0b") {
-                i64::from_str_radix(b, 2).ok()
-            } else if t.len() > 1 && t.starts_with('0') {
-                i64::from_str_radix(&t[1..], 8).ok()
-            } else {
-                t.parse().ok()
-            }
-        }
-        fn mul(&mut self) -> Option<i64> {
-            let mut v = self.prim()?;
-            loop {
-                if self.eat("*") {
-                    v = v.wrapping_mul(self.prim()?);
-                } else if self.eat("/") {
-                    let d = self.prim()?;
-                    v = v.checked_div(d)?;
-                } else if self.eat("%") {
-                    let d = self.prim()?;
-                    v = v.checked_rem(d)?;
-                } else {
-                    return Some(v);
-                }
-            }
-        }
-        fn add(&mut self) -> Option<i64> {
-            let mut v = self.mul()?;
-            loop {
-                if self.eat("+") {
-                    v = v.wrapping_add(self.mul()?);
-                } else if self.eat("-") {
-                    v = v.wrapping_sub(self.mul()?);
-                } else {
-                    return Some(v);
-                }
-            }
-        }
-        fn shift(&mut self) -> Option<i64> {
-            let mut v = self.add()?;
-            loop {
-                if self.eat("<<") {
-                    v = v.wrapping_shl(self.add()? as u32);
-                } else if self.eat(">>") {
-                    v = v.wrapping_shr(self.add()? as u32);
-                } else {
-                    return Some(v);
-                }
-            }
-        }
-        fn and(&mut self) -> Option<i64> {
-            let mut v = self.shift()?;
-            while self.eat("&") {
-                v &= self.shift()?;
-            }
-            Some(v)
-        }
-        fn xor(&mut self) -> Option<i64> {
-            let mut v = self.and()?;
-            while self.eat("^") {
-                v ^= self.and()?;
-            }
-            Some(v)
-        }
-        fn or(&mut self) -> Option<i64> {
-            let mut v = self.xor()?;
-            while self.eat("|") {
-                v |= self.xor()?;
-            }
-            Some(v)
-        }
-    }
-    let mut p = P { b: s.as_bytes(), i: 0 };
-    let v = p.or()?;
-    p.ws();
-    (p.i == p.b.len()).then_some(v)
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut c = s.chars();
-    c.next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '.' || c == '$')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')
-}
-
-/// `name`, `name + n`, `name - n` or a number.
-fn parse_val(s: &str) -> Option<Val> {
-    let s = s.trim();
-    if let Some(v) = eval_const(s) {
-        return Some(Val { sym: None, add: v });
-    }
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$'))
-        .unwrap_or(s.len());
-    let (name, rest) = s.split_at(end);
-    if !is_ident(name) {
-        return None;
-    }
-    let rest = rest.trim();
-    let add = if rest.is_empty() {
-        0
-    } else if let Some(r) = rest.strip_prefix('+') {
-        eval_const(r)?
-    } else {
-        eval_const(rest.strip_prefix('-')?)?.wrapping_neg()
-    };
-    Some(Val {
-        sym: Some(name.to_string()),
-        add,
-    })
-}
-
-fn split_top(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    for c in s.chars() {
-        match c {
-            '[' | '{' | '(' => depth += 1,
-            ']' | '}' | ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    if !cur.trim().is_empty() || !out.is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
-}
-
-fn parse_shift(s: &str) -> Option<Opnd> {
-    let s = s.trim();
-    if s == "rrx" {
-        return Some(Opnd::Rrx);
-    }
-    let (k, rest) = s.split_at(s.len().min(3));
-    let kind = match k {
-        "lsl" | "asl" => ShiftKind::Lsl,
-        "lsr" => ShiftKind::Lsr,
-        "asr" => ShiftKind::Asr,
-        "ror" => ShiftKind::Ror,
-        _ => return None,
-    };
-    let rest = rest.trim();
-    if rest.is_empty() || !rest.starts_with([' ', '#']) && !rest.starts_with(|c: char| c.is_ascii_digit()) {
-        // (a shift by a register is not an operand form in Thumb)
         if rest.is_empty() {
-            return None;
+            return Some((base, false, Cond::Al));
         }
-    }
-    let n = eval_const(rest.trim_start_matches('#'))?;
-    (0..=32).contains(&n).then_some(Opnd::Shift(kind, n as u8))
-}
-
-fn parse_list(s: &str) -> Result<u16, String> {
-    let mut m = 0u16;
-    for item in s.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
+        if rest == "s" && may_s {
+            return Some((base, true, Cond::Al));
         }
-        if let Some((a, b)) = item.split_once('-') {
-            let (a, b) = (
-                reg_of(a.trim()).ok_or(format!("bad register `{a}`"))?,
-                reg_of(b.trim()).ok_or(format!("bad register `{b}`"))?,
-            );
-            if a > b {
-                return Err(format!("bad register range `{item}`"));
+        if let Some(c) = cond(rest) {
+            return Some((base, false, c));
+        }
+        if may_s && rest.len() == 3 {
+            // unified: `s` then the condition; the older syntax has them the other way round
+            if let Some(c) = rest.strip_prefix('s').and_then(cond) {
+                return Some((base, true, c));
             }
-            for r in a..=b {
-                m |= 1 << r;
+            if let Some(c) = rest.strip_suffix('s').and_then(cond) {
+                return Some((base, true, c));
             }
-        } else {
-            m |= 1 << reg_of(item).ok_or(format!("bad register `{item}`"))?;
-        }
-    }
-    Ok(m)
-}
-
-fn parse_operand(s: &str) -> Result<Opnd, String> {
-    let s = s.trim();
-    let low = s.to_ascii_lowercase();
-    if let Some(inner) = low.strip_prefix('{') {
-        let inner = inner.strip_suffix('}').ok_or("unterminated register list")?;
-        return parse_list(inner).map(Opnd::List);
-    }
-    if let Some(rest) = low.strip_prefix('[') {
-        let (inner, after) = rest.split_once(']').ok_or("unterminated memory operand")?;
-        let wback = after.trim() == "!";
-        if !after.trim().is_empty() && !wback {
-            return Err(format!("bad memory operand `{s}`"));
-        }
-        let parts = split_top(inner);
-        let rn = reg_of(parts[0].trim()).ok_or(format!("bad base register in `{s}`"))?;
-        let off = match parts.len() {
-            1 => MemOff::Imm(0),
-            2 | 3 => {
-                let p = parts[1].trim();
-                if let Some(i) = p.strip_prefix('#') {
-                    if parts.len() == 3 {
-                        return Err(format!("bad memory operand `{s}`"));
-                    }
-                    MemOff::Imm(eval_const(i).ok_or(format!("bad offset in `{s}`"))?)
-                } else {
-                    let (sub, r) = match p.strip_prefix('-') {
-                        Some(r) => (true, r),
-                        None => (false, p.strip_prefix('+').unwrap_or(p)),
-                    };
-                    let rm = match reg_of(r.trim()) {
-                        Some(rm) => rm,
-                        None => {
-                            if parts.len() == 3 {
-                                return Err(format!("bad memory operand `{s}`"));
-                            }
-                            return Ok(Opnd::Mem {
-                                rn,
-                                off: MemOff::Imm(eval_const(p).unwrap_or(0)),
-                                pre: true,
-                                wback,
-                            });
-                        }
-                    };
-                    let lsl = if parts.len() == 3 {
-                        match parse_shift(&parts[2]) {
-                            Some(Opnd::Shift(ShiftKind::Lsl, n)) if n <= 3 => n,
-                            _ => return Err(format!("bad index shift in `{s}`")),
-                        }
-                    } else {
-                        0
-                    };
-                    MemOff::Reg { rm, sub, lsl }
-                }
-            }
-            _ => return Err(format!("bad memory operand `{s}`")),
-        };
-        return Ok(Opnd::Mem {
-            rn,
-            off,
-            pre: true,
-            wback,
-        });
-    }
-    if let Some(v) = low.strip_prefix('#').or_else(|| low.strip_prefix('$')) {
-        return eval_const(v).map(Opnd::Imm).ok_or(format!("bad immediate `{s}`"));
-    }
-    if let Some(v) = s.strip_prefix('=') {
-        return parse_val(v).map(Opnd::Lit).ok_or(format!("bad literal `{s}`"));
-    }
-    if let Some(r) = low.strip_suffix('!')
-        && let Some(r) = reg_of(r.trim())
-    {
-        return Ok(Opnd::RegWb(r));
-    }
-    if let Some(r) = reg_of(&low) {
-        return Ok(Opnd::Reg(r));
-    }
-    if low.len() >= 2
-        && low[..low.len() - 1].chars().all(|c| c.is_ascii_digit())
-        && (low.ends_with('b') || low.ends_with('f'))
-    {
-        return Ok(Opnd::Name(low.clone(), 0));
-    }
-    if let Some(sh) = parse_shift(&low) {
-        return Ok(sh);
-    }
-    if let Some(v) = eval_const(&low) {
-        return Ok(Opnd::Imm(v));
-    }
-    if let Some(v) = parse_val(s)
-        && let Some(sym) = v.sym
-    {
-        return Ok(Opnd::Name(sym, v.add));
-    }
-    Err(format!("cannot parse operand `{s}`"))
-}
-
-/// Remove comments and split the text into statements (one per line or `;`).
-fn statements(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.split(['\n', ';']) {
-        let mut l = String::new();
-        let mut chars = line.chars().peekable();
-        let mut in_str = false;
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                in_str = !in_str;
-            }
-            if !in_str && c == '@' {
-                break;
-            }
-            if !in_str && c == '/' && chars.peek() == Some(&'/') {
-                break;
-            }
-            l.push(c);
-        }
-        let l = l.trim();
-        if !l.is_empty() && !l.starts_with('#') {
-            out.push(l.to_string());
-        }
-    }
-    out
-}
-
-fn strip_block_comments(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("/*") {
-        out.push_str(&rest[..i]);
-        match rest[i + 2..].find("*/") {
-            Some(j) => rest = &rest[i + 2 + j + 2..],
-            None => {
-                rest = "";
-            }
-        }
-        out.push(' ');
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Parse assembly text into statements.  Numeric local labels (`1:`, `1b`, `1f`) are renamed to
-/// unique names.
-pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
-    let text = strip_block_comments(text);
-    let mut out = Vec::new();
-    // Numeric label -> number of definitions so far.
-    let mut defs: HashMap<String, u32> = HashMap::new();
-    let local_ref = |name: &str, defs: &HashMap<String, u32>| -> Option<String> {
-        let (num, dir) = name.split_at(name.len().checked_sub(1)?);
-        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let n = defs.get(num).copied().unwrap_or(0);
-        match dir {
-            "b" | "B" => (n > 0).then(|| format!(".L{num}${n}")),
-            "f" | "F" => Some(format!(".L{num}${}", n + 1)),
-            _ => None,
-        }
-    };
-    for st in statements(&text) {
-        let mut st = st.as_str();
-        // Labels (possibly several, and an instruction after them).
-        while let Some(colon) = st.find(':') {
-            let name = st[..colon].trim();
-            let numeric = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
-            if !(numeric || is_ident(name)) {
-                break;
-            }
-            if numeric {
-                let n = defs.entry(name.to_string()).or_insert(0);
-                *n += 1;
-                out.push(Stmt::Label(format!(".L{name}${n}")));
-            } else {
-                out.push(Stmt::Label(name.to_string()));
-            }
-            st = st[colon + 1..].trim();
-        }
-        if st.is_empty() {
-            continue;
-        }
-        let (head, rest) = match st.find(|c: char| c.is_whitespace()) {
-            Some(i) => (&st[..i], st[i..].trim()),
-            None => (st, ""),
-        };
-        let head_l = head.to_ascii_lowercase();
-        if let Some(dir) = head_l.strip_prefix('.') {
-            match dir {
-                "align" | "p2align" => {
-                    let n = eval_const(rest.split(',').next().unwrap_or("")).ok_or(format!("bad `{st}`"))?;
-                    if !(0..=12).contains(&n) {
-                        return Err(format!("bad alignment in `{st}`"));
-                    }
-                    out.push(Stmt::Align(1 << n));
-                }
-                "balign" => {
-                    let n = eval_const(rest.split(',').next().unwrap_or("")).ok_or(format!("bad `{st}`"))?;
-                    if n <= 0 || (n & (n - 1)) != 0 {
-                        return Err(format!("bad alignment in `{st}`"));
-                    }
-                    out.push(Stmt::Align(n as u32));
-                }
-                "word" | "long" | "4byte" | "short" | "hword" | "2byte" | "byte" => {
-                    let size = match dir {
-                        "word" | "long" | "4byte" => 4,
-                        "short" | "hword" | "2byte" => 2,
-                        _ => 1,
-                    };
-                    let mut vals = Vec::new();
-                    for v in split_top(rest) {
-                        let mut val = parse_val(&v).ok_or(format!("bad value in `{st}`"))?;
-                        if let Some(s) = &val.sym
-                            && let Some(l) = local_ref(s, &defs)
-                        {
-                            val.sym = Some(l);
-                        }
-                        vals.push(val);
-                    }
-                    out.push(Stmt::Data(size, vals));
-                }
-                "ltorg" | "pool" => out.push(Stmt::Ltorg),
-                "syntax" => match rest.trim() {
-                    "unified" => out.push(Stmt::Syntax(Syntax::Unified)),
-                    "divided" => out.push(Stmt::Syntax(Syntax::Divided)),
-                    _ => return Err(format!("unknown `{st}`")),
-                },
-                // Directives without an effect on the code of a function.
-                "thumb" | "code" | "thumb_func" | "global" | "globl" | "type" | "cfi_startproc" | "cfi_endproc"
-                | "fnstart" | "fnend" | "cantunwind" | "weak" | "size" | "arm_func" | "force_thumb" | "cpu"
-                | "arch" | "fpu" | "eabi_attribute" | "file" | "loc" | "ident" | "hidden" => {
-                    if dir == "code" && rest.trim() != "16" {
-                        return Err(format!("`{st}`: only Thumb code is supported"));
-                    }
-                }
-                _ => return Err(format!("directive `{st}` is not supported")),
-            }
-            continue;
-        }
-        let (mnem, s, cond, wide, it) = if let Some(pat) = head_l.strip_prefix("it")
-            && pat.len() <= 3
-            && pat.chars().all(|c| c == 't' || c == 'e')
-        {
-            ("it".to_string(), false, Cond::Al, None, pat.to_string())
-        } else {
-            let (m, s, c, w) = split_mnem(&head_l).ok_or(format!("unknown instruction `{head}`"))?;
-            (m, s, c, w, String::new())
-        };
-        let mut ops = Vec::new();
-        for o in split_top(rest) {
-            let mut op = parse_operand(&o)?;
-            if let Opnd::Name(n, a) = &op
-                && let Some(l) = local_ref(n, &defs)
-            {
-                op = Opnd::Name(l, *a);
-            }
-            if let Opnd::Lit(v) = &mut op
-                && let Some(sy) = &v.sym
-                && let Some(l) = local_ref(sy, &defs)
-            {
-                v.sym = Some(l);
-            }
-            ops.push(op);
-        }
-        // `[rn], #imm` and `[rn], rm`: post-indexed.
-        if ops.len() >= 2
-            && let Opnd::Mem {
-                off: MemOff::Imm(0),
-                pre: true,
-                wback: false,
-                ..
-            } = ops[ops.len() - 2]
-            && matches!(ops[ops.len() - 1], Opnd::Imm(_))
-            && !mnem.starts_with("pld")
-        {
-            let Some(Opnd::Imm(k)) = ops.pop() else { unreachable!() };
-            if let Some(Opnd::Mem { off, pre, wback, .. }) = ops.last_mut() {
-                *off = MemOff::Imm(k);
-                *pre = false;
-                *wback = true;
-            }
-        }
-        out.push(Stmt::Insn(Insn {
-            text: st.to_string(),
-            mnem,
-            s,
-            cond,
-            wide,
-            it,
-            ops,
-        }));
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------------------
-// Encoding
-
-type Enc = Vec<u16>;
-
-/// Thumb-2 modified immediate: the 12-bit `i:imm3:imm8` field for `v`, if it has one.
-pub fn modimm(v: u32) -> Option<u32> {
-    if v <= 0xff {
-        return Some(v);
-    }
-    let b = v & 0xff;
-    if v == (b << 16) | b {
-        return Some(0x100 | b);
-    }
-    let b1 = (v >> 8) & 0xff;
-    if v == (b1 << 24) | (b1 << 8) {
-        return Some(0x200 | b1);
-    }
-    if v == b * 0x0101_0101 {
-        return Some(0x300 | b);
-    }
-    for rot in 8..32u32 {
-        let x = v.rotate_left(rot);
-        if x & !0xff == 0 && x & 0x80 != 0 {
-            return Some((rot << 7) | (x & 0x7f));
         }
     }
     None
 }
 
-fn imm12_split(f: u32) -> (u32, u32) {
-    // (hw1 bits: i at 10), (hw2 bits: imm3 at 12, imm8)
-    (((f >> 11) & 1) << 10, (((f >> 8) & 7) << 12) | (f & 0xff))
-}
-
-fn dp_code(m: &str) -> Option<u32> {
-    Some(match m {
-        "and" => 0,
-        "bic" => 1,
-        "orr" => 2,
-        "orn" => 3,
-        "eor" => 4,
-        "add" => 8,
-        "adc" => 10,
-        "sbc" => 11,
-        "sub" => 13,
-        "rsb" => 14,
-        _ => return None,
-    })
-}
-
-fn shift_bits(k: ShiftKind) -> u32 {
-    match k {
-        ShiftKind::Lsl => 0,
-        ShiftKind::Lsr => 1,
-        ShiftKind::Asr => 2,
-        ShiftKind::Ror => 3,
-    }
-}
-
-/// Encoded shift (type, imm5) of a shift operand, or None if not representable.
-fn enc_shift(sh: Option<&Opnd>) -> Option<(u32, u32)> {
-    match sh {
-        None => Some((0, 0)),
-        Some(Opnd::Rrx) => Some((3, 0)),
-        Some(Opnd::Shift(k, n)) => {
-            let n = *n as u32;
-            match k {
-                ShiftKind::Lsl if n < 32 => Some((0, n)),
-                ShiftKind::Lsr | ShiftKind::Asr if (1..=32).contains(&n) => Some((shift_bits(*k), n & 31)),
-                ShiftKind::Ror if (1..32).contains(&n) => Some((3, n)),
-                ShiftKind::Ror | ShiftKind::Lsr | ShiftKind::Asr if n == 0 => Some((0, 0)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn dp_shifted(op: u32, s: bool, rn: u32, rd: u32, rm: u32, sh: (u32, u32)) -> Enc {
-    let (ty, imm5) = sh;
-    vec![
-        (0xea00 | (op << 5) | ((s as u32) << 4) | rn) as u16,
-        (((imm5 >> 2) << 12) | (rd << 8) | ((imm5 & 3) << 6) | (ty << 4) | rm) as u16,
-    ]
-}
-
-fn dp_imm(op: u32, s: bool, rn: u32, rd: u32, f: u32) -> Enc {
-    let (a, b) = imm12_split(f);
-    vec![
-        (0xf000 | a | (op << 5) | ((s as u32) << 4) | rn) as u16,
-        (b | (rd << 8)) as u16,
-    ]
-}
-
-fn plain_imm(base: u32, rn: u32, rd: u32, imm: u32) -> Enc {
-    vec![
-        (base | (((imm >> 11) & 1) << 10) | rn) as u16,
-        ((((imm >> 8) & 7) << 12) | (rd << 8) | (imm & 0xff)) as u16,
-    ]
-}
-
-struct Ctx<'a> {
-    i: &'a Insn,
-    pc: u32,
-    in_it: bool,
-    t: Target,
-    res: &'a dyn Fn(&str) -> Option<u32>,
-    /// Address the literal pool entry of this instruction will have.
-    lit: Option<u32>,
-}
-
-fn err<T>(i: &Insn, why: &str) -> Result<T, String> {
-    Err(format!("`{}`: {why}", i.text))
-}
-
-fn lo(r: Reg) -> bool {
-    r < 8
-}
-
-impl Ctx<'_> {
-    fn ops(&self) -> &[Opnd] {
-        &self.i.ops
-    }
-
-    fn reg(&self, k: usize) -> Result<u32, String> {
-        match self.ops().get(k) {
-            Some(Opnd::Reg(r)) => Ok(*r as u32),
-            _ => err(self.i, &format!("operand {} must be a register", k + 1)),
-        }
-    }
-
-    fn imm(&self, k: usize) -> Result<i64, String> {
-        match self.ops().get(k) {
-            Some(Opnd::Imm(v)) => Ok(*v),
-            _ => err(self.i, &format!("operand {} must be an immediate", k + 1)),
-        }
-    }
-
-    fn target(&self, k: usize) -> Result<u32, String> {
-        match self.ops().get(k) {
-            Some(Opnd::Name(n, a)) => match (self.res)(n) {
-                Some(v) => Ok(v.wrapping_add(*a as u32)),
-                None => err(self.i, &format!("unknown symbol `{n}`")),
-            },
-            Some(Opnd::Imm(v)) => Ok(*v as u32),
-            _ => err(self.i, "a label is expected"),
-        }
-    }
-
-    /// Is a 16-bit encoding that sets the flags outside an IT block acceptable?
-    fn narrow_flags(&self) -> bool {
-        self.i.s != self.in_it
-    }
-
-    fn filter(&self, mut c: Vec<Enc>) -> Result<Vec<Enc>, String> {
-        match self.i.wide {
-            Some(true) => c.retain(|e| e.len() == 2),
-            Some(false) => c.retain(|e| e.len() == 1),
-            None => {}
-        }
-        if !self.t.thumb2 {
-            c.retain(|e| e.len() == 1 || thumb1_wide(e));
-        }
-        if c.is_empty() {
-            return err(self.i, "no encoding for this target");
-        }
-        Ok(c)
-    }
-}
-
-/// 32-bit encodings that exist in ARMv6-M.
-fn thumb1_wide(e: &Enc) -> bool {
-    let (a, b) = (e[0] as u32, e[1] as u32);
-    // BL
-    (a & 0xf800 == 0xf000 && b & 0xd000 == 0xd000)
-        // MSR / MRS
-        || (a & 0xfff0 == 0xf380 && b & 0xff00 == 0x8800)
-        || (a == 0xf3ef && b & 0xf000 == 0x8000)
-        // DSB / DMB / ISB
-        || (a == 0xf3bf && b & 0xff00 == 0x8f00)
-        // UDF.W
-        || (a & 0xfff0 == 0xf7f0 && b & 0xf000 == 0xa000)
-}
-
-/// Encodings of one instruction at `pc`, preferred first.  `in_it` says whether it is inside an
-/// IT block (where 16-bit data-processing encodings do not set flags).  `res` gives the address
-/// of labels and symbols; `lit` the address of this instruction's literal-pool entry (for
-/// `ldr rX, =value`).
-pub fn encode(
-    i: &Insn,
-    pc: u32,
-    in_it: bool,
-    t: Target,
-    res: &dyn Fn(&str) -> Option<u32>,
-    lit: Option<u32>,
-) -> Result<Vec<Enc>, String> {
-    let i = &divided_fixup(i, t);
-    let c = Ctx {
-        i,
-        pc,
-        in_it,
-        t,
-        res,
-        lit,
-    };
-    let v = encode_inner(&c)?;
-    c.filter(v)
-}
-
-/// In divided syntax the 16-bit data-processing instructions on low registers are written
-/// without `s` but set the flags.
-fn divided_fixup(i: &Insn, t: Target) -> Insn {
-    let mut i = i.clone();
-    if t.syntax != Syntax::Divided {
-        return i;
-    }
-    let all_low = i.ops.iter().all(|o| match o {
-        Opnd::Reg(r) => lo(*r),
-        Opnd::RegWb(_) | Opnd::List(_) | Opnd::Mem { .. } | Opnd::Name(..) | Opnd::Lit(_) => false,
-        _ => true,
-    });
-    let flag_ops = [
-        "adc", "add", "and", "asr", "bic", "eor", "lsl", "lsr", "mov", "mul", "mvn", "neg", "orr", "ror", "sbc", "sub",
-    ];
-    if all_low && flag_ops.contains(&i.mnem.as_str()) {
-        i.s = true;
-        if i.mnem == "mov" && matches!(i.ops.get(1), Some(Opnd::Reg(_))) && i.ops.len() == 2 {
-            // `mov rd, rm` on low registers is `adds rd, rm, #0`.
-            i.mnem = "add".into();
-            i.ops.push(Opnd::Imm(0));
-        }
-    }
-    if matches!(i.mnem.as_str(), "ldm" | "stm")
-        && let Some(Opnd::Reg(rn)) = i.ops.first()
-        && let Some(Opnd::List(l)) = i.ops.get(1)
-        && (i.mnem == "stm" || l >> rn & 1 == 0)
-    {
-        // Thumb-1 `ldm`/`stm` write the base back (unless `ldm` loads it).
-        i.ops[0] = Opnd::RegWb(*rn);
-    }
-    if i.mnem == "nop" {
-        // The pre-UAL `nop` is `mov r8, r8`.
-        i.mnem = "mov".into();
-        i.ops = vec![Opnd::Reg(8), Opnd::Reg(8)];
-    }
-    i
-}
-
-fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
-    let i = c.i;
-    let ops = c.ops();
-    let m = i.mnem.as_str();
-    let s = i.s;
-    let n1 = |h: u32| vec![h as u16];
-    let w = |a: u32, b: u32| vec![a as u16, b as u16];
-    let mut v: Vec<Enc> = Vec::new();
-    match m {
-        "nop" | "yield" | "wfe" | "wfi" | "sev" => {
-            let k = ["nop", "yield", "wfe", "wfi", "sev"]
-                .iter()
-                .position(|x| *x == m)
-                .unwrap() as u32;
-            if m == "nop" && !c.t.thumb2 {
-                // GNU as writes the pre-UAL `mov r8, r8` for Thumb-1 targets.
-                v.push(n1(0x46c0));
-            }
-            v.push(n1(0xbf00 | (k << 4)));
-            v.push(w(0xf3af, 0x8000 | k));
-        }
-        "cpsid" | "cpsie" => {
-            let Some(Opnd::Name(f, 0)) = ops.first() else {
-                return err(i, "interrupt flags expected");
-            };
-            let f = f.to_ascii_lowercase();
-            let mut bits = 0;
-            for ch in f.chars() {
-                bits |= match ch {
-                    'i' => 2,
-                    'f' => 1,
-                    _ => return err(i, "only the i and f flags exist"),
-                };
-            }
-            v.push(n1(0xb660 | (((m == "cpsid") as u32) << 4) | bits));
-        }
-        "dsb" | "dmb" | "isb" => {
-            let opt = match ops.first() {
-                None => 15,
-                Some(Opnd::Imm(k)) if (0..16).contains(k) => *k as u32,
-                Some(Opnd::Name(n, 0)) => match barrier_option(n) {
-                    Some(k) => k,
-                    None => return err(i, "unknown barrier option"),
-                },
-                _ => return err(i, "bad barrier option"),
-            };
-            let base = match m {
-                "dsb" => 0x8f40,
-                "dmb" => 0x8f50,
-                _ => 0x8f60,
-            };
-            v.push(w(0xf3bf, base | opt));
-        }
-        "mrs" => {
-            let rd = c.reg(0)?;
-            let Some(Opnd::Name(n, 0)) = ops.get(1) else {
-                return err(i, "system register expected");
-            };
-            let sysm = sysreg(n).ok_or_else(|| format!("`{}`: unknown system register", i.text))?;
-            v.push(w(0xf3ef, 0x8000 | (rd << 8) | sysm));
-        }
-        "msr" => {
-            let Some(Opnd::Name(n, 0)) = ops.first() else {
-                return err(i, "system register expected");
-            };
-            let rn = c.reg(1)?;
-            let sysm = sysreg(n).ok_or_else(|| format!("`{}`: unknown system register", i.text))?;
-            v.push(w(0xf380 | rn, 0x8800 | sysm));
-        }
-        "svc" | "bkpt" | "udf" => {
-            let k = match ops.first() {
-                None if m != "svc" => 0,
-                _ => c.imm(0)?,
-            };
-            match m {
-                "svc" if (0..256).contains(&k) => v.push(n1(0xdf00 | k as u32)),
-                "bkpt" if (0..256).contains(&k) => v.push(n1(0xbe00 | k as u32)),
-                "udf" if (0..256).contains(&k) => {
-                    v.push(n1(0xde00 | k as u32));
-                    v.push(w(0xf7f0 | ((k as u32 >> 12) & 15), 0xa000 | (k as u32 & 0xfff)));
-                }
-                "udf" if (0..65536).contains(&k) => {
-                    v.push(w(0xf7f0 | ((k as u32 >> 12) & 15), 0xa000 | (k as u32 & 0xfff)))
-                }
-                _ => return err(i, "immediate out of range"),
-            }
-        }
-        "it" => {
-            let Some(Opnd::Name(cn, 0)) = ops.first() else {
-                return err(i, "condition expected");
-            };
-            let cond = cond_of(&cn.to_ascii_lowercase()).ok_or_else(|| format!("`{}`: bad condition", i.text))?;
-            let fc = cond_bits(cond);
-            if cond == Cond::Al && i.it.contains('e') {
-                return err(i, "`al` has no else");
-            }
-            let mut mask = 0u32;
-            let n = i.it.len() as u32;
-            for (k, ch) in i.it.chars().enumerate() {
-                let bit = if ch == 't' { fc & 1 } else { (fc & 1) ^ 1 };
-                mask |= bit << (3 - k);
-            }
-            mask |= 1 << (3 - n);
-            v.push(n1(0xbf00 | (fc << 4) | mask));
-        }
-        "b" => {
-            let tgt = c.target(0)?;
-            let off = tgt.wrapping_sub(c.pc.wrapping_add(4)) as i32;
-            if off & 1 != 0 {
-                return err(i, "misaligned branch target");
-            }
-            let cond = if c.in_it { Cond::Al } else { i.cond };
-            if cond == Cond::Al {
-                if (-2048..=2046).contains(&off) {
-                    v.push(n1(0xe000 | ((off as u32 >> 1) & 0x7ff)));
-                }
-                if (-(1 << 24)..(1 << 24)).contains(&off) {
-                    v.push(bw(off, true));
-                }
-            } else {
-                if (-256..=254).contains(&off) {
-                    v.push(n1(0xd000 | (cond_bits(cond) << 8) | ((off as u32 >> 1) & 0xff)));
-                }
-                if (-(1 << 20)..(1 << 20)).contains(&off) {
-                    let o = off as u32;
-                    let s = (o >> 20) & 1;
-                    let j2 = (o >> 19) & 1;
-                    let j1 = (o >> 18) & 1;
-                    v.push(w(
-                        0xf000 | (s << 10) | (cond_bits(cond) << 6) | ((o >> 12) & 0x3f),
-                        0x8000 | (j1 << 13) | (j2 << 11) | ((o >> 1) & 0x7ff),
-                    ));
-                }
-            }
-            if v.is_empty() {
-                return err(i, "branch target out of range");
-            }
-        }
-        "bl" => {
-            let tgt = c.target(0)?;
-            let off = tgt.wrapping_sub(c.pc.wrapping_add(4)) as i32;
-            if !(-(1 << 24)..(1 << 24)).contains(&off) || off & 1 != 0 {
-                return err(i, "branch target out of range");
-            }
-            v.push(bw(off, false));
-        }
-        "bx" | "blx" => {
-            let rm = c.reg(0)?;
-            v.push(n1(if m == "bx" { 0x4700 } else { 0x4780 } | (rm << 3)));
-        }
-        "cbz" | "cbnz" => {
-            let rn = c.reg(0)?;
-            let tgt = c.target(1)?;
-            let off = tgt.wrapping_sub(c.pc.wrapping_add(4)) as i32;
-            if !lo(rn as u8) || !(0..=126).contains(&off) || off & 1 != 0 {
-                return err(i, "operands out of range");
-            }
-            let o = off as u32;
-            v.push(n1(if m == "cbz" { 0xb100 } else { 0xb900 }
-                | (((o >> 6) & 1) << 9)
-                | (((o >> 1) & 31) << 3)
-                | rn));
-        }
-        "tbb" | "tbh" => {
-            let Some(Opnd::Mem {
-                rn,
-                off: MemOff::Reg { rm, sub: false, lsl },
-                pre: true,
-                wback: false,
-            }) = ops.first()
-            else {
-                return err(i, "bad operand");
-            };
-            if (m == "tbh") != (*lsl == 1) || *lsl > 1 {
-                return err(i, "bad index shift");
-            }
-            v.push(w(
-                0xe8d0 | *rn as u32,
-                0xf000 | (((m == "tbh") as u32) << 4) | *rm as u32,
-            ));
-        }
-        "mov" | "mvn" => encode_mov(c, &mut v)?,
-        "movw" | "movt" => {
-            let rd = c.reg(0)?;
-            let k = c.imm(1)?;
-            if !(0..65536).contains(&k) {
-                return err(i, "immediate out of range");
-            }
-            let k = k as u32;
-            let base = if m == "movw" { 0xf240 } else { 0xf2c0 };
-            v.push(w(
-                base | (((k >> 11) & 1) << 10) | (k >> 12),
-                (((k >> 8) & 7) << 12) | (rd << 8) | (k & 0xff),
-            ));
-        }
-        "lsl" | "lsr" | "asr" | "ror" | "rrx" => encode_shift(c, &mut v)?,
-        "neg" => {
-            let rd = c.reg(0)?;
-            let rm = c.reg(1)?;
-            if lo(rd as u8) && lo(rm as u8) && c.narrow_flags() {
-                v.push(n1(0x4240 | (rm << 3) | rd));
-            }
-            v.push(dp_imm(14, s, rm, rd, 0));
-        }
-        "add" | "sub" | "adc" | "sbc" | "rsb" | "and" | "orr" | "eor" | "bic" | "orn" => encode_dp(c, &mut v)?,
-        "addw" | "subw" => {
-            let rd = c.reg(0)?;
-            let (rn, k) = if ops.len() == 3 {
-                (c.reg(1)?, c.imm(2)?)
-            } else {
-                (rd, c.imm(1)?)
-            };
-            if !(0..4096).contains(&k) {
-                return err(i, "immediate out of range");
-            }
-            v.push(plain_imm(if m == "addw" { 0xf200 } else { 0xf2a0 }, rn, rd, k as u32));
-        }
-        "cmp" | "cmn" | "tst" | "teq" => {
-            let rn = c.reg(0)?;
-            let code = match m {
-                "cmp" => 13,
-                "cmn" => 8,
-                "tst" => 0,
-                _ => 4,
-            };
-            match ops.get(1) {
-                Some(Opnd::Imm(k)) => {
-                    let k = *k as u32;
-                    if m == "cmp" && lo(rn as u8) && k < 256 {
-                        v.push(n1(0x2800 | (rn << 8) | k));
-                    }
-                    if let Some(f) = modimm(k) {
-                        v.push(dp_imm(code, true, rn, 15, f));
-                    } else if let Some(f) = modimm(k.wrapping_neg()).filter(|_| m == "cmp" || m == "cmn") {
-                        // cmp rn, #-k is cmn rn, #k
-                        v.push(dp_imm(if m == "cmp" { 8 } else { 13 }, true, rn, 15, f));
-                    }
-                }
-                Some(Opnd::Reg(rm)) => {
-                    let rm = *rm as u32;
-                    let sh = enc_shift(ops.get(2)).ok_or_else(|| format!("`{}`: bad shift", i.text))?;
-                    if ops.len() == 2 {
-                        if lo(rn as u8) && lo(rm as u8) {
-                            let k = match m {
-                                "cmp" => 10,
-                                "cmn" => 11,
-                                "tst" => 8,
-                                _ => 99,
-                            };
-                            if k != 99 {
-                                v.push(n1(0x4000 | (k << 6) | (rm << 3) | rn));
-                            }
-                        } else if m == "cmp" {
-                            v.push(n1(0x4500 | ((rn >> 3) << 7) | (rm << 3) | (rn & 7)));
-                        }
-                    }
-                    v.push(dp_shifted(code, true, rn, 15, rm, sh));
-                }
-                _ => return err(i, "bad operands"),
-            }
-        }
-        "mul" => {
-            let rd = c.reg(0)?;
-            let (rn, rm) = if ops.len() == 3 {
-                (c.reg(1)?, c.reg(2)?)
-            } else {
-                (rd, c.reg(1)?)
-            };
-            if lo(rd as u8) && lo(rn as u8) && lo(rm as u8) && c.narrow_flags() {
-                if rd == rm {
-                    v.push(n1(0x4340 | (rn << 3) | rd));
-                } else if rd == rn {
-                    v.push(n1(0x4340 | (rm << 3) | rd));
-                }
-            }
-            if !s {
-                // (multiplication commutes: GNU as writes `mul rd, rm` as `mul rd, rm, rd`)
-                if ops.len() == 2 {
-                    v.push(w(0xfb00 | rm, 0xf000 | (rd << 8) | rn));
-                }
-                v.push(w(0xfb00 | rn, 0xf000 | (rd << 8) | rm));
-                if ops.len() == 3 && rn != rm {
-                    v.push(w(0xfb00 | rm, 0xf000 | (rd << 8) | rn));
-                }
-            }
-        }
-        "mla" | "mls" => {
-            let (rd, rn, rm, ra) = (c.reg(0)?, c.reg(1)?, c.reg(2)?, c.reg(3)?);
-            v.push(w(
-                0xfb00 | rn,
-                (ra << 12) | (rd << 8) | (((m == "mls") as u32) << 4) | rm,
-            ));
-        }
-        "smull" | "umull" | "smlal" | "umlal" => {
-            let (lo_, hi, rn, rm) = (c.reg(0)?, c.reg(1)?, c.reg(2)?, c.reg(3)?);
-            let base = match m {
-                "smull" => 0xfb80,
-                "umull" => 0xfba0,
-                "smlal" => 0xfbc0,
-                _ => 0xfbe0,
-            };
-            v.push(w(base | rn, (lo_ << 12) | (hi << 8) | rm));
-        }
-        "sdiv" | "udiv" => {
-            let rd = c.reg(0)?;
-            let (rn, rm) = if ops.len() == 3 {
-                (c.reg(1)?, c.reg(2)?)
-            } else {
-                (rd, c.reg(1)?)
-            };
-            v.push(w(
-                if m == "sdiv" { 0xfb90 } else { 0xfbb0 } | rn,
-                0xf0f0 | (rd << 8) | rm,
-            ));
-        }
-        "clz" | "rbit" | "rev" | "rev16" | "revsh" => {
-            let (rd, rm) = (c.reg(0)?, c.reg(1)?);
-            let narrow = match m {
-                "rev" => Some(0xba00),
-                "rev16" => Some(0xba40),
-                "revsh" => Some(0xbac0),
-                _ => None,
-            };
-            if let Some(n) = narrow
-                && lo(rd as u8)
-                && lo(rm as u8)
-            {
-                v.push(n1(n | (rm << 3) | rd));
-            }
-            let (a, b) = match m {
-                "clz" => (0xfab0, 0xf080),
-                "rbit" => (0xfa90, 0xf0a0),
-                "rev" => (0xfa90, 0xf080),
-                "rev16" => (0xfa90, 0xf090),
-                _ => (0xfa90, 0xf0b0),
-            };
-            v.push(w(a | rm, b | (rd << 8) | rm));
-        }
-        "sxtb" | "sxth" | "uxtb" | "uxth" | "sxtab" | "sxtah" | "uxtab" | "uxtah" => {
-            let acc = m.len() == 5;
-            let rd = c.reg(0)?;
-            let (rn, rm, k) = if acc {
-                (c.reg(1)?, c.reg(2)?, 3)
-            } else {
-                (15, c.reg(1)?, 2)
-            };
-            let rot = match ops.get(k) {
-                None => 0,
-                Some(Opnd::Shift(ShiftKind::Ror, r)) if matches!(r, 0 | 8 | 16 | 24) => *r as u32,
-                _ => return err(i, "bad rotation"),
-            };
-            if !acc && rot == 0 && lo(rd as u8) && lo(rm as u8) {
-                let n = match m {
-                    "sxth" => 0xb200,
-                    "sxtb" => 0xb240,
-                    "uxth" => 0xb280,
-                    _ => 0xb2c0,
-                };
-                v.push(n1(n | (rm << 3) | rd));
-            }
-            let base = match &m[..4] {
-                "sxth" | "sxta" if m.ends_with('h') => 0xfa00,
-                "uxth" | "uxta" if m.ends_with('h') => 0xfa10,
-                "sxtb" | "sxta" => 0xfa40,
-                _ => 0xfa50,
-            };
-            v.push(w(base | rn, 0xf080 | (rd << 8) | ((rot / 8) << 4) | rm));
-        }
-        "ubfx" | "sbfx" => {
-            let (rd, rn, lsb, wd) = (c.reg(0)?, c.reg(1)?, c.imm(2)?, c.imm(3)?);
-            if !(0..32).contains(&lsb) || wd < 1 || lsb + wd > 32 {
-                return err(i, "bad bit field");
-            }
-            let (lsb, wd) = (lsb as u32, wd as u32);
-            v.push(w(
-                if m == "ubfx" { 0xf3c0 } else { 0xf340 } | rn,
-                ((lsb >> 2) << 12) | (rd << 8) | ((lsb & 3) << 6) | (wd - 1),
-            ));
-        }
-        "bfi" | "bfc" => {
-            let rd = c.reg(0)?;
-            let (rn, k) = if m == "bfi" { (c.reg(1)?, 2) } else { (15, 1) };
-            let (lsb, wd) = (c.imm(k)?, c.imm(k + 1)?);
-            if !(0..32).contains(&lsb) || wd < 1 || lsb + wd > 32 {
-                return err(i, "bad bit field");
-            }
-            let (lsb, msb) = (lsb as u32, (lsb + wd - 1) as u32);
-            v.push(w(0xf360 | rn, ((lsb >> 2) << 12) | (rd << 8) | ((lsb & 3) << 6) | msb));
-        }
-        "ssat" | "usat" => {
-            let rd = c.reg(0)?;
-            let sat = c.imm(1)?;
-            let rn = c.reg(2)?;
-            let (sh, amt) = match ops.get(3) {
-                None => (0, 0),
-                Some(Opnd::Shift(ShiftKind::Lsl, n)) if *n < 32 => (0, *n as u32),
-                Some(Opnd::Shift(ShiftKind::Asr, n)) if (1..32).contains(n) => (1, *n as u32),
-                _ => return err(i, "bad shift"),
-            };
-            let field = if m == "ssat" {
-                if !(1..=32).contains(&sat) {
-                    return err(i, "saturation out of range");
-                }
-                sat as u32 - 1
-            } else {
-                if !(0..=31).contains(&sat) {
-                    return err(i, "saturation out of range");
-                }
-                sat as u32
-            };
-            v.push(w(
-                if m == "ssat" { 0xf300 } else { 0xf380 } | (sh << 5) | rn,
-                ((amt >> 2) << 12) | (rd << 8) | ((amt & 3) << 6) | field,
-            ));
-        }
-        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => encode_ldst(c, &mut v)?,
-        "ldrd" | "strd" => {
-            let (rt, rt2) = (c.reg(0)?, c.reg(1)?);
-            let l = (m == "ldrd") as u32;
-            match ops.get(2) {
-                Some(Opnd::Mem {
-                    rn,
-                    off: MemOff::Imm(k),
-                    pre,
-                    wback,
-                }) => {
-                    let k = *k;
-                    if k % 4 != 0 || !(-1020..=1020).contains(&k) {
-                        return err(i, "offset out of range");
-                    }
-                    let u = (k >= 0) as u32;
-                    let p = *pre as u32;
-                    let wb = *wback as u32;
-                    v.push(w(
-                        0xe840 | (p << 8) | (u << 7) | (wb << 5) | (l << 4) | *rn as u32,
-                        (rt << 12) | (rt2 << 8) | (k.unsigned_abs() as u32 / 4),
-                    ));
-                }
-                Some(Opnd::Name(..)) if l == 1 => {
-                    let tgt = c.target(2)?;
-                    let base = c.pc.wrapping_add(4) & !3;
-                    let off = tgt.wrapping_sub(base) as i32;
-                    if off % 4 != 0 || !(-1020..=1020).contains(&off) {
-                        return err(i, "literal out of range");
-                    }
-                    v.push(w(
-                        0xe85f | (1 << 8) | (((off >= 0) as u32) << 7),
-                        (rt << 12) | (rt2 << 8) | (off.unsigned_abs() / 4),
-                    ));
-                }
-                _ => return err(i, "bad address"),
-            }
-        }
-        "ldm" | "ldmdb" | "stm" | "stmdb" | "push" | "pop" => encode_multi(c, &mut v)?,
-        "adr" => {
-            let rd = c.reg(0)?;
-            let tgt = c.target(1)?;
-            let base = c.pc.wrapping_add(4) & !3;
-            let off = tgt.wrapping_sub(base) as i32;
-            if lo(rd as u8) && (0..=1020).contains(&off) && off % 4 == 0 {
-                v.push(n1(0xa000 | (rd << 8) | (off as u32 / 4)));
-            }
-            if (0..4096).contains(&off) {
-                v.push(plain_imm(0xf200, 15, rd, off as u32));
-            } else if (-4095..0).contains(&off) {
-                v.push(plain_imm(0xf2a0, 15, rd, off.unsigned_abs()));
-            }
-        }
-        "ldrex" | "strex" | "ldrexb" | "ldrexh" | "strexb" | "strexh" | "clrex" => {
-            return err(i, "exclusive access instructions are not modelled");
-        }
-        _ => return err(i, "unknown instruction"),
-    }
-    Ok(v)
-}
-
-fn bw(off: i32, b: bool) -> Enc {
-    let o = off as u32;
-    let s = (o >> 24) & 1;
-    let i1 = (o >> 23) & 1;
-    let i2 = (o >> 22) & 1;
-    let j1 = (i1 ^ 1) ^ s;
-    let j2 = (i2 ^ 1) ^ s;
-    vec![
-        (0xf000 | (s << 10) | ((o >> 12) & 0x3ff)) as u16,
-        ((if b { 0x9000 } else { 0xd000 }) | (j1 << 13) | (j2 << 11) | ((o >> 1) & 0x7ff)) as u16,
-    ]
-}
-
-pub fn barrier_option(n: &str) -> Option<u32> {
-    Some(match n.to_ascii_lowercase().as_str() {
-        "sy" => 15,
-        "st" => 14,
-        "ld" => 13,
-        "ish" => 11,
-        "ishst" => 10,
-        "ishld" => 9,
-        "nsh" => 7,
-        "nshst" => 6,
-        "nshld" => 5,
-        "osh" => 3,
-        "oshst" => 2,
-        "oshld" => 1,
-        _ => return None,
-    })
-}
-
-/// SYSm value of an M-profile special register.
-pub fn sysreg(n: &str) -> Option<u32> {
-    let n = n.to_ascii_lowercase();
-    let (base, ns) = match n.strip_suffix("_ns") {
-        Some(b) => (b, 0x80),
-        None => (n.as_str(), 0),
-    };
-    let v = match base {
-        "apsr" | "apsr_nzcvq" | "apsr_nzcvqg" | "apsr_g" => 0,
+fn sysm(name: &str) -> Option<u8> {
+    Some(match name.split('_').next().unwrap_or(name) {
+        "apsr" => 0,
         "iapsr" => 1,
         "eapsr" => 2,
         "xpsr" | "psr" => 3,
@@ -1536,1054 +232,1344 @@ pub fn sysreg(n: &str) -> Option<u32> {
         "iepsr" => 7,
         "msp" => 8,
         "psp" => 9,
-        "msplim" => 10,
-        "psplim" => 11,
         "primask" => 16,
+        "basepri" if name == "basepri_max" => 18,
         "basepri" => 17,
-        "basepri_max" => 18,
         "faultmask" => 19,
         "control" => 20,
-        "sp" if ns != 0 => return Some(0x98),
         _ => return None,
-    };
-    Some(v | ns)
-}
-
-/// Name of a special register for its SYSm value.
-pub fn sysreg_name(sysm: u32) -> Option<String> {
-    let base = match sysm & 0x7f {
-        0 => "apsr",
-        1 => "iapsr",
-        2 => "eapsr",
-        3 => "xpsr",
-        5 => "ipsr",
-        6 => "epsr",
-        7 => "iepsr",
-        8 => "msp",
-        9 => "psp",
-        10 => "msplim",
-        11 => "psplim",
-        16 => "primask",
-        17 => "basepri",
-        18 => "basepri_max",
-        19 => "faultmask",
-        20 => "control",
-        0x18 if sysm & 0x80 != 0 => return Some("sp_ns".into()),
-        _ => return None,
-    };
-    Some(if sysm & 0x80 != 0 {
-        format!("{base}_ns")
-    } else {
-        base.to_string()
     })
 }
 
-fn encode_mov(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
-    let i = c.i;
-    let ops = c.ops();
-    let s = i.s;
-    let rd = c.reg(0)?;
-    let mvn = i.mnem == "mvn";
-    match ops.get(1) {
-        Some(Opnd::Imm(k)) => {
-            let k = *k as u32;
-            if !mvn && lo(rd as u8) && k < 256 && c.narrow_flags() {
-                v.push(vec![(0x2000 | (rd << 8) | k) as u16]);
-            }
-            let code = if mvn { 3 } else { 2 };
-            if let Some(f) = modimm(k) {
-                v.push(dp_imm(code, s, 15, rd, f));
-            }
-            if !s {
-                if let Some(f) = modimm(!k) {
-                    // mov rd, #~k is mvn rd, #k (and the other way round)
-                    v.push(dp_imm(if mvn { 2 } else { 3 }, false, 15, rd, f));
-                }
-                let kk = if mvn { !k } else { k };
-                if kk < 65536 {
-                    v.push(plain_imm(0xf240 | (kk >> 12), 0, rd, kk & 0xfff));
-                }
-            } else if let Some(f) = modimm(!k) {
-                v.push(dp_imm(if mvn { 2 } else { 3 }, true, 15, rd, f));
-            }
-        }
-        Some(Opnd::Reg(rm)) => {
-            let rm = *rm as u32;
-            let sh = ops.get(2);
-            if mvn {
-                let shb = enc_shift(sh).ok_or_else(|| format!("`{}`: bad shift", i.text))?;
-                if sh.is_none() && lo(rd as u8) && lo(rm as u8) && c.narrow_flags() {
-                    v.push(vec![(0x43c0 | (rm << 3) | rd) as u16]);
-                }
-                v.push(dp_shifted(3, s, 15, rd, rm, shb));
-                return Ok(());
-            }
-            if let Some(Opnd::Reg(rs)) = sh {
-                // `mov rd, rm, lsl rs` is not Thumb; refuse.
-                let _ = rs;
-                return err(i, "register-controlled shift operand");
-            }
-            match sh {
-                None => {
-                    if !s {
-                        v.push(vec![(0x4600 | ((rd >> 3) << 7) | (rm << 3) | (rd & 7)) as u16]);
-                    } else if lo(rd as u8) && lo(rm as u8) && !c.in_it {
-                        v.push(vec![((rm << 3) | rd) as u16]);
-                    }
-                    v.push(dp_shifted(2, s, 15, rd, rm, (0, 0)));
-                }
-                Some(o) => {
-                    let shb = enc_shift(Some(o)).ok_or_else(|| format!("`{}`: bad shift", i.text))?;
-                    if let Opnd::Shift(k, n) = o
-                        && lo(rd as u8)
-                        && lo(rm as u8)
-                        && c.narrow_flags()
-                        && *k != ShiftKind::Ror
-                        && *n > 0
-                    {
-                        let op = match k {
-                            ShiftKind::Lsl => 0,
-                            ShiftKind::Lsr => 0x800,
-                            _ => 0x1000,
-                        };
-                        v.push(vec![(op | (((*n as u32) & 31) << 6) | (rm << 3) | rd) as u16]);
-                    }
-                    v.push(dp_shifted(2, s, 15, rd, rm, shb));
-                }
-            }
-        }
-        _ => return err(i, "bad operands"),
-    }
-    Ok(())
+struct Parser {
+    equs: HashMap<String, u32>,
+    /// How many times each numeric local label has been defined so far.
+    locals: HashMap<String, u32>,
 }
 
-fn encode_shift(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
-    let i = c.i;
-    let ops = c.ops();
-    let s = i.s;
-    let m = i.mnem.as_str();
-    let rd = c.reg(0)?;
-    if m == "rrx" {
-        let rm = c.reg(1)?;
-        v.push(dp_shifted(2, s, 15, rd, rm, (3, 0)));
-        return Ok(());
+impl Parser {
+    fn number(&self, s: &str) -> Option<u32> {
+        let s = s.trim();
+        let (neg, s) = match s.strip_prefix('-') {
+            Some(r) => (true, r.trim()),
+            None => (false, s.strip_prefix('+').unwrap_or(s).trim()),
+        };
+        let v = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u32::from_str_radix(h, 16).ok()?
+        } else if let Some(b) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+            u32::from_str_radix(b, 2).ok()?
+        } else if s.len() == 3 && s.starts_with('\'') && s.ends_with('\'') {
+            s.as_bytes()[1] as u32
+        } else if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
+            s.parse::<u64>().ok().filter(|&v| v <= u32::MAX as u64)? as u32
+        } else {
+            *self.equs.get(s)?
+        };
+        Some(if neg { v.wrapping_neg() } else { v })
     }
-    let kind = match m {
-        "lsl" => ShiftKind::Lsl,
-        "lsr" => ShiftKind::Lsr,
-        "asr" => ShiftKind::Asr,
-        _ => ShiftKind::Ror,
-    };
-    // Forms: op rd, rm, #n | op rd, rn, rm | op rdn, rm | op rdn, #n
-    let (rn, last) = match (ops.get(1), ops.get(2)) {
-        (Some(Opnd::Reg(r)), Some(x)) => (*r as u32, x.clone()),
-        (Some(x), None) => (rd, x.clone()),
-        _ => return err(i, "bad operands"),
-    };
-    match last {
-        Opnd::Imm(n) => {
-            if !(0..=32).contains(&n) {
-                return err(i, "shift out of range");
-            }
-            let n = n as u32;
-            if n == 0 && kind != ShiftKind::Lsl {
-                return err(i, "shift out of range");
-            }
-            if kind == ShiftKind::Lsl && n == 32 || kind == ShiftKind::Ror && n == 32 {
-                return err(i, "shift out of range");
-            }
-            if kind != ShiftKind::Ror && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
-                let op = match kind {
-                    ShiftKind::Lsl => 0,
-                    ShiftKind::Lsr => 0x800,
-                    _ => 0x1000,
-                };
-                v.push(vec![(op | ((n & 31) << 6) | (rn << 3) | rd) as u16]);
-            }
-            v.push(dp_shifted(2, s, 15, rd, rn, (shift_bits(kind), n & 31)));
-        }
-        Opnd::Reg(rm) => {
-            let rm = rm as u32;
-            if rd == rn && lo(rd as u8) && lo(rm as u8) && c.narrow_flags() {
-                let op = match kind {
-                    ShiftKind::Lsl => 2,
-                    ShiftKind::Lsr => 3,
-                    ShiftKind::Asr => 4,
-                    ShiftKind::Ror => 7,
-                };
-                v.push(vec![(0x4000 | (op << 6) | (rm << 3) | rd) as u16]);
-            }
-            v.push(vec![
-                (0xfa00 | (shift_bits(kind) << 5) | ((s as u32) << 4) | rn) as u16,
-                (0xf000 | (rd << 8) | rm) as u16,
-            ]);
-        }
-        _ => return err(i, "bad operands"),
-    }
-    Ok(())
-}
 
-fn encode_dp(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
-    let i = c.i;
-    let ops = c.ops();
-    let s = i.s;
-    let m = i.mnem.as_str();
-    let code = dp_code(m).unwrap();
-    let rd = c.reg(0)?;
-    // Two-operand forms: op rdn, x [, shift]
-    let (rn, k) = match ops.get(1) {
-        Some(Opnd::Reg(r)) if ops.len() >= 3 && !matches!(ops.get(2), Some(Opnd::Shift(..) | Opnd::Rrx)) => {
-            (*r as u32, 2)
-        }
-        _ => (rd, 1),
-    };
-    let three = k == 2;
-    match ops.get(k) {
-        Some(Opnd::Imm(imm)) => {
-            let imm = *imm;
-            let u = imm as u32;
-            // 16-bit forms
-            if (m == "add" || m == "sub") && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
-                if (0..8).contains(&imm) && (three || imm < 8) && (rd != rn || three) {
-                    v.push(vec![
-                        (if m == "add" { 0x1c00 } else { 0x1e00 } | (u << 6) | (rn << 3) | rd) as u16,
-                    ]);
-                }
-                if rd == rn && (0..256).contains(&imm) {
-                    v.push(vec![(if m == "add" { 0x3000 } else { 0x3800 } | (rd << 8) | u) as u16]);
-                }
-                if rd == rn && (0..8).contains(&imm) && !three {
-                    v.push(vec![
-                        (if m == "add" { 0x1c00 } else { 0x1e00 } | (u << 6) | (rn << 3) | rd) as u16,
-                    ]);
-                }
-            }
-            if (m == "add" || m == "sub") && imm < 0 && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
-                // add rd, rn, #-k is sub rd, rn, #k (and the other way round)
-                let k = imm.unsigned_abs() as u32;
-                let (b3, b8) = if m == "add" { (0x1e00, 0x3800) } else { (0x1c00, 0x3000) };
-                if k < 8 && (three || rd != rn) {
-                    v.push(vec![(b3 | (k << 6) | (rn << 3) | rd) as u16]);
-                }
-                if rd == rn && k < 256 {
-                    v.push(vec![(b8 | (rd << 8) | k) as u16]);
-                }
-            }
-            if m == "rsb" && imm == 0 && lo(rd as u8) && lo(rn as u8) && c.narrow_flags() {
-                v.push(vec![(0x4240 | (rn << 3) | rd) as u16]);
-            }
-            if (m == "add" || m == "sub") && rn == 13 && !s {
-                if m == "add" && rd == 13 && (0..=508).contains(&imm) && imm % 4 == 0 {
-                    v.push(vec![(0xb000 | (u / 4)) as u16]);
-                }
-                if m == "sub" && rd == 13 && (0..=508).contains(&imm) && imm % 4 == 0 {
-                    v.push(vec![(0xb080 | (u / 4)) as u16]);
-                }
-                if m == "add" && lo(rd as u8) && (0..=1020).contains(&imm) && imm % 4 == 0 {
-                    v.push(vec![(0xa800 | (rd << 8) | (u / 4)) as u16]);
-                }
-            }
-            if let Some(f) = modimm(u) {
-                v.push(dp_imm(code, s, rn, rd, f));
-            }
-            // add rd, rn, #-k is sub rd, rn, #k
-            let alt = match m {
-                "add" => Some(13),
-                "sub" => Some(8),
-                "and" => Some(1),
-                "bic" => Some(0),
-                "orr" => Some(3),
-                "orn" => Some(2),
-                "adc" => Some(11),
-                "sbc" => Some(10),
+    /// The name a symbol reference stands for (numeric local labels resolved).
+    fn symbol(&self, s: &str) -> Option<String> {
+        let s = s.trim();
+        if s.len() >= 2 && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            let n = &s[..s.len() - 1];
+            let k = self.locals.get(n).copied().unwrap_or(0);
+            return match s.as_bytes()[s.len() - 1] {
+                b'b' if k > 0 => Some(format!("{n}\u{1}{k}")),
+                b'f' => Some(format!("{n}\u{1}{}", k + 1)),
                 _ => None,
             };
-            if let Some(alt) = alt {
-                let ak = match m {
-                    "add" | "sub" => u.wrapping_neg(),
-                    _ => !u,
-                };
-                if let Some(f) = modimm(ak) {
-                    v.push(dp_imm(alt, s, rn, rd, f));
-                }
-            }
-            if (m == "add" || m == "sub") && !s && (0..4096).contains(&imm) {
-                v.push(plain_imm(if m == "add" { 0xf200 } else { 0xf2a0 }, rn, rd, u));
-            }
-            if (m == "add" || m == "sub") && !s && (-4095..0).contains(&imm) {
-                v.push(plain_imm(
-                    if m == "add" { 0xf2a0 } else { 0xf200 },
-                    rn,
-                    rd,
-                    imm.unsigned_abs() as u32,
-                ));
-            }
-            if v.is_empty() {
-                return err(i, "immediate cannot be encoded");
-            }
         }
-        Some(Opnd::Reg(rm)) => {
-            let rm = *rm as u32;
-            let sh = ops.get(k + 1);
-            let shb = enc_shift(sh).ok_or_else(|| format!("`{}`: bad shift", i.text))?;
-            if sh.is_none() {
-                if (m == "add" || m == "sub") && lo(rd as u8) && lo(rn as u8) && lo(rm as u8) && c.narrow_flags() {
-                    v.push(vec![
-                        (if m == "add" { 0x1800 } else { 0x1a00 } | (rm << 6) | (rn << 3) | rd) as u16,
-                    ]);
-                }
-                if m == "add" && !s && (rd == rn || rd == rm) {
-                    let other = if rd == rn { rm } else { rn };
-                    if !(lo(rd as u8) && lo(other as u8)) || c.t.thumb2 || true {
-                        v.push(vec![(0x4400 | ((rd >> 3) << 7) | (other << 3) | (rd & 7)) as u16]);
-                    }
-                }
-                let narrow_op = match m {
-                    "and" => Some(0),
-                    "eor" => Some(1),
-                    "adc" => Some(5),
-                    "sbc" => Some(6),
-                    "orr" => Some(12),
-                    "bic" => Some(14),
-                    _ => None,
-                };
-                if let Some(op) = narrow_op
-                    && lo(rd as u8)
-                    && lo(rm as u8)
-                    && lo(rn as u8)
-                    && c.narrow_flags()
-                {
-                    if rd == rn {
-                        v.push(vec![(0x4000 | (op << 6) | (rm << 3) | rd) as u16]);
-                    } else if rd == rm && matches!(m, "and" | "eor" | "orr" | "adc") {
-                        v.push(vec![(0x4000 | (op << 6) | (rn << 3) | rd) as u16]);
-                    }
-                }
-            }
-            v.push(dp_shifted(code, s, rn, rd, rm, shb));
-            if m == "add" && !s && rd == rn && rd == 13 && sh.is_none() {
-                // add sp, rm
-                v.insert(0, vec![(0x4485 | (rm << 3)) as u16]);
-            }
-        }
-        _ => return err(i, "bad operands"),
+        let ok = !s.is_empty()
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+        ok.then(|| s.to_string())
     }
-    Ok(())
-}
 
-fn ldst_codes(m: &str) -> (Option<u32>, Option<u32>, Option<u32>, u32, u32, u32) {
-    // (16-bit imm base, imm scale shift, 16-bit reg base, 32-bit imm12 hw1, 32-bit imm8/reg hw1, size)
-    match m {
-        "str" => (Some(0x6000), Some(2), Some(0x5000), 0xf8c0, 0xf840, 4),
-        "strb" => (Some(0x7000), Some(0), Some(0x5400), 0xf880, 0xf800, 1),
-        "strh" => (Some(0x8000), Some(1), Some(0x5200), 0xf8a0, 0xf820, 2),
-        "ldr" => (Some(0x6800), Some(2), Some(0x5800), 0xf8d0, 0xf850, 4),
-        "ldrb" => (Some(0x7800), Some(0), Some(0x5c00), 0xf890, 0xf810, 1),
-        "ldrh" => (Some(0x8800), Some(1), Some(0x5a00), 0xf8b0, 0xf830, 2),
-        "ldrsb" => (None, None, Some(0x5600), 0xf990, 0xf910, 1),
-        _ => (None, None, Some(0x5e00), 0xf9b0, 0xf930, 2),
+    /// `number`, `symbol`, `symbol + number`, `symbol - number`, sums of numbers.
+    fn value(&self, s: &str) -> Result<Val, String> {
+        let s = s.trim();
+        let s = s.strip_prefix('#').unwrap_or(s).trim();
+        let s = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s);
+        let mut terms: Vec<(bool, &str)> = Vec::new();
+        let (mut start, mut neg) = (0, false);
+        for (i, c) in s.char_indices() {
+            if (c == '+' || c == '-') && i > start && !s[start..i].trim().is_empty() {
+                terms.push((neg, s[start..i].trim()));
+                neg = c == '-';
+                start = i + 1;
+            } else if (c == '+' || c == '-') && s[start..i].trim().is_empty() {
+                neg ^= c == '-';
+                start = i + 1;
+            }
+        }
+        terms.push((neg, s[start..].trim()));
+        let (mut sym, mut k) = (None, 0u32);
+        for (neg, t) in terms {
+            if let Some(v) = self.number(t) {
+                k = if neg { k.wrapping_sub(v) } else { k.wrapping_add(v) };
+            } else if let (Some(name), false, true) = (self.symbol(t), neg, sym.is_none()) {
+                sym = Some(name);
+            } else {
+                return Err(format!("expression `{s}`"));
+            }
+        }
+        Ok(match sym {
+            Some(name) => Val::Sym(name, k as i32),
+            None => Val::Imm(k),
+        })
+    }
+
+    fn imm(&self, s: &str) -> Result<u32, String> {
+        match self.value(s)? {
+            Val::Imm(v) => Ok(v),
+            Val::Sym(..) => Err(format!("`{s}` is not a constant")),
+        }
     }
 }
 
-fn encode_ldst(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
-    let i = c.i;
-    let ops = c.ops();
-    let m = i.mnem.as_str();
-    let rt = c.reg(0)?;
-    let load = m.starts_with("ldr");
-    let (n16, scale, r16, w12, w8, size) = ldst_codes(m);
-    match ops.get(1) {
-        Some(Opnd::Lit(val)) if m == "ldr" => {
-            // Prefer a move when the value fits one (as GNU as does on Thumb-2).
-            if val.sym.is_none() && c.t.thumb2 {
-                let k = val.add as u32;
-                if let Some(f) = modimm(k) {
-                    v.push(dp_imm(2, false, 15, rt, f));
-                } else if let Some(f) = modimm(!k) {
-                    v.push(dp_imm(3, false, 15, rt, f));
-                }
+/// Split at top-level commas (not inside brackets or braces).
+fn operands(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
             }
-            let Some(tgt) = c.lit else {
-                return err(i, "no literal pool");
-            };
-            lit_load(c, rt, tgt, v)?;
+            _ => {}
         }
-        Some(Opnd::Name(..)) if load => {
-            let tgt = c.target(1)?;
-            lit_load_any(c, m, rt, tgt, v)?;
-        }
-        Some(Opnd::Mem { rn, off, pre, wback }) => {
-            let rn = *rn as u32;
-            match off {
-                MemOff::Imm(k) => {
-                    let k = *k;
-                    if *pre && !*wback {
-                        if let (Some(n16), Some(sc)) = (n16, scale)
-                            && lo(rt as u8)
-                            && lo(rn as u8)
-                            && k >= 0
-                            && k % (1 << sc) == 0
-                            && k >> sc < 32
-                        {
-                            v.push(vec![(n16 | (((k >> sc) as u32) << 6) | (rn << 3) | rt) as u16]);
-                        }
-                        if rn == 13 && size == 4 && lo(rt as u8) && (0..=1020).contains(&k) && k % 4 == 0 {
-                            v.push(vec![
-                                (if load { 0x9800 } else { 0x9000 } | (rt << 8) | (k as u32 / 4)) as u16,
-                            ]);
-                        }
-                        if rn == 15 && load {
-                            let base = c.pc.wrapping_add(4) & !3;
-                            return lit_load_any(c, m, rt, base.wrapping_add(k as u32), v);
-                        }
-                        if (0..4096).contains(&k) {
-                            v.push(vec![(w12 | rn) as u16, ((rt << 12) | k as u32) as u16]);
-                        }
-                        if (-255..0).contains(&k) {
-                            v.push(vec![
-                                (w8 | rn) as u16,
-                                ((rt << 12) | 0xc00 | k.unsigned_abs() as u32) as u16,
-                            ]);
-                        }
-                    } else {
-                        if !(-255..=255).contains(&k) {
-                            return err(i, "offset out of range");
-                        }
-                        let p = *pre as u32;
-                        let u = (k >= 0) as u32;
-                        let wb = *wback as u32;
-                        if rn == 13 && k == -4 && p == 1 && wb == 1 && !load && size == 4 {
-                            // push {rt}: gas prefers it only for... keep both
-                        }
-                        v.push(vec![
-                            (w8 | rn) as u16,
-                            ((rt << 12) | 0x800 | (p << 10) | (u << 9) | (wb << 8) | k.unsigned_abs() as u32) as u16,
-                        ]);
-                    }
-                }
-                MemOff::Reg { rm, sub, lsl } => {
-                    if *sub || !*pre || *wback {
-                        return err(i, "register offset form not available in Thumb");
-                    }
-                    let rm = *rm as u32;
-                    if *lsl == 0
-                        && let Some(r16) = r16
-                        && lo(rt as u8)
-                        && lo(rn as u8)
-                        && lo(rm as u8)
-                    {
-                        v.push(vec![(r16 | (rm << 6) | (rn << 3) | rt) as u16]);
-                    }
-                    v.push(vec![(w8 | rn) as u16, ((rt << 12) | ((*lsl as u32) << 4) | rm) as u16]);
-                }
-            }
-        }
-        _ => return err(i, "bad address"),
     }
-    if v.is_empty() {
-        return err(i, "offset cannot be encoded");
+    if !s[start..].trim().is_empty() {
+        out.push(s[start..].trim());
     }
-    Ok(())
+    out
 }
 
-fn lit_load_any(c: &Ctx, m: &str, rt: u32, tgt: u32, v: &mut Vec<Enc>) -> Result<(), String> {
-    if m == "ldr" {
-        return lit_load(c, rt, tgt, v);
-    }
-    let (_, _, _, w12, _, _) = ldst_codes(m);
-    let base = c.pc.wrapping_add(4) & !3;
-    let off = tgt.wrapping_sub(base) as i32;
-    if !(-4095..=4095).contains(&off) {
-        return err(c.i, "literal out of range");
-    }
-    let hw1 = (w12 & !0x80) | 15 | if off >= 0 { 0x80 } else { 0 };
-    v.push(vec![hw1 as u16, ((rt << 12) | off.unsigned_abs()) as u16]);
-    Ok(())
-}
-
-fn lit_load(c: &Ctx, rt: u32, tgt: u32, v: &mut Vec<Enc>) -> Result<(), String> {
-    let base = c.pc.wrapping_add(4) & !3;
-    let off = tgt.wrapping_sub(base) as i32;
-    if lo(rt as u8) && (0..=1020).contains(&off) && off % 4 == 0 {
-        v.push(vec![(0x4800 | (rt << 8) | (off as u32 / 4)) as u16]);
-    }
-    if (-4095..=4095).contains(&off) {
-        v.push(vec![
-            (0xf85f | if off >= 0 { 0x80 } else { 0 }) as u16,
-            ((rt << 12) | off.unsigned_abs()) as u16,
-        ]);
-    }
-    if v.is_empty() {
-        return err(c.i, "literal out of range");
-    }
-    Ok(())
-}
-
-fn encode_multi(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
-    let i = c.i;
-    let ops = c.ops();
-    let m = i.mnem.as_str();
-    let (rn, wback, list) = match m {
-        "push" | "pop" => match ops.first() {
-            Some(Opnd::List(l)) => (13u32, true, *l as u32),
-            _ => return err(i, "register list expected"),
-        },
-        _ => {
-            let (rn, wb) = match ops.first() {
-                Some(Opnd::Reg(r)) => (*r as u32, false),
-                Some(Opnd::RegWb(r)) => (*r as u32, true),
-                _ => return err(i, "base register expected"),
-            };
-            match ops.get(1) {
-                Some(Opnd::List(l)) => (rn, wb, *l as u32),
-                _ => return err(i, "register list expected"),
-            }
-        }
-    };
-    let load = matches!(m, "ldm" | "ldmdb" | "pop");
-    let before = matches!(m, "ldmdb" | "stmdb" | "push");
-    if list == 0 {
-        return err(i, "empty register list");
-    }
-    let push = m == "push" || (m == "stmdb" && rn == 13 && wback);
-    let pop = m == "pop" || (m == "ldm" && rn == 13 && wback);
-    if list.count_ones() == 1 && rn == 13 && wback && (push || pop) && list & !0xff != 0 && c.t.thumb2 {
-        let rt = list.trailing_zeros();
-        if load {
-            v.push(vec![0xf85d, ((rt << 12) | 0x0b04) as u16]);
-        } else {
-            v.push(vec![0xf84d, ((rt << 12) | 0x0d04) as u16]);
-        }
-    }
-    match m {
-        _ if push => {
-            if list & !0x40ff == 0 {
-                v.push(vec![(0xb400 | ((list >> 14 & 1) << 8) | (list & 0xff)) as u16]);
-            }
-        }
-        _ if pop => {
-            if list & !0x80ff == 0 {
-                v.push(vec![(0xbc00 | ((list >> 15 & 1) << 8) | (list & 0xff)) as u16]);
-            }
-        }
-        "stm" if wback && rn < 8 && list & !0xff == 0 => {
-            v.push(vec![(0xc000 | (rn << 8) | list) as u16]);
-        }
-        "ldm" if rn < 8 && list & !0xff == 0 && (wback != (list >> rn & 1 != 0)) => {
-            v.push(vec![(0xc800 | (rn << 8) | list) as u16]);
-        }
-        _ => {}
-    }
-    if list.count_ones() == 1 && rn == 13 && wback && (push || pop) && list & !0xff == 0 {
-        let rt = list.trailing_zeros();
-        if load {
-            v.push(vec![0xf85d, ((rt << 12) | 0x0b04) as u16]);
-        } else {
-            v.push(vec![0xf84d, ((rt << 12) | 0x0d04) as u16]);
-        }
-    }
-    let base = match (load, before) {
-        (false, false) => 0xe880,
-        (true, false) => 0xe890,
-        (false, true) => 0xe900,
-        (true, true) => 0xe910,
-    };
-    v.push(vec![(base | ((wback as u32) << 5) | rn) as u16, list as u16]);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------
-// Assembly
-
-/// The result of assembling a text.
-#[derive(Clone, Debug, Default)]
-pub struct Assembled {
-    pub base: u32,
-    pub bytes: Vec<u8>,
-    /// Instructions: (address, length, index of the statement).
-    pub insns: Vec<(u32, u8, usize)>,
-    pub labels: HashMap<String, u32>,
-    /// Address just past the last instruction or data item of the text (the literal pool
-    /// follows).
-    pub end: u32,
-}
-
-/// IT-block state while walking statements: number of instructions left in the block.
-fn it_len(i: &Insn) -> u32 {
-    if i.mnem == "it" { i.it.len() as u32 + 1 } else { 0 }
-}
-
-/// Assemble `stmts` at `base`.  `sym` resolves names that are not labels of the text.
-pub fn assemble(stmts: &[Stmt], base: u32, t: Target, sym: &dyn Fn(&str) -> Option<u32>) -> Result<Assembled, String> {
-    // Iterate the layout until the sizes are stable.
-    let mut sizes: Vec<u32> = stmts.iter().map(|_| 2).collect();
-    for round in 0..12 {
-        // Lay out with the sizes of the previous round.
-        let mut pc = base;
-        let mut new_labels = HashMap::new();
-        let mut positions = Vec::with_capacity(stmts.len());
-        for (k, st) in stmts.iter().enumerate() {
-            positions.push(pc);
-            match st {
-                Stmt::Label(l) => {
-                    if new_labels.insert(l.clone(), pc).is_some() {
-                        return Err(format!("label `{l}` defined twice"));
-                    }
-                }
-                Stmt::Align(a) => pc = pc.next_multiple_of(*a),
-                Stmt::Data(sz, vals) => pc += *sz as u32 * vals.len() as u32,
-                Stmt::Ltorg | Stmt::Syntax(_) => {}
-                Stmt::Insn(_) => pc += sizes[k],
-            }
-        }
-        let code_end = pc;
-        let pool = code_end.next_multiple_of(4);
-        let resolve = |n: &str| -> Option<u32> {
-            if let Some(&a) = new_labels.get(n) {
-                return Some(a);
-            }
-            if round == 0 && n.starts_with(".L") {
-                return Some(base);
-            }
-            sym(n)
-        };
-        let mut new_sizes = sizes.clone();
-        let mut bytes = Vec::new();
-        let mut insns = Vec::new();
-        let mut pool_words: Vec<Option<u32>> = Vec::new();
-        let mut it_left = 0u32;
-        let mut lit_k = 0usize;
-        let mut t = t;
-        for (k, st) in stmts.iter().enumerate() {
-            let pc = positions[k];
-            if let Stmt::Syntax(sy) = st {
-                t.syntax = *sy;
-            }
-            while base + (bytes.len() as u32) < pc {
-                // alignment padding: nop
-                if (pc - base - bytes.len() as u32) >= 2 && (base + bytes.len() as u32).is_multiple_of(2) {
-                    if t.thumb2 && pc - base - bytes.len() as u32 >= 4 {
-                        bytes.extend_from_slice(&[0xaf, 0xf3, 0x00, 0x80]);
-                    } else {
-                        bytes.extend_from_slice(&nop_bytes(t));
-                    }
-                } else {
-                    bytes.push(0);
-                }
-            }
-            match st {
-                Stmt::Insn(i) => {
-                    let in_it = it_left > 0;
-                    let lit = if i.ops.iter().any(|o| matches!(o, Opnd::Lit(_))) {
-                        lit_k += 1;
-                        Some(pool + 4 * (lit_k as u32 - 1))
-                    } else {
-                        None
-                    };
-                    let c = encode(i, pc, in_it, t, &resolve, lit)?;
-                    let e = &c[0];
-                    new_sizes[k] = 2 * e.len() as u32;
-                    insns.push((pc, 2 * e.len() as u8, k));
-                    for h in e {
-                        bytes.extend_from_slice(&h.to_le_bytes());
-                    }
-                    let uses_pool = matches!(
-                        decode(&enc_bytes(e), pc, in_it).map(|d| d.op),
-                        Some(Op::Load {
-                            addr: super::decode::Addr::Lit(_),
-                            ..
-                        })
-                    );
-                    if let Some(Opnd::Lit(v)) = i.ops.iter().find(|o| matches!(o, Opnd::Lit(_))) {
-                        if uses_pool {
-                            let val = match &v.sym {
-                                None => v.add as u32,
-                                Some(s) => resolve(s)
-                                    .ok_or_else(|| format!("`{}`: unknown symbol `{s}`", i.text))?
-                                    .wrapping_add(v.add as u32),
-                            };
-                            pool_words.push(Some(val));
-                        } else {
-                            pool_words.push(None);
-                        }
-                    }
-                    if in_it {
-                        it_left -= 1;
-                    }
-                    if i.mnem == "it" {
-                        it_left = it_len(i);
-                    }
-                }
-                Stmt::Data(sz, vals) => {
-                    for v in vals {
-                        let val = match &v.sym {
-                            None => v.add as u32,
-                            Some(s) => resolve(s)
-                                .ok_or_else(|| format!("unknown symbol `{s}`"))?
-                                .wrapping_add(v.add as u32),
-                        };
-                        bytes.extend_from_slice(&val.to_le_bytes()[..*sz as usize]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if new_sizes == sizes && round > 0 {
-            let end = base + bytes.len() as u32;
-            if pool_words.iter().any(Option::is_some) {
-                while (base + bytes.len() as u32) < pool {
-                    bytes.push(0);
-                }
-                for wd in pool_words {
-                    bytes.extend_from_slice(&wd.unwrap_or(0).to_le_bytes());
-                }
-            }
-            return Ok(Assembled {
-                base,
-                bytes,
-                insns,
-                labels: new_labels,
-                end,
-            });
-        }
-        sizes = new_sizes;
-    }
-    Err("assembly does not converge".into())
-}
-
-fn nop_bytes(t: Target) -> [u8; 2] {
-    if t.thumb2 && t.syntax == Syntax::Unified {
-        0xbf00u16.to_le_bytes()
-    } else {
-        0x46c0u16.to_le_bytes()
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// Identity with a binary
-
-/// How a reference to a symbol was found in the binary.
-pub struct Identity {
-    /// Byte ranges of the binary accounted for: (address, length).
-    pub covered: Vec<(u32, u32)>,
-}
-
-/// Is the binary at `start..end` the assembled text?  `read` gives bytes of the image;
-/// `sym_is(name, addend, value)` says whether `value` is the address of a symbol (a
-/// branch target, a word of data).
-pub fn match_identity(
-    stmts: &[Stmt],
-    t: Target,
-    start: u32,
-    end: u32,
-    read: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
-    sym_is: &dyn Fn(&str, i64, u32) -> bool,
-) -> Result<Identity, String> {
-    let mut pc = start;
-    let mut hyp: HashMap<String, u32> = HashMap::new();
-    let mut actual: HashMap<String, u32> = HashMap::new();
-    let mut covered = Vec::new();
-    let mut it_left = 0u32;
-    let mut t = t;
-    // Literal addresses read since the last pool.
-    let mut pending: Vec<u32> = Vec::new();
-    // The last instruction of the text continues with what follows it.
-    let mut falls_through = true;
-    for st in stmts {
-        match st {
-            Stmt::Label(l) => {
-                actual.insert(l.clone(), pc);
-            }
-            Stmt::Syntax(sy) => t.syntax = *sy,
-            Stmt::Ltorg => {
-                // The literal pool: the words the literal loads since the last pool read.
-                if !pending.is_empty() {
-                    let start = pc.next_multiple_of(4);
-                    let last = *pending.iter().max().unwrap();
-                    if pending
-                        .iter()
-                        .any(|&a| a < start || a > start + 4 * pending.len() as u32)
-                    {
-                        return Err(format!("{pc:#x}: literal pool is not where the asm text puts it"));
-                    }
-                    pc = last + 4;
-                    pending.clear();
-                }
-            }
-            Stmt::Align(a) => pc = skip_padding(pc, pc.next_multiple_of(*a), read, "alignment padding expected")?,
-            Stmt::Data(sz, vals) => {
-                for v in vals {
-                    let b = read(pc, *sz as u32).ok_or("text runs past the image")?;
-                    let mut x = 0u32;
-                    for (k, byte) in b.iter().enumerate() {
-                        x |= (*byte as u32) << (8 * k);
-                    }
-                    let ok = match &v.sym {
-                        None => x == (v.add as u32) & mask(*sz),
-                        Some(s) if s.starts_with(".L") || actual.contains_key(s) || label_in(stmts, s) => {
-                            *sz == 4 && {
-                                let prev = hyp.insert(s.clone(), x.wrapping_sub(v.add as u32));
-                                prev.is_none_or(|p| p == x.wrapping_sub(v.add as u32))
-                            }
-                        }
-                        Some(s) => *sz == 4 && sym_is(s, v.add, x),
-                    };
-                    if !ok {
-                        return Err(format!("{pc:#x}: data word differs from the asm text"));
-                    }
-                    covered.push((pc, *sz as u32));
-                    pc += *sz as u32;
-                }
-            }
-            Stmt::Insn(i) => {
-                let in_it = it_left > 0;
-                let b = read(pc, 4).or_else(|| read(pc, 2)).ok_or("text runs past the image")?;
-                let insn = decode(&b, pc, in_it).ok_or("truncated instruction")?;
-                let bin = &b[..insn.len as usize];
-                // The target the binary's instruction designates (for labels and symbols).
-                let tgt = match insn.op {
-                    Op::B { target, .. } | Op::Bl { target } | Op::Cbz { target, .. } => Some(target),
-                    Op::Adr { target, .. } => Some(target),
-                    Op::Load {
-                        addr: super::decode::Addr::Lit(a),
-                        ..
-                    } => Some(a),
-                    Op::LoadDual {
-                        addr: super::decode::Addr::Lit(a),
-                        ..
-                    } => Some(a),
-                    _ => None,
-                };
-                let names: Vec<(String, i64)> = i
-                    .ops
-                    .iter()
-                    .filter_map(|o| match o {
-                        Opnd::Name(n, a) if is_label_ref(i) => Some((n.clone(), *a)),
-                        _ => None,
-                    })
-                    .collect();
-                let mut ok = false;
-                if let Some(Opnd::Lit(val)) = i.ops.iter().find(|o| matches!(o, Opnd::Lit(_))) {
-                    // A literal load: the binary may load the value from anywhere read-only, or
-                    // move it.
-                    let try_mov = encode(i, pc, in_it, t, &|_| None, Some(pc)).unwrap_or_default();
-                    if try_mov.iter().any(|e| enc_bytes(e) == bin) && !matches!(insn.op, Op::Load { .. }) {
-                        ok = true;
-                    } else if let (
-                        Op::Load {
-                            size: 4,
-                            addr: super::decode::Addr::Lit(a),
-                            ..
-                        },
-                        Some(_),
-                    ) = (insn.op, tgt)
-                    {
-                        let c = encode(i, pc, in_it, t, &|_| None, Some(a))?;
-                        if c.iter().any(|e| enc_bytes(e) == bin)
-                            && let Some(w) = read(a, 4)
-                        {
-                            let x = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                            ok = match &val.sym {
-                                None => x == val.add as u32,
-                                Some(s) => sym_is(s, val.add, x),
-                            };
-                            if ok {
-                                covered.push((a, 4));
-                                pending.push(a);
-                            }
-                        }
-                    }
-                } else if let (Some((n, add)), Some(tg)) = (names.first(), tgt) {
-                    let local = label_in(stmts, n);
-                    let guess = tg.wrapping_sub(*add as u32);
-                    if local || sym_is(n, *add, tg) || sym_is(n, *add, tg | 1) {
-                        let name = n.clone();
-                        let c = encode(i, pc, in_it, t, &|x| if x == name { Some(guess) } else { None }, None)?;
-                        if c.iter().any(|e| enc_bytes(e) == bin) {
-                            ok = true;
-                            if local {
-                                let prev = hyp.insert(n.clone(), guess);
-                                if prev.is_some_and(|p| p != guess) {
-                                    ok = false;
-                                }
-                            }
-                            if matches!(insn.op, Op::Load { .. } | Op::LoadDual { .. }) && !local {
-                                covered.push((tg, if matches!(insn.op, Op::LoadDual { .. }) { 8 } else { 4 }));
-                            }
-                        }
-                    }
-                } else if names.is_empty() {
-                    let c = encode(i, pc, in_it, t, &|_| None, None)?;
-                    ok = c.iter().any(|e| enc_bytes(e) == bin);
-                }
-                if !ok {
-                    return Err(format!(
-                        "{pc:#x}: the binary's instruction is not `{}`",
-                        i.text.split_whitespace().collect::<Vec<_>>().join(" ")
-                    ));
-                }
-                covered.push((pc, insn.len as u32));
-                pc += insn.len as u32;
-                falls_through = in_it
-                    || !matches!(
-                        insn.op,
-                        Op::Bx { .. } | Op::B { cond: Cond::Al, .. } | Op::Load { rt: 15, .. } | Op::Udf
-                    ) && !matches!(insn.op, Op::LoadMulti { regs, .. } if regs & 0x8000 != 0);
-                if in_it {
-                    it_left -= 1;
-                }
-                if i.mnem == "it" {
-                    it_left = it_len(i);
-                }
-            }
-        }
-    }
-    for (l, a) in &hyp {
-        if actual.get(l) != Some(a) {
-            return Err(format!("label `{l}` is not where the binary's references put it"));
-        }
-    }
-    // What follows the text up to the end of the function must be padding, unless the text
-    // ends in an unconditional jump: what a compiler puts after that (GCC at -O0 returns the
-    // value of a non-void naked function there) is never executed, and stays unverified.
-    if pc < end && falls_through {
-        skip_padding(pc, end, read, "the binary has code the asm text does not have")?;
-    }
-    Ok(Identity { covered })
-}
-
-/// Padding from `pc` to `to`: zeros or `nop` encodings.
-fn skip_padding(mut pc: u32, to: u32, read: &dyn Fn(u32, u32) -> Option<Vec<u8>>, what: &str) -> Result<u32, String> {
-    while pc < to {
-        if pc.is_multiple_of(2) && to - pc >= 4 && read(pc, 4).as_deref() == Some(&[0xaf, 0xf3, 0x00, 0x80][..]) {
-            pc += 4;
-            continue;
-        }
-        let n = if pc.is_multiple_of(2) && to - pc >= 2 { 2 } else { 1 };
-        let b = read(pc, n).ok_or("function runs past the image")?;
-        let ok = if n == 1 {
-            b[0] == 0
-        } else {
-            matches!(u16::from_le_bytes([b[0], b[1]]), 0 | 0xbf00 | 0x46c0)
-        };
-        if !ok {
-            return Err(format!("{pc:#x}: {what}"));
-        }
-        pc += n;
-    }
-    Ok(pc)
-}
-
-fn mask(sz: u8) -> u32 {
-    if sz >= 4 { u32::MAX } else { (1u32 << (8 * sz)) - 1 }
-}
-
-fn label_in(stmts: &[Stmt], n: &str) -> bool {
-    stmts.iter().any(|s| matches!(s, Stmt::Label(l) if l == n))
-}
-
-/// Does the instruction take a label/symbol operand (as opposed to a named option)?
-fn is_label_ref(i: &Insn) -> bool {
-    matches!(
-        i.mnem.as_str(),
-        "b" | "bl" | "cbz" | "cbnz" | "adr" | "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrd"
-    )
-}
-
-fn enc_bytes(e: &Enc) -> Vec<u8> {
-    e.iter().flat_map(|h| h.to_le_bytes()).collect()
-}
-
-// ---------------------------------------------------------------------------------------
-// Classification
-
-/// What an instruction of an asm template is, for the lint and for deciding what can be
-/// executed on the source side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Data processing, loads and stores, branches within the text.
-    Ordinary,
-    /// A system instruction: an event (barrier, interrupt masking, special register, hint, svc).
-    System,
-    /// Something without a meaning on the source side: writes to sp, pc or lr, reads of them,
-    /// branches out of the text, exception return.
-    Control,
-}
-
-/// Registers an instruction reads and writes (bit masks), from its decoded form.  None for
-/// instructions this does not know.
-pub fn regs_of(op: &Op) -> Option<(u16, u16)> {
-    use super::decode::{Addr, Offset, Operand};
-    let b = |r: Reg| 1u16 << r;
-    let addr = |a: &Addr| -> (u16, u16) {
-        match a {
-            Addr::Lit(_) => (b(15), 0),
-            Addr::Base { rn, offset, wback, .. } => {
-                let mut r = b(*rn);
-                if let Offset::Reg { rm, .. } = offset {
-                    r |= b(*rm);
-                }
-                (r, if *wback { b(*rn) } else { 0 })
-            }
-        }
-    };
-    let opnd = |o: &Operand| match o {
-        Operand::Imm { .. } => 0,
-        Operand::Reg { rm, .. } => b(*rm),
-    };
-    Some(match *op {
-        Op::Dp { rd, rn, src, .. } => (rn.map_or(0, b) | opnd(&src), rd.map_or(0, b)),
-        Op::ShiftReg { rd, rn, rm, .. } => (b(rn) | b(rm), b(rd)),
-        Op::Movt { rd, .. } => (b(rd), b(rd)),
-        Op::Adr { rd, .. } => (b(15), b(rd)),
-        Op::Mul { rd, rn, rm, .. } => (b(rn) | b(rm), b(rd)),
-        Op::Mla { rd, rn, rm, ra } | Op::Mls { rd, rn, rm, ra } => (b(rn) | b(rm) | b(ra), b(rd)),
-        Op::MulHalves { rd, rn, rm, ra, .. } => (b(rn) | b(rm) | ra.map_or(0, b), b(rd)),
-        Op::MulLong {
-            accumulate,
-            rdlo,
-            rdhi,
-            rn,
-            rm,
-            ..
-        } => (
-            b(rn) | b(rm) | if accumulate { b(rdlo) | b(rdhi) } else { 0 },
-            b(rdlo) | b(rdhi),
-        ),
-        Op::Div { rd, rn, rm, .. } => (b(rn) | b(rm), b(rd)),
-        Op::Load { rt, addr: a, .. } => {
-            let (r, w) = addr(&a);
-            (r, w | b(rt))
-        }
-        Op::Store { rt, addr: a, .. } => {
-            let (r, w) = addr(&a);
-            (r | b(rt), w)
-        }
-        Op::LoadDual { rt, rt2, addr: a } => {
-            let (r, w) = addr(&a);
-            (r, w | b(rt) | b(rt2))
-        }
-        Op::StoreDual { rt, rt2, addr: a } => {
-            let (r, w) = addr(&a);
-            (r | b(rt) | b(rt2), w)
-        }
-        Op::LoadMulti { rn, regs, wback, .. } => (b(rn), regs | if wback { b(rn) } else { 0 }),
-        Op::StoreMulti { rn, regs, wback, .. } => (b(rn) | regs, if wback { b(rn) } else { 0 }),
-        Op::B { .. } => (0, b(15)),
-        Op::Bl { .. } => (0, b(15) | b(14)),
-        Op::Bx { rm } => (b(rm), b(15)),
-        Op::Blx { rm } => (b(rm), b(15) | b(14)),
-        Op::Cbz { rn, .. } => (b(rn), b(15)),
-        Op::TableBranch { rn, rm, .. } => (b(rn) | b(rm), b(15)),
-        Op::It { .. } | Op::Nop | Op::Bkpt(_) | Op::Svc(_) | Op::Udf => (0, 0),
-        Op::Bfi { rd, rn, .. } => (b(rd) | b(rn), b(rd)),
-        Op::Bfc { rd, .. } => (b(rd), b(rd)),
-        Op::Bfx { rd, rn, .. } => (b(rn), b(rd)),
-        Op::Extend { rd, rn, rm, .. } => (b(rm) | rn.map_or(0, b), b(rd)),
-        Op::Clz { rd, rm } | Op::Rbit { rd, rm } | Op::Rev { rd, rm } | Op::Rev16 { rd, rm } | Op::Revsh { rd, rm } => {
-            (b(rm), b(rd))
-        }
-        Op::Sat { rd, rn, .. } => (b(rn), b(rd)),
+fn shift_kind(s: &str) -> Option<Shift> {
+    Some(match s {
+        "lsl" | "asl" => Shift::Lsl,
+        "lsr" => Shift::Lsr,
+        "asr" => Shift::Asr,
+        "ror" => Shift::Ror,
         _ => return None,
     })
+}
+
+fn bad<T>(what: &str) -> Result<T, String> {
+    Err(what.to_string())
+}
+
+impl Parser {
+    /// `#imm` | `rm` | `rm, <shift> #n` | `rm, rrx`
+    fn operand2(&self, a: &[&str]) -> Result<Operand, String> {
+        match a {
+            [x] => match reg(x) {
+                Some(rm) => Ok(Operand::Reg {
+                    rm,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                }),
+                None => Ok(Operand::Imm {
+                    value: self.imm(x)?,
+                    carry: None,
+                }),
+            },
+            [x, sh] => {
+                let rm = reg(x).ok_or("register expected")?;
+                if *sh == "rrx" {
+                    return Ok(Operand::Reg {
+                        rm,
+                        shift: Shift::Rrx,
+                        amount: 1,
+                    });
+                }
+                let (kind, n) = sh.split_once(char::is_whitespace).ok_or("shift expected")?;
+                let shift = shift_kind(kind).ok_or("shift expected")?;
+                let amount = self.imm(n)?;
+                if amount > 32 || reg(n).is_some() {
+                    return bad("shift amount");
+                }
+                Ok(Operand::Reg {
+                    rm,
+                    shift,
+                    amount: amount as u8,
+                })
+            }
+            _ => bad("operand"),
+        }
+    }
+
+    fn reglist(&self, s: &str) -> Result<u16, String> {
+        let inner = s
+            .trim()
+            .strip_prefix('{')
+            .and_then(|x| x.strip_suffix('}'))
+            .ok_or("register list expected")?;
+        let mut regs = 0u16;
+        for part in inner.split(',') {
+            let part = part.trim();
+            let (a, b) = match part.split_once('-') {
+                Some((a, b)) => (reg(a), reg(b)),
+                None => (reg(part), reg(part)),
+            };
+            let (Some(a), Some(b)) = (a, b) else {
+                return bad("register list");
+            };
+            if a > b {
+                return bad("register list");
+            }
+            for r in a..=b {
+                regs |= 1 << r;
+            }
+        }
+        Ok(regs)
+    }
+
+    /// The addressing mode of a load or store: the operands after the register.
+    fn address(&self, a: &[&str]) -> Result<(Addr, Option<Val>), String> {
+        let first = a.first().ok_or("address expected")?;
+        if !first.starts_with('[') {
+            if a.len() != 1 {
+                return bad("address");
+            }
+            return Ok((Addr::Lit(0), Some(self.value(first)?)));
+        }
+        let close = first.find(']').ok_or("`]` expected")?;
+        let inner = operands(&first[1..close]);
+        let after = first[close + 1..].trim();
+        let rn = reg(inner.first().ok_or("base register expected")?).ok_or("base register expected")?;
+        let pre = match after {
+            "" => false,
+            "!" => true,
+            _ => return bad("address"),
+        };
+        let offset = match &inner[1..] {
+            [] => Offset::Imm(0),
+            [x] => match reg(x) {
+                Some(rm) => Offset::Reg { rm, shift: 0 },
+                None => Offset::Imm(self.imm(x)? as i32),
+            },
+            [x, sh] => {
+                let rm = reg(x).ok_or("index register expected")?;
+                let n = sh.strip_prefix("lsl").ok_or("lsl expected")?;
+                let n = self.imm(n)?;
+                if n > 3 {
+                    return bad("index shift");
+                }
+                Offset::Reg { rm, shift: n as u8 }
+            }
+            _ => return bad("address"),
+        };
+        match &a[1..] {
+            [] => Ok((
+                Addr::Base {
+                    rn,
+                    offset,
+                    index: true,
+                    wback: pre,
+                },
+                None,
+            )),
+            [post] if inner.len() == 1 && !pre => Ok((
+                Addr::Base {
+                    rn,
+                    offset: Offset::Imm(self.imm(post)? as i32),
+                    index: false,
+                    wback: true,
+                },
+                None,
+            )),
+            _ => bad("address"),
+        }
+    }
+
+    fn insn(&self, m: &str, rest: &str) -> Result<Item, String> {
+        // IT blocks: `it`, `ite`, `itt`, `itete`, ...
+        if m.starts_with("it") && m.len() <= 5 && m[2..].chars().all(|c| c == 't' || c == 'e') {
+            let c = cond(rest.trim()).ok_or("condition expected")?;
+            let c0 = c as u8 & 1;
+            let mut mask = 0u8;
+            let n = m.len() - 2;
+            for (i, x) in m[2..].chars().enumerate() {
+                let bit = if x == 't' { c0 } else { c0 ^ 1 };
+                mask |= bit << (3 - i);
+            }
+            mask |= 1 << (3 - n);
+            return Ok(Item::Insn(Op::It { cond: c, mask }, None));
+        }
+        let (base, s, c) = mnemonic(m).ok_or("unknown instruction")?;
+        let a = operands(rest);
+        let r = |i: usize| -> Result<Reg, String> {
+            a.get(i)
+                .and_then(|x| reg(x))
+                .ok_or_else(|| "register expected".to_string())
+        };
+        let plain = |op: Op| Ok(Item::Insn(op, None));
+        let dp = |op: DpOp| -> Result<Item, String> {
+            // three operands, or two with the destination as first source
+            let three = a.len() >= 3
+                && reg(a[1]).is_some()
+                && shift_kind(a[2].split_whitespace().next().unwrap_or("")).is_none()
+                && a[2] != "rrx";
+            let (rd, rn, src) = if three {
+                (r(0)?, r(1)?, self.operand2(&a[2..])?)
+            } else {
+                (r(0)?, r(0)?, self.operand2(&a[1..])?)
+            };
+            if rn == 15 || matches!(src, Operand::Reg { rm: 15, .. }) && rd != 15 && op != DpOp::Add {
+                return bad("pc as an operand");
+            }
+            Ok(Item::Insn(
+                Op::Dp {
+                    op,
+                    s,
+                    rd: Some(rd),
+                    rn: Some(rn),
+                    src,
+                },
+                None,
+            ))
+        };
+        let shift = |shift: Shift| -> Result<Item, String> {
+            let (rd, rm, amt) = match a.len() {
+                3 => (r(0)?, r(1)?, a[2]),
+                2 => (r(0)?, r(0)?, a[1]),
+                _ => return bad("operands"),
+            };
+            if let Some(rs) = reg(amt) {
+                return plain(Op::ShiftReg {
+                    shift,
+                    s,
+                    rd,
+                    rn: rm,
+                    rm: rs,
+                });
+            }
+            let amount = self.imm(amt)?;
+            if amount > 32 {
+                return bad("shift amount");
+            }
+            plain(Op::Dp {
+                op: DpOp::Mov,
+                s,
+                rd: Some(rd),
+                rn: None,
+                src: Operand::Reg {
+                    rm,
+                    shift,
+                    amount: amount as u8,
+                },
+            })
+        };
+        let test = |op: DpOp| -> Result<Item, String> {
+            plain(Op::Dp {
+                op,
+                s: true,
+                rd: None,
+                rn: Some(r(0)?),
+                src: self.operand2(&a[1.min(a.len())..])?,
+            })
+        };
+        let mem = |size: u8, signed: bool, load: bool| -> Result<Item, String> {
+            let rt = r(0)?;
+            if load && size == 4 && a.len() == 2 && a[1].starts_with('=') {
+                return Ok(Item::LoadLit(rt, self.value(&a[1][1..])?));
+            }
+            let (addr, sym) = self.address(&a[1.min(a.len())..])?;
+            if !load && sym.is_some() {
+                return bad("store to a label");
+            }
+            Ok(Item::Insn(
+                if load {
+                    Op::Load { rt, size, signed, addr }
+                } else {
+                    Op::Store { rt, size, addr }
+                },
+                sym,
+            ))
+        };
+        let multi = |load: bool, before: bool| -> Result<Item, String> {
+            let (base, wback) = match a.first().and_then(|x| x.strip_suffix('!')) {
+                Some(b) => (b, true),
+                None => (*a.first().ok_or("operands")?, false),
+            };
+            let rn = reg(base).ok_or("register expected")?;
+            let regs = self.reglist(a.get(1).ok_or("register list expected")?)?;
+            plain(if load {
+                Op::LoadMulti {
+                    rn,
+                    regs,
+                    wback,
+                    before,
+                }
+            } else {
+                Op::StoreMulti {
+                    rn,
+                    regs,
+                    wback,
+                    before,
+                }
+            })
+        };
+        let extend = |signed: bool, size: u8| -> Result<Item, String> {
+            let (rd, rm) = if a.len() == 1 { (r(0)?, r(0)?) } else { (r(0)?, r(1)?) };
+            plain(Op::Extend {
+                signed,
+                size,
+                rd,
+                rn: None,
+                rm,
+                rotation: 0,
+            })
+        };
+        let two = |f: fn(Reg, Reg) -> Op| -> Result<Item, String> { plain(f(r(0)?, r(1)?)) };
+        let small = |max: u32| -> Result<u8, String> {
+            let v = self.imm(a.first().ok_or("operand expected")?)?;
+            if v > max {
+                bad("operand out of range")
+            } else {
+                Ok(v as u8)
+            }
+        };
+        let none = |op: Op| -> Result<Item, String> { if a.is_empty() { plain(op) } else { bad("operands") } };
+        let barrier = |mk: fn(u8) -> SysOp| -> Result<Item, String> {
+            let option = match a[..] {
+                [] => 15,
+                [x] => match crate::thumb::assembler::barrier_option(x) {
+                    Some(o) => o,
+                    None => self.imm(x).map_err(|_| "barrier option".to_string())?,
+                },
+                _ => return bad("barrier option"),
+            };
+            match u8::try_from(option) {
+                Ok(o) if o < 16 => plain(Op::Sys(mk(o))),
+                _ => bad("barrier option"),
+            }
+        };
+        match base {
+            "mov" | "mvn" => {
+                if a.len() < 2 {
+                    return bad("operands");
+                }
+                plain(Op::Dp {
+                    op: if base == "mov" { DpOp::Mov } else { DpOp::Mvn },
+                    s,
+                    rd: Some(r(0)?),
+                    rn: None,
+                    src: self.operand2(&a[1..])?,
+                })
+            }
+            "movw" => plain(Op::Dp {
+                op: DpOp::Mov,
+                s: false,
+                rd: Some(r(0)?),
+                rn: None,
+                src: Operand::Imm {
+                    value: self.imm(a.get(1).ok_or("operands")?)?,
+                    carry: None,
+                },
+            }),
+            "movt" => {
+                let v = self.imm(a.get(1).ok_or("operands")?)?;
+                if v > 0xffff {
+                    return bad("operand out of range");
+                }
+                plain(Op::Movt {
+                    rd: r(0)?,
+                    imm: v as u16,
+                })
+            }
+            "add" => dp(DpOp::Add),
+            "adc" => dp(DpOp::Adc),
+            "sub" => dp(DpOp::Sub),
+            "sbc" => dp(DpOp::Sbc),
+            "rsb" => dp(DpOp::Rsb),
+            "and" => dp(DpOp::And),
+            "orr" => dp(DpOp::Orr),
+            "orn" => dp(DpOp::Orn),
+            "eor" => dp(DpOp::Eor),
+            "bic" => dp(DpOp::Bic),
+            "neg" => plain(Op::Dp {
+                op: DpOp::Rsb,
+                s,
+                rd: Some(r(0)?),
+                rn: Some(if a.len() == 1 { r(0)? } else { r(1)? }),
+                src: Operand::Imm { value: 0, carry: None },
+            }),
+            "cmp" => test(DpOp::Sub),
+            "cmn" => test(DpOp::Add),
+            "tst" => test(DpOp::And),
+            "teq" => test(DpOp::Eor),
+            "lsl" => shift(Shift::Lsl),
+            "lsr" => shift(Shift::Lsr),
+            "asr" => shift(Shift::Asr),
+            "ror" => shift(Shift::Ror),
+            "mul" => {
+                let (rd, rn, rm) = if a.len() == 2 {
+                    (r(0)?, r(0)?, r(1)?)
+                } else {
+                    (r(0)?, r(1)?, r(2)?)
+                };
+                plain(Op::Mul { s, rd, rn, rm })
+            }
+            "mla" => plain(Op::Mla {
+                rd: r(0)?,
+                rn: r(1)?,
+                rm: r(2)?,
+                ra: r(3)?,
+            }),
+            "mls" => plain(Op::Mls {
+                rd: r(0)?,
+                rn: r(1)?,
+                rm: r(2)?,
+                ra: r(3)?,
+            }),
+            "udiv" | "sdiv" => {
+                let (rd, rn, rm) = if a.len() == 2 {
+                    (r(0)?, r(0)?, r(1)?)
+                } else {
+                    (r(0)?, r(1)?, r(2)?)
+                };
+                plain(Op::Div {
+                    signed: base == "sdiv",
+                    rd,
+                    rn,
+                    rm,
+                })
+            }
+            "ldr" => mem(4, false, true),
+            "ldrb" => mem(1, false, true),
+            "ldrh" => mem(2, false, true),
+            "ldrsb" => mem(1, true, true),
+            "ldrsh" => mem(2, true, true),
+            "str" => mem(4, false, false),
+            "strb" => mem(1, false, false),
+            "strh" => mem(2, false, false),
+            "push" => plain(Op::StoreMulti {
+                rn: 13,
+                regs: self.reglist(rest)?,
+                wback: true,
+                before: true,
+            }),
+            "pop" => plain(Op::LoadMulti {
+                rn: 13,
+                regs: self.reglist(rest)?,
+                wback: true,
+                before: false,
+            }),
+            "ldm" | "ldmia" | "ldmfd" => multi(true, false),
+            "stm" | "stmia" => multi(false, false),
+            "stmdb" | "stmfd" => multi(false, true),
+            "b" => Ok(Item::Insn(
+                Op::B { cond: c, target: 0 },
+                Some(self.value(a.first().ok_or("target expected")?)?),
+            )),
+            "bl" => Ok(Item::Insn(
+                Op::Bl { target: 0 },
+                Some(self.value(a.first().ok_or("target expected")?)?),
+            )),
+            "bx" => plain(Op::Bx { rm: r(0)? }),
+            "blx" => plain(Op::Blx { rm: r(0)? }),
+            "cbz" | "cbnz" => Ok(Item::Insn(
+                Op::Cbz {
+                    nonzero: base == "cbnz",
+                    rn: r(0)?,
+                    target: 0,
+                },
+                Some(self.value(a.get(1).ok_or("target expected")?)?),
+            )),
+            "adr" => Ok(Item::Insn(
+                Op::Adr { rd: r(0)?, target: 0 },
+                Some(self.value(a.get(1).ok_or("label expected")?)?),
+            )),
+            "uxtb" => extend(false, 1),
+            "uxth" => extend(false, 2),
+            "sxtb" => extend(true, 1),
+            "sxth" => extend(true, 2),
+            "rev" => two(|rd, rm| Op::Rev { rd, rm }),
+            "rev16" => two(|rd, rm| Op::Rev16 { rd, rm }),
+            "revsh" => two(|rd, rm| Op::Revsh { rd, rm }),
+            "clz" => two(|rd, rm| Op::Clz { rd, rm }),
+            "rbit" => two(|rd, rm| Op::Rbit { rd, rm }),
+            "nop" => none(Op::Nop),
+            "bkpt" => Ok(Item::Insn(Op::Bkpt(small(255)?), None)),
+            "svc" => Ok(Item::Insn(Op::Svc(small(255)?), None)),
+            "udf" => plain(Op::Udf),
+            "wfi" => none(Op::Sys(SysOp::Wfi)),
+            "wfe" => none(Op::Sys(SysOp::Wfe)),
+            "sev" => none(Op::Sys(SysOp::Sev)),
+            "yield" => none(Op::Sys(SysOp::Yield)),
+            "dsb" => barrier(SysOp::Dsb),
+            "dmb" => barrier(SysOp::Dmb),
+            "isb" => barrier(SysOp::Isb),
+            "cpsid" | "cpsie" => {
+                let (i, f) = match a[..] {
+                    ["i"] => (true, false),
+                    ["f"] => (false, true),
+                    ["if"] | ["fi"] => (true, true),
+                    _ => return bad("interrupt flags"),
+                };
+                plain(Op::Sys(SysOp::Cps {
+                    enable: base == "cpsie",
+                    i,
+                    f,
+                }))
+            }
+            "mrs" => plain(Op::Sys(SysOp::Mrs {
+                rd: r(0)?,
+                sysm: a.get(1).and_then(|x| sysm(x)).ok_or("special register expected")?,
+            })),
+            "msr" => plain(Op::Sys(SysOp::Msr {
+                rn: r(1)?,
+                sysm: a.first().and_then(|x| sysm(x)).ok_or("special register expected")?,
+            })),
+            _ => bad("unknown instruction"),
+        }
+    }
+}
+
+/// Remove comments: `/* ... */`, `//` and `@` to the end of the line.  (Not inside strings.)
+fn strip_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut quote) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if quote {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1] as char);
+                i += 1;
+            } else if c == b'"' {
+                quote = false;
+            }
+        } else if c == b'"' {
+            quote = true;
+            out.push('"');
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push(' ');
+        } else if c == b'@' || (c == b'/' && b.get(i + 1) == Some(&b'/')) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parse assembly text.  An error names the line and the statement.
+pub fn parse(text: &str) -> Result<Source, String> {
+    let text = strip_comments(text);
+    let mut p = Parser {
+        equs: HashMap::new(),
+        locals: HashMap::new(),
+    };
+    let mut out = Source::default();
+    for (n, full) in text.lines().enumerate() {
+        let line = n as u32 + 1;
+        // (A `#` line is the C preprocessor's: a line marker, or a directive that was not run.)
+        if full.trim_start().starts_with('#') {
+            let rest = full.trim_start()[1..].trim_start();
+            if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()) || rest.starts_with("line") {
+                continue;
+            }
+            return Err(format!(
+                "line {line}: `{}`: preprocessor directives are not interpreted",
+                full.trim()
+            ));
+        }
+        for stmt in full.split(';') {
+            let mut s = stmt.trim();
+            // labels
+            while let Some(colon) = s.find(':') {
+                let name = s[..colon].trim();
+                let ok = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+                if !ok {
+                    break;
+                }
+                let name = if name.chars().all(|c| c.is_ascii_digit()) {
+                    let k = p.locals.entry(name.to_string()).or_insert(0);
+                    *k += 1;
+                    format!("{name}\u{1}{k}")
+                } else {
+                    name.to_string()
+                };
+                out.lines.push(Line {
+                    item: Item::Label(name),
+                    line,
+                    text: stmt.trim().to_string(),
+                });
+                s = s[colon + 1..].trim();
+            }
+            if s.is_empty() {
+                continue;
+            }
+            let fail = |why: String| format!("line {line}: `{s}`: {why}");
+            let (word, rest) = match s.find(char::is_whitespace) {
+                Some(i) => (&s[..i], s[i..].trim()),
+                None => (s, ""),
+            };
+            let lower = word.to_ascii_lowercase();
+            let mut push = |item: Item| {
+                out.lines.push(Line {
+                    item,
+                    line,
+                    text: s.to_string(),
+                })
+            };
+            // `name = value`
+            if let Some((name, v)) = s.split_once('=')
+                && !lower.starts_with('.')
+                && p.symbol(name).is_some()
+                && !name.trim().contains(char::is_whitespace)
+            {
+                let v = p.imm(v).map_err(&fail)?;
+                p.equs.insert(name.trim().to_string(), v);
+                continue;
+            }
+            if let Some(d) = lower.strip_prefix('.') {
+                match d {
+                    "syntax" => out.unified |= rest.eq_ignore_ascii_case("unified"),
+                    "equ" | "set" => {
+                        let (name, v) = rest.split_once(',').ok_or_else(|| fail("operands".into()))?;
+                        let v = p.imm(v).map_err(&fail)?;
+                        p.equs.insert(name.trim().to_string(), v);
+                    }
+                    "word" | "long" | "4byte" | "int" | "short" | "hword" | "2byte" | "byte" => {
+                        let size = match d {
+                            "byte" => 1,
+                            "short" | "hword" | "2byte" => 2,
+                            _ => 4,
+                        };
+                        for x in operands(rest) {
+                            push(Item::Data(size, p.value(x).map_err(&fail)?));
+                        }
+                    }
+                    "space" | "skip" | "zero" => {
+                        let a = operands(rest);
+                        let n = a
+                            .first()
+                            .ok_or_else(|| fail("size expected".into()))
+                            .and_then(|x| p.imm(x).map_err(&fail))?;
+                        let fill = match a.get(1) {
+                            Some(x) => p.imm(x).map_err(&fail)?,
+                            None => 0,
+                        };
+                        if n > 4096 {
+                            return Err(fail("too large".into()));
+                        }
+                        for _ in 0..n {
+                            push(Item::Data(1, Val::Imm(fill & 0xff)));
+                        }
+                    }
+                    "ascii" | "asciz" | "string" => {
+                        let lit = rest.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
+                        let lit = lit.ok_or_else(|| fail("string expected".into()))?;
+                        let mut it = lit.bytes();
+                        while let Some(c) = it.next() {
+                            let c = if c == b'\\' {
+                                match it.next() {
+                                    Some(b'n') => b'\n',
+                                    Some(b't') => b'\t',
+                                    Some(b'r') => b'\r',
+                                    Some(b'0') => 0,
+                                    Some(b'\\') => b'\\',
+                                    Some(b'"') => b'"',
+                                    _ => return Err(fail("escape sequence".into())),
+                                }
+                            } else {
+                                c
+                            };
+                            push(Item::Data(1, Val::Imm(c as u32)));
+                        }
+                        if d != "ascii" {
+                            push(Item::Data(1, Val::Imm(0)));
+                        }
+                    }
+                    "align" | "p2align" | "balign" => {
+                        let a = operands(rest);
+                        let n = match a.first() {
+                            Some(x) => p.imm(x).map_err(&fail)?,
+                            None => 2,
+                        };
+                        if a.len() > 1 && p.imm(a[1]).map_err(&fail)? != 0 {
+                            return Err(fail("fill value".into()));
+                        }
+                        let bytes = if d == "balign" {
+                            n
+                        } else {
+                            1u32.checked_shl(n).unwrap_or(0)
+                        };
+                        if bytes == 0 || bytes > 4096 || !bytes.is_power_of_two() {
+                            return Err(fail("alignment".into()));
+                        }
+                        push(Item::Align(bytes));
+                    }
+                    "pool" | "ltorg" => push(Item::Pool),
+                    "section" | "text" | "data" | "bss" | "pushsection" | "popsection" | "previous" | "org" => {
+                        push(Item::Section)
+                    }
+                    "thumb_func" => {}
+                    "global" | "globl" => out.funcs.extend(operands(rest).iter().map(|x| x.to_string())),
+                    "type" => {
+                        if let Some((name, kind)) = rest.split_once(',')
+                            && kind.contains("function")
+                        {
+                            out.funcs.push(name.trim().to_string());
+                        }
+                    }
+                    "thumb" | "code" | "cpu" | "arch" | "fpu" | "file" | "ident" | "size" | "weak" | "local"
+                    | "func" | "endfunc" | "fnstart" | "fnend" | "cantunwind" | "end" | "eabi_attribute" | "extern"
+                    | "hidden" | "force_thumb" | "loc" => {
+                        if d == "code" && rest.trim() != "16" {
+                            return Err(fail("ARM (32-bit) code is not supported".into()));
+                        }
+                    }
+                    _ if d.starts_with("cfi_") => {}
+                    _ => return Err(fail("unknown directive".into())),
+                }
+                continue;
+            }
+            // Symbols keep their case; register names may be written in capitals.
+            let item = p
+                .insn(&lower, rest)
+                .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e));
+            push(item.map_err(&fail)?);
+        }
+    }
+    Ok(out)
+}
+
+// ----- comparison --------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum Fail {
+    /// The binary is not what the source says.
+    Differs(String),
+    /// The comparison could not be made.
+    Unsupported(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Matched {
+    /// The address after the last byte accounted for in sequence.
+    pub end: u32,
+    /// Instructions of the binary matched.
+    pub insns: usize,
+    /// Every byte of the image that was compared: (start, end).
+    pub ranges: Vec<(u32, u32)>,
+    /// The last instruction never falls through (an unconditional branch, a return): what
+    /// follows in the binary is not reached from the routine.
+    pub closed: bool,
+}
+
+/// One form for each instruction, whatever its encoding.
+fn canon(op: Op) -> Op {
+    match op {
+        Op::Dp {
+            op: DpOp::Mov,
+            s: false,
+            rd: Some(8),
+            rn: None,
+            src:
+                Operand::Reg {
+                    rm: 8,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+        } => Op::Nop,
+        Op::Dp { op, s, rd, rn, src } => {
+            let src = match src {
+                Operand::Imm { value, .. } => Operand::Imm { value, carry: None },
+                r => r,
+            };
+            // commutative, both operands plain registers: in order
+            if let (
+                DpOp::Add | DpOp::Adc | DpOp::And | DpOp::Orr | DpOp::Eor,
+                Some(a),
+                Operand::Reg {
+                    rm,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            ) = (op, rn, src)
+                && rm < a
+            {
+                return Op::Dp {
+                    op,
+                    s,
+                    rd,
+                    rn: Some(rm),
+                    src: Operand::Reg {
+                        rm: a,
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    },
+                };
+            }
+            Op::Dp { op, s, rd, rn, src }
+        }
+        Op::Mul { s, rd, rn, rm } => Op::Mul {
+            s,
+            rd,
+            rn: rn.min(rm),
+            rm: rn.max(rm),
+        },
+        // push / pop of one register
+        Op::Store {
+            rt,
+            size: 4,
+            addr:
+                Addr::Base {
+                    rn: 13,
+                    offset: Offset::Imm(-4),
+                    index: true,
+                    wback: true,
+                },
+        } => Op::StoreMulti {
+            rn: 13,
+            regs: 1 << rt,
+            wback: true,
+            before: true,
+        },
+        Op::Load {
+            rt,
+            size: 4,
+            signed: false,
+            addr:
+                Addr::Base {
+                    rn: 13,
+                    offset: Offset::Imm(4),
+                    index: false,
+                    wback: true,
+                },
+        } => Op::LoadMulti {
+            rn: 13,
+            regs: 1 << rt,
+            wback: true,
+            before: false,
+        },
+        o => o,
+    }
+}
+
+/// The instruction without its target or literal address, and that address.
+fn untarget(op: Op) -> (Op, Option<u32>) {
+    match op {
+        Op::B { cond, target } => (Op::B { cond, target: 0 }, Some(target)),
+        Op::Bl { target } => (Op::Bl { target: 0 }, Some(target)),
+        Op::Cbz { nonzero, rn, target } => (Op::Cbz { nonzero, rn, target: 0 }, Some(target)),
+        Op::Adr { rd, target } => (Op::Adr { rd, target: 0 }, Some(target)),
+        Op::Load {
+            rt,
+            size,
+            signed,
+            addr: Addr::Lit(a),
+        } => (
+            Op::Load {
+                rt,
+                size,
+                signed,
+                addr: Addr::Lit(0),
+            },
+            Some(a),
+        ),
+        o => (o, None),
+    }
+}
+
+/// With the flag-setting bit set, for the instructions that have one.
+fn with_s(op: Op) -> Op {
+    match op {
+        Op::Dp { op, rd, rn, src, .. } => Op::Dp {
+            op,
+            s: true,
+            rd,
+            rn,
+            src,
+        },
+        Op::ShiftReg { shift, rd, rn, rm, .. } => Op::ShiftReg {
+            shift,
+            s: true,
+            rd,
+            rn,
+            rm,
+        },
+        Op::Mul { rd, rn, rm, .. } => Op::Mul { s: true, rd, rn, rm },
+        o => o,
+    }
+}
+
+/// The values a symbol of the image may stand for (an address; with the Thumb bit for code).
+fn symbol_values(image: &Image, name: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = (image.symbols.iter())
+        .filter(|s| s.name == name)
+        .map(|s| s.addr | (s.kind == SymKind::Func) as u32)
+        .collect();
+    // (Whether an undefined symbol is code is not known: either way.)
+    v.extend((image.externals.iter().filter(|e| e.1 == name)).flat_map(|e| [*e.0 & !1, *e.0 | 1]));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Compare the code at `start` with the source statements `lines`.
+///
+/// `lenient_s`: the source is in the older ("divided") syntax, where `mov r0, #1` and the like
+/// name the flag-setting 16-bit instructions; a binary instruction that sets the flags where
+/// the source has no `s` is then the same instruction.
+pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Result<Matched, Fail> {
+    let mut pc = start & !1;
+    let mut m = Matched::default();
+    let mut labels: HashMap<&str, u32> = HashMap::new();
+    // (what the source says, the address in the binary, the statement, a code address?)
+    let mut targets: Vec<(&Val, u32, &Line, bool)> = Vec::new();
+    let mut literals: Vec<(&Val, u32, &Line)> = Vec::new();
+    let mut it_left = 0u8;
+    let at = |l: &Line| format!("line {}: `{}`", l.line, l.text);
+    let read = |a: u32, n: u32| -> Result<&[u8], Fail> {
+        image
+            .read(a, n)
+            .ok_or_else(|| Fail::Differs(format!("the binary ends at {a:#x}, the source goes on")))
+    };
+    // Padding up to a multiple of `n`: zeros or no-operations.
+    let pad = |pc: &mut u32, n: u32, m: &mut Matched| -> Result<(), Fail> {
+        let from = *pc;
+        while !(*pc).is_multiple_of(n) {
+            if *pc & 1 == 1 {
+                if read(*pc, 1)?[0] != 0 {
+                    return Err(Fail::Differs(format!("alignment padding at {:#x} is not zero", *pc)));
+                }
+                *pc += 1;
+                continue;
+            }
+            let b = read(*pc, 2)?;
+            if !matches!(u16::from_le_bytes([b[0], b[1]]), 0 | 0xbf00 | 0x46c0) {
+                return Err(Fail::Differs(format!(
+                    "the binary has something other than padding at {:#x}, where the source aligns",
+                    *pc
+                )));
+            }
+            *pc += 2;
+        }
+        if *pc > from {
+            m.ranges.push((from, *pc));
+        }
+        Ok(())
+    };
+    // Literals placed here (words the loads matched so far refer to).
+    let pool = |pc: &mut u32, literals: &[(&Val, u32, &Line)], m: &mut Matched| -> Result<(), Fail> {
+        loop {
+            let a = (*pc).next_multiple_of(4);
+            if !literals.iter().any(|l| l.1 == a) {
+                return Ok(());
+            }
+            pad(pc, 4, m)?;
+            *pc = a + 4;
+        }
+    };
+    for l in lines {
+        match &l.item {
+            Item::Label(name) => {
+                labels.insert(name, pc);
+            }
+            Item::Section => {
+                return Err(Fail::Unsupported(format!(
+                    "{}: a change of section in the middle of a routine",
+                    at(l)
+                )));
+            }
+            Item::Align(n) => {
+                pool(&mut pc, &literals, &mut m)?;
+                pad(&mut pc, *n, &mut m)?
+            }
+            Item::Pool => pool(&mut pc, &literals, &mut m)?,
+            Item::Data(size, val) => {
+                let b = read(pc, *size as u32)?;
+                let have = b.iter().rev().fold(0u32, |v, &x| v << 8 | x as u32);
+                match val {
+                    Val::Imm(v) => {
+                        let mask = if *size == 4 { u32::MAX } else { (1 << (8 * *size)) - 1 };
+                        if have != v & mask {
+                            return Err(Fail::Differs(format!("{}: the binary has {have:#x} at {pc:#x}", at(l))));
+                        }
+                    }
+                    Val::Sym(..) if *size == 4 => literals.push((val, pc, l)),
+                    Val::Sym(..) => return Err(Fail::Unsupported(format!("{}: a symbol in less than a word", at(l)))),
+                }
+                m.ranges.push((pc, pc + *size as u32));
+                pc += *size as u32;
+            }
+            Item::LoadLit(rt, val) => {
+                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
+                let insn = decode(b, pc, it_left > 0).unwrap();
+                it_left = it_left.saturating_sub(1);
+                match (canon(insn.op), val) {
+                    (
+                        Op::Load {
+                            rt: r,
+                            size: 4,
+                            signed: false,
+                            addr: Addr::Lit(a),
+                        },
+                        _,
+                    ) if r == *rt => literals.push((val, a, l)),
+                    // (the assembler may load a constant without a literal)
+                    (
+                        Op::Dp {
+                            op: DpOp::Mov,
+                            s: false,
+                            rd: Some(r),
+                            rn: None,
+                            src: Operand::Imm { value, .. },
+                        },
+                        Val::Imm(v),
+                    ) if r == *rt && value == *v => {}
+                    (
+                        Op::Dp {
+                            op: DpOp::Mvn,
+                            s: false,
+                            rd: Some(r),
+                            rn: None,
+                            src: Operand::Imm { value, .. },
+                        },
+                        Val::Imm(v),
+                    ) if r == *rt && !value == *v => {}
+                    (have, _) => {
+                        return Err(Fail::Differs(format!("{}: the binary has `{have}` at {pc:#x}", at(l))));
+                    }
+                }
+                m.closed = false;
+                m.ranges.push((pc, pc + insn.len as u32));
+                m.insns += 1;
+                pc += insn.len as u32;
+            }
+            Item::Insn(op, sym) => {
+                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
+                let insn = decode(b, pc, it_left > 0).unwrap();
+                let (mut have, mut target) = untarget(canon(insn.op));
+                let mut want = canon(*op);
+                // A load written `[pc, #n]` is the literal load of the word at
+                // Align(pc + 4, 4) + n: the address the binary's instruction has.
+                if let Op::Load {
+                    rt,
+                    size,
+                    signed,
+                    addr:
+                        Addr::Base {
+                            rn: 15,
+                            offset: Offset::Imm(n),
+                            index: true,
+                            wback: false,
+                        },
+                } = want
+                    && sym.is_none()
+                    && target.is_some()
+                    && matches!(have, Op::Load { .. })
+                {
+                    let addr = Addr::Lit(((pc + 4) & !3).wrapping_add(n as u32));
+                    want = Op::Load { rt, size, signed, addr };
+                    // (compared with its address; the word loaded is data of the routine,
+                    // compared where the source writes it)
+                    have = canon(insn.op);
+                    target = None;
+                }
+                // (The older syntax: `mov` between low registers is `adds rd, rm, #0`.)
+                let low_mov = match want {
+                    Op::Dp {
+                        op: DpOp::Mov,
+                        s: false,
+                        rd: Some(rd),
+                        rn: None,
+                        src:
+                            Operand::Reg {
+                                rm,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            },
+                    } if rd < 8 && rm < 8 => Some(Op::Dp {
+                        op: DpOp::Add,
+                        s: true,
+                        rd: Some(rd),
+                        rn: Some(rm),
+                        src: Operand::Imm { value: 0, carry: None },
+                    }),
+                    _ => None,
+                };
+                let same = have == want
+                    || (lenient_s && insn.len == 2 && it_left == 0 && (have == with_s(want) || Some(have) == low_mov));
+                if !same || target.is_some() != sym.is_some() {
+                    return Err(Fail::Differs(format!(
+                        "{}: the binary has `{}` at {pc:#x}",
+                        at(l),
+                        insn.op
+                    )));
+                }
+                if let (Some(t), Some(v)) = (target, sym) {
+                    if matches!(have, Op::Load { .. }) {
+                        // a load from a label: the label must be at that address
+                        targets.push((v, t, l, false));
+                    } else {
+                        targets.push((v, t, l, true));
+                    }
+                }
+                m.closed = it_left == 0
+                    && match insn.op {
+                        Op::B { cond: Cond::Al, .. } | Op::Bx { .. } | Op::Udf => true,
+                        Op::LoadMulti { regs, .. } => regs & 0x8000 != 0,
+                        _ => false,
+                    };
+                it_left = match insn.op {
+                    Op::It { mask, .. } if mask & 0xf != 0 => 4 - (mask & 0xf).trailing_zeros() as u8,
+                    _ => it_left.saturating_sub(1),
+                };
+                m.ranges.push((pc, pc + insn.len as u32));
+                m.insns += 1;
+                pc += insn.len as u32;
+            }
+        }
+    }
+    pool(&mut pc, &literals, &mut m)?;
+    m.end = pc;
+    // Where things point.
+    let resolve = |v: &Val, l: &Line| -> Result<Vec<u32>, Fail> {
+        match v {
+            Val::Imm(k) => Ok(vec![*k]),
+            Val::Sym(name, add) => {
+                let mut c: Vec<u32> = match labels.get(name.as_str()) {
+                    // (a label of this routine: with or without the Thumb bit, as its type says)
+                    Some(&a) => vec![a, a | 1],
+                    None => symbol_values(image, name),
+                };
+                if c.is_empty() && image.meta.present && !image.soft_bounds {
+                    // The symbol table is the linker's: the binary refers to something else.
+                    return Err(Fail::Differs(format!(
+                        "{}: the binary neither defines nor refers to `{}`",
+                        at(l),
+                        name.split('\u{1}').next().unwrap_or(name)
+                    )));
+                }
+                if c.is_empty() {
+                    return Err(Fail::Unsupported(format!(
+                        "{}: `{}` is not a label of the routine nor a symbol of the binary",
+                        at(l),
+                        name.split('\u{1}').next().unwrap_or(name)
+                    )));
+                }
+                for x in &mut c {
+                    *x = x.wrapping_add(*add as u32);
+                }
+                Ok(c)
+            }
+        }
+    };
+    for (v, t, l, code) in targets {
+        let c = resolve(v, l)?;
+        if !c.iter().any(|&x| if code { x & !1 == t & !1 } else { x == t }) {
+            return Err(Fail::Differs(format!(
+                "{}: in the binary it refers to {t:#x}, in the source to {}",
+                at(l),
+                c.iter()
+                    .map(|x| format!("{:#x}", x & !(code as u32)))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )));
+        }
+    }
+    for (v, a, l) in literals {
+        let b = read(a, 4)?;
+        let have = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let c = resolve(v, l)?;
+        if !c.contains(&have) {
+            return Err(Fail::Differs(format!(
+                "{}: the binary's literal at {a:#x} is {have:#x}, the source's value is {}",
+                at(l),
+                c.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" or ")
+            )));
+        }
+        m.ranges.push((a, a + 4));
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops(text: &str) -> Vec<Op> {
+        (parse(text).unwrap().lines.into_iter())
+            .filter_map(|l| match l.item {
+                Item::Insn(op, _) => Some(op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mnemonics() {
+        assert_eq!(mnemonic("bls"), Some(("b", false, Cond::Ls)));
+        assert_eq!(mnemonic("bl"), Some(("bl", false, Cond::Al)));
+        assert_eq!(mnemonic("bics"), Some(("bic", true, Cond::Al)));
+        assert_eq!(mnemonic("bcs"), Some(("b", false, Cond::Cs)));
+        assert_eq!(mnemonic("movseq"), Some(("mov", true, Cond::Eq)));
+        assert_eq!(mnemonic("ldrsb"), Some(("ldrsb", false, Cond::Al)));
+        assert_eq!(mnemonic("b.n"), Some(("b", false, Cond::Al)));
+        assert_eq!(mnemonic("blx"), Some(("blx", false, Cond::Al)));
+        assert_eq!(mnemonic("teq"), Some(("teq", false, Cond::Al)));
+        assert_eq!(mnemonic("frob"), None);
+    }
+
+    #[test]
+    fn statements() {
+        let o = ops("str r4, [r0, #12] @ c\n mov r1, r8; movs r0, #1\n push {r4-r6, lr}\n ldr r3, [r1], #4");
+        assert_eq!(o.len(), 5);
+        assert_eq!(
+            o[0],
+            Op::Store {
+                rt: 4,
+                size: 4,
+                addr: Addr::Base {
+                    rn: 0,
+                    offset: Offset::Imm(12),
+                    index: true,
+                    wback: false
+                }
+            }
+        );
+        assert_eq!(
+            o[3],
+            Op::StoreMulti {
+                rn: 13,
+                regs: 0x4070,
+                wback: true,
+                before: true
+            }
+        );
+        assert!(parse("frob r0").is_err());
+        assert!(parse(".code 32").is_err());
+        let s = parse("1: b 1b\n b 1f\n1: .word 0x10, sym+4\n x = 3\n .byte x").unwrap();
+        assert!(matches!(&s.lines[1].item, Item::Insn(_, Some(Val::Sym(n, 0))) if n == "1\u{1}1"));
+        assert!(matches!(&s.lines[2].item, Item::Insn(_, Some(Val::Sym(n, 0))) if n == "1\u{1}2"));
+        assert!(matches!(&s.lines[5].item, Item::Data(4, Val::Sym(n, 4)) if n == "sym"));
+        assert!(matches!(&s.lines[6].item, Item::Data(1, Val::Imm(3))));
+    }
 }

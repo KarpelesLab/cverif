@@ -6,7 +6,7 @@
 //!
 //! Skips itself when `arm-none-eabi-as` is not installed.
 
-use cverif::thumb::asm::{Stmt, Syntax, Target, encode, parse};
+use cverif::thumb::assembler::{Stmt, Syntax, Target, encode, parse};
 use cverif::thumb::decode::decode;
 use std::path::Path;
 use std::process::Command;
@@ -321,7 +321,7 @@ const LABELS: &[&str] = &[
 
 fn ours(text: &str, t: Target) -> Result<Vec<Vec<u8>>, String> {
     let stmts = parse(text)?;
-    let a = cverif::thumb::asm::assemble(&stmts, 0, t, &|_| None)?;
+    let a = cverif::thumb::assembler::assemble(&stmts, 0, t, &|_| None)?;
     Ok(vec![a.bytes])
 }
 

@@ -1,0 +1,10 @@
+typedef unsigned size_t;
+int hits;
+void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; hits++; while (n--) *a++ = *b++; return d; }
+void *memset(void *d, int c, size_t n) { char *a = d; while (n--) *a++ = c; return (char *)d + 1; }
+struct S { int a[8]; };
+void m1(struct S *d, const struct S *s) { memcpy(d, s, sizeof *d); }
+void *m2(void *d) { return memset(d, 0, 16); }
+int m3(char *d, const char *s) { memcpy(d, s, 4); return hits; }
+const char *m4(void) { return "abc"; }
+int m5(void) { return "abcd"[2]; }

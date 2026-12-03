@@ -82,8 +82,24 @@ pub struct Parser<'a> {
     /// Inline definitions of this unit standing in for an external function: function ->
     /// whether it is the GNU kind (`extern inline`), which a later definition replaces.
     local_inlines: HashMap<u32, bool>,
+    /// The type each function is declared with in this unit, which is the type its calls here
+    /// are made through.  Another unit may declare it otherwise, and the definition may be of
+    /// yet another type (see `CExec::call`).
+    decl_ty: HashMap<u32, Rc<FuncType>>,
+    /// Likewise the scalar type each object is declared with in this unit: what an access
+    /// here reads and writes, whatever the object is defined as elsewhere.
+    gdecl_ty: HashMap<u32, TypeId>,
     /// Likewise the `naked` and `returns_twice` attributes.
     naked_seen: bool,
+    /// Inside a `naked` function made of assembly statements only: the templates so far, or
+    /// None once a statement has operands (then the text alone does not say what the code is).
+    asm_text: Option<Option<String>>,
+    /// Assembly statements of the function being parsed that are compared as blocks.
+    asm_blocks: Vec<AsmBlock>,
+    /// Functions declared `naked` (the definition need not repeat the attribute), and
+    /// whether the function being parsed is one.
+    naked_names: std::collections::HashSet<Rc<str>>,
+    cur_naked: bool,
     returns_twice_seen: bool,
     /// The last asm label (`asm("name")` after a declarator).
     asm_label: Option<String>,
@@ -153,6 +169,24 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_ffsl", INT, &[INT]),
     ("__builtin_parity", INT, &[UINT]),
     ("__builtin_parityl", INT, &[UINT]),
+    ("__builtin_parityll", INT, &[ULLONG]),
+    ("__builtin_ffsll", INT, &[LLONG]),
+    ("__builtin_clrsb", INT, &[INT]),
+    ("__builtin_clrsbl", INT, &[INT]),
+    ("__builtin_clrsbll", INT, &[LLONG]),
+    ("__builtin_llabs", LLONG, &[LLONG]),
+    ("__builtin_imaxabs", LLONG, &[LLONG]),
+    ("__builtin_isdigit", INT, &[INT]),
+    ("__builtin_isascii", INT, &[INT]),
+    ("__builtin_toascii", INT, &[INT]),
+    ("__builtin_rotateleft8", UCHAR, &[UCHAR, UCHAR]),
+    ("__builtin_rotateleft16", USHORT, &[USHORT, USHORT]),
+    ("__builtin_rotateleft32", UINT, &[UINT, UINT]),
+    ("__builtin_rotateleft64", ULLONG, &[ULLONG, ULLONG]),
+    ("__builtin_rotateright8", UCHAR, &[UCHAR, UCHAR]),
+    ("__builtin_rotateright16", USHORT, &[USHORT, USHORT]),
+    ("__builtin_rotateright32", UINT, &[UINT, UINT]),
+    ("__builtin_rotateright64", ULLONG, &[ULLONG, ULLONG]),
     ("__builtin_labs", INT, &[INT]),
     ("__builtin_abs", INT, &[INT]),
     ("__builtin_fabsf", FLOAT, &[FLOAT]),
@@ -238,7 +272,13 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         noreturn_seen: false,
         gnu_inline_seen: false,
         local_inlines: HashMap::new(),
+        decl_ty: HashMap::new(),
+        gdecl_ty: HashMap::new(),
         naked_seen: false,
+        asm_text: None,
+        asm_blocks: Vec::new(),
+        naked_names: Default::default(),
+        cur_naked: false,
         returns_twice_seen: false,
         asm_label: None,
         local_regs: HashMap::new(),
@@ -391,6 +431,8 @@ impl<'a> Parser<'a> {
                             self.pos = save;
                         }
                         self.aligned = self.aligned.max(a);
+                    } else if self.is_kw("may_alias") || self.is_kw("__may_alias__") {
+                        self.prog.may_alias = true;
                     } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
                         self.noreturn_seen = true;
                     } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
@@ -981,7 +1023,7 @@ impl<'a> Parser<'a> {
                         if !self.vla_ok {
                             return err(
                                 at,
-                                "a variable array bound is only modelled in the declaration of a local array (not in a type name, typedef or member)",
+                                "a variable array bound is only modelled in the declaration of a local array and in `sizeof(T[n])` (not in a cast, typedef or member)",
                             );
                         }
                         if self.vla_dim.is_some() {
@@ -1118,6 +1160,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.naked_seen {
                     self.prog.naked.insert(name.clone());
+                    self.naked_names.insert(name.clone());
                 }
                 if self.ct_seen {
                     self.prog.constant_time.insert(name.clone());
@@ -1131,11 +1174,33 @@ impl<'a> Parser<'a> {
                     let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
                     // A function written in assembly: `naked`, or nothing but assembly statements
                     // (which then are not ones the front end has a meaning for, see below).
-                    let naked = self.naked_seen;
+                    let naked = self.naked_names.contains(&name);
+                    self.cur_naked = naked;
                     let asm_body = naked || self.body_is_asm();
                     self.in_naked = naked;
+                    if naked && self.body_is_asm() {
+                        self.asm_text = Some(Some(String::new()));
+                    }
+                    self.asm_blocks.clear();
                     let parsed = self.func_body(id, &ft, &d);
                     self.in_naked = false;
+                    let blocks = std::mem::take(&mut self.asm_blocks);
+                    // A naked function that switches stacks and goes on in C.
+                    let c_naked = naked && parsed.is_ok() && blocks.first().is_some_and(|b| b.sets_sp);
+                    let naked = naked && !c_naked;
+                    if c_naked {
+                        self.prog.naked.remove(&name);
+                    }
+                    if parsed.is_ok() {
+                        let f = &mut self.prog.funcs[id as usize];
+                        f.asm_blocks = blocks;
+                        f.naked = c_naked;
+                    }
+                    if let Some(text) = self.asm_text.take()
+                        && parsed.is_ok()
+                    {
+                        self.prog.funcs[id as usize].asm = text.map(|t| t.into());
+                    }
                     if parsed.is_ok() && naked {
                         // No C semantics: the function is verified by identity with its text
                         // (see `verify`), and its callers treat it as defined elsewhere.
@@ -1244,6 +1309,7 @@ impl<'a> Parser<'a> {
             },
             _ => None,
         };
+        let seen = ft.clone();
         let id = match existing {
             Some(id) => {
                 let f = &mut self.prog.funcs[id as usize];
@@ -1267,12 +1333,19 @@ impl<'a> Parser<'a> {
                     unsupported: None,
                     variadic_def: false,
                     opaque: false,
+                    asm: None,
+                    asm_blocks: Vec::new(),
+                    naked: false,
                 });
                 id
             }
         };
         if local_inline {
             self.local_inlines.insert(id, self.gnu_inline_seen);
+        }
+        // (A declaration without a prototype adds nothing to one with.)
+        if !self.decl_ty.get(&id).is_some_and(|old| old.proto && !seen.proto) {
+            self.decl_ty.insert(id, seen);
         }
         self.scopes[0].insert(name.clone(), Sym::Func(id));
         if !self.prog.funcs[id as usize].is_static {
@@ -1309,6 +1382,9 @@ impl<'a> Parser<'a> {
             }
         };
         self.scopes[0].insert(name.clone(), Sym::Global(id));
+        if self.prog.is_scalar(d.ty) {
+            self.gdecl_ty.insert(id, d.ty);
+        }
         if !self.prog.globals[id as usize].is_static {
             self.externs.insert(name.clone(), Sym::Global(id));
         }
@@ -1797,7 +1873,7 @@ impl<'a> Parser<'a> {
                 && !matches!(self.prog.ty(d.ty), Type::Func(_))
             {
                 // A local register variable: the register it occupies when it is an asm operand.
-                match crate::thumb::asm::reg_of(&l.to_ascii_lowercase()) {
+                match crate::thumb::assembler::reg_of(&l.to_ascii_lowercase()) {
                     Some(r) if r < 13 => {
                         self.local_regs.insert(self.locals.len() as u32, r);
                     }
@@ -1811,7 +1887,13 @@ impl<'a> Parser<'a> {
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
-                    Some(Sym::Global(g)) => *g,
+                    Some(Sym::Global(g)) => {
+                        let g = *g;
+                        if self.prog.is_scalar(d.ty) {
+                            self.gdecl_ty.insert(g, d.ty);
+                        }
+                        g
+                    }
                     _ => {
                         let save = self.scopes.len();
                         let _ = save;
@@ -2219,13 +2301,39 @@ impl<'a> Parser<'a> {
         }
         self.expect(")")?;
         self.expect(";")?;
-        // A statement that cannot be given a meaning makes the function unsupported (and, if
-        // the body is nothing but assembly, a function written in assembly: see above).
-        if !self.in_naked
-            && let Err(why) = crate::c::exec::asm::check_meaning(&asm)
-        {
-            let shown: String = asm.template.split_whitespace().collect::<Vec<_>>().join(" ");
-            return err(loc, format!("inline assembly is not modelled: `{shown}`: {why}"));
+        if let Some(all) = &mut self.asm_text {
+            // The body of a function written in assembly: kept as text (see `Func::asm`).
+            // A statement with operands is not plain text: the function is then verified by
+            // identity with its assembled statements instead (see `verify_naked`).
+            match all {
+                Some(t) if asm.outputs.is_empty() && asm.inputs.is_empty() && asm.clobbers.is_empty() => {
+                    t.push_str(&asm.template);
+                    t.push('\n');
+                    return Ok(Stmt {
+                        kind: SK::Block(Vec::new()),
+                        loc,
+                    });
+                }
+                _ => self.asm_text = None,
+            }
+        }
+        // A statement that cannot be given a meaning may still be comparable as a block of
+        // instructions (see [`AsmBlock`]); otherwise it makes the function unsupported (and,
+        // if the body is nothing but assembly, a function written in assembly: see above).
+        if let Err(why) = crate::c::exec::asm::check_meaning(&asm) {
+            let op = |o: &AsmOperand| (o.name.clone(), o.constraint.clone(), Some(o.expr.clone()));
+            let outs: Vec<_> = asm.outputs.iter().map(op).collect();
+            let ins: Vec<_> = asm.inputs.iter().map(op).collect();
+            let memory = asm.clobbers.iter().any(|c| c == "memory");
+            let naked = self.cur_naked;
+            match self.asm_block(loc, &asm.template, &outs, &ins, memory, naked) {
+                Ok(s) => return Ok(s),
+                Err(_) if self.in_naked => {}
+                Err(_) => {
+                    let shown: String = asm.template.split_whitespace().collect::<Vec<_>>().join(" ");
+                    return err(loc, format!("inline assembly is not modelled: `{shown}`: {why}"));
+                }
+            }
         }
         Ok(Stmt {
             kind: SK::Expr(Expr {
@@ -2282,6 +2390,85 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(ops)
+    }
+
+    /// An assembly statement as a block (see [`AsmBlock`]), or why it cannot be one.
+    #[allow(clippy::type_complexity)]
+    fn asm_block(
+        &mut self,
+        loc: Loc,
+        text: &str,
+        outs: &[(Option<Rc<str>>, String, Option<Expr>)],
+        ins: &[(Option<Rc<str>>, String, Option<Expr>)],
+        memory: bool,
+        naked: bool,
+    ) -> Result<Stmt, String> {
+        use crate::thumb::asm::{Item, parse};
+        use crate::thumb::decode::{Cond, Op};
+        if !outs.is_empty() || ins.len() > 1 {
+            return Err(": operands other than one register input".into());
+        }
+        let mut low = false;
+        let input = match ins.first() {
+            None => None,
+            Some((_, c, Some(v))) if matches!(c.as_str(), "r" | "l") => {
+                low = c == "l";
+                let v = self.rval(v.clone());
+                if !self.prog.is_scalar(v.ty) || self.prog.is_float(v.ty) || self.prog.size_of(v.ty).unwrap_or(8) > 4 {
+                    return Err(": the input operand must be an integer or a pointer of at most 32 bits".into());
+                }
+                let pt = self.promote(v.ty);
+                let v = self.conv(v, pt);
+                Some(self.conv(v, UINT))
+            }
+            _ => return Err(": the input operand must be a register (\"r\")".into()),
+        };
+        let src = parse(&asm_operand(text, "r0")).map_err(|e| format!(": {e}"))?;
+        let items: Vec<&Item> = src.lines.iter().map(|l| &l.item).collect();
+        if items
+            .iter()
+            .any(|i| !matches!(i, Item::Insn(..) | Item::LoadLit(..) | Item::Label(_)))
+        {
+            return Err(": data or directives in the statement".into());
+        }
+        let terminal = match items.last() {
+            Some(Item::Insn(Op::B { cond: Cond::Al, .. } | Op::Bx { .. }, _)) => true,
+            Some(Item::Insn(Op::LoadMulti { regs, .. }, _)) => regs & 0x8000 != 0,
+            _ => false,
+        };
+        let sets_sp = !terminal && input.is_none() && naked && matches!(items[..], [Item::LoadLit(13, _)]);
+        if sets_sp && !self.asm_blocks.is_empty() {
+            return Err(": the stack is switched after other assembly".into());
+        }
+        if !terminal && !sets_sp {
+            return Err(String::new());
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let name: Rc<str> = format!("{{{}}}", words.join(" ")).into();
+        self.asm_blocks.push(AsmBlock {
+            name: name.clone(),
+            text: text.into(),
+            operand: input.is_some(),
+            low,
+            sets_sp,
+        });
+        let e = Expr {
+            kind: EK::AsmBlock(Box::new(AsmInsn {
+                name,
+                input,
+                output: false,
+                // (Control leaves C: everything stored so far must be in place.)
+                memory: memory || terminal,
+                noreturn: terminal,
+                block: true,
+            })),
+            ty: UINT,
+            loc,
+        };
+        Ok(Stmt {
+            kind: SK::Block(vec![Stmt { kind: SK::Expr(e), loc }]),
+            loc,
+        })
     }
 
     fn cond_expr(&mut self) -> Res<Expr> {
@@ -2822,8 +3009,31 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let ty = if self.is("(") && self.is_typename_at(1) {
                 self.pos += 1;
-                let t = self.type_name()?;
+                // `sizeof(T[n])` with a variable bound: the bound is evaluated (C11 6.5.3.4p2)
+                // and the result is `n * sizeof(T)`.  Nothing is assumed about `n`: a bound
+                // that is not positive is undefined, but the model does not lean on that.
+                let saved = (self.vla_ok, self.vla_dim.take());
+                self.vla_ok = !align && (!self.cur_fn_name.is_empty() || self.scopes.len() > 1);
+                let t = self.type_name();
+                let dim = self.vla_dim.take();
+                (self.vla_ok, self.vla_dim) = saved;
+                let t = t?;
                 self.expect(")")?;
+                if let Some(n) = dim {
+                    let Type::Array(elem, None) = self.prog.ty(t).clone() else {
+                        return err(
+                            loc,
+                            "sizeof a pointer to (or function returning) a variable-length array type is not modelled",
+                        );
+                    };
+                    let es = self.prog.size_of(elem).unwrap_or(0);
+                    let k = self.konst(es as u64, UINT, loc);
+                    return Ok(Expr {
+                        kind: EK::Bin(BinOp::Mul, Box::new(n), Box::new(k)),
+                        ty: UINT,
+                        loc,
+                    });
+                }
                 t
             } else {
                 let e = self.unary()?;
@@ -3181,13 +3391,25 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         return Ok(self.konst(off as u64, UINT, loc));
                     }
-                    "__builtin_expect" => {
+                    // The value of the first argument; the others are hints (and evaluated
+                    // by no compiler when they have no side effects, which hints have not).
+                    "__builtin_expect" | "__builtin_expect_with_probability" | "__builtin_assume_aligned" => {
                         self.expect("(")?;
                         let e = self.assign()?;
-                        self.expect(",")?;
-                        self.assign()?;
+                        while self.eat(",") {
+                            self.assign()?;
+                        }
                         self.expect(")")?;
                         return Ok(self.rval(e));
+                    }
+                    "__builtin_prefetch" => {
+                        self.expect("(")?;
+                        self.assign()?;
+                        while self.eat(",") {
+                            self.assign()?;
+                        }
+                        self.expect(")")?;
+                        return Ok(self.konst(0, VOID, loc));
                     }
                     "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_arg" | "__builtin_va_copy" => {
                         self.expect("(")?;
@@ -3344,6 +3566,16 @@ impl<'a> Parser<'a> {
                         if drop.start == 0 || ends.len() < drop.end {
                             return err(loc, format!("{n}: too few arguments"));
                         }
+                        // The flag of a fortified `printf` function changes what it does (with
+                        // a flag above zero it refuses `%n` in a format that can be written
+                        // to): the binary must pass the one the source passes.
+                        if drop.len() == 2 {
+                            let save = self.pos;
+                            self.pos = ends[drop.start - 1] + 1;
+                            let flag = self.const_expr().ok().filter(|_| self.pos == ends[drop.start]);
+                            self.pos = save;
+                            self.prog.fortify_flags.insert((plain.into(), flag.map(|f| f as u32)));
+                        }
                         // From the comma before the first dropped argument up to the end of the last.
                         self.toks.drain(ends[drop.start - 1]..ends[drop.end - 1]);
                         self.pos -= 1;
@@ -3388,6 +3620,18 @@ impl<'a> Parser<'a> {
                             && let Some(s) = self.lookup(plain)
                         {
                             s.clone()
+                        } else if self.is("(") && !name.starts_with("__builtin_") {
+                            // A call of a function never declared: `int name()`, as the
+                            // compilers that accept it read it.  (Not a built-in this
+                            // front end does not know: that one has a meaning of its own.)
+                            let ft = Rc::new(FuncType {
+                                ret: INT,
+                                params: Vec::new(),
+                                variadic: false,
+                                proto: false,
+                            });
+                            let id = self.declare_func(name, ft, &Spec::default(), loc);
+                            Sym::Func(id)
                         } else {
                             return err(loc, format!("undeclared identifier {name}"));
                         }
@@ -3419,11 +3663,12 @@ impl<'a> Parser<'a> {
                     }
                     Sym::Global(i) => Expr {
                         kind: EK::Global(i),
-                        ty: self.prog.globals[i as usize].ty,
+                        ty: (self.gdecl_ty.get(&i).copied()).unwrap_or(self.prog.globals[i as usize].ty),
                         loc,
                     },
                     Sym::Func(i) => {
-                        let ft = self.prog.funcs[i as usize].ty.clone();
+                        let ft =
+                            (self.decl_ty.get(&i).cloned()).unwrap_or_else(|| self.prog.funcs[i as usize].ty.clone());
                         let ty = self.prog.intern(Type::Func(ft));
                         Expr {
                             kind: EK::Func(i),
@@ -3621,4 +3866,30 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+}
+
+/// The template of an inline assembly statement with `reg` in place of its operand
+/// (`%0`, `%[name]`).
+pub fn asm_operand(text: &str, reg: &str) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < b.len() {
+        if b[i] == b'%' && b.get(i + 1) == Some(&b'%') {
+            out.push('%');
+            i += 2;
+        } else if b[i] == b'%' && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            out.push_str(reg);
+            i += 2;
+        } else if b[i] == b'%' && b.get(i + 1) == Some(&b'[') {
+            out.push_str(reg);
+            while i < b.len() && b[i] != b']' {
+                i += 1;
+            }
+            i += 1;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
 }

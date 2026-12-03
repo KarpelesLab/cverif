@@ -124,8 +124,20 @@ impl Terms {
         self.syms.len() as u32
     }
 
+    /// Both operands of `op` have `w` bits.  Checked in every build: the bit-level encoding
+    /// of a term whose operands disagree is shorter than its width says, which shows up far
+    /// from its cause (and a failure here is reported for the one function, see
+    /// `verify::guarded`).
+    #[inline]
+    #[track_caller]
+    fn same_width(&self, op: &str, w: u8, b: T) {
+        let wb = self.width(b);
+        assert!(w == wb, "ill-formed term: {op} of a {w}-bit and a {wb}-bit value");
+    }
+
+    #[track_caller]
     fn intern(&mut self, n: Node, w: u8) -> T {
-        debug_assert!((1..=64).contains(&w));
+        assert!((1..=64).contains(&w), "ill-formed term: a value of {w} bits");
         if let Some(&t) = self.map.get(&(n.clone(), w)) {
             return t;
         }
@@ -194,16 +206,27 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
+        for &(t, _) in &terms {
+            self.same_width("sum", w, t);
+        }
         // Flatten operands that are themselves sums or constants.
-        if terms
-            .iter()
-            .any(|&(t, _)| matches!(self.node(t), Node::Sum(..) | Node::Const(_)))
-        {
+        if terms.iter().any(|&(t, _)| {
+            matches!(self.node(t), Node::Sum(..) | Node::Const(_)) || (w > 1 && matches!(self.node(t), Node::Not(_)))
+        }) {
             let mut flat = Vec::with_capacity(terms.len() + 4);
             for (t, c) in terms {
                 match self.node(t) {
+                    // In a sum, `~x` is `-x - 1` (two's complement, any width; no side
+                    // condition): `a + ~b` and `a - b - 1` are one term.
+                    Node::Not(x) if w > 1 => {
+                        let (ts, k2) = self.linear(*x);
+                        let nc = c.wrapping_neg();
+                        flat.extend(ts.iter().map(|&(y, cy)| (y, cy.wrapping_mul(nc))));
+                        k = k.wrapping_add(k2.wrapping_add(1).wrapping_mul(nc));
+                    }
                     Node::Sum(ts, k2) => {
                         flat.extend(ts.iter().map(|&(x, cx)| (x, cx.wrapping_mul(c))));
                         k = k.wrapping_add(k2.wrapping_mul(c));
@@ -444,9 +467,10 @@ impl Terms {
         None
     }
 
+    #[track_caller]
     pub fn add(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("add", w, b);
         let (mut ta, ka) = self.linear(a);
         let (tb, kb) = self.linear(b);
         ta.extend(tb);
@@ -460,15 +484,18 @@ impl Terms {
         self.mk_sum(w, ta, ka.wrapping_mul(c))
     }
 
+    #[track_caller]
     pub fn neg(&mut self, a: T) -> T {
         self.scale(a, u64::MAX)
     }
 
+    #[track_caller]
     pub fn sub(&mut self, a: T, b: T) -> T {
         let nb = self.neg(b);
         self.add(a, nb)
     }
 
+    #[track_caller]
     pub fn add_const(&mut self, a: T, c: u64) -> T {
         let w = self.width(a);
         let k = self.konst(w, c);
@@ -484,9 +511,10 @@ impl Terms {
         self.as_const(d)
     }
 
+    #[track_caller]
     pub fn mul(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("mul", w, b);
         if let Some(c) = self.as_const(a) {
             return self.scale(b, c);
         }
@@ -585,8 +613,10 @@ impl Terms {
         acc
     }
 
+    #[track_caller]
     pub fn udiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
+        self.same_width("udiv", w, b);
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.konst(w, x.checked_div(y).unwrap_or(0));
         }
@@ -848,8 +878,10 @@ impl Terms {
         n >= 64 || (lo >= -(1i64 << (n - 1)) && hi < (1i64 << (n - 1)))
     }
 
+    #[track_caller]
     pub fn sdiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
+        self.same_width("sdiv", w, b);
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             let (x, y) = (sext64(x, w), sext64(y, w));
             let r = if y == 0 { 0 } else { x.wrapping_div(y) };
@@ -1118,6 +1150,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn urem(&mut self, a: T, b: T) -> T {
         // A double-width value modulo a divisor of 2^n - 1 (3, 5, 15, 17, 255, 257, 65535, ...):
         // 2^n == 1 (mod d), so the remainder is that of the sum of the two halves.  With the
@@ -1173,6 +1206,7 @@ impl Terms {
         r
     }
 
+    #[track_caller]
     pub fn srem(&mut self, a: T, b: T) -> T {
         let q = self.sdiv(a, b);
         let p = self.mul(q, b);
@@ -1270,6 +1304,7 @@ impl Terms {
 
     // ----- bitwise --------------------------------------------------------
 
+    #[track_caller]
     pub fn not(&mut self, a: T) -> T {
         let w = self.width(a);
         match self.node(a) {
@@ -1284,9 +1319,10 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn and(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("and", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1343,9 +1379,10 @@ impl Terms {
         self.intern(Node::And(a, b), w)
     }
 
+    #[track_caller]
     pub fn or(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("or", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1438,9 +1475,10 @@ impl Terms {
         (z | !mask((64 - ub.leading_zeros()) as u8)) & mask(w)
     }
 
+    #[track_caller]
     pub fn xor(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("xor", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return self.konst(w, 0);
@@ -1542,6 +1580,7 @@ impl Terms {
         matches!(self.node(a), Node::Not(x) if *x == b) || matches!(self.node(b), Node::Not(x) if *x == a)
     }
 
+    #[track_caller]
     pub fn implies(&mut self, a: T, b: T) -> T {
         let na = self.not(a);
         self.or(na, b)
@@ -1549,6 +1588,7 @@ impl Terms {
 
     // ----- shifts ---------------------------------------------------------
 
+    #[track_caller]
     pub fn shl(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1563,6 +1603,7 @@ impl Terms {
         self.intern(Node::Shl(a, b), w)
     }
 
+    #[track_caller]
     pub fn lshr(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1581,6 +1622,7 @@ impl Terms {
         self.intern(Node::LShr(a, b), w)
     }
 
+    #[track_caller]
     pub fn ashr(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1666,6 +1708,21 @@ impl Terms {
         self.mk_sum(w, terms, 0)
     }
 
+    /// Parity of the set bits, as one bit: the halves of the value are folded onto each
+    /// other by exclusive or down to one bit, which is also how compilers compute it.
+    pub fn parity(&mut self, a: T) -> T {
+        let mut x = a;
+        let mut half = self.width(a).next_power_of_two() / 2;
+        while half >= 1 {
+            if half < self.width(x) {
+                let hi = self.lshr_c(x, half as u32);
+                x = self.xor(x, hi);
+            }
+            half /= 2;
+        }
+        self.extract(x, 0, 1)
+    }
+
     /// Byte reversal (the width must be a multiple of 8).
     pub fn bswap(&mut self, a: T) -> T {
         let n = self.width(a) / 8;
@@ -1689,9 +1746,16 @@ impl Terms {
 
     // ----- width changes ----------------------------------------------------
 
+    #[track_caller]
     pub fn extract(&mut self, a: T, lo: u8, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= 1 && lo as u32 + w as u32 <= wa as u32, "extract {lo}+{w} of {wa}");
+        // (Checked in release builds too: an ill-formed term would otherwise only fail far
+        // from its cause, in the bit-blaster.)
+        assert!(
+            w >= 1 && lo as u32 + w as u32 <= wa as u32,
+            "ill-formed term: bits {lo}..{} taken from a {wa}-bit value",
+            lo as u32 + w as u32
+        );
         if lo == 0 && w == wa {
             return a;
         }
@@ -1811,13 +1875,15 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn trunc(&mut self, a: T, w: u8) -> T {
         self.extract(a, 0, w)
     }
 
+    #[track_caller]
     pub fn zext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= wa);
+        assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
         if w == wa {
             return a;
         }
@@ -1847,9 +1913,10 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn sext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= wa);
+        assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
         if w == wa {
             return a;
         }
@@ -1888,6 +1955,7 @@ impl Terms {
     }
 
     /// Resize: truncate, or extend according to `signed`.
+    #[track_caller]
     pub fn resize(&mut self, a: T, w: u8, signed: bool) -> T {
         let wa = self.width(a);
         if w <= wa {
@@ -1899,6 +1967,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn concat(&mut self, hi: T, lo: T) -> T {
         let (wh, wl) = (self.width(hi), self.width(lo));
         let w = wh + wl;
@@ -2029,9 +2098,10 @@ impl Terms {
 
     // ----- predicates -------------------------------------------------------
 
+    #[track_caller]
     pub fn eq(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b), "eq width");
+        self.same_width("eq", w, b);
         if a == b {
             return self.tru();
         }
@@ -2177,6 +2247,32 @@ impl Terms {
                         (false, false) => self.fals(),
                     };
                 }
+                // One side is a constant other than the one compared with: the other side
+                // was chosen.
+                // One side is the constant compared with: that side, or the other where it
+                // is equal too.
+                if self.as_const(x) == Some(rv) {
+                    let k = self.konst(w, rv);
+                    let e = self.eq(y, k);
+                    return self.or(c, e);
+                }
+                if self.as_const(y) == Some(rv) {
+                    let n = self.not(c);
+                    let k = self.konst(w, rv);
+                    let e = self.eq(x, k);
+                    return self.or(n, e);
+                }
+                if self.as_const(x).is_some_and(|x| x != rv) {
+                    let n = self.not(c);
+                    let k = self.konst(w, rv);
+                    let e = self.eq(y, k);
+                    return self.and(n, e);
+                }
+                if self.as_const(y).is_some_and(|y| y != rv) {
+                    let k = self.konst(w, rv);
+                    let e = self.eq(x, k);
+                    return self.and(c, e);
+                }
             }
             _ => {}
         }
@@ -2184,14 +2280,16 @@ impl Terms {
         self.intern(Node::Eq(lhs, r), 1)
     }
 
+    #[track_caller]
     pub fn ne(&mut self, a: T, b: T) -> T {
         let e = self.eq(a, b);
         self.not(e)
     }
 
+    #[track_caller]
     pub fn ult(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("ult", w, b);
         if a == b {
             return self.fals();
         }
@@ -2242,9 +2340,10 @@ impl Terms {
         self.intern(Node::Ult(a, b), 1)
     }
 
+    #[track_caller]
     pub fn slt(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("slt", w, b);
         if a == b {
             return self.fals();
         }
@@ -2283,20 +2382,127 @@ impl Terms {
         self.intern(Node::Slt(a, b), 1)
     }
 
+    #[track_caller]
     pub fn ule(&mut self, a: T, b: T) -> T {
         let r = self.ult(b, a);
         self.not(r)
     }
 
+    #[track_caller]
     pub fn sle(&mut self, a: T, b: T) -> T {
         let r = self.slt(b, a);
         self.not(r)
     }
 
+    /// `t` with every choice on `cond` (an if-then-else whose condition is `cond` or its
+    /// negation) replaced by the side taken when `cond` has the given value.
+    pub fn resolve(&mut self, t: T, cond: T, value: bool, memo: &mut HashMap<T, T>) -> T {
+        if t == cond {
+            return self.boolean(value);
+        }
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
+        let w = self.width(t);
+        let node = self.node(t).clone();
+        let mut go = |tm: &mut Terms, x: T| tm.resolve(x, cond, value, memo);
+        let r = match node {
+            Node::Const(_) | Node::Sym(_) | Node::Fp(..) | Node::Fma(..) => t,
+            Node::Sum(ts, k) => {
+                let new: Vec<(T, u64)> = ts.iter().map(|&(x, c)| (go(self, x), c)).collect();
+                if new.iter().zip(ts.iter()).all(|(a, b)| a.0 == b.0) {
+                    t
+                } else {
+                    self.mk_sum(w, new, k)
+                }
+            }
+            Node::Ite(c, a, b) => {
+                let c2 = go(self, c);
+                match self.as_const(c2) {
+                    Some(1) => go(self, a),
+                    Some(_) => go(self, b),
+                    None => {
+                        let (a2, b2) = (go(self, a), go(self, b));
+                        if (c2, a2, b2) == (c, a, b) {
+                            t
+                        } else {
+                            self.ite(c2, a2, b2)
+                        }
+                    }
+                }
+            }
+            Node::Not(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.not(a2) }
+            }
+            Node::Extract(a, lo) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.extract(a2, lo, w) }
+            }
+            Node::ZExt(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.zext(a2, w) }
+            }
+            Node::SExt(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.sext(a2, w) }
+            }
+            Node::Load(m, a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.load(m, a2, w / 8) }
+            }
+            Node::Clz(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.clz(a2) }
+            }
+            Node::Mul(a, b)
+            | Node::UDiv(a, b)
+            | Node::SDiv(a, b)
+            | Node::And(a, b)
+            | Node::Or(a, b)
+            | Node::Xor(a, b)
+            | Node::Shl(a, b)
+            | Node::LShr(a, b)
+            | Node::AShr(a, b)
+            | Node::Eq(a, b)
+            | Node::Ult(a, b)
+            | Node::Slt(a, b)
+            | Node::Concat(a, b) => {
+                let (a2, b2) = (go(self, a), go(self, b));
+                if (a2, b2) == (a, b) {
+                    t
+                } else {
+                    match node {
+                        Node::Mul(..) => self.mul(a2, b2),
+                        Node::UDiv(..) => self.udiv(a2, b2),
+                        Node::SDiv(..) => self.sdiv(a2, b2),
+                        Node::And(..) => self.and(a2, b2),
+                        Node::Or(..) => self.or(a2, b2),
+                        Node::Xor(..) => self.xor(a2, b2),
+                        Node::Shl(..) => self.shl(a2, b2),
+                        Node::LShr(..) => self.lshr(a2, b2),
+                        Node::AShr(..) => self.ashr(a2, b2),
+                        Node::Eq(..) => self.eq(a2, b2),
+                        Node::Ult(..) => self.ult(a2, b2),
+                        Node::Slt(..) => self.slt(a2, b2),
+                        _ => self.concat(a2, b2),
+                    }
+                }
+            }
+        };
+        memo.insert(t, r);
+        r
+    }
+
+    #[track_caller]
     pub fn ite(&mut self, c: T, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b), "ite width");
-        debug_assert_eq!(self.width(c), 1);
+        self.same_width("ite", w, b);
+        assert!(
+            self.width(c) == 1,
+            "ill-formed term: a condition of {} bits",
+            self.width(c)
+        );
         if let Some(v) = self.as_const(c) {
             return if v == 1 { a } else { b };
         }
@@ -2336,6 +2542,33 @@ impl Terms {
                 return self.zext(n, w);
             }
         }
+        // A choice between truth values is a connective.
+        if w == 1 {
+            match (self.as_const(a), self.as_const(b)) {
+                (Some(1), _) => return self.or(c, b),
+                (Some(_), _) => {
+                    let n = self.not(c);
+                    return self.and(n, b);
+                }
+                (_, Some(0)) => return self.and(c, a),
+                (_, Some(_)) => {
+                    let n = self.not(c);
+                    return self.or(n, a);
+                }
+                _ => {}
+            }
+        }
+        // A choice on the same condition inside a side is already made.
+        if let Node::Ite(c2, x, _) = *self.node(a)
+            && c2 == c
+        {
+            return self.ite(c, x, b);
+        }
+        if let Node::Ite(c2, _, y) = *self.node(b)
+            && c2 == c
+        {
+            return self.ite(c, a, y);
+        }
         self.intern(Node::Ite(c, a, b), w)
     }
 
@@ -2361,6 +2594,7 @@ impl Terms {
     }
 
     /// `t != 0` as a boolean.
+    #[track_caller]
     pub fn nonzero(&mut self, t: T) -> T {
         let w = self.width(t);
         if w == 1 {
@@ -2368,6 +2602,91 @@ impl Terms {
         }
         let z = self.konst(w, 0);
         self.ne(t, z)
+    }
+
+    // ----- substitution -------------------------------------------------------
+
+    /// `t` with every occurrence of a key of `map` replaced by its value (of the same width),
+    /// rebuilt through the constructors so that what the replacement makes trivial folds
+    /// away.  The result equals `t` wherever each key equals its value.  (Loads and
+    /// floating-point operations are left as they are.)
+    pub fn subst(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
+        let mut stack = vec![(t, false)];
+        while let Some((x, ready)) = stack.pop() {
+            if memo.contains_key(&x) {
+                continue;
+            }
+            if let Some(&v) = map.get(&x) {
+                memo.insert(x, v);
+                continue;
+            }
+            let (node, w) = (self.node(x).clone(), self.width(x));
+            let kids: Vec<T> = match &node {
+                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => Vec::new(),
+                Node::Sum(ts, _) => ts.iter().map(|p| p.0).collect(),
+                Node::Mul(a, b)
+                | Node::UDiv(a, b)
+                | Node::SDiv(a, b)
+                | Node::And(a, b)
+                | Node::Or(a, b)
+                | Node::Xor(a, b)
+                | Node::Shl(a, b)
+                | Node::LShr(a, b)
+                | Node::AShr(a, b)
+                | Node::Eq(a, b)
+                | Node::Ult(a, b)
+                | Node::Slt(a, b)
+                | Node::Concat(a, b) => vec![*a, *b],
+                Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Clz(a) => vec![*a],
+                Node::Ite(c, a, b) => vec![*c, *a, *b],
+            };
+            if !ready && !kids.is_empty() {
+                stack.push((x, true));
+                stack.extend(kids.iter().filter(|k| !memo.contains_key(k)).map(|&k| (k, false)));
+                continue;
+            }
+            if kids.iter().all(|k| memo[k] == *k) {
+                memo.insert(x, x);
+                continue;
+            }
+            let m = |k: &T| memo[k];
+            let r = match &node {
+                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => x,
+                Node::Sum(ts, k) => {
+                    let mut acc = self.konst(w, *k);
+                    for (a, c) in ts.iter() {
+                        let c = self.konst(w, *c);
+                        let p = self.mul(m(a), c);
+                        acc = self.add(acc, p);
+                    }
+                    acc
+                }
+                Node::Mul(a, b) => self.mul(m(a), m(b)),
+                Node::UDiv(a, b) => self.udiv(m(a), m(b)),
+                Node::SDiv(a, b) => self.sdiv(m(a), m(b)),
+                Node::And(a, b) => self.and(m(a), m(b)),
+                Node::Or(a, b) => self.or(m(a), m(b)),
+                Node::Xor(a, b) => self.xor(m(a), m(b)),
+                Node::Shl(a, b) => self.shl(m(a), m(b)),
+                Node::LShr(a, b) => self.lshr(m(a), m(b)),
+                Node::AShr(a, b) => self.ashr(m(a), m(b)),
+                Node::Eq(a, b) => self.eq(m(a), m(b)),
+                Node::Ult(a, b) => self.ult(m(a), m(b)),
+                Node::Slt(a, b) => self.slt(m(a), m(b)),
+                Node::Concat(a, b) => self.concat(m(a), m(b)),
+                Node::Not(a) => self.not(m(a)),
+                Node::Extract(a, lo) => self.extract(m(a), *lo, w),
+                Node::ZExt(a) => self.zext(m(a), w),
+                Node::SExt(a) => self.sext(m(a), w),
+                Node::Clz(a) => self.clz(m(a)),
+                Node::Ite(c, a, b) => self.ite(m(c), m(a), m(b)),
+            };
+            debug_assert_eq!(self.width(r), w);
+            // (A constructor that gives another width than the node had would be a defect
+            // here: keep the original rather than build an ill-formed term.)
+            memo.insert(x, if self.width(r) == w { r } else { x });
+        }
+        memo[&t]
     }
 
     // ----- evaluation ---------------------------------------------------------

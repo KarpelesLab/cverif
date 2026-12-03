@@ -7,7 +7,7 @@
 //! assertions are about what may never happen (a difference reported in an unchanged pure
 //! function) and the measured rates are printed, not asserted.
 
-use cverif::bindiff::{Assumptions, Comparison, Options, Verdict, compare};
+use cverif::bindiff::{Assumptions, Comparison, Options, Route, Verdict, compare, compare_replayed};
 use cverif::image::Image;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,11 +228,36 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
                 };
                 (parse(&a), parse(&b))
             });
-            compare(&a, &b, progs.as_ref().map(|p| (&p.0, &p.1)), &opts)
+            let c = compare_replayed(&a, &b, progs.as_ref().map(|p| (&p.0, &p.1)), &opts);
+            replays_hold(&c);
+            c
         })
         .unwrap()
         .join()
         .unwrap()
+}
+
+/// Every counterexample that was run on the two functions (by an interpreter that shares
+/// nothing with the comparison) shows the difference the verdict states.
+fn replays_hold(c: &Comparison) {
+    use cverif::bindiff::replay::Replay;
+    for f in &c.funcs {
+        // (Nothing in the corpus is different in a way that execution does not show.)
+        assert!(
+            !matches!(f.verdict, Verdict::Different(_)) || f.replay.is_some(),
+            "{}: DIFFERENT without a counterexample that was run",
+            f.name
+        );
+        match &f.replay {
+            Some(Replay::NotReproduced(how)) => panic!(
+                "{}: {}: running both functions on the counterexample shows no difference: {how}",
+                f.name,
+                f.detail()
+            ),
+            Some(Replay::NotModelled(how)) => eprintln!("{}: counterexample not run: {how}", f.name),
+            _ => {}
+        }
+    }
 }
 
 fn run(a: &Path, b: &Path, src: Option<&Path>) -> Comparison {
@@ -899,6 +924,442 @@ fn linked_firmware() {
             assert!(r.data.is_empty(), "{what} (raw)\n{}", describe(&r));
         }
     }
+}
+
+/// A one-line patch that makes a function longer, so that the code and the constant data
+/// behind it move: the patched function is DIFFERENT, nothing else is reported.
+#[test]
+fn layout_shift_patch() {
+    if !have(GCC) || !have("arm-none-eabi-objcopy") || !have("arm-none-eabi-nm") {
+        eprintln!("skipping: no GNU cross toolchain");
+        return;
+    }
+    let (old, new) = (build_fw("shift-base", &[]), build_fw("shift-m6", &["-DMUTANT=6"]));
+    let c = run(&old.join("fw.elf"), &new.join("fw.elf"), None);
+    assert!(
+        c.funcs
+            .iter()
+            .any(|f| matches!((f.old, f.new), (Some(a), Some(b)) if a.0 != b.0)),
+        "the patch moves nothing\n{}",
+        describe(&c)
+    );
+    assert_eq!(flagged(&c), ["ring_pop"], "{}", describe(&c));
+    assert!(
+        matches!(c.func("ring_pop").unwrap().verdict, Verdict::Different(_)),
+        "{}",
+        describe(&c)
+    );
+    assert!(c.data.is_empty(), "{}", describe(&c));
+}
+
+fn causes_src() -> PathBuf {
+    corpus("bindiff/causes.c")
+}
+
+/// What made a patch of a real firmware look like more than it was: pointers to moved
+/// objects (compared, stored and read back, one of two values, in a table of functions),
+/// code after a call that does not return, a register shifted into another.  With the code
+/// and data moved nothing differs; with the patch, the patched function and the one that
+/// inlines it do, and nothing else.
+#[test]
+fn moved_code_and_data() {
+    for tc in [GCC_M0, GCC_M3, CLANG_M3] {
+        if !tc.available() {
+            continue;
+        }
+        let src = causes_src();
+        let base = tc.build(&src, "-Os", &[]);
+        let c = run(&base, &tc.build(&src, "-Os", &["-DSHIFT"]), None);
+        let what = format!("moved code and data, {}", tc.name);
+        // Known limit: a pointer constant built by movw/movt, stored, read back byte by byte
+        // (another store may have overwritten it) and told from the constant by subtraction
+        // is compared by its number: MAY-DIFFER, never DIFFERENT.
+        let limit: &[&str] = if tc.cc == CLANG { &["store_and_read"] } else { &[] };
+        assert!(paired(&c) >= 8, "{what}\n{}", describe(&c));
+        assert!(got_only(&c, limit), "{what}\n{}", describe(&c));
+        assert!(
+            !c.funcs.iter().any(|f| matches!(f.verdict, Verdict::Different(_))),
+            "{what}\n{}",
+            describe(&c)
+        );
+        assert!(c.data.is_empty(), "{what}\n{}", describe(&c));
+        println!("{}", row(&what, &c));
+
+        let c = run(&base, &tc.build(&src, "-Os", &["-DSHIFT", "-DPATCH"]), None);
+        let what = format!("moved and patched, {}", tc.name);
+        let got = flagged(&c);
+        assert!(
+            got.iter()
+                .all(|g| ["patched", "caller"].contains(g) || limit.contains(g)),
+            "{what}\n{}",
+            describe(&c)
+        );
+        let v = &c.func("patched").unwrap().verdict;
+        assert!(matches!(v, Verdict::Different(_)), "{what}\n{}", describe(&c));
+        assert!(c.data.is_empty(), "{what}\n{}", describe(&c));
+    }
+}
+
+/// Two builds that order a load and a store through pointers of different types differently
+/// differ only where the two overlap: never DIFFERENT, and the caller that calls the function
+/// is not reported for it.
+#[test]
+fn load_store_order() {
+    for tc in [GCC_M3, CLANG_M3] {
+        if !tc.available() {
+            continue;
+        }
+        let src = corpus("bindiff/overlap.c");
+        let c = run(&tc.build(&src, "-Os", &[]), &tc.build(&src, "-O2", &[]), None);
+        let what = format!("load/store order, {}", tc.name);
+        for name in ["adjust", "use"] {
+            let v = &c.func(name).unwrap_or_else(|| panic!("{what}: no {name}")).verdict;
+            assert!(!matches!(v, Verdict::Different(_)), "{what}\n{}", describe(&c));
+        }
+        if let Verdict::MayDiffer(why) = &c.func("adjust").unwrap().verdict {
+            assert!(why.contains("overlaps"), "{what}\n{}", describe(&c));
+            assert!(!flagged(&c).contains(&"use"), "{what}\n{}", describe(&c));
+        }
+        println!("{}", row(&what, &c));
+    }
+}
+
+/// A source for each image: the function whose definition changed is reported as changed in
+/// the source and decided by its machine code; the functions that are the same in both
+/// sources and match them are equivalent through the source.
+#[test]
+fn two_sources() {
+    let tc = GCC_M3;
+    if !tc.available() {
+        return;
+    }
+    let src = causes_src();
+    let (old, new) = (
+        tc.build(&src, "-Os", &[]),
+        tc.build(&src, "-Os", &["-DSHIFT", "-DPATCH"]),
+    );
+    let (a, b) = (load(&old), load(&new));
+    let c = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let parse = |image: &Image, defs: &[&str]| {
+                let copts = cverif::c::Options {
+                    include_dirs: vec![corpus("include")],
+                    defines: defs.iter().map(|d| (d.to_string(), "1".to_string())).collect(),
+                    short_enums: image.short_enums,
+                    ..Default::default()
+                };
+                cverif::c::parse_files(&[causes_src()], &copts).expect("parse C")
+            };
+            let (pa, pb) = (parse(&a, &[]), parse(&b, &["SHIFT", "PATCH"]));
+            compare(&a, &b, Some((&pa, &pb)), &options(Assumptions::default()))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(c.source_changed, ["patched", "shift_code"], "{}", describe(&c));
+    // `caller` calls the patched function: its own code is unchanged, and the report says
+    // what it rests on.
+    assert!(c.source_affected.is_empty(), "{}", describe(&c));
+    let caller = c.func("caller").unwrap();
+    assert!(
+        caller.is_equivalent() && caller.modulo.iter().any(|m| m.0 == "patched" && m.1 == "DIFFERENT"),
+        "{}",
+        describe(&c)
+    );
+    let p = c.func("patched").unwrap();
+    assert!(matches!(p.verdict, Verdict::Different(_)), "{}", describe(&c));
+    assert!(
+        p.via_source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("CHANGED IN SOURCE")),
+        "{}",
+        describe(&c)
+    );
+    for name in ["is_empty", "pick", "checked", "shifted", "dispatch", "store_and_read"] {
+        let f = c.func(name).unwrap();
+        assert!(
+            !matches!(f.verdict, Verdict::Different(_) | Verdict::MayDiffer(_)),
+            "{name}\n{}",
+            describe(&c)
+        );
+    }
+    assert!(got_only(&c, &["patched", "caller"]), "{}", describe(&c));
+}
+
+/// A review with one source per image (tests/corpus/bindiff/review.c): what the sources say
+/// differently is found exactly, and each function is decided by the cheapest means that
+/// decides it.
+#[test]
+fn two_source_review() {
+    let tc = GCC_M3;
+    if !tc.available() {
+        return;
+    }
+    // The two versions as two files, as a reviewer has them: the lines under `#ifdef NEW`
+    // are in the new one only, those under its `#else` in the old one only.
+    let version = |new: bool| -> PathBuf {
+        let text = std::fs::read_to_string(corpus("bindiff/review.c")).unwrap();
+        let mut keep = true;
+        let mut o = String::new();
+        for l in text.lines() {
+            match l.trim() {
+                "#ifdef NEW" => keep = new,
+                "#else" => keep = !new,
+                "#endif" => keep = true,
+                _ if keep => {
+                    o.push_str(l);
+                    o.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let dir = tmp(&format!(
+            "review-{}-{}",
+            if new { "new" } else { "old" },
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("review.c");
+        std::fs::write(&path, o).unwrap();
+        path
+    };
+    let (src_old, src_new) = (version(false), version(true));
+    for level in ["-Os", "-O2"] {
+        let (old, new) = (
+            tc.build(&src_old, level, &["-DOLD"]),
+            tc.build(&src_new, level, &["-DNEW"]),
+        );
+        let (a, b) = (load(&old), load(&new));
+        let (src_old, src_new) = (src_old.clone(), src_new.clone());
+        let c = std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let parse = |image: &Image, file: &Path| {
+                    let copts = cverif::c::Options {
+                        include_dirs: vec![corpus("include")],
+                        short_enums: image.short_enums,
+                        ..Default::default()
+                    };
+                    cverif::c::parse_files(&[file.to_path_buf()], &copts).expect("parse C")
+                };
+                let (pa, pb) = (parse(&a, &src_old), parse(&b, &src_new));
+                compare(&a, &b, Some((&pa, &pb)), &options(Assumptions::default()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let text = format!("{level}\n{}\n{}", describe(&c), c.render());
+        // White space, comments and position are no change; a line number is one, and is
+        // named as such; assembly is compared as text.
+        assert_eq!(
+            c.source_changed,
+            ["asm_changed", "lined", "patched", "quiet", "soft"],
+            "{text}"
+        );
+        let via = |n: &str| c.func(n).unwrap().via_source.clone().unwrap_or_default();
+        assert!(via("lined").contains("line numbers"), "{text}");
+        assert!(!via("patched").contains("line numbers"), "{text}");
+        let verdict = |n: &str| &c.func(n).unwrap().verdict;
+        for n in ["asm_changed", "patched", "inliner", "reads_knob"] {
+            assert!(matches!(verdict(n), Verdict::Different(_)), "{n}\n{text}");
+        }
+        // (The line number is an argument of a function the images do not define.)
+        assert!(
+            matches!(verdict("lined"), Verdict::Different(_) | Verdict::MayDiffer(_)),
+            "{text}"
+        );
+        for n in ["moved", "asm_same", "plain"] {
+            assert!(c.func(n).unwrap().is_equivalent(), "{n}\n{text}");
+        }
+        // The caller of a changed function is equivalent through the source, and says so:
+        // it was not compared as machine code.
+        let caller = c.func("caller").unwrap();
+        assert!(caller.is_equivalent(), "{text}");
+        assert!(caller.modulo.iter().any(|m| m.0 == "patched"), "{text}");
+        assert!(caller.route != Route::Machine, "{text}");
+        // ... but not where it has the changed code in place, with or without a symbol for
+        // the function it came from; nor where a constant or a declaration changed.
+        for n in ["inliner", "reads_knob", "uses_stop"] {
+            assert!(c.source_affected.iter().any(|x| x == n), "{n}\n{text}");
+            assert!(c.func(n).unwrap().route != Route::Source, "{n}\n{text}");
+        }
+        let sc = c.func("soft_caller").unwrap();
+        let calls_soft = sc.modulo.iter().any(|m| m.0 == "soft");
+        assert!(
+            matches!(sc.verdict, Verdict::Different(_)) || (sc.is_equivalent() && calls_soft),
+            "{text}"
+        );
+        if level == "-O2" {
+            assert!(matches!(sc.verdict, Verdict::Different(_)), "{text}");
+        }
+        assert!(
+            !c.source_affected.iter().any(|x| x == "caller" || x == "plain"),
+            "{text}"
+        );
+    }
+}
+
+fn got_only(c: &Comparison, allowed: &[&str]) -> bool {
+    flagged(c).iter().all(|g| allowed.contains(g))
+}
+
+/// The patch review on MicroPython itself (opt-in): `CVERIF_MICROPYTHON` is a built checkout
+/// (see tests/upy.rs), `CVERIF_MICROPYTHON_PATCHED` a second one in which `list_pop` of
+/// py/objlist.c tests `self->len < 2` instead of `self->len == 0`.  Exactly that function
+/// differs; a function that prints the build's version banner may be reported as well.
+#[test]
+#[ignore]
+fn micropython_patch() {
+    let (Ok(old), Ok(new)) = (
+        std::env::var("CVERIF_MICROPYTHON"),
+        std::env::var("CVERIF_MICROPYTHON_PATCHED"),
+    ) else {
+        eprintln!("skipping: CVERIF_MICROPYTHON and CVERIF_MICROPYTHON_PATCHED are not both set");
+        return;
+    };
+    let elf = |root: &str| Path::new(root).join("ports/minimal/build/firmware.elf");
+    let c = run(&elf(&old), &elf(&new), None);
+    println!("{}", row("MicroPython, list_pop patched", &c));
+    let different: Vec<&str> = (c.funcs.iter())
+        .filter(|f| matches!(f.verdict, Verdict::Different(_)))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(different, ["list_pop"], "{}", describe(&c));
+    assert!(got_only(&c, &["list_pop", "pyexec_friendly_repl"]), "{}", describe(&c));
+    assert!(equivalent(&c) * 10 >= paired(&c) * 9, "{}", describe(&c));
+    // Measured: 628 equivalent, 614 of the 640 pairs settled by their instructions alone.
+    assert!(equivalent(&c) >= 620, "{}", row("", &c));
+    let same = (c.funcs.iter()).filter(|f| f.route == Route::SameInstructions).count();
+    assert!(same >= 600, "{same} pairs with the same instructions");
+}
+
+/// Several names for one piece of code.  Identical functions that the linker folds in one
+/// image and not in the other are paired by name and are equivalent, not added, removed or
+/// different, and so are their callers; a change in a caller is still found.  A run-time
+/// routine under two ABI names is one callee.
+#[test]
+fn folded_functions_and_aliases() {
+    let dir = tmp("alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = |cmd: &mut Command| cmd.output().is_ok_and(|o| o.status.success());
+    let alias = |f: &str| corpus("alias").join(f);
+    let cc = |src: &Path, out: &Path, extra: &[&str]| {
+        ok(Command::new(GCC)
+            .args(GCC_M3.flags)
+            .args(["-ffreestanding", "-c"])
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(out))
+    };
+    let uniq = std::process::id();
+    if !have(GCC) {
+        eprintln!("skipping: no GNU cross toolchain");
+        return;
+    }
+    // The division routines: the same callers at two levels, then a changed one.
+    let lib = dir.join(format!("divmod-{uniq}.o"));
+    assert!(cc(&alias("divmod.S"), &lib, &[]));
+    let div = |tag: &str, flags: &[&str]| -> PathBuf {
+        let (o, all) = (
+            dir.join(format!("div-{tag}-{uniq}.o")),
+            dir.join(format!("divall-{tag}-{uniq}.o")),
+        );
+        assert!(cc(&alias("div.c"), &o, flags));
+        assert!(ok(Command::new("arm-none-eabi-ld")
+            .arg("-r")
+            .arg(&o)
+            .arg(&lib)
+            .arg("-o")
+            .arg(&all)));
+        all
+    };
+    let base = div("os", &["-Os"]);
+    let c = run(&base, &div("o2", &["-O2"]), None);
+    assert!(
+        !c.funcs
+            .iter()
+            .any(|f| matches!(f.verdict, Verdict::Different(_) | Verdict::Added | Verdict::Removed)),
+        "division routines\n{}",
+        describe(&c)
+    );
+    let c = run(&base, &div("m1", &["-Os", "-DMUTANT=1"]), None);
+    assert_eq!(flagged(&c), ["qr"], "division routines, mutant\n{}", describe(&c));
+
+    // Folding at link time.
+    if !ok(Command::new("ld.lld").arg("--version")) {
+        eprintln!("skipping the folded functions: no ld.lld");
+        return;
+    }
+    let ext = dir.join(format!("ext-{uniq}.o"));
+    assert!(cc(&alias("ext.c"), &ext, &["-Os"]));
+    let link = |tag: &str, mutant: u32, fold: bool| -> Option<PathBuf> {
+        let (o, elf) = (
+            dir.join(format!("folded-{tag}-{uniq}.o")),
+            dir.join(format!("folded-{tag}-{uniq}.elf")),
+        );
+        let m = format!("-DMUTANT={mutant}");
+        assert!(cc(
+            &alias("folded.c"),
+            &o,
+            &[
+                "-Os",
+                "-fno-inline",
+                "-fno-ipa-icf",
+                "-ffunction-sections",
+                "-DNO_SAME",
+                &m
+            ]
+        ));
+        let mut ld = Command::new("ld.lld");
+        if fold {
+            ld.arg("--icf=all");
+        }
+        ok(ld.args(["-e", "g1"]).arg(&o).arg(&ext).arg("-o").arg(&elf)).then_some(elf)
+    };
+    let (Some(plain), Some(folded), Some(changed)) =
+        (link("plain", 0, false), link("icf", 0, true), link("icf-m1", 1, true))
+    else {
+        eprintln!("skipping the folded functions: ld.lld cannot link for this target");
+        return;
+    };
+    let at = |p: &Path, n: &str| load(p).func(n).map(|s| s.addr);
+    assert_eq!(
+        at(&folded, "f1"),
+        at(&folded, "f2"),
+        "the linker was expected to fold f1 and f2"
+    );
+    assert_ne!(at(&plain, "f1"), at(&plain, "f2"));
+    for (old, new, what) in [
+        (&plain, &folded, "folded in the new image"),
+        (&folded, &plain, "folded in the old image"),
+    ] {
+        let c = run(old, new, None);
+        assert!(flagged(&c).is_empty(), "{what}\n{}", describe(&c));
+        assert!(
+            !c.funcs
+                .iter()
+                .any(|f| matches!(f.verdict, Verdict::Added | Verdict::Removed)),
+            "{what}\n{}",
+            describe(&c)
+        );
+        for name in ["f1", "f2", "g1", "g2", "h"] {
+            let f = c
+                .func(name)
+                .unwrap_or_else(|| panic!("{what}: no {name}\n{}", describe(&c)));
+            assert!(f.is_equivalent(), "{what}: {name}\n{}", describe(&c));
+        }
+        let f1 = c.func("f1").unwrap();
+        assert!(
+            f1.via_source.as_deref().is_some_and(|s| s.starts_with("folded")),
+            "{what}: {:?}\n{}",
+            f1.via_source,
+            describe(&c)
+        );
+    }
+    let c = run(&plain, &changed, None);
+    assert_eq!(flagged(&c), ["g2"], "folded and changed\n{}", describe(&c));
 }
 
 // ----- command line -------------------------------------------------------------------------

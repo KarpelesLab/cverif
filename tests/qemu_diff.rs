@@ -1013,6 +1013,7 @@ fn run_exec(
         Ok(Exit::Call { .. }) => End::Left,
         Ok(Exit::Trap) => End::Trap(*trace.last().unwrap_or(&0)),
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
+        Ok(Exit::Hang) => return Err("endless loop".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");
             return Err(format!("unsupported: {}", s.split(" 0x").next().unwrap_or("")));

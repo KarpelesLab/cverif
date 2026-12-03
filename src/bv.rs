@@ -52,6 +52,8 @@ pub struct Prover {
     bits: HashMap<T, Vec<Lit>>,
     and_cache: HashMap<(Lit, Lit), Lit>,
     xor_cache: HashMap<(Lit, Lit), Lit>,
+    /// Circuits of sums without their constant, by term list in canonical sign (see `sum_base`).
+    sum_cache: HashMap<Box<[(T, u64)]>, Vec<Lit>>,
     syms: Vec<(u32, Vec<Lit>)>,
     loads: HashMap<u32, Vec<LoadByte>>,
     load_index: HashMap<(u32, T), usize>,
@@ -210,6 +212,7 @@ impl Prover {
             bits: HashMap::new(),
             and_cache: HashMap::new(),
             xor_cache: HashMap::new(),
+            sum_cache: HashMap::new(),
             syms: Vec::new(),
             loads: HashMap::new(),
             load_index: HashMap::new(),
@@ -533,6 +536,140 @@ impl Prover {
         self.mux_vec(neg, &nq, &q)
     }
 
+    // ----- sums ----------------------------------------------------------------
+    //
+    // Addresses are sums, and what is asked about them is mostly where one lies relative to
+    // another: `(p - q + 8) <u 4`, `(q - p - 4) <u 8`, `(p - q) == 16`.  Each of these sums is a
+    // different term, and an adder chain of its own tells the solver nothing about how they
+    // relate short of a search.  They are all `±B + k` for one `B = p - q`, so `B` is built
+    // once, and a comparison of `±B + k` with a constant is stated as what it is: `B` lies in
+    // an interval (modulo 2^w) with constant ends.
+
+    /// The circuit of `sum(c * t)` in canonical sign: the bits, and whether they are those
+    /// of the negated sum.  The terms must have been translated.
+    fn sum_base(&mut self, ts: &[(T, u64)], w: usize) -> (Vec<Lit>, bool) {
+        let m = mask(w as u8);
+        // The sign in which the first coefficient is the cheaper multiplier (-x rather than
+        // 0xffffffff * x, but 0x80000001 * x rather than -0x7fffffff * x).
+        let neg = ts.first().is_some_and(|&(_, c)| {
+            let (c, n) = (c & m, c.wrapping_neg() & m);
+            (n.count_ones(), n) < (c.count_ones(), c)
+        });
+        let key: Box<[(T, u64)]> = if neg {
+            ts.iter().map(|&(t, c)| (t, c.wrapping_neg() & m)).collect()
+        } else {
+            ts.iter().map(|&(t, c)| (t, c & m)).collect()
+        };
+        if let Some(b) = self.sum_cache.get(&key) {
+            return (b.clone(), neg);
+        }
+        let mut acc = vec![!self.tt; w];
+        for &(x, c) in key.iter() {
+            let xb = self.bits[&x].clone();
+            if c == m {
+                acc = self.sub(&acc, &xb);
+            } else {
+                let p = self.mul_const(&xb, c);
+                acc = self.add(&acc, &p);
+            }
+        }
+        self.sum_cache.insert(key, acc.clone());
+        (acc, neg)
+    }
+
+    /// `x <u c` for a constant `c`.
+    fn ult_const(&mut self, x: &[Lit], c: u64) -> Lit {
+        let mut acc = !self.tt;
+        for (i, &b) in x.iter().enumerate() {
+            acc = if c >> i & 1 == 1 {
+                self.or(!b, acc)
+            } else {
+                self.and(!b, acc)
+            };
+        }
+        acc
+    }
+
+    /// Is the value of the sum `t` among the `len` values from `first` on (modulo 2^w)?
+    /// `0 < len < 2^w`.
+    fn sum_within(&mut self, tm: &Terms, t: T, first: u64, len: u64) -> Lit {
+        let Node::Sum(ts, k) = tm.node(t) else {
+            unreachable!("a sum")
+        };
+        let (ts, k) = (ts.clone(), *k);
+        let w = tm.width(t) as usize;
+        let m = mask(w as u8);
+        let (b, neg) = self.sum_base(&ts, w);
+        // t = B + k, or t = -B + k.
+        let lo = if neg {
+            k.wrapping_sub(first).wrapping_sub(len).wrapping_add(1) & m
+        } else {
+            first.wrapping_sub(k) & m
+        };
+        let hi = lo.wrapping_add(len) & m;
+        if lo == 0 {
+            self.ult_const(&b, hi)
+        } else if hi == 0 {
+            !self.ult_const(&b, lo)
+        } else {
+            let below = self.ult_const(&b, lo);
+            let under = self.ult_const(&b, hi);
+            if lo < hi {
+                self.and(!below, under)
+            } else {
+                self.or(!below, under)
+            }
+        }
+    }
+
+    /// A comparison of a sum with a constant on its right (where the constructors put it),
+    /// as the interval the sum's base lies in.
+    fn sum_atom(&mut self, tm: &Terms, t: T) -> Option<Lit> {
+        let w = match tm.node(t) {
+            Node::Eq(a, _) | Node::Ult(a, _) | Node::Slt(a, _) => tm.width(*a),
+            _ => return None,
+        };
+        let top = 1u64 << (w - 1);
+        let sum = |x: T| matches!(tm.node(x), Node::Sum(..));
+        let ff = !self.tt;
+        Some(match *tm.node(t) {
+            Node::Eq(a, b) => {
+                let c = tm.as_const(b).filter(|_| sum(a))?;
+                let Node::Sum(ts, k) = tm.node(a) else {
+                    unreachable!("a sum")
+                };
+                let (ts, k) = (ts.clone(), *k);
+                let (base, neg) = self.sum_base(&ts, w as usize);
+                // B + k == c, or -B + k == c (which the constructors do not leave: they give
+                // the sum of an equality a positive leading coefficient).
+                let v = if neg { k.wrapping_sub(c) } else { c.wrapping_sub(k) };
+                let vb: Vec<Lit> = (0..w).map(|i| self.konst(v >> i & 1 == 1)).collect();
+                self.eq(&base, &vb)
+            }
+            Node::Ult(a, b) => match tm.as_const(b).filter(|_| sum(a))? {
+                0 => ff,
+                c => self.sum_within(tm, a, 0, c),
+            },
+            // Signed order is unsigned order with the sign bit flipped.
+            Node::Slt(a, b) => match tm.as_const(b).filter(|_| sum(a))? ^ top {
+                0 => ff,
+                c => self.sum_within(tm, a, top, c),
+            },
+            _ => return None,
+        })
+    }
+
+    /// The terms whose circuits that of `t` is made from.
+    fn deps(tm: &Terms, t: T) -> Vec<T> {
+        if let Node::Eq(a, b) | Node::Ult(a, b) | Node::Slt(a, b) = *tm.node(t)
+            && tm.as_const(b).is_some()
+            && let Node::Sum(ts, _) = tm.node(a)
+        {
+            return ts.iter().map(|x| x.0).collect();
+        }
+        Self::children_of(tm.node(t))
+    }
+
     // ----- term translation -------------------------------------------------
 
     pub fn children_of(n: &Node) -> Vec<T> {
@@ -573,7 +710,7 @@ impl Prover {
                 stack.pop();
                 continue;
             }
-            let missing: Vec<T> = Self::children_of(tm.node(t))
+            let missing: Vec<T> = Self::deps(tm, t)
                 .into_iter()
                 .filter(|k| !self.bits.contains_key(k))
                 .collect();
@@ -589,7 +726,13 @@ impl Prover {
             } else {
                 self.blast_node(tm, t)
             };
-            debug_assert_eq!(b.len(), tm.width(t) as usize);
+            assert!(
+                b.len() == tm.width(t) as usize,
+                "ill-formed term: {} has {} bits but is encoded in {}",
+                tm.show(t),
+                tm.width(t),
+                b.len()
+            );
             self.bits.insert(t, b);
             stack.pop();
         }
@@ -896,18 +1039,16 @@ impl Prover {
                 b
             }
             Node::Sum(ts, k) => {
-                let mut acc: Vec<Lit> = (0..w).map(|i| self.konst(k >> i & 1 == 1)).collect();
-                for &(x, c) in ts.iter() {
-                    let xb = get(self, x);
-                    let m = mask(w as u8);
-                    if c & m == m {
-                        acc = self.sub(&acc, &xb);
-                    } else {
-                        let p = self.mul_const(&xb, c);
-                        acc = self.add(&acc, &p);
-                    }
+                let kb: Vec<Lit> = (0..w).map(|i| self.konst(k >> i & 1 == 1)).collect();
+                let (b, neg) = self.sum_base(&ts, w);
+                if neg {
+                    // -B + k = ~B + k + 1
+                    let nb: Vec<Lit> = b.iter().map(|&l| !l).collect();
+                    let tt = self.tt;
+                    self.adder(&nb, &kb, tt).0
+                } else {
+                    self.add(&b, &kb)
                 }
-                acc
             }
             Node::Mul(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
@@ -966,6 +1107,9 @@ impl Prover {
                 let (a, b) = (get(self, a), get(self, b));
                 self.shift(&a, &b, 2)
             }
+            Node::Eq(..) | Node::Ult(..) | Node::Slt(..) if w == 1 && Self::deps(tm, t) != Self::children_of(&node) => {
+                vec![self.sum_atom(tm, t).expect("a sum against a constant")]
+            }
             Node::Eq(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
                 vec![self.eq(&a, &b)]
@@ -985,7 +1129,20 @@ impl Prover {
                 let (c, a, b) = (get(self, c)[0], get(self, a), get(self, b));
                 self.mux_vec(c, &a, &b)
             }
-            Node::Extract(a, lo) => get(self, a)[lo as usize..lo as usize + w].to_vec(),
+            Node::Extract(a, lo) => {
+                let bits = get(self, a);
+                // (The encoding kept for the operand is of another term: one solver was
+                // used with two term tables, or the operand's own encoding was cut short.)
+                assert!(
+                    lo as usize + w <= bits.len(),
+                    "ill-formed term: bits {lo}..{} of {}, which has {} bits and is encoded in {}",
+                    lo as usize + w,
+                    tm.show(a),
+                    tm.width(a),
+                    bits.len()
+                );
+                bits[lo as usize..lo as usize + w].to_vec()
+            }
             Node::ZExt(a) => {
                 let mut b = get(self, a);
                 b.resize(w, ff);

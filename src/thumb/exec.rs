@@ -7,7 +7,7 @@
 use super::arch::{Need, Profile};
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
-use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{Node, T};
 use std::collections::HashMap;
 
@@ -23,6 +23,9 @@ pub enum Exit {
     Call { name: String },
     /// UDF executed (what `__builtin_trap` compiles to).
     Trap,
+    /// An unconditional branch to itself: the code stays here for ever, doing nothing more
+    /// (what `for (;;) {}` compiles to).
+    Hang,
     /// Stopped on arrival at a cut address (a loop head chosen by the driver).
     Cut(u32),
     /// A system instruction (`cpsid i`, `wfi`, `mrs r0, primask`, ...): an observable event the
@@ -59,6 +62,11 @@ enum Flow {
     Exit(Exit),
 }
 
+/// Where assembly blocks are in the code being run: address -> (name, operand register,
+/// where execution goes on).  See `Machine::blocks`.
+pub type Blocks = HashMap<u32, (String, Option<Reg>, u32)>;
+
+#[derive(Clone)]
 pub struct Machine {
     pub regs: [T; 16],
     /// Floating-point registers s0-s31; d<n> is s<2n+1>:s<2n>.
@@ -69,6 +77,11 @@ pub struct Machine {
     pub profile: Profile,
     /// Why the last [`Exit::Trap`] happened when it was not a UDF: an instruction the core lacks.
     pub trap_why: Option<String>,
+    /// Registers the code read before writing them since this machine started (bit per
+    /// register), and those it has written.  Reads made outside the instruction semantics
+    /// (arguments of a call, the result) are not recorded.
+    pub first_reads: std::cell::Cell<u16>,
+    written: u16,
     pub mem: Mem,
     /// Executed instructions (address, length) on this path.
     pub covered: Vec<(u32, u8)>,
@@ -110,6 +123,11 @@ pub struct Machine {
     pub remap: Option<Remap>,
     pub io: Vec<VolAccess>,
     /// Addresses at which a proof segment may end (loop cut points), or that are being watched.
+    /// Inline assembly statements compared as blocks (see `c::ast::AsmBlock`): where each
+    /// starts, the name of its event, the register of its operand and where execution goes
+    /// on.  The block is not executed.  (An address inside a block is there too, under a name
+    /// no event has: nothing may jump into the middle of one.)
+    pub blocks: std::sync::Arc<Blocks>,
     pub cuts: Vec<u32>,
     /// Number of arrivals at cut addresses after which execution stops.
     pub cut_stop: usize,
@@ -119,8 +137,14 @@ pub struct Machine {
     pub at_start: bool,
     /// Targets of backward jumps taken so far.
     pub back_targets: Vec<u32>,
+    /// Addresses at which a basic block was entered so far: jump targets and what follows a
+    /// conditional branch.
+    pub leaders: Vec<u32>,
     /// Number of events (calls, system instructions) matched so far; kept by the driver.
     pub nev: u32,
+    /// Exploration of a path prefix (`verify::loops`): the number of events after which
+    /// the first backward jump ends the path, as an arrival at its target.
+    pub halt_back: Option<u32>,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// Accesses to the function's stack since tracing was switched on.
@@ -136,6 +160,105 @@ pub struct Machine {
     pub at: u32,
     /// Constant-time obligations of the function being verified (see `crate::ct`).
     pub ct: Option<std::rc::Rc<std::cell::RefCell<crate::ct::Checker>>>,
+    /// Executing an arm of a region being merged: stop (`Exit::Cut`) on arrival here.
+    join: Option<u32>,
+}
+
+/// Most instructions in a conditional region of the machine code that is merged.
+const MAX_REGION_INSNS: usize = 40;
+
+/// Join address standing for "every way through the region returns".
+const JOIN_EXIT: u32 = u32::MAX;
+
+/// Where the instruction at `a` continues, as part of a conditional region: its successors
+/// and whether it may leave the function (a return).  None for what a merged region cannot
+/// contain: calls, backward branches, system instructions, IT blocks.
+fn region_step(image: &Image, a: u32) -> Option<(Vec<u32>, bool)> {
+    if !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
+        return None;
+    }
+    let bytes = image.read(a, 4).or_else(|| image.read(a, 2))?;
+    let insn = decode(bytes, a, false)?;
+    let next = a.wrapping_add(insn.len as u32);
+    Some(match insn.op {
+        Op::B { cond: Cond::Al, target } if target > a => (vec![target], false),
+        Op::B { cond, target } if target > a && cond != Cond::Al => (vec![next, target], false),
+        Op::Cbz { target, .. } if target > a => (vec![next, target], false),
+        Op::B { .. }
+        | Op::Cbz { .. }
+        | Op::Bl { .. }
+        | Op::Blx { .. }
+        | Op::TableBranch { .. }
+        | Op::It { .. }
+        | Op::Bkpt(_)
+        | Op::Svc(_)
+        | Op::Udf
+        | Op::Sys(_)
+        | Op::Unsupported(_) => return None,
+        Op::Bx { .. } => (Vec::new(), true),
+        Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => (Vec::new(), true),
+        Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => (Vec::new(), true),
+        Op::LoadDual { rt, rt2, .. } if rt == 15 || rt2 == 15 => return None,
+        _ => (vec![next], false),
+    })
+}
+
+/// The address at which the two sides of a forward conditional branch (continuing at
+/// `next` and at `target`) meet again, if what lies between is a few instructions without
+/// calls or loops; `JOIN_EXIT` when both sides return from the function within that.
+fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
+    // Instructions reachable without passing `stop`, nearest first: (addresses, all of
+    // them were found, one of them may leave the function).  None: not a region.
+    let reach = |stop: u32, cap: usize| -> Option<(Vec<u32>, bool, bool)> {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut leaves = false;
+        let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+        while let Some(a) = queue.pop_front() {
+            if a == stop || seen.contains(&a) {
+                continue;
+            }
+            if seen.len() >= cap {
+                return Some((seen, false, leaves));
+            }
+            let (succs, exit) = region_step(image, a)?;
+            leaves |= exit;
+            seen.push(a);
+            queue.extend(succs);
+        }
+        Some((seen, true, leaves))
+    };
+    // Branches in a region only go forward, so the nearest address every way passes is
+    // the lowest one that cuts the region off from the function's returns.
+    let mut near = match reach(JOIN_EXIT, MAX_REGION_INSNS) {
+        Some(r) => r,
+        // Something that cannot be merged lies ahead: there may still be a meeting point
+        // before it.
+        None => (collect_ahead(image, next, target), false, true),
+    };
+    near.0.sort_unstable();
+    for &j in &near.0 {
+        if let Some((_, true, false)) = reach(j, MAX_REGION_INSNS) {
+            return Some(j);
+        }
+    }
+    (near.1 && near.2).then_some(JOIN_EXIT)
+}
+
+/// Addresses ahead of a conditional branch that may be where its sides meet: branch
+/// targets and fall-through addresses up to the first instruction a region cannot contain.
+fn collect_ahead(image: &Image, next: u32, target: u32) -> Vec<u32> {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+    while let Some(a) = queue.pop_front() {
+        if seen.contains(&a) || seen.len() >= MAX_REGION_INSNS {
+            continue;
+        }
+        seen.push(a);
+        if let Some((succs, _)) = region_step(image, a) {
+            queue.extend(succs);
+        }
+    }
+    seen
 }
 
 /// One access to the stack frame.
@@ -156,6 +279,8 @@ pub struct MachSnap {
     pub regs: [T; 16],
     pub fregs: [T; 32],
     pub mem: Mem,
+    /// Events matched before this arrival.
+    pub nev: u32,
 }
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
@@ -168,6 +293,9 @@ pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
 pub struct Remap {
     /// Translation applied to the address of every data access.
     pub addr: AddrMap,
+    /// Translation applied to the operands of a comparison: a constant that is a pointer of
+    /// this machine's image, as the pointer to the same thing in the common address space.
+    pub value: AddrMap,
     /// The image data is read from, in the translated address space.
     pub data: std::sync::Arc<Image>,
 }
@@ -243,6 +371,8 @@ impl Machine {
             fpflags,
             profile: Profile::ANY,
             trap_why: None,
+            first_reads: std::cell::Cell::new(0),
+            written: 0,
             mem: Mem::default(),
             covered: Vec::new(),
             data_covered: Vec::new(),
@@ -265,15 +395,19 @@ impl Machine {
             known_indirect: Vec::new(),
             modular: false,
             indirect: None,
+            blocks: Default::default(),
             cuts: Vec::new(),
             cut_stop: usize::MAX,
             cut_snaps: Vec::new(),
             at_start: false,
             back_targets: Vec::new(),
+            leaders: Vec::new(),
             nev: 0,
+            halt_back: None,
             sp_store: false,
             trace: None,
             call_addr: None,
+            join: None,
             visits: None,
             at: entry & !1,
             ct: None,
@@ -336,6 +470,16 @@ impl Machine {
     }
 
     /// Replace the condition flags by unknown values.
+    /// The terms the condition flags are made of: equal before and after means no
+    /// instruction in between set them.
+    pub fn flags_id(&self) -> [T; 4] {
+        match self.flags {
+            Flags::Cmp(a, b) => [a, b, T::MAX, T::MAX],
+            Flags::Fcmp(a, b) => [a, b, T::MAX, T::MAX - 1],
+            Flags::Nzcv(n, z, c, v) => [n, z, c, v],
+        }
+    }
+
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));
@@ -365,6 +509,12 @@ impl Machine {
         load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
     }
 
+    /// The driver is about to read these registers (bit per register) on the code's behalf:
+    /// the arguments of a call.
+    pub fn note_read(&self, mask: u16) {
+        self.first_reads.set(self.first_reads.get() | mask & !self.written);
+    }
+
     /// Address at which execution continues after the current exit.
     pub fn resume_pc(&self) -> u32 {
         self.pc
@@ -375,6 +525,7 @@ impl Machine {
         let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);
         self.regs[14] = clob(ctx, "lr", 32);
         self.regs[12] = clob(ctx, "r12", 32);
+        self.written |= 1 << 12 | 1 << 14;
         let (n, z, c, v) = (
             clob(ctx, "n", 1),
             clob(ctx, "z", 1),
@@ -395,6 +546,7 @@ impl Machine {
         self.regs[3] = clob(ctx, "r3", 32);
         self.regs[12] = clob(ctx, "r12", 32);
         self.regs[14] = clob(ctx, "lr", 32);
+        self.written |= 0xf | 1 << 12 | 1 << 14;
         let (n, z, c, v) = (
             clob(ctx, "n", 1),
             clob(ctx, "z", 1),
@@ -609,10 +761,17 @@ impl Machine {
         self.check_above_sp(ctx, addr, size, true);
     }
 
-    /// An access to the stack must be at or above the stack pointer: the procedure call
+    /// An access to the stack should be at or above the stack pointer: the procedure call
     /// standard gives a function nothing below it, and an interrupt may overwrite what is
     /// there at any time.  (An instruction that stores and moves the stack pointer at once, a
     /// push, is exempt.)
+    ///
+    /// Between two calls and with no exception taken, memory below the stack pointer holds
+    /// what was stored there like any other, and that is how the model runs it: such an
+    /// access does not make the binary compute anything else than the source, so it is
+    /// recorded as a hazard next to the verdict.  With `strict_stack` it is a difference.
+    /// What is below the stack pointer does not survive a call either way
+    /// (`forget_below_sp`), and what a callee must be able to reach has to be above it.
     fn check_above_sp(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
         if self.vol_err.is_some() || self.sp_store {
             return;
@@ -625,9 +784,16 @@ impl Machine {
         }
         let sp = self.regs[13];
         let verb = if write { "stores" } else { "reads" };
+        let hazard = crate::sym::Hazard {
+            pc: self.pc,
+            size,
+            write,
+        };
         if let (Some(d), Some(spd)) = (ctx.tm.as_const(off), ctx.tm.const_diff(sp, self.sp0)) {
             let (d, spd) = (d as u32 as i32, spd as u32 as i32);
-            if d < spd {
+            if d < spd && !ctx.limits.strict_stack {
+                ctx.hazards.insert(hazard);
+            } else if d < spd {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(
                         "binary {verb} {size} byte(s) at offset {d} from its entry stack pointer, below its stack pointer (at offset {spd}; instruction at {:#x})",
@@ -642,6 +808,10 @@ impl Machine {
         let ok = ctx.tm.ule(psp, pa);
         match ctx.check(ok) {
             Ok(()) => {}
+            Err(_) if !ctx.limits.strict_stack => {
+                // Not shown to be at or above the stack pointer.
+                ctx.hazards.insert(hazard);
+            }
             Err(Some(env)) => {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(
@@ -673,17 +843,47 @@ impl Machine {
         if r == 15 {
             ctx.tm.konst(32, self.pc.wrapping_add(4) as u64)
         } else {
+            if self.written >> r & 1 == 0 {
+                self.first_reads.set(self.first_reads.get() | 1 << r);
+            }
             self.regs[r as usize]
         }
     }
 
+    /// Write a register other than the PC.
+    fn put(&mut self, r: Reg, v: T) {
+        self.written |= 1 << r;
+        self.regs[r as usize] = v;
+    }
     /// Write a register; writing the PC is a jump.
     fn set(&mut self, r: Reg, v: T) -> Flow {
         if r == 15 {
             Flow::Jump(v)
         } else {
-            self.regs[r as usize] = v;
+            self.put(r, v);
             Flow::Next
+        }
+    }
+
+    /// The operands of a comparison, as a machine under comparison with another sees them.
+    fn compared(&self, ctx: &mut Ctx, x: T, y: T) -> (T, T) {
+        match &self.remap {
+            Some(r) => ((r.value)(ctx, x), (r.value)(ctx, y)),
+            None => (x, y),
+        }
+    }
+
+    /// The operands of a subtraction or exclusive or of a value that is not a constant with
+    /// one that is: a comparison written without the flags (`p - &object` is zero when the
+    /// two are equal), so the constant is seen as `compared` sees it.  A constant minus a
+    /// constant is arithmetic on an address of this image and stays what it is.
+    fn told_apart(&self, ctx: &mut Ctx, x: T, y: T) -> (T, T) {
+        if self.remap.is_none() || ctx.tm.width(x) != 32 {
+            return (x, y);
+        }
+        match (ctx.tm.as_const(x).is_some(), ctx.tm.as_const(y).is_some()) {
+            (false, true) | (true, false) => self.compared(ctx, x, y),
+            _ => (x, y),
         }
     }
 
@@ -929,6 +1129,12 @@ impl Machine {
                     None => Flow::Next,
                 };
             }
+            // (A pointer told from a constant one by exclusive or.)
+            let (x, y) = if op == DpOp::Eor {
+                self.told_apart(ctx, x, y)
+            } else {
+                (x, y)
+            };
             let tm = &mut ctx.tm;
             let res = match op {
                 DpOp::And => tm.and(x, y),
@@ -953,14 +1159,18 @@ impl Machine {
             match op {
                 DpOp::Sub => {
                     if s {
-                        self.flags = Flags::Cmp(x, y);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cx, cy);
                     }
+                    let (x, y) = self.told_apart(ctx, x, y);
                     ctx.tm.sub(x, y)
                 }
                 DpOp::Rsb => {
                     if s {
-                        self.flags = Flags::Cmp(y, x);
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        self.flags = Flags::Cmp(cy, cx);
                     }
+                    let (x, y) = self.told_apart(ctx, x, y);
                     ctx.tm.sub(y, x)
                 }
                 DpOp::Add => {
@@ -1056,8 +1266,8 @@ impl Machine {
 
     // ----- memory ---------------------------------------------------------------
 
-    fn address(&self, ctx: &mut Ctx, a: Addr) -> (T, Option<(Reg, T)>) {
-        match a {
+    fn address(&self, ctx: &mut Ctx, a: Addr) -> R<(T, Option<(Reg, T)>)> {
+        Ok(match a {
             Addr::Lit(x) => (ctx.tm.konst(32, x as u64), None),
             Addr::Base {
                 rn,
@@ -1073,10 +1283,13 @@ impl Machine {
                         ctx.tm.shl_c(m, shift as u32)
                     }
                 };
+                // (An address is not left a choice between the sides of a merged region.)
+                let base = ctx.settle(base)?;
                 let sum = ctx.tm.add(base, off);
+                let sum = ctx.settle(sum)?;
                 (if index { sum } else { base }, wback.then_some((rn, sum)))
             }
-        }
+        })
     }
 
     /// Is this access one to a volatile object of the source?  Some(true): it is the next
@@ -1338,8 +1551,8 @@ impl Machine {
                     p = ctx.tm.add(p, acc);
                 }
                 let (lo, hi) = (ctx.tm.extract(p, 0, 32), ctx.tm.extract(p, 32, 32));
-                self.regs[rdlo as usize] = lo;
-                self.regs[rdhi as usize] = hi;
+                self.put(rdlo, lo);
+                self.put(rdhi, hi);
                 Flow::Next
             }
             Op::MulHigh {
@@ -1378,29 +1591,29 @@ impl Machine {
                 self.set(rd, v)
             }
             Op::Load { rt, size, signed, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let v = self.rd_mem(ctx, image, a, size);
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 self.exchange = rt == 15;
                 self.set(rt, v)
             }
             Op::Store { rt, size, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let v = self.reg(ctx, rt);
                 let v = ctx.tm.trunc(v, size * 8);
                 self.sp_store = matches!(wb, Some((13, _)));
                 self.wr_mem(ctx, a, size, v);
                 self.sp_store = false;
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 Flow::Next
             }
             Op::LoadDual { rt, rt2, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 if self.misaligned_word(ctx, a) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
@@ -1408,14 +1621,14 @@ impl Machine {
                 let v1 = self.rd_mem(ctx, image, a, 4);
                 let v2 = self.rd_mem(ctx, image, a2, 4);
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
-                self.regs[rt as usize] = v1;
-                self.regs[rt2 as usize] = v2;
+                self.put(rt, v1);
+                self.put(rt2, v2);
                 Flow::Next
             }
             Op::StoreDual { rt, rt2, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 if self.misaligned_word(ctx, a) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
@@ -1426,7 +1639,7 @@ impl Machine {
                 self.wr_mem(ctx, a2, 4, v2);
                 self.sp_store = false;
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 Flow::Next
             }
@@ -1438,6 +1651,7 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                let base = ctx.settle(base)?;
                 if self.misaligned_word(ctx, base) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
@@ -1457,7 +1671,7 @@ impl Machine {
                     }
                 }
                 if wback {
-                    self.regs[rn as usize] = end;
+                    self.put(rn, end);
                 }
                 let mut flow = Flow::Next;
                 for (r, v) in vals {
@@ -1476,6 +1690,7 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                let base = ctx.settle(base)?;
                 if self.misaligned_word(ctx, base) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
@@ -1497,10 +1712,11 @@ impl Machine {
                 }
                 self.sp_store = false;
                 if wback {
-                    self.regs[rn as usize] = end;
+                    self.put(rn, end);
                 }
                 Flow::Next
             }
+            Op::B { cond: Cond::Al, target } if target == self.pc && self.itstate == 0 => Flow::Exit(Exit::Hang),
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
                 if cond != Cond::Al {
@@ -1508,6 +1724,8 @@ impl Machine {
                         format!("the condition of the branch `{insn}` depends on secrets")
                     });
                 }
+                self.leader(next);
+                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1536,6 +1754,8 @@ impl Machine {
                 self.ct_require(ctx, c, crate::ct::Show::Cond, &|| {
                     format!("the condition of the branch `{insn}` depends on secrets")
                 });
+                self.leader(next);
+                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1613,6 +1833,7 @@ impl Machine {
                         cond = ctx.tm.or(cond, c);
                         j += len as usize;
                     }
+                    ctx.fork_kind = 10;
                     if ctx.branch(cond)? {
                         found = Some((entry, members));
                         break;
@@ -1786,16 +2007,25 @@ impl Machine {
             Op::Vfp(v) => self.exec_vfp(ctx, image, v)?,
             Op::Nop => Flow::Next,
             Op::Udf => Flow::Exit(Exit::Trap),
-            Op::Bkpt(n) => Flow::Exit(Exit::Asm {
-                name: format!("bkpt {n}"),
-                arg: None,
-                out: None,
-            }),
-            Op::Svc(n) => Flow::Exit(Exit::Asm {
-                name: format!("svc {n}"),
-                arg: None,
-                out: None,
-            }),
+            // An exception is taken here (or, for the instructions below that wait for one or
+            // let one in, may well be): its frame goes below the stack pointer, and what the
+            // code kept there is gone, as after a call.
+            Op::Bkpt(n) => {
+                self.forget_below_sp(ctx);
+                Flow::Exit(Exit::Asm {
+                    name: format!("bkpt {n}"),
+                    arg: None,
+                    out: None,
+                })
+            }
+            Op::Svc(n) => {
+                self.forget_below_sp(ctx);
+                Flow::Exit(Exit::Asm {
+                    name: format!("svc {n}"),
+                    arg: None,
+                    out: None,
+                })
+            }
             Op::Sys(op) => {
                 let Some(name) = op.event_name() else {
                     return Err(Stop::Unsupported(format!("instruction `{insn}` at {:#x}", self.pc)));
@@ -1813,6 +2043,7 @@ impl Machine {
                     SysOp::Msr { rn, .. } => (Some(self.reg(ctx, rn)), None),
                     _ => (None, None),
                 };
+                self.forget_below_sp(ctx);
                 Flow::Exit(Exit::Asm { name, arg, out })
             }
             Op::Unsupported(_) => {
@@ -1973,7 +2204,23 @@ impl Machine {
                 if addr <= self.pc && ret_to.is_none() && !self.back_targets.contains(&addr) {
                     self.back_targets.push(addr);
                 }
+                if ret_to.is_none() {
+                    self.leader(addr);
+                }
+                let back = addr <= self.pc && ret_to.is_none();
                 self.pc = addr;
+                if back && self.halt_back == Some(self.nev) {
+                    if self.cuts.contains(&addr) {
+                        self.cut_snaps.push(MachSnap {
+                            pc: addr,
+                            regs: self.regs,
+                            fregs: self.fregs,
+                            mem: self.mem.clone(),
+                            nev: self.nev,
+                        });
+                    }
+                    return Ok(Some(Exit::Cut(addr)));
+                }
                 Ok(None)
             }
             Callee::External(name) => {
@@ -2015,6 +2262,209 @@ impl Machine {
         ctx.implied(aligned)
     }
 
+    /// Execute both sides of the undetermined forward branch on `cond` (to `ways.1` when it
+    /// holds, to `ways.0` otherwise) up to `join` and continue with one state in which every
+    /// register, flag and memory cell the sides left differently is a choice on `cond`.
+    /// Some(true): both sides returned from the function.  None, with the state untouched,
+    /// when the region is not merged (see `CExec::merge_arms`); the caller then branches.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_branch(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        cond: T,
+        ways: (u32, u32),
+        join: u32,
+    ) -> R<Option<bool>> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(None);
+        }
+        ctx.check_deadline()?;
+        let narms = ctx.arms.len();
+        let base = self.clone();
+        let outer = ctx.guard();
+        let n = ctx.tm.not(cond);
+        let mut ends = Vec::new();
+        let mut taken = None;
+        let mut clean = true;
+        for (g, start) in [(cond, ways.1), (n, ways.0)] {
+            let mark = ctx.arm_begin(g);
+            self.pc = start;
+            self.join = Some(join);
+            let r = self.run(ctx, image, lr0, classify);
+            // (The machine code has no undefined behaviour to assume away.)
+            clean &= ctx.arm_end(&mark).is_empty();
+            self.join = base.join;
+            ctx.merge_note(|| {
+                format!(
+                    "binary arm {start:#x}..{join:#x}: {}",
+                    match &r {
+                        Ok(Exit::Cut(a)) => format!("stops at {a:#x}"),
+                        Ok(Exit::Return) => "returns".into(),
+                        Ok(_) => "leaves".into(),
+                        Err(e) => format!("{e:?}"),
+                    }
+                )
+            });
+            ends.push(match r {
+                Ok(Exit::Cut(a)) if a == join => Some(false),
+                Ok(Exit::Return) if join == JOIN_EXIT => Some(true),
+                _ => None,
+            });
+            if taken.is_none() {
+                taken = Some(std::mem::replace(self, base.clone()));
+            }
+        }
+        let a = taken.expect("two arms were run");
+        let done = match (ends[0], ends[1]) {
+            (Some(x), Some(y)) if x == y && clean && self.join_state(ctx, image, cond, outer, &base, a) => Some(x),
+            _ => None,
+        };
+        match done {
+            Some(_) => ctx.merge_done(),
+            None => {
+                ctx.merge_note(|| format!("binary: not merged at {:#x}", base.pc));
+                ctx.arms.truncate(narms);
+                *self = base;
+                ctx.merges.1 += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// An instruction of an IT block whose condition `cond` is undetermined: execute it and
+    /// keep its effects where the condition holds.  False when that is not possible (the
+    /// state is untouched).
+    fn merge_conditional(&mut self, ctx: &mut Ctx, image: &Image, cond: T, insn: &Insn) -> R<bool> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(false);
+        }
+        let base = self.clone();
+        let outer = ctx.guard();
+        let narms = ctx.arms.len();
+        let mark = ctx.arm_begin(cond);
+        let r = self.exec(ctx, image, *insn);
+        let clean = ctx.arm_end(&mark).is_empty();
+        let a = std::mem::replace(self, base.clone());
+        // The instruction itself was counted before its condition was looked at.
+        let ok = matches!(r, Ok(Flow::Next))
+            && clean
+            && a.vol_err.is_none()
+            && self.join_state(ctx, image, cond, outer, &base, a);
+        if ok {
+            ctx.merge_done();
+        } else {
+            ctx.arms.truncate(narms);
+            ctx.merges.1 += 1;
+            *self = base;
+        }
+        Ok(ok)
+    }
+
+    /// Make this state, left by the side on which `cond` is false, the state after the
+    /// region whose other side left `a`.  False if the sides differ in more than the values
+    /// of registers, flags and a few memory cells.
+    fn join_state(&mut self, ctx: &mut Ctx, image: &Image, cond: T, outer: T, base: &Self, a: Self) -> bool {
+        let b = &*self;
+        let same = b.itstate == base.itstate
+            && a.itstate == base.itstate
+            && a.exchange == b.exchange
+            && a.resume_jump.is_none()
+            && b.resume_jump.is_none()
+            && a.vol_pos == base.vol_pos
+            && b.vol_pos == base.vol_pos
+            && a.vol_err.is_none()
+            && b.vol_err.is_none()
+            && a.clobbers == b.clobbers
+            && a.io.len() == base.io.len()
+            && b.io.len() == base.io.len()
+            && a.cut_snaps.len() == base.cut_snaps.len()
+            && b.cut_snaps.len() == base.cut_snaps.len()
+            && a.back_targets.len() == base.back_targets.len()
+            && b.back_targets.len() == base.back_targets.len()
+            && a.nev == b.nev
+            && a.sp_store == b.sp_store
+            && a.indirect.is_none()
+            && b.indirect.is_none()
+            && a.call_addr == b.call_addr
+            && a.at_start == b.at_start
+            && a.trace.as_ref().map(Vec::len) == base.trace.as_ref().map(Vec::len)
+            && b.trace.as_ref().map(Vec::len) == base.trace.as_ref().map(Vec::len)
+            && a.regs[13] == b.regs[13]
+            && a.fpflags == b.fpflags
+            && a.trap_why.is_none()
+            && b.trap_why.is_none();
+        if !same {
+            return false;
+        }
+        let mut fregs = self.fregs;
+        for (r, &x) in fregs.iter_mut().zip(&a.fregs) {
+            match ctx.join_value(cond, x, *r) {
+                Some(v) => *r = v,
+                None => return false,
+            }
+        }
+        let mut regs = self.regs;
+        for (r, &x) in regs.iter_mut().zip(&a.regs) {
+            match ctx.join_value(cond, x, *r) {
+                Some(v) => *r = v,
+                None => return false,
+            }
+        }
+        let flags = match (a.flags, self.flags) {
+            (Flags::Cmp(x1, y1), Flags::Cmp(x2, y2)) if x1 == x2 && y1 == y2 => a.flags,
+            _ => {
+                let (n1, z1, c1, v1) = a.nzcv(ctx);
+                let (n2, z2, c2, v2) = self.nzcv(ctx);
+                let tm = &mut ctx.tm;
+                Flags::Nzcv(
+                    tm.ite(cond, n1, n2),
+                    tm.ite(cond, z1, z2),
+                    tm.ite(cond, c1, c2),
+                    tm.ite(cond, v1, v2),
+                )
+            }
+        };
+        let mut scratch = Vec::new();
+        let mut read = |ctx: &mut Ctx, m: &Mem, addr: T, size: u8| load(ctx, image, m, &mut scratch, addr, size);
+        let Some(mem) = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, false, &mut read) else {
+            return false;
+        };
+        self.mem = mem;
+        self.regs = regs;
+        self.fregs = fregs;
+        self.flags = flags;
+        // What each side executed counts where some input takes that side.
+        let n = ctx.tm.not(cond);
+        let (ni, nd) = (base.covered.len(), base.data_covered.len());
+        let mut a = a;
+        let sides = [
+            (cond, a.covered.split_off(ni), a.data_covered.split_off(nd)),
+            (n, self.covered.split_off(ni), self.data_covered.split_off(nd)),
+        ];
+        for (g, insns, data) in sides {
+            let guard = ctx.tm.and(outer, g);
+            ctx.arms.push(Arm {
+                guard,
+                cov: Vec::new(),
+                insns,
+                data,
+            });
+        }
+        for l in a.leaders {
+            self.leader(l);
+        }
+        true
+    }
+
+    fn leader(&mut self, addr: u32) {
+        if !self.leaders.contains(&addr) {
+            self.leaders.push(addr);
+        }
+    }
+
     pub fn run(&mut self, ctx: &mut Ctx, image: &Image, lr0: T, classify: &dyn Fn(u32) -> Callee) -> R<Exit> {
         if let Some(t) = self.resume_jump.take()
             && let Some(exit) = self.jump(ctx, image, t, lr0, classify, None)?
@@ -2024,12 +2474,22 @@ impl Machine {
         loop {
             ctx.step()?;
             let pc = self.pc;
+            if self.join == Some(pc) {
+                return Ok(Exit::Cut(pc));
+            }
             if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
             let in_it = self.itstate & 0xf != 0;
             if let Some(v) = &mut self.visits {
                 *v.entry(pc).or_default() += 1;
+            }
+            if !self.blocks.is_empty()
+                && let Some((name, r, next)) = self.blocks.get(&pc).cloned()
+            {
+                let arg = r.map(|r| self.regs[r as usize]);
+                self.pc = next;
+                return Ok(Exit::Asm { name, arg, out: None });
             }
             if !self.cuts.is_empty() {
                 if !self.at_start && !in_it && self.cuts.contains(&pc) {
@@ -2038,6 +2498,7 @@ impl Machine {
                         regs: self.regs,
                         fregs: self.fregs,
                         mem: self.mem.clone(),
+                        nev: self.nev,
                     });
                     if self.cut_snaps.len() >= self.cut_stop {
                         return Ok(Exit::Cut(pc));
@@ -2084,9 +2545,50 @@ impl Machine {
                     self.pc = next;
                     continue;
                 }
+                if ctx.merge && self.ct.is_none() && self.merge_conditional(ctx, image, c, &insn)? {
+                    self.pc = next;
+                    continue;
+                }
+                ctx.fork_kind = 9;
                 if !ctx.branch(c)? {
                     self.pc = next;
                     continue;
+                }
+            } else if ctx.merge && self.ct.is_none() {
+                // A short forward branch over code without calls: both sides at once.
+                // (Not under constant-time obligations: each branch condition is checked.)
+                let branch = match insn.op {
+                    Op::B { cond, target } if cond != Cond::Al && target > pc => {
+                        Some((self.cond_term(ctx, cond), target))
+                    }
+                    Op::Cbz { nonzero, rn, target } if target > pc => {
+                        let v = self.reg(ctx, rn);
+                        let zero = ctx.tm.konst(32, 0);
+                        let z = ctx.tm.eq(v, zero);
+                        Some((if nonzero { ctx.tm.not(z) } else { z }, target))
+                    }
+                    _ => None,
+                };
+                if let Some((c, target)) = branch {
+                    let join = match ctx.bin_joins.get(&pc) {
+                        Some(j) => *j,
+                        None => {
+                            let j = region_join(image, next, target);
+                            ctx.bin_joins.insert(pc, j);
+                            j
+                        }
+                    };
+                    if let Some(join) = join
+                        && let Some(returned) = self.merge_branch(ctx, image, lr0, classify, c, (next, target), join)?
+                    {
+                        self.leader(next);
+                        if returned {
+                            return Ok(Exit::Return);
+                        }
+                        self.leader(join);
+                        self.pc = join;
+                        continue;
+                    }
                 }
             }
             // Decided once the condition has passed: an UNDEFINED instruction that fails its

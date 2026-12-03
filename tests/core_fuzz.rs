@@ -786,6 +786,161 @@ fn constructors_small_widths_exhaustive() {
     }
 }
 
+/// `Terms::subst`: replacing a term by the constant it equals under an assignment, and a
+/// one-bit term by its truth value, changes no value under that assignment.  This is what
+/// the prover's use of path facts rests on (`Ctx::check`).  Random trees at machine widths,
+/// and every assignment at small widths.
+#[test]
+fn substitution_of_known_terms() {
+    let mut r = Rng::new(seed(7));
+    for round in 0..iters(60) {
+        let small = round % 2 == 0;
+        let w = if small {
+            r.pick(&[2u8, 3, 4])
+        } else {
+            r.pick(&[8u8, 16, 32])
+        };
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: true,
+            maxw: 2 * w,
+        };
+        let all: Vec<REnv> = if small {
+            (0..1u64 << (2 * w))
+                .flat_map(|a| [a, a | 1 << 62])
+                .map(|a| REnv {
+                    exhaustive: Some(a),
+                    ..REnv::new(0)
+                })
+                .collect()
+        } else {
+            envs(round, 24)
+        };
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for _ in 0..60 {
+            let (ew, d0) = (r.pick(&cfg.widths), 2 + r.below(3) as u32);
+            let e = generate(&mut r, ew, d0, &cfg);
+            // What is "known": two terms of the same symbols, one of them a condition.
+            let (d1, d2) = (1 + r.below(2) as u32, 1 + r.below(2) as u32);
+            let known = [generate(&mut r, 1, d1, &cfg), generate(&mut r, w, d2, &cfg)];
+            let t = build(&e, &mut tm, &mut sy);
+            let kt: Vec<T> = known.iter().map(|k| build(k, &mut tm, &mut sy)).collect();
+            for env in &all {
+                let (vals, tenv) = reference(&[&e, &known[0], &known[1]], env, &tm, &sy);
+                let mut map = HashMap::new();
+                for (i, &k) in kt.iter().enumerate() {
+                    if !matches!(tm.node(k), Node::Const(_)) {
+                        let c = tm.konst(tm.width(k), vals[i + 1]);
+                        map.insert(k, c);
+                    }
+                }
+                let t2 = tm.subst(t, &map, &mut HashMap::new());
+                assert_eq!(tm.width(t2), tm.width(t));
+                let got = tm.eval(t2, &tenv, &mut HashMap::new());
+                assert_eq!(
+                    got,
+                    vals[0],
+                    "substitution changed a value\n  term: {}\n  after: {}",
+                    tm.show(t),
+                    tm.show(t2)
+                );
+            }
+        }
+    }
+}
+
+/// Choices on one condition, as state merging builds them (a value that is one thing where
+/// a branch condition holds and another elsewhere, nested and combined), and their
+/// resolution once the condition is decided: `Terms::resolve` must agree with the term it
+/// was given wherever the condition has the value assumed.
+#[test]
+fn merged_choices_exhaustive() {
+    let mut r = Rng::new(seed(9));
+    for round in 0..iters(40) {
+        let w = r.pick(&[2u8, 3, 4]);
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: false,
+            maxw: 2 * w,
+        };
+        let all: Vec<REnv> = (0..1u64 << (2 * w))
+            .flat_map(|a| [a, a | 1 << 62])
+            .map(|a| REnv {
+                exhaustive: Some(a),
+                ..REnv::new(0)
+            })
+            .collect();
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for _ in 0..120 {
+            let c = if r.below(3) == 0 {
+                Sym(1, 0)
+            } else {
+                gen_cmp(&mut r, 1, &cfg)
+            };
+            let tw = r.pick(&[w, w, 1]);
+            let g = |r: &mut Rng, w: u8| {
+                let d = r.below(3) as u32;
+                generate(r, w, d, &cfg)
+            };
+            let k = |r: &mut Rng, w: u8| Const(w, edge(r, w));
+            let pick = |a: E, b: E| Ite(bx(c.clone()), bx(a), bx(b));
+            let e = match r.below(10) {
+                0 => pick(pick(g(&mut r, tw), g(&mut r, tw)), g(&mut r, tw)),
+                1 => pick(g(&mut r, tw), pick(g(&mut r, tw), g(&mut r, tw))),
+                2 => pick(k(&mut r, 1), g(&mut r, 1)),
+                3 => pick(g(&mut r, 1), k(&mut r, 1)),
+                4 => bin(B::Eq, pick(k(&mut r, w), g(&mut r, w)), k(&mut r, w)),
+                5 => bin(B::Eq, pick(g(&mut r, w), k(&mut r, w)), k(&mut r, w)),
+                6 => bin(
+                    B::Add,
+                    pick(g(&mut r, tw), g(&mut r, tw)),
+                    pick(g(&mut r, tw), g(&mut r, tw)),
+                ),
+                7 => {
+                    let both = bin(B::And, c.clone(), gen_cmp(&mut r, 1, &cfg));
+                    Ite(bx(both), bx(pick(g(&mut r, tw), g(&mut r, tw))), bx(g(&mut r, tw)))
+                }
+                8 => Ite(
+                    bx(Un(U::Not, bx(c.clone()))),
+                    bx(g(&mut r, tw)),
+                    bx(pick(g(&mut r, tw), g(&mut r, tw))),
+                ),
+                _ => bin(
+                    B::Ult,
+                    pick(g(&mut r, w), g(&mut r, w)),
+                    pick(k(&mut r, w), g(&mut r, w)),
+                ),
+            };
+            let what = format!("merged choice w={w} round {round}");
+            assert_sound(&e, &mut tm, &mut sy, &all, &what);
+            let (t, ct) = (build(&e, &mut tm, &mut sy), build(&c, &mut tm, &mut sy));
+            for value in [false, true] {
+                let res = tm.resolve(t, ct, value, &mut HashMap::new());
+                for env in &all {
+                    let (want, tenv) = reference(&[&e, &c], env, &tm, &sy);
+                    if (want[1] == 1) != value {
+                        continue;
+                    }
+                    let got = tm.eval(res, &tenv, &mut HashMap::new());
+                    assert_eq!(
+                        got,
+                        want[0],
+                        "{what}: resolved for condition {value}\n  expr: {e:?}\n  cond: {c:?}\n  term: {}\n  resolved: {}",
+                        tm.show(t),
+                        tm.show(res)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Loads, their pieces and their reassembly: the rules that split and merge memory reads.
 #[test]
 fn constructors_memory_shapes() {
@@ -1953,11 +2108,14 @@ fn normal_form_shape(r: &mut Rng, n: u8) -> E {
             1 => bin(B::SDiv, zx(a, w), Const(w, r.next() & mk(w))),
             _ => bin(B::SDiv, Extract(bx(p), 0, n + 1), zx(b, n + 1)),
         },
-        9 => bin(
-            B::SDiv,
-            if r.below(2) == 0 { a } else { sxt(a, w) },
-            Const(if r.below(2) == 0 { n } else { w }, 0),
-        ),
+        // (Both operands of one width: the terms refuse anything else.)
+        9 => {
+            if r.below(2) == 0 {
+                bin(B::SDiv, a, Const(n, 0))
+            } else {
+                bin(B::SDiv, sxt(a, w), Const(w, 0))
+            }
+        }
         // Sign extension of sums that cannot (or can) overflow.
         10 => {
             let k = n + r.below(2) as u8;
@@ -1977,7 +2135,9 @@ fn normal_form_shape(r: &mut Rng, n: u8) -> E {
         // Disjoint or overlapping bits.
         13 => {
             let j = 1 + r.below(n as u64 - 1) as u8;
-            let lo = zx(Extract(bx(b), 0, j + r.below(2) as u8 - r.below(2) as u8), n);
+            // (One bit more or fewer than j, but never none: there is no value of width 0.)
+            let lw = (j + r.below(2) as u8 - r.below(2) as u8).max(1);
+            let lo = zx(Extract(bx(b), 0, lw), n);
             bin(B::Or, ShC(0, bx(a), j as u32), lo)
         }
         // A wide value put back together from its halves, with and without a correction.
@@ -2950,4 +3110,100 @@ fn memory_reads_through_unrelated_stores() {
         aligned_reads > 50,
         "aligned reads were resolved word by word only {aligned_reads} times"
     );
+}
+
+/// Comparisons of a sum with a constant, which the bit-blaster states as an interval the
+/// sum's base lies in (`Prover::sum_atom`): every atom, and every implication between two
+/// atoms over sums that differ by sign and constant, is decided as exhaustive evaluation
+/// says.  The terms are built through the constructors, so whatever shape they leave is
+/// what is tested.
+#[test]
+fn sums_against_constants() {
+    let mut r = Rng::new(seed(40));
+    let (mut proved, mut refuted) = (0u32, 0u32);
+    for _ in 0..iters(150) {
+        let w = r.pick(&[1u8, 2, 3, 4, 5]);
+        let m = mk(w);
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let (a, b) = (tm.sym("a", w), tm.sym("b", w));
+        let ids: Vec<u32> = [a, b]
+            .iter()
+            .map(|&t| match *tm.node(t) {
+                Node::Sym(id) => id,
+                _ => unreachable!(),
+            })
+            .collect();
+        // One base, used with both signs and several constants.
+        let coef = |r: &mut Rng| match r.below(4) {
+            0 => 1,
+            1 => m,
+            _ => r.below(m + 1),
+        };
+        let (ca, cb) = (coef(&mut r), coef(&mut r));
+        let atom = |r: &mut Rng, tm: &mut Terms| {
+            let (sa, sb) = (tm.scale(a, ca), tm.scale(b, cb));
+            let mut s = tm.add(sa, sb);
+            if r.below(2) == 0 {
+                s = tm.neg(s);
+            }
+            let s = tm.add_const(s, r.below(m + 1));
+            let c = tm.konst(
+                w,
+                if r.below(3) == 0 {
+                    edge(r, w) & m
+                } else {
+                    r.below(m + 1)
+                },
+            );
+            let t = match r.below(5) {
+                0 => tm.ult(s, c),
+                1 => tm.ult(c, s),
+                2 => tm.slt(s, c),
+                3 => tm.slt(c, s),
+                _ => tm.eq(s, c),
+            };
+            if r.below(2) == 0 { tm.not(t) } else { t }
+        };
+        for _ in 0..12 {
+            let n = r.below(3) as usize;
+            let assume: Vec<T> = (0..n).map(|_| atom(&mut r, &mut tm)).collect();
+            let goal = atom(&mut r, &mut tm);
+            let mut valid = true;
+            for x in 0..=m {
+                for y in 0..=m {
+                    let mut env = Env::default();
+                    env.syms.insert(ids[0], x);
+                    env.syms.insert(ids[1], y);
+                    let mut memo = HashMap::new();
+                    if assume.iter().all(|&t| tm.eval(t, &env, &mut memo) == 1) && tm.eval(goal, &env, &mut memo) == 0 {
+                        valid = false;
+                    }
+                }
+            }
+            match p.prove(&mut tm, &assume, goal) {
+                Verdict::Proved => {
+                    assert!(
+                        valid,
+                        "proved, but false for some input: {} from {:?}",
+                        tm.show(goal),
+                        assume
+                    );
+                    proved += 1;
+                }
+                Verdict::Refuted(env) => {
+                    assert!(!valid, "refuted, but valid: {}", tm.show(goal));
+                    let mut memo = HashMap::new();
+                    assert!(
+                        assume.iter().all(|&t| tm.eval(t, &env, &mut memo) == 1),
+                        "model breaks an assumption"
+                    );
+                    assert_eq!(tm.eval(goal, &env, &mut memo), 0, "model satisfies the goal");
+                    refuted += 1;
+                }
+                Verdict::Unknown => panic!("undecided: {}", tm.show(goal)),
+            }
+        }
+    }
+    assert!(proved > 50 && refuted > 50, "{proved} proved, {refuted} refuted");
 }

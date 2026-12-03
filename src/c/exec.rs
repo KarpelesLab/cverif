@@ -4,7 +4,7 @@
 
 use super::ast::*;
 use crate::image::{Image, SymKind};
-use crate::sym::{Ctx, Escaped, Event, Mem, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Ctx, Escaped, Event, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +15,10 @@ pub mod asm;
 pub struct CEnv<'a> {
     pub prog: &'a Program,
     pub global_addr: Vec<Option<u32>>,
+    /// Structures the compiler broke up into one object per member (LLVM's `name.0`,
+    /// `name.1`, ...): (offset in the structure, size, address) of each part.  Such a structure
+    /// has no address; only its members do.
+    pub split: HashMap<u32, Vec<(u32, u32, u32)>>,
     pub func_addr: Vec<Option<u32>>,
     pub str_addr: Vec<Option<u32>>,
     /// Read-only data as the *source* defines it: (address, bytes).
@@ -35,6 +39,19 @@ pub struct CEnv<'a> {
     pub targets: Vec<(u32, u32)>,
     /// Source functions that several symbols of the image could be: (function, candidate addresses).
     pub ambiguous: Vec<(u32, Vec<u32>)>,
+    /// Further addresses at which the image has the code of a source function under the
+    /// function's own name, beyond `func_addr` (filled in by the verifier, see
+    /// `verify::resolve_ambiguous`): address -> function.  Each is verified against the
+    /// source on its own, and a call the binary makes to any of them is the call the source
+    /// makes to the function.
+    pub copies: HashMap<u32, u32>,
+    /// Names without a definition in the source that the symbol table gives to several
+    /// addresses whose code is not the same instructions: (name -> number of addresses).
+    /// A call compared under such a name assumes that they are one function.
+    pub one_name: HashMap<String, u32>,
+    /// Every address of a name without a definition in the source that the symbol table
+    /// gives to several addresses: (address, name).
+    pub several: Vec<(u32, String)>,
     /// Initialised pointers to string literals that do not point to the literal's bytes.
     pub data_notes: Vec<String>,
     /// Objects with internal linkage that the program never writes and whose address it never
@@ -44,16 +61,46 @@ pub struct CEnv<'a> {
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
+    /// Those of the program's functions that stand for C library functions (see
+    /// `is_library`) and can be compared as calls, whether or not `callable` is in use.
+    pub library: Vec<bool>,
+    /// Per function and parameter, the values its callers pass when the function can only
+    /// be entered from them (see `c::callers`; filled in by the verifier).
+    pub callers: crate::c::callers::Callers,
+    /// Functions the binary only has as a clone GCC specialised for its callers
+    /// (`f.isra.0`, `f.constprop.0`): the clone's symbol (filled in by the verifier, which
+    /// says how such code is compared).
+    pub clones: HashMap<u32, String>,
+    /// A function the source only declares whose symbol is at the address of a function the
+    /// source defines (`__attribute__((alias))`, a linker-script alias): another name of
+    /// that definition, and a call to it is a call to the definition.
+    pub alias_of: Vec<Option<u32>>,
+    /// For a function symbol that shares its address with others: the one name by which
+    /// calls to that code are compared (the first in the symbol table, which is the name
+    /// the binary's side of a call gets).
+    pub canon: HashMap<String, String>,
+    /// For each function and parameter: a pointer the function only borrows (see
+    /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
+    pub borrowed: Vec<Vec<bool>>,
     /// Functions whose code in this binary callers may not rely on: an object file defines
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
     pub replaceable: Vec<bool>,
+    /// For each function of `library`: whether the program's definition was proved to do
+    /// what the library function of that name does (filled in by the verifier), and if it
+    /// was found not to, how it differs.
+    /// Every call the binary makes into code of the image is followed, whatever its name
+    /// (set while a library routine is verified against its contract: what such a routine
+    /// expects of the routines it calls may be more than their contracts say).
+    pub follow_code: bool,
+    /// Linker stubs (see `verify::veneers`): the address of each and where it jumps.
+    pub veneers: HashMap<u32, u32>,
+    pub library_proved: Vec<bool>,
+    pub library_differs: Vec<(u32, String)>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
-    /// Memory keeps the type it is first accessed with (see `verify::Options`).
-    pub typed_memory: bool,
     /// How the compiler had the text of `asm` statements assembled.
-    pub asm_target: crate::thumb::asm::Target,
+    pub asm_target: crate::thumb::assembler::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
     pub profile: crate::thumb::arch::Profile,
     /// Modifiable objects with internal linkage that a relocatable object does not contain at
@@ -77,6 +124,44 @@ pub struct CEnv<'a> {
     /// and removed), by id: an address of their own in `GHOST_FUNCS`, so that a constant table
     /// pointing to them has contents and a call through it runs their source.
     pub ghost_funcs: HashMap<u32, u32>,
+    /// Which type-based aliasing rules the source is held to.
+    pub aliasing: Aliasing,
+}
+
+impl CEnv<'_> {
+    /// A function of the program that its callers were compiled to treat as the C library
+    /// function of that name.
+    ///
+    /// In a hosted program `memcpy`, `memmove` and `memset` are reserved names: the compiler
+    /// gives a call to one of them the library's meaning whether or not the program defines
+    /// the function (clang turns a call to the program's `memcpy` into `__aeabi_memcpy`, or
+    /// into loads and stores).  Such a call is therefore the library call on the source side
+    /// as well; the definition is verified against its own code like any function.
+    pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
+        self.hosted
+            && f.body.is_some()
+            && !f.is_static
+            && f.ty.params.len() == 3
+            && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+    }
+}
+
+/// How much of "an object is only accessed with its own type" the source is held to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Aliasing {
+    /// Nothing: the code was compiled with `-fno-strict-aliasing`.
+    Off,
+    /// What C11 6.5p6-7 says: a declared object has its declared type, and memory is not read
+    /// with a type incompatible with the one it was last stored with.  Allocated storage may
+    /// be given a new type by storing to it.
+    Standard,
+    /// What GCC and clang implement under `-fstrict-aliasing`: in addition, two accesses
+    /// through incompatible types, one of them a store, do not touch the same memory in
+    /// whatever order they come.  This is how the compilers justify moving a store across a
+    /// load or another store, and it is all they know: they do not track which stores give
+    /// allocated storage a new type.
+    #[default]
+    Compiler,
 }
 
 /// Addresses given to source functions the binary does not contain.
@@ -281,12 +366,23 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             } else if gcc.len() == 1 && same_name(false).len() == 1 {
                 Some(gcc[0].1.addr)
             } else {
+                // Several of that name: GCC numbers them in the order it emits them, which
+                // is not the order of their declarations (and what a function's literal
+                // pool points at may be a neighbour the object is reached from).  Only the
+                // size tells them apart: the one of this object's size, if the name has one
+                // object of that size.  Otherwise it stays unbound, and what uses it is
+                // reported as not verified.
+                let size = prog.size_of(g.ty);
+                let sized: Vec<u32> = (gcc.iter())
+                    .filter(|(_, s)| Some(s.size) == size)
+                    .map(|(_, s)| s.addr)
+                    .collect();
                 let peers = same_name(false);
-                // Positional matching is only safe when the file is known to be this unit's.
+                let alike = (peers.iter())
+                    .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
+                    .count();
                 let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(unit)) || prog.units.len() == 1;
-                (sure && !gcc.is_empty() && gcc.len() == peers.len())
-                    .then(|| peers.iter().position(|&j| j == i).map(|k| gcc[k].1.addr))
-                    .flatten()
+                (sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1).then(|| sized[0])
             }
         } else {
             let cands: Vec<&crate::image::Symbol> = objects()
@@ -375,6 +471,17 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
                     .collect();
                 full.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
                 fs.extend((0..p.funcs.len() as u32).filter(|&f| words.contains(&*p.funcs[f as usize].name)));
+            }
+            EK::AsmBlock(a) => {
+                let words: HashSet<&str> = a
+                    .name
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+                    .collect();
+                full.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
+                fs.extend((0..p.funcs.len() as u32).filter(|&f| words.contains(&*p.funcs[f as usize].name)));
+                if let Some(x) = &a.input {
+                    walk(p, x, false, full, deref, fs);
+                }
             }
             EK::Deref(ptr) if !addr => {
                 let mut q: &Expr = ptr;
@@ -574,6 +681,7 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 // Whatever an `asm` statement gets (an lvalue, a value, a memory operand) is
                 // out of sight: its objects and pointers escape.
                 EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| self.rv(&o.expr)),
+                EK::AsmBlock(a) => a.input.iter().for_each(|x| self.rv(x)),
                 EK::Load(l) => self.lv(l),
                 EK::Local(l) => {
                     self.dirty.insert((self.f, *l));
@@ -765,6 +873,7 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
         EK::Compound { items, .. } => items.iter().map(|(_, x)| x).collect(),
         EK::Call(f, args) => std::iter::once(&**f).chain(args.iter()).collect(),
         EK::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|o| &o.expr).collect(),
+        EK::AsmBlock(a) => a.input.iter().collect(),
     }
 }
 
@@ -1015,6 +1124,7 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
                 args.iter().for_each(|x| rv(x, out, w));
             }
             EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| rv(&o.expr, out, w)),
+            EK::AsmBlock(a) => a.input.iter().for_each(|x| rv(x, out, w)),
         }
     }
     let mut out = HashSet::new();
@@ -1083,7 +1193,9 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 impl<'a> CEnv<'a> {
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
+        crate::timing::mark("environment: start");
         let binding = bind_symbols(prog, image);
+        crate::timing::mark("environment: bind symbols");
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
         let mut ext_funcs = HashMap::new();
@@ -1130,6 +1242,7 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
+        crate::timing::mark("environment: functions");
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
@@ -1160,14 +1273,25 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
+        // Labels the compiler made up for literals (`.L.str.12`, which clang keeps in the
+        // symbol table of position-independent objects) do not name objects of the program.
         let in_object = |a: u32| {
-            image
-                .symbols
-                .iter()
-                .any(|s| s.kind == SymKind::Object && s.size > 0 && a >= s.addr && a - s.addr < s.size)
+            (image.symbols.iter()).any(|s| {
+                s.kind == SymKind::Object
+                    && s.size > 0
+                    && a >= s.addr
+                    && a - s.addr < s.size
+                    && !s.name.starts_with(".L")
+            })
         };
+        // (The same literal occurs once per translation unit that includes its header.)
+        let mut placed: HashMap<&[u8], Option<u32>> = HashMap::new();
         for (i, lit) in prog.strings.iter().enumerate() {
             if str_addr[i].is_some() || lit.is_empty() {
+                continue;
+            }
+            if let Some(a) = placed.get(&lit[..]) {
+                str_addr[i] = *a;
                 continue;
             }
             str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
@@ -1181,7 +1305,9 @@ impl<'a> CEnv<'a> {
                 }
                 None
             });
+            placed.insert(&lit[..], str_addr[i]);
         }
+        crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
         // An object whose symbol is smaller than the source's object is stored in a
         // representation of the compiler's own (LLVM shrinks a static that only ever holds its
@@ -1290,6 +1416,7 @@ impl<'a> CEnv<'a> {
             sealed,
             holders,
             ranges,
+            split: split_globals(prog, image, &global_addr),
             global_addr,
             func_addr,
             str_addr,
@@ -1303,11 +1430,24 @@ impl<'a> CEnv<'a> {
             frozen: Vec::new(),
             ambiguous: binding.ambiguous,
             ghost_funcs,
+            copies: HashMap::new(),
+            one_name: HashMap::new(),
+            several: Vec::new(),
             data_notes,
             callable: Vec::new(),
+            library: Vec::new(),
+            callers: Default::default(),
+            clones: HashMap::new(),
+            alias_of: Vec::new(),
+            canon: HashMap::new(),
+            borrowed: Vec::new(),
             replaceable: Vec::new(),
+            follow_code: false,
+            veneers: HashMap::new(),
+            library_proved: Vec::new(),
+            library_differs: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
-            typed_memory: false,
+            aliasing: Aliasing::default(),
             asm_target: asm::asm_target(image),
             profile: image.profile,
         };
@@ -1355,6 +1495,7 @@ impl<'a> CEnv<'a> {
             .map(|s| (s.addr, s.addr + s.data.len() as u32))
             .collect();
         env.merge_rom_ranges();
+        crate::timing::mark("environment: constants");
         env
     }
 
@@ -1375,6 +1516,28 @@ impl<'a> CEnv<'a> {
             }
         }
         self.no_store.clear();
+        // Nothing the program may store to lives in memory the image marks read-only: what is
+        // there is code, objects defined `const`, string literals and the compiler's own
+        // constants.  (Taken as a whole where that is a handful of ranges; an object file
+        // with a section per function has too many to state for every store.)
+        let mut ro = self.ro_segments.clone();
+        ro.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (lo, hi) in ro {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 + 64 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        if merged.len() <= 4 {
+            // (Constants the source has and the image does not are placed outside it.)
+            let outside: Vec<(u32, u32)> = (self.rom_ranges.iter().copied())
+                .filter(|r| !merged.iter().any(|s| r.0 >= s.0 && r.1 <= s.1))
+                .collect();
+            self.no_store = merged;
+            self.no_store.extend(outside);
+            return;
+        }
         for i in 0..self.rom_ranges.len() {
             let (lo, hi) = self.rom_ranges[i];
             let seg = self.ro_segments.iter().find(|s| lo >= s.0 && hi <= s.1);
@@ -1585,6 +1748,117 @@ fn clz64(ctx: &mut Ctx, v: T) -> T {
     ctx.tm.ite(hz, a, b)
 }
 
+/// The operands that stand beside the old value (`EK::Prev`) in the new value of a compound
+/// assignment, from left to right.  False if the old value is not reached through
+/// conversions, unary and binary operators only (nothing is then evaluated ahead).
+fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+    fn has_prev(e: &Expr) -> bool {
+        matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
+    }
+    match &e.kind {
+        EK::Prev => true,
+        EK::Bin(_, a, b) => match (has_prev(a), has_prev(b)) {
+            (true, false) => {
+                let ok = beside_prev(a, out);
+                out.push(b);
+                ok
+            }
+            (false, true) => {
+                out.push(a);
+                beside_prev(b, out)
+            }
+            _ => false,
+        },
+        _ => {
+            let kids = e.children();
+            kids.len() == 1 && beside_prev(kids[0], out)
+        }
+    }
+}
+
+/// Library functions of one `int` whose value a compiler of a hosted program computes itself
+/// (GCC and clang treat them as built-in): the value, as both sides of a proof see it.
+/// `isdigit` and `isascii` are specified to return "non-zero"; the value here is the one the
+/// compilers produce, 1 (see `Ctx::library_values` for a binary that calls the library).
+pub fn library_value(ctx: &mut Ctx, name: &str, v: T) -> Option<T> {
+    if ctx.tm.width(v) != 32 {
+        return None;
+    }
+    let tm = &mut ctx.tm;
+    Some(match name {
+        "isdigit" => {
+            let d = tm.add_const(v, (-48i64) as u64);
+            let ten = tm.konst(32, 10);
+            let b = tm.ult(d, ten);
+            tm.zext(b, 32)
+        }
+        "isascii" => {
+            let lim = tm.konst(32, 128);
+            let b = tm.ult(v, lim);
+            tm.zext(b, 32)
+        }
+        "toascii" => {
+            let m = tm.konst(32, 0x7f);
+            tm.and(v, m)
+        }
+        "abs" | "labs" => {
+            let z = tm.konst(32, 0);
+            let neg = tm.slt(v, z);
+            let n = tm.neg(v);
+            tm.ite(neg, n, v)
+        }
+        "ffs" | "ffsl" => {
+            let nz = tm.nonzero(v);
+            let t = ctz(ctx, v);
+            let t1 = ctx.tm.add_const(t, 1);
+            let zero = ctx.tm.konst(32, 0);
+            ctx.tm.ite(nz, t1, zero)
+        }
+        _ => return None,
+    })
+}
+
+/// One plus the index of the lowest set bit, zero for zero, as a 32-bit count.
+pub fn ffs(tm: &mut crate::term::Terms, v: T) -> T {
+    let nz = tm.nonzero(v);
+    let c = tm.ctz(v);
+    let c = tm.resize(c, 32, false);
+    let c1 = tm.add_const(c, 1);
+    let zero = tm.konst(32, 0);
+    tm.ite(nz, c1, zero)
+}
+
+/// The number of leading bits equal to the sign bit, less the sign bit itself, as a 32-bit
+/// count.
+pub fn clrsb(tm: &mut crate::term::Terms, v: T) -> T {
+    let w = tm.width(v);
+    let sign = tm.ashr_c(v, w as u32 - 1);
+    let y = tm.xor(v, sign);
+    let nz = tm.nonzero(y);
+    let lz = tm.clz(y);
+    let lz = tm.resize(lz, 32, false);
+    let lz1 = tm.add_const(lz, u32::MAX as u64);
+    let all = tm.konst(32, w as u64 - 1);
+    tm.ite(nz, lz1, all)
+}
+
+/// Where `strchr(s, c)` finds `c` in the string `s` (given without its terminator, which is
+/// part of what is searched).
+pub fn strchr_index(s: &[u8], c: u64) -> Option<usize> {
+    let c = c as u8;
+    if c == 0 {
+        Some(s.len())
+    } else {
+        s.iter().position(|&b| b == c)
+    }
+}
+
+/// `memcmp` of one byte, as the compilers expand it: the difference of the two bytes.
+pub fn byte_difference(ctx: &mut Ctx, a: T, b: T) -> T {
+    let (a, b) = (ctx.tm.zext(a, 32), ctx.tm.zext(b, 32));
+    ctx.tm.sub(a, b)
+}
+
 /// Trailing zeros (of a non-zero 32- or 64-bit value) as a 32-bit count: the lowest set bit
 /// `v & -v` has `width - 1 - ctz` leading zeros.
 fn ctz(ctx: &mut Ctx, v: T) -> T {
@@ -1705,6 +1979,11 @@ const MAX_DYN_OBJECTS: u32 = 8;
 /// Longest memset/memcpy that is modelled as individual memory writes.
 pub const MAX_MEM_INLINE: u64 = 1024;
 
+/// The same for a block at a constant address (and from one, for a copy): start-up code
+/// clears and copies whole sections, as loops with constant bounds or as calls, and the two
+/// are the same stores.
+pub const MAX_MEM_FIXED: u64 = 1 << 16;
+
 /// Fill `n` bytes at `dst` with `byte` (an 8-bit term).
 pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     let b2 = ctx.tm.concat(byte, byte);
@@ -1724,6 +2003,7 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct Frame {
     func: u32,
     locals: Vec<T>,
@@ -1761,7 +2041,13 @@ struct Access {
     /// to, or the declared type), and type of the lvalue itself.
     base: TypeId,
     refty: TypeId,
+    /// Where in that object the lvalue is, for a path of members only (`p->a.b`).
+    off: Option<u32>,
     store: bool,
+    /// Number of sequence points passed when the access was made.
+    sp: u64,
+    /// The access was made in an arm of a merged region: only where this condition holds.
+    guard: Option<T>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1825,6 +2111,11 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
 /// May two lvalues designate overlapping memory as far as their types are concerned
 /// (C11 6.5p7, read the way GCC and clang implement it)?
 fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        // Some type of the program is declared `may_alias`: which accesses go through it is
+        // not tracked, so no access is told apart from another by its type.
+        return true;
+    }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
     // Members of two structure types neither of which is part of the other: GCC tells them
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
@@ -1894,6 +2185,24 @@ fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
     }
 }
 
+/// The same by the letter of C11 6.5p7 alone: only the types of the two lvalues count.  A
+/// member of character type, or two members of the same scalar type in two structure types,
+/// may be the same bytes (telling them apart by the structure types is the compilers'
+/// reading, see `types_may_alias`).
+fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        return true;
+    }
+    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
+    types_may_alias(p, x, y)
+        || rx == Class::Char
+        || ry == Class::Char
+        || rx == Class::Other
+        || ry == Class::Other
+        || rx == ry
+}
+
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
 fn access_base(e: &Expr) -> TypeId {
@@ -1913,16 +2222,44 @@ fn access_base(e: &Expr) -> TypeId {
     }
 }
 
+/// Where the lvalue lies in the object its access path starts from (see `access_base`), if
+/// the path is made of members only.
+fn access_offset(e: &Expr) -> Option<u32> {
+    match &e.kind {
+        EK::Member(b, off) => Some(access_offset(b)? + off),
+        EK::BitField(..) => None,
+        EK::Deref(ptr) => match &ptr.kind {
+            EK::PtrAdd(..) => None,
+            EK::Addr(inner) => access_offset(inner),
+            _ => Some(0),
+        },
+        _ => Some(0),
+    }
+}
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
 
+#[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     pub mem: Mem,
     pub events: Vec<Event>,
+    /// Calls that may return twice, made from an activation that has since ended: (index of
+    /// the event, number of events made when the activation ended).  A second return after
+    /// that is undefined (C11 7.13.2.1p2).
+    pub rt_ended: Vec<(usize, usize)>,
+    /// The path ended by running off the end of a `naked` function.
+    pub fell_off: bool,
+    /// Such calls made from activations still running: (index of the event, depth).
+    rt_open: Vec<(usize, usize)>,
+    /// After such a call the path (reads, writes) a volatile local.  Unlike other locals it
+    /// has, after the second return, the value last stored: not the one of the first return
+    /// that the proof of the path assumes.
+    pub rt_volatile: (bool, bool),
     /// Coverage points reached on this path.
     pub cov: Vec<u32>,
     frames: Vec<Frame>,
@@ -1935,6 +2272,8 @@ pub struct CExec<'a> {
     consts_ready: HashSet<u32>,
     /// Private objects holding string literals that were not located in the image: base -> string index.
     pub str_bases: HashMap<T, u32>,
+    /// Every local variable created on this path, live or not: base -> (size, alignment, name).
+    pub local_shapes: HashMap<T, (u32, u32, String)>,
     /// Live local objects: base -> (size, name).
     objs: HashMap<T, (u32, String)>,
     /// Declared types of the local variables among them.
@@ -1979,14 +2318,28 @@ pub struct CExec<'a> {
     pending_masks: Vec<(usize, u64)>,
     /// Hard-float signature of the call whose arguments `event_args` evaluated last.
     pending_fp: crate::sym::FpSig,
+    /// For the next event: the arguments that the callee only borrows.
+    pending_borrow: Vec<bool>,
+    /// While an event's escapes are collected: locals handed over by a borrowed pointer and
+    /// by nothing else so far.
+    borrowing: Vec<T>,
     plain: Vec<(T, u32)>,
     access_seq: u64,
+    /// Loads made so far (see `activity`).
+    loads: u64,
+    /// Values of expressions evaluated ahead of their turn (see `Ctx::order`): the next
+    /// evaluation of the expression is that value.
+    pre: Vec<(*const Expr, T)>,
+    /// Sequence points passed so far inside expressions (C11 6.5p2, Annex C).
+    seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
     /// Blocks of the outermost function at which a proof segment may end (loop cut points).
     pub cut_blocks: Vec<usize>,
     /// Number of arrivals at cut blocks after which execution stops.
     pub cut_stop: usize,
+    /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
+    pub cut_only: Option<usize>,
     /// State at each arrival at a cut block.
     pub cut_snaps: Vec<CutSnap>,
     /// The conditional branch that led directly into the current block: (block, taken).
@@ -2010,6 +2363,8 @@ pub struct CutSnap {
     pub block: usize,
     pub mem: Mem,
     pub last_br: Option<(usize, bool)>,
+    /// Events performed before this arrival.
+    pub nev: u32,
 }
 
 /// How the execution of a function body ended.
@@ -2017,6 +2372,158 @@ pub enum BodyEnd {
     Ret(Option<T>),
     /// Stopped on arrival at a cut block; the frame is still live.
     Cut(usize),
+    /// An arm of a region being merged reached the block where the arms meet.
+    Join,
+}
+
+/// How an arm of a conditional region ended, and how the merged region does.
+#[derive(Clone, Copy)]
+enum ArmEnd {
+    /// The value of an expression.
+    Val(T),
+    /// At the block where the arms meet.
+    Join,
+    /// By returning from the function.
+    Ret(Option<T>),
+}
+
+/// Most blocks in a conditional region of the source that is merged.
+const MAX_REGION_BLOCKS: usize = 12;
+
+/// Can evaluating the expression be one arm of a merged region?  Not if it calls anything
+/// or allocates.
+fn mergeable(e: &Expr) -> bool {
+    !matches!(
+        e.kind,
+        EK::Call(..)
+            | EK::VaStart(_)
+            | EK::VaArg(_)
+            | EK::Alloca(..)
+            | EK::VlaLive(_)
+            | EK::Asm(_)
+            | EK::AsmBlock(_)
+            | EK::Compound { .. }
+    ) && e.children().into_iter().all(mergeable)
+}
+
+/// The block at which the two sides of the conditional branch ending block `b` meet again,
+/// if what lies between is a few blocks without loops, calls or `switch`:
+/// `Some(usize::MAX)` when every way through it returns from the function.
+fn region_join(body: &Body, b: usize) -> Option<usize> {
+    region_join_of(body, b, &mergeable)
+}
+
+/// `region_join` with `fits` deciding which expressions an arm may contain.
+fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option<usize> {
+    const EXIT: usize = usize::MAX;
+    let Term::Br(_, t, f) = &body.blocks[b].term else {
+        return None;
+    };
+    let succs = |x: usize| -> Vec<usize> {
+        match &body.blocks[x].term {
+            Term::Jump(t) => vec![*t],
+            Term::Br(_, t, f) => vec![*t, *f],
+            Term::Switch(_, cases, d) => cases.iter().map(|c| c.2).chain([*d]).collect(),
+            Term::Ret(_) => vec![EXIT],
+            Term::Unreachable => Vec::new(),
+        }
+    };
+    // Blocks reachable from the branch without passing `stop`, nearest first, and whether
+    // that is all of them (the search gives up beyond a few).
+    let reach = |stop: usize, cap: usize| -> (Vec<usize>, bool) {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut queue: std::collections::VecDeque<usize> = [*t, *f].into();
+        while let Some(x) = queue.pop_front() {
+            if x == stop || x == EXIT || seen.contains(&x) {
+                continue;
+            }
+            if seen.len() >= cap {
+                return (seen, false);
+            }
+            seen.push(x);
+            queue.extend(succs(x));
+        }
+        (seen, true)
+    };
+    // The meeting point is the nearest block every way from the branch passes: one without
+    // which nothing that leaves the function is left.
+    let (near, whole) = reach(EXIT, 3 * MAX_REGION_BLOCKS);
+    let mut found: Option<(usize, Vec<usize>)> = None;
+    for &j in &near {
+        let (region, all) = reach(j, MAX_REGION_BLOCKS);
+        if !all || region.iter().any(|&x| succs(x).contains(&EXIT)) {
+            continue;
+        }
+        if found.as_ref().is_none_or(|r| region.len() < r.1.len()) {
+            found = Some((j, region));
+        }
+    }
+    let (join, region) = match found {
+        Some(r) => r,
+        None if whole && near.len() <= MAX_REGION_BLOCKS => (EXIT, near),
+        None => return None,
+    };
+    if region.contains(&b) {
+        return None;
+    }
+    // No cycle inside the region, and nothing that cannot be an arm.
+    let mut order: HashMap<usize, u32> = HashMap::new();
+    fn depth(
+        x: usize,
+        join: usize,
+        succs: &dyn Fn(usize) -> Vec<usize>,
+        order: &mut HashMap<usize, u32>,
+    ) -> Option<u32> {
+        if x == join || x == usize::MAX {
+            return Some(0);
+        }
+        match order.get(&x) {
+            Some(0) => return None,
+            Some(&d) => return Some(d),
+            None => {}
+        }
+        order.insert(x, 0);
+        let mut d = 0;
+        for y in succs(x) {
+            d = d.max(depth(y, join, succs, order)?);
+        }
+        order.insert(x, d + 1);
+        Some(d + 1)
+    }
+    depth(*t, join, &succs, &mut order)?;
+    depth(*f, join, &succs, &mut order)?;
+    for &x in &region {
+        let blk = &body.blocks[x];
+        let ops = blk.ops.iter().all(|op| match &op.kind {
+            OpKind::Eval(e) => fits(e),
+            OpKind::Init { items, .. } => items.iter().all(|i| fits(&i.1)),
+        });
+        let term = match &blk.term {
+            Term::Jump(_) | Term::Unreachable | Term::Ret(None) => true,
+            Term::Br(c, ..) => fits(c),
+            Term::Ret(Some(e)) => fits(e),
+            Term::Switch(..) => false,
+        };
+        if !ops || !term {
+            return None;
+        }
+    }
+    Some(join)
+}
+
+/// Why the conditional region at block `b` is not one `region_join` accepts (for the fork
+/// profile printed under `CVERIF_DEBUG`).
+fn region_obstacle(body: &Body, b: usize) -> &'static str {
+    fn calls(e: &Expr) -> bool {
+        matches!(e.kind, EK::Call(..)) || e.children().into_iter().any(calls)
+    }
+    if region_join_of(body, b, &|_| true).is_none() {
+        "shape"
+    } else if region_join_of(body, b, &|e| mergeable(e) || calls(e)).is_some() {
+        "call"
+    } else {
+        "construct"
+    }
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -2039,6 +2546,9 @@ pub struct VolAccess {
 /// assembly routine with the same contract.
 pub const RETURNS_TWICE: &[&str] = &["setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "vfork", "nlr_push"];
 
+/// Label of a branch decided path by path that merging could have joined (`Ctx::fork_why`).
+pub const MERGEABLE: &str = "mergeable";
+
 /// Event name of a call through a pointer to unknown code.
 pub const INDIRECT: &str = "<indirect call>";
 
@@ -2052,12 +2562,40 @@ const NORETURN: &[&str] = &[
     "__builtin_abort",
 ];
 
+/// Is block `b` the start of a cycle of blocks that do nothing and jump unconditionally?
+fn endless(body: &Body, b: usize) -> bool {
+    let mut at = b;
+    for _ in 0..=body.blocks.len() {
+        let blk = &body.blocks[at];
+        if !blk.ops.is_empty() {
+            return false;
+        }
+        at = match &blk.term {
+            Term::Jump(t) => *t,
+            Term::Br(c, t, f) => match c.kind {
+                EK::Const(0) => *f,
+                EK::Const(_) => *t,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if at == b {
+            return true;
+        }
+    }
+    false
+}
+
 impl<'a> CExec<'a> {
     pub fn new(env: &'a CEnv<'a>) -> CExec<'a> {
         CExec {
             env,
             mem: Mem::default(),
             events: Vec::new(),
+            rt_ended: Vec::new(),
+            fell_off: false,
+            rt_open: Vec::new(),
+            rt_volatile: (false, false),
             cov: Vec::new(),
             frames: Vec::new(),
             prev: Vec::new(),
@@ -2067,6 +2605,7 @@ impl<'a> CExec<'a> {
             consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
+            local_shapes: HashMap::new(),
             obj_types: HashMap::new(),
             obj_aligns: HashMap::new(),
             dyn_objs: HashMap::new(),
@@ -2085,11 +2624,17 @@ impl<'a> CExec<'a> {
             accesses: Vec::new(),
             pending_masks: Vec::new(),
             pending_fp: Default::default(),
+            pending_borrow: Vec::new(),
+            borrowing: Vec::new(),
             plain: Vec::new(),
             access_seq: 0,
+            loads: 0,
+            pre: Vec::new(),
+            seq_points: 0,
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
             cut_stop: usize::MAX,
+            cut_only: None,
             cut_snaps: Vec::new(),
             last_br: None,
             asm_runs: 0,
@@ -2112,6 +2657,9 @@ impl<'a> CExec<'a> {
 
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
+        if self.env.aliasing == Aliasing::Off || p.may_alias {
+            return;
+        }
         let gty = p.globals[g as usize].ty;
         let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
             return;
@@ -2140,6 +2688,7 @@ impl<'a> CExec<'a> {
     // ----- memory ---------------------------------------------------------
 
     fn read(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        self.loads += 1;
         let env = self.env;
         let epoch = self.mem.epoch;
         let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
@@ -2147,6 +2696,14 @@ impl<'a> CExec<'a> {
     }
 
     fn check_bounds(&mut self, ctx: &mut Ctx, addr: T, size: u32, bounds: Bounds) -> R<()> {
+        // A pointer computed from the address of a local variable designates that variable
+        // or nothing: arithmetic that leaves the object (but for one past its end) and an
+        // access outside it are undefined (C11 6.5.6p8), whatever route the value took.
+        let bounds = bounds.or_else(|| {
+            let (base, _) = ctx.private_split(addr)?;
+            let n = self.objs.get(&base)?.0;
+            (n > 0 && self.obj_types.contains_key(&base)).then_some((base, n))
+        });
         let Some((base, osize)) = bounds else { return Ok(()) };
         if size > osize {
             return Err(Stop::Undefined);
@@ -2171,6 +2728,8 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if let Some(&decl) = self.obj_types.get(&e.base)
+                && self.env.aliasing != Aliasing::Off
+                && !self.prog().may_alias
                 && !may_hold(self.prog(), decl, ty)
             {
                 self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
@@ -2204,14 +2763,56 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    /// An assignment is about to store to `addr`.  The stores its operands made as side
+    /// effects (`a[i++] = v`) with no sequence point since are unsequenced relative to it,
+    /// and two unsequenced side effects on one scalar object are undefined (C11 6.5p2):
+    /// compilers order them as they please.
+    fn unsequenced(&mut self, ctx: &mut Ctx, seq0: u64, addr: T, ty: TypeId) -> R<()> {
+        if ctx.region(addr).is_some() {
+            return Ok(());
+        }
+        let Some(size) = self.prog().size_of(ty) else {
+            return Ok(());
+        };
+        let sp = self.seq_points;
+        let side: Vec<(T, u32)> = (self.accesses.iter())
+            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr && y.guard.is_none())
+            .map(|y| (y.addr, y.size))
+            .collect();
+        for (a, n) in side {
+            // Where the two are known to lie relative to each other (members of one object)
+            // there is nothing to assume.
+            if ctx.tm.const_diff(addr, a).is_some() {
+                continue;
+            }
+            self.assume_disjoint(ctx, addr, size, a, n)?;
+        }
+        Ok(())
+    }
+
+    /// The access `x` being made does not overlap the earlier access `y`, where `y` was made
+    /// at all; `model`: in the compilers' reading of the language only.
+    fn assume_apart(&mut self, ctx: &mut Ctx, x: &Access, y: &Access, model: bool) -> R<()> {
+        let mut ok = self.disjoint(ctx, x.addr, x.size, y.addr, y.size);
+        if let Some(g) = y.guard {
+            let ng = ctx.tm.not(g);
+            ok = ctx.tm.or(ng, ok);
+        }
+        if model { ctx.assume_model(ok) } else { ctx.assume(ok) }
+    }
+
     fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
+        let ok = self.disjoint(ctx, a, an, b, bn);
+        ctx.assume(ok)
+    }
+
+    fn disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> T {
         let d1 = ctx.tm.sub(a, b);
         let d2 = ctx.tm.sub(b, a);
         let (kb, ka) = (ctx.tm.konst(32, bn as u64), ctx.tm.konst(32, an as u64));
         let c1 = ctx.tm.ule(kb, d1);
         let c2 = ctx.tm.ule(ka, d2);
-        let ok = ctx.tm.and(c1, c2);
-        ctx.assume(ok)
+        ctx.tm.and(c1, c2)
     }
 
     /// Record an access to world memory and add what the language guarantees about it:
@@ -2224,7 +2825,14 @@ impl<'a> CExec<'a> {
     ///
     /// Like other conditions for defined behaviour these are only used where the plain path
     /// condition does not settle a question.
-    fn note_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, base: TypeId, refty: TypeId, store: bool) -> R<()> {
+    fn note_access(
+        &mut self,
+        ctx: &mut Ctx,
+        (addr, size): (T, u32),
+        (base, off): (TypeId, Option<u32>),
+        refty: TypeId,
+        store: bool,
+    ) -> R<()> {
         if ctx.region(addr).is_some() || size == 0 {
             return Ok(());
         }
@@ -2239,49 +2847,82 @@ impl<'a> CExec<'a> {
             size,
             base,
             refty,
+            off,
             store,
+            sp: self.seq_points,
+            guard: None,
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
+        let typed = self.env.aliasing != Aliasing::Off;
         'outer: for (i, y) in earlier.iter().enumerate() {
             if y.addr == x.addr || ctx.tm.const_diff(x.addr, y.addr).is_some() {
                 continue;
             }
             // Type-based rule: this load against an earlier store.
-            if !x.store && y.store && !types_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
-                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
+                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
                 if !superseded {
-                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    result = self.assume_apart(ctx, &x, y, false);
                     if result.is_err() {
                         break 'outer;
                     }
                     continue;
                 }
             }
-            // On request: no two accesses of incompatible types touch the same memory.
-            if self.env.typed_memory && (x.store || y.store) && !types_may_alias(p, &x, y) {
-                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+            // The same rule the other way round: this store against an earlier load.  The
+            // stored-to object was already accessed with this store's type before that
+            // load, with no store in between that could have given it another type; had the
+            // load read it with its incompatible type, that would have been undefined.
+            if typed
+                && x.store
+                && !y.store
+                && !lvalues_may_alias(p, &x, y)
+                && earlier[..i].iter().rev().take_while(|z| !z.store).any(|z| {
+                    z.guard.is_none() && z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
+                })
+            {
+                result = self.assume_apart(ctx, &x, y, false);
                 if result.is_err() {
                     break 'outer;
                 }
                 continue;
             }
-            // The same rule the other way round: this store against an earlier load.  The
-            // stored-to object was already accessed with this store's type before that
-            // load, with no store in between that could have given it another type; had the
-            // load read it with its incompatible type, that would have been undefined.
-            if x.store
-                && !y.store
-                && !types_may_alias(p, &x, y)
-                && earlier[..i]
+            // The compilers' model: no two accesses of incompatible types, one of them a
+            // store, touch the same memory.  The cases above are the part of it that the
+            // standard states; the rest (a store after a load or after another store, which
+            // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
+            // means in GCC and clang, and is kept apart so that a proof resting on it says so.
+            if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                result = self.assume_apart(ctx, &x, y, true);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
+            }
+            // Where the types do not tell them apart, two members of one structure type
+            // that do not share a byte: the structures
+            // they belong to are the same object or two objects, which do not overlap in
+            // part, so the members are apart whatever their types.  The compilers tell such
+            // accesses apart by their paths (GCC's component references, clang's
+            // structure-path type information), character-typed members included.
+            // (Used for a load against a store where one of them has a character type,
+            // which is where the types say nothing and a compiler's reordering shows: for
+            // every pair of members it made the conditions of a path several times larger.)
+            if self.env.aliasing == Aliasing::Compiler
+                && x.store != y.store
+                && [x.refty, y.refty]
                     .iter()
-                    .rev()
-                    .take_while(|z| !z.store)
-                    .any(|z| z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base)
+                    .any(|&t| matches!(p.unqual(t), UCHAR | SCHAR | BOOL) || p.size_of(t) == Some(1))
+                && !p.may_alias
+                && let (Some(ox), Some(oy)) = (x.off, y.off)
+                && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
+                && a == b
+                && (ox + x.size <= oy || oy + y.size <= ox)
             {
-                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -2304,7 +2945,7 @@ impl<'a> CExec<'a> {
                     if !ctx.pristine(other) {
                         continue;
                     }
-                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    result = self.assume_apart(ctx, &x, y, false);
                     if result.is_err() {
                         break 'outer;
                     }
@@ -2315,7 +2956,12 @@ impl<'a> CExec<'a> {
         self.accesses = earlier;
         result?;
         if !self.accesses.iter().any(|y| {
-            y.addr == x.addr && y.size == x.size && y.store == x.store && y.refty == x.refty && y.base == x.base
+            y.guard.is_none()
+                && y.addr == x.addr
+                && y.size == x.size
+                && y.store == x.store
+                && y.refty == x.refty
+                && y.base == x.base
         }) || x.store
         {
             if self.accesses.len() >= MAX_ACCESSES {
@@ -2339,12 +2985,12 @@ impl<'a> CExec<'a> {
     /// scalar access overlaps it only if the structure has an addressable member of that type).
     fn note_bits(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, bit: u8, width: u8, store: bool) -> R<()> {
         let size = (bit as u32 + width as u32).div_ceil(8);
-        self.note_access(ctx, addr, size, access_base(lv), UCHAR, store)
+        self.note_access(ctx, (addr, size), (access_base(lv), access_offset(lv)), UCHAR, store)
     }
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
         let size = self.prog().size_of(lv.ty).unwrap_or(0);
-        self.note_access(ctx, addr, size, access_base(lv), lv.ty, store)
+        self.note_access(ctx, (addr, size), (access_base(lv), access_offset(lv)), lv.ty, store)
     }
 
     /// The access being made dereferences the pointers collected while its lvalue was
@@ -2504,6 +3150,16 @@ impl<'a> CExec<'a> {
     /// world can observe?  (A volatile local is ordinary private memory.)
     fn observable(&self, ctx: &Ctx, lv: &Expr, addr: T) -> bool {
         self.prog().is_volatile(lv.ty) && ctx.region(addr).is_none()
+    }
+
+    /// Note an access to a volatile local made after a call that may return twice.
+    fn note_rt_volatile(&mut self, lv: &Expr, write: bool) {
+        if (!self.rt_open.is_empty() || !self.rt_ended.is_empty()) && self.prog().is_volatile(lv.ty) {
+            match write {
+                true => self.rt_volatile.1 = true,
+                false => self.rt_volatile.0 = true,
+            }
+        }
     }
 
     fn volatile_size(&self, lv: &Expr) -> R<u8> {
@@ -2713,7 +3369,18 @@ impl<'a> CExec<'a> {
             }
         }
         if zero {
-            self.zero(ctx, base, p.size_of(ty).unwrap_or(0));
+            // The members an initialiser list does not name are zero; the padding between
+            // members is not given a value by it (C11 6.7.9p10 speaks of static objects only,
+            // and compilers leave the padding of an automatic object as it was).
+            let size = p.size_of(ty).unwrap_or(0);
+            let mut at = 0;
+            for (off, len) in p.padding(ty).into_iter().chain([(size, 0)]) {
+                if off > at {
+                    let a = ctx.tm.add_const(base, at as u64);
+                    self.zero(ctx, a, off - at);
+                }
+                at = off + len;
+            }
         }
         for ((off, e), v) in items.iter().zip(vals) {
             let a = ctx.tm.add_const(base, *off as u64);
@@ -2734,7 +3401,7 @@ impl<'a> CExec<'a> {
     fn copy(&mut self, ctx: &mut Ctx, dst: T, src: T, size: u32) {
         // An untyped copy gives the destination a new effective type: remember it as a
         // character-typed store, which is compatible with every later load.
-        let _ = self.note_access(ctx, dst, size, UCHAR, UCHAR, true);
+        let _ = self.note_access(ctx, (dst, size), (UCHAR, None), UCHAR, true);
         let mut off = 0;
         let mut chunks = Vec::new();
         while off < size {
@@ -2877,7 +3544,14 @@ impl<'a> CExec<'a> {
                     for i in 0..self.unknown_derefs.len() {
                         let (a, n, lty, holder) = self.unknown_derefs[i];
                         let sealed = sealed && !self.holds(holder, *g);
-                        inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, lty));
+                        inside_or_apart(
+                            ctx,
+                            a,
+                            n,
+                            base,
+                            size,
+                            sealed || (self.env.aliasing != Aliasing::Off && !p.may_alias && !may_hold(p, gty, lty)),
+                        );
                     }
                 }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
@@ -2889,6 +3563,11 @@ impl<'a> CExec<'a> {
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
             EK::Deref(ptr) => {
                 let (a, bounds) = self.pointer(ctx, ptr)?;
+                let a = ctx.settle(a)?;
+                let bounds = match bounds {
+                    Some((base, size)) => Some((ctx.settle(base)?, size)),
+                    None => None,
+                };
                 // A pointer of unknown origin does not point into an object whose address the
                 // program never takes, nor partly into an object.
                 let holder = root_local(ptr).map(|l| (self.frames.last().map_or(0, |f| f.func), l));
@@ -2901,7 +3580,14 @@ impl<'a> CExec<'a> {
                     for i in 0..self.named.len() {
                         let (base, size, sealed, gty, g) = self.named[i];
                         let sealed = sealed && !self.holds(holder, g);
-                        inside_or_apart(ctx, a, n, base, size, sealed || !may_hold(p, gty, e.ty));
+                        inside_or_apart(
+                            ctx,
+                            a,
+                            n,
+                            base,
+                            size,
+                            sealed || (self.env.aliasing != Aliasing::Off && !p.may_alias && !may_hold(p, gty, e.ty)),
+                        );
                     }
                 }
                 // Accessing an object through a pointer that is not suitably aligned for its
@@ -2924,15 +3610,18 @@ impl<'a> CExec<'a> {
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
-                        } else if self.env.typed_memory
+                        } else if self.env.aliasing == Aliasing::Compiler
+                            && !p.may_alias
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
                         {
                             // Structures of unrelated types are distinct objects.  Not so
-                            // in general: storage may be reused for another type, and a
-                            // load followed by a store of the other type is then defined
-                            // (the compiler may not exchange the two), hence on request only.
+                            // by the letter of the standard: allocated storage may be reused
+                            // for another type, and a load followed by a store of the other
+                            // type is then defined.  It is what GCC and clang assume all the
+                            // same (they exchange the two), so it belongs to the compilers'
+                            // model: used last, and a proof that needs it says so.
                             let d1 = ctx.tm.sub(a, other);
                             let n1 = ctx.tm.konst(32, osize as u64);
                             let in1 = ctx.tm.ult(d1, n1);
@@ -2941,9 +3630,7 @@ impl<'a> CExec<'a> {
                             let in2 = ctx.tm.ult(d2, n2);
                             let any = ctx.tm.or(in1, in2);
                             let ok = ctx.tm.not(any);
-                            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                                ctx.ub.push(ok);
-                            }
+                            ctx.assume_model(ok)?;
                         }
                     }
                     if self.claims.len() < 64 {
@@ -2963,6 +3650,26 @@ impl<'a> CExec<'a> {
                 Ok((a, bounds))
             }
             EK::Member(b, off) => {
+                // A member of a structure the compiler broke up: the part that holds it.
+                let (mut root, mut total) = (&**b, *off);
+                while let EK::Member(inner, o) = &root.kind {
+                    (root, total) = (&**inner, total + *o);
+                }
+                if let EK::Global(g) = root.kind
+                    && let Some(parts) = self.env.split.get(&g)
+                {
+                    let size = p.size_of(e.ty).unwrap_or(u32::MAX);
+                    let Some(&(o, n, addr)) =
+                        (parts.iter()).find(|x| total >= x.0 && (total - x.0).saturating_add(size) <= x.1)
+                    else {
+                        return self.unsupported(
+                            "member of a structure that the compiler broke up into separate objects and did not keep",
+                            e,
+                        );
+                    };
+                    let base = ctx.tm.konst(32, addr as u64);
+                    return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
+                }
                 let (a, bounds) = self.lvalue(ctx, b)?;
                 Ok((ctx.tm.add_const(a, *off as u64), bounds))
             }
@@ -3020,6 +3727,29 @@ impl<'a> CExec<'a> {
                     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }
+                    // Nor is any object larger than PTRDIFF_MAX bytes (GCC and clang create
+                    // none, and compile `p + n` as an offset that has a sign): a count that
+                    // reaches further leaves every object the pointer could point into.
+                    // (Said of a count that is a variable as it stands.  A computed one,
+                    // `p + (n - 1)` with `n` zero, is a step back in every compiler: nothing
+                    // more is assumed of it than the line above.)
+                    let plain = matches!(count.kind, EK::Load(_));
+                    let most = ctx.tm.konst(32, (i32::MAX as u64) / (*es).max(1) as u64);
+                    let ok = ctx.tm.ule(iv, most);
+                    if plain && ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                } else if let Some(c) = ctx.tm.as_const(iv)
+                    && ctx.region(pv).is_none()
+                    && (c as u32 as i32) < 0
+                {
+                    // A step back stays below the pointer: `--s` does not pass address zero
+                    // and come out above `s`.  (The same holds of a step forward, which is
+                    // left out: it is everywhere, and nothing was seen to need it.)
+                    let ok = ctx.tm.ule(sum, pv);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
                 }
                 Ok((sum, bounds))
             }
@@ -3055,7 +3785,39 @@ impl<'a> CExec<'a> {
         ctx.tm.zext(b, 32)
     }
 
+    /// What has been done so far that another party can observe (calls, volatile accesses),
+    /// and how many loads were made.
+    fn activity(&self) -> (usize, u64) {
+        (self.events.len() + self.volatile.len(), self.loads)
+    }
+
+    /// Two parts of an expression were evaluated one after the other where the language
+    /// leaves the order open (`before`, `mid`, and now): another order is a different
+    /// execution if one part did something observable and the other observed or did
+    /// something too.  Remembered for the driver, which then tries the other orders before
+    /// it reports a difference.
+    fn note_order(&mut self, ctx: &mut Ctx, kind: u8, before: (usize, u64), mid: (usize, u64)) {
+        let now = self.activity();
+        let (x_obs, x_loads) = (mid.0 != before.0, mid.1 != before.1);
+        let (y_obs, y_loads) = (now.0 != mid.0, now.1 != mid.1);
+        if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
+            ctx.order_seen |= kind;
+        }
+    }
+
+    /// Evaluates `e` now; its next evaluation yields the value without doing anything.
+    fn eval_ahead(&mut self, ctx: &mut Ctx, e: &Expr) -> R<()> {
+        let v = self.eval(ctx, e)?;
+        self.pre.push((e as *const Expr, v));
+        Ok(())
+    }
+
     pub fn eval(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
+        if !self.pre.is_empty()
+            && let Some(i) = self.pre.iter().position(|x| std::ptr::eq(x.0, e))
+        {
+            return Ok(self.pre.swap_remove(i).1);
+        }
         let p = self.prog();
         let w = p.bits(e.ty);
         match &e.kind {
@@ -3099,6 +3861,7 @@ impl<'a> CExec<'a> {
                 if self.observable(ctx, lv, addr) {
                     return self.volatile_read(ctx, lv, addr);
                 }
+                self.note_rt_volatile(lv, false);
                 match p.ty(e.ty) {
                     Type::Record(_) => Ok(addr),
                     _ => {
@@ -3110,6 +3873,16 @@ impl<'a> CExec<'a> {
             EK::Cast(x) => {
                 let v = self.eval(ctx, x)?;
                 if e.ty == VOID {
+                    return Ok(v);
+                }
+                // A structure passed to a function defined in another translation unit: the two
+                // units' declarations of the type must be compatible (C11 6.2.7), so it is the
+                // same object representation.
+                if matches!(p.ty(e.ty), Type::Record(_))
+                    && matches!(p.ty(x.ty), Type::Record(_))
+                    && p.size_of(e.ty).is_some()
+                    && p.size_of(e.ty) == p.size_of(x.ty)
+                {
                     return Ok(v);
                 }
                 if !p.is_scalar(e.ty) || !p.is_scalar(x.ty) {
@@ -3147,8 +3920,20 @@ impl<'a> CExec<'a> {
                 Ok(self.bool_to_int(ctx, z))
             }
             EK::Bin(op, a, b) => {
-                let va = self.eval(ctx, a)?;
-                let vb = self.eval(ctx, b)?;
+                let t0 = self.activity();
+                let (va, vb) = if ctx.order & crate::sym::ORDER_OPERANDS != 0 {
+                    let vb = self.eval(ctx, b)?;
+                    let t1 = self.activity();
+                    let va = self.eval(ctx, a)?;
+                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    (va, vb)
+                } else {
+                    let va = self.eval(ctx, a)?;
+                    let t1 = self.activity();
+                    let vb = self.eval(ctx, b)?;
+                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    (va, vb)
+                };
                 if p.is_float(a.ty) || p.is_float(b.ty) {
                     if a.ty != b.ty && p.bits(a.ty) != p.bits(b.ty) {
                         return self.unsupported("floating-point operands of different types", e);
@@ -3211,7 +3996,27 @@ impl<'a> CExec<'a> {
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
                 let va = self.eval(ctx, a)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
+                if ctx.merge && mergeable(b) {
+                    // The right operand is evaluated where the left one does not decide.
+                    let go = if is_and { nz } else { ctx.tm.not(nz) };
+                    let skip = ctx.tm.konst(1, !is_and as u64);
+                    let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                        if !taken {
+                            return Ok(ArmEnd::Val(skip));
+                        }
+                        let vb = s.eval(ctx, b)?;
+                        Ok(ArmEnd::Val(s.truth(ctx, vb, b.ty)))
+                    };
+                    if let Some(ArmEnd::Val(r)) = self.merge_arms(ctx, go, &mut arm)? {
+                        return Ok(self.bool_to_int(ctx, r));
+                    }
+                }
+                ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 1 };
+                if !ctx.merge && mergeable(b) {
+                    ctx.fork_why = Some(MERGEABLE);
+                }
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
                 }
@@ -3221,7 +4026,20 @@ impl<'a> CExec<'a> {
             }
             EK::Cond(c, a, b) => {
                 let vc = self.eval(ctx, c)?;
+                self.seq_points += 1;
                 let nz = self.truth(ctx, vc, c.ty);
+                if ctx.merge && mergeable(a) && mergeable(b) && p.is_scalar(e.ty) {
+                    let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                        Ok(ArmEnd::Val(s.eval(ctx, if taken { a } else { b })?))
+                    };
+                    if let Some(ArmEnd::Val(r)) = self.merge_arms(ctx, nz, &mut arm)? {
+                        return Ok(r);
+                    }
+                }
+                ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 2 };
+                if !ctx.merge && mergeable(a) && mergeable(b) && p.is_scalar(e.ty) {
+                    ctx.fork_why = Some(MERGEABLE);
+                }
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
                 } else {
@@ -3230,12 +4048,34 @@ impl<'a> CExec<'a> {
             }
             EK::Comma(a, b) => {
                 self.eval(ctx, a)?;
+                self.seq_points += 1;
                 self.eval(ctx, b)
             }
             EK::Assign(lv, rv) => {
+                let seq0 = self.access_seq;
+                // Which object is assigned to and what is assigned are found in either
+                // order (C11 6.5.16p3).
+                let t0 = self.activity();
+                let whole = match &lv.kind {
+                    EK::BitField(b, ..) => &**b,
+                    _ => &**lv,
+                };
+                let first = (ctx.order & crate::sym::ORDER_ASSIGN != 0)
+                    .then(|| self.lvalue(ctx, whole))
+                    .transpose()?;
+                let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
+                let t1 = if first.is_some() { t1 } else { self.activity() };
+                let place = |s: &mut Self, ctx: &mut Ctx| -> R<(T, Bounds)> {
+                    let r = match first {
+                        Some(r) => r,
+                        None => s.lvalue(ctx, whole)?,
+                    };
+                    s.note_order(ctx, crate::sym::ORDER_ASSIGN, t0, t1);
+                    Ok(r)
+                };
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    let (addr, bounds) = self.lvalue(ctx, b)?;
+                    let (addr, bounds) = place(self, ctx)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
                     {
@@ -3245,11 +4085,12 @@ impl<'a> CExec<'a> {
                     self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
                     return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
                 }
-                let (addr, bounds) = self.lvalue(ctx, lv)?;
+                let (addr, bounds) = place(self, ctx)?;
                 if self.observable(ctx, lv, addr) {
                     self.volatile_write(ctx, lv, addr, v)?;
                     return Ok(v);
                 }
+                self.note_rt_volatile(lv, true);
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     no_partial_overlap(ctx, addr, v, size);
@@ -3257,6 +4098,7 @@ impl<'a> CExec<'a> {
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
+                self.unsequenced(ctx, seq0, addr, lv.ty)?;
                 self.note_lvalue(ctx, lv, addr, true)?;
                 self.store(ctx, addr, lv.ty, bounds, v)?;
                 Ok(v)
@@ -3285,28 +4127,54 @@ impl<'a> CExec<'a> {
                     let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv?)?;
                     return Ok(if *post { old } else { nv });
                 }
+                let seq0 = self.access_seq;
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
                 let vol = self.observable(ctx, lv, addr);
+                if !vol {
+                    self.note_rt_volatile(lv, false);
+                    self.note_rt_volatile(lv, true);
+                }
+                // In `a op= b` the value of `a` is read and `b` is evaluated in either order.
+                let t0 = self.activity();
+                let ahead = ctx.order & crate::sym::ORDER_COMPOUND != 0;
+                if ahead {
+                    let mut others = Vec::new();
+                    if beside_prev(newv, &mut others) {
+                        for o in others {
+                            self.eval_ahead(ctx, o)?;
+                        }
+                    }
+                }
+                let t1 = self.activity();
                 let old = if vol {
                     self.volatile_read(ctx, lv, addr)?
                 } else {
                     self.note_lvalue(ctx, lv, addr, false)?;
                     self.load(ctx, addr, lv.ty, bounds)?
                 };
+                let t1 = if ahead { t1 } else { self.activity() };
                 self.prev.push(old);
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
+                self.note_order(ctx, crate::sym::ORDER_COMPOUND, t0, t1);
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
+                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
                     self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, nv)?;
                 }
                 Ok(if *post { old } else { nv })
             }
             EK::Prev => Ok(*self.prev.last().expect("EK::Prev outside AssignOp")),
-            EK::Call(callee, args) => self.call(ctx, e, callee, args),
+            EK::Call(callee, args) => {
+                // The callee runs after its arguments are evaluated, and nothing in the
+                // calling expression is interleaved with it.
+                let r = self.call(ctx, e, callee, args);
+                self.seq_points += 1;
+                r
+            }
             EK::Asm(a) => {
                 self.inline_asm(ctx, a, e)?;
                 Ok(ctx.tm.konst(32, 0))
@@ -3410,6 +4278,50 @@ impl<'a> CExec<'a> {
             EK::VlaLive(live) => {
                 self.kill_vlas(|x| !live.contains(&x));
                 Ok(ctx.tm.konst(32, 0))
+            }
+            EK::AsmBlock(a) => {
+                let mut args = Vec::new();
+                if let Some(x) = &a.input {
+                    args.push((self.eval(ctx, x)?, false));
+                }
+                self.pending_masks.clear();
+                if a.block && self.frames.len() > 1 {
+                    return self.unsupported(
+                        "inline assembly compared as a block, in a function inlined into the one under verification",
+                        e,
+                    );
+                }
+                let name = format!("asm:{}", a.name);
+                let ret = a.output.then_some((32, false));
+                let r = if a.memory {
+                    // Like a call to an unknown function, as far as memory is concerned.
+                    self.event(ctx, &name, args, ret, a.noreturn)
+                } else {
+                    let k = self.events.len();
+                    let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
+                    self.events.push(Event {
+                        name,
+                        args,
+                        arg_masks: Vec::new(),
+                        writes: Vec::new(),
+                        epoch: self.mem.epoch,
+                        ret,
+                        noreturn: false,
+                        escaped: Vec::new(),
+                        exposed: self.mem.exposed.clone(),
+                        asm: Some(false),
+                        returns_twice: false,
+                        fp: Default::default(),
+                    });
+                    ret.map(|r| r.0)
+                };
+                if let Some(ev) = self.events.last_mut() {
+                    ev.asm = Some(a.memory);
+                }
+                if a.noreturn {
+                    return Err(Stop::Halt);
+                }
+                Ok(r.unwrap_or_else(|| ctx.tm.konst(32, 0)))
             }
         }
     }
@@ -3638,8 +4550,70 @@ impl<'a> CExec<'a> {
 
     // ----- calls ----------------------------------------------------------------
 
+    /// A value of type `from` handed over in a register to code compiled to receive a value of
+    /// type `to` there: an argument or a result of a call made through a declaration that
+    /// disagrees with the function's definition (declarations of two translation units that
+    /// drifted apart).  The language leaves such a call undefined (C11 6.5.2.2p9); each side
+    /// was compiled for its own declaration, so what happens is what the calling convention
+    /// says: an integer narrower than a register is passed extended to 32 bits as its type
+    /// says, by whoever produces it, and whoever receives it relies on that.  Where the
+    /// extension of `from` is one of `to` for every value, the receiver sees that value;
+    /// otherwise it may see a value outside its type, which has no meaning in the source.
+    fn through_abi(&self, ctx: &mut Ctx, v: T, from: TypeId, to: TypeId, f: &Func, what: &str) -> R<T> {
+        let p = self.prog();
+        if !p.is_scalar(from) || !p.is_scalar(to) {
+            return Ok(v);
+        }
+        let (wf, wt) = (p.bits(from), p.bits(to));
+        let (sf, st) = (p.is_signed(from), p.is_signed(to));
+        // (A `_Bool` is received as 0 or 1 only from a `_Bool`.)
+        let to_bool = p.unqual(to) == BOOL && p.unqual(from) != BOOL;
+        if ctx.tm.width(v) != wf {
+            // (Not a value of the type it is said to have: left for whoever uses it.)
+            return Ok(v);
+        }
+        if wf == wt && (wf >= 32 || sf == st) && p.is_float(from) == p.is_float(to) && !to_bool {
+            return Ok(v);
+        }
+        let fits = wf <= 32
+            && !to_bool
+            && !p.is_float(from)
+            && !p.is_float(to)
+            && (wt == 32 || (wf <= wt && wt < 32 && (sf == st || (!sf && wf < wt))));
+        if !fits {
+            return Err(Stop::Unsupported(format!(
+                "{what} of {}: {} where it is defined and {} in the declaration this call is made through, \
+                 which do not hold the same values in a register",
+                f.name,
+                p.type_name(if what == "result" { from } else { to }),
+                p.type_name(if what == "result" { to } else { from }),
+            )));
+        }
+        ctx.abi_calls.insert(f.name.to_string());
+        let image = ctx.tm.resize(v, 32, sf);
+        Ok(ctx.tm.resize(image, wt, false))
+    }
+
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         let p = self.prog();
+        // The arguments are evaluated in any order (C11 6.5.2.2p10): here from the first to
+        // the last, or the other way round.
+        if args.len() > 1 && args.iter().all(|a| p.is_scalar(a.ty)) {
+            let back = ctx.order & crate::sym::ORDER_ARGS != 0;
+            let n = args.len();
+            let mut seen = Vec::with_capacity(n + 1);
+            seen.push(self.activity());
+            for i in 0..n {
+                self.eval_ahead(ctx, &args[if back { n - 1 - i } else { i }])?;
+                seen.push(self.activity());
+            }
+            // (Any two of them: one that did something observable, another that looked.)
+            let did = |i: usize| seen[i + 1].0 != seen[i].0;
+            let looked = |i: usize| seen[i + 1].1 != seen[i].1;
+            if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j)))) {
+                ctx.order_seen |= crate::sym::ORDER_ARGS;
+            }
+        }
         let fid = match &callee.kind {
             EK::Addr(f) if matches!(f.kind, EK::Func(_)) => {
                 let EK::Func(id) = f.kind else { unreachable!() };
@@ -3651,7 +4625,17 @@ impl<'a> CExec<'a> {
                     Some(Type::Func(ft)) => Some(&**ft),
                     _ => None,
                 };
-                if self.modular && ctx.unique_value(v).is_none() {
+                // The address of a function the binary does not have under a symbol (the compiler
+                // saw where the pointer comes from and inlined the function): the pointer is that
+                // function, whatever address it would have had.
+                if let crate::term::Node::Sym(id) = *ctx.tm.node(v)
+                    && let Some((_, f)) = ctx.tm.sym_name(id).strip_prefix('&').and_then(|n| n.rsplit_once("#f"))
+                    && let Ok(f) = f.parse::<u32>()
+                    && self.env.func_addr.get(f as usize) == Some(&None)
+                    && self.prog().funcs.get(f as usize).is_some_and(|g| g.body.is_some())
+                {
+                    f
+                } else if self.modular && ctx.unique_value(v).is_none() {
                     // The binary may test the pointer against a function it has a copy of
                     // inline (speculative devirtualisation): the source makes the same
                     // distinction for the callees it follows.
@@ -3669,6 +4653,7 @@ impl<'a> CExec<'a> {
                         }
                         let k = ctx.tm.konst(32, (addr | 1) as u64);
                         let same = ctx.tm.eq(v, k);
+                        ctx.fork_kind = 5;
                         if ctx.branch(same)? {
                             known = Some(id as u32);
                             break;
@@ -3686,6 +4671,7 @@ impl<'a> CExec<'a> {
                 }
             }
         };
+        let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
         let void = ctx.tm.konst(32, 0);
@@ -3713,6 +4699,12 @@ impl<'a> CExec<'a> {
             return Ok(ctx.tm.trunc(r0, p.bits(ret_ty)));
         }
         let opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
+        // the library function of that name; followed, it is what its body says.
+        let library = opaque && self.env.is_library(f);
+        if library {
+            ctx.library_used.insert(fid);
+        }
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
@@ -3738,14 +4730,52 @@ impl<'a> CExec<'a> {
                     }
                     continue;
                 }
-                vals.push(v);
+                // (The argument was converted to the type the call site knows.)
+                // (What the definition is passed: for an old-style one the promoted type.)
+                vals.push(match f.ty.params.get(vals.len()) {
+                    Some(&t) => self.through_abi(ctx, v, a.ty, t, f, "an argument")?,
+                    None => v,
+                });
+            }
+            // The program's own `strcmp` applied to two string literals, followed because the
+            // binary makes no such call: a compiler for a hosted implementation evaluates the
+            // library function itself.
+            if self.env.hosted
+                && &*f.name == "strcmp"
+                && vals.len() == 2
+                && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
+                && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
+            {
+                ctx.library_used.insert(u32::MAX);
+                let (a, b) = (&a[..na], &b[..nb]);
+                if a == b {
+                    return Ok(void);
+                }
+                // Any value of the right sign is a correct result; the proof accepts one of
+                // them (the one compilers produce), which can only make it stricter.
+                let r = ctx.tm.konst(32, if a < b { u32::MAX as u64 } else { 1 });
+                return Ok(r);
             }
             let r = self.run_function(ctx, fid, &vals)?;
-            return Ok(r.unwrap_or(void));
+            return match r {
+                Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
+                None => Ok(void),
+            };
         }
         let vals = self.event_args(ctx, args)?;
         // Built-ins with known semantics (a function the source defines is what its body says).
-        match if opaque { "" } else { &*f.name } {
+        // (A function of one of these names declared with other types than the library's,
+        // such as an `abs` of the program's own on bytes, is not the library function: its
+        // calls are calls.  The `__builtin_` ones have the types the compiler gives them.)
+        let as_library = f.name.starts_with("__builtin_")
+            || f.name.starts_with("fabs")
+            || matches!(&*f.name, "llabs" | "imaxabs" | "ffsll")
+            || (vals.iter().all(|v| ctx.tm.width(v.0) == 32) && (ret_ty == VOID || p.bits(ret_ty) == 32));
+        match if (opaque && !library) || !as_library {
+            ""
+        } else {
+            &*f.name
+        } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
             // Memory barriers: the `dmb ish` compilers emit for them, ordered with memory.
             "__sync_synchronize" => {
@@ -3785,10 +4815,63 @@ impl<'a> CExec<'a> {
                 let c = ctx.tm.popcount(vals[0].0);
                 return Ok(ctx.tm.trunc(c, 32));
             }
-            "__builtin_parity" if vals.len() == 1 => {
-                let c = ctx.tm.popcount(vals[0].0);
-                let b = ctx.tm.extract(c, 0, 1);
+            "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" if vals.len() == 1 => {
+                let b = ctx.tm.parity(vals[0].0);
                 return Ok(ctx.tm.zext(b, 32));
+            }
+            "__builtin_ffsl" | "__builtin_ffsll" | "ffsll" if vals.len() == 1 => {
+                return Ok(ffs(&mut ctx.tm, vals[0].0));
+            }
+            "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" if vals.len() == 1 => {
+                return Ok(clrsb(&mut ctx.tm, vals[0].0));
+            }
+            "__builtin_llabs" | "__builtin_imaxabs" | "llabs" | "imaxabs"
+                if vals.len() == 1 && ctx.tm.width(vals[0].0) == 64 =>
+            {
+                let v = vals[0].0;
+                let min = ctx.tm.konst(64, 1 << 63);
+                let ok = ctx.tm.ne(v, min);
+                ctx.assume(ok)?;
+                let z = ctx.tm.konst(64, 0);
+                let neg = ctx.tm.slt(v, z);
+                let n = ctx.tm.neg(v);
+                return Ok(ctx.tm.ite(neg, n, v));
+            }
+            n if (n.starts_with("__builtin_rotateleft") || n.starts_with("__builtin_rotateright"))
+                && vals.len() == 2 =>
+            {
+                let (v, by) = (vals[0].0, vals[1].0);
+                let w = ctx.tm.width(v);
+                let by = ctx.tm.resize(by, w, false);
+                let m = ctx.tm.konst(w, w as u64 - 1);
+                let k = ctx.tm.and(by, m);
+                let nk = ctx.tm.neg(k);
+                let back = ctx.tm.and(nk, m);
+                let (k, back) = if n.contains("left") { (k, back) } else { (back, k) };
+                let hi = ctx.tm.shl(v, k);
+                let lo = ctx.tm.lshr(v, back);
+                return Ok(ctx.tm.or(hi, lo));
+            }
+            // A string constant searched for a known character: a hosted program's
+            // compiler does the search.
+            "strchr" if vals.len() == 2 && self.env.hosted => {
+                let known = (self.literal(ctx, vals[0].0).and_then(c_str))
+                    .map(|s| s.to_vec())
+                    .or_else(|| self.constant_string(ctx, vals[0].0));
+                if let Some(s) = known
+                    && let Some(c) = ctx.tm.as_const(vals[1].0)
+                {
+                    return Ok(match strchr_index(&s, c) {
+                        Some(i) => {
+                            // (A pointer into the string, which is not a null pointer.)
+                            let at = ctx.tm.add_const(vals[0].0, i as u64);
+                            let ok = ctx.tm.nonzero(at);
+                            ctx.assume(ok)?;
+                            at
+                        }
+                        None => ctx.tm.konst(32, 0),
+                    });
+                }
             }
             "__builtin_ffs" if vals.len() == 1 => {
                 // One plus the index of the lowest set bit; zero for zero.
@@ -3801,10 +4884,20 @@ impl<'a> CExec<'a> {
             }
             "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
                 // With a known length these are plain memory effects (the compiler may expand them inline).
-                if let Some(n) = ctx.unique_value(vals[2].0)
-                    && n <= MAX_MEM_INLINE
+                // (A length that is a choice made by a merged region is one length on each
+                // side of it.)
+                let len = ctx.settle(vals[2].0)?;
+                // (Whether the block is at a fixed address is asked only for a long one.)
+                if let Some(n) = ctx.unique_value(len)
+                    && (n <= MAX_MEM_INLINE
+                        || (n <= MAX_MEM_FIXED
+                            && ctx.unique_value(vals[0].0).is_some()
+                            && (&*f.name == "memset" || ctx.unique_value(vals[1].0).is_some())))
                 {
                     let dst = vals[0].0;
+                    if n > 0 {
+                        self.not_const_object(ctx, dst, n as u32);
+                    }
                     if &*f.name == "memset" {
                         let byte = ctx.tm.trunc(vals[1].0, 8);
                         mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
@@ -3839,6 +4932,12 @@ impl<'a> CExec<'a> {
                 {
                     return Ok(compare_result(ctx, a, b));
                 }
+                // One byte: what a hosted program's compiler expands the call to.
+                if self.env.hosted && ctx.tm.as_const(vals[2].0) == Some(1) {
+                    let a = self.read(ctx, vals[0].0, 1);
+                    let b = self.read(ctx, vals[1].0, 1);
+                    return Ok(byte_difference(ctx, a, b));
+                }
             }
             "__builtin_clz" | "__builtin_clzl" if vals.len() == 1 => {
                 let v = vals[0].0;
@@ -3869,14 +4968,16 @@ impl<'a> CExec<'a> {
             "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if vals.len() == 1 => {
                 return Ok(popcount(ctx, vals[0].0));
             }
-            "__builtin_parity" | "__builtin_parityl" if vals.len() == 1 => {
-                let v = vals[0].0;
-                let mut acc = ctx.tm.extract(v, 0, 1);
-                for i in 1..ctx.tm.width(v) {
-                    let b = ctx.tm.extract(v, i, 1);
-                    acc = ctx.tm.xor(acc, b);
+            // What a hosted program's compiler computes in place of the call.
+            "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl" if vals.len() == 1 && self.env.hosted => {
+                if let Some(v) = library_value(ctx, &f.name, vals[0].0) {
+                    return Ok(v);
                 }
-                return Ok(ctx.tm.zext(acc, 32));
+            }
+            "__builtin_isdigit" | "__builtin_isascii" | "__builtin_toascii" if vals.len() == 1 => {
+                if let Some(v) = library_value(ctx, &f.name["__builtin_".len()..], vals[0].0) {
+                    return Ok(v);
+                }
             }
             "__builtin_fabsf" | "__builtin_fabs" | "__builtin_fabsl" | "fabsf" | "fabs" | "fabsl"
                 if vals.len() == 1 && p.is_float(ret_ty) && ctx.tm.width(vals[0].0) == p.bits(ret_ty) =>
@@ -3913,6 +5014,8 @@ impl<'a> CExec<'a> {
             // reachable by the callee for the duration of this call only.
             let t = self.temp(ctx, "ret");
             self.objs.insert(t, (size, format!("&tmp.ret#{}", self.temps)));
+            // (Aligned as its type requires, which may be less than a word.)
+            self.obj_aligns.insert(t, p.align_of(ret_ty).clamp(1, 8));
             let mut vals = vals;
             vals.insert(0, (t, false));
             self.pending_masks.iter_mut().for_each(|m| m.0 += 1);
@@ -3933,22 +5036,34 @@ impl<'a> CExec<'a> {
         .and_then(|fmt| self.literal(ctx, fmt.0))
         .map(printf_min_len);
         // These return their first argument.
-        let returns_dest = (self.env.hosted && !opaque)
+        let returns_dest = (self.env.hosted && (!opaque || library))
             .then(|| match (&*f.name, vals.len()) {
                 ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2) => {
                     Some(vals[0].0)
                 }
                 _ => None,
             })
-            .flatten();
+            .flatten()
+            // A function of the program that is compared as a call returns what its source
+            // says: where that is plainly one of its parameters, the caller's compiler knew.
+            .or_else(|| {
+                // (Not of a definition the linker may replace: the one that runs may differ.)
+                let fixed = !self.env.replaceable.get(fid as usize).copied().unwrap_or(false);
+                let k = (opaque && fixed).then(|| p.returns_param(fid)).flatten()?;
+                vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
+            });
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
-        if twice && self.frames.len() > 1 {
-            // The frame that would be re-entered is the binary's, and which function of the
-            // binary that is depends on what the compiler inlined.
-            return Err(Stop::Unsupported(format!(
-                "call to {}, which may return twice, from a function inlined into the one under verification",
-                f.name
-            )));
+        if opaque
+            && !twice
+            // (a definition the linker may replace says nothing about the one that runs)
+            && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            && args.len() == vals.len()
+            && let Some(b) = self.env.borrowed.get(fid as usize)
+            && b.len() == vals.len()
+        {
+            // The callee's own source shows which pointers it does not keep; the caller's
+            // compiler may have relied on that.
+            self.pending_borrow = b.clone();
         }
         let r = self.event(ctx, &f.name, vals, ret, noreturn);
         if noreturn {
@@ -3969,8 +5084,22 @@ impl<'a> CExec<'a> {
         }
         if twice && let Some(ev) = self.events.last_mut() {
             ev.returns_twice = true;
+            self.rt_open.push((self.events.len() - 1, self.frames.len()));
         }
-        self.event_result(ctx, ret_ty, r)
+        let had = r.is_some();
+        let r = self.event_result(ctx, ret_ty, r)?;
+        if had && p.unqual(ret_ty) == BOOL {
+            // A `_Bool` comes back as 0 or 1 (AAPCS 7.1.1), which the caller's code relies on
+            // the way it relies on a narrow integer coming back extended.
+            let two = ctx.tm.konst(ctx.tm.width(r), 2);
+            let ok = ctx.tm.ult(r, two);
+            ctx.assume(ok)?;
+        }
+        if had {
+            self.through_abi(ctx, r, ret_ty, e.ty, f, "result")
+        } else {
+            Ok(r)
+        }
     }
 
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
@@ -4096,8 +5225,11 @@ impl<'a> CExec<'a> {
                 // Calling a function through a pointer to an incompatible type is undefined.
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
-            } else if ctx.branch(c)? {
-                return Ok(Some(id));
+            } else {
+                ctx.fork_kind = 5;
+                if ctx.branch(c)? {
+                    return Ok(Some(id));
+                }
             }
         }
         Ok(None)
@@ -4116,7 +5248,15 @@ impl<'a> CExec<'a> {
         self.fp_sig(&ft);
         self.indirect.push((self.events.len(), target));
         let r = self.event(ctx, INDIRECT, vals, ret, false);
-        self.event_result(ctx, ft.ret, r)
+        let had = r.is_some();
+        let r = self.event_result(ctx, ft.ret, r)?;
+        if had && self.prog().unqual(ft.ret) == BOOL {
+            // A `_Bool` comes back as 0 or 1, whoever the callee is (see `call`).
+            let two = ctx.tm.konst(ctx.tm.width(r), 2);
+            let ok = ctx.tm.ult(r, two);
+            ctx.assume(ok)?;
+        }
+        Ok(r)
     }
 
     /// Complete the hard-float signature of the pending call from the callee's type.
@@ -4136,6 +5276,7 @@ impl<'a> CExec<'a> {
         ret: Option<(u8, bool)>,
         noreturn: bool,
     ) -> Option<T> {
+        let name = self.env.canon.get(name).map_or(name, |n| n.as_str());
         let k = self.events.len();
         let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         let escaped = self.escapes(ctx, &args, k, noreturn);
@@ -4159,6 +5300,23 @@ impl<'a> CExec<'a> {
     }
 
     /// The rest of the string literal `ptr` points into, if it is a constant pointer into one.
+    /// The string at `ptr` (without its terminator) if every byte of it is a constant of the
+    /// program: a `const` array as well as a string literal.
+    fn constant_string(&mut self, ctx: &mut Ctx, ptr: T) -> Option<Vec<u8>> {
+        let mut s = Vec::new();
+        for i in 0..256u64 {
+            let a = ctx.tm.add_const(ptr, i);
+            let loads = self.loads;
+            let b = self.read(ctx, a, 1);
+            self.loads = loads;
+            match ctx.tm.as_const(b)? {
+                0 => return Some(s),
+                c => s.push(c as u8),
+            }
+        }
+        None
+    }
+
     fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
         let p = self.prog();
         if let Some(a) = ctx.tm.as_const(ptr) {
@@ -4178,9 +5336,13 @@ impl<'a> CExec<'a> {
         if ctx.tm.width(v) == 32
             && let Some((base, _)) = ctx.private_split(v)
             && self.objs.contains_key(&base)
-            && !self.escaped.contains(&base)
         {
-            self.escaped.push(base);
+            if let Some(i) = self.borrowing.iter().position(|&b| b == base) {
+                // Reachable some other way than through the borrowed pointer: handed over.
+                self.borrowing.swap_remove(i);
+            } else if !self.escaped.contains(&base) {
+                self.escaped.push(base);
+            }
         }
     }
 
@@ -4192,8 +5354,22 @@ impl<'a> CExec<'a> {
     /// Bytes the C program never wrote hold indeterminate values; no conforming callee can depend on
     /// them, so the binary is free to hold anything there and they are not compared.
     fn escapes(&mut self, ctx: &mut Ctx, args: &[(T, bool)], k: usize, noreturn: bool) -> Vec<Escaped> {
-        for &(v, _) in args {
-            self.note_escape(ctx, v);
+        let borrow = std::mem::take(&mut self.pending_borrow);
+        self.borrowing.clear();
+        for (i, &(v, _)) in args.iter().enumerate() {
+            if borrow.get(i) == Some(&true)
+                && ctx.tm.width(v) == 32
+                && let Some((base, _)) = ctx.private_split(v)
+                && self.objs.contains_key(&base)
+                && !self.dyn_objs.contains_key(&base)
+                && !self.escaped.contains(&base)
+            {
+                // For the duration of this call only, unless something below says otherwise.
+                self.escaped.push(base);
+                self.borrowing.push(base);
+            } else {
+                self.note_escape(ctx, v);
+            }
         }
         // A pointer to a local stored in memory the callee can read hands the local over as well.
         let stored: Vec<T> = self.mem.world.iter().filter(|w| w.size == 4).map(|w| w.val).collect();
@@ -4263,9 +5439,12 @@ impl<'a> CExec<'a> {
                 post: Vec::new(),
             });
         }
+        // What the callee only borrowed is the caller's own again when it returns.
+        let lent = std::mem::take(&mut self.borrowing);
+        self.escaped.retain(|b| !lent.contains(b));
         // From the callee's return on, pointers of unknown origin may point into these objects.
         for e in &out {
-            if !self.mem.exposed.iter().any(|x| x.base == e.base) {
+            if !lent.contains(&e.base) && !self.mem.exposed.iter().any(|x| x.base == e.base) {
                 self.mem.exposed.push(crate::sym::Exposed {
                     base: e.base,
                     size: e.size,
@@ -4305,7 +5484,9 @@ impl<'a> CExec<'a> {
     pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T]) -> R<Option<T>> {
         match self.run_segment(ctx, fid, Some(args), 0, &[])? {
             BodyEnd::Ret(v) => Ok(v),
-            BodyEnd::Cut(_) => unreachable!("a segment from the entry of a callee ends at its return"),
+            BodyEnd::Cut(_) | BodyEnd::Join => {
+                unreachable!("a segment from the entry of a callee ends at its return")
+            }
         }
     }
 
@@ -4342,6 +5523,22 @@ impl<'a> CExec<'a> {
         for (i, l) in f.locals.iter().enumerate() {
             let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
             let base = ctx.private_base(&name);
+            if let Some(size) = p.size_of(l.ty) {
+                self.local_shapes
+                    .insert(base, (size, p.align_of(l.ty).clamp(1, 8), name.clone()));
+            }
+            // A variable is aligned as its type requires (C11 6.2.8); where the binary keeps
+            // it is checked against that when the two are identified.
+            // (Said for the objects whose address is what the code works with; a fact per
+            // scalar would be carried by every question the prover is asked.)
+            let align = p.align_of(l.ty).clamp(1, 8);
+            if align > 1 && align.is_power_of_two() && matches!(p.ty(l.ty), Type::Array(..) | Type::Record(_)) {
+                let bits = align.trailing_zeros() as u8;
+                let low = ctx.tm.extract(base, 0, bits);
+                let zero = ctx.tm.konst(bits, 0);
+                let ok = ctx.tm.eq(low, zero);
+                ctx.assume(ok)?;
+            }
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             self.obj_types.insert(base, l.ty);
             self.obj_aligns.insert(base, p.align_of(l.ty).clamp(1, 8));
@@ -4444,7 +5641,13 @@ impl<'a> CExec<'a> {
         if self.frames.len() == 1 {
             self.seg_restricts = live_restricts;
         }
-        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none());
+        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
+        if f.naked && r.is_ok() {
+            // A naked function has no return sequence: what happens past its end is not
+            // defined.  Everything it did before is, and is compared.
+            self.fell_off = true;
+            return Err(Stop::Halt);
+        }
         self.end_frame(r, live_restricts)
     }
 
@@ -4456,7 +5659,7 @@ impl<'a> CExec<'a> {
         let fid = self.frames.last().expect("a live frame").func;
         let f = &p.funcs[fid as usize];
         let body = f.body.as_ref().expect("a function with a body");
-        let r = self.run_body(ctx, body, f.ty.ret, block, true);
+        let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
         self.end_frame(r, self.seg_restricts)
     }
 
@@ -4474,6 +5677,11 @@ impl<'a> CExec<'a> {
             self.escaped.retain(|&e| e != base);
             self.mem.exposed.retain(|e| e.base != base);
         }
+        let depth = self.frames.len();
+        while let Some(&(ev, _)) = self.rt_open.last().filter(|o| o.1 >= depth) {
+            self.rt_open.pop();
+            self.rt_ended.push((ev, self.events.len()));
+        }
         let frame = self.frames.pop().unwrap();
         // Locals die with the activation.
         for l in frame.locals.into_iter().chain(frame.allocas) {
@@ -4487,18 +5695,246 @@ impl<'a> CExec<'a> {
         r
     }
 
+    /// Local objects external code can reach: those handed over and those it may still point into.
+    pub fn escaped_objects(&self) -> Vec<(T, Option<T>)> {
+        let mut out: Vec<(T, Option<T>)> = self.mem.exposed.iter().map(|e| (e.base, e.dyn_size)).collect();
+        for &b in &self.escaped {
+            if !out.iter().any(|o| o.0 == b) {
+                out.push((b, self.dyn_objs.get(&b).copied()));
+            }
+        }
+        out
+    }
+
+    /// Start with these local objects already handed over to external code.
+    pub fn set_escaped(&mut self, bases: Vec<T>) {
+        self.escaped = bases;
+    }
+
+    /// Size, alignment and name of a live local object.
+    pub fn object(&self, base: T) -> Option<(u32, u32, String)> {
+        let (size, name) = self.objs.get(&base)?.clone();
+        Some((size, self.obj_aligns.get(&base).copied().unwrap_or(4), name))
+    }
+
     /// Are there local objects whose address an external function has seen?
     pub fn has_escaped(&self) -> bool {
         !self.escaped.is_empty() || !self.mem.exposed.is_empty()
     }
 
-    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId, start: usize, mut skip_cut: bool) -> R<BodyEnd> {
+    /// Execute both sides of the undetermined condition `cond` (`arm` runs one, from the
+    /// current state) and continue with one state in which every value the sides left
+    /// differently is a choice on `cond`.  None, with the state untouched, when the condition
+    /// is settled, an arm does what cannot be merged (a call, a branch that needs a new path,
+    /// an effect other than a few plain stores), or the prover cannot say that both sides
+    /// are possible: the caller then branches as usual.
+    ///
+    /// What the source must not do inside an arm is assumed only where that arm is taken.
+    /// An arm that is undefined outright leaves the other one, with the condition assumed.
+    fn merge_arms(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        arm: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> R<ArmEnd>,
+    ) -> R<Option<ArmEnd>> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(None);
+        }
+        ctx.check_deadline()?;
+        let base = self.clone();
+        let outer = ctx.guard();
+        let mark = ctx.arm_begin(cond);
+        let ra = arm(self, ctx, true);
+        let ua = ctx.arm_end(&mark);
+        let a = std::mem::replace(self, base.clone());
+        let n = ctx.tm.not(cond);
+        let mark_b = ctx.arm_begin(n);
+        let rb = arm(self, ctx, false);
+        let ub = ctx.arm_end(&mark_b);
+        let ncov = base.cov.len();
+        ctx.merge_note(|| {
+            let show = |r: &R<ArmEnd>| match r {
+                Ok(ArmEnd::Val(_)) => "value".to_string(),
+                Ok(ArmEnd::Join) => "join".to_string(),
+                Ok(ArmEnd::Ret(_)) => "return".to_string(),
+                Err(e) => format!("{e:?}"),
+            };
+            format!("source arms: {} / {}", show(&ra), show(&rb))
+        });
+        let done = match (ra, rb) {
+            (Ok(x), Ok(y)) => match self.join(ctx, cond, &base, a, x, y) {
+                Some((end, cov_a)) => {
+                    let cov_b = self.cov.split_off(ncov);
+                    for (g, cov) in [(cond, cov_a), (n, cov_b)] {
+                        let guard = ctx.tm.and(outer, g);
+                        ctx.arms.push(crate::sym::Arm {
+                            guard,
+                            cov,
+                            insns: Vec::new(),
+                            data: Vec::new(),
+                        });
+                    }
+                    ctx.arm_commit(cond, ua);
+                    ctx.arm_commit(n, ub);
+                    Some(end)
+                }
+                None => None,
+            },
+            (Err(Stop::Undefined), Ok(y)) => {
+                ctx.assume(n)?;
+                ctx.arm_commit(n, ub);
+                Some(y)
+            }
+            (Ok(x), Err(Stop::Undefined)) => {
+                *self = a;
+                ctx.assume(cond)?;
+                ctx.arm_commit(cond, ua);
+                Some(x)
+            }
+            _ => None,
+        };
+        match done {
+            Some(_) => ctx.merge_done(),
+            None => {
+                ctx.merge_note(|| "source: not merged".into());
+                *self = base;
+                ctx.arm_discard(&mark);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Make this state, left by the arm taken where `cond` is false, the state after the
+    /// region whose other arm left `a`.  Returns how the region ended and the coverage
+    /// points of the other arm; None if the arms differ in more than values.
+    fn join(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        base: &Self,
+        a: Self,
+        x: ArmEnd,
+        y: ArmEnd,
+    ) -> Option<(ArmEnd, Vec<u32>)> {
+        let b = &*self;
+        let same = a.events.len() == b.events.len()
+            && a.events.len() == base.events.len()
+            && a.volatile.len() == b.volatile.len()
+            && a.volatile.len() == base.volatile.len()
+            && a.indirect.len() == b.indirect.len()
+            && a.frames == b.frames
+            && a.prev == b.prev
+            && a.activations == b.activations
+            && a.strs_ready == b.strs_ready
+            && a.consts_ready == b.consts_ready
+            && a.str_bases == b.str_bases
+            && a.va_areas == b.va_areas
+            && a.objs == b.objs
+            && a.obj_types == b.obj_types
+            && a.obj_aligns == b.obj_aligns
+            && a.dyn_objs == b.dyn_objs
+            && a.dyn_count == b.dyn_count
+            && a.escaped == b.escaped
+            && a.temps == b.temps
+            && a.deref_roots == b.deref_roots
+            && a.pending_masks == b.pending_masks
+            && a.pending_borrow == b.pending_borrow
+            && a.borrowing == b.borrowing
+            && a.restricts == b.restricts
+            && a.pending_fp == b.pending_fp
+            && a.named.len() == b.named.len()
+            && a.unknown_derefs.len() == b.unknown_derefs.len()
+            && a.cut_snaps.len() == b.cut_snaps.len();
+        if !same {
+            return None;
+        }
+        let end = match (x, y) {
+            (ArmEnd::Val(x), ArmEnd::Val(y)) if ctx.tm.width(x) == ctx.tm.width(y) => {
+                ArmEnd::Val(ctx.join_value(cond, x, y)?)
+            }
+            (ArmEnd::Join, ArmEnd::Join) => ArmEnd::Join,
+            (ArmEnd::Ret(None), ArmEnd::Ret(None)) => ArmEnd::Ret(None),
+            (ArmEnd::Ret(Some(x)), ArmEnd::Ret(Some(y))) if ctx.tm.width(x) == ctx.tm.width(y) => {
+                ArmEnd::Ret(Some(ctx.join_value(cond, x, y)?))
+            }
+            _ => return None,
+        };
+        let env = self.env;
+        let epoch = base.mem.epoch;
+        let mut read = |ctx: &mut Ctx, m: &Mem, addr: T, size: u8| {
+            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+            ctx.mem_read(m, addr, size, &mut init)
+        };
+        self.mem = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, true, &mut read)?;
+        // What each arm accessed was accessed where that arm was taken.
+        let n = ctx.tm.not(cond);
+        let old = base.access_seq;
+        let shift = a.access_seq - old;
+        let mut accesses: Vec<Access> = self.accesses.iter().filter(|y| y.seq <= old).cloned().collect();
+        for (list, g, shift) in [(&a.accesses, cond, 0), (&self.accesses, n, shift)] {
+            for y in list.iter().filter(|y| y.seq > old) {
+                let mut y = y.clone();
+                y.seq += shift;
+                y.guard = Some(match y.guard {
+                    Some(inner) => ctx.tm.and(g, inner),
+                    None => g,
+                });
+                accesses.push(y);
+            }
+        }
+        if accesses.len() > MAX_ACCESSES {
+            let excess = accesses.len() - MAX_ACCESSES;
+            // (Dropping a store could hide that it gave the memory another type.)
+            if accesses[..excess].iter().any(|y| y.store) {
+                return None;
+            }
+            accesses.drain(..excess);
+        }
+        self.accesses = accesses;
+        self.access_seq += shift;
+        self.seq_points = self.seq_points.max(a.seq_points) + 1;
+        // Facts that hold on one side only are dropped; they are found again when needed.
+        self.claims.retain(|c| a.claims.contains(c));
+        self.touched.retain(|g| a.touched.contains(g));
+        for x in &a.plain {
+            if !self.plain.contains(x) {
+                self.plain.push(*x);
+            }
+        }
+        self.last_br = None;
+        let mut cov = a.cov;
+        Some((end, cov.split_off(base.cov.len())))
+    }
+
+    fn run_body(
+        &mut self,
+        ctx: &mut Ctx,
+        body: &Body,
+        ret_ty: TypeId,
+        start: usize,
+        mut skip_cut: bool,
+        until: Option<usize>,
+    ) -> R<BodyEnd> {
         let p = self.prog();
         let mut b = start;
         loop {
             ctx.step()?;
+            if until == Some(b) {
+                return Ok(BodyEnd::Join);
+            }
+            if endless(body, b) {
+                // `for (;;) {}`: the function stays here for ever and does nothing more.
+                // That is an end of the path, which the binary must reach in the same way
+                // (a branch to itself).
+                self.event(ctx, "<hang>", Vec::new(), None, true);
+                return Err(Stop::Halt);
+            }
             if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
                 if !skip_cut && self.cut_blocks.contains(&b) {
+                    if ctx.no_fork > 0 {
+                        // A loop head inside an arm: the region is not merged.
+                        return Err(Stop::Truncated(crate::sym::NO_FORK.into()));
+                    }
                     if !self.dyn_objs.is_empty() {
                         return Err(Stop::Unsupported(
                             "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
@@ -4508,8 +5944,13 @@ impl<'a> CExec<'a> {
                         block: b,
                         mem: self.mem.clone(),
                         last_br: self.last_br,
+                        nev: self.events.len() as u32,
                     });
-                    if self.cut_snaps.len() >= self.cut_stop {
+                    let arrivals = match self.cut_only {
+                        Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
+                        None => self.cut_snaps.len(),
+                    };
+                    if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == b) {
                         return Ok(BodyEnd::Cut(b));
                     }
                 }
@@ -4540,6 +5981,56 @@ impl<'a> CExec<'a> {
                 Term::Br(c, t, f) => {
                     let v = self.eval(ctx, c)?;
                     let nz = self.truth(ctx, v, c.ty);
+                    if ctx.merge {
+                        let key = (body as *const Body as usize, b);
+                        let join = match ctx.src_joins.get(&key) {
+                            Some(j) => *j,
+                            None => {
+                                let j = region_join(body, b);
+                                ctx.src_joins.insert(key, j);
+                                j
+                            }
+                        };
+                        if let Some(j) = join {
+                            let until = (j != usize::MAX).then_some(j);
+                            let (t, f) = (*t, *f);
+                            let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                                match s.run_body(ctx, body, ret_ty, if taken { t } else { f }, false, until)? {
+                                    BodyEnd::Join => Ok(ArmEnd::Join),
+                                    BodyEnd::Ret(v) => Ok(ArmEnd::Ret(v)),
+                                    BodyEnd::Cut(_) => Err(Stop::Truncated(crate::sym::NO_FORK.into())),
+                                }
+                            };
+                            match self.merge_arms(ctx, nz, &mut arm)? {
+                                Some(ArmEnd::Join) => {
+                                    b = j;
+                                    continue;
+                                }
+                                Some(ArmEnd::Ret(v)) => return Ok(BodyEnd::Ret(v)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 3 };
+                    if !ctx.merge {
+                        // (For `verify::verify_function`: is this a region merging could join?)
+                        let key = (body as *const Body as usize, b);
+                        let join = match ctx.src_joins.get(&key) {
+                            Some(j) => *j,
+                            None => {
+                                let j = region_join(body, b);
+                                ctx.src_joins.insert(key, j);
+                                j
+                            }
+                        };
+                        if join.is_some() {
+                            ctx.fork_why = Some(MERGEABLE);
+                        } else if ctx.profile {
+                            ctx.fork_why = Some(region_obstacle(body, b));
+                        }
+                    } else if ctx.profile {
+                        ctx.fork_why = Some("tried");
+                    }
                     let taken = ctx.branch(nz)?;
                     if self.frames.len() == 1 {
                         self.last_br = Some((b, taken));
@@ -4550,7 +6041,26 @@ impl<'a> CExec<'a> {
                     let v = self.eval(ctx, e)?;
                     let w = ctx.tm.width(v);
                     let mut target = *default;
-                    for (lo, hi, blk) in cases {
+                    // The cases by value, when none of them wraps round as an unsigned range:
+                    // a large `switch` is then decided by halving (a dozen decisions for a
+                    // hundred cases) and not case by case, which would make every path through
+                    // an interpreter's dispatch as deep as the number of its opcodes.
+                    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                    let mut sorted: Vec<(u64, u64, usize)> =
+                        cases.iter().map(|&(lo, hi, blk)| (lo & mask, hi & mask, blk)).collect();
+                    sorted.sort_unstable();
+                    let ordered = sorted.len() > 4
+                        && sorted.iter().all(|c| c.0 <= c.1)
+                        && sorted.windows(2).all(|p| p[0].1 < p[1].0);
+                    let mut rest: &[(u64, u64, usize)] = if ordered { &sorted } else { cases };
+                    while ordered && rest.len() > 2 {
+                        let mid = rest.len() / 2;
+                        let k = ctx.tm.konst(w, rest[mid].0);
+                        let below = ctx.tm.ult(v, k);
+                        ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        rest = if ctx.branch(below)? { &rest[..mid] } else { &rest[mid..] };
+                    }
+                    for (lo, hi, blk) in rest {
                         let k = ctx.tm.konst(w, *lo);
                         let c = if lo == hi {
                             ctx.tm.eq(v, k)
@@ -4560,6 +6070,7 @@ impl<'a> CExec<'a> {
                             let span = ctx.tm.konst(w, hi.wrapping_sub(*lo));
                             ctx.tm.ule(d, span)
                         };
+                        ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
                         if ctx.branch(c)? {
                             target = *blk;
                             break;
@@ -4585,4 +6096,112 @@ impl<'a> CExec<'a> {
             }
         }
     }
+}
+
+/// The scalar and array members of structure type `ty`, nested structures flattened:
+/// (offset, size).  None if it has a union, a bit-field or an incomplete member.
+fn leaves(prog: &Program, ty: TypeId, base: u32, out: &mut Vec<(u32, u32)>) -> Option<()> {
+    match prog.ty(ty) {
+        Type::Record(r) => {
+            let r = &prog.records[*r as usize];
+            if r.is_union || !r.complete {
+                return None;
+            }
+            for f in &r.fields {
+                if f.bits.is_some() {
+                    return None;
+                }
+                leaves(prog, f.ty, base + f.offset, out)?;
+            }
+        }
+        _ => out.push((base, prog.size_of(ty)?)),
+    }
+    Some(())
+}
+
+/// Structures with static storage that have no symbol of their own but whose members do:
+/// LLVM replaces a structure whose address is never used as a whole by one object per member
+/// that the program uses, named `name.N` in the order of the members.  A part is bound to a
+/// member only if the sizes leave a single way to do it, and if its initial contents in the
+/// image are the member's in the source.
+fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> HashMap<u32, Vec<(u32, u32, u32)>> {
+    let mut out = HashMap::new();
+    let mut parts: HashMap<&str, Vec<(u32, &crate::image::Symbol)>> = HashMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind != crate::image::SymKind::Func) {
+        if let Some((base, n)) = s.name.rsplit_once('.')
+            && let Ok(n) = n.parse::<u32>()
+        {
+            parts.entry(base).or_default().push((n, s));
+        }
+    }
+    if parts.is_empty() {
+        return out;
+    }
+    for (i, g) in prog.globals.iter().enumerate() {
+        if global_addr[i].is_some() || !g.defined || g.is_volatile || image.object(&g.name).is_some() {
+            continue;
+        }
+        // (Two objects of the name, in two files: which parts are whose is not known.)
+        if prog.globals.iter().filter(|o| o.defined && o.name == g.name).count() != 1 {
+            continue;
+        }
+        let Some(syms) = parts.get(&*g.name) else { continue };
+        let mut syms = syms.clone();
+        syms.sort_by_key(|s| s.0);
+        if syms.windows(2).any(|w| w[0].0 == w[1].0) {
+            continue;
+        }
+        let mut fields = Vec::new();
+        if !matches!(prog.ty(g.ty), Type::Record(_)) || leaves(prog, g.ty, 0, &mut fields).is_none() {
+            continue;
+        }
+        // Order-preserving assignments of the parts to members of the same size: ways[k][j] =
+        // number of ways to place parts k.. on members j.. (capped at 2).
+        let (np, nf) = (syms.len(), fields.len());
+        if np > nf {
+            continue;
+        }
+        let mut ways = vec![vec![0u8; nf + 2]; np + 1];
+        ways[np] = vec![1; nf + 2];
+        for k in (0..np).rev() {
+            for j in (0..nf).rev() {
+                let here = if syms[k].1.size == fields[j].1 {
+                    ways[k + 1][j + 1]
+                } else {
+                    0
+                };
+                ways[k][j] = (here + ways[k][j + 1]).min(2);
+            }
+        }
+        if ways[0][0] != 1 {
+            continue;
+        }
+        let mut bound = Vec::new();
+        let mut j = 0;
+        for (k, (_, sym)) in syms.iter().enumerate() {
+            while !(sym.size == fields[j].1 && ways[k + 1][j + 1] == 1) {
+                j += 1;
+            }
+            bound.push((fields[j].0, fields[j].1, sym.addr));
+            j += 1;
+        }
+        // Initial contents.  (An address in the initialiser is not compared here: refuse.)
+        let init = g.init.as_ref();
+        if init.is_some_and(|x| !x.relocs.is_empty()) {
+            continue;
+        }
+        let same = bound.iter().all(|&(off, size, addr)| {
+            let want: Vec<u8> = (off..off + size)
+                .map(|o| init.and_then(|x| x.bytes.get(o as usize).copied()).unwrap_or(0))
+                .collect();
+            match image.read(addr, size) {
+                Some(have) => have == &want[..],
+                None => want.iter().all(|&b| b == 0),
+            }
+        });
+        if same {
+            out.insert(i as u32, bound);
+        }
+    }
+    out
 }

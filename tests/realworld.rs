@@ -181,15 +181,12 @@ fn check(obj: &Path, src: &Path) -> Report {
         .spawn(move || {
             // GCC and Clang disagree on the size of enumerated types; the binary says which.
             let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
-            // clang relies on storage never being reused for another structure type
-            // (rw_proto.c `hdr_parse`: a load through one structure moved after a store
-            // through another), which C does not grant for allocated storage: a clang
-            // build is verified under that assumption, as `--typed-memory` does.
-            let clang = image.meta.producers.iter().any(|p| p.contains("clang"));
+            // clang moves a load through one structure type past a store through another
+            // (rw_proto.c `hdr_parse`): the default holds the source to strict aliasing as
+            // compilers implement it, and says which results needed that.
             let opts = Options {
                 work_limit: 30_000,
                 time_limit: Duration::from_secs(900),
-                typed_memory: clang,
                 ..Default::default()
             };
             verify(&prog, &image, &opts)

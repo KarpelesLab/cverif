@@ -12,6 +12,28 @@ s, b = r["source"], r.get("binary_coverage", {})
 print("source coverage: %d/%d = %.1f%%" % (s["proved"], s["total"], 100.0 * s["proved"] / max(1, s["total"])))
 if b: print("binary coverage: %d/%d = %.1f%%" % (b.get("proved", 0), b.get("total", 0), 100.0 * b.get("proved", 0) / max(1, b.get("total", 1))))
 print("skipped sources: %d" % len(r.get("skipped_sources", [])))
+# Outside the totals, and why.
+print("not counted: %d source functions without code (%d points), %d statements under a constant-false condition; %d proved bytes are constants among the code"
+      % (len(r.get("source_functions_not_in_binary", [])), r.get("source_points_not_in_binary", 0),
+         len(r.get("source_no_code", [])), b.get("constants", 0)))
+# The ledger: every unproved byte by what stands in the way.
+byname = {f["name"]: f for f in fs}
+trusted = {t["name"] for t in r.get("library_trusted", [])}
+led = collections.Counter(); worst = collections.Counter()
+for g in b.get("ranges", []):
+    if g["state"] != "unproved": continue
+    f = byname.get(g.get("symbol"))
+    if g.get("symbol") is None: k = "no function symbol (data not located, vector table)"
+    elif g.get("symbol") in trusted: k = "library routine relied on, no contract to verify it against (trusted)"
+    elif f is None: k = "function without source (not verified)"
+    elif f["status"] == "proved": k = "inside a proved function (no path of the source reaches it)"
+    elif f.get("library"): k = "library routine, " + f["status"] + " (" + f["library"] + ")"
+    else: k = f["status"] + ": " + re.sub(r"[;(:].*", "", f["detail"]).strip()[:60]
+    led[k] += g["size"]
+    if f is not None and f["status"] != "proved": worst[f["name"]] += g["size"]
+print("\n== unproved bytes by cause ==")
+for k, v in led.most_common(): print("%7d  %s" % (v, k))
+print("largest: " + ", ".join("%s %d" % kv for kv in worst.most_common(10)))
 def norm(d):
     d = re.sub(r" \([^()]*:\d+\)$", "", d)
     d = re.sub(r"^calls [A-Za-z0-9_.]+: ", "calls X: ", d)

@@ -22,6 +22,7 @@ use crate::thumb::vfp::VfpOp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+mod anchor;
 pub mod matcher;
 
 /// How a function (or a symbol) came to be in the recovered table.
@@ -151,7 +152,8 @@ pub struct Finding {
     pub addr: u32,
     pub name: String,
     /// `missing`, `wrong-size`, `wrong-address`, `mid-instruction`, `data-covers-code`,
-    /// `overlap`, `not-code`, `proof-fails`, `swapped`.
+    /// `overlap`, `not-code`, `proof-fails`, `swapped`, `data-or-code` (bytes referenced as
+    /// data that decode as code).
     pub kind: &'static str,
     pub text: String,
 }
@@ -188,6 +190,9 @@ pub struct Discovery {
     pub notes: Vec<String>,
     /// Objects located for the source (name, address): a guess confirmed by the proofs that use them.
     pub objects: Vec<(String, u32, u32)>,
+    /// Symbols the source only declares (linker-script symbols) whose value was inferred:
+    /// (name, address, from what).
+    pub inferred: Vec<(String, u32, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -583,7 +588,18 @@ impl<'a> Scan<'a> {
                         if is_load && rt == 15 {
                             // ldr pc, ...: a return (pop), or a jump through a table.
                             let pop = matches!(addr, Addr::Base { rn: 13, .. });
-                            if !pop {
+                            // `adr rn, table; ldr pc, [rn, rm, lsl #2]`: a jump through a
+                            // table of addresses.
+                            let table = match addr {
+                                Addr::Base {
+                                    rn,
+                                    offset: Offset::Reg { .. },
+                                    ..
+                                } if rn != 13 && rn != 15 => regs[rn as usize],
+                                _ => None,
+                            };
+                            let resolved = table.is_some_and(|t| self.table_at(&mut b, pc, t, entry, limit, &mut work));
+                            if !pop && !resolved {
                                 b.unresolved.push(pc);
                             }
                             b.returns = true;
@@ -665,7 +681,15 @@ impl<'a> Scan<'a> {
                         }
                     }
                     Op::Bx { rm } => {
-                        if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
+                        // (Leaving through another register after the frame is gone is a tail
+                        // call through a pointer, not a jump inside the function.)
+                        let frame_gone = recent.iter().rev().take(3).any(|(_, o)| match o {
+                            Op::LoadMulti { rn: 13, regs: mask, .. } => mask & 0x4000 != 0,
+                            _ => false,
+                        });
+                        if frame_gone {
+                            b.indirect_calls += 1;
+                        } else if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
                             // A jump through a register this block did not just load: unknown target.
                             b.unresolved.push(pc);
                         }
@@ -822,6 +846,11 @@ impl<'a> Scan<'a> {
             _ => None,
         });
         let Some(table) = table else { return false };
+        self.table_at(b, site, table, entry, limit, work)
+    }
+
+    /// The targets of a computed jump through the table of code addresses at `table`.
+    fn table_at(&self, b: &mut Body, site: u32, table: u32, entry: u32, limit: u32, work: &mut Vec<u32>) -> bool {
         let mut n = 0u32;
         let mut targets = Vec::new();
         while n < 1024 {
@@ -1290,117 +1319,181 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
 
     // 3. Addresses taken: odd words in the literal pools of reached code, and odd words in
     // pointer tables this code refers to, that hold up as function entries.
-    for _ in 0..16 {
-        let mut cands: Vec<(u32, String)> = Vec::new();
-        for (e, b) in &bodies {
-            if !scan.entries[e].1 {
-                continue;
-            }
-            for &(v, at) in &b.consts {
-                let t = v & !1;
-                // (An odd address may just as well be that of a string.)
-                let text = img.read_const(v, 6).is_some_and(|x| {
+    // (A table that a function with an unresolved computed jump refers to is in all
+    // likelihood its jump table: step 4 resolves the jump first, then this step runs again.)
+    for _outer in 0..4 {
+        for _ in 0..16 {
+            let mut cands: Vec<(u32, String)> = Vec::new();
+            // Words of data that hold an address inside the image: certainly not code.
+            let mut pointers: BTreeSet<u32> = BTreeSet::new();
+            let text_at = |v: u32| {
+                img.read_const(v, 6).is_some_and(|x| {
                     x[..4].iter().all(|c| printable(*c)) && x[4..].iter().all(|c| *c == 0 || printable(*c))
-                });
-                if v & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text {
-                    cands.push((t, format!("address taken at {at:#x}")));
+                })
+            };
+            for (e, b) in &bodies {
+                if !scan.entries[e].1 || !b.unresolved.is_empty() {
+                    continue;
                 }
-                // A table of code addresses that reached code refers to.
-                if v & 3 == 0 && in_code_space(img, v) && !covered(&bodies, v) {
-                    let mut a = v;
-                    let mut found = Vec::new();
-                    while let Some(w) = word(img, a) {
-                        if covered(&bodies, a) || (a != v && bodies.values().any(|b| b.consts.iter().any(|c| c.0 == a)))
-                        {
-                            break;
-                        }
-                        if w & 1 == 1 && in_code_space(img, w & !1) {
-                            found.push((w & !1, a));
-                        } else if w != 0 {
-                            break;
-                        }
-                        a += 4;
+                for &(v, at) in &b.consts {
+                    let t = v & !1;
+                    // (An odd address may just as well be that of a string.)
+                    let text = img.read_const(v, 6).is_some_and(|x| {
+                        x[..4].iter().all(|c| printable(*c)) && x[4..].iter().all(|c| *c == 0 || printable(*c))
+                    });
+                    if v & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text {
+                        cands.push((t, format!("address taken at {at:#x}")));
                     }
-                    if found.len() >= 2 {
-                        for (t, a) in found {
-                            if !scan.entries.contains_key(&t) {
-                                cands.push((
-                                    t,
-                                    format!("entry at {a:#x} of the table of addresses loaded at {at:#x}"),
-                                ));
+                    // A table of code addresses that reached code refers to.
+                    if v & 3 == 0 && in_code_space(img, v) && !covered(&bodies, v) {
+                        let mut a = v;
+                        let mut found = Vec::new();
+                        while let Some(w) = word(img, a) {
+                            if covered(&bodies, a)
+                                || (a != v && bodies.values().any(|b| b.consts.iter().any(|c| c.0 == a)))
+                            {
+                                break;
+                            }
+                            if w & 1 == 1 && in_code_space(img, w & !1) {
+                                found.push((w & !1, a));
+                            } else if w != 0 {
+                                break;
+                            }
+                            a += 4;
+                        }
+                        if found.len() >= 2 {
+                            for (t, a) in found {
+                                if !scan.entries.contains_key(&t) {
+                                    cands.push((
+                                        t,
+                                        format!("entry at {a:#x} of the table of addresses loaded at {at:#x}"),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut added = false;
-        for (t, why) in cands {
-            if scan.entries.contains_key(&t) {
-                continue;
-            }
-            // Not inside known code, and well-formed on its own.
-            if covered(&bodies, t) {
-                d.notes.push(format!(
-                    "{why}: {t:#x} lies inside known code and is not taken as a function entry"
-                ));
-                continue;
-            }
-            scan.entries.insert(t, (why.clone(), false));
-            let b = scan.explore(t, true);
-            scan.entries.remove(&t);
-            if b.bad.is_none() && !b.insns.is_empty() {
-                d.roots.push(Root {
-                    addr: t,
-                    why: why.clone(),
-                    certain: true,
-                });
-                added |= scan.add_entry(t, why, true);
-            } else if let Some((a, what)) = b.bad {
-                d.notes
-                    .push(format!("{why}: not taken as a function entry ({what} at {a:#x})"));
-            }
-        }
-        if !added {
-            break;
-        }
-        bodies = scan.fixpoint();
-    }
-
-    // 4. Computed jumps the patterns did not resolve: ask the symbolic executor.
-    let unresolved: Vec<u32> = bodies
-        .iter()
-        .filter(|(_, b)| !b.unresolved.is_empty())
-        .map(|(e, _)| *e)
-        .collect();
-    if !unresolved.is_empty() {
-        let view = exec_view(img, &scan, &bodies);
-        let mut any = false;
-        for e in unresolved {
-            let limit = scan.limit(e);
-            let (insns, data, complete) = matcher::trace(&view, e, limit);
-            let known = &bodies[&e];
-            for (a, _) in &insns {
-                if *a >= e && *a < limit && !known.insns.contains_key(a) {
-                    any |= scan.extra.insert((e, *a));
+            // Data that reached code refers to, and the data that data points to in turn: the
+            // objects of a program built around tables of function pointers.  An odd word there
+            // that is an address inside the image is a candidate entry, held to the same test as
+            // the others (it has to be well-formed code on its own, outside known code).
+            {
+                let code: BTreeSet<u32> = bodies
+                    .values()
+                    .flat_map(|b| {
+                        let pools = b.pools.iter().flat_map(|(a, n, _)| *a..*a + *n);
+                        b.insns.iter().flat_map(|(a, n)| *a..*a + *n as u32).chain(pools)
+                    })
+                    .collect();
+                let vectors = d.vectors.map_or(0..0, |(at, n)| at..at + 4 * n as u32);
+                let mut seen: BTreeSet<u32> = BTreeSet::new();
+                let mut queue: Vec<(u32, u32)> = bodies
+                    .iter()
+                    .filter(|(e, b)| scan.entries[*e].1 && b.unresolved.is_empty())
+                    .flat_map(|(_, b)| b.consts.iter().map(|c| (c.0 & !3, c.1)))
+                    .collect();
+                while let Some((from, loaded_at)) = queue.pop() {
+                    let mut a = from;
+                    while in_code_space(img, a) && !code.contains(&a) && !vectors.contains(&a) && seen.insert(a) {
+                        let Some(w) = word(img, a) else { break };
+                        let t = w & !1;
+                        if in_code_space(img, t) {
+                            pointers.insert(a);
+                        }
+                        if w & 1 == 1 && in_code_space(img, t) && !scan.entries.contains_key(&t) && !text_at(w) {
+                            cands.push((
+                                t,
+                                format!("pointer at {a:#x}, in data reached from the address loaded at {loaded_at:#x}"),
+                            ));
+                        } else if w & 3 == 0 && in_code_space(img, w) && !code.contains(&w) && !seen.contains(&w) {
+                            queue.push((w, loaded_at));
+                        }
+                        a += 4;
+                    }
                 }
             }
-            let tables: Vec<(u32, u32)> = data
-                .iter()
-                .filter(|(a, _)| *a >= e && *a < limit)
-                .map(|(a, n)| (*a, *n as u32))
-                .collect();
-            if !tables.is_empty() {
-                scan.extra_data.insert(e, tables);
+            let mut added = false;
+            cands.sort();
+            cands.dedup_by_key(|c| c.0);
+            for (t, why) in cands {
+                if scan.entries.contains_key(&t) {
+                    continue;
+                }
+                // Not inside known code, and well-formed on its own.
+                if covered(&bodies, t) {
+                    d.notes.push(format!(
+                        "{why}: {t:#x} lies inside known code and is not taken as a function entry"
+                    ));
+                    continue;
+                }
+                scan.entries.insert(t, (why.clone(), false));
+                let b = scan.explore(t, true);
+                scan.entries.remove(&t);
+                let in_data = b
+                    .insns
+                    .iter()
+                    .any(|(a, n)| pointers.range(a.saturating_sub(3)..a + *n as u32).next().is_some());
+                if in_data {
+                    d.notes.push(format!(
+                        "{why}: not taken as a function entry (the code there would run into words that hold addresses)"
+                    ));
+                } else if b.bad.is_none() && !b.insns.is_empty() {
+                    d.roots.push(Root {
+                        addr: t,
+                        why: why.clone(),
+                        certain: true,
+                    });
+                    added |= scan.add_entry(t, why, true);
+                } else if let Some((a, what)) = b.bad {
+                    d.notes
+                        .push(format!("{why}: not taken as a function entry ({what} at {a:#x})"));
+                }
             }
-            if !complete {
-                d.notes.push(format!(
+            if !added {
+                break;
+            }
+            bodies = scan.fixpoint();
+        }
+
+        // 4. Computed jumps the patterns did not resolve: ask the symbolic executor.
+        let unresolved: Vec<u32> = bodies
+            .iter()
+            .filter(|(_, b)| !b.unresolved.is_empty())
+            .map(|(e, _)| *e)
+            .collect();
+        let mut any = false;
+        if !unresolved.is_empty() {
+            let view = exec_view(img, &scan, &bodies);
+            for e in unresolved {
+                let limit = scan.limit(e);
+                let (insns, data, complete) = matcher::trace(&view, e, limit);
+                let known = &bodies[&e];
+                for (a, _) in &insns {
+                    if *a >= e && *a < limit && !known.insns.contains_key(a) {
+                        any |= scan.extra.insert((e, *a));
+                    }
+                }
+                let tables: Vec<(u32, u32)> = data
+                    .iter()
+                    .filter(|(a, _)| *a >= e && *a < limit)
+                    .map(|(a, n)| (*a, *n as u32))
+                    .collect();
+                if !tables.is_empty() {
+                    scan.extra_data.insert(e, tables);
+                }
+                if !complete {
+                    d.notes.push(format!(
                     "computed jump in the function at {e:#x}: symbolic execution did not explore every path, some targets may be missing"
                 ));
+                }
+            }
+            if any {
+                bodies = scan.fixpoint();
             }
         }
-        if any {
-            bodies = scan.fixpoint();
+        if !any {
+            break;
         }
     }
 
@@ -1726,6 +1819,17 @@ fn classify_gap(img: &Image, start: u32, data: &[u8], referenced: Option<u32>, k
                 && d.chunks(2)
                     .all(|c| matches!(u16::from_le_bytes([c[0], c[1]]), 0xbf00 | 0x46c0 | 0)))
     };
+    // A reference says where an object starts, not where it ends: a function nothing reaches
+    // may follow the object in the same gap.  A prologue that saves the return address, from
+    // which the bytes to the end of the gap decode as a function that returns, ends the object.
+    if referenced.is_some()
+        && let Some(cut) = code_tail(img, start, end, known)
+    {
+        let at = (cut - start) as usize;
+        out.extend(classify_gap(img, start, &data[..at], referenced, known));
+        out.extend(classify_gap(img, cut, &data[at..], None, known));
+        return out;
+    }
     let refd = referenced.map(|at| format!("its address is loaded at {at:#x}"));
     if fill(data) && referenced.is_none() {
         out.push(mk(start, end, Kind::Padding, false, "fill bytes".into(), None));
@@ -1806,10 +1910,63 @@ fn classify_gap(img: &Image, start: u32, data: &[u8], referenced: Option<u32>, k
     out
 }
 
+/// Where, inside a gap whose first byte is referenced as data, code begins: the first
+/// `push {.., lr}` at an even address after the start from which a function decodes cleanly,
+/// returns and stays inside the gap.
+fn code_tail(img: &Image, start: u32, end: u32, known: &BTreeSet<u32>) -> Option<u32> {
+    let mut scan = Scan::new(img);
+    for &k in known {
+        scan.entries.insert(k, (String::new(), true));
+    }
+    let mut pc = (start + 1).next_multiple_of(2);
+    while pc + 4 <= end {
+        if img.read_const(pc, 2).is_some_and(|w| w[1] == 0xb5) {
+            scan.entries.insert(pc, (String::new(), false));
+            let b = scan.explore(pc, true);
+            scan.entries.remove(&pc);
+            let inside = |a: u32| a >= pc && a < end;
+            if b.bad.is_none()
+                && b.returns
+                && b.unresolved.is_empty()
+                && b.insns.len() >= 3
+                && b.insns.iter().all(|(a, n)| inside(*a) && a + *n as u32 <= end)
+                && b.pools.iter().all(|p| inside(p.0) && p.0 + p.1 <= end)
+                && b.tails.iter().all(|(_, t)| known.contains(t) || inside(*t))
+                && (b.calls.iter()).all(|(_, t)| known.contains(t) || inside(*t) || scan.plausible(*t, known))
+            {
+                return Some(pc);
+            }
+        }
+        pc += 2;
+    }
+    None
+}
+
 /// Compare the symbol table that was given with what discovery found.
 fn audit(img: &Image, opts: &Options, d: &mut Discovery, byte: &BTreeMap<u32, (Kind, u32)>) {
     let any_given = img.symbols.iter().any(|s| s.kind != SymKind::Other);
     let func_at = |d: &Discovery, a: u32| d.funcs.iter().position(|f| f.addr == a);
+    // Bytes whose address is loaded as data and that decode as a function all the same: the
+    // two readings contradict each other, and which one holds is not ours to decide.
+    for r in &d.ranges {
+        if matches!(r.kind, Kind::DataRef | Kind::PointerTable | Kind::String)
+            && r.certain
+            && r.score.is_some_and(|s| s >= 0.7)
+        {
+            d.findings.push(Finding {
+                addr: r.start,
+                name: String::new(),
+                kind: "data-or-code",
+                text: format!(
+                    "{:#x}-{:#x} is classified {} and decodes as code as well: {}; not counted as data",
+                    r.start,
+                    r.end,
+                    r.kind.label(),
+                    r.evidence
+                ),
+            });
+        }
+    }
     for s in img.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         let Some(i) = func_at(d, s.addr) else { continue };
         let f = &d.funcs[i];
@@ -2149,7 +2306,13 @@ pub fn discover_with_source(
     let added: Vec<(u32, String)> = first
         .matches
         .iter()
-        .filter(|m| matches!(m.how, "proved" | "bounded") && !has(given, &m.source, m.addr))
+        .filter(|m| matches!(m.how, "proved" | "conditional" | "bounded") && !has(given, &m.source, m.addr))
+        // (Naming a function that discovery already has changes nothing about what is reached.)
+        .filter(|m| {
+            let known = first_analysis.discovery.funcs.iter().find(|f| f.addr == m.addr);
+            !given.symbols.iter().all(|s| s.kind != SymKind::Func)
+                || known.is_none_or(|f| f.provenance == Provenance::Speculative)
+        })
         .map(|m| (m.addr, m.source.clone()))
         .collect();
     let (mut a, out, table) = if added.is_empty() && first.dropped.is_empty() {
@@ -2189,7 +2352,23 @@ pub fn discover_with_source(
                 let before = first_analysis.discovery.funcs.iter().find(|x| x.addr == f.addr);
                 f.why = match before {
                     Some(x) if x.provenance != Provenance::Speculative => x.why.clone(),
-                    _ => format!("not reached from any entry point; proved equivalent to the source function {name}"),
+                    _ => {
+                        let how = first
+                            .matches
+                            .iter()
+                            .find(|m| m.addr == f.addr && m.source == *name)
+                            .map(|m| m.how);
+                        match how {
+                            Some("proved") | None => {
+                                format!(
+                                    "not reached from any entry point; proved equivalent to the source function {name}"
+                                )
+                            }
+                            Some(how) => format!(
+                                "not reached from any entry point; taken to be the source function {name} ({how} match, not proved outright)"
+                            ),
+                        }
+                    }
                 };
             }
         }
@@ -2242,6 +2421,216 @@ pub fn discover_with_source(
     (a, out.preset)
 }
 
+/// Most rounds of verification and retraction.
+const MAX_RETRACTIONS: usize = 6;
+
+/// Verify the source against the recovered table and take back the names that verification
+/// refutes, until none is left: a name discovery chose is a hypothesis, and a MISMATCH at the
+/// code it was given to says that the hypothesis is wrong (or that one about a function it
+/// calls is: where the mismatch is about a call to a function whose name is not proved, that
+/// name goes first).  Returns the last report and the names taken back.
+pub fn settle(
+    prog: &crate::c::ast::Program,
+    a: &mut Analysis,
+    preset: &mut crate::verify::Preset,
+    vopts: &crate::verify::Options,
+) -> (crate::verify::Report, Vec<(String, u32, String)>) {
+    use crate::verify::Status;
+    let mut retracted: Vec<(String, u32, String)> = Vec::new();
+    for round in 0.. {
+        let report = crate::verify::verify_with(prog, &a.image, vopts, preset);
+        let d = &a.discovery;
+        let guess = |name: &str, addr: u32| {
+            d.matches
+                .iter()
+                .find(|m| m.source == name && m.addr == addr && !matches!(m.how, "given" | "recognised" | "weak"))
+        };
+        let mut drop: Vec<(String, u32, String)> = Vec::new();
+        for f in &report.funcs {
+            let Status::Mismatch(why) = &f.status else { continue };
+            if guess(&f.name, f.addr).is_none() {
+                continue;
+            }
+            // A call to a function whose name is itself not proved: that name first.
+            let word = |text: &str, name: &str| {
+                text.match_indices(name).any(|(i, _)| {
+                    let b = text.as_bytes();
+                    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                    (i == 0 || !id(b[i - 1])) && b.get(i + name.len()).is_none_or(|c| !id(*c))
+                })
+            };
+            let callee = d.matches.iter().find(|m| {
+                matches!(m.how, "bounded" | "ambiguous" | "by-data" | "by-calls")
+                    && m.source != f.name
+                    && word(why, &m.source)
+            });
+            // (Unless this function's own name is no better founded.)
+            let own = guess(&f.name, f.addr).map_or("", |m| m.how);
+            let callee = callee.filter(|_| matches!(own, "proved" | "conditional"));
+            let (name, addr, text) = match callee {
+                Some(m) => (
+                    m.source.clone(),
+                    m.addr,
+                    format!(
+                        "the {} name is refuted by the verification of {} ({why})",
+                        m.how, f.name
+                    ),
+                ),
+                None => (
+                    f.name.clone(),
+                    f.addr,
+                    format!("verification against this code fails: {why}"),
+                ),
+            };
+            if !drop.iter().any(|x| x.0 == name && x.1 == addr) {
+                drop.push((name, addr, text));
+            }
+        }
+        if drop.is_empty() || round >= MAX_RETRACTIONS || vopts.deadline.is_some_and(|d| std::time::Instant::now() > d)
+        {
+            return (report, retracted);
+        }
+        eprintln!(
+            "discover: verification refutes {} name(s) (round {}): taken back, verifying again",
+            drop.len(),
+            round + 1
+        );
+        for (name, addr, why) in &drop {
+            let d = &mut a.discovery;
+            d.matches.retain(|m| !(m.source == *name && m.addr == *addr));
+            d.not_found.push(name.clone());
+            d.not_found_why.push(format!("name taken back from {addr:#x}: {why}"));
+            let anon = format!("fn_{addr:08x}");
+            // (Another name the proofs gave this address stays.)
+            let other = d
+                .matches
+                .iter()
+                .find(|m| m.addr == *addr && m.how != "weak")
+                .map(|m| m.source.clone());
+            for f in d.funcs.iter_mut().filter(|f| f.addr == *addr && f.name == *name) {
+                f.name = other.clone().unwrap_or(anon.clone());
+            }
+            if !d.matches.iter().any(|m| m.addr == *addr) && !d.binary_only.contains(addr) {
+                d.binary_only.push(*addr);
+            }
+            for s in a.image.symbols.iter_mut() {
+                if s.kind == SymKind::Func && s.addr & !1 == *addr & !1 && s.name == *name {
+                    s.name = other.clone().unwrap_or(anon.clone());
+                }
+            }
+            preset
+                .funcs
+                .retain(|(fid, at)| !(at == addr && *prog.funcs[*fid as usize].name == **name));
+        }
+        retracted.extend(drop);
+    }
+    unreachable!()
+}
+
+/// The provenance that a table written by `--emit-symbols` records for each function symbol:
+/// (address, name, provenance), for the lines that carry one.  A line without the column is
+/// the user's own statement, like any line of a `--symbols` file.
+pub fn provenance(table: &str) -> Vec<(u32, String, String)> {
+    const KINDS: [&str; 4] = ["given", "corrected", "discovered", "speculative"];
+    let mut out = Vec::new();
+    for line in table.lines() {
+        let Some((body, note)) = line.split_once('#') else {
+            continue;
+        };
+        let f: Vec<&str> = body.split_whitespace().collect();
+        let (Some(addr), Some(name)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) else {
+            continue;
+        };
+        if f.len() < 3 || !f[f.len() - 2].eq_ignore_ascii_case("t") {
+            continue;
+        }
+        let prov = note.split(':').next().unwrap_or("").trim();
+        if KINDS.iter().any(|k| prov == *k || prov.starts_with(&format!("{k},"))) {
+            out.push((addr & !1, name.to_string(), prov.to_string()));
+        }
+    }
+    out
+}
+
+/// What a verification rests on when its symbol table came from `--emit-symbols`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rests {
+    /// Proved functions, those among them whose name the user did not give, and those whose
+    /// name is not proved either.
+    pub proved: usize,
+    pub found: usize,
+    pub soft: usize,
+    /// Code bytes of the functions in `soft`.
+    pub soft_bytes: u64,
+    /// Binary coverage as reported, and with the proved bytes of the functions in `soft`
+    /// left out: code under a name that nobody gave and nothing proves is not proved to be
+    /// the code of that source function.  (proved bytes, total)
+    pub bin: (usize, usize),
+    pub bin_firm: (usize, usize),
+}
+
+/// Recount a report by the provenance of the names it was made with (`provenance`).
+pub fn rests_on(report: &crate::verify::Report, prov: &[(u32, String, String)]) -> Rests {
+    use crate::verify::{ByteState, Status};
+    let of = |f: &crate::verify::FuncReport| {
+        prov.iter()
+            .find(|p| p.0 == f.addr & !1 && p.1 == f.name)
+            .map(|p| p.2.as_str())
+    };
+    let mut r = Rests {
+        bin: report.bin,
+        ..Default::default()
+    };
+    let mut soft: Vec<(u32, u32)> = Vec::new();
+    for f in report.funcs.iter().filter(|f| matches!(f.status, Status::Proved)) {
+        r.proved += 1;
+        let Some(p) = of(f) else { continue };
+        if p.starts_with("given") || p.starts_with("corrected") {
+            continue;
+        }
+        r.found += 1;
+        if !provenance_is_firm(p) {
+            r.soft += 1;
+            r.soft_bytes += f.size as u64;
+            soft.push((f.addr & !1, (f.addr & !1) + f.size));
+        }
+    }
+    let mut lost = 0usize;
+    for b in report.bin_ranges.iter().filter(|b| b.state == ByteState::Proved) {
+        for &(lo, hi) in &soft {
+            let (x, y) = (b.start.max(lo), b.end.min(hi));
+            if x < y {
+                lost += (y - x) as usize;
+            }
+        }
+    }
+    r.bin_firm = (report.bin.0.saturating_sub(lost), report.bin.1);
+    r
+}
+
+/// Is a provenance one that the user's own table or a proof stands behind?
+pub fn provenance_is_firm(prov: &str) -> bool {
+    let mut parts = prov.split(',').map(str::trim);
+    let kind = parts.next().unwrap_or("");
+    let how: Vec<&str> = parts.collect();
+    match kind {
+        "given" | "corrected" => true,
+        "discovered" => how.iter().any(|h| matches!(*h, "proved" | "given")),
+        _ => false,
+    }
+}
+
+/// Write a file so that a reader sees the old contents or the new ones, never a part.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 // ----- output ---------------------------------------------------------------------------
 
 impl Discovery {
@@ -2262,7 +2651,7 @@ impl Discovery {
                 continue;
             }
             let mut names: Vec<(String, String)> = vec![(f.name.clone(), f.provenance.label().to_string())];
-            for m in self.matches.iter().filter(|m| m.addr == f.addr) {
+            for m in self.matches.iter().filter(|m| m.addr == f.addr && m.how != "weak") {
                 match names.iter_mut().find(|n| n.0 == m.source) {
                     Some(n) => n.1 = format!("{}, {}", n.1, m.how),
                     None => names.push((m.source.clone(), format!("{}, {}", f.provenance.label(), m.how))),
@@ -2274,7 +2663,8 @@ impl Discovery {
                 .iter()
                 .filter(|s| s.kind == SymKind::Func && s.addr == f.addr)
             {
-                if !names.iter().any(|n| n.0 == s.name) {
+                let weak = (self.matches.iter()).any(|m| m.how == "weak" && m.addr == f.addr && m.source == s.name);
+                if !weak && !names.iter().any(|n| n.0 == s.name) {
                     names.push((s.name.clone(), "given".to_string()));
                 }
             }
@@ -2288,7 +2678,9 @@ impl Discovery {
                 (_, true) => 'D',
                 (_, false) => 'R',
             };
-            let prov = if self.objects.iter().any(|o| o.0 == s.name) {
+            let prov = if self.inferred.iter().any(|o| o.0 == s.name) {
+                "inferred (a linker symbol)"
+            } else if self.objects.iter().any(|o| o.0 == s.name) {
                 "located by the proofs that use it"
             } else {
                 "given"
@@ -2403,17 +2795,65 @@ impl Discovery {
         }
         if !self.matches.is_empty() || !self.not_found.is_empty() {
             let n = |how: &str| self.matches.iter().filter(|m| m.how == how).count();
+            if n("ambiguous") > 0 {
+                let _ = writeln!(
+                    o,
+                    "ambiguous matches: {} source function(s) are proved at more than one address (functions that behave alike): the name is one of several that fit",
+                    n("ambiguous")
+                );
+            }
+            if n("weak") > 0 {
+                let _ = writeln!(
+                    o,
+                    "weak matches: {} source function(s) without observable behaviour fit code that has none; no address is named after them",
+                    n("weak")
+                );
+            }
             let _ = writeln!(
                 o,
-                "source matching: {} proved, {} bounded match(es), {} named by the source's data (not proved), {} recognised by test vectors (not proved), {} kept as given; {} source function(s) not found, {} function(s) of the binary without source",
+                "source matching: {} proved, {} proved given the names of their callees (conditional), {} bounded match(es), {} named by the source's data (not proved), {} named by the calls of their callers (not proved), {} recognised by test vectors (not proved), {} kept as given; {} source function(s) not found, {} function(s) of the binary without source",
                 n("proved"),
+                n("conditional"),
                 n("bounded"),
                 n("by-data"),
+                n("by-calls"),
                 n("recognised"),
                 n("given"),
                 self.not_found.len(),
                 self.binary_only.len()
             );
+            // What stands between the conditional names and a proof: the functions they
+            // call whose own name is not proved, by how many rest on each.
+            let mut blockers: BTreeMap<&str, usize> = BTreeMap::new();
+            for m in self.matches.iter().filter(|m| m.how == "conditional") {
+                if let Some((_, rest)) = m.detail.split_once("not proved for: ") {
+                    for b in rest.split(", ") {
+                        *blockers.entry(b.trim()).or_default() += 1;
+                    }
+                }
+            }
+            if !blockers.is_empty() {
+                let how_of = |name: &str| {
+                    (self.matches.iter())
+                        .find(|m| m.source == name)
+                        .map_or("not found", |m| m.how)
+                };
+                let mut v: Vec<(&str, usize)> = blockers.into_iter().collect();
+                v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(y.0)));
+                let shown: Vec<String> = (v.iter().take(12))
+                    .map(|(b, n)| format!("{b} ({}; {n})", how_of(b)))
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  conditional on: {}{} (the name each rests on, how that name stands, and how many conditional names rest on it; a proof of one of these makes its callers proved)",
+                    shown.join(", "),
+                    if v.len() > 12 {
+                        format!(", ... ({} in all)", v.len())
+                    } else {
+                        String::new()
+                    }
+                );
+            }
             for m in &self.matches {
                 if m.how == "given" && !verbose {
                     continue;
@@ -2440,7 +2880,16 @@ impl Discovery {
                 );
             }
             for (name, addr, _) in &self.objects {
+                if self.inferred.iter().any(|i| i.0 == *name) {
+                    continue;
+                }
                 let _ = writeln!(o, "  object     {addr:#x} = {name} (located by the proofs that use it)");
+            }
+            for (name, addr, how) in &self.inferred {
+                let _ = writeln!(
+                    o,
+                    "  inferred   {name} = {addr:#x} (declared in the source and defined by the linker; {how})"
+                );
             }
             for (i, s) in self.not_found.iter().enumerate() {
                 match self.not_found_why.get(i).filter(|_| verbose) {
@@ -2626,4 +3075,22 @@ fn json_str(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_column_is_read_without_the_header() {
+        let t = "08000100 00000010 T f  # discovered, proved: called from 0x8000000\n\
+                 08000110 00000010 T g  # discovered, bounded: called from 0x8000000\n\
+                 08000120 00000010 T fn_08000120  # discovered: called from 0x8000000\n\
+                 08000130 00000010 T h\n\
+                 08000140 00000010 T k  # given: symbol k given by the user\n";
+        let p = provenance(t);
+        assert_eq!(p.len(), 4);
+        let firm: Vec<bool> = p.iter().map(|x| provenance_is_firm(&x.2)).collect();
+        assert_eq!(firm, [true, false, false, true]);
+    }
 }

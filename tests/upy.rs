@@ -112,14 +112,23 @@ impl Toolchain {
 
     /// The file built with `-D<define>`, as a binary that differs from its source.
     fn compile_with(&self, file: &str, level: &str, define: &str) -> PathBuf {
+        self.compile_flag(file, level, &format!("-D{define}"))
+    }
+
+    /// The file built with one more compiler option.
+    fn compile_flag(&self, file: &str, level: &str, flag: &str) -> PathBuf {
         let src = corpus(file);
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let obj = tmp(&format!("{stem}-{}{level}-{define}.o", self.name));
+        let obj = tmp(&format!(
+            "{stem}-{}{level}-{}.o",
+            self.name,
+            flag.trim_start_matches("-D")
+        ));
         build(
             Command::new(self.cc)
                 .args(self.flags)
                 .args(["-std=gnu99", "-g", "-c", level])
-                .arg(format!("-D{define}"))
+                .arg(flag)
                 .arg(&src),
             &obj,
         )
@@ -293,6 +302,248 @@ fn guessed_targets_and_null_paths() {
     }
 }
 
+/// Accesses through lvalues of different types that the compiler reorders, and side
+/// effects the language leaves unordered.  The default holds the source to strict aliasing
+/// the way GCC and clang implement it, and says which proofs needed that; the reorderings
+/// that no rule excuses are differences in every mode.
+#[test]
+fn strict_aliasing_as_compilers_implement_it() {
+    use cverif::c::exec::Aliasing;
+    const FUNCS: [&str; 12] = [
+        "trace_get",
+        "bind",
+        "transfer",
+        "append",
+        "push",
+        "two_words",
+        "swap_in",
+        "word_and_byte",
+        "byte_then_word",
+        "through_union",
+        "signed_unsigned",
+        "indexed_by_call",
+    ];
+    const MUTANTS: [(u32, &str); 7] = [
+        (1, "two_words"),
+        (2, "swap_in"),
+        (3, "word_and_byte"),
+        (4, "byte_then_word"),
+        (5, "through_union"),
+        (6, "signed_unsigned"),
+        (7, "indexed_by_call"),
+    ];
+    let mode = |aliasing| Options { aliasing, ..budget() };
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("aliasing.c {} {level}", tc.name);
+            let obj = tc.compile("aliasing.c", level);
+            let r = check(&obj, &["aliasing.c"], budget());
+            for name in FUNCS {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // Only reordered accesses of different types rest on the compilers' model.
+            for f in &r.funcs {
+                let relies = f.assumes.iter().any(|a| a == "strict-aliasing");
+                assert!(
+                    !relies || ["trace_get", "bind", "transfer"].contains(&f.name.as_str()),
+                    "{ctx}: {} needs strict aliasing\n{}",
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // Without it nothing is proved that should not be, and the unordered side
+            // effects are still no difference: that is the standard's own rule.
+            for aliasing in [Aliasing::Standard, Aliasing::Off] {
+                let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                for name in &FUNCS[3..] {
+                    assert_eq!(
+                        *status(&r, name),
+                        Status::Proved,
+                        "{ctx} {aliasing:?}: {name}\n{}",
+                        describe(&r)
+                    );
+                }
+                assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx} {aliasing:?}");
+            }
+            for (n, name) in MUTANTS {
+                let obj = tc.compile_with("aliasing.c", level, &format!("MUTANT={n}"));
+                for aliasing in [Aliasing::Compiler, Aliasing::Standard, Aliasing::Off] {
+                    let r = check(&obj, &["aliasing.c"], mode(aliasing));
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx} {aliasing:?}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
+                    for f in r.funcs.iter().filter(|f| f.name != name) {
+                        assert!(
+                            !matches!(f.status, Status::Mismatch(_)) || aliasing != Aliasing::Compiler,
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Built without strict aliasing, the binary matches the source as written.
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        let obj = tc.compile_flag("aliasing.c", "-Os", "-fno-strict-aliasing");
+        let r = check(&obj, &["aliasing.c"], mode(Aliasing::Off));
+        for name in FUNCS {
+            assert_eq!(
+                *status(&r, name),
+                Status::Proved,
+                "{} -fno-strict-aliasing: {name}\n{}",
+                tc.name,
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// Functions with internal linkage that the compiler fits to their callers: tests narrowed
+/// to the argument values that are passed, an unused argument or an unused result dropped.
+/// Such a function is verified for what its callers pass, or together with them, and the
+/// report says so; a function anything can call is verified for everything.
+#[test]
+fn internal_functions_fitted_to_their_callers() {
+    // (mutant, the functions one of which must be reported)
+    const MUTANTS: [(u32, &[&str]); 10] = [
+        (9, &["first_of", "nth_word"]),
+        (10, &["note", "note_both"]),
+        (1, &["emit"]),
+        (2, &["emit_w1"]),
+        (3, &["scale"]),
+        (4, &["open_mode"]),
+        (5, &["any_mode"]),
+        (6, &["bumped"]),
+        (7, &["unused_arg", "drop_arg"]),
+        (8, &["always_five", "const_result"]),
+    ];
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            for modular in [true, false] {
+                let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
+                // Two loops over a string, one of them in a callee that is followed.
+                all_proved(&r, &ctx, &["first_of", "nth_word"]);
+                // Never a condition on a function that can be entered from elsewhere.
+                for f in &r.funcs {
+                    let fitted = [
+                        "emit",
+                        "scale",
+                        "scale_twice",
+                        "bump",
+                        "unused_arg",
+                        "always_five",
+                        "note",
+                    ];
+                    assert!(
+                        f.given.is_none() || fitted.contains(&f.name.as_str()),
+                        "{ctx}: {} is verified for some arguments only\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+                // The unit has a function the front end cannot read, but nothing uses it.
+                let emit = r.funcs.iter().find(|f| f.name == "emit");
+                assert!(
+                    emit.is_none_or(|f| f.given.is_some()),
+                    "{ctx}: emit is not verified for its callers' arguments\n{}",
+                    describe(&r)
+                );
+                // Where such a function is used, nothing is known about the callers.
+                let live = check(&tc.compile("specialise_live.c", level), &["specialise_live.c"], opts());
+                for f in &live.funcs {
+                    assert!(f.given.is_none(), "{ctx}: {} fitted in an unread unit", f.name);
+                }
+                for (n, names) in MUTANTS {
+                    let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["specialise.c"], opts());
+                    let hit = (r.funcs.iter())
+                        .any(|f| matches!(f.status, Status::Mismatch(_)) && names.contains(&f.name.as_str()));
+                    assert!(hit, "{ctx}: mutant {n} not detected\n{}", describe(&r));
+                    // Where every callee is followed, its callers differ as well.
+                    for f in r.funcs.iter().filter(|_| modular) {
+                        let related = names.contains(&f.name.as_str());
+                        assert!(
+                            related || !matches!(f.status, Status::Mismatch(_)),
+                            "{ctx}: mutant {n} reported in {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A function the source defines in an object that is not in the image (MicroPython's
+/// `main.c` left out of a partial link), and one the linker may replace: calls to them are
+/// compared as calls, the missing functions are listed, and a caller that differs after
+/// such a call is reported.
+#[test]
+fn callees_whose_code_is_not_relied_upon() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-O2"] {
+            for modular in [true, false] {
+                let opts = || Options { modular, ..budget() };
+                for (file, srcs) in [
+                    ("absent_lib.c", &["absent_lib.c", "absent_app.c"][..]),
+                    ("weak_callee.c", &["weak_callee.c"][..]),
+                ] {
+                    let ctx = format!("{file} {} {level} modular={modular}", tc.name);
+                    let r = check(&tc.compile(file, level), srcs, opts());
+                    all_proved(&r, &ctx, &[]);
+                    if file == "absent_lib.c" {
+                        for f in ["probe", "startup"] {
+                            assert!(r.absent.iter().any(|a| a == f), "{ctx}: {f} not listed as absent");
+                        }
+                    }
+                    let r = check(&tc.compile_with(file, level, "MUTANT=1"), srcs, opts());
+                    for f in ["exists", "either"] {
+                        assert!(
+                            matches!(status(&r, f), Status::Mismatch(_)),
+                            "{ctx}: mutant not detected in {f}\n{}",
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A program with its own `memcpy` and `memset`, whose callers the compiler built against
+/// the C library's meaning of those names.
+#[test]
+fn own_memcpy_is_the_library_function_to_its_callers() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in ["-Os", "-Oz", "-O2"] {
+            let level = if tc.cc == GCC && level == "-Oz" { "-O1" } else { level };
+            for modular in [true, false] {
+                let ctx = format!("libmem.c {} {level} modular={modular}", tc.name);
+                let opts = || Options { modular, ..budget() };
+                let r = check(&tc.compile("libmem.c", level), &["libmem.c"], opts());
+                // The definitions themselves are loops.
+                all_proved(&r, &ctx, &["memcpy", "memset"]);
+                for (n, name) in [(1, "checked_copy"), (2, "fill_packet"), (3, "clear")] {
+                    let obj = tc.compile_with("libmem.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["libmem.c"], opts());
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx}: mutant {n} in {name} not detected\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// What a caller hands to a callee that is compared as a call, and what it takes back, is
 /// all compared: a binary that differs in any of it is not proved, in either mode.
 #[test]
@@ -336,6 +587,56 @@ fn calls_compared_as_calls_catch_differences() {
                 };
                 let r = check(&obj, &["calls.c"], tiny);
                 assert_ne!(*status(&r, name), Status::Proved, "{ctx}: mutant {n} with no budget");
+            }
+        }
+    }
+}
+
+/// A callee that only borrows a pointer to a local does not make the local reachable by
+/// later callees; one that keeps it does, and then every store to the local counts.
+#[test]
+fn borrowed_and_kept_pointers() {
+    const MUTANTS: [(u32, &str); 6] = [
+        (1, "b_len"),  // wrong value taken from a borrowed local
+        (2, "b_fill"), // wrong result after a borrowed array
+        (3, "b_keep"), // wrong store to a local the callee kept a pointer to
+        (4, "b_self"), // the same, the pointer found in the borrowed object itself
+        (5, "b_same"), // the same, the pointer returned and kept by the caller
+        (6, "b_pass"), // the same, the pointer handed on to unknown code
+    ];
+    let src = corpus("borrow.c");
+    let prog = cverif::c::parse_files(&[src], &Default::default()).unwrap();
+    let borrowed = cverif::c::borrow::borrowed_params(&prog);
+    let of = |name: &str| {
+        let i = prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        borrowed[i].clone()
+    };
+    assert_eq!(of("get_data"), [true, true]);
+    assert_eq!(of("fill"), [true, false]);
+    assert_eq!(of("fill4"), [true]);
+    assert_eq!(of("grab"), [true]);
+    assert_eq!(of("keep"), [false]);
+    assert_eq!(of("same"), [false]);
+    assert_eq!(of("pass_on"), [false]);
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            for modular in [true, false] {
+                let opts = || Options { modular, ..budget() };
+                let ctx = format!("borrow.c {} {level} modular={modular}", tc.name);
+                let r = check(&tc.compile("borrow.c", level), &["borrow.c"], opts());
+                assert!(!r.has_mismatch(), "{ctx}\n{}", describe(&r));
+                if modular {
+                    all_proved(&r, &ctx, &["fill", "b_fill"]);
+                }
+                for (n, name) in MUTANTS {
+                    let obj = tc.compile_with("borrow.c", level, &format!("MUTANT={n}"));
+                    let r = check(&obj, &["borrow.c"], opts());
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{ctx}: mutant {n} in {name}\n{}",
+                        describe(&r)
+                    );
+                }
             }
         }
     }
@@ -551,7 +852,7 @@ fn micropython_minimal() {
             };
             let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
             assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
-            let opts = Options { jobs: 8, ..budget() };
+            let opts = Options { jobs: 4, ..budget() };
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -593,9 +894,11 @@ fn micropython_minimal() {
 
 /// The floor `micropython_minimal` holds (gcc 16, `-Os`, Cortex-M4, work limit 30000),
 /// a little below what was measured so that compiler versions do not matter.
-const MICROPYTHON_PROVED: usize = 480;
-const MICROPYTHON_BINARY: f64 = 0.48;
-const MICROPYTHON_SOURCE: f64 = 0.13;
+/// (Source coverage counts each definition once and only those with code in the image;
+/// binary coverage counts the constants among the code that equal the source's.)
+const MICROPYTHON_PROVED: usize = 558;
+const MICROPYTHON_BINARY: f64 = 0.78;
+const MICROPYTHON_SOURCE: f64 = 0.75;
 
 /// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
 /// distributions build their compilers that way), which is then part of how the firmware
@@ -609,4 +912,90 @@ fn cc_fortify_level() -> Option<String> {
         .lines()
         .find_map(|l| l.strip_prefix("#define _FORTIFY_SOURCE "))
         .map(|v| v.trim().to_string())
+}
+
+/// The same firmware without its symbol table (`build/firmware.bin`): the functions are found
+/// and named from the sources, verification takes back the names it refutes, and what is
+/// left has no mismatch and no wrong name among those given as proved.
+#[test]
+#[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
+fn micropython_stripped() {
+    let Some(root) = std::env::var_os("CVERIF_MICROPYTHON").map(PathBuf::from) else {
+        eprintln!("skipping: CVERIF_MICROPYTHON is not set");
+        return;
+    };
+    let port = root.join("ports/minimal");
+    let truth = Image::from_elf(&std::fs::read(port.join("build/firmware.elf")).expect("firmware.elf")).expect("ELF");
+    let bin = std::fs::read(port.join("build/firmware.bin")).expect("build/firmware.bin");
+    let files = micropython_sources(&port);
+    let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
+    if let Ok(o) = Command::new(GCC).args(["-E", "-Wp,-v", "-xc", "/dev/null"]).output() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        include_dirs.extend(
+            err.lines()
+                .skip_while(|l| !l.starts_with("#include <...>"))
+                .skip(1)
+                .take_while(|l| l.starts_with(' '))
+                .map(|l| PathBuf::from(l.trim())),
+        );
+    }
+    let mut defines = vec![
+        ("NDEBUG".to_string(), "1".to_string()),
+        ("MICROPY_ROM_TEXT_COMPRESSION".to_string(), "1".to_string()),
+    ];
+    if let Some(level) = cc_fortify_level() {
+        defines.push(("_FORTIFY_SOURCE".into(), level));
+    }
+    let base = truth.segments.iter().map(|s| s.addr).min().unwrap();
+    let (d, r) = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let mut dopts = cverif::discover::Options::default();
+            let image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
+            let copts = cverif::c::Options {
+                include_dirs,
+                defines,
+                ..cverif::c::Options::for_image(&image)
+            };
+            let (prog, _) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
+            let opts = Options {
+                jobs: 4,
+                work_limit: 30_000,
+                ..Default::default()
+            };
+            let (mut found, mut preset) = cverif::discover::discover_with_source(&image, &prog, &dopts, &opts);
+            let (r, _) = cverif::discover::settle(&prog, &mut found, &mut preset, &opts);
+            (found.discovery, r)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    drop(std::panic::take_hook());
+    let is = |addr: u32, name: &str| {
+        (truth.symbols.iter())
+            .any(|s| s.addr & !1 == addr & !1 && (s.name == name || s.name.split('.').next() == Some(name)))
+    };
+    let named: Vec<_> = (d.matches.iter())
+        .filter(|m| !matches!(m.how, "weak" | "recognised"))
+        .collect();
+    let right = named.iter().filter(|m| is(m.addr, &m.source)).count();
+    let wrong_proved: Vec<_> = (d.matches.iter())
+        .filter(|m| m.how == "proved" && !is(m.addr, &m.source))
+        .map(|m| (&m.source, m.addr))
+        .collect();
+    let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
+    let proved = count(|s| matches!(s, Status::Proved));
+    let mismatched = count(|s| matches!(s, Status::Mismatch(_)));
+    eprintln!(
+        "micropython stripped: {} names, {right} right; verification with them: {proved} proved, {mismatched} mismatched",
+        named.len()
+    );
+    assert!(wrong_proved.is_empty(), "wrong names given as proved: {wrong_proved:?}");
+    assert_eq!(mismatched, 0, "mismatches under names that discovery chose");
+    assert!(
+        right >= 380 && right * 100 >= named.len() * 97,
+        "{right} of {} names right",
+        named.len()
+    );
+    assert!(proved >= 290, "{proved} proved with the recovered table");
 }

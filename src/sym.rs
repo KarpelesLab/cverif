@@ -94,6 +94,19 @@ pub struct Limits {
     /// Maximum number of executed C blocks / instructions per path.
     pub max_steps: u64,
     pub max_call_depth: usize,
+    /// An access below the stack pointer is a difference, not a hazard (`--strict-stack`).
+    pub strict_stack: bool,
+}
+
+/// The binary reads or stores below its stack pointer.  Without interrupts that is as good
+/// as any other memory until the next call; with them, an exception taken at that point
+/// pushes its frame over the bytes.  Reported next to the verdict, which it does not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hazard {
+    /// The instruction.
+    pub pc: u32,
+    pub size: u8,
+    pub write: bool,
 }
 
 impl Default for Limits {
@@ -103,9 +116,72 @@ impl Default for Limits {
             max_paths: 2000,
             max_steps: 20_000,
             max_call_depth: 48,
+            strict_stack: false,
         }
     }
 }
+
+/// What one arm of a merged region covered.  It counts as verified only if the path it is
+/// part of is proved and some input of that path takes the arm (see `Ctx::feasible_arms`).
+#[derive(Clone, Debug)]
+pub struct Arm {
+    /// Conjunction of the conditions under which the arm is executed.
+    pub guard: T,
+    /// Coverage points of the source.
+    pub cov: Vec<u32>,
+    /// Instructions and literal data of the binary: (address, length).
+    pub insns: Vec<(u32, u8)>,
+    pub data: Vec<(u32, u8)>,
+}
+
+/// Most places the arms of a merged region may store to.
+pub const MAX_JOIN_STORES: usize = 24;
+
+/// Reason of the stop of an arm that would have had to open a new path.
+pub const NO_FORK: &str = "merge: fork inside an arm";
+
+/// What is known about a branch condition on the current path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    Known(bool),
+    /// Both outcomes have a witness.
+    Both,
+    /// The prover gave up on one of the two questions.
+    Unsure,
+}
+
+/// The state of the context an arm starts from.
+pub struct ArmMark {
+    pc: usize,
+    ub: usize,
+    arms: usize,
+}
+
+/// Kinds of branch that open a new path, for the profile printed under `CVERIF_DEBUG`.
+pub const FORK_KINDS: [&str; 12] = [
+    "other",
+    "src-logical",
+    "src-cond",
+    "src-if",
+    "src-switch",
+    "src-callee",
+    "src-in-callee",
+    "bin-forward",
+    "bin-backward",
+    "bin-it",
+    "bin-table",
+    "bin-in-callee",
+];
+
+/// The left side of a simple assignment is evaluated before the right side (the default
+/// is the right side first).  C leaves the order of the two open (C11 6.5.16p3).
+pub const ORDER_ASSIGN: u8 = 1;
+/// The right operand of a binary operator is evaluated before the left one.
+pub const ORDER_OPERANDS: u8 = 2;
+/// In `a op= b`, `b` is evaluated before `a` is read (the default reads `a` first).
+pub const ORDER_COMPOUND: u8 = 4;
+/// The arguments of a call are evaluated from the last to the first.
+pub const ORDER_ARGS: u8 = 8;
 
 pub struct Ctx {
     pub tm: Terms,
@@ -119,10 +195,83 @@ pub struct Ctx {
     pub no_snan: bool,
     /// The `no-snan` precondition was recorded for some value of this function.
     pub snan_assumed: bool,
+    /// Those among `ub` that hold in the compiler's model of the language rather than by the
+    /// letter of the standard (type-based aliasing as GCC and clang implement it).  They are
+    /// the last resort of a proof, and a proof that needed one says so.
+    pub model: HashSet<T>,
+    /// A proof on this function needed one of the `model` conditions.
+    pub model_used: bool,
+    /// A plain store the source makes before a loop that never ends is not in the binary.
+    pub hang_dropped: bool,
+    /// A call to a function the program defines was given the C library's meaning for its
+    /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
+    /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
+    pub library_used: std::collections::BTreeSet<u32>,
+    /// The binary calls a library function whose value the source side computed, where the
+    /// library only promises less than the value compilers produce (`isdigit`: non-zero):
+    /// the call was given that value.
+    pub library_values: std::collections::BTreeSet<&'static str>,
+    /// Functions called through a declaration whose type is not the one they are defined
+    /// with: the call was given the meaning the calling convention gives it (see
+    /// `CExec::through_abi`), which the language leaves undefined.
+    pub abi_calls: std::collections::BTreeSet<String>,
+    /// Whether the conditions of the current path are satisfiable together with the model
+    /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
+    model_sat: Option<(usize, usize, u64, bool)>,
+    /// Deciding on what a call left in a scratch register ends the path (`Stop::Halt`) and
+    /// sets `dead_hit`: for a machine compared with another machine, whose callee does not
+    /// return if the code after the call does that.
+    pub dead_garbage: bool,
+    pub dead_hit: bool,
+    /// Differences set aside by a comparison of two machines, with the reason.
+    pub notes: Vec<String>,
+    /// Conditions under which a byte read is one that a store through another address
+    /// expression wrote, when `track_overlaps` is set.
+    pub track_overlaps: bool,
+    pub overlaps: Vec<T>,
     pub decisions: Vec<bool>,
+    /// What kind of branch is about to be decided (see `FORK_KINDS`), and how many new
+    /// decisions each kind opened: a profile of where the paths of a function come from.
+    pub fork_kind: usize,
+    pub forks: [u32; FORK_KINDS.len()],
+    /// What is known of the source branch about to be decided: that merging could join its
+    /// region (`c::exec::MERGEABLE`), or, under `CVERIF_DEBUG`, why not; and how many new
+    /// decisions each kind opened.
+    pub profile: bool,
+    pub fork_why: Option<&'static str>,
+    pub fork_whys: std::collections::BTreeMap<&'static str, u32>,
+    /// Which of the orders the language leaves open the source is run with (`ORDER_*`).
+    pub order: u8,
+    /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
+    /// both of whose parts did something a callee or the outside world can tell apart.
+    pub order_seen: u8,
+    /// State merging is on: a small conditional region without calls is executed on both
+    /// sides of its condition and the results joined into if-then-else terms, instead of
+    /// one path per side.
+    pub merge: bool,
+    /// Inside an arm of such a region (nesting depth): a branch that would open a new path
+    /// stops the arm instead (`Stop::Truncated(NO_FORK)`), and the region is then not merged.
+    pub no_fork: u32,
+    /// Conditions of the arms being executed, outermost first.
+    pub guards: Vec<T>,
+    /// What the arms of the regions merged on this path covered.
+    pub arms: Vec<Arm>,
+    /// Regions merged so far in this function, and attempts given up.
+    pub merges: (u32, u32),
+    /// Join points of conditional regions, found once per function: of the source (keyed by
+    /// the address of the body and the block) and of the machine code (keyed by address).
+    pub src_joins: HashMap<(usize, usize), Option<usize>>,
+    pub bin_joins: HashMap<u32, Option<u32>>,
+    /// Conditions of the regions merged so far.
+    pub merge_conds: HashSet<T>,
+    /// What `Terms::resolve` found for the condition being joined on: (condition, where it
+    /// holds, where it does not).
+    join_memo: (T, HashMap<T, T>, HashMap<T, T>),
     pub pos: usize,
     pub steps: u64,
     pub limits: Limits,
+    /// Accesses below the stack pointer seen on any path so far.
+    pub hazards: std::collections::BTreeSet<Hazard>,
     /// Base addresses of private objects.
     pub private_bases: HashSet<T>,
     /// Wall-clock deadline for the current function.
@@ -158,10 +307,39 @@ impl Ctx {
             ub: Vec::new(),
             no_snan: false,
             snan_assumed: false,
+            model: HashSet::new(),
+            model_used: false,
+            library_used: Default::default(),
+            library_values: Default::default(),
+            order: 0,
+            order_seen: 0,
+            abi_calls: Default::default(),
+            hang_dropped: false,
+            model_sat: None,
+            dead_garbage: false,
+            dead_hit: false,
+            notes: Vec::new(),
+            track_overlaps: false,
+            overlaps: Vec::new(),
             decisions: Vec::new(),
+            fork_kind: 0,
+            forks: [0; FORK_KINDS.len()],
+            profile: false,
+            fork_why: None,
+            fork_whys: std::collections::BTreeMap::new(),
+            merge: false,
+            no_fork: 0,
+            guards: Vec::new(),
+            arms: Vec::new(),
+            merges: (0, 0),
+            src_joins: HashMap::new(),
+            bin_joins: HashMap::new(),
+            merge_conds: HashSet::new(),
+            join_memo: (T::MAX, HashMap::new(), HashMap::new()),
             pos: 0,
             steps: 0,
             limits,
+            hazards: Default::default(),
             private_bases: HashSet::new(),
             deadline: None,
             work_limit: u64::MAX,
@@ -191,6 +369,12 @@ impl Ctx {
             self.births.insert(t, b);
         }
         t
+    }
+
+    /// The unknown `t` may hold anything a running path can have computed, the address of an
+    /// object exposed to external code included.
+    pub fn mark_young(&mut self, t: T) {
+        self.births.insert(t, 0);
     }
 
     /// Symbols created while a path runs are named after the event that produces them:
@@ -303,9 +487,14 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.model.clear();
+        self.model_sat = None;
         self.bound.clear();
         self.pos = 0;
         self.steps = 0;
+        self.no_fork = 0;
+        self.guards.clear();
+        self.arms.clear();
     }
 
     /// Advance the decision vector to the next unexplored path.  False when done.
@@ -365,23 +554,421 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        match self.prover.prove(&mut self.tm, &self.pc, goal) {
+        let goal = self.decide(goal);
+        if self.tm.is_true(goal) {
+            return Ok(());
+        }
+        // The goal as the path condition makes it (see `under_path_facts`): often true as
+        // it stands, and otherwise the question the solver is asked, since a table read at
+        // `base` is, where the path says `base == 10`, the read the other side made at 10.
+        let goal = self.under_path_facts(goal);
+        if self.tm.is_true(goal) {
+            return Ok(());
+        }
+        // (Not first without the assumptions: most questions are answered "no", and a
+        // counterexample that ignores them answers nothing.  Only the compilers' model is
+        // kept apart, because its use is reported.)
+        if self.ub.is_empty() {
+            return match self.prover.prove(&mut self.tm, &self.pc, goal) {
+                Verdict::Proved => Ok(()),
+                Verdict::Refuted(env) => Err(Some(env)),
+                Verdict::Unknown => Err(None),
+            };
+        }
+        let mut all = self.pc.clone();
+        let has_model = self.ub.iter().any(|u| self.model.contains(u));
+        if !has_model {
+            all.extend_from_slice(&self.ub);
+            return match self.prover.prove(&mut self.tm, &all, goal) {
+                Verdict::Proved => Ok(()),
+                Verdict::Refuted(env) => Err(Some(env)),
+                Verdict::Unknown => self.check_plain(goal),
+            };
+        }
+        // First what the standard itself guarantees, then the compiler's model as well.
+        all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        let strict = match self.prover.prove(&mut self.tm, &all, goal) {
             Verdict::Proved => return Ok(()),
-            Verdict::Refuted(env) if self.ub.is_empty() => return Err(Some(env)),
-            Verdict::Unknown if self.ub.is_empty() => return Err(None),
-            _ => {}
+            Verdict::Refuted(env) => Err(Some(env)),
+            Verdict::Unknown => match self.check_plain(goal) {
+                Ok(()) => return Ok(()),
+                e => e,
+            },
+        };
+        if !self.model_consistent() {
+            return strict;
         }
         let mut all = self.pc.clone();
         all.extend_from_slice(&self.ub);
         match self.prover.prove(&mut self.tm, &all, goal) {
-            Verdict::Proved => Ok(()),
+            Verdict::Proved => {
+                self.model_used = true;
+                Ok(())
+            }
             Verdict::Refuted(env) => Err(Some(env)),
             Verdict::Unknown => Err(None),
         }
     }
 
+    /// The goal with what the path condition says outright put in: a one-bit term the path
+    /// asserts or denies is that constant, and a term it equates with a constant is that
+    /// constant.  The result is equivalent to the goal on this path (anything that satisfies
+    /// the path condition gives both the same value), and may be far easier: a compiler that
+    /// tests a sign with a shift and masks with the result leaves `x & ~sext(y[31])` where
+    /// the source, on the path where `y >= 0`, has `x`; no solver should have to compare two
+    /// dividers to see that.
+    ///
+    /// (With whole values put in, the solver meets terms it has not seen while the path was
+    /// explored, and takes longer over them: they are used where they settle the goal or
+    /// fold a read of memory, see below.)
+    fn under_path_facts(&mut self, goal: T) -> T {
+        if self.pc.is_empty() {
+            return goal;
+        }
+        let mut facts: HashMap<T, T> = HashMap::new();
+        let mut wide: HashMap<T, T> = HashMap::new();
+        for i in 0..self.pc.len() {
+            let h = self.pc[i];
+            if self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
+                continue;
+            }
+            let (t, v) = match *self.tm.node(h) {
+                crate::term::Node::Not(t) => (t, 0),
+                _ => (h, 1),
+            };
+            if let crate::term::Node::Eq(a, b) = *self.tm.node(h) {
+                if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
+                    wide.insert(a, b);
+                } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
+                    wide.insert(b, a);
+                }
+            }
+            let k = self.tm.konst(1, v);
+            facts.insert(t, k);
+        }
+        if facts.is_empty() {
+            return goal;
+        }
+        let bits = self.tm.subst(goal, &facts, &mut HashMap::new());
+        if wide.is_empty() || self.tm.is_true(bits) {
+            return bits;
+        }
+        // Whole values are put in where that settles the goal, or folds a read of memory
+        // (the table read at `base`).  Elsewhere the solver is better asked about the terms
+        // it met while the path was explored: the same question about fresh ones cost
+        // twice the work on functions with long paths.
+        facts.extend(wide);
+        let all = self.tm.subst(goal, &facts, &mut HashMap::new());
+        if self.tm.is_true(all) || self.loads(all) < self.loads(bits) {
+            all
+        } else {
+            bits
+        }
+    }
+
+    /// Number of distinct reads of memory in a term (up to a few thousand nodes).
+    fn loads(&self, t: T) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        let mut n = 0;
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let node = self.tm.node(x);
+            if matches!(node, crate::term::Node::Load(..)) {
+                n += 1;
+            }
+            stack.extend(Prover::children_of(node));
+        }
+        n
+    }
+
+    /// The solver gave up with the assumptions: they can be in its way, and what follows from
+    /// the path alone follows with them.  (A counterexample found here would ignore them.)
+    fn check_plain(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
+        match self.prover.prove(&mut self.tm, &self.pc, goal) {
+            Verdict::Proved => Ok(()),
+            _ => Err(None),
+        }
+    }
+
+    /// The model conditions are only used on a path they do not contradict: where the source
+    /// certainly accesses one object with two types, compilers see it too, and assuming the
+    /// opposite would prove anything.
+    fn model_consistent(&mut self) -> bool {
+        let sum =
+            (self.pc.iter().chain(&self.ub)).fold(0u64, |h, &t| h.wrapping_mul(0x100_0000_01b3).wrapping_add(t as u64));
+        let key = (self.pc.len(), self.ub.len(), sum);
+        if let Some((a, b, c, ok)) = self.model_sat
+            && (a, b, c) == key
+        {
+            return ok;
+        }
+        let mut all = self.pc.clone();
+        all.extend_from_slice(&self.ub);
+        let f = self.tm.fals();
+        let ok = matches!(self.prover.prove(&mut self.tm, &all, f), Verdict::Refuted(_));
+        self.model_sat = Some((key.0, key.1, key.2, ok));
+        ok
+    }
+
+    /// Record a condition that holds in the compiler's model of the language (see `model`).
+    pub fn assume_model(&mut self, cond: T) -> R<()> {
+        if self.tm.is_true(cond) || self.tm.is_false(cond) {
+            // Certain overlap is not undefined by this rule: it is simply not assumed away.
+            return Ok(());
+        }
+        if !self.ub.contains(&cond) {
+            self.ub.push(cond);
+            self.model.insert(cond);
+        }
+        Ok(())
+    }
+
+    /// What the path says about a condition, without deciding it.
+    pub fn probe(&mut self, cond: T) -> Open {
+        if let Some(c) = self.tm.as_const(cond) {
+            return Open::Known(c == 1);
+        }
+        let n = self.tm.not(cond);
+        if self.pc.contains(&cond) {
+            return Open::Known(true);
+        }
+        if self.pc.contains(&n) {
+            return Open::Known(false);
+        }
+        if self.dead_garbage && self.mentions_garbage(cond) {
+            return Open::Unsure;
+        }
+        match self.check(cond) {
+            Ok(()) => return Open::Known(true),
+            Err(None) => return Open::Unsure,
+            Err(Some(_)) => {}
+        }
+        match self.check(n) {
+            Ok(()) => Open::Known(false),
+            Err(None) => Open::Unsure,
+            Err(Some(_)) => Open::Both,
+        }
+    }
+
+    /// Start executing an arm of a region to be merged, under the condition `g`.
+    pub fn arm_begin(&mut self, g: T) -> ArmMark {
+        let mark = ArmMark {
+            pc: self.pc.len(),
+            ub: self.ub.len(),
+            arms: self.arms.len(),
+        };
+        self.pc.push(g);
+        self.guards.push(g);
+        self.no_fork += 1;
+        mark
+    }
+
+    /// Leave the arm: the path condition is what it was, and the conditions for defined
+    /// behaviour the arm added are handed back (with whether each is a model condition)
+    /// to be kept, guarded, if the region is merged.
+    pub fn arm_end(&mut self, mark: &ArmMark) -> Vec<(T, bool)> {
+        self.pc.truncate(mark.pc);
+        self.guards.pop();
+        self.no_fork -= 1;
+        self.model_sat = None;
+        let added = self.ub.split_off(mark.ub);
+        added
+            .into_iter()
+            .map(|u| {
+                let model = self.model.contains(&u) && !self.ub.contains(&u);
+                if model {
+                    self.model.remove(&u);
+                }
+                (u, model)
+            })
+            .collect()
+    }
+
+    /// Forget what the arms executed since `mark` covered: the region is not merged.
+    pub fn arm_discard(&mut self, mark: &ArmMark) {
+        self.arms.truncate(mark.arms);
+        self.merges.1 += 1;
+    }
+
+    /// A region was merged.
+    pub fn merge_done(&mut self) {
+        self.merges.0 += 1;
+    }
+
+    /// The source is defined on the arm taken under `g` only if `conds` hold.
+    pub fn arm_commit(&mut self, g: T, conds: Vec<(T, bool)>) {
+        let ng = self.tm.not(g);
+        for (u, model) in conds {
+            let c = self.tm.or(ng, u);
+            if self.tm.is_true(c) || self.ub.contains(&c) {
+                continue;
+            }
+            self.ub.push(c);
+            if model {
+                self.model.insert(c);
+            }
+        }
+        self.model_sat = None;
+    }
+
+    /// The address `t` free of choices made by merged regions: which object an access
+    /// touches is read off the address, so the path is split there after all, on the
+    /// condition of the region (or the condition is already settled, and the choice goes).
+    pub fn settle(&mut self, mut t: T) -> R<T> {
+        if self.merge_conds.is_empty() {
+            return Ok(t);
+        }
+        while let Some(c) = self.merged_choice(t) {
+            let d = self.branch(c)?;
+            let r = self.tm.resolve(t, c, d, &mut HashMap::new());
+            if r == t {
+                // (A choice where `resolve` does not look: left as it is.)
+                break;
+            }
+            t = r;
+        }
+        Ok(t)
+    }
+
+    /// `goal` with the choices of merged regions resolved whose condition the path has
+    /// decided since (by a later branch on it, or because one side turned out undefined):
+    /// the same under what the path assumes, and without the side that is not taken.
+    fn decide(&mut self, goal: T) -> T {
+        if self.merge_conds.is_empty() {
+            return goal;
+        }
+        let mut stack: Vec<T> = self.pc.iter().chain(self.ub.iter()).copied().collect();
+        let mut decided = Vec::new();
+        let mut steps = 0;
+        while let Some(x) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            if self.merge_conds.contains(&x) {
+                decided.push(x);
+            } else if let Node::And(a, b) = *self.tm.node(x) {
+                stack.extend([a, b]);
+            } else if let Node::Not(o) = *self.tm.node(x)
+                && let Node::Or(a, b) = *self.tm.node(o)
+            {
+                let (na, nb) = (self.tm.not(a), self.tm.not(b));
+                stack.extend([na, nb]);
+            }
+        }
+        let mut goal = goal;
+        for c in decided {
+            let (c, v) = match *self.tm.node(c) {
+                Node::Not(a) => (a, false),
+                _ => (c, true),
+            };
+            goal = self.tm.resolve(goal, c, v, &mut HashMap::new());
+        }
+        goal
+    }
+
+    /// The condition of a merged region that a choice inside `t` is made on.
+    fn merged_choice(&self, t: T) -> Option<T> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let n = self.tm.node(x);
+            if let Node::Ite(c, ..) = n {
+                // The condition itself, or a combination of conditions.
+                let mut inner = vec![*c];
+                let mut steps = 0;
+                while let Some(y) = inner.pop() {
+                    if self.merge_conds.contains(&y) {
+                        return Some(y);
+                    }
+                    steps += 1;
+                    if steps < 16
+                        && let Node::Not(a) | Node::And(a, _) | Node::Or(a, _) = self.tm.node(y)
+                    {
+                        inner.push(*a);
+                        if let Node::And(_, b) | Node::Or(_, b) = self.tm.node(y) {
+                            inner.push(*b);
+                        }
+                    }
+                }
+            }
+            if matches!(n, Node::Load(..)) {
+                // (What a load yields does not depend on how its address is written.)
+                continue;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        None
+    }
+
+    /// Debugging aid (`CVERIF_DEBUG_MERGE=1`): say what became of a region.
+    pub fn merge_note(&self, what: impl FnOnce() -> String) {
+        thread_local! {
+            static ON: bool = std::env::var_os("CVERIF_DEBUG_MERGE").is_some();
+        }
+        if ON.with(|x| *x) {
+            eprintln!("merge[{}]: {}", self.no_fork, what());
+        }
+    }
+
+    /// The condition under which the code being executed runs: all enclosing arms.
+    pub fn guard(&mut self) -> T {
+        let mut g = self.tm.tru();
+        for i in 0..self.guards.len() {
+            g = self.tm.and(g, self.guards[i]);
+        }
+        g
+    }
+
+    /// The arms merged on this path that some input of the path takes, now that the path is
+    /// complete: what a later condition for defined behaviour excludes is not covered.
+    pub fn feasible_arms(&mut self) -> Vec<Arm> {
+        let mut left = std::mem::take(&mut self.arms);
+        let mut out = Vec::new();
+        if left.is_empty() {
+            return out;
+        }
+        // One input of the path shows many arms at once: all those it takes.
+        let never = self.tm.fals();
+        let mut witness = match self.check(never) {
+            Err(w) => w,
+            // No input takes the path at all.
+            Ok(()) => return out,
+        };
+        while !left.is_empty() {
+            if let Some(env) = witness.take() {
+                let mut memo = HashMap::new();
+                let (taken, rest): (Vec<Arm>, Vec<Arm>) = left
+                    .into_iter()
+                    .partition(|a| self.tm.eval(a.guard, &env, &mut memo) == 1);
+                out.extend(taken);
+                left = rest;
+            }
+            let Some(a) = left.pop() else { break };
+            let n = self.tm.not(a.guard);
+            match self.check(n) {
+                Ok(()) => {}
+                Err(w) => {
+                    // (Taken by some input, or the prover cannot say: counted, as a
+                    // branch it cannot decide is followed.)
+                    witness = w;
+                    out.push(a);
+                }
+            }
+        }
+        out
+    }
+
     /// Decide a branch condition, forking the path if it is not determined.
     pub fn branch(&mut self, cond: T) -> R<bool> {
+        let kind = std::mem::take(&mut self.fork_kind);
+        let why = self.fork_why.take();
         if let Some(c) = self.tm.as_const(cond) {
             return Ok(c == 1);
         }
@@ -393,11 +980,18 @@ impl Ctx {
         if self.pc.contains(&n) {
             return Ok(false);
         }
+        if self.dead_garbage && self.mentions_garbage(cond) {
+            self.dead_hit = true;
+            return Err(Stop::Halt);
+        }
         if self.implied(cond) {
             return Ok(true);
         }
         if self.implied(n) {
             return Ok(false);
+        }
+        if self.no_fork > 0 {
+            return Err(Stop::Truncated(NO_FORK.into()));
         }
         let d = if self.pos < self.decisions.len() {
             self.decisions[self.pos]
@@ -406,6 +1000,10 @@ impl Ctx {
                 return Err(Stop::Truncated("branch depth limit".into()));
             }
             self.decisions.push(true);
+            self.forks[kind] += 1;
+            if let Some(w) = why {
+                *self.fork_whys.entry(w).or_insert(0) += 1;
+            }
             true
         };
         self.pos += 1;
@@ -439,6 +1037,25 @@ impl Ctx {
         }
     }
 
+    /// Does the term depend on what a call left in a register it may clobber?
+    pub fn mentions_garbage(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 2000 {
+                continue;
+            }
+            let n = self.tm.node(x);
+            if let Node::Sym(id) = n
+                && self.tm.sym_name(*id).starts_with("clob")
+            {
+                return true;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        false
+    }
+
     /// Record that the C program is only defined when `cond` holds.
     pub fn assume(&mut self, cond: T) -> R<()> {
         if self.tm.is_true(cond) {
@@ -449,6 +1066,9 @@ impl Ctx {
         }
         if !self.ub.contains(&cond) {
             self.ub.push(cond);
+        } else if self.model.remove(&cond) {
+            // What was so far only the compilers' reading is now also what the standard says.
+            self.model_sat = None;
         }
         Ok(())
     }
@@ -477,13 +1097,20 @@ impl Ctx {
         ts.iter().map(|x| x.0).find(|t| self.private_bases.contains(t))
     }
 
+    #[track_caller]
     pub fn mem_write(&mut self, mem: &mut Mem, addr: T, size: u8, val: T) {
         self.mem_write_typed(mem, addr, size, val, false)
     }
 
     /// [`Ctx::mem_write`] for a store through an lvalue of a floating-point type (`float`).
     pub fn mem_write_typed(&mut self, mem: &mut Mem, addr: T, size: u8, val: T, float: bool) {
-        debug_assert_eq!(self.tm.width(val), size * 8);
+        // (In every build: a store whose value is narrower than its size is only found out
+        // by a later load, far from here.)
+        assert!(
+            (1..=8).contains(&size) && self.tm.width(val) == size * 8,
+            "ill-formed store: a {}-bit value stored in {size} bytes",
+            self.tm.width(val)
+        );
         let region = self.region(addr);
         if region.is_none() {
             // A store through a pointer of unknown target may land in an exposed private object.
@@ -530,8 +1157,151 @@ impl Ctx {
         });
     }
 
+    /// The value that is `a` where `cond` holds and `b` elsewhere.  None when either may be
+    /// the address of a private object: which object an address belongs to is read off its
+    /// term, and a choice between two addresses would hide it.
+    pub fn join_value(&mut self, cond: T, a: T, b: T) -> Option<T> {
+        if a == b {
+            return Some(a);
+        }
+        if self.private_address(a) || self.private_address(b) {
+            return None;
+        }
+        self.merge_conds.insert(cond);
+        let n = self.tm.not(cond);
+        self.merge_conds.insert(n);
+        // Inside each side the condition is decided: earlier choices on it go, so that
+        // the two executors arrive at the same term for the same value.
+        if self.join_memo.0 != cond {
+            self.join_memo = (cond, HashMap::new(), HashMap::new());
+        }
+        let a = self.tm.resolve(a, cond, true, &mut self.join_memo.1);
+        let b = self.tm.resolve(b, cond, false, &mut self.join_memo.2);
+        Some(self.tm.ite(cond, a, b))
+    }
+
+    /// May the value be (derived from) the address of a private object?  What was loaded
+    /// from never-written private memory is not.
+    fn private_address(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.private_bases.contains(&x) {
+                return true;
+            }
+            let n = self.tm.node(x);
+            if matches!(n, Node::Load(m, ..) if *m == UNINIT_EPOCH) {
+                continue;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        false
+    }
+
+    /// The memory after a conditional region whose arms, both starting from `base`, left
+    /// `a` (where `cond` holds) and `b` (where it does not): every place either arm stored
+    /// to holds the one or the other arm's final value.  None when the arms did more than a
+    /// few plain stores.  `read` reads a memory as its side does.
+    ///
+    /// `source`: the memories are the C program's.  A local that only one arm has given a
+    /// value then has that value after the region: on the other side it is indeterminate,
+    /// and whatever the binary does with it there is as good as this choice.
+    pub fn join_mem(
+        &mut self,
+        cond: T,
+        base: &Mem,
+        a: &Mem,
+        b: &Mem,
+        source: bool,
+        read: &mut dyn FnMut(&mut Ctx, &Mem, T, u8) -> T,
+    ) -> Option<Mem> {
+        if a.epoch != base.epoch
+            || b.epoch != base.epoch
+            || a.exposed.len() != base.exposed.len()
+            || b.exposed.len() != base.exposed.len()
+        {
+            return None;
+        }
+        static EMPTY: Vec<Write> = Vec::new();
+        let mut places: Vec<(T, u8)> = Vec::new();
+        Self::stored(&base.world, &a.world, &mut places)?;
+        Self::stored(&base.world, &b.world, &mut places)?;
+        let mut keys: Vec<T> = a.private.keys().chain(b.private.keys()).copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
+            let old = base.private.get(&k).unwrap_or(&EMPTY);
+            Self::stored(old, a.private.get(&k).unwrap_or(&EMPTY), &mut places)?;
+            Self::stored(old, b.private.get(&k).unwrap_or(&EMPTY), &mut places)?;
+        }
+        if places.len() > MAX_JOIN_STORES {
+            return None;
+        }
+        let mut out = base.clone();
+        for (addr, size) in places {
+            let va = read(self, a, addr, size);
+            let vb = read(self, b, addr, size);
+            let fresh = |tm: &Terms, v: T| matches!(tm.node(v), Node::Load(m, at) if *m == UNINIT_EPOCH && *at == addr);
+            let v = if source && fresh(&self.tm, vb) {
+                va
+            } else if source && fresh(&self.tm, va) {
+                vb
+            } else {
+                self.join_value(cond, va, vb)?
+            };
+            self.mem_write(&mut out, addr, size, v);
+        }
+        Some(out)
+    }
+
+    /// The places whose contents may differ between a write log and the log `old` it was
+    /// derived from: what was stored since, and what such a store replaced.
+    fn stored(old: &[Write], new: &[Write], places: &mut Vec<(T, u8)>) -> Option<()> {
+        let same = |x: &Write, y: &Write| {
+            x.addr == y.addr && x.size == y.size && x.val == y.val && x.guard == y.guard && x.havoc == y.havoc
+        };
+        let mut kept = vec![false; old.len()];
+        let mut j = 0;
+        let mut fresh = Vec::new();
+        for w in new {
+            match (j..old.len()).find(|&k| same(&old[k], w)) {
+                Some(k) if fresh.is_empty() => {
+                    kept[k] = true;
+                    j = k + 1;
+                }
+                _ => fresh.push(w),
+            }
+        }
+        let gone = old.iter().zip(&kept).filter(|x| !*x.1).map(|x| x.0);
+        for w in gone.chain(fresh) {
+            if w.havoc.is_some() || w.guard.is_some() {
+                return None;
+            }
+            if !places.contains(&(w.addr, w.size)) {
+                places.push((w.addr, w.size));
+            }
+        }
+        Some(())
+    }
+
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.
+    #[track_caller]
     pub fn mem_read(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
+        let v = self.mem_read_unchecked(mem, addr, size, init);
+        // (What a load yields has the width of the load, whoever supplied it: a stored value,
+        // unknown contents, or `init`.)
+        assert!(
+            self.tm.width(v) == size.wrapping_mul(8),
+            "ill-formed load: {size} bytes read as a {}-bit value",
+            self.tm.width(v)
+        );
+        v
+    }
+
+    fn mem_read_unchecked(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         static EMPTY: Vec<Write> = Vec::new();
         let Some(r) = self.region(addr) else {
             let mut v = self.read_log(&mem.world, mem.world.len(), addr, size, init);
@@ -652,7 +1422,7 @@ impl Ctx {
                         let low = self.tm.extract(d, 0, size.trailing_zeros() as u8);
                         let zero = self.tm.konst(self.tm.width(low), 0);
                         let aligned = self.tm.eq(low, zero);
-                        if self.implied(aligned) {
+                        if (self.aligned(addr, size) && self.aligned(ea, size)) || self.implied(aligned) {
                             let same = self.tm.eq(addr, ea);
                             let rest = self.read_log(log, i, addr, size, init);
                             return self.tm.ite(same, ev, rest);
@@ -686,6 +1456,14 @@ impl Ctx {
         let d = self.tm.sub(addr, e.addr);
         let sz = self.tm.konst(w, e.size as u64);
         let inside = self.tm.ult(d, sz);
+        if self.track_overlaps
+            && self.overlaps.len() < 256
+            && !self.tm.is_true(inside)
+            && !self.tm.is_false(inside)
+            && !self.overlaps.contains(&inside)
+        {
+            self.overlaps.push(inside);
+        }
         if (2..=8).contains(&e.size) {
             // Byte j of the entry when the offset d is j, for each j < size: tests of the
             // offset against constants, the form the byte-wise reads of the source take,
@@ -719,6 +1497,18 @@ impl Ctx {
         }
         let rest = self.read_log(log, i, addr, 1, init);
         self.tm.ite(inside, sel, rest)
+    }
+
+    /// Is the address known to be a multiple of `size` (a power of two) on this path?
+    fn aligned(&mut self, addr: T, size: u8) -> bool {
+        if !size.is_power_of_two() {
+            return false;
+        }
+        let bits = size.trailing_zeros() as u8;
+        let low = self.tm.extract(addr, 0, bits);
+        let zero = self.tm.konst(bits, 0);
+        let ok = self.tm.eq(low, zero);
+        self.tm.is_true(ok) || self.pc.contains(&ok) || self.ub.contains(&ok) || self.implied(ok)
     }
 
     fn disjoint(&mut self, addr: T, size: u8, e: &Write) -> T {
@@ -1025,7 +1815,7 @@ pub struct Event {
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FpSig {
     /// Per C argument: the number of entries of `Event::args` it occupies and, for a
     /// floating-point value or homogeneous floating-point aggregate, (element bits, count).

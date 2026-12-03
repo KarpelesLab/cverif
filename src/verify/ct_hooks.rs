@@ -50,6 +50,11 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             vals.push(read_words(ctx, job.image, m, words));
             continue;
         }
+        let Some(loc) = loc else {
+            // (A fill byte the binary does not pass.)
+            vals.push(ctx.tm.konst(32, 0));
+            continue;
+        };
         let v = match *loc {
             ArgLoc::Reg(n) => m.regs[n as usize],
             ArgLoc::RegPair(n) => ctx.tm.concat(m.regs[n as usize + 1], m.regs[n as usize]),

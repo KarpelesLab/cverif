@@ -20,7 +20,7 @@ use crate::thumb::decode::Cond;
 use crate::thumb::vfp::{Arith, Round, Unary, VReg, VfpOp};
 
 /// The FPSCR condition flags: those of a comparison, or unknown values.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FpFlags {
     /// Flags of `VCMP a, b`.
     Cmp(T, T),
@@ -182,7 +182,7 @@ impl Machine {
             // Floating-point loads and stores are word accesses that fault at a misaligned
             // address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1), like LDM / STM.
             VfpOp::Ldr { vd, addr } => {
-                let (a, _) = self.address(ctx, addr);
+                let (a, _) = self.address(ctx, addr)?;
                 if self.misaligned_word(ctx, a) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
@@ -197,7 +197,7 @@ impl Machine {
                 self.set_vreg(ctx, vd, v);
             }
             VfpOp::Str { vd, addr } => {
-                let (a, _) = self.address(ctx, addr);
+                let (a, _) = self.address(ctx, addr)?;
                 if self.misaligned_word(ctx, a) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
