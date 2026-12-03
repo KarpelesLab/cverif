@@ -852,7 +852,7 @@ fn micropython_minimal() {
             };
             let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
             assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
-            let opts = Options { jobs: 8, ..budget() };
+            let opts = Options { jobs: 4, ..budget() };
             verify(&prog, &image, &opts)
         })
         .unwrap()

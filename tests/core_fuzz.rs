@@ -1919,11 +1919,14 @@ fn normal_form_shape(r: &mut Rng, n: u8) -> E {
             1 => bin(B::SDiv, zx(a, w), Const(w, r.next() & mk(w))),
             _ => bin(B::SDiv, Extract(bx(p), 0, n + 1), zx(b, n + 1)),
         },
-        9 => bin(
-            B::SDiv,
-            if r.below(2) == 0 { a } else { sxt(a, w) },
-            Const(if r.below(2) == 0 { n } else { w }, 0),
-        ),
+        // (Both operands of one width: the terms refuse anything else.)
+        9 => {
+            if r.below(2) == 0 {
+                bin(B::SDiv, a, Const(n, 0))
+            } else {
+                bin(B::SDiv, sxt(a, w), Const(w, 0))
+            }
+        }
         // Sign extension of sums that cannot (or can) overflow.
         10 => {
             let k = n + r.below(2) as u8;

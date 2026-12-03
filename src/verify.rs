@@ -3665,6 +3665,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
         .collect();
     library_contracts(prog, &mut env, opts);
+    crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
