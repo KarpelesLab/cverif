@@ -6,7 +6,7 @@
 
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
-use crate::sym::{Ctx, Mem, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{Node, T};
 use std::collections::HashMap;
 
@@ -61,6 +61,7 @@ enum Flow {
 /// where execution goes on).  See `Machine::blocks`.
 pub type Blocks = HashMap<u32, (String, Option<Reg>, u32)>;
 
+#[derive(Clone)]
 pub struct Machine {
     pub regs: [T; 16],
     /// Registers the code read before writing them since this machine started (bit per
@@ -134,6 +135,105 @@ pub struct Machine {
     pub trace: Option<Vec<StackAcc>>,
     /// Address of the code the pending `Exit::Call` calls; None through a pointer to unknown code.
     pub call_addr: Option<u32>,
+    /// Executing an arm of a region being merged: stop (`Exit::Cut`) on arrival here.
+    join: Option<u32>,
+}
+
+/// Most instructions in a conditional region of the machine code that is merged.
+const MAX_REGION_INSNS: usize = 40;
+
+/// Join address standing for "every way through the region returns".
+const JOIN_EXIT: u32 = u32::MAX;
+
+/// Where the instruction at `a` continues, as part of a conditional region: its successors
+/// and whether it may leave the function (a return).  None for what a merged region cannot
+/// contain: calls, backward branches, system instructions, IT blocks.
+fn region_step(image: &Image, a: u32) -> Option<(Vec<u32>, bool)> {
+    if !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
+        return None;
+    }
+    let bytes = image.read(a, 4).or_else(|| image.read(a, 2))?;
+    let insn = decode(bytes, a, false)?;
+    let next = a.wrapping_add(insn.len as u32);
+    Some(match insn.op {
+        Op::B { cond: Cond::Al, target } if target > a => (vec![target], false),
+        Op::B { cond, target } if target > a && cond != Cond::Al => (vec![next, target], false),
+        Op::Cbz { target, .. } if target > a => (vec![next, target], false),
+        Op::B { .. }
+        | Op::Cbz { .. }
+        | Op::Bl { .. }
+        | Op::Blx { .. }
+        | Op::TableBranch { .. }
+        | Op::It { .. }
+        | Op::Bkpt(_)
+        | Op::Svc(_)
+        | Op::Udf
+        | Op::Sys(_)
+        | Op::Unsupported(_) => return None,
+        Op::Bx { .. } => (Vec::new(), true),
+        Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => (Vec::new(), true),
+        Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => (Vec::new(), true),
+        Op::LoadDual { rt, rt2, .. } if rt == 15 || rt2 == 15 => return None,
+        _ => (vec![next], false),
+    })
+}
+
+/// The address at which the two sides of a forward conditional branch (continuing at
+/// `next` and at `target`) meet again, if what lies between is a few instructions without
+/// calls or loops; `JOIN_EXIT` when both sides return from the function within that.
+fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
+    // Instructions reachable without passing `stop`, nearest first: (addresses, all of
+    // them were found, one of them may leave the function).  None: not a region.
+    let reach = |stop: u32, cap: usize| -> Option<(Vec<u32>, bool, bool)> {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut leaves = false;
+        let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+        while let Some(a) = queue.pop_front() {
+            if a == stop || seen.contains(&a) {
+                continue;
+            }
+            if seen.len() >= cap {
+                return Some((seen, false, leaves));
+            }
+            let (succs, exit) = region_step(image, a)?;
+            leaves |= exit;
+            seen.push(a);
+            queue.extend(succs);
+        }
+        Some((seen, true, leaves))
+    };
+    // Branches in a region only go forward, so the nearest address every way passes is
+    // the lowest one that cuts the region off from the function's returns.
+    let mut near = match reach(JOIN_EXIT, MAX_REGION_INSNS) {
+        Some(r) => r,
+        // Something that cannot be merged lies ahead: there may still be a meeting point
+        // before it.
+        None => (collect_ahead(image, next, target), false, true),
+    };
+    near.0.sort_unstable();
+    for &j in &near.0 {
+        if let Some((_, true, false)) = reach(j, MAX_REGION_INSNS) {
+            return Some(j);
+        }
+    }
+    (near.1 && near.2).then_some(JOIN_EXIT)
+}
+
+/// Addresses ahead of a conditional branch that may be where its sides meet: branch
+/// targets and fall-through addresses up to the first instruction a region cannot contain.
+fn collect_ahead(image: &Image, next: u32, target: u32) -> Vec<u32> {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+    while let Some(a) = queue.pop_front() {
+        if seen.contains(&a) || seen.len() >= MAX_REGION_INSNS {
+            continue;
+        }
+        seen.push(a);
+        if let Some((succs, _)) = region_step(image, a) {
+            queue.extend(succs);
+        }
+    }
+    seen
 }
 
 /// One access to the stack frame.
@@ -268,6 +368,7 @@ impl Machine {
             sp_store: false,
             trace: None,
             call_addr: None,
+            join: None,
         }
     }
 
@@ -1866,6 +1967,180 @@ impl Machine {
         }
     }
 
+    /// Execute both sides of the undetermined forward branch on `cond` (to `ways.1` when it
+    /// holds, to `ways.0` otherwise) up to `join` and continue with one state in which every
+    /// register, flag and memory cell the sides left differently is a choice on `cond`.
+    /// Some(true): both sides returned from the function.  None, with the state untouched,
+    /// when the region is not merged (see `CExec::merge_arms`); the caller then branches.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_branch(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        cond: T,
+        ways: (u32, u32),
+        join: u32,
+    ) -> R<Option<bool>> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(None);
+        }
+        ctx.check_deadline()?;
+        let narms = ctx.arms.len();
+        let base = self.clone();
+        let outer = ctx.guard();
+        let n = ctx.tm.not(cond);
+        let mut ends = Vec::new();
+        let mut taken = None;
+        let mut clean = true;
+        for (g, start) in [(cond, ways.1), (n, ways.0)] {
+            let mark = ctx.arm_begin(g);
+            self.pc = start;
+            self.join = Some(join);
+            let r = self.run(ctx, image, lr0, classify);
+            // (The machine code has no undefined behaviour to assume away.)
+            clean &= ctx.arm_end(&mark).is_empty();
+            self.join = base.join;
+            ends.push(match r {
+                Ok(Exit::Cut(a)) if a == join => Some(false),
+                Ok(Exit::Return) if join == JOIN_EXIT => Some(true),
+                _ => None,
+            });
+            if taken.is_none() {
+                taken = Some(std::mem::replace(self, base.clone()));
+            }
+        }
+        let a = taken.expect("two arms were run");
+        let done = match (ends[0], ends[1]) {
+            (Some(x), Some(y)) if x == y && clean && self.join_state(ctx, image, cond, outer, &base, a) => Some(x),
+            _ => None,
+        };
+        match done {
+            Some(_) => ctx.merges.0 += 1,
+            None => {
+                ctx.arms.truncate(narms);
+                *self = base;
+                ctx.merges.1 += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// An instruction of an IT block whose condition `cond` is undetermined: execute it and
+    /// keep its effects where the condition holds.  False when that is not possible (the
+    /// state is untouched).
+    fn merge_conditional(&mut self, ctx: &mut Ctx, image: &Image, cond: T, insn: &Insn) -> R<bool> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(false);
+        }
+        let base = self.clone();
+        let outer = ctx.guard();
+        let narms = ctx.arms.len();
+        let mark = ctx.arm_begin(cond);
+        let r = self.exec(ctx, image, *insn);
+        let clean = ctx.arm_end(&mark).is_empty();
+        let a = std::mem::replace(self, base.clone());
+        // The instruction itself was counted before its condition was looked at.
+        let ok = matches!(r, Ok(Flow::Next))
+            && clean
+            && a.vol_err.is_none()
+            && self.join_state(ctx, image, cond, outer, &base, a);
+        if ok {
+            ctx.merges.0 += 1;
+        } else {
+            ctx.arms.truncate(narms);
+            ctx.merges.1 += 1;
+            *self = base;
+        }
+        Ok(ok)
+    }
+
+    /// Make this state, left by the side on which `cond` is false, the state after the
+    /// region whose other side left `a`.  False if the sides differ in more than the values
+    /// of registers, flags and a few memory cells.
+    fn join_state(&mut self, ctx: &mut Ctx, image: &Image, cond: T, outer: T, base: &Self, a: Self) -> bool {
+        let b = &*self;
+        let same = b.itstate == base.itstate
+            && a.itstate == base.itstate
+            && a.exchange == b.exchange
+            && a.resume_jump.is_none()
+            && b.resume_jump.is_none()
+            && a.vol_pos == base.vol_pos
+            && b.vol_pos == base.vol_pos
+            && a.vol_err.is_none()
+            && b.vol_err.is_none()
+            && a.clobbers == b.clobbers
+            && a.io.len() == base.io.len()
+            && b.io.len() == base.io.len()
+            && a.cut_snaps.len() == base.cut_snaps.len()
+            && b.cut_snaps.len() == base.cut_snaps.len()
+            && a.back_targets.len() == base.back_targets.len()
+            && b.back_targets.len() == base.back_targets.len()
+            && a.nev == b.nev
+            && a.sp_store == b.sp_store
+            && a.indirect.is_none()
+            && b.indirect.is_none()
+            && a.call_addr == b.call_addr
+            && a.at_start == b.at_start
+            && a.trace.as_ref().map(Vec::len) == base.trace.as_ref().map(Vec::len)
+            && b.trace.as_ref().map(Vec::len) == base.trace.as_ref().map(Vec::len)
+            && a.regs[13] == b.regs[13];
+        if !same {
+            return false;
+        }
+        let mut regs = self.regs;
+        for (r, &x) in regs.iter_mut().zip(&a.regs) {
+            match ctx.join_value(cond, x, *r) {
+                Some(v) => *r = v,
+                None => return false,
+            }
+        }
+        let flags = match (a.flags, self.flags) {
+            (Flags::Cmp(x1, y1), Flags::Cmp(x2, y2)) if x1 == x2 && y1 == y2 => a.flags,
+            _ => {
+                let (n1, z1, c1, v1) = a.nzcv(ctx);
+                let (n2, z2, c2, v2) = self.nzcv(ctx);
+                let tm = &mut ctx.tm;
+                Flags::Nzcv(
+                    tm.ite(cond, n1, n2),
+                    tm.ite(cond, z1, z2),
+                    tm.ite(cond, c1, c2),
+                    tm.ite(cond, v1, v2),
+                )
+            }
+        };
+        let mut scratch = Vec::new();
+        let mut read = |ctx: &mut Ctx, m: &Mem, addr: T, size: u8| load(ctx, image, m, &mut scratch, addr, size);
+        let Some(mem) = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, &mut read) else {
+            return false;
+        };
+        self.mem = mem;
+        self.regs = regs;
+        self.flags = flags;
+        // What each side executed counts where some input takes that side.
+        let n = ctx.tm.not(cond);
+        let (ni, nd) = (base.covered.len(), base.data_covered.len());
+        let mut a = a;
+        let sides = [
+            (cond, a.covered.split_off(ni), a.data_covered.split_off(nd)),
+            (n, self.covered.split_off(ni), self.data_covered.split_off(nd)),
+        ];
+        for (g, insns, data) in sides {
+            let guard = ctx.tm.and(outer, g);
+            ctx.arms.push(Arm {
+                guard,
+                cov: Vec::new(),
+                insns,
+                data,
+            });
+        }
+        for l in a.leaders {
+            self.leader(l);
+        }
+        true
+    }
+
     fn leader(&mut self, addr: u32) {
         if !self.leaders.contains(&addr) {
             self.leaders.push(addr);
@@ -1881,6 +2156,9 @@ impl Machine {
         loop {
             ctx.step()?;
             let pc = self.pc;
+            if self.join == Some(pc) {
+                return Ok(Exit::Cut(pc));
+            }
             if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
@@ -1929,10 +2207,49 @@ impl Machine {
                     (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
                 };
                 let c = self.cond_term(ctx, cond);
+                if ctx.merge && self.merge_conditional(ctx, image, c, &insn)? {
+                    self.pc = next;
+                    continue;
+                }
                 ctx.fork_kind = 9;
                 if !ctx.branch(c)? {
                     self.pc = next;
                     continue;
+                }
+            } else if ctx.merge {
+                // A short forward branch over code without calls: both sides at once.
+                let branch = match insn.op {
+                    Op::B { cond, target } if cond != Cond::Al && target > pc => {
+                        Some((self.cond_term(ctx, cond), target))
+                    }
+                    Op::Cbz { nonzero, rn, target } if target > pc => {
+                        let v = self.reg(ctx, rn);
+                        let zero = ctx.tm.konst(32, 0);
+                        let z = ctx.tm.eq(v, zero);
+                        Some((if nonzero { ctx.tm.not(z) } else { z }, target))
+                    }
+                    _ => None,
+                };
+                if let Some((c, target)) = branch {
+                    let join = match ctx.bin_joins.get(&pc) {
+                        Some(j) => *j,
+                        None => {
+                            let j = region_join(image, next, target);
+                            ctx.bin_joins.insert(pc, j);
+                            j
+                        }
+                    };
+                    if let Some(join) = join
+                        && let Some(returned) = self.merge_branch(ctx, image, lr0, classify, c, (next, target), join)?
+                    {
+                        self.leader(next);
+                        if returned {
+                            return Ok(Exit::Return);
+                        }
+                        self.leader(join);
+                        self.pc = join;
+                        continue;
+                    }
                 }
             }
             let flow = self.exec(ctx, image, insn)?;

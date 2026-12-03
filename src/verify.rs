@@ -51,6 +51,9 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
+    /// Merge small conditional regions without calls into if-then-else terms on both sides
+    /// instead of exploring one path per way through them (`--no-merge` turns it off).
+    pub merge: bool,
     /// Keep results in this directory and reuse those whose key still fits (see `cache`).
     pub cache: Option<std::path::PathBuf>,
     /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
@@ -77,6 +80,7 @@ impl Default for Options {
             dump: 0,
             deadline: None,
             modular: true,
+            merge: true,
             aliasing: Default::default(),
             check_solver: false,
             cache: None,
@@ -290,6 +294,22 @@ struct PathResult {
     cov: Vec<u32>,
     insns: Vec<(u32, u8)>,
     data: Vec<(u32, u8)>,
+}
+
+/// What a proved path covers: what both sides executed outright, and of the regions that
+/// were merged the arms some input of the path takes.
+fn path_result(ctx: &mut Ctx, cx: &CExec, m: &Machine) -> PathResult {
+    let mut res = PathResult {
+        cov: cx.cov.clone(),
+        insns: m.covered.clone(),
+        data: m.data_covered.clone(),
+    };
+    for arm in ctx.feasible_arms() {
+        res.cov.extend(arm.cov);
+        res.insns.extend(arm.insns);
+        res.data.extend(arm.data);
+    }
+    res
 }
 
 /// Stack words of variable arguments modelled for a variadic function under verification.
@@ -2138,6 +2158,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let (ret, halted, c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
+        Ok(BodyEnd::Join) => unreachable!("a segment does not end inside a merged region"),
         Err(Stop::Halt) => (None, true, None),
         Err(e) => return Err(e),
     };
@@ -2557,11 +2578,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
                 }
                 check_volatile(ctx, &cx, &m, usize::MAX)?;
-                let res = PathResult {
-                    cov: cx.cov.clone(),
-                    insns: m.covered.clone(),
-                    data: m.data_covered.clone(),
-                };
+                let res = path_result(ctx, &cx, &m);
                 return Ok(SegEnd {
                     res,
                     cut: Some((b, pc)),
@@ -2728,11 +2745,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
                 let (r, w) = job.rt_volatile.get();
                 job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
-                let res = PathResult {
-                    cov: cx.cov.clone(),
-                    insns: m.covered.clone(),
-                    data: m.data_covered.clone(),
-                };
+                let res = path_result(ctx, &cx, &m);
                 return Ok(SegEnd {
                     res,
                     cut: None,
@@ -2757,11 +2770,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k);
     let (r, w) = job.rt_volatile.get();
     job.rt_volatile.set((r | cx.rt_volatile.0, w | cx.rt_volatile.1));
-    let res = PathResult {
-        cov: cx.cov.clone(),
-        insns: m.covered.clone(),
-        data: m.data_covered.clone(),
-    };
+    let res = path_result(ctx, &cx, &m);
     Ok(SegEnd {
         res,
         cut: None,
@@ -3403,6 +3412,7 @@ fn verify_attempt(
         }
     };
     let mut ctx = Ctx::new(opts.limits);
+    ctx.merge = opts.merge;
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
         if let Some(map) = u.borrow_mut().as_mut() {
@@ -4008,7 +4018,12 @@ fn verify_attempt(
             .filter(|f| *f.1 > 0)
             .map(|(k, n)| format!("{k} {n}"))
             .collect();
-        eprintln!("forks: {}", forks.join(", "));
+        eprintln!(
+            "forks: {}; merged {} regions, gave up on {}",
+            forks.join(", "),
+            ctx.merges.0,
+            ctx.merges.1
+        );
     }
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))

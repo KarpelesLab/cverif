@@ -118,6 +118,42 @@ impl Default for Limits {
     }
 }
 
+/// What one arm of a merged region covered.  It counts as verified only if the path it is
+/// part of is proved and some input of that path takes the arm (see `Ctx::feasible_arms`).
+#[derive(Clone, Debug)]
+pub struct Arm {
+    /// Conjunction of the conditions under which the arm is executed.
+    pub guard: T,
+    /// Coverage points of the source.
+    pub cov: Vec<u32>,
+    /// Instructions and literal data of the binary: (address, length).
+    pub insns: Vec<(u32, u8)>,
+    pub data: Vec<(u32, u8)>,
+}
+
+/// Most places the arms of a merged region may store to.
+pub const MAX_JOIN_STORES: usize = 24;
+
+/// Reason of the stop of an arm that would have had to open a new path.
+pub const NO_FORK: &str = "merge: fork inside an arm";
+
+/// What is known about a branch condition on the current path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    Known(bool),
+    /// Both outcomes have a witness.
+    Both,
+    /// The prover gave up on one of the two questions.
+    Unsure,
+}
+
+/// The state of the context an arm starts from.
+pub struct ArmMark {
+    pc: usize,
+    ub: usize,
+    arms: usize,
+}
+
 /// Kinds of branch that open a new path, for the profile printed under `CVERIF_DEBUG`.
 pub const FORK_KINDS: [&str; 12] = [
     "other",
@@ -176,6 +212,24 @@ pub struct Ctx {
     /// decisions each kind opened: a profile of where the paths of a function come from.
     pub fork_kind: usize,
     pub forks: [u32; FORK_KINDS.len()],
+    /// State merging is on: a small conditional region without calls is executed on both
+    /// sides of its condition and the results joined into if-then-else terms, instead of
+    /// one path per side.
+    pub merge: bool,
+    /// Inside an arm of such a region (nesting depth): a branch that would open a new path
+    /// stops the arm instead (`Stop::Truncated(NO_FORK)`), and the region is then not merged.
+    pub no_fork: u32,
+    /// Conditions of the arms being executed, outermost first.
+    pub guards: Vec<T>,
+    /// What the arms of the regions merged on this path covered.
+    pub arms: Vec<Arm>,
+    /// Regions merged so far in this function, and attempts given up.
+    pub merges: (u32, u32),
+    /// Join points of conditional regions, found once per function: of the source (keyed by
+    /// the address of the body and the block) and of the machine code (keyed by address).
+    pub src_joins: HashMap<(usize, usize), Option<usize>>,
+    pub bin_joins: HashMap<u32, Option<u32>>,
+    pub pure_exprs: HashMap<usize, bool>,
     pub pos: usize,
     pub steps: u64,
     pub limits: Limits,
@@ -228,6 +282,14 @@ impl Ctx {
             decisions: Vec::new(),
             fork_kind: 0,
             forks: [0; FORK_KINDS.len()],
+            merge: false,
+            no_fork: 0,
+            guards: Vec::new(),
+            arms: Vec::new(),
+            merges: (0, 0),
+            src_joins: HashMap::new(),
+            bin_joins: HashMap::new(),
+            pure_exprs: HashMap::new(),
             pos: 0,
             steps: 0,
             limits,
@@ -383,6 +445,9 @@ impl Ctx {
         self.bound.clear();
         self.pos = 0;
         self.steps = 0;
+        self.no_fork = 0;
+        self.guards.clear();
+        self.arms.clear();
     }
 
     /// Advance the decision vector to the next unexplored path.  False when done.
@@ -577,6 +642,113 @@ impl Ctx {
         Ok(())
     }
 
+    /// What the path says about a condition, without deciding it.
+    pub fn probe(&mut self, cond: T) -> Open {
+        if let Some(c) = self.tm.as_const(cond) {
+            return Open::Known(c == 1);
+        }
+        let n = self.tm.not(cond);
+        if self.pc.contains(&cond) {
+            return Open::Known(true);
+        }
+        if self.pc.contains(&n) {
+            return Open::Known(false);
+        }
+        if self.dead_garbage && self.mentions_garbage(cond) {
+            return Open::Unsure;
+        }
+        match self.check(cond) {
+            Ok(()) => return Open::Known(true),
+            Err(None) => return Open::Unsure,
+            Err(Some(_)) => {}
+        }
+        match self.check(n) {
+            Ok(()) => Open::Known(false),
+            Err(None) => Open::Unsure,
+            Err(Some(_)) => Open::Both,
+        }
+    }
+
+    /// Start executing an arm of a region to be merged, under the condition `g`.
+    pub fn arm_begin(&mut self, g: T) -> ArmMark {
+        let mark = ArmMark {
+            pc: self.pc.len(),
+            ub: self.ub.len(),
+            arms: self.arms.len(),
+        };
+        self.pc.push(g);
+        self.guards.push(g);
+        self.no_fork += 1;
+        mark
+    }
+
+    /// Leave the arm: the path condition is what it was, and the conditions for defined
+    /// behaviour the arm added are handed back (with whether each is a model condition)
+    /// to be kept, guarded, if the region is merged.
+    pub fn arm_end(&mut self, mark: &ArmMark) -> Vec<(T, bool)> {
+        self.pc.truncate(mark.pc);
+        self.guards.pop();
+        self.no_fork -= 1;
+        self.model_sat = None;
+        let added = self.ub.split_off(mark.ub);
+        added
+            .into_iter()
+            .map(|u| {
+                let model = self.model.contains(&u) && !self.ub.contains(&u);
+                if model {
+                    self.model.remove(&u);
+                }
+                (u, model)
+            })
+            .collect()
+    }
+
+    /// Forget what the arms executed since `mark` covered: the region is not merged.
+    pub fn arm_discard(&mut self, mark: &ArmMark) {
+        self.arms.truncate(mark.arms);
+        self.merges.1 += 1;
+    }
+
+    /// The source is defined on the arm taken under `g` only if `conds` hold.
+    pub fn arm_commit(&mut self, g: T, conds: Vec<(T, bool)>) {
+        let ng = self.tm.not(g);
+        for (u, model) in conds {
+            let c = self.tm.or(ng, u);
+            if self.tm.is_true(c) || self.ub.contains(&c) {
+                continue;
+            }
+            self.ub.push(c);
+            if model {
+                self.model.insert(c);
+            }
+        }
+        self.model_sat = None;
+    }
+
+    /// The condition under which the code being executed runs: all enclosing arms.
+    pub fn guard(&mut self) -> T {
+        let mut g = self.tm.tru();
+        for i in 0..self.guards.len() {
+            g = self.tm.and(g, self.guards[i]);
+        }
+        g
+    }
+
+    /// The arms merged on this path that some input of the path takes, now that the path is
+    /// complete: what a later condition for defined behaviour excludes is not covered.
+    pub fn feasible_arms(&mut self) -> Vec<Arm> {
+        let arms = std::mem::take(&mut self.arms);
+        let mut out = Vec::new();
+        for a in arms {
+            let n = self.tm.not(a.guard);
+            if self.check(n).is_ok() {
+                continue;
+            }
+            out.push(a);
+        }
+        out
+    }
+
     /// Decide a branch condition, forking the path if it is not determined.
     pub fn branch(&mut self, cond: T) -> R<bool> {
         let kind = std::mem::take(&mut self.fork_kind);
@@ -600,6 +772,9 @@ impl Ctx {
         }
         if self.implied(n) {
             return Ok(false);
+        }
+        if self.no_fork > 0 {
+            return Err(Stop::Truncated(NO_FORK.into()));
         }
         let d = if self.pos < self.decisions.len() {
             self.decisions[self.pos]
@@ -727,6 +902,114 @@ impl Ctx {
             guard: None,
             havoc: None,
         });
+    }
+
+    /// The value that is `a` where `cond` holds and `b` elsewhere.  None when either may be
+    /// the address of a private object: which object an address belongs to is read off its
+    /// term, and a choice between two addresses would hide it.
+    pub fn join_value(&mut self, cond: T, a: T, b: T) -> Option<T> {
+        if a == b {
+            return Some(a);
+        }
+        if self.private_address(a) || self.private_address(b) {
+            return None;
+        }
+        Some(self.tm.ite(cond, a, b))
+    }
+
+    /// May the value be (derived from) the address of a private object?  What was loaded
+    /// from never-written private memory is not.
+    fn private_address(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.private_bases.contains(&x) {
+                return true;
+            }
+            let n = self.tm.node(x);
+            if matches!(n, Node::Load(m, ..) if *m == UNINIT_EPOCH) {
+                continue;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        false
+    }
+
+    /// The memory after a conditional region whose arms, both starting from `base`, left
+    /// `a` (where `cond` holds) and `b` (where it does not): every place either arm stored
+    /// to holds the one or the other arm's final value.  None when the arms did more than a
+    /// few plain stores.  `read` reads a memory as its side does.
+    pub fn join_mem(
+        &mut self,
+        cond: T,
+        base: &Mem,
+        a: &Mem,
+        b: &Mem,
+        read: &mut dyn FnMut(&mut Ctx, &Mem, T, u8) -> T,
+    ) -> Option<Mem> {
+        if a.epoch != base.epoch
+            || b.epoch != base.epoch
+            || a.exposed.len() != base.exposed.len()
+            || b.exposed.len() != base.exposed.len()
+        {
+            return None;
+        }
+        static EMPTY: Vec<Write> = Vec::new();
+        let mut places: Vec<(T, u8)> = Vec::new();
+        Self::stored(&base.world, &a.world, &mut places)?;
+        Self::stored(&base.world, &b.world, &mut places)?;
+        let mut keys: Vec<T> = a.private.keys().chain(b.private.keys()).copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
+            let old = base.private.get(&k).unwrap_or(&EMPTY);
+            Self::stored(old, a.private.get(&k).unwrap_or(&EMPTY), &mut places)?;
+            Self::stored(old, b.private.get(&k).unwrap_or(&EMPTY), &mut places)?;
+        }
+        if places.len() > MAX_JOIN_STORES {
+            return None;
+        }
+        let mut out = base.clone();
+        for (addr, size) in places {
+            let va = read(self, a, addr, size);
+            let vb = read(self, b, addr, size);
+            let v = self.join_value(cond, va, vb)?;
+            self.mem_write(&mut out, addr, size, v);
+        }
+        Some(out)
+    }
+
+    /// The places whose contents may differ between a write log and the log `old` it was
+    /// derived from: what was stored since, and what such a store replaced.
+    fn stored(old: &[Write], new: &[Write], places: &mut Vec<(T, u8)>) -> Option<()> {
+        let same = |x: &Write, y: &Write| {
+            x.addr == y.addr && x.size == y.size && x.val == y.val && x.guard == y.guard && x.havoc == y.havoc
+        };
+        let mut kept = vec![false; old.len()];
+        let mut j = 0;
+        let mut fresh = Vec::new();
+        for w in new {
+            match (j..old.len()).find(|&k| same(&old[k], w)) {
+                Some(k) if fresh.is_empty() => {
+                    kept[k] = true;
+                    j = k + 1;
+                }
+                _ => fresh.push(w),
+            }
+        }
+        let gone = old.iter().zip(&kept).filter(|x| !*x.1).map(|x| x.0);
+        for w in gone.chain(fresh) {
+            if w.havoc.is_some() || w.guard.is_some() {
+                return None;
+            }
+            if !places.contains(&(w.addr, w.size)) {
+                places.push((w.addr, w.size));
+            }
+        }
+        Some(())
     }
 
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.

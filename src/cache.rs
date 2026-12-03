@@ -130,6 +130,7 @@ impl<'a> Cache<'a> {
             opts.max_terms,
             opts.check_solver,
             opts.modular,
+            opts.merge,
             opts.aliasing,
         ));
         // The source as a whole: its types, and what is declared about functions by name.

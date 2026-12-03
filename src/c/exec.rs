@@ -4,7 +4,7 @@
 
 use super::ast::*;
 use crate::image::{Image, SymKind};
-use crate::sym::{Ctx, Escaped, Event, Mem, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Ctx, Escaped, Event, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
@@ -1106,6 +1106,7 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct Frame {
     func: u32,
     locals: Vec<T>,
@@ -1146,6 +1147,8 @@ struct Access {
     store: bool,
     /// Number of sequence points passed when the access was made.
     sp: u64,
+    /// The access was made in an arm of a merged region: only where this condition holds.
+    guard: Option<T>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1278,6 +1281,7 @@ const MAX_ACCESSES: usize = 96;
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
 
+#[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     pub mem: Mem,
@@ -1379,6 +1383,137 @@ pub enum BodyEnd {
     Ret(Option<T>),
     /// Stopped on arrival at a cut block; the frame is still live.
     Cut(usize),
+    /// An arm of a region being merged reached the block where the arms meet.
+    Join,
+}
+
+/// How an arm of a conditional region ended, and how the merged region does.
+#[derive(Clone, Copy)]
+enum ArmEnd {
+    /// The value of an expression.
+    Val(T),
+    /// At the block where the arms meet.
+    Join,
+    /// By returning from the function.
+    Ret(Option<T>),
+}
+
+/// Most blocks in a conditional region of the source that is merged.
+const MAX_REGION_BLOCKS: usize = 12;
+
+/// Can evaluating the expression be one arm of a merged region?  Not if it calls anything
+/// or allocates.
+fn mergeable(e: &Expr) -> bool {
+    !matches!(
+        e.kind,
+        EK::Call(..)
+            | EK::VaStart(_)
+            | EK::VaArg(_)
+            | EK::Alloca(..)
+            | EK::VlaLive(_)
+            | EK::Asm(_)
+            | EK::Compound { .. }
+    ) && e.children().into_iter().all(mergeable)
+}
+
+/// The block at which the two sides of the conditional branch ending block `b` meet again,
+/// if what lies between is a few blocks without loops, calls or `switch`:
+/// `Some(usize::MAX)` when every way through it returns from the function.
+fn region_join(body: &Body, b: usize) -> Option<usize> {
+    const EXIT: usize = usize::MAX;
+    let Term::Br(_, t, f) = &body.blocks[b].term else {
+        return None;
+    };
+    let succs = |x: usize| -> Vec<usize> {
+        match &body.blocks[x].term {
+            Term::Jump(t) => vec![*t],
+            Term::Br(_, t, f) => vec![*t, *f],
+            Term::Switch(_, cases, d) => cases.iter().map(|c| c.2).chain([*d]).collect(),
+            Term::Ret(_) => vec![EXIT],
+            Term::Unreachable => Vec::new(),
+        }
+    };
+    // Blocks reachable from the branch without passing `stop`, nearest first, and whether
+    // that is all of them (the search gives up beyond a few).
+    let reach = |stop: usize, cap: usize| -> (Vec<usize>, bool) {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut queue: std::collections::VecDeque<usize> = [*t, *f].into();
+        while let Some(x) = queue.pop_front() {
+            if x == stop || x == EXIT || seen.contains(&x) {
+                continue;
+            }
+            if seen.len() >= cap {
+                return (seen, false);
+            }
+            seen.push(x);
+            queue.extend(succs(x));
+        }
+        (seen, true)
+    };
+    // The meeting point is the nearest block every way from the branch passes: one without
+    // which nothing that leaves the function is left.
+    let (near, whole) = reach(EXIT, 3 * MAX_REGION_BLOCKS);
+    let mut found: Option<(usize, Vec<usize>)> = None;
+    for &j in &near {
+        let (region, all) = reach(j, MAX_REGION_BLOCKS);
+        if !all || region.iter().any(|&x| succs(x).contains(&EXIT)) {
+            continue;
+        }
+        if found.as_ref().is_none_or(|r| region.len() < r.1.len()) {
+            found = Some((j, region));
+        }
+    }
+    let (join, region) = match found {
+        Some(r) => r,
+        None if whole && near.len() <= MAX_REGION_BLOCKS => (EXIT, near),
+        None => return None,
+    };
+    if region.contains(&b) {
+        return None;
+    }
+    // No cycle inside the region, and nothing that cannot be an arm.
+    let mut order: HashMap<usize, u32> = HashMap::new();
+    fn depth(
+        x: usize,
+        join: usize,
+        succs: &dyn Fn(usize) -> Vec<usize>,
+        order: &mut HashMap<usize, u32>,
+    ) -> Option<u32> {
+        if x == join || x == usize::MAX {
+            return Some(0);
+        }
+        match order.get(&x) {
+            Some(0) => return None,
+            Some(&d) => return Some(d),
+            None => {}
+        }
+        order.insert(x, 0);
+        let mut d = 0;
+        for y in succs(x) {
+            d = d.max(depth(y, join, succs, order)?);
+        }
+        order.insert(x, d + 1);
+        Some(d + 1)
+    }
+    depth(*t, join, &succs, &mut order)?;
+    depth(*f, join, &succs, &mut order)?;
+    for &x in &region {
+        let blk = &body.blocks[x];
+        let ops = blk.ops.iter().all(|op| match &op.kind {
+            OpKind::Eval(e) => mergeable(e),
+            OpKind::Init { items, .. } => items.iter().all(|i| mergeable(&i.1)),
+        });
+        let term = match &blk.term {
+            Term::Jump(_) | Term::Unreachable | Term::Ret(None) => true,
+            Term::Br(c, ..) => mergeable(c),
+            Term::Ret(Some(e)) => mergeable(e),
+            Term::Switch(..) => false,
+        };
+        if !ops || !term {
+            return None;
+        }
+    }
+    Some(join)
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -1612,7 +1747,7 @@ impl<'a> CExec<'a> {
         };
         let sp = self.seq_points;
         let side: Vec<(T, u32)> = (self.accesses.iter())
-            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr)
+            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr && y.guard.is_none())
             .map(|y| (y.addr, y.size))
             .collect();
         for (a, n) in side {
@@ -1624,6 +1759,17 @@ impl<'a> CExec<'a> {
             self.assume_disjoint(ctx, addr, size, a, n)?;
         }
         Ok(())
+    }
+
+    /// The access `x` being made does not overlap the earlier access `y`, where `y` was made
+    /// at all; `model`: in the compilers' reading of the language only.
+    fn assume_apart(&mut self, ctx: &mut Ctx, x: &Access, y: &Access, model: bool) -> R<()> {
+        let mut ok = self.disjoint(ctx, x.addr, x.size, y.addr, y.size);
+        if let Some(g) = y.guard {
+            let ng = ctx.tm.not(g);
+            ok = ctx.tm.or(ng, ok);
+        }
+        if model { ctx.assume_model(ok) } else { ctx.assume(ok) }
     }
 
     fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
@@ -1667,6 +1813,7 @@ impl<'a> CExec<'a> {
             refty,
             store,
             sp: self.seq_points,
+            guard: None,
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
@@ -1681,7 +1828,7 @@ impl<'a> CExec<'a> {
                     .iter()
                     .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
                 if !superseded {
-                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    result = self.assume_apart(ctx, &x, y, false);
                     if result.is_err() {
                         break 'outer;
                     }
@@ -1696,13 +1843,11 @@ impl<'a> CExec<'a> {
                 && x.store
                 && !y.store
                 && !lvalues_may_alias(p, &x, y)
-                && earlier[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|z| !z.store)
-                    .any(|z| z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base)
+                && earlier[..i].iter().rev().take_while(|z| !z.store).any(|z| {
+                    z.guard.is_none() && z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
+                })
             {
-                result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                result = self.assume_apart(ctx, &x, y, false);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -1714,8 +1859,7 @@ impl<'a> CExec<'a> {
             // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
             // means in GCC and clang, and is kept apart so that a proof resting on it says so.
             if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
-                let ok = self.disjoint(ctx, x.addr, x.size, y.addr, y.size);
-                result = ctx.assume_model(ok);
+                result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;
                 }
@@ -1738,7 +1882,7 @@ impl<'a> CExec<'a> {
                     if !ctx.pristine(other) {
                         continue;
                     }
-                    result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
+                    result = self.assume_apart(ctx, &x, y, false);
                     if result.is_err() {
                         break 'outer;
                     }
@@ -1749,7 +1893,12 @@ impl<'a> CExec<'a> {
         self.accesses = earlier;
         result?;
         if !self.accesses.iter().any(|y| {
-            y.addr == x.addr && y.size == x.size && y.store == x.store && y.refty == x.refty && y.base == x.base
+            y.guard.is_none()
+                && y.addr == x.addr
+                && y.size == x.size
+                && y.store == x.store
+                && y.refty == x.refty
+                && y.base == x.base
         }) || x.store
         {
             if self.accesses.len() >= MAX_ACCESSES {
@@ -2546,6 +2695,21 @@ impl<'a> CExec<'a> {
                 let va = self.eval(ctx, a)?;
                 self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
+                if ctx.merge && mergeable(b) {
+                    // The right operand is evaluated where the left one does not decide.
+                    let go = if is_and { nz } else { ctx.tm.not(nz) };
+                    let skip = ctx.tm.konst(1, !is_and as u64);
+                    let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                        if !taken {
+                            return Ok(ArmEnd::Val(skip));
+                        }
+                        let vb = s.eval(ctx, b)?;
+                        Ok(ArmEnd::Val(s.truth(ctx, vb, b.ty)))
+                    };
+                    if let Some(ArmEnd::Val(r)) = self.merge_arms(ctx, go, &mut arm)? {
+                        return Ok(self.bool_to_int(ctx, r));
+                    }
+                }
                 ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 1 };
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
@@ -2558,6 +2722,14 @@ impl<'a> CExec<'a> {
                 let vc = self.eval(ctx, c)?;
                 self.seq_points += 1;
                 let nz = self.truth(ctx, vc, c.ty);
+                if ctx.merge && mergeable(a) && mergeable(b) && p.is_scalar(e.ty) {
+                    let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                        Ok(ArmEnd::Val(s.eval(ctx, if taken { a } else { b })?))
+                    };
+                    if let Some(ArmEnd::Val(r)) = self.merge_arms(ctx, nz, &mut arm)? {
+                        return Ok(r);
+                    }
+                }
                 ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 2 };
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
@@ -3669,7 +3841,9 @@ impl<'a> CExec<'a> {
     pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T]) -> R<Option<T>> {
         match self.run_segment(ctx, fid, Some(args), 0, &[])? {
             BodyEnd::Ret(v) => Ok(v),
-            BodyEnd::Cut(_) => unreachable!("a segment from the entry of a callee ends at its return"),
+            BodyEnd::Cut(_) | BodyEnd::Join => {
+                unreachable!("a segment from the entry of a callee ends at its return")
+            }
         }
     }
 
@@ -3811,7 +3985,7 @@ impl<'a> CExec<'a> {
                 ctx.pc.push(c);
             }
         }
-        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none());
+        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
         if let Ok(BodyEnd::Cut(_)) = r {
             // Stopped at a cut point: the frame stays live for the state to be examined.
             return r;
@@ -3875,11 +4049,193 @@ impl<'a> CExec<'a> {
         !self.escaped.is_empty() || !self.mem.exposed.is_empty()
     }
 
-    fn run_body(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId, start: usize, mut skip_cut: bool) -> R<BodyEnd> {
+    /// Execute both sides of the undetermined condition `cond` (`arm` runs one, from the
+    /// current state) and continue with one state in which every value the sides left
+    /// differently is a choice on `cond`.  None, with the state untouched, when the condition
+    /// is settled, an arm does what cannot be merged (a call, a branch that needs a new path,
+    /// an effect other than a few plain stores), or the prover cannot say that both sides
+    /// are possible: the caller then branches as usual.
+    ///
+    /// What the source must not do inside an arm is assumed only where that arm is taken.
+    /// An arm that is undefined outright leaves the other one, with the condition assumed.
+    fn merge_arms(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        arm: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> R<ArmEnd>,
+    ) -> R<Option<ArmEnd>> {
+        if ctx.probe(cond) != Open::Both {
+            return Ok(None);
+        }
+        ctx.check_deadline()?;
+        let base = self.clone();
+        let outer = ctx.guard();
+        let mark = ctx.arm_begin(cond);
+        let ra = arm(self, ctx, true);
+        let ua = ctx.arm_end(&mark);
+        let a = std::mem::replace(self, base.clone());
+        let n = ctx.tm.not(cond);
+        let mark_b = ctx.arm_begin(n);
+        let rb = arm(self, ctx, false);
+        let ub = ctx.arm_end(&mark_b);
+        let ncov = base.cov.len();
+        let done = match (ra, rb) {
+            (Ok(x), Ok(y)) => match self.join(ctx, cond, &base, a, x, y) {
+                Some((end, cov_a)) => {
+                    let cov_b = self.cov.split_off(ncov);
+                    for (g, cov) in [(cond, cov_a), (n, cov_b)] {
+                        let guard = ctx.tm.and(outer, g);
+                        ctx.arms.push(crate::sym::Arm {
+                            guard,
+                            cov,
+                            insns: Vec::new(),
+                            data: Vec::new(),
+                        });
+                    }
+                    ctx.arm_commit(cond, ua);
+                    ctx.arm_commit(n, ub);
+                    Some(end)
+                }
+                None => None,
+            },
+            (Err(Stop::Undefined), Ok(y)) => {
+                ctx.assume(n)?;
+                ctx.arm_commit(n, ub);
+                Some(y)
+            }
+            (Ok(x), Err(Stop::Undefined)) => {
+                *self = a;
+                ctx.assume(cond)?;
+                ctx.arm_commit(cond, ua);
+                Some(x)
+            }
+            _ => None,
+        };
+        match done {
+            Some(_) => ctx.merges.0 += 1,
+            None => {
+                *self = base;
+                ctx.arm_discard(&mark);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Make this state, left by the arm taken where `cond` is false, the state after the
+    /// region whose other arm left `a`.  Returns how the region ended and the coverage
+    /// points of the other arm; None if the arms differ in more than values.
+    fn join(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        base: &Self,
+        a: Self,
+        x: ArmEnd,
+        y: ArmEnd,
+    ) -> Option<(ArmEnd, Vec<u32>)> {
+        let b = &*self;
+        let same = a.events.len() == b.events.len()
+            && a.events.len() == base.events.len()
+            && a.volatile.len() == b.volatile.len()
+            && a.volatile.len() == base.volatile.len()
+            && a.indirect.len() == b.indirect.len()
+            && a.frames == b.frames
+            && a.prev == b.prev
+            && a.activations == b.activations
+            && a.strs_ready == b.strs_ready
+            && a.consts_ready == b.consts_ready
+            && a.str_bases == b.str_bases
+            && a.va_areas == b.va_areas
+            && a.objs == b.objs
+            && a.obj_types == b.obj_types
+            && a.obj_aligns == b.obj_aligns
+            && a.dyn_objs == b.dyn_objs
+            && a.dyn_count == b.dyn_count
+            && a.escaped == b.escaped
+            && a.temps == b.temps
+            && a.deref_roots == b.deref_roots
+            && a.pending_masks == b.pending_masks
+            && a.pending_borrow == b.pending_borrow
+            && a.borrowing == b.borrowing
+            && a.restricts == b.restricts
+            && a.cut_snaps.len() == b.cut_snaps.len();
+        if !same {
+            return None;
+        }
+        let end = match (x, y) {
+            (ArmEnd::Val(x), ArmEnd::Val(y)) if ctx.tm.width(x) == ctx.tm.width(y) => {
+                ArmEnd::Val(ctx.join_value(cond, x, y)?)
+            }
+            (ArmEnd::Join, ArmEnd::Join) => ArmEnd::Join,
+            (ArmEnd::Ret(None), ArmEnd::Ret(None)) => ArmEnd::Ret(None),
+            (ArmEnd::Ret(Some(x)), ArmEnd::Ret(Some(y))) if ctx.tm.width(x) == ctx.tm.width(y) => {
+                ArmEnd::Ret(Some(ctx.join_value(cond, x, y)?))
+            }
+            _ => return None,
+        };
+        let env = self.env;
+        let epoch = base.mem.epoch;
+        let mut read = |ctx: &mut Ctx, m: &Mem, addr: T, size: u8| {
+            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+            ctx.mem_read(m, addr, size, &mut init)
+        };
+        self.mem = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, &mut read)?;
+        // What each arm accessed was accessed where that arm was taken.
+        let n = ctx.tm.not(cond);
+        let old = base.access_seq;
+        let shift = a.access_seq - old;
+        let mut accesses: Vec<Access> = self.accesses.iter().filter(|y| y.seq <= old).cloned().collect();
+        for (list, g, shift) in [(&a.accesses, cond, 0), (&self.accesses, n, shift)] {
+            for y in list.iter().filter(|y| y.seq > old) {
+                let mut y = y.clone();
+                y.seq += shift;
+                y.guard = Some(match y.guard {
+                    Some(inner) => ctx.tm.and(g, inner),
+                    None => g,
+                });
+                accesses.push(y);
+            }
+        }
+        if accesses.len() > MAX_ACCESSES {
+            let excess = accesses.len() - MAX_ACCESSES;
+            // (Dropping a store could hide that it gave the memory another type.)
+            if accesses[..excess].iter().any(|y| y.store) {
+                return None;
+            }
+            accesses.drain(..excess);
+        }
+        self.accesses = accesses;
+        self.access_seq += shift;
+        self.seq_points = self.seq_points.max(a.seq_points) + 1;
+        // Facts that hold on one side only are dropped; they are found again when needed.
+        self.claims.retain(|c| a.claims.contains(c));
+        self.touched.retain(|g| a.touched.contains(g));
+        for x in &a.plain {
+            if !self.plain.contains(x) {
+                self.plain.push(*x);
+            }
+        }
+        self.last_br = None;
+        let mut cov = a.cov;
+        Some((end, cov.split_off(base.cov.len())))
+    }
+
+    fn run_body(
+        &mut self,
+        ctx: &mut Ctx,
+        body: &Body,
+        ret_ty: TypeId,
+        start: usize,
+        mut skip_cut: bool,
+        until: Option<usize>,
+    ) -> R<BodyEnd> {
         let p = self.prog();
         let mut b = start;
         loop {
             ctx.step()?;
+            if until == Some(b) {
+                return Ok(BodyEnd::Join);
+            }
             if endless(body, b) {
                 // `for (;;) {}`: the function stays here for ever and does nothing more.
                 // That is an end of the path, which the binary must reach in the same way
@@ -3889,6 +4245,10 @@ impl<'a> CExec<'a> {
             }
             if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
                 if !skip_cut && self.cut_blocks.contains(&b) {
+                    if ctx.no_fork > 0 {
+                        // A loop head inside an arm: the region is not merged.
+                        return Err(Stop::Truncated(crate::sym::NO_FORK.into()));
+                    }
                     if !self.dyn_objs.is_empty() {
                         return Err(Stop::Unsupported(
                             "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
@@ -3931,6 +4291,36 @@ impl<'a> CExec<'a> {
                 Term::Br(c, t, f) => {
                     let v = self.eval(ctx, c)?;
                     let nz = self.truth(ctx, v, c.ty);
+                    if ctx.merge {
+                        let key = (body as *const Body as usize, b);
+                        let join = match ctx.src_joins.get(&key) {
+                            Some(j) => *j,
+                            None => {
+                                let j = region_join(body, b);
+                                ctx.src_joins.insert(key, j);
+                                j
+                            }
+                        };
+                        if let Some(j) = join {
+                            let until = (j != usize::MAX).then_some(j);
+                            let (t, f) = (*t, *f);
+                            let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                                match s.run_body(ctx, body, ret_ty, if taken { t } else { f }, false, until)? {
+                                    BodyEnd::Join => Ok(ArmEnd::Join),
+                                    BodyEnd::Ret(v) => Ok(ArmEnd::Ret(v)),
+                                    BodyEnd::Cut(_) => Err(Stop::Truncated(crate::sym::NO_FORK.into())),
+                                }
+                            };
+                            match self.merge_arms(ctx, nz, &mut arm)? {
+                                Some(ArmEnd::Join) => {
+                                    b = j;
+                                    continue;
+                                }
+                                Some(ArmEnd::Ret(v)) => return Ok(BodyEnd::Ret(v)),
+                                _ => {}
+                            }
+                        }
+                    }
                     ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 3 };
                     let taken = ctx.branch(nz)?;
                     if self.frames.len() == 1 {
