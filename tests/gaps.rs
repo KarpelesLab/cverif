@@ -176,12 +176,13 @@ fn local_statics_of_one_name_and_size() {
         ["-mcpu=cortex-m3", "-Os"],
         ["-mcpu=cortex-m3", "-O2"],
         ["-mcpu=cortex-m0plus", "-Os"],
+        ["-mcpu=cortex-m0plus", "-O2"],
     ] {
         // The source itself, and the binaries whose objects are the source's under some names.
         for mutant in [0, 1, 2] {
             let m = format!("-DMUTANT={mutant}");
             let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
-            for f in ["g", "h", "k"] {
+            for f in ["g", "h", "k", "ring", "b1", "b2"] {
                 assert_eq!(
                     *status(&r, f),
                     Status::Proved,

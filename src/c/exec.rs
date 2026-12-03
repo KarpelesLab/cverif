@@ -517,10 +517,14 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> Vec<u32> {
                 index,
                 wback,
             } => {
-                if let (Some(b), Offset::Imm(o)) = (regs[rn as usize & 15], offset) {
-                    out.push(if index { b.wrapping_add(o as u32) } else { b });
+                let o = match offset {
+                    Offset::Imm(o) => Some(o as u32),
+                    Offset::Reg { rm, shift } => regs[rm as usize & 15].map(|v| v << shift),
+                };
+                if let (Some(b), Some(o)) = (regs[rn as usize & 15], o) {
+                    out.push(if index { b.wrapping_add(o) } else { b });
                     if wback {
-                        regs[rn as usize & 15] = Some(b.wrapping_add(o as u32));
+                        regs[rn as usize & 15] = Some(b.wrapping_add(o));
                     }
                 } else if wback {
                     regs[rn as usize & 15] = None;
@@ -605,9 +609,9 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> Vec<u32> {
             Op::LoadMulti {
                 rn, regs: list, wback, ..
             } => {
-                for r in 0..16 {
+                for (r, v) in regs.iter_mut().enumerate() {
                     if list & (1 << r) != 0 {
-                        regs[r] = None;
+                        *v = None;
                     }
                 }
                 if wback {

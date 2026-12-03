@@ -54,3 +54,20 @@ int k(int x) {
     other ^= acc;
     return other;
 }
+/* Bytes, which GCC for Cortex-M0+ reaches with a register offset when they lie further
+ * than 31 bytes from where its literal points. */
+unsigned char ring(unsigned i, unsigned char x) {
+    static unsigned char buf[64];
+    buf[i & 63] = x;
+    return buf[0];
+}
+unsigned char b1(unsigned char x) {
+    static unsigned char last;
+    last += x;
+    return last;
+}
+signed char b2(signed char x) {
+    static signed char last;
+    last ^= x;
+    return last;
+}
