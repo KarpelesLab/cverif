@@ -437,9 +437,10 @@ Each image is verified against its own source. A function whose definition is th
 both sources (compared as parsed, with the types and macros it uses) and that is proved in
 both is equivalent through the source. One that changed, or calls one that did, is reported
 with `CHANGED IN SOURCE` and what each image is against its own source, and is decided by its
-machine code. On the patched MicroPython the summary reads `2 function(s) changed between the
-two sources` (`list_pop` and the function that prints the banner), and the verdicts are those
-above.
+machine code. On the patched MicroPython (184 s) the summary reads `5 function(s) changed
+between the two sources`: `list_pop`, the function that prints the banner, and three functions
+written in inline assembly, which are always taken as changed; 517 more call one of them, 629
+functions are `EQUIVALENT`, 9 `BOUNDED`, and the two verdicts are those above.
 
 Names that are one piece of code in one image (aliases, identical functions folded by the
 linker, a division routine under two ABI names) are one callee: functions folded in one
@@ -575,13 +576,21 @@ taken back are listed. `--emit-symbols` is written (atomically) when matching en
 after names were taken back, so an interrupted run leaves a whole table; progress is
 reported on stderr round by round, and `--timeout` ends matching with the names found so far.
 
-Measured on the stripped MicroPython image (`-j 4`, 305 s): 427 functions named, 422 of them
-correctly; 64 `proved`, 164 `conditional`, 106 `bounded`, 58 `by-data`, 33 `by-calls`, 2
-`weak`. Two names were taken back; verification with the table then gives 322 proved and no
-mismatch (before these rules: 318 proved, 10 mismatches, and `check_is_str_or_bytes`, whose
-body is empty in this configuration, "proved" at the address of `mp_obj_get_type`). The
-wrong names that remain are `bounded` ones and one alias (`arg_looks_numeric` is the same
-code as `arg_looks_integer` in this configuration). Not found by content: objects that the
+A table written by `--emit-symbols` records after each name where it comes from, and a later
+run that reads it with `--symbols` says how many of its proved functions rest on names the
+user did not give and how many on names that are not proved either; this goes by the
+column, not by the header of the file. A table without that column cannot be told from one
+the build produced: it is the user's own statement and is trusted as any `--symbols` file
+is.
+
+Measured on the stripped MicroPython image (`-j 4`, 297 s): 426 functions named, 423 of them
+correctly; 64 `proved` (none wrong), 162 `conditional`, 105 `bounded`, 58 `by-data`, 34
+`by-calls`, 4 `ambiguous`, 2 `weak`. Two names were taken back; verification with the table
+then gives 327 proved and no mismatch (before these rules: 467 named, 461 correctly, 318
+proved, 10 mismatches, and `check_is_str_or_bytes`, whose body is empty in this
+configuration, "proved" at the address of `mp_obj_get_type`). The three wrong names that
+remain are two `bounded` ones and one `ambiguous` (`arg_looks_numeric` is the same code as
+`arg_looks_integer` in this configuration). Not found by content: objects that the
 source only declares and the linker defines (`_sdata`, `_ebss`, ...), which leaves start-up
 code bounded after a discovery where it is proved with the linker's table.
 

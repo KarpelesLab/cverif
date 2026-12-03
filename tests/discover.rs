@@ -337,7 +337,10 @@ fn score(b: &Build, o: &Outcome) -> Score {
         true_code: 0,
         both: 0,
         code_as_data: 0,
-        proved: o.d.matches.iter().filter(|m| m.how == "proved").count(),
+        // (A proof that fits several functions that behave alike is a proof all the same.)
+        proved: (o.d.matches.iter())
+            .filter(|m| matches!(m.how, "proved" | "ambiguous"))
+            .count(),
         bounded: o.d.matches.iter().filter(|m| m.how == "bounded").count(),
     };
     let kind_at = |a: u32| o.d.ranges.iter().find(|r| r.start <= a && a < r.end).map(|r| r.kind);

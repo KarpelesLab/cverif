@@ -628,15 +628,38 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         }
     }
     // A table that `--discover --emit-symbols` wrote is not a symbol table from the build:
-    // the names in it are discovery's, and say so only in their comments.
-    for p in &a.symbols {
-        let recovered =
-            std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("# symbol table recovered by cverif --discover"));
-        if recovered && discovery.is_none() {
+    // each name in it is as good as the provenance written after it, with or without the
+    // header line of the file.  (A table without that column is the user's own statement.)
+    if discovery.is_none() {
+        let mut prov: Vec<(u32, String, String)> = Vec::new();
+        for p in &a.symbols {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                prov.extend(cverif::discover::provenance(&t));
+            }
+        }
+        if !prov.is_empty() {
+            let of = |f: &cverif::verify::FuncReport| {
+                prov.iter()
+                    .find(|p| p.0 == f.addr & !1 && p.1 == f.name)
+                    .map(|p| p.2.as_str())
+            };
+            let proved = |f: &&cverif::verify::FuncReport| matches!(f.status, cverif::verify::Status::Proved);
+            let found: Vec<_> = (report.funcs.iter())
+                .filter(proved)
+                .filter(|f| of(f).is_some_and(|p| !p.starts_with("given") && !p.starts_with("corrected")))
+                .collect();
+            let soft: Vec<_> = (found.iter())
+                .filter(|f| of(f).is_some_and(|p| !cverif::discover::provenance_is_firm(p)))
+                .collect();
             println!(
-                "note: {} is a symbol table recovered by --discover, not one from the build: names and \
-                 function boundaries in it are only as good as its provenance column says",
-                p.display()
+                "note: the symbol table carries the provenance column of --discover: {} of the {} proved functions \
+                 rest on names that the user did not give, {} of them ({} code bytes) on names that are not proved \
+                 either (conditional, bounded, by-data, by-calls, ambiguous, speculative): those results, and the \
+                 coverage counted for them, hold if the names are right",
+                found.len(),
+                report.funcs.iter().filter(proved).count(),
+                soft.len(),
+                soft.iter().map(|f| f.size as u64).sum::<u64>()
             );
         }
     }

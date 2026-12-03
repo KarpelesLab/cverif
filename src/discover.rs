@@ -2442,6 +2442,61 @@ pub fn settle(
     unreachable!()
 }
 
+/// The provenance that a table written by `--emit-symbols` records for each function symbol:
+/// (address, name, provenance), for the lines that carry one.  A line without the column is
+/// the user's own statement, like any line of a `--symbols` file.
+pub fn provenance(table: &str) -> Vec<(u32, String, String)> {
+    const KINDS: [&str; 4] = ["given", "corrected", "discovered", "speculative"];
+    let mut out = Vec::new();
+    for line in table.lines() {
+        let Some((body, note)) = line.split_once('#') else {
+            continue;
+        };
+        let f: Vec<&str> = body.split_whitespace().collect();
+        let (Some(addr), Some(name)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) else {
+            continue;
+        };
+        if f.len() < 3 || !f[f.len() - 2].eq_ignore_ascii_case("t") {
+            continue;
+        }
+        let prov = note.split(':').next().unwrap_or("").trim();
+        if KINDS.iter().any(|k| prov == *k || prov.starts_with(&format!("{k},"))) {
+            out.push((addr & !1, name.to_string(), prov.to_string()));
+        }
+    }
+    out
+}
+
+/// Is a provenance one that the user's own table or a proof stands behind?
+pub fn provenance_is_firm(prov: &str) -> bool {
+    let mut parts = prov.split(',').map(str::trim);
+    let kind = parts.next().unwrap_or("");
+    let how: Vec<&str> = parts.collect();
+    match kind {
+        "given" | "corrected" => true,
+        "discovered" => how.iter().any(|h| matches!(*h, "proved" | "given")),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_column_is_read_without_the_header() {
+        let t = "08000100 00000010 T f  # discovered, proved: called from 0x8000000\n\
+                 08000110 00000010 T g  # discovered, bounded: called from 0x8000000\n\
+                 08000120 00000010 T fn_08000120  # discovered: called from 0x8000000\n\
+                 08000130 00000010 T h\n\
+                 08000140 00000010 T k  # given: symbol k given by the user\n";
+        let p = provenance(t);
+        assert_eq!(p.len(), 4);
+        let firm: Vec<bool> = p.iter().map(|x| provenance_is_firm(&x.2)).collect();
+        assert_eq!(firm, [true, false, false, true]);
+    }
+}
+
 /// Write a file so that a reader sees the old contents or the new ones, never a part.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
