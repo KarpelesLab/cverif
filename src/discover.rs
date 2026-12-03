@@ -2479,24 +2479,6 @@ pub fn provenance_is_firm(prov: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod provenance_tests {
-    use super::*;
-
-    #[test]
-    fn provenance_column_is_read_without_the_header() {
-        let t = "08000100 00000010 T f  # discovered, proved: called from 0x8000000\n\
-                 08000110 00000010 T g  # discovered, bounded: called from 0x8000000\n\
-                 08000120 00000010 T fn_08000120  # discovered: called from 0x8000000\n\
-                 08000130 00000010 T h\n\
-                 08000140 00000010 T k  # given: symbol k given by the user\n";
-        let p = provenance(t);
-        assert_eq!(p.len(), 4);
-        let firm: Vec<bool> = p.iter().map(|x| provenance_is_firm(&x.2)).collect();
-        assert_eq!(firm, [true, false, false, true]);
-    }
-}
-
 /// Write a file so that a reader sees the old contents or the new ones, never a part.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
@@ -2909,4 +2891,22 @@ fn json_str(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_column_is_read_without_the_header() {
+        let t = "08000100 00000010 T f  # discovered, proved: called from 0x8000000\n\
+                 08000110 00000010 T g  # discovered, bounded: called from 0x8000000\n\
+                 08000120 00000010 T fn_08000120  # discovered: called from 0x8000000\n\
+                 08000130 00000010 T h\n\
+                 08000140 00000010 T k  # given: symbol k given by the user\n";
+        let p = provenance(t);
+        assert_eq!(p.len(), 4);
+        let firm: Vec<bool> = p.iter().map(|x| provenance_is_firm(&x.2)).collect();
+        assert_eq!(firm, [true, false, false, true]);
+    }
 }
