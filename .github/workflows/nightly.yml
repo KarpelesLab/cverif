@@ -1,0 +1,93 @@
+name: Nightly
+
+# What is too long for every push: the test suite with its sweeps at full
+# size (CVERIF_SWEEP=full: every configuration of the sweeps that run a
+# sample on push; CVERIF_FUZZ_ITERS: more fuzzing cases), and the run on
+# MicroPython itself (tests/upy.rs, ignored on push), whose checkout and
+# build are cached.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  full:
+    name: Full sweeps (share ${{ matrix.shard }} of 4)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      CVERIF_SWEEP: full
+      CVERIF_FUZZ_ITERS: "4"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ARM cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly
+
+      - name: Test
+        run: python3 scripts/ci_shard.py --shard ${{ matrix.shard }} --of 4
+
+  micropython:
+    name: MicroPython
+    runs-on: ubuntu-latest
+    env:
+      # Keep in step with scripts/micropython.sh.
+      UPY_TAG: v1.29.0
+      UPY_COMMIT: 0fd6c573ea815774668bbb16b8e197c8822368b2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ARM cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi
+          echo "GCC_VERSION=$(arm-none-eabi-gcc -dumpfullversion)" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: micropython
+
+      # The checkout and its build depend only on the pinned commit and the
+      # compiler.
+      - name: Cache the MicroPython build
+        id: upy
+        uses: actions/cache@v4
+        with:
+          path: micropython
+          key: micropython-${{ env.UPY_COMMIT }}-gcc-${{ env.GCC_VERSION }}
+
+      - name: Fetch and build MicroPython
+        if: steps.upy.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet --depth 1 --branch "$UPY_TAG" https://github.com/micropython/micropython.git micropython
+          test "$(git -C micropython rev-parse HEAD)" = "$UPY_COMMIT"
+          make -C micropython/ports/minimal CROSS=1 -j "$(nproc)"
+
+      - name: Verify MicroPython
+        env:
+          CVERIF_MICROPYTHON: ${{ github.workspace }}/micropython
+        run: cargo test --release --test upy -- --ignored --nocapture

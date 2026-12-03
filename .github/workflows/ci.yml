@@ -19,8 +19,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test & lint (${{ matrix.os }})
+  lint:
+    name: Format & clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,17 +28,6 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-
-      # The end-to-end tests compile C with arm-none-eabi-gcc at several
-      # optimisation levels and verify the result; tests/qemu_diff.rs runs the
-      # executor against QEMU's Cortex-M models. They skip themselves when
-      # the cross compiler (or QEMU) is absent, so only the Linux job runs them.
-      - name: Install ARM cross compiler and QEMU
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
-          arm-none-eabi-gcc --version
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -48,7 +37,7 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}
+          key: lint-${{ matrix.os }}
 
       - name: Format
         if: runner.os == 'Linux' # formatting is platform-independent
@@ -57,8 +46,70 @@ jobs:
       - name: Clippy (warnings denied)
         run: cargo clippy --all-targets -- -D warnings
 
+  # The whole test suite, split into shares that run side by side: every test
+  # runs in exactly one of them (scripts/ci_shard.py balances them by
+  # scripts/test-times.tsv). The end-to-end tests compile C with
+  # arm-none-eabi-gcc and clang at several optimisation levels and verify the
+  # result; tests/qemu_diff.rs runs the executor against QEMU's Cortex-M
+  # models. They skip themselves where a compiler (or QEMU) is absent, so the
+  # Linux shares are the ones that run them all.
+  test:
+    name: Test (${{ matrix.os }}, share ${{ matrix.shard }} of ${{ matrix.of }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, shard: 0, of: 6 }
+          - { os: ubuntu-latest, shard: 1, of: 6 }
+          - { os: ubuntu-latest, shard: 2, of: 6 }
+          - { os: ubuntu-latest, shard: 3, of: 6 }
+          - { os: ubuntu-latest, shard: 4, of: 6 }
+          - { os: ubuntu-latest, shard: 5, of: 6 }
+          # Without an ARM cross compiler only clang's tests do real work there.
+          - { os: windows-latest, shard: 0, of: 2 }
+          - { os: windows-latest, shard: 1, of: 2 }
+          - { os: macos-latest, shard: 0, of: 2 }
+          - { os: macos-latest, shard: 1, of: 2 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ARM cross compiler and QEMU
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
+          arm-none-eabi-gcc --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # (For scripts/ci_shard.py: `python` on every runner.)
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+
       - name: Test
-        run: cargo test --release
+        shell: bash
+        run: |
+          python scripts/ci_shard.py --shard ${{ matrix.shard }} --of ${{ matrix.of }} \
+            --record "test-times-${{ matrix.shard }}.tsv"
+
+      # The times of this run's tests: those of the Linux shares, concatenated,
+      # are an up-to-date scripts/test-times.tsv.
+      - name: Keep the test times
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-times-${{ matrix.shard }}
+          path: test-times-${{ matrix.shard }}.tsv
+          if-no-files-found: ignore
 
   msrv:
     name: MSRV (Rust 1.95)

@@ -2092,6 +2092,13 @@ cargo build --release
 cargo test --release
 ```
 
+CI splits the suite into shares that run side by side:
+`python3 scripts/ci_shard.py --shard K --of N` runs share K, every test in a
+process of its own; each test belongs to exactly one share, balanced by the
+times in `scripts/test-times.tsv` (refreshed from the `test-times-*` artifacts
+of a CI run). A nightly workflow runs the sweeps at full size
+(`CVERIF_SWEEP=full`) and the MicroPython tests of `tests/upy.rs`.
+
 The crate has no dependencies. The end-to-end tests compile the corpus in
 `tests/corpus` at every optimisation level, require every function to be
 proved, and require deliberately altered builds to be rejected. They cover:

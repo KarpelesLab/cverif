@@ -465,37 +465,50 @@ fn sound(name: &str, b: &Build, o: &Outcome, s: &Score) {
     let _ = b;
 }
 
-/// (i) No symbol table at all, with the sources: the firmware image.
+/// (i) No symbol table at all, with the sources: the firmware image.  (One test per toolchain,
+/// so that they can run side by side.)
 #[test]
-fn stripped_firmware_is_rediscovered() {
+fn stripped_firmware_is_rediscovered_gcc_m0() {
+    stripped_firmware(GCC_M0);
+}
+
+#[test]
+fn stripped_firmware_is_rediscovered_gcc_m3() {
+    stripped_firmware(GCC_M3);
+}
+
+#[test]
+fn stripped_firmware_is_rediscovered_clang_m0() {
+    stripped_firmware(CLANG_M0);
+}
+
+fn stripped_firmware(tc: Toolchain) {
     let mut table = vec![HEADER.to_string()];
     let mut ran = 0;
-    for tc in [GCC_M0, GCC_M3, CLANG_M0] {
-        for level in ["-Os", "-O2"] {
-            let Some(b) = fw(tc, level, "stripped") else { continue };
-            let o = analyse_on(&b.bin, &[], &[corpus().join("link/fw")], false, Some(tc.cpu));
-            let s = score(&b, &o);
-            let name = format!("fw {}{level}", tc.name);
-            table.push(row(&name, &s));
-            eprintln!("{}", table.last().unwrap());
-            sound(&name, &b, &o, &s);
-            assert!(o.d.vectors.is_some(), "{name}: vector table not recognised");
-            // The floor: most functions are found from the vector table alone, and the larger
-            // part of the source is matched by proof.
-            assert!(
-                ratio(s.hit, s.truth_starts) >= 0.7,
-                "{name}: start recall {} of {}",
-                s.hit,
-                s.truth_starts
-            );
-            assert!(ratio(s.both, s.true_code) >= 0.85, "{name}: code byte recall");
-            assert!(s.proved >= 10, "{name}: only {} functions matched and proved", s.proved);
-            let r = o.report.as_ref().unwrap();
-            assert!(proved_set(r).len() >= 10, "{name}: {:?}", proved_set(r));
-            // Every proved match carries the name of a function the ELF file has at that address
-            // (or one with identical code).
-            ran += 1;
-        }
+    for level in ["-Os", "-O2"] {
+        let Some(b) = fw(tc, level, "stripped") else { continue };
+        let o = analyse_on(&b.bin, &[], &[corpus().join("link/fw")], false, Some(tc.cpu));
+        let s = score(&b, &o);
+        let name = format!("fw {}{level}", tc.name);
+        table.push(row(&name, &s));
+        eprintln!("{}", table.last().unwrap());
+        sound(&name, &b, &o, &s);
+        assert!(o.d.vectors.is_some(), "{name}: vector table not recognised");
+        // The floor: most functions are found from the vector table alone, and the larger
+        // part of the source is matched by proof.
+        assert!(
+            ratio(s.hit, s.truth_starts) >= 0.7,
+            "{name}: start recall {} of {}",
+            s.hit,
+            s.truth_starts
+        );
+        assert!(ratio(s.both, s.true_code) >= 0.85, "{name}: code byte recall");
+        assert!(s.proved >= 10, "{name}: only {} functions matched and proved", s.proved);
+        let r = o.report.as_ref().unwrap();
+        assert!(proved_set(r).len() >= 10, "{name}: {:?}", proved_set(r));
+        // Every proved match carries the name of a function the ELF file has at that address
+        // (or one with identical code).
+        ran += 1;
     }
     if ran > 0 {
         eprintln!("\n{}\n", table.join("\n"));
@@ -601,60 +614,74 @@ fn stripped_single_objects_are_rediscovered() {
 /// The lines of `nm` that name a function, in address order.
 /// (i') A mid-size image without symbols, linked from five units of the corpus: no name that
 /// is given as proved is wrong, verification with the recovered table has no mismatch, and
-/// most functions get their name back.
+/// most functions get their name back.  (One test per toolchain, so that they can run
+/// side by side.)
 #[test]
-fn stripped_midsize_image_names() {
+fn stripped_midsize_image_names_gcc_m3() {
+    stripped_midsize(GCC_M3);
+}
+
+#[test]
+fn stripped_midsize_image_names_gcc_m0() {
+    stripped_midsize(GCC_M0);
+}
+
+#[test]
+fn stripped_midsize_image_names_clang_m0() {
+    stripped_midsize(CLANG_M0);
+}
+
+fn stripped_midsize(tc: Toolchain) {
     const MID: &[&str] = &["rw_crc", "rw_proto", "rw_fmt", "rw_ringbuf", "control"];
     let sources: Vec<PathBuf> = MID.iter().map(|u| corpus().join(format!("{u}.c"))).collect();
-    for (tc, level) in [(GCC_M3, "-Os"), (GCC_M0, "-Os"), (CLANG_M0, "-Os")] {
-        let Some(b) = build(tc, level, "mid", &sources, None) else {
-            continue;
-        };
-        let o = analyse(&b.bin, &[], &sources, true);
-        // (Verification silences panics while it runs; an assertion below is to be seen.)
-        drop(std::panic::take_hook());
-        let s = score(&b, &o);
-        let name = format!("mid-size {}{level}", tc.name);
-        eprintln!("{}", row(&name, &s));
-        sound(&name, &b, &o, &s);
-        // The names of the ELF file, by address (several for identical functions folded).
-        let mut truth: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
-        for l in function_lines(&b.nm) {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if let (Some(a), Some(n)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) {
-                truth.entry(a & !1).or_default().push(n);
-            }
+    let level = "-Os";
+    let Some(b) = build(tc, level, "mid", &sources, None) else {
+        return;
+    };
+    let o = analyse(&b.bin, &[], &sources, true);
+    // (Verification silences panics while it runs; an assertion below is to be seen.)
+    drop(std::panic::take_hook());
+    let s = score(&b, &o);
+    let name = format!("mid-size {}{level}", tc.name);
+    eprintln!("{}", row(&name, &s));
+    sound(&name, &b, &o, &s);
+    // The names of the ELF file, by address (several for identical functions folded).
+    let mut truth: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+    for l in function_lines(&b.nm) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if let (Some(a), Some(n)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) {
+            truth.entry(a & !1).or_default().push(n);
         }
-        let is = |addr: u32, src: &str| {
-            truth
-                .get(&(addr & !1))
-                .is_some_and(|ns| ns.iter().any(|n| *n == src || n.split('.').next() == Some(src)))
-        };
-        let proved: Vec<_> = o.d.matches.iter().filter(|m| m.how == "proved").collect();
-        let wrong: Vec<_> = (proved.iter())
-            .filter(|m| !is(m.addr, &m.source))
-            .map(|m| (&m.source, m.addr, truth.get(&(m.addr & !1))))
-            .collect();
-        assert!(wrong.is_empty(), "{name}: wrong names given as proved: {wrong:?}");
-        let right = (o.d.matches.iter())
-            .filter(|m| m.how != "weak" && is(m.addr, &m.source))
-            .count();
-        let named_wrong = (o.d.matches.iter())
-            .filter(|m| m.how != "weak" && m.how != "recognised" && !is(m.addr, &m.source))
-            .count();
-        eprintln!(
-            "{name}: {} functions, {} named right ({} proved), {named_wrong} named wrong (none of them proved)",
-            truth.len(),
-            right,
-            proved.len()
-        );
-        assert!(
-            right * 2 >= truth.len(),
-            "{name}: {right} of {} functions named",
-            truth.len()
-        );
-        assert!(proved.len() * 4 >= truth.len(), "{name}: {} proved", proved.len());
     }
+    let is = |addr: u32, src: &str| {
+        truth
+            .get(&(addr & !1))
+            .is_some_and(|ns| ns.iter().any(|n| *n == src || n.split('.').next() == Some(src)))
+    };
+    let proved: Vec<_> = o.d.matches.iter().filter(|m| m.how == "proved").collect();
+    let wrong: Vec<_> = (proved.iter())
+        .filter(|m| !is(m.addr, &m.source))
+        .map(|m| (&m.source, m.addr, truth.get(&(m.addr & !1))))
+        .collect();
+    assert!(wrong.is_empty(), "{name}: wrong names given as proved: {wrong:?}");
+    let right = (o.d.matches.iter())
+        .filter(|m| m.how != "weak" && is(m.addr, &m.source))
+        .count();
+    let named_wrong = (o.d.matches.iter())
+        .filter(|m| m.how != "weak" && m.how != "recognised" && !is(m.addr, &m.source))
+        .count();
+    eprintln!(
+        "{name}: {} functions, {} named right ({} proved), {named_wrong} named wrong (none of them proved)",
+        truth.len(),
+        right,
+        proved.len()
+    );
+    assert!(
+        right * 2 >= truth.len(),
+        "{name}: {right} of {} functions named",
+        truth.len()
+    );
+    assert!(proved.len() * 4 >= truth.len(), "{name}: {} proved", proved.len());
 }
 
 fn function_lines(nm: &str) -> Vec<&str> {
