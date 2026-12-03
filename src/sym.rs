@@ -385,11 +385,15 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        match self.prover.prove(&mut self.tm, &self.pc, goal) {
-            Verdict::Proved => return Ok(()),
-            Verdict::Refuted(env) if self.ub.is_empty() => return Err(Some(env)),
-            Verdict::Unknown if self.ub.is_empty() => return Err(None),
-            _ => {}
+        // (Not first without the assumptions: most questions are answered "no", and a
+        // counterexample that ignores them answers nothing.  Only the compilers' model is
+        // kept apart, because its use is reported.)
+        if self.ub.is_empty() {
+            return match self.prover.prove(&mut self.tm, &self.pc, goal) {
+                Verdict::Proved => Ok(()),
+                Verdict::Refuted(env) => Err(Some(env)),
+                Verdict::Unknown => Err(None),
+            };
         }
         let mut all = self.pc.clone();
         let has_model = self.ub.iter().any(|u| self.model.contains(u));

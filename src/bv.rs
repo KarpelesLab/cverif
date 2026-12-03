@@ -569,7 +569,16 @@ impl Prover {
         Some(match *tm.node(t) {
             Node::Eq(a, b) => {
                 let c = tm.as_const(b).filter(|_| sum(a))?;
-                self.sum_within(tm, a, c, 1)
+                let Node::Sum(ts, k) = tm.node(a) else {
+                    unreachable!("a sum")
+                };
+                let (ts, k) = (ts.clone(), *k);
+                let (base, neg) = self.sum_base(&ts, w as usize);
+                // B + k == c, or -B + k == c (which the constructors do not leave: they give
+                // the sum of an equality a positive leading coefficient).
+                let v = if neg { k.wrapping_sub(c) } else { c.wrapping_sub(k) };
+                let vb: Vec<Lit> = (0..w).map(|i| self.konst(v >> i & 1 == 1)).collect();
+                self.eq(&base, &vb)
             }
             Node::Ult(a, b) => match tm.as_const(b).filter(|_| sum(a))? {
                 0 => ff,
