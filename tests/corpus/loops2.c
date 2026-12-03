@@ -410,3 +410,31 @@ void q_buf_put(size_t n) {
 #endif
     }
 }
+
+/* ---- operands swapped on the way in: the bound is a minimum, the arrays trade places ---- */
+
+int q_cmp_swapped(int op, void **a, size_t na, void **b, size_t nb) {
+    if (op == 2 && na != nb) {
+        return 0;
+    }
+    if (op == 0) {
+        void **t = a;
+        a = b;
+        b = t;
+        size_t n = na;
+        na = nb;
+        nb = n;
+    }
+    size_t len = na < nb ? na : nb;
+#if MUTANT == 25
+    for (size_t i = 0; i < len && i != 13; i++) {
+#else
+    for (size_t i = 0; i < len; i++) {
+#endif
+        if (ext_cmp(a[i], b[i], 0) == 0) {
+            continue;
+        }
+        return op == 2 ? 0 : ext_pred(a[i]);
+    }
+    return na != nb;
+}

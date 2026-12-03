@@ -295,6 +295,12 @@ impl Machine {
         load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
     }
 
+    /// The driver is about to read these registers (bit per register) on the code's behalf:
+    /// the arguments of a call.
+    pub fn note_read(&self, mask: u16) {
+        self.first_reads.set(self.first_reads.get() | mask & !self.written);
+    }
+
     /// Address at which execution continues after the current exit.
     pub fn resume_pc(&self) -> u32 {
         self.pc
@@ -305,6 +311,7 @@ impl Machine {
         let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);
         self.regs[14] = clob(ctx, "lr", 32);
         self.regs[12] = clob(ctx, "r12", 32);
+        self.written |= 1 << 12 | 1 << 14;
         let (n, z, c, v) = (
             clob(ctx, "n", 1),
             clob(ctx, "z", 1),
@@ -325,6 +332,7 @@ impl Machine {
         self.regs[3] = clob(ctx, "r3", 32);
         self.regs[12] = clob(ctx, "r12", 32);
         self.regs[14] = clob(ctx, "lr", 32);
+        self.written |= 0xf | 1 << 12 | 1 << 14;
         let (n, z, c, v) = (
             clob(ctx, "n", 1),
             clob(ctx, "z", 1),

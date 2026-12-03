@@ -112,10 +112,22 @@ enum Cand {
     /// state (the index is into `Cut::exprs`): what the compiler computed once and kept, such
     /// as the address of the element a loop is at, or a value loaded before the loop.
     Val(usize, View),
+    /// A machine location holds `a * view(source location .0) + base + d`, where the base is
+    /// the value of another source location or of an expression of the source: a pointer
+    /// that walks an array whose address is not the same on every path into the loop.
+    Lin2(usize, View, u64, Base, u64),
     /// A cell of the binary's frame holds the bytes of the source's object `.0` at offset
     /// `.1`: the object is visible to external code and the two are the same memory.  Bytes
     /// the source never wrote are indeterminate there, and the cell may hold anything.
     Obj(T, i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Base {
+    /// A source location (index into `Cut::c_locs`).
+    Loc(usize),
+    /// An expression of the source (index into `Cut::exprs`).
+    Expr(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,8 +173,8 @@ struct Cut {
     /// keeps them.  At an arrival where one is not exposed yet, nothing is lost by treating it
     /// as exposed already: the step then covers more states than occur.
     exposed: Vec<ExposedLocal>,
-    /// Callee-saved registers that hold a stack address at some arrival and about which the
-    /// relation says nothing: the code must not read them before writing them.
+    /// Registers that hold a stack address at some arrival and about which the relation says
+    /// nothing: neither the code nor a callee may read them before the code writes them.
     stale: u16,
     /// The branch that leads into the cut block, known to have been taken on arrival.
     pred: Option<(usize, bool)>,
@@ -704,6 +716,8 @@ struct Explored {
     known: Vec<T>,
     /// Where the binary kept the locals external code could reach on that path.
     bound: Vec<(T, i64, u32)>,
+    /// Equalities between values of that path already put to the prover.
+    asked: std::cell::RefCell<HashMap<(T, T), bool>>,
 }
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -821,6 +835,7 @@ fn explore(
         back,
         known,
         bound: end.bound,
+        asked: Default::default(),
     })
 }
 
@@ -974,6 +989,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
             c_locs[i].cands.push(Cand::Lin(j, View::Same, a, b));
         }
     }
+    let mut asks = 0;
     for (i, l) in m_locs.iter_mut().enumerate() {
         let w = l.width();
         let steady = mv2.as_ref().is_none_or(|v| v[i] == mv1[i]);
@@ -1001,6 +1017,32 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                 };
                 if also {
                     l.cands.push(Cand::Rel(j, view));
+                }
+            }
+        }
+        // Equal to a source variable without being the same term: the two sides computed the
+        // value in different ways (a minimum as a conditional move, say), or the path
+        // explored makes two variables equal that are not on other paths.
+        let kept = matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. });
+        if kept && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) != w
+                    || ctx.tm.as_const(c).is_some()
+                    || ctx.mentions_uninit(c)
+                    || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
+                {
+                    continue;
+                }
+                asks += 1;
+                if !same_on_path(ctx, ex, c, mv1[i]) {
+                    continue;
+                }
+                let also = match (&cv2, &mv2) {
+                    (Some(c2), Some(m2)) => same_on_path(ctx, ex, c2[j], m2[i]),
+                    _ => true,
+                };
+                if also {
+                    l.cands.push(Cand::Rel(j, View::Same));
                 }
             }
         }
@@ -1057,6 +1099,34 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                     continue; // already a plain equality
                 }
                 l.cands.push(Cand::Lin(j, view, a, b));
+                // The same with the constant part read from the source's state, when it is
+                // the value of a variable or of an expression there.
+                if ctx.tm.as_const(b).is_some() {
+                    continue;
+                }
+                let mut more = Vec::new();
+                for (k, &ck) in cv1.iter().enumerate() {
+                    if k != j
+                        && ctx.tm.width(ck) == 32
+                        && ctx.tm.as_const(ck).is_none()
+                        && let Some(d) = ctx.tm.const_diff(b, ck)
+                        && c2[k] == ck
+                    {
+                        more.push(Cand::Lin2(j, view, a, Base::Loc(k), d));
+                    }
+                }
+                for (k, &ek) in ev1.iter().enumerate() {
+                    if let Some(ek) = ek
+                        && ctx.tm.width(ek) == 32
+                        && ctx.tm.as_const(ek).is_none()
+                        && let Some(d) = ctx.tm.const_diff(b, ek)
+                        && ev2.as_ref().is_some_and(|e| e[k] == Some(ek))
+                    {
+                        more.push(Cand::Lin2(j, view, a, Base::Expr(k), d));
+                    }
+                }
+                more.truncate(3);
+                l.cands.extend(more);
             }
         }
     }
@@ -1116,15 +1186,20 @@ fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
     if ctx.tm.width(a) != ctx.tm.width(b) || ctx.check_deadline().is_err() {
         return false;
     }
+    if let Some(&r) = ex.asked.borrow().get(&(a, b)) {
+        return r;
+    }
     let e = ctx.tm.eq(a, b);
-    matches!(ctx.prover.prove(&mut ctx.tm, &ex.known, e), crate::bv::Verdict::Proved)
+    let r = matches!(ctx.prover.prove(&mut ctx.tm, &ex.known, e), crate::bv::Verdict::Proved);
+    ex.asked.borrow_mut().insert((a, b), r);
+    r
 }
 
 /// The values, in the state `mem` of the source, of the expressions the facts in force refer to.
 fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>> {
     let mut used = vec![false; cut.exprs.len()];
     for l in &cut.m_locs {
-        if let Some(Cand::Val(k, _)) = l.cands.get(l.active) {
+        if let Some(Cand::Val(k, _) | Cand::Lin2(_, _, _, Base::Expr(k), _)) = l.cands.get(l.active) {
             used[*k] = true;
         }
     }
@@ -1149,6 +1224,19 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], w: u8)
             let v = apply_view(ctx, cvals[*j], *view, w)?;
             let s = ctx.tm.scale(v, *a);
             Some(ctx.tm.add(s, *b))
+        }
+        Cand::Lin2(j, view, a, base, d) => {
+            let v = apply_view(ctx, cvals[*j], *view, w)?;
+            let s = ctx.tm.scale(v, *a);
+            let b = match base {
+                Base::Loc(k) => cvals[*k],
+                Base::Expr(k) => (*evals.get(*k)?)?,
+            };
+            if ctx.tm.width(b) != w {
+                return None;
+            }
+            let t = ctx.tm.add(s, b);
+            Some(ctx.tm.add_const(t, *d))
         }
     }
 }
@@ -1299,11 +1387,11 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
             None => {
                 if may_point_private(ctx, got) {
-                    // A stack address left in a callee-saved register is harmless as long
-                    // as the code overwrites the register before reading it: the step is
+                    // A stack address left in a register is harmless as long as the code
+                    // overwrites the register before it or a callee reads it: the step is
                     // checked for that.
                     match l.place {
-                        Place::Reg(r @ 4..=11) => {
+                        Place::Reg(r @ (0..=12 | 14)) => {
                             if cut.stale >> r & 1 == 0 {
                                 cut.stale |= 1 << r;
                                 cut.grew = true;
@@ -1784,6 +1872,12 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                                         Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
                                         Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
                                         Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
+                                        Cand::Lin2(j, _, a, base, d) => {
+                                            format!(
+                                                "= {}*source {j} + {base:?} + {}",
+                                                *a as u32 as i32, *d as u32 as i32
+                                            )
+                                        }
                                         Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
                                         Cand::Lin(j, _, a, b) => {
                                             format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))

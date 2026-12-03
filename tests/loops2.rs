@@ -215,6 +215,7 @@ const MUTANTS: &[(u32, &str)] = &[
     (22, "q_iter_all"),
     (23, "q_buf_keep"),
     (24, "q_buf_put"),
+    (25, "q_cmp_swapped"),
 ];
 
 /// Proved by induction with every compiler tried when optimising for size.
@@ -230,6 +231,10 @@ const PROVED_AT_OS: &[&str] = &[
     "q_lookup",
     "q_decode_uint",
     "q_seq_equal",
+    "q_buf_calls",
+    "q_iter_all",
+    "q_buf_keep",
+    "q_buf_put",
 ];
 
 #[test]

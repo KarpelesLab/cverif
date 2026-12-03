@@ -2252,6 +2252,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Asm { name, arg, out } => {
+                m.note_read(0xffff);
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");
                 let Some(ev) = cx.events.get(k).filter(|ev| ev.asm.is_some() && ev.name == full) else {
@@ -2302,6 +2303,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
             }
             Exit::Call { name } => {
+                // (the callee reads its arguments)
+                m.note_read(0x000f);
                 let name = if name.starts_with('?') {
                     unify_call(job, &name, cx.events.get(k))?
                 } else {
@@ -3696,7 +3699,13 @@ fn verify_attempt(
             let used = ctx.work();
             let half_work = match saved.0 {
                 u64::MAX => u64::MAX,
-                limit => used + limit.saturating_sub(used) / 2,
+                limit => {
+                    let pc: u64 = std::env::var("CVERIF_X_SHARE")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(50);
+                    used + limit.saturating_sub(used) * pc / 100
+                }
             };
             ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
