@@ -1263,6 +1263,10 @@ and at every call to an external function — cverif proves that:
   its caller's frame and not into other objects. An access to the stack
   *below* the stack pointer is reported as a hazard (see "Hazards").
 
+The stack the function runs on is 8-byte aligned at entry, more than a
+megabyte away from both ends of the address space, and not in read-only
+memory of the image (code and constants).
+
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
 passed to an external function or stored where one can find it, any pointer
@@ -1918,9 +1922,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   a state variable) is the same proof with one path of the step per arm; every
   arm must be proved for the function to be `PROVED`, and a function with
   some arms unproved stays `BOUNDED` with no part of it counted as proved.
-  A dispatch loop that calls a function that may return twice (an interpreter
-  inside its exception region) and one whose head the compiler split into
-  several by threading jumps are not proved yet.
+  A loop that calls a function that may return twice (an interpreter inside its
+  exception region, re-armed by an outer loop) is proved the same way: a second
+  return may come back to a call made in an earlier iteration, so no iteration
+  may overwrite a frame cell read after the call, and a volatile local kept
+  across the jump (or a local the binary updates in its frame cell) is given its
+  value at the jump on both sides, with the cell checked to hold the local at
+  every call that may jump back. A dispatch loop whose head the compiler split
+  into several by threading jumps is not proved yet.
   Loops unrolled with a remainder are proved too
   (clang's unroll-by-N with the remainder after the loop, gcc
   `-funroll-loops` entering a chain of copies Duff-style before it): N source

@@ -3572,6 +3572,15 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                             ev.name
                         )));
                     }
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        eprintln!(
+                            "  binary calls {name} at {:#x} (target {:?}, segment {}) where the source is {}",
+                            m.resume_pc(),
+                            m.indirect.map(|t| ctx.tm.show(t)),
+                            ctx.seg,
+                            doing(ev)
+                        );
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
@@ -4993,6 +5002,21 @@ fn verify_attempt(
         pre.push(ctx.tm.and(c1, c2));
     }
     ctx.tm.set_aligned(regs[13], 3);
+    // Nor is it in read-only memory of the image (code, constants): the frame is written.
+    // (A pointer into a table of constants is then not a pointer into a local.)
+    for seg in image.segments.iter().filter(|s| !s.writable && !s.data.is_empty()) {
+        let lo = seg.addr as u64;
+        let hi = lo + seg.data.len() as u64;
+        if hi + FRAME_SPAN as u64 > 0xffff_ffff || lo < FRAME_SPAN as u64 {
+            continue;
+        }
+        // [SP0 - FRAME_SPAN, SP0 + FRAME_SPAN) is below the segment or above it.
+        let below = ctx.tm.konst(32, lo - FRAME_SPAN as u64);
+        let above = ctx.tm.konst(32, hi + FRAME_SPAN as u64);
+        let a = ctx.tm.ule(regs[13], below);
+        let b = ctx.tm.ule(above, regs[13]);
+        pre.push(ctx.tm.or(a, b));
+    }
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
