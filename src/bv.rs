@@ -934,7 +934,20 @@ impl Prover {
                 let (c, a, b) = (get(self, c)[0], get(self, a), get(self, b));
                 self.mux_vec(c, &a, &b)
             }
-            Node::Extract(a, lo) => get(self, a)[lo as usize..lo as usize + w].to_vec(),
+            Node::Extract(a, lo) => {
+                let bits = get(self, a);
+                // (The encoding kept for the operand is of another term: one solver was
+                // used with two term tables, or the operand's own encoding was cut short.)
+                assert!(
+                    lo as usize + w <= bits.len(),
+                    "ill-formed term: bits {lo}..{} of {}, which has {} bits and is encoded in {}",
+                    lo as usize + w,
+                    tm.show(a),
+                    tm.width(a),
+                    bits.len()
+                );
+                bits[lo as usize..lo as usize + w].to_vec()
+            }
             Node::ZExt(a) => {
                 let mut b = get(self, a);
                 b.resize(w, ff);

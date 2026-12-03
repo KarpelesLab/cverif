@@ -3095,11 +3095,25 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let run = |which: &[u32], inline: bool| -> Vec<Raw> {
         run_jobs(which, opts.verify.jobs, |i| {
             let n = names[i as usize];
-            if inline {
-                analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
-            } else {
-                analyse_calls(&sp, sp.paired[n], opts)
-            }
+            // A defect of the tool is the one function's result, not the end of the run.
+            crate::verify::caught(|| {
+                // (For the tests of `caught`.)
+                if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|v| v == *n) {
+                    panic!("requested by CVERIF_TEST_PANIC");
+                }
+                if inline {
+                    analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
+                } else {
+                    analyse_calls(&sp, sp.paired[n], opts)
+                }
+            })
+            .unwrap_or_else(|what| Raw {
+                verdict: Verdict::Inconclusive(crate::verify::internal_error(&what)),
+                facts: Facts::default(),
+                inline,
+                paths: 0,
+                millis: 0,
+            })
         })
     };
     let all: Vec<u32> = (0..names.len() as u32).collect();

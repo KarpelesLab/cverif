@@ -2450,10 +2450,13 @@ thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Run `run`; if it panics, the message and the place of the panic instead of its result.
+///
 /// A defect of the verifier itself must not take the whole run down, nor pass for a result:
-/// the function it was working on is INCONCLUSIVE with the defect named, and the others are
-/// verified as usual.  (`CVERIF_DEBUG` keeps the usual panic report and backtrace as well.)
-fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+/// whoever was working on one function reports that function as undecided with the defect
+/// named (`internal_error`), and goes on with the others.  (`CVERIF_DEBUG` keeps the usual
+/// panic report and backtrace as well.)
+pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();
@@ -2476,16 +2479,31 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
             }
         }));
     });
-    let start = Instant::now();
     let outer = GUARDED.with(|g| g.replace(true));
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     GUARDED.with(|g| g.set(outer));
-    match caught {
+    caught.map_err(|_| {
+        LAST_PANIC
+            .with(|p| p.borrow_mut().take())
+            .unwrap_or_else(|| "panic".to_string())
+    })
+}
+
+/// What is said of a function the verifier failed on (see `caught`).
+pub(crate) fn internal_error(what: &str) -> String {
+    format!(
+        "internal error in cverif {} ({what}); this is a defect of the verifier, not a property of the \
+         function: please report it",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
+fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+    let start = Instant::now();
+    match caught(run) {
         Ok(o) => o,
-        Err(_) => {
-            let what = LAST_PANIC
-                .with(|p| p.borrow_mut().take())
-                .unwrap_or_else(|| "panic".to_string());
+        Err(what) => {
             let f = &prog.funcs[fid as usize];
             let addr = env.func_addr[fid as usize].unwrap_or(0);
             FuncOutcome {
@@ -2493,11 +2511,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     name: f.name.to_string(),
                     addr,
                     size: 0,
-                    status: Status::Inconclusive(format!(
-                        "internal error in cverif {} ({what}); this is a defect of the verifier, not a \
-                         property of the function: please report it",
-                        env!("CARGO_PKG_VERSION")
-                    )),
+                    status: Status::Inconclusive(internal_error(&what)),
                     paths: 0,
                     undefined_paths: 0,
                     millis: start.elapsed().as_millis(),
@@ -4118,7 +4132,7 @@ fn private_conventions(
         }
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
-            verify_following(prog, image, env, c, opts, &[fid])
+            guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &[fid]))
         });
         if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
             continue;

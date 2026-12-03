@@ -877,23 +877,36 @@ pub fn run(
         };
         pending.sort_by_key(|&f| (unknown(&env, f), f));
         let results = run_jobs(&pending, vopts.jobs, |fid| {
-            try_function(
-                prog,
-                &image,
-                &env,
+            crate::verify::caught(|| {
+                try_function(
+                    prog,
+                    &image,
+                    &env,
+                    fid,
+                    &sigs[&fid],
+                    &funcs,
+                    &bsig,
+                    &claimed,
+                    given_addr(fid),
+                    prior.get(&fid),
+                    &extra,
+                    (&trial_opts, &full_opts),
+                    big,
+                    round,
+                    plan.get(&fid).map(|v| &v[..]),
+                )
+            })
+            // A defect of the tool leaves the one function unplaced, with the reason.
+            .unwrap_or_else(|what| Try {
                 fid,
-                &sigs[&fid],
-                &funcs,
-                &bsig,
-                &claimed,
-                given_addr(fid),
-                prior.get(&fid),
-                &extra,
-                (&trial_opts, &full_opts),
-                big,
-                round,
-                plan.get(&fid).map(|v| &v[..]),
-            )
+                hit: None,
+                tried: BTreeSet::new(),
+                also: Vec::new(),
+                trials: 0,
+                last: crate::verify::internal_error(&what),
+                modulo: Vec::new(),
+                bound: Vec::new(),
+            })
         });
         let mut next = waiting;
         let mut progress = false;

@@ -646,12 +646,22 @@ checkout.
 Results with GCC 16.2 and clang 22 (`--work-limit 30000`, 4 jobs; the default
 budget of 500000 proves a few percent more in ten times the time):
 
-| build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
-|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 79.7% (62.6% before constants among the code were counted) | 55 s at 4 jobs |
-| GCC `-O2` | 598 | 448 | 143 | 7 | 0 | 61.9% | 90 s at 4 jobs |
-| GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 573 | 136 | 12 | 0 | 72.5% | 77 s at 4 jobs |
+| build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
+|---|---|---|---|---|---|---|---|---|
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 79.7% | 76.5% | 55 s at 4 jobs |
+| GCC `-O2` | 598 | 448 | 143 | 7 | 0 | 75.4% | 74.8% | 90 s at 4 jobs |
+| GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 573 | 136 | 12 | 0 | 72.8% | 74.4% | 77 s at 4 jobs |
+
+The two coverage columns count what
+[the coverage section](#what-the-two-coverage-figures-count) says. In the
+linked GCC images about 12 KB of the proved bytes are constants in the text
+section (the parser's tables, the qstr pool, module dictionaries, string
+literals) that equal the source's; an object file keeps those in sections of
+their own, which is why the clang row has none. Counted the way earlier
+versions did (every copy of a header's inline functions, functions without
+code, and data in the text section as unproved code) the first row read 16.5%
+of the source and 62.6% of the bytes for the same proofs.
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
@@ -737,12 +747,19 @@ What the numbers say:
   about a third of the proved functions rest only on proved functions.
   Recursion is the usual induction: the function is right if its recursive
   calls are, which says nothing about termination.
-- **About half the code bytes are not proved**, in this order: functions that
-  run out of budget, mostly on loops for which no invariant is found (the
-  parser, the compiler, the bytecode interpreter, string formatting); the
-  assembly of `nlr_push`, `nlr_jump` and the reset handler, which is not
-  verified (their callers are, with the call compared as a call); the vector
-  table and start-up code.
+- **What is not proved**, for the port's own build (13.5 KB of 66 KB, and
+  2017 of 8598 statements): 10.9 KB in the 66 functions that run out of
+  budget, ten of which hold 9.7 KB (the bytecode interpreter alone 3.5 KB,
+  then the parser, string formatting, the compiler's entry point); 1.6 KB in
+  three functions with a `setjmp`-like `nlr_push` inlined into them; 0.3 KB
+  each in a function that stops at the path limit and in two clones GCC made
+  (`.isra`, `.constprop`) that no proved caller reaches; the assembly of
+  `nlr_push` and the reset handler; and under 100 bytes of unread jump-table
+  entries, short string literals that were not located and code inside
+  proved functions that no path of the source reaches. On the source side
+  the rest is statements of functions inlined into the unproved ones. 237
+  definitions (948 statements) have no code in this image and 13 statements
+  sit under a constant-false condition; both are listed, not counted.
 - **Initialised data**: all 223 objects the source defines are compared with
   the image, and none differs. Constant tables, string literals and the
   compressed error texts are read from the image and proved against the
