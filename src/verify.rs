@@ -3139,6 +3139,12 @@ fn verify_attempt(
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());
     }
+    if ctx.library_used {
+        // The program defines the function itself: its calls were compared as the library's.
+        out.report
+            .assumes
+            .push("the library's meaning for a function the program defines".into());
+    }
     out.report.hazards = ctx.hazards.iter().copied().collect();
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
@@ -3456,7 +3462,19 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
     }
     env.aliasing = opts.aliasing;
-    env.callers = crate::c::callers::callers(prog);
+    // A function with internal linkage that another, global symbol names as well (an alias)
+    // can be called from anywhere.
+    let exported: Vec<bool> = (env.func_addr.iter())
+        .map(|a| {
+            a.is_some_and(|a| {
+                image
+                    .symbols
+                    .iter()
+                    .any(|s| s.global && s.addr == a && s.kind == crate::image::SymKind::Func)
+            })
+        })
+        .collect();
+    env.callers = crate::c::callers::callers_except(prog, &exported);
     let env = env;
     let mut report = Report {
         aliasing: match opts.aliasing {
@@ -3533,6 +3551,27 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     };
     let mut outs = run_jobs(&todo, opts.jobs, one);
     private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    // A function verified for what its callers pass (or without its result) is only as good
+    // as the proofs that the binary's callers pass what the source passes: it rests on them.
+    for (o, &fid) in outs.iter_mut().zip(&todo) {
+        if o.report.given.is_none() {
+            continue;
+        }
+        let (mut seen, mut stack) = (HashSet::new(), env.callers.callers[fid as usize].clone());
+        while let Some(c) = stack.pop() {
+            if c == fid || !seen.insert(c) {
+                continue;
+            }
+            if env.func_addr[c as usize].is_some() {
+                let name = prog.funcs[c as usize].name.to_string();
+                if !o.report.modulo.iter().any(|m| m.0 == name) {
+                    o.report.modulo.push((name, String::new()));
+                }
+            } else {
+                stack.extend(env.callers.callers[c as usize].iter().copied());
+            }
+        }
+    }
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);

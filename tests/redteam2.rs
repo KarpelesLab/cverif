@@ -292,14 +292,26 @@ fn storage_reused_for_another_structure_type() {
                 }
             }
             if aliasing != Aliasing::Off {
-                for name in ["h1", "h2"] {
-                    let x = f(name);
-                    assert_eq!(x.status, Status::Proved, "{ctx}: the control {name}\n{d}");
+                // An `int` read where a `float` was stored: undefined by the standard.
+                let x = f("h1");
+                assert_eq!(x.status, Status::Proved, "{ctx}: the control h1\n{d}");
+                assert!(
+                    x.assumes.is_empty(),
+                    "{ctx}: h1 needs no assumption beyond the standard\n{d}"
+                );
+            }
+            // Character members of two structure types: any lvalue of character type may
+            // read the bytes by the standard; only the compilers tell them apart.
+            let x = f("h2");
+            match aliasing {
+                Aliasing::Compiler => {
+                    assert_eq!(x.status, Status::Proved, "{ctx}: the control h2\n{d}");
                     assert!(
-                        x.assumes.is_empty(),
-                        "{ctx}: {name} needs no assumption beyond the standard\n{d}"
+                        x.assumes.iter().any(|a| a == "strict-aliasing"),
+                        "{ctx}: h2 rests on the compilers' reading and must say so\n{d}"
                     );
                 }
+                _ => assert!(!accepted(&x.status), "{ctx}: h2 is accepted\n{d}"),
             }
             assert!(r.score() < 100.0, "{ctx}: perfect score\n{d}");
         }

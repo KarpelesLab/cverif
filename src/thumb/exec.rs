@@ -1618,16 +1618,25 @@ impl Machine {
             }
             Op::Nop => Flow::Next,
             Op::Udf => Flow::Exit(Exit::Trap),
-            Op::Bkpt(n) => Flow::Exit(Exit::Asm {
-                name: format!("bkpt {n}"),
-                arg: None,
-                out: None,
-            }),
-            Op::Svc(n) => Flow::Exit(Exit::Asm {
-                name: format!("svc {n}"),
-                arg: None,
-                out: None,
-            }),
+            // An exception is taken here (or, for the instructions below that wait for one or
+            // let one in, may well be): its frame goes below the stack pointer, and what the
+            // code kept there is gone, as after a call.
+            Op::Bkpt(n) => {
+                self.forget_below_sp(ctx);
+                Flow::Exit(Exit::Asm {
+                    name: format!("bkpt {n}"),
+                    arg: None,
+                    out: None,
+                })
+            }
+            Op::Svc(n) => {
+                self.forget_below_sp(ctx);
+                Flow::Exit(Exit::Asm {
+                    name: format!("svc {n}"),
+                    arg: None,
+                    out: None,
+                })
+            }
             Op::Sys(op) => {
                 let Some(name) = op.event_name() else {
                     return Err(Stop::Unsupported(format!("instruction `{insn}` at {:#x}", self.pc)));
@@ -1645,6 +1654,7 @@ impl Machine {
                     SysOp::Msr { rn, .. } => (Some(self.reg(ctx, rn)), None),
                     _ => (None, None),
                 };
+                self.forget_below_sp(ctx);
                 Flow::Exit(Exit::Asm { name, arg, out })
             }
             Op::Unsupported(_) => {

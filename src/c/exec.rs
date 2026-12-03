@@ -1180,6 +1180,24 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     }
 }
 
+/// The same by the letter of C11 6.5p7 alone: only the types of the two lvalues count.  A
+/// member of character type, or two members of the same scalar type in two structure types,
+/// may be the same bytes (telling them apart by the structure types is the compilers'
+/// reading, see `types_may_alias`).
+fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    if p.may_alias {
+        return true;
+    }
+    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
+    types_may_alias(p, x, y)
+        || rx == Class::Char
+        || ry == Class::Char
+        || rx == Class::Other
+        || ry == Class::Other
+        || rx == ry
+}
+
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
 fn access_base(e: &Expr) -> TypeId {
@@ -1576,10 +1594,10 @@ impl<'a> CExec<'a> {
                 continue;
             }
             // Type-based rule: this load against an earlier store.
-            if typed && !x.store && y.store && !types_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
-                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && types_may_alias(p, &x, z));
+                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
                 if !superseded {
                     result = self.assume_disjoint(ctx, x.addr, x.size, y.addr, y.size);
                     if result.is_err() {
@@ -1595,7 +1613,7 @@ impl<'a> CExec<'a> {
             if typed
                 && x.store
                 && !y.store
-                && !types_may_alias(p, &x, y)
+                && !lvalues_may_alias(p, &x, y)
                 && earlier[..i]
                     .iter()
                     .rev()
@@ -2822,6 +2840,9 @@ impl<'a> CExec<'a> {
         // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
         // the library function of that name; followed, it is what its body says.
         let library = opaque && self.env.is_library(f);
+        if library {
+            ctx.library_used = true;
+        }
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
@@ -2840,6 +2861,7 @@ impl<'a> CExec<'a> {
                 && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
                 && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
             {
+                ctx.library_used = true;
                 let (a, b) = (&a[..na], &b[..nb]);
                 if a == b {
                     return Ok(void);
@@ -3032,7 +3054,9 @@ impl<'a> CExec<'a> {
             // A function of the program that is compared as a call returns what its source
             // says: where that is plainly one of its parameters, the caller's compiler knew.
             .or_else(|| {
-                let k = opaque.then(|| p.returns_param(fid)).flatten()?;
+                // (Not of a definition the linker may replace: the one that runs may differ.)
+                let fixed = !self.env.replaceable.get(fid as usize).copied().unwrap_or(false);
+                let k = (opaque && fixed).then(|| p.returns_param(fid)).flatten()?;
                 vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
             });
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);

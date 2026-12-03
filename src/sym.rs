@@ -131,6 +131,9 @@ pub struct Ctx {
     pub model: HashSet<T>,
     /// A proof on this function needed one of the `model` conditions.
     pub model_used: bool,
+    /// A call to a function the program defines was given the C library's meaning for its
+    /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
+    pub library_used: bool,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -186,6 +189,7 @@ impl Ctx {
             ub: Vec::new(),
             model: HashSet::new(),
             model_used: false,
+            library_used: false,
             model_sat: None,
             dead_garbage: false,
             dead_hit: false,

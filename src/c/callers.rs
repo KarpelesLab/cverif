@@ -76,35 +76,38 @@ fn direct(e: &Expr) -> Option<u32> {
     }
 }
 
+/// The value `v` of integer type `from` converted to integer type `to`, as bits of `to`.
+fn convert(p: &Program, v: u64, from: super::ast::TypeId, to: super::ast::TypeId) -> u64 {
+    let mask = |w: u8| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let (wf, wt) = (p.bits(from), p.bits(to));
+    let mut v = v & mask(wf);
+    if matches!(p.ty(p.unqual(to)), Type::Bool) {
+        return (v != 0) as u64;
+    }
+    if p.is_signed(from) && wf < 64 && v >> (wf - 1) & 1 == 1 {
+        v |= !mask(wf);
+    }
+    v & mask(wt)
+}
+
 impl Scan<'_> {
-    fn arg(&self, e: &Expr, to: super::ast::TypeId) -> Arg {
+    /// The value of a constant integer expression of at most 32 bits, in its own type.
+    fn konst(&self, e: &Expr) -> Option<u64> {
         let p = self.prog;
         let int = |t| matches!(p.ty(p.unqual(t)), Type::Int { .. } | Type::Bool);
-        if !int(to) || !int(e.ty) || p.bits(to) > 32 || p.bits(e.ty) > 32 {
-            return Arg::Unknown;
+        if !int(e.ty) || p.bits(e.ty) > 32 {
+            return None;
         }
+        let w = p.bits(e.ty);
+        let mask = (1u64 << w) - 1;
         match &e.kind {
-            EK::Const(c) => {
-                let w = p.bits(to);
-                Arg::Const(if w >= 64 { *c } else { *c & ((1u64 << w) - 1) })
-            }
-            // A conversion that keeps the value: to a type at least as wide, or of a constant.
-            EK::Cast(inner) => match self.arg(inner, to) {
-                Arg::Const(c) => {
-                    let w = p.bits(e.ty).min(p.bits(to));
-                    Arg::Const(if w >= 64 { c } else { c & ((1u64 << w) - 1) })
-                }
-                Arg::Param(i) if p.bits(e.ty) >= p.bits(inner.ty) && !p.is_signed(inner.ty) => Arg::Param(i),
-                _ => Arg::Unknown,
-            },
-            // Constant expressions the parser left unfolded.  These operations commute with
-            // truncation to the parameter's width.
-            EK::Bin(op, a, b) => {
+            EK::Const(c) => Some(convert(p, *c, e.ty, e.ty)),
+            EK::Cast(inner) => Some(convert(p, self.konst(inner)?, inner.ty, e.ty)),
+            // Operations that commute with truncation, on operands already converted to
+            // the type of the result.
+            EK::Bin(op, a, b) if p.bits(a.ty) == w && p.bits(b.ty) == w => {
                 use super::ast::BinOp as B;
-                let (Arg::Const(x), Arg::Const(y)) = (self.arg(a, to), self.arg(b, to)) else {
-                    return Arg::Unknown;
-                };
-                let w = p.bits(to);
+                let (x, y) = (self.konst(a)?, self.konst(b)?);
                 let v = match op {
                     B::Add => x.wrapping_add(y),
                     B::Sub => x.wrapping_sub(y),
@@ -112,12 +115,46 @@ impl Scan<'_> {
                     B::And => x & y,
                     B::Or => x | y,
                     B::Xor => x ^ y,
-                    _ => return Arg::Unknown,
+                    _ => return None,
                 };
-                Arg::Const(v & ((1u64 << w) - 1))
+                Some(v & mask)
             }
+            _ => None,
+        }
+    }
+}
+
+impl Scan<'_> {
+    fn arg(&self, e: &Expr, to: super::ast::TypeId) -> Arg {
+        let p = self.prog;
+        let int = |t| matches!(p.ty(p.unqual(t)), Type::Int { .. } | Type::Bool);
+        if !int(to) || !int(e.ty) || p.bits(to) > 32 || p.bits(e.ty) > 32 {
+            return Arg::Unknown;
+        }
+        // A constant expression: its value in its own type, then converted to the
+        // parameter's type as the call converts it (a `_Bool` parameter receives 0 or 1,
+        // a narrow signed value is sign-extended).
+        if let Some(c) = self.konst(e) {
+            return Arg::Const(convert(p, c, e.ty, to));
+        }
+        match &e.kind {
+            // A conversion that keeps the value: to a type at least as wide.
+            EK::Cast(inner) => match self.arg(inner, to) {
+                Arg::Param(i)
+                    if p.bits(e.ty) >= p.bits(inner.ty)
+                        && !p.is_signed(inner.ty)
+                        && !matches!(p.ty(p.unqual(e.ty)), Type::Bool) =>
+                {
+                    Arg::Param(i)
+                }
+                _ => Arg::Unknown,
+            },
             EK::Load(l) => match &l.kind {
-                EK::Local(i) if (*i as usize) < p.funcs[self.caller as usize].nparams && p.bits(e.ty) == p.bits(to) => {
+                EK::Local(i)
+                    if (*i as usize) < p.funcs[self.caller as usize].nparams
+                        && p.bits(e.ty) == p.bits(to)
+                        && matches!(p.ty(p.unqual(e.ty)), Type::Bool) == matches!(p.ty(p.unqual(to)), Type::Bool) =>
+                {
                     Arg::Param(*i)
                 }
                 _ => Arg::Unknown,
@@ -211,10 +248,17 @@ impl Scan<'_> {
 
 /// See the module documentation.
 pub fn callers(prog: &Program) -> Callers {
+    callers_except(prog, &[])
+}
+
+/// The same, when some functions can be entered in ways the source does not show
+/// (`exported[f]`: the image has a global symbol at the function's address, as an `alias`
+/// attribute or a linker script makes one).
+pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
-        taken: vec![false; n],
+        taken: (0..n).map(|i| exported.get(i).copied().unwrap_or(false)).collect(),
         calls: Vec::new(),
         caller: 0,
         dirty: vec![BTreeSet::new(); n],
