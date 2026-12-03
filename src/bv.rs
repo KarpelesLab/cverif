@@ -1829,6 +1829,56 @@ mod tests {
         assert!(!matches!(p.prove(&mut tm, &[is1], e), Verdict::Proved));
     }
 
+    /// A byte sum by exclusive or, in order on one side and over four accumulators on the
+    /// other (gcc -O3 unrolling `c ^= *p++`): equal by the term rules, whatever the solver
+    /// could do with parity.  Mutants of the regrouped side must not be taken as equal.
+    #[test]
+    fn regrouped_exclusive_or_sums() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, true);
+        let bytes: Vec<T> = (0..36).map(|i| tm.sym(&format!("b{i}"), 8)).collect();
+        let k = tm.konst(8, 0x5a);
+        let mut src = k;
+        for &b in &bytes {
+            src = tm.xor(src, b);
+        }
+        let src = tm.zext(src, 32);
+        // Four accumulators, the last byte added after the loop as a zero-extended word.
+        let regroup = |tm: &mut Terms, bytes: &[T], extra: Option<T>, last_ext: fn(&mut Terms, T) -> T| {
+            let mut acc = [tm.konst(8, 0); 4];
+            for (i, &b) in bytes[..35].iter().enumerate() {
+                acc[i % 4] = tm.xor(b, acc[i % 4]);
+            }
+            let k = tm.konst(8, 0x5a);
+            let a01 = tm.xor(acc[0], acc[1]);
+            let a23 = tm.xor(acc[2], acc[3]);
+            let mut all = tm.xor(a23, a01);
+            all = tm.xor(all, k);
+            if let Some(e) = extra {
+                all = tm.xor(all, e);
+            }
+            let wide = tm.zext(all, 32);
+            let last = last_ext(tm, bytes[35]);
+            tm.xor(last, wide)
+        };
+        let zext = |tm: &mut Terms, t: T| tm.zext(t, 32);
+        let sext = |tm: &mut Terms, t: T| tm.resize(t, 32, true);
+        let bin = regroup(&mut tm, &bytes, None, zext);
+        let g = tm.eq(src, bin);
+        assert!(tm.is_true(g), "regrouped sum not recognised");
+        assert!(valid(&mut tm, &mut p, g));
+        // A byte twice (it cancels), a byte replaced, a sign extension: not equal.
+        let twice = regroup(&mut tm, &bytes, Some(bytes[3]), zext);
+        let other = tm.sym("other", 8);
+        let replaced = regroup(&mut tm, &bytes, Some(other), zext);
+        let signed = regroup(&mut tm, &bytes, None, sext);
+        for (what, m) in [("twice", twice), ("replaced", replaced), ("signed", signed)] {
+            let g = tm.eq(src, m);
+            assert!(!tm.is_true(g), "{what}: taken as equal");
+            assert!(!valid(&mut tm, &mut p, g), "{what}: proved equal");
+        }
+    }
+
     #[test]
     fn certified_answers() {
         let mut tm = Terms::new();

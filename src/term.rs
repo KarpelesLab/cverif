@@ -9,7 +9,7 @@
 //! All rewrites performed here must be sound for every input: the normaliser is
 //! part of the trusted core.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Term id.
 pub type T = u32;
@@ -2099,6 +2099,59 @@ impl Terms {
     // ----- predicates -------------------------------------------------------
 
     #[track_caller]
+    /// Are `a` and `b` exclusive-ors of the same terms, grouped and ordered differently (a sum
+    /// of bytes that the compiler spread over several accumulators)?  Exclusive or is
+    /// associative and commutative, `x ^ x == 0`, and a zero extension of an exclusive or is
+    /// the exclusive or of the extensions (the high bits are zero on both sides), so two terms
+    /// with the same leaves an odd number of times each, extended to the same width, and the
+    /// same constant part are equal for every value of the leaves.  The SAT solver can take
+    /// exponentially long over such chains (parity), whatever it has learned before.  Only an
+    /// answer `true` is drawn from it; anything else is left to the other rules and the solver.
+    fn same_xor_sum(&mut self, a: T, b: T) -> bool {
+        let is_xor = |tm: &Terms, t: T| match *tm.node(t) {
+            Node::Xor(..) => true,
+            Node::ZExt(x) => matches!(tm.node(x), Node::Xor(..)),
+            _ => false,
+        };
+        if !is_xor(self, a) || !is_xor(self, b) {
+            return false;
+        }
+        let w = self.width(a);
+        let mut sides = [(BTreeMap::new(), 0u64), (BTreeMap::new(), 0u64)];
+        for (t, side) in [a, b].into_iter().zip(sides.iter_mut()) {
+            // (leaves visited: a shared subterm is walked again each time, so bounded)
+            let mut budget = 512usize;
+            let mut stack = vec![t];
+            while let Some(x) = stack.pop() {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match *self.node(x) {
+                    Node::Xor(p, q) => stack.extend([p, q]),
+                    Node::ZExt(y) if matches!(self.node(y), Node::Xor(..)) => {
+                        let Node::Xor(p, q) = *self.node(y) else { unreachable!() };
+                        let (p, q) = (self.zext(p, w), self.zext(q, w));
+                        stack.extend([p, q]);
+                    }
+                    Node::Const(c) => side.1 ^= c,
+                    _ => {
+                        let leaf = self.zext(x, w);
+                        // (a leaf that `zext` folded to a constant counts as one)
+                        if let Some(c) = self.as_const(leaf) {
+                            side.1 ^= c;
+                        } else {
+                            *side.0.entry(leaf).or_insert(false) ^= true;
+                        }
+                    }
+                }
+            }
+            side.0.retain(|_, odd| *odd);
+        }
+        let [(la, ka), (lb, kb)] = sides;
+        la == lb && ka & mask(w) == kb & mask(w)
+    }
+
     pub fn eq(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("eq", w, b);
@@ -2117,6 +2170,9 @@ impl Terms {
             }
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             return self.intern(Node::Eq(a, b), 1);
+        }
+        if self.same_xor_sum(a, b) {
+            return self.tru();
         }
         // Canonical form: (non-constant linear part) == constant.
         let (ta, ka) = self.linear(a);
