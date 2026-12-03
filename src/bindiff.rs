@@ -2563,29 +2563,104 @@ struct Raw {
 
 /// The functions defined differently in two sources (or in one of them only), and with them
 /// those from which one of these is reached through direct calls.  Definitions are compared
-/// as parsed, without their positions: a function that only moved in its file is unchanged,
-/// one whose text is the same and that uses a changed macro or type is changed.  (A source
-/// that gains a function or a type numbers the later ones differently, and more functions
-/// than necessary count as changed: they are compared as machine code, which is never
-/// wrong.)
+/// as parsed (after preprocessing, with the types they use), without their positions: a
+/// function that only moved in its file is unchanged, one whose text is the same and that
+/// uses a changed macro or type is changed.
 fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<String>) {
-    let shape = |f: &crate::c::ast::Func| -> String {
-        let text = format!("{:?} {:?} {:?} {:?}", f.ty, f.locals, f.body, f.unsupported);
-        // Without the positions.
-        let mut o = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(i) = rest.find("Loc {") {
-            o.push_str(&rest[..i]);
-            rest = &rest[i..];
-            rest = rest.find('}').map_or("", |j| &rest[j + 1..]);
+    fn type_shape(p: &Program, t: u32, depth: u8, memo: &mut HashMap<(u32, u8), String>) -> String {
+        use crate::c::ast::Type;
+        let key = (t, depth.min(2));
+        if let Some(s) = memo.get(&key) {
+            return s.clone();
         }
-        o.push_str(rest);
+        let s = match p.ty(t) {
+            Type::Ptr(u) => format!("*{}", type_shape(p, *u, depth + 1, memo)),
+            Type::Array(u, n) => format!("[{n:?}]{}", type_shape(p, *u, depth, memo)),
+            Type::Func(ft) => {
+                let ps: Vec<String> = ft.params.iter().map(|&x| type_shape(p, x, depth + 1, memo)).collect();
+                format!(
+                    "fn({};{}{})",
+                    type_shape(p, ft.ret, depth + 1, memo),
+                    ps.join(","),
+                    if ft.variadic { ",..." } else { "" }
+                )
+            }
+            Type::Record(r) => {
+                let rec = &p.records[*r as usize];
+                let mut o = format!("rec {:?} {} {}", rec.name, rec.size, rec.align);
+                if depth < 2 {
+                    for f in &rec.fields {
+                        let _ = write!(
+                            o,
+                            " {}@{}{:?}:{}",
+                            f.name,
+                            f.offset,
+                            f.bits,
+                            type_shape(p, f.ty, depth + 1, memo)
+                        );
+                    }
+                }
+                format!("{{{o}}}")
+            }
+            other => format!("{other:?}"),
+        };
+        memo.insert(key, s.clone());
+        s
+    }
+    // The definition as parsed, with what it refers to by number spelled out and without
+    // positions and coverage points.
+    let shape = |p: &Program, f: &crate::c::ast::Func, memo: &mut HashMap<(u32, u8), String>| -> String {
+        let text = format!("{:?} {:?} {:?}", f.locals, f.body, f.unsupported);
+        let params: Vec<String> = f.ty.params.iter().map(|&x| type_shape(p, x, 0, memo)).collect();
+        let mut o = format!(
+            "fn({};{};{}) ",
+            type_shape(p, f.ty.ret, 0, memo),
+            params.join(","),
+            f.ty.variadic
+        );
+        let b = text.as_bytes();
+        let mut i = 0;
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        'scan: while i < b.len() {
+            if text[i..].starts_with("Loc {") {
+                i += text[i..].find('}').map_or(text.len() - i, |j| j + 1);
+                continue;
+            }
+            if i == 0 || !id(b[i - 1]) {
+                for key in ["ty: ", "term_cov: ", "cov: ", "Str(", "Global(", "Func("] {
+                    if !text[i..].starts_with(key) {
+                        continue;
+                    }
+                    let from = i + key.len();
+                    let n = b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    let Ok(v) = text[from..from + n].parse::<usize>() else {
+                        continue;
+                    };
+                    o.push_str(key);
+                    match key {
+                        "ty: " => o.push_str(&type_shape(p, v as u32, 0, memo)),
+                        "Str(" => {
+                            let _ = write!(o, "{:?}", p.strings.get(v));
+                        }
+                        "Global(" => o.push_str(p.globals.get(v).map_or("?", |g| &g.name)),
+                        "Func(" => o.push_str(p.funcs.get(v).map_or("?", |g| &g.name)),
+                        _ => {}
+                    }
+                    i = from + n;
+                    continue 'scan;
+                }
+            }
+            let c = text[i..].chars().next().unwrap();
+            o.push(c);
+            i += c.len_utf8();
+        }
         o
     };
     let defs = |p: &Program| -> BTreeMap<String, Vec<String>> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut memo = HashMap::new();
         for f in p.funcs.iter().filter(|f| f.body.is_some()) {
-            m.entry(f.name.to_string()).or_default().push(shape(f));
+            m.entry(f.name.to_string()).or_default().push(shape(p, f, &mut memo));
         }
         for v in m.values_mut() {
             v.sort();

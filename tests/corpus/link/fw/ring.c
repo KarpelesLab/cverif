@@ -14,7 +14,12 @@ int ring_push(struct ring *r, uint8_t b) {
 }
 
 int ring_pop(struct ring *r) {
+#if MUTANT == 6
+    /* One changed condition, and a longer function: everything after it moves. */
+    if (r->head == r->tail || r->head == (uint8_t)(r->tail + 1))
+#else
     if (r->head == r->tail)
+#endif
         return -1;
     int b = r->buf[r->tail];
     r->tail = (r->tail + 1) & 15;
