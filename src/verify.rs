@@ -5573,9 +5573,20 @@ fn verify_attempt(
         let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
         ctx.set_budget(ctx.work() + opts.work_limit / JOIN_SHARE, saved.1, saved.2);
         ctx.prover.forget_unknown();
-        let proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+        let rt_before = (job.rt.borrow().len(), job.rt_volatile.borrow().len());
+        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
         ctx.set_budget(saved.0, saved.1, saved.2);
         ctx.prover.forget_unknown();
+        // A segment that went through a call that may return twice saw that call from a state
+        // the relation allows, not from the entry: what the checks of the second return
+        // recorded there is not about the function's paths, and no proof is claimed.
+        if (job.rt.borrow().len(), job.rt_volatile.borrow().len()) != rt_before {
+            job.rt.borrow_mut().truncate(rt_before.0);
+            job.rt_volatile.borrow_mut().truncate(rt_before.1);
+            if proof.is_ok() {
+                proof = Err(loops::Failure::returns_twice());
+            }
+        }
         match proof {
             Ok(proof) => {
                 if proof.object_size {

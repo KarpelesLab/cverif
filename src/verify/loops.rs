@@ -125,6 +125,11 @@ impl Failure {
         }
     }
 
+    /// A proof cut at joins that went through a call that may return twice (not claimed).
+    pub(super) fn returns_twice() -> Failure {
+        Failure::new("returns-twice", "a segment calls a function that may return twice", 0)
+    }
+
     /// The failure of one attempt with given cut points, in the base case or in the step.
     fn of(stop: &Stop, step: bool, cuts: &[Cut]) -> Failure {
         let at: Vec<String> = cuts.iter().map(|c| format!("{:#x}", c.m_pc)).collect();
