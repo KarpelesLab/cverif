@@ -210,6 +210,14 @@ fn fortified_call_with_too_small_a_size() {
     case("fort", &["f", "f2", "f3", "f4", "f5"], &["g3", "g4", "g5", "g6"]);
 }
 
+/// The flag of `__snprintf_chk`, `__sprintf_chk` and `__vsnprintf_chk` decides what the
+/// function checks: a binary that passes another one than the source differs.  (Found by the
+/// second mutation campaign: the flag was skipped when the arguments were matched.)
+#[test]
+fn fortified_printf_flag() {
+    case("fortflag", &["f1", "f2", "f3"], &["g1", "g2", "g3"]);
+}
+
 /// The value `snprintf` returns is not a constant the binary may invent, and `strcpy` or
 /// `puts` are not the `sprintf` and `printf` of the source.
 #[test]

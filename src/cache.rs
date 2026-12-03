@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -135,7 +135,7 @@ impl<'a> Cache<'a> {
         // The source as a whole: its types, and what is declared about functions by name.
         base.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
         // Where each coverage point is: a result carries the points it reached by number.
-        base.debug(&(prog.ncov, &prog.cov_info, &prog.files));
+        base.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
         let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();
         names.extend(prog.returns_twice.iter().map(|x| format!("returns_twice {x}")));
         names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
@@ -167,6 +167,8 @@ impl<'a> Cache<'a> {
             env.hosted,
             env.aliasing,
             &env.library,
+            &env.library_proved,
+            &env.library_differs,
             // Who calls what, and with which constants: a function fitted to its callers is
             // verified for those only (conservative: any change here discards everything).
             &env.callers,

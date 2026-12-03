@@ -664,7 +664,13 @@ impl Prover {
             } else {
                 self.blast_node(tm, t)
             };
-            debug_assert_eq!(b.len(), tm.width(t) as usize);
+            assert!(
+                b.len() == tm.width(t) as usize,
+                "ill-formed term: {} has {} bits but is encoded in {}",
+                tm.show(t),
+                tm.width(t),
+                b.len()
+            );
             self.bits.insert(t, b);
             stack.pop();
         }

@@ -131,9 +131,12 @@ pub struct Ctx {
     pub model: HashSet<T>,
     /// A proof on this function needed one of the `model` conditions.
     pub model_used: bool,
+    /// A plain store the source makes before a loop that never ends is not in the binary.
+    pub hang_dropped: bool,
     /// A call to a function the program defines was given the C library's meaning for its
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
-    pub library_used: bool,
+    /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
+    pub library_used: std::collections::BTreeSet<u32>,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -189,7 +192,8 @@ impl Ctx {
             ub: Vec::new(),
             model: HashSet::new(),
             model_used: false,
-            library_used: false,
+            library_used: Default::default(),
+            hang_dropped: false,
             model_sat: None,
             dead_garbage: false,
             dead_hit: false,

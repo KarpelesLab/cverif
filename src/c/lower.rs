@@ -40,7 +40,61 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
     l.stmt(body)?;
     let cur = l.cur;
     l.finish(cur, Term::Ret(None), body.loc, false);
-    Ok(Body { blocks: l.blocks })
+    let blocks = l.blocks;
+    // Statements no execution reaches because a condition that is an integer constant decides
+    // against them (`if (MICROPY_FEATURE) ...` with the feature configured out): a compiler
+    // emits no code for them, so there is nothing in the binary to compare them with.
+    let mut live = vec![false; blocks.len()];
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut live[b], true) {
+            continue;
+        }
+        match &blocks[b].term {
+            Term::Jump(t) => stack.push(*t),
+            Term::Br(c, t, e) => match const_truth(c) {
+                Some(true) => stack.push(*t),
+                Some(false) => stack.push(*e),
+                None => stack.extend([*t, *e]),
+            },
+            Term::Switch(_, cases, default) => {
+                stack.extend(cases.iter().map(|c| c.2));
+                stack.push(*default);
+            }
+            Term::Ret(_) | Term::Unreachable => {}
+        }
+    }
+    prog.cov_dead.resize(prog.ncov as usize, false);
+    for (b, blk) in blocks.iter().enumerate() {
+        if live[b] {
+            continue;
+        }
+        for c in blk.ops.iter().map(|o| o.cov).chain([blk.term_cov]) {
+            if c != NO_COV {
+                prog.cov_dead[c as usize] = true;
+            }
+        }
+    }
+    Ok(Body { blocks })
+}
+
+/// The truth value of a controlling expression that is an integer constant.
+fn const_truth(e: &Expr) -> Option<bool> {
+    match &e.kind {
+        EK::Const(v) => Some(*v != 0),
+        EK::LogNot(a) => const_truth(a).map(|v| !v),
+        EK::LogAnd(a, b) => match (const_truth(a), const_truth(b)) {
+            (Some(false), _) => Some(false),
+            (Some(true), v) => v,
+            _ => None,
+        },
+        EK::LogOr(a, b) => match (const_truth(a), const_truth(b)) {
+            (Some(true), _) => Some(true),
+            (Some(false), v) => v,
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl Lower<'_> {

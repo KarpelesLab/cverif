@@ -63,6 +63,11 @@ pub struct CEnv<'a> {
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
     pub replaceable: Vec<bool>,
+    /// For each function of `library`: whether the program's definition was proved to do
+    /// what the library function of that name does (filled in by the verifier), and if it
+    /// was found not to, how it differs.
+    pub library_proved: Vec<bool>,
+    pub library_differs: Vec<(u32, String)>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Which type-based aliasing rules the source is held to.
@@ -618,6 +623,8 @@ impl<'a> CEnv<'a> {
             canon: HashMap::new(),
             borrowed: Vec::new(),
             replaceable: Vec::new(),
+            library_proved: Vec::new(),
+            library_differs: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
             aliasing: Aliasing::default(),
         };
@@ -2841,7 +2848,7 @@ impl<'a> CExec<'a> {
         // the library function of that name; followed, it is what its body says.
         let library = opaque && self.env.is_library(f);
         if library {
-            ctx.library_used = true;
+            ctx.library_used.insert(fid);
         }
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
@@ -2861,7 +2868,7 @@ impl<'a> CExec<'a> {
                 && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
                 && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
             {
-                ctx.library_used = true;
+                ctx.library_used.insert(u32::MAX);
                 let (a, b) = (&a[..na], &b[..nb]);
                 if a == b {
                     return Ok(void);

@@ -151,10 +151,23 @@ pub struct Report {
     pub src: (usize, usize),
     /// Code bytes of the binary: (proved, total).
     pub bin: (usize, usize),
+    /// Of the proved bytes, those that are constants equal to the source's (initial values of
+    /// objects and string literals) rather than code or data a proved path reads.
+    pub bin_constants: usize,
+    /// Library functions the program defines itself and whose definition was found not to do
+    /// what the library's does, although its callers were compiled to rely on that.
+    pub library_differs: Vec<String>,
     /// Binary functions that no verified path reaches: (name, size).
     pub unmatched: Vec<(String, u32)>,
-    /// Source functions that have no symbol in the binary and were not reached through a caller.
+    /// Source functions with no code in the binary: no symbol, and nothing that has code calls
+    /// them.  Each definition once; their statements are outside the source total.
     pub absent: Vec<String>,
+    /// How many coverage points the `absent` functions have.
+    pub absent_points: usize,
+    /// Statements of functions that do have code which a constant condition rules out
+    /// (`if (0)`, a feature configured out): no code exists for them, so they are outside the
+    /// source total.  (file, line, function).
+    pub src_no_code: Vec<(String, u32, String)>,
     /// Initialised data that differs between source and binary.
     pub data_issues: Vec<String>,
     /// Number of source-defined objects whose initial contents were compared.
@@ -320,6 +333,8 @@ struct CallMap {
     pos: Vec<usize>,
     /// The entry point returns nothing: the binary cannot use the function's result.
     void: bool,
+    /// A fortified `printf` function: the register that holds its flag.
+    flag: Option<usize>,
 }
 
 /// See `CallMap::pos`.
@@ -332,6 +347,7 @@ impl CallMap {
             name.strip_prefix(stem)
                 .is_some_and(|rest| matches!(rest, "" | "4" | "8"))
         };
+        let mut flag = None;
         let (pos, void): (Vec<usize>, bool) = match plain {
             "memcpy" if n == 3 && aeabi("__aeabi_memcpy") => (vec![0, 1, 2], true),
             "memmove" if n == 3 && aeabi("__aeabi_memmove") => (vec![0, 1, 2], true),
@@ -345,10 +361,11 @@ impl CallMap {
                 let &(_, at) = FORTIFIED_PRINTF
                     .iter()
                     .find(|f| f.0 == plain && fortified == Some(plain))?;
+                flag = Some(at);
                 ((0..n).map(|i| if i < at { i } else { i + 2 }).collect(), false)
             }
         };
-        Some(CallMap { pos, void })
+        Some(CallMap { pos, void, flag })
     }
 }
 
@@ -813,6 +830,55 @@ fn compare_world(
             ctx.pc.pop();
             r?;
         }
+    }
+    Ok(())
+}
+
+/// World memory where both sides enter a loop that never ends and does nothing.
+///
+/// No part of the C program reads memory again, so a compiler may drop the plain stores made
+/// on the way in, and GCC does.  An interrupt handler or a debugger still sees that memory:
+/// what the binary does store there must be what the source stores, and where it stores
+/// nothing the result says that it relies on nobody looking (`Ctx::hang_dropped`).  Objects
+/// local to the function are not compared, whether or not their address was given away.
+fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
+    let mut seen: HashSet<(T, u8)> = HashSet::new();
+    let entries: Vec<(T, u8, bool)> = (ev.writes.iter().map(|w| (w.addr, w.size, true)))
+        .chain(m.mem.world.iter().map(|w| (w.addr, w.size, false)))
+        .collect();
+    for (addr, size, source) in entries {
+        if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
+            continue;
+        }
+        let (env, epoch) = (job.env, ev.epoch);
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let cv = ctx.read_world(&ev.writes, addr, size, &mut c_init);
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
+        if cv == bv || (size == 4 && same_literal(ctx, job, cv, bv)) {
+            continue;
+        }
+        if ev.exposed.iter().any(|e| ctx.may_point_into(addr, e)) {
+            continue; // possibly a local object
+        }
+        // The binary stores nothing here: the source's store was dropped.
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let before = ctx.read_world(&[], addr, size, &mut b_init);
+        if source && before == bv {
+            let same = ctx.tm.eq(cv, bv);
+            if !ctx.implied(same) {
+                ctx.hang_dropped = true;
+            }
+            continue;
+        }
+        crate::explain::report::note_addr(addr);
+        let at = ctx.tm.show(addr);
+        prove_eq(
+            ctx,
+            cv,
+            bv,
+            &format!("memory where the function loops for ever: {size}-byte value stored at {at}"),
+        )?;
     }
     Ok(())
 }
@@ -2012,6 +2078,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     Some(plain) if name == plain => fortified_size(ctx, job, &m, plain)?,
                     _ => None,
                 };
+                if let Some(at) = map.as_ref().and_then(|m| m.flag) {
+                    fortified_flag(ctx, job, &m, &name, at)?;
+                }
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
@@ -2192,10 +2261,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     ));
                 }
                 check_volatile(ctx, &cx, &m, k)?;
-                // In a loop that never ends and does nothing, no part of the C program reads
-                // memory again: stores made on the way in (other than volatile ones, compared
-                // above) cannot be observed, and compilers drop them.
-                if matches!(e, Exit::Trap) {
+                if matches!(e, Exit::Hang) {
+                    hang_world(ctx, job, ev, &m)?;
+                } else {
                     compare_world(
                         ctx,
                         job,
@@ -2566,6 +2634,41 @@ fn fortified_size(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str) -> R<Optio
         };
     }
     Ok(Some((dest, os)))
+}
+
+/// The flag of a fortified `printf` function (`__snprintf_chk(s, n, flag, size, format, ...)`)
+/// in the binary where the source makes the plain call: above zero, the function refuses
+/// `%n` in a format held in writable memory, so the flag is part of what is called.  It must
+/// be one the source passes to the fortified form of that function; a source that only
+/// makes plain calls was not read the way it was compiled.
+fn fortified_flag(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str, at: usize) -> R<()> {
+    let wanted: Vec<Option<u32>> = (job.prog.fortify_flags.iter())
+        .filter(|f| &*f.0 == plain)
+        .map(|f| f.1)
+        .collect();
+    if wanted.is_empty() {
+        return Err(Stop::Unsupported(format!(
+            "fortified library call __{plain}_chk where the source calls {plain}: it was compiled with a _FORTIFY_SOURCE the source was not read with (pass the same -D)"
+        )));
+    }
+    if wanted.contains(&None) {
+        return Err(Stop::Unsupported(format!(
+            "fortified library call __{plain}_chk: the flag the source passes is not a constant"
+        )));
+    }
+    let got = ctx.tm.as_const(m.regs[at]);
+    if got.is_some_and(|g| wanted.contains(&Some(g as u32))) {
+        return Ok(());
+    }
+    let wanted: Vec<String> = wanted.iter().flatten().map(|w| w.to_string()).collect();
+    let got = got.map_or("a value that is not a constant".to_string(), |g| g.to_string());
+    Err(Stop::Mismatch(
+        format!(
+            "binary passes the flag {got} to __{plain}_chk where the source passes {}",
+            wanted.join(" or ")
+        ),
+        None,
+    ))
 }
 
 /// The rest of `fortified_size`, for a destination in the function's frame: once the
@@ -3149,11 +3252,22 @@ fn verify_attempt(
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());
     }
-    if ctx.library_used {
-        // The program defines the function itself: its calls were compared as the library's.
+    // The program defines the function itself and its calls were compared as the library's:
+    // an assumption unless the definition was proved to be the library function.
+    let proved = |f: &u32| env.library_proved.get(*f as usize).copied().unwrap_or(false);
+    if let Some((_, how)) = (env.library_differs.iter()).find(|d| ctx.library_used.contains(&d.0)) {
+        out.report.assumes.push(format!(
+            "the library's meaning for a function the program defines, though {how}"
+        ));
+    } else if ctx.library_used.iter().any(|f| !proved(f)) {
         out.report
             .assumes
             .push("the library's meaning for a function the program defines".into());
+    }
+    if ctx.hang_dropped {
+        out.report
+            .assumes
+            .push("nothing reads what the source stores before a loop that never ends".into());
     }
     out.report.hazards = ctx.hazards.iter().copied().collect();
     if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -3205,6 +3319,100 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
                 "{}: initial value differs at offset {off}: source has {:#04x}, binary has {:#04x}",
                 g.name, expect[off], got[off]
             ));
+        }
+    }
+}
+
+/// Plain implementations of the library functions a program may define itself, as Thumb code
+/// for any core: what the C library promises of `memset` and `memmove` for every argument,
+/// and of `memcpy` for blocks that do not overlap (copying forwards, or as `memmove` does).
+const LIBRARY_REFERENCE: [(&str, &[u16]); 4] = [
+    // r3 = 0; while (r3 != n) { d[r3] = c; r3++; } return d;
+    ("memset", &[0x2300, 0x4293, 0xd100, 0x4770, 0x54c1, 0x3301, 0xe7f9]),
+    // r3 = 0; while (r3 != n) { d[r3] = s[r3]; r3++; } return d;
+    (
+        "memcpy",
+        &[0xb510, 0x2300, 0x4293, 0xd100, 0xbd10, 0x5ccc, 0x54c4, 0x3301, 0xe7f8],
+    ),
+    // if (d - s >= n) forwards as above; else while (n) { n--; d[n] = s[n]; } return d;
+    (
+        "memmove",
+        &[
+            0xb510, 0x1a43, 0x4293, 0xd206, 0x2a00, 0xd100, 0xbd10, 0x3a01, 0x5c8c, 0x5484, 0xe7f8, 0x2300, 0x4293,
+            0xd100, 0xbd10, 0x5ccc, 0x54c4, 0x3301, 0xe7f8,
+        ],
+    ),
+    // (`memcpy` may also be a `memmove`.)
+    ("memcpy", &[]),
+];
+
+/// Does the program's own `memcpy`, `memmove` or `memset` do what the C library's does?
+///
+/// Callers of these names were compiled for the library's meaning (see `CEnv::is_library`),
+/// and their calls are compared as the library's.  That is an assumption about the program's
+/// definition, which this settles where it can: the definition is verified, like any function
+/// against its code, against a plain implementation of the library function.  Proved, the
+/// assumption is a fact; a difference found is reported with every result that relied on the
+/// function; anything else leaves the assumption standing.  (No difference is claimed for
+/// `memcpy`, which may do as it likes with overlapping blocks.)
+fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
+    env.library_proved = vec![false; prog.funcs.len()];
+    let fids: Vec<u32> = (0..prog.funcs.len() as u32)
+        .filter(|&f| env.library.get(f as usize).copied().unwrap_or(false))
+        .collect();
+    for fid in fids {
+        let name = &*prog.funcs[fid as usize].name;
+        for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
+            if *which != name {
+                continue;
+            }
+            let code = if code.is_empty() { LIBRARY_REFERENCE[2].1 } else { code };
+            const AT: u32 = 0x0800_0000;
+            let reference = Image {
+                segments: vec![crate::image::Segment {
+                    name: ".text".into(),
+                    addr: AT,
+                    data: code.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                    writable: false,
+                    exec: true,
+                    load_addr: None,
+                }],
+                symbols: vec![crate::image::Symbol {
+                    name: name.to_string(),
+                    addr: AT,
+                    size: 2 * code.len() as u32,
+                    kind: SymKind::Func,
+                    global: true,
+                    file: None,
+                }],
+                ..Default::default()
+            };
+            let mut renv = CEnv::new(prog, &reference);
+            renv.aliasing = env.aliasing;
+            if renv.func_addr[fid as usize] != Some(AT) {
+                continue;
+            }
+            let o = Options {
+                only: Vec::new(),
+                cache: None,
+                jobs: 1,
+                dump: 0,
+                time_limit: opts.time_limit.min(Duration::from_secs(10)),
+                ..opts.clone()
+            };
+            let r = verify_function(prog, &reference, &renv, fid, &o).report;
+            match r.status {
+                Status::Proved if r.assumes.is_empty() => {
+                    env.library_proved[fid as usize] = true;
+                    env.library_differs.retain(|d| d.0 != fid);
+                    break;
+                }
+                Status::Mismatch(why) if name != "memcpy" && i < 3 => {
+                    env.library_differs
+                        .push((fid, format!("the program's {name} differs from the library's ({why})")));
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -3442,6 +3650,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     env.library = (events.iter().enumerate())
         .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
         .collect();
+    library_contracts(prog, &mut env, opts);
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
             .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
@@ -3492,6 +3701,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             crate::c::exec::Aliasing::Standard => "standard",
             crate::c::exec::Aliasing::Off => "off",
         },
+        library_differs: env.library_differs.iter().map(|d| d.1.clone()).collect(),
         ..Default::default()
     };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
@@ -3622,34 +3832,108 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     crate::timing::mark("check data");
 
     // Source coverage.
-    report.src = (cov.len(), prog.ncov as usize);
+    //
+    // What is counted is each *definition* once.  A function defined in a header is one
+    // function however many translation units include it, so its copies are one set of
+    // points, proved where any copy is.  A definition that has no code in the image (no
+    // symbol, and no function that has code calls it, directly or through others without
+    // code) is outside the total and listed: the linker dropped it or nothing uses it.  One
+    // without a symbol that something with code calls was inlined: its points count, and are
+    // proved through its callers.  Statements under a condition that is a constant zero have
+    // no code either and are counted apart.
+    let nf = prog.funcs.len();
+    let mut first: Vec<u32> = vec![u32::MAX; nf];
+    let mut npoints: Vec<u32> = vec![0; nf];
+    for (c, (fid, _)) in prog.cov_info.iter().enumerate() {
+        first[*fid as usize] = first[*fid as usize].min(c as u32);
+        npoints[*fid as usize] += 1;
+    }
+    let mut rep_of: HashMap<(&str, u16, u32, u32), u32> = HashMap::new();
+    let rep: Vec<u32> = (0..nf)
+        .map(|f| {
+            let func = &prog.funcs[f];
+            *rep_of
+                .entry((&*func.name, func.loc.file, func.loc.line, npoints[f]))
+                .or_insert(f as u32)
+        })
+        .collect();
+    let point_rep = |c: u32| {
+        let f = prog.cov_info[c as usize].0 as usize;
+        first[rep[f] as usize] + (c - first[f])
+    };
+    let proved_points: HashSet<u32> = cov.iter().map(|&c| point_rep(c)).collect();
+    // Which functions have code: their own, or (found to a fixed point) inside a caller that has.
+    let mut has_code: Vec<bool> = (0..nf).map(|f| env.func_addr[f].is_some()).collect();
+    for &c in &cov {
+        has_code[prog.cov_info[c as usize].0 as usize] = true;
+    }
+    // (A function the image calls as an external one is not inlined: its code is elsewhere.)
+    let external: HashSet<&str> = image.externals.values().map(|n| n.as_str()).collect();
+    loop {
+        let mut changed = false;
+        for f in 0..nf {
+            if !has_code[f]
+                && (prog.funcs[f].is_static || !external.contains(&*prog.funcs[f].name))
+                && env
+                    .callers
+                    .callers
+                    .get(f)
+                    .is_some_and(|cs| cs.iter().any(|&c| has_code[c as usize]))
+            {
+                has_code[f] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut def_has_code = vec![false; nf];
+    for f in 0..nf {
+        def_has_code[rep[f] as usize] |= has_code[f];
+    }
     let mut lines: BTreeSet<(String, u32)> = BTreeSet::new();
     let mut hit: HashSet<(u16, u32)> = HashSet::new();
-    for &c in &cov {
+    for &c in &proved_points {
         let loc = prog.cov_info[c as usize].1;
         hit.insert((loc.file, loc.line));
     }
-    for (c, (_, loc)) in prog.cov_info.iter().enumerate() {
-        if !cov.contains(&(c as u32)) && !hit.contains(&(loc.file, loc.line)) {
-            lines.insert((prog.files.get(loc.file as usize).cloned().unwrap_or_default(), loc.line));
+    let file_of = |loc: &crate::c::lex::Loc| prog.files.get(loc.file as usize).cloned().unwrap_or_default();
+    let mut absent: Vec<(String, String, u32)> = Vec::new();
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() && rep[fid] == fid as u32 && !def_has_code[fid] {
+            absent.push((f.name.to_string(), file_of(&f.loc), npoints[fid]));
         }
     }
-    report.uncovered_lines = lines.into_iter().collect();
+    report.absent_points = absent.iter().map(|a| a.2 as usize).sum();
+    report.absent = absent.into_iter().map(|a| a.0).collect();
     for (c, (fid, loc)) in prog.cov_info.iter().enumerate() {
-        // Only functions that were candidates for verification have meaningful points.
+        let fid = *fid as usize;
+        if rep[fid] != fid as u32 || !def_has_code[fid] {
+            continue;
+        }
+        let proved = proved_points.contains(&(c as u32));
+        if !proved && prog.cov_dead.get(c).copied().unwrap_or(false) {
+            report
+                .src_no_code
+                .push((file_of(loc), loc.line, prog.funcs[fid].name.to_string()));
+            continue;
+        }
+        if !proved && !hit.contains(&(loc.file, loc.line)) {
+            lines.insert((file_of(loc), loc.line));
+        }
         report.src_points.push(SrcPoint {
-            file: prog.files.get(loc.file as usize).cloned().unwrap_or_default(),
+            file: file_of(loc),
             line: loc.line,
-            func: prog.funcs[*fid as usize].name.to_string(),
-            proved: cov.contains(&(c as u32)),
+            func: prog.funcs[fid].name.to_string(),
+            proved,
         });
     }
-    let reached_funcs: HashSet<u32> = cov.iter().map(|&c| prog.cov_info[c as usize].0).collect();
-    for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_some() && env.func_addr[fid].is_none() && !reached_funcs.contains(&(fid as u32)) {
-            report.absent.push(f.name.to_string());
-        }
-    }
+    report.uncovered_lines = lines.into_iter().collect();
+    report.src = (
+        report.src_points.iter().filter(|p| p.proved).count(),
+        report.src_points.len(),
+    );
 
     // Binary coverage: code bytes are everything in executable segments except alignment padding.
     // Where the boundaries between code and data are not authoritative, the other loaded bytes
@@ -3657,21 +3941,38 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     // the source's initial value of an object or a string literal, or they were set aside.
     let mut total = 0usize;
     let mut proved = 0usize;
-    if image.soft_bounds {
-        for (i, g) in prog.globals.iter().enumerate() {
-            if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
-                && image.read(addr, expect.len() as u32) == Some(&expect[..])
-            {
-                bytes.extend(addr..addr + expect.len() as u32);
-            }
-        }
-        for (addr, expect) in &env.rom {
-            if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
-                bytes.extend(*addr..*addr + expect.len() as u32);
-            }
+    // Constants live among the code wherever the linker script puts read-only data in the
+    // text section: a byte that equals the source's initial value of the object or string
+    // literal placed there is accounted for, as data.
+    let mut constants: HashSet<u32> = HashSet::new();
+    for (i, g) in prog.globals.iter().enumerate() {
+        if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
+            && image.read(addr, expect.len() as u32) == Some(&expect[..])
+        {
+            constants.extend(addr..addr + expect.len() as u32);
         }
     }
+    for (addr, expect) in &env.rom {
+        if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
+            constants.extend(*addr..*addr + expect.len() as u32);
+        }
+    }
+    constants.retain(|a| !bytes.contains(a));
+    report.bin_constants = (image.segments.iter())
+        .filter(|s| s.exec || image.soft_bounds)
+        .map(|s| {
+            constants
+                .iter()
+                .filter(|&&a| a >= s.addr && ((a - s.addr) as usize) < s.data.len())
+                .count()
+        })
+        .sum();
+    bytes.extend(constants);
     let aside = |a: u32| image.set_aside.iter().find(|r| a >= r.0 && a < r.1);
+    let proved_funcs: Vec<(u32, u32)> = (report.funcs.iter())
+        .filter(|f| f.status == Status::Proved)
+        .map(|f| (f.addr & !1, (f.addr & !1) + f.size))
+        .collect();
     for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
         if !seg.exec && seg.writable && seg.load_addr.is_none() {
             continue; // zero-initialised memory: not in the files
@@ -3697,17 +3998,21 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             } else {
                 matches!(hw, 0 | 0xffff) || (n == 1 && matches!(hw, 0 | 0xff))
             };
-            let padding = covered == 0 && !in_func(a) && fill;
+            // Fill between functions is padding.  Inside a function it is code like any
+            // other, with one exception: the halfword that aligns a literal pool (the image
+            // marks the pool as data right after it) in a function every path of which was
+            // explored without reaching it.
+            let dead_fill = |a: u32| {
+                a % 4 == 2
+                    && image.data_ranges.iter().any(|d| d.0 == a + 2)
+                    && proved_funcs.iter().any(|&(lo, hi)| a >= lo && a < hi)
+            };
+            let padding = covered == 0 && fill && (!in_func(a) || dead_fill(a));
             let set_aside = !padding && (0..n as u32).all(|i| !bytes.contains(&(a + i)) && aside(a + i).is_some());
-            if !padding && !set_aside {
-                total += n;
-                proved += covered;
-                if !seg.exec {
-                    report.unexplained += n - covered;
-                }
-            }
             for i in 0..n as u32 {
-                let state = if padding {
+                // A lone zero byte next to a constant aligns what follows.
+                let lone = covered == 1 && n == 2 && !in_func(a) && seg.data[o + i as usize] == 0;
+                let state = if padding || (lone && !bytes.contains(&(a + i))) {
                     ByteState::Padding
                 } else if set_aside {
                     ByteState::SetAside
@@ -3716,6 +4021,19 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
                 } else {
                     ByteState::Unproved
                 };
+                match state {
+                    ByteState::Proved => {
+                        total += 1;
+                        proved += 1;
+                    }
+                    ByteState::Unproved => {
+                        total += 1;
+                        if !seg.exec {
+                            report.unexplained += 1;
+                        }
+                    }
+                    _ => {}
+                }
                 match report.bin_ranges.last_mut() {
                     Some(r) if r.end == a + i && r.state == state => r.end += 1,
                     _ => report.bin_ranges.push(BinRange {

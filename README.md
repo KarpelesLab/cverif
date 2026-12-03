@@ -121,6 +121,41 @@ For a relocatable object, addresses are positions in cverif's own layout of the
 sections; use the section and symbol offsets in the JSON instead. For a linked
 ELF or a raw binary they are the real addresses.
 
+#### What the two coverage figures count
+
+*Source coverage* is the share of statements and branch conditions that lie on
+a proved path, with each **definition counted once**: a `static inline`
+function in a header is one function, however many translation units include
+it, and is proved where any copy of it is. A definition is in the total when
+it has code in the image: under its own symbol, or inlined into a function
+that has (found through the calls in the source, also across several inlined
+levels; its statements are then proved through its callers). Left out, and
+listed instead:
+
+- functions with **no code in the image** (no symbol, nothing with code calls
+  them: unused header helpers, functions the linker discarded). The summary
+  gives their number and their statements (`not in binary:`), `-v` and the
+  JSON (`"source_functions_not_in_binary"`, `"source_points_not_in_binary"`)
+  the names;
+- statements that **a constant condition rules out** inside functions that do
+  have code (`if (FEATURE) ...` with the feature configured to 0, the other
+  arm of `if (1)`): no code exists for them. The summary counts them, `-v`
+  and `"source_no_code"` list them. A statement that is unreachable for any
+  other reason stays in the total as unproved.
+
+*Binary coverage* is the share of the bytes of the executable sections that
+are accounted for: instructions on a proved path, literal pools and tables a
+proved path reads, and **constants among the code** that equal what the source
+says (the initial value of a `const` object or a string literal, where the
+linker script puts read-only data in the text section; the summary says how
+many, `"constants"` in the JSON). Not counted at all: fill between functions,
+the halfword of fill that aligns a literal pool inside a proved function (any
+other fill inside a function is code, proved or not), a lone zero byte that aligns a constant, and
+ranges set aside as data on somebody's word. Everything else is unproved and
+appears in the JSON with its section, function and offset. 100% on both sides
+therefore means: every statement that has code is on a proved path, and every
+byte of the code sections is proved code, a proved constant, or padding.
+
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
 
@@ -613,7 +648,7 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
 |---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 62.6% | 55 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 79.7% (62.6% before constants among the code were counted) | 55 s at 4 jobs |
 | GCC `-O2` | 598 | 448 | 143 | 7 | 0 | 61.9% | 90 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
 | clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 573 | 136 | 12 | 0 | 72.5% | 77 s at 4 jobs |
@@ -672,9 +707,22 @@ read:
 A program that defines `memcpy`, `memmove` or `memset` itself and is not built
 `-ffreestanding` still has its calls to them compiled as C library calls
 (`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
-are compared as library calls first and as calls to the program's code second. A result
-that took the library's meaning says `(assuming the library's meaning for a function the
-program defines)`: the program's own definition may do something else.
+are compared as library calls first and as calls to the program's code second.
+Whether the program's definition is the library function is settled once per
+program: each of the three is verified, like any function against its code,
+against a plain implementation of the library function that cverif carries
+(a byte loop; for `memcpy` a forward copy or a `memmove`).
+
+- Proved: the calls rest on nothing more.
+- Neither proved nor refuted (a word-at-a-time implementation whose loops do
+  not pair with the byte loop): a result that took the library's meaning
+  says `(assuming the library's meaning for a function the program
+  defines)`.
+- Refuted (`memset` or `memmove` return or store something else for some
+  arguments): the summary says `library: the program's memset differs from
+  the library's (...)`, and every result that relied on it carries the same
+  sentence. No difference is ever claimed for `memcpy`, which may do what it
+  likes with overlapping blocks.
 
 What the numbers say:
 
@@ -711,7 +759,13 @@ What the numbers say:
   with their plain counterparts when the size the binary passes cannot stop
   a call the source defines: it is "unknown", provably at least the length,
   or at least what is left of the static or local object the destination
-  points into.  Any other size makes the function `UNSUPPORTED`.  The report
+  points into.  Any other size makes the function `UNSUPPORTED`.  The flag of
+  the fortified `printf` functions (`__snprintf_chk(s, n, flag, size, ...)`,
+  `__sprintf_chk`, `__vsnprintf_chk`, `__vsprintf_chk`) is part of the call:
+  it must be a constant the source passes to the fortified form of that
+  function, any other value is a `MISMATCH`, and a binary with fortified
+  `printf` calls whose source was read without them is `UNSUPPORTED` (pass
+  the same `-D_FORTIFY_SOURCE`).  The report
   says what the source was read as (`source read as:`): these records of the
   binary are not authenticated, and a binary that lies about its compiler
   selects other `#ifdef` branches of the source.
@@ -888,10 +942,16 @@ passes to a callee must lie above it.
 A loop that never ends and does nothing (`for (;;) {}`, the usual body of a
 default interrupt handler or a fatal-error routine) ends the path on both
 sides: the binary must reach a branch to itself having made the same calls and
-the same accesses to volatile objects. Plain stores on the way in can no
-longer be observed by the program and are not compared (GCC removes them):
-an interrupt handler or a debugger that reads such a variable after the hang
-sees whatever the binary left there. A
+the same accesses to volatile objects. Plain stores made on the way in to
+memory other code can see (globals, statics, anything reached through a
+pointer the function was given) are compared as well: what the binary stores
+there must be what the source stores. The program itself never reads that
+memory again, so a compiler may drop such a store, and GCC does: a binary
+that stores *nothing* where the source stores is accepted, and the result
+says `(assuming nothing reads what the source stores before a loop that never
+ends)`, since an interrupt handler or a debugger would see the old value.
+Stores to the function's own local objects are not compared, even when their
+address was given away earlier. A
 call to a function declared `noreturn` ends the path in the same way.
 
 ### Inline assembly
@@ -974,6 +1034,15 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 - Results marked `(assuming strict-aliasing)` hold for the semantics GCC and
   clang implement, which is stricter on the program than ISO C for allocated
   storage; `--standard-aliasing` shows what remains without it.
+- Decided, and kept as they are:
+  - the aliasing rules a source is held to by default are the compilers'
+    (both tiers above), not ISO C's alone;
+  - a `static` function the linker folded with an identical one is verified
+    for every argument, not for what the callers of either name pass;
+  - comparing the addresses of two functions (`f1 == f2`) is taken to give
+    "different", as C says: a binary linked with `--icf=all`, where both
+    names are one address, is a `MISMATCH` for the function that compares
+    them.
 - Variadic function definitions and volatile bit-fields.
 - Inline assembly other than the system instructions listed above; functions
   written in assembly are not verified, only called.

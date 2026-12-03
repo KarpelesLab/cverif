@@ -8,3 +8,5 @@ void h4(void) { G = 1; for (;;) {} }
 int h5(int x) { return x + 1; }
 int h6(int x) { if (x) for (;;) {} return 1; }
 void h7(void) { ext(1); for (;;) {} }
+void h8(void) { G = 1; for (;;) {} }
+void h9(void) { G = 1; for (;;) {} }

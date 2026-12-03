@@ -417,8 +417,8 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     // Binary side.
     let _ = write!(
         o,
-        "  \"binary_coverage\": {{\n    \"proved\": {},\n    \"total\": {},\n    \"ranges\": [",
-        r.bin.0, r.bin.1
+        "  \"binary_coverage\": {{\n    \"proved\": {},\n    \"total\": {},\n    \"constants\": {},\n    \"ranges\": [",
+        r.bin.0, r.bin.1, r.bin_constants
     );
     for (i, b) in r.bin_ranges.iter().enumerate() {
         let _ = write!(o, "{}\n      {}", if i > 0 { "," } else { "" }, range_json(image, b));
@@ -467,6 +467,20 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     o.push_str("],\n  \"source_functions_not_in_binary\": [");
     for (i, name) in r.absent.iter().enumerate() {
         let _ = write!(o, "{}{}", if i > 0 { "," } else { "" }, json_str(name));
+    }
+    let _ = write!(
+        o,
+        "],\n  \"source_points_not_in_binary\": {},\n  \"source_no_code\": [",
+        r.absent_points
+    );
+    for (i, (f, l, func)) in r.src_no_code.iter().enumerate() {
+        let _ = write!(
+            o,
+            "{}{{\"file\":{},\"line\":{l},\"function\":{}}}",
+            if i > 0 { "," } else { "" },
+            json_str(f),
+            json_str(func)
+        );
     }
     o.push_str("]\n}\n");
     o

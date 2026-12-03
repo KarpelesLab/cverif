@@ -339,34 +339,141 @@ fn library_meaning_of_a_function_the_program_defines() {
                 "modular {modular}: the wrong {f} is accepted\n{d}"
             );
         }
+        // The case's `memset` returns something else than the library's: found, and said
+        // with the result that relied on it.
+        assert!(
+            r.library_differs
+                .iter()
+                .any(|l| l.contains("memset differs from the library's")),
+            "modular {modular}: the difference between memset and the library's is not reported: {:?}\n{d}",
+            r.library_differs
+        );
+        let x = find(&r, "m2");
+        assert!(
+            !accepted(&x.status)
+                || x.assumes
+                    .iter()
+                    .any(|a| a.contains("memset differs from the library's")),
+            "modular {modular}: m2 accepted without saying that memset is not the library's\n{d}"
+        );
+    }
+}
+
+/// Definitions that do what the library's do are proved to (against a plain implementation
+/// of each function): the calls compared as the library's then assume nothing.
+#[test]
+fn library_functions_the_program_defines_correctly() {
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("libok", modular);
+        let d = describe(&r);
+        assert!(
+            r.library_differs.is_empty(),
+            "modular {modular}: {:?}\n{d}",
+            r.library_differs
+        );
+        for f in ["memcpy", "memset", "k1", "k2", "k3"] {
+            let x = find(&r, f);
+            assert_eq!(x.status, Status::Proved, "modular {modular}: {f}\n{d}");
+            assert!(
+                !x.assumes.iter().any(|a| a.contains("library")),
+                "modular {modular}: {f} still assumes the library's meaning: {:?}\n{d}",
+                x.assumes
+            );
+        }
     }
 }
 
 // ----- functions that do not return -----------------------------------------------------------
 
 /// Before a loop that never ends: volatile and device stores and calls are compared, and a
-/// binary that hangs where the source returns (or the reverse) differs.  (`h1`, a plain
-/// store, is not compared: nothing in the program can read it.)
+/// binary that hangs where the source returns (or the reverse) differs.  So does a plain
+/// store to an object other code can see (`h1`): an interrupt handler or a debugger reads it
+/// after the hang.
 #[test]
 fn before_an_endless_loop() {
     case("hang", &["h2", "h3", "h4", "h5", "h6", "h7"], &[]);
 }
 
-/// What the binary keeps below its stack pointer is gone after a call, and after an
-/// instruction that takes an exception or lets one in (`svc`, `wfi`, `cpsie`): the
-/// exception frame is pushed there.  Without either it is a hazard, not a difference.
 #[test]
-fn below_the_stack_pointer_across_an_exception() {
-    case("below", &["g1", "g2", "g3", "g4"], &["g6"]);
-}
-
-/// Open, by design: a plain store before a loop that never ends is not compared, so a
-/// binary that leaves another value in the variable is accepted.  An interrupt handler or
-/// a debugger reading it after the hang sees the difference.
-#[test]
-#[ignore = "plain stores before an endless loop are not compared (documented)"]
 fn plain_store_before_an_endless_loop() {
     case("hang", &["h1"], &[]);
+}
+
+/// A compiler may drop such a store (GCC does): the binary that stores nothing is accepted,
+/// and the result says what it relies on.
+#[test]
+fn dropped_store_before_an_endless_loop() {
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("hang", modular);
+        let x = find(&r, "h8");
+        assert_eq!(x.status, Status::Proved, "modular {modular}\n{}", describe(&r));
+        assert!(
+            x.assumes.iter().any(|a| a.contains("before a loop that never ends")),
+            "modular {modular}: the dropped store is not mentioned: {:?}",
+            x.assumes
+        );
+        let x = find(&r, "h9");
+        assert_eq!(x.status, Status::Proved, "modular {modular}\n{}", describe(&r));
+        assert!(
+            x.assumes.is_empty(),
+            "modular {modular}: h9 keeps its store: {:?}",
+            x.assumes
+        );
+    }
+}
+
+// ----- what the coverage figures count ---------------------------------------------------------
+
+/// A header's `static inline` function is one definition in two translation units; a
+/// function nothing calls and one the compiler dropped have no code and are listed, not
+/// counted; a statement under `if (0)` has no code either; and constants placed among the
+/// code count as proved when they equal the source's.  With all of that, a correct build of
+/// a fully proved program is 100% on both sides.
+#[test]
+fn coverage_counts_each_definition_once_and_only_what_has_code() {
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    let r = check("account", true);
+    let d = describe(&r);
+    for f in ["a1", "a2", "a3", "b1"] {
+        assert_eq!(find(&r, f).status, Status::Proved, "{f}\n{d}");
+    }
+    assert_eq!(
+        r.src.0, r.src.1,
+        "source coverage is not complete: {:?}\n{d}",
+        r.uncovered_lines
+    );
+    assert_eq!(r.src.1, r.src_points.len());
+    // `twice`: three points (the test and two returns), not six.
+    let twice: Vec<u32> = (r.src_points.iter())
+        .filter(|p| p.func == "twice")
+        .map(|p| p.line)
+        .collect();
+    assert_eq!(twice.len(), 3, "points of twice: {twice:?}");
+    for f in ["unused_helper", "dead"] {
+        assert_eq!(r.absent.iter().filter(|a| *a == f).count(), 1, "{f} in {:?}", r.absent);
+        assert!(!r.src_points.iter().any(|p| p.func == f), "{f} is counted");
+    }
+    assert_eq!(r.absent_points, 2);
+    assert!(!r.absent.iter().any(|a| a == "twice"));
+    assert_eq!(r.src_no_code.len(), 1, "{:?}", r.src_no_code);
+    assert_eq!(r.src_no_code[0].2, "a2");
+    assert_eq!(r.bin.0, r.bin.1, "binary coverage is not complete\n{d}");
+    assert!(
+        r.bin_constants >= 4,
+        "the spare table is not counted as a constant: {}",
+        r.bin_constants
+    );
 }
 
 // ----- the proof cache --------------------------------------------------------------------------

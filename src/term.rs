@@ -119,8 +119,18 @@ impl Terms {
         self.syms.len() as u32
     }
 
+    /// Both operands of `op` have `w` bits.  Checked in every build: the bit-level encoding
+    /// of a term whose operands disagree is shorter than its width says, which shows up far
+    /// from its cause (and a failure here is reported for the one function, see
+    /// `verify::guarded`).
+    #[inline]
+    fn same_width(&self, op: &str, w: u8, b: T) {
+        let wb = self.width(b);
+        assert!(w == wb, "ill-formed term: {op} of a {w}-bit and a {wb}-bit value");
+    }
+
     fn intern(&mut self, n: Node, w: u8) -> T {
-        debug_assert!((1..=64).contains(&w));
+        assert!((1..=64).contains(&w), "ill-formed term: a value of {w} bits");
         if let Some(&t) = self.map.get(&(n.clone(), w)) {
             return t;
         }
@@ -183,6 +193,9 @@ impl Terms {
 
     pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
+        for &(t, _) in &terms {
+            self.same_width("sum", w, t);
+        }
         // Flatten operands that are themselves sums or constants.
         if terms
             .iter()
@@ -433,7 +446,7 @@ impl Terms {
 
     pub fn add(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("add", w, b);
         let (mut ta, ka) = self.linear(a);
         let (tb, kb) = self.linear(b);
         ta.extend(tb);
@@ -473,7 +486,7 @@ impl Terms {
 
     pub fn mul(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("mul", w, b);
         if let Some(c) = self.as_const(a) {
             return self.scale(b, c);
         }
@@ -564,6 +577,7 @@ impl Terms {
 
     pub fn udiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
+        self.same_width("udiv", w, b);
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.konst(w, x.checked_div(y).unwrap_or(0));
         }
@@ -757,6 +771,7 @@ impl Terms {
 
     pub fn sdiv(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
+        self.same_width("sdiv", w, b);
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             let (x, y) = (sext64(x, w), sext64(y, w));
             let r = if y == 0 { 0 } else { x.wrapping_div(y) };
@@ -1083,7 +1098,7 @@ impl Terms {
 
     pub fn and(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("and", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1129,7 +1144,7 @@ impl Terms {
 
     pub fn or(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("or", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1193,7 +1208,7 @@ impl Terms {
 
     pub fn xor(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("xor", w, b);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return self.konst(w, 0);
@@ -1495,7 +1510,7 @@ impl Terms {
 
     pub fn zext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= wa);
+        assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
         if w == wa {
             return a;
         }
@@ -1527,7 +1542,7 @@ impl Terms {
 
     pub fn sext(&mut self, a: T, w: u8) -> T {
         let wa = self.width(a);
-        debug_assert!(w >= wa);
+        assert!(w >= wa, "ill-formed term: a {wa}-bit value extended to {w} bits");
         if w == wa {
             return a;
         }
@@ -1636,7 +1651,7 @@ impl Terms {
 
     pub fn eq(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b), "eq width");
+        self.same_width("eq", w, b);
         if a == b {
             return self.tru();
         }
@@ -1792,7 +1807,7 @@ impl Terms {
 
     pub fn ult(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("ult", w, b);
         if a == b {
             return self.fals();
         }
@@ -1832,7 +1847,7 @@ impl Terms {
 
     pub fn slt(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b));
+        self.same_width("slt", w, b);
         if a == b {
             return self.fals();
         }
@@ -1883,8 +1898,12 @@ impl Terms {
 
     pub fn ite(&mut self, c: T, a: T, b: T) -> T {
         let w = self.width(a);
-        debug_assert_eq!(w, self.width(b), "ite width");
-        debug_assert_eq!(self.width(c), 1);
+        self.same_width("ite", w, b);
+        assert!(
+            self.width(c) == 1,
+            "ill-formed term: a condition of {} bits",
+            self.width(c)
+        );
         if let Some(v) = self.as_const(c) {
             return if v == 1 { a } else { b };
         }

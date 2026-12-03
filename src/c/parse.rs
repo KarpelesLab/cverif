@@ -3295,6 +3295,16 @@ impl<'a> Parser<'a> {
                         if drop.start == 0 || ends.len() < drop.end {
                             return err(loc, format!("{n}: too few arguments"));
                         }
+                        // The flag of a fortified `printf` function changes what it does (with
+                        // a flag above zero it refuses `%n` in a format that can be written
+                        // to): the binary must pass the one the source passes.
+                        if drop.len() == 2 {
+                            let save = self.pos;
+                            self.pos = ends[drop.start - 1] + 1;
+                            let flag = self.const_expr().ok().filter(|_| self.pos == ends[drop.start]);
+                            self.pos = save;
+                            self.prog.fortify_flags.insert((plain.into(), flag.map(|f| f as u32)));
+                        }
                         // From the comma before the first dropped argument up to the end of the last.
                         self.toks.drain(ends[drop.start - 1]..ends[drop.end - 1]);
                         self.pos -= 1;

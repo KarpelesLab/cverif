@@ -833,6 +833,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.src.0,
         r.src.1
     );
+    if !r.src_no_code.is_empty() {
+        println!(
+            "  {} more statements have no code: a constant condition rules them out (-v lists them)",
+            r.src_no_code.len()
+        );
+    }
     if !r.skipped_sources.is_empty() {
         println!(
             "  {} source file(s) could not be read: what they define is not in these figures",
@@ -845,6 +851,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         r.bin.0,
         r.bin.1
     );
+    if r.bin_constants > 0 {
+        println!(
+            "  {} of the proved bytes are constants among the code, equal to the source's",
+            r.bin_constants
+        );
+    }
     if r.unexplained > 0 {
         println!(
             "  {} bytes outside the known code are unaccounted for (no proved path reads them, no source \
@@ -951,6 +963,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
         }
     );
+    for d in &r.library_differs {
+        println!("library:         {d}: callers were compiled to rely on the library's meaning");
+    }
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -962,8 +977,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     );
     if !r.absent.is_empty() && !verbose {
         println!(
-            "not in binary:   {} source functions have no code in this image and were not verified (-v lists them)",
-            r.absent.len()
+            "not in binary:   {} source functions ({} statements and branches) have no code in this image: not verified, not counted (-v lists them)",
+            r.absent.len(),
+            r.absent_points
         );
     }
     if verbose && !explain_flags {
@@ -977,6 +993,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         }
         for n in &r.absent {
             println!("  source function not found in binary: {n}");
+        }
+        for (f, l, func) in &r.src_no_code {
+            println!("  no code (constant condition): {f}:{l} in {func}");
         }
     }
 }

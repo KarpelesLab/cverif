@@ -513,6 +513,12 @@ pub struct Program {
     pub ncov: u32,
     /// Coverage point -> (function index, location).
     pub cov_info: Vec<(u32, Loc)>,
+    /// The flags the source passes to the fortified `printf` functions (`__builtin___snprintf_chk`
+    /// and the like), by the name of the plain function; `None` for one that is not a constant.
+    pub fortify_flags: std::collections::BTreeSet<(Rc<str>, Option<u32>)>,
+    /// Coverage points no execution reaches: an integer constant condition decides against
+    /// them, so no code exists for them.  Indexed by coverage point.
+    pub cov_dead: Vec<bool>,
     /// Enumerated types are at least as wide as `int` (`-fno-short-enums`, the AAPCS variant
     /// clang uses) instead of the smallest type that fits (`-fshort-enums`, GCC's bare-metal default).
     pub int_enums: bool,
