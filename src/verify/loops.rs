@@ -1874,7 +1874,7 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
 /// What the size limit of objects says about a counted loop, as a condition on the source's
 /// state that holds at every point of the loop in an execution without undefined behaviour.
 ///
-/// The loop must be `while (i < n) { ... }` with `i` and `n` unsigned 32-bit locals whose
+/// The loop must be `while (i < n) { ... }` with `i` and `n` unsigned 32-bit locals, not volatile, whose
 /// address is never taken, a body that is a straight line of blocks without calls, in which
 /// `n` is not assigned, `i` is incremented by one exactly once, and some `p + i` with elements
 /// of `size` bytes is computed on every iteration.  Then, from any point of the loop where
@@ -1897,7 +1897,7 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     };
     let local = |x: &Expr| match &x.kind {
         EK::Load(v) => match v.kind {
-            EK::Local(i) if p.bits(x.ty) == 32 && !p.is_signed(x.ty) => Some(i),
+            EK::Local(i) if p.bits(x.ty) == 32 && !p.is_signed(x.ty) && !p.is_volatile(x.ty) => Some(i),
             _ => None,
         },
         _ => None,
