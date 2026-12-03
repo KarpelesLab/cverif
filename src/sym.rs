@@ -170,6 +170,16 @@ pub const FORK_KINDS: [&str; 12] = [
     "bin-in-callee",
 ];
 
+/// The left side of a simple assignment is evaluated before the right side (the default
+/// is the right side first).  C leaves the order of the two open (C11 6.5.16p3).
+pub const ORDER_ASSIGN: u8 = 1;
+/// The right operand of a binary operator is evaluated before the left one.
+pub const ORDER_OPERANDS: u8 = 2;
+/// In `a op= b`, `b` is evaluated before `a` is read (the default reads `a` first).
+pub const ORDER_COMPOUND: u8 = 4;
+/// The arguments of a call are evaluated from the last to the first.
+pub const ORDER_ARGS: u8 = 8;
+
 pub struct Ctx {
     pub tm: Terms,
     pub prover: Prover,
@@ -222,6 +232,11 @@ pub struct Ctx {
     pub profile: bool,
     pub fork_why: Option<&'static str>,
     pub fork_whys: std::collections::BTreeMap<&'static str, u32>,
+    /// Which of the orders the language leaves open the source is run with (`ORDER_*`).
+    pub order: u8,
+    /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
+    /// both of whose parts did something a callee or the outside world can tell apart.
+    pub order_seen: u8,
     /// State merging is on: a small conditional region without calls is executed on both
     /// sides of its condition and the results joined into if-then-else terms, instead of
     /// one path per side.
@@ -286,6 +301,8 @@ impl Ctx {
             model_used: false,
             library_used: Default::default(),
             library_values: Default::default(),
+            order: 0,
+            order_seen: 0,
             abi_calls: Default::default(),
             hang_dropped: false,
             model_sat: None,

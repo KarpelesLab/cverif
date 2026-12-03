@@ -59,6 +59,10 @@ pub struct Options {
     /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
     /// merged exploration says by itself, for measurements and for the tests of merging.
     pub merge_only: bool,
+    /// Which of the evaluation orders the language leaves open the source is run with
+    /// (`sym::ORDER_*`).  Set by the driver: a difference found with one order is reported
+    /// only if the other orders do not prove the function.
+    pub order: u8,
     /// Keep results in this directory and reuse those whose key still fits (see `cache`).
     pub cache: Option<std::path::PathBuf>,
     /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
@@ -87,6 +91,7 @@ impl Default for Options {
             modular: true,
             merge: true,
             merge_only: false,
+            order: 0,
             aliasing: Default::default(),
             check_solver: false,
             cache: None,
@@ -3060,6 +3065,63 @@ fn locate_blocks(
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let outer = ORDER_SEEN.with(|m| m.replace(0));
+    let mut first = verify_in_order(prog, image, env, fid, opts);
+    let seen = ORDER_SEEN.with(|m| m.replace(outer));
+    // The language leaves some orders of evaluation open, and the compiler chose: a binary
+    // that differs from the source run in one order is the source's all the same if it is
+    // the source run in another.  The other orders are tried where they could be told apart.
+    if matches!(first.report.status, Status::Mismatch(_)) && seen != 0 && opts.order == 0 && opts.dump == 0 {
+        let mut orders: Vec<u8> = (1..16u8).filter(|o| o & !seen == 0).collect();
+        orders.sort_by_key(|o| (o.count_ones(), *o));
+        for order in orders.into_iter().take(ORDERS_TRIED) {
+            let other = verify_in_order(
+                prog,
+                image,
+                env,
+                fid,
+                &Options {
+                    order,
+                    merge: false,
+                    ..opts.clone()
+                },
+            );
+            first.report.millis += other.report.millis;
+            first.report.sat_calls += other.report.sat_calls;
+            first.report.conflicts += other.report.conflicts;
+            first.report.work += other.report.work;
+            if other.report.status == Status::Proved {
+                let spent = (
+                    first.report.millis,
+                    first.report.sat_calls,
+                    first.report.conflicts,
+                    first.report.work,
+                );
+                first = other;
+                (
+                    first.report.millis,
+                    first.report.sat_calls,
+                    first.report.conflicts,
+                    first.report.work,
+                ) = spent;
+                break;
+            }
+        }
+        ORDER_SEEN.with(|m| m.set(outer));
+    }
+    first
+}
+
+/// Orders of evaluation tried after the usual one before a difference is reported.
+const ORDERS_TRIED: usize = 7;
+
+thread_local! {
+    /// The kinds of expression (`sym::ORDER_*`) where the order of evaluation could be told
+    /// apart in the attempts of the function being verified.
+    static ORDER_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let run = |opts: &Options| {
         guarded(prog, env, fid, || {
             // (For the tests of `guarded`.)
@@ -3557,6 +3619,7 @@ fn verify_attempt(
     let mut ctx = Ctx::new(opts.limits);
     ctx.merge = opts.merge;
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
+    ctx.order = opts.order;
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
         if let Some(map) = u.borrow_mut().as_mut() {
@@ -4152,6 +4215,7 @@ fn verify_attempt(
     out.report.hazards = ctx.hazards.iter().copied().collect();
     let joinable = ctx.fork_whys.get(crate::c::exec::MERGEABLE).copied().unwrap_or(0);
     MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
+    ORDER_SEEN.with(|m| m.set(m.get() | ctx.order_seen));
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",

@@ -940,6 +940,34 @@ fn clz64(ctx: &mut Ctx, v: T) -> T {
     ctx.tm.ite(hz, a, b)
 }
 
+/// The operands that stand beside the old value (`EK::Prev`) in the new value of a compound
+/// assignment, from left to right.  False if the old value is not reached through
+/// conversions, unary and binary operators only (nothing is then evaluated ahead).
+fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+    fn has_prev(e: &Expr) -> bool {
+        matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
+    }
+    match &e.kind {
+        EK::Prev => true,
+        EK::Bin(_, a, b) => match (has_prev(a), has_prev(b)) {
+            (true, false) => {
+                let ok = beside_prev(a, out);
+                out.push(b);
+                ok
+            }
+            (false, true) => {
+                out.push(a);
+                beside_prev(b, out)
+            }
+            _ => false,
+        },
+        _ => {
+            let kids = e.children();
+            kids.len() == 1 && beside_prev(kids[0], out)
+        }
+    }
+}
+
 /// Library functions of one `int` whose value a compiler of a hosted program computes itself
 /// (GCC and clang treat them as built-in): the value, as both sides of a proof see it.
 /// `isdigit` and `isascii` are specified to return "non-zero"; the value here is the one the
@@ -1402,6 +1430,11 @@ pub struct CExec<'a> {
     borrowing: Vec<T>,
     plain: Vec<(T, u32)>,
     access_seq: u64,
+    /// Loads made so far (see `activity`).
+    loads: u64,
+    /// Values of expressions evaluated ahead of their turn (see `Ctx::order`): the next
+    /// evaluation of the expression is that value.
+    pre: Vec<(*const Expr, T)>,
     /// Sequence points passed so far inside expressions (C11 6.5p2, Annex C).
     seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
@@ -1681,6 +1714,8 @@ impl<'a> CExec<'a> {
             borrowing: Vec::new(),
             plain: Vec::new(),
             access_seq: 0,
+            loads: 0,
+            pre: Vec::new(),
             seq_points: 0,
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
@@ -1730,6 +1765,7 @@ impl<'a> CExec<'a> {
     // ----- memory ---------------------------------------------------------
 
     fn read(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        self.loads += 1;
         let env = self.env;
         let epoch = self.mem.epoch;
         let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
@@ -2605,7 +2641,39 @@ impl<'a> CExec<'a> {
         ctx.tm.zext(b, 32)
     }
 
+    /// What has been done so far that another party can observe (calls, volatile accesses),
+    /// and how many loads were made.
+    fn activity(&self) -> (usize, u64) {
+        (self.events.len() + self.volatile.len(), self.loads)
+    }
+
+    /// Two parts of an expression were evaluated one after the other where the language
+    /// leaves the order open (`before`, `mid`, and now): another order is a different
+    /// execution if one part did something observable and the other observed or did
+    /// something too.  Remembered for the driver, which then tries the other orders before
+    /// it reports a difference.
+    fn note_order(&mut self, ctx: &mut Ctx, kind: u8, before: (usize, u64), mid: (usize, u64)) {
+        let now = self.activity();
+        let (x_obs, x_loads) = (mid.0 != before.0, mid.1 != before.1);
+        let (y_obs, y_loads) = (now.0 != mid.0, now.1 != mid.1);
+        if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
+            ctx.order_seen |= kind;
+        }
+    }
+
+    /// Evaluates `e` now; its next evaluation yields the value without doing anything.
+    fn eval_ahead(&mut self, ctx: &mut Ctx, e: &Expr) -> R<()> {
+        let v = self.eval(ctx, e)?;
+        self.pre.push((e as *const Expr, v));
+        Ok(())
+    }
+
     pub fn eval(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
+        if !self.pre.is_empty()
+            && let Some(i) = self.pre.iter().position(|x| std::ptr::eq(x.0, e))
+        {
+            return Ok(self.pre.swap_remove(i).1);
+        }
         let p = self.prog();
         let w = p.bits(e.ty);
         match &e.kind {
@@ -2705,8 +2773,20 @@ impl<'a> CExec<'a> {
                 Ok(self.bool_to_int(ctx, z))
             }
             EK::Bin(op, a, b) => {
-                let va = self.eval(ctx, a)?;
-                let vb = self.eval(ctx, b)?;
+                let t0 = self.activity();
+                let (va, vb) = if ctx.order & crate::sym::ORDER_OPERANDS != 0 {
+                    let vb = self.eval(ctx, b)?;
+                    let t1 = self.activity();
+                    let va = self.eval(ctx, a)?;
+                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    (va, vb)
+                } else {
+                    let va = self.eval(ctx, a)?;
+                    let t1 = self.activity();
+                    let vb = self.eval(ctx, b)?;
+                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    (va, vb)
+                };
                 if p.is_float(a.ty) || p.is_float(b.ty) {
                     if a.ty != b.ty && p.bits(a.ty) != p.bits(b.ty) {
                         return self.unsupported("floating-point operands of different types", e);
@@ -2826,16 +2906,36 @@ impl<'a> CExec<'a> {
             }
             EK::Assign(lv, rv) => {
                 let seq0 = self.access_seq;
+                // Which object is assigned to and what is assigned are found in either
+                // order (C11 6.5.16p3).
+                let t0 = self.activity();
+                let whole = match &lv.kind {
+                    EK::BitField(b, ..) => &**b,
+                    _ => &**lv,
+                };
+                let first = (ctx.order & crate::sym::ORDER_ASSIGN != 0)
+                    .then(|| self.lvalue(ctx, whole))
+                    .transpose()?;
+                let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
-                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                let t1 = if first.is_some() { t1 } else { self.activity() };
+                let place = |s: &mut Self, ctx: &mut Ctx| -> R<(T, Bounds)> {
+                    let r = match first {
+                        Some(r) => r,
+                        None => s.lvalue(ctx, whole)?,
+                    };
+                    s.note_order(ctx, crate::sym::ORDER_ASSIGN, t0, t1);
+                    Ok(r)
+                };
+                if let EK::BitField(_, off, bit, bw) = &lv.kind {
                     if p.is_volatile(lv.ty) {
                         return self.unsupported("volatile bit-field", e);
                     }
-                    let (addr, bounds) = self.lvalue(ctx, b)?;
+                    let (addr, bounds) = place(self, ctx)?;
                     let addr = ctx.tm.add_const(addr, *off as u64);
                     return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
                 }
-                let (addr, bounds) = self.lvalue(ctx, lv)?;
+                let (addr, bounds) = place(self, ctx)?;
                 if self.observable(ctx, lv, addr) {
                     self.volatile_write(ctx, lv, addr, v)?;
                     return Ok(v);
@@ -2874,16 +2974,30 @@ impl<'a> CExec<'a> {
                     self.note_rt_volatile(lv, false);
                     self.note_rt_volatile(lv, true);
                 }
+                // In `a op= b` the value of `a` is read and `b` is evaluated in either order.
+                let t0 = self.activity();
+                let ahead = ctx.order & crate::sym::ORDER_COMPOUND != 0;
+                if ahead {
+                    let mut others = Vec::new();
+                    if beside_prev(newv, &mut others) {
+                        for o in others {
+                            self.eval_ahead(ctx, o)?;
+                        }
+                    }
+                }
+                let t1 = self.activity();
                 let old = if vol {
                     self.volatile_read(ctx, lv, addr)?
                 } else {
                     self.note_lvalue(ctx, lv, addr, false)?;
                     self.load(ctx, addr, lv.ty, bounds)?
                 };
+                let t1 = if ahead { t1 } else { self.activity() };
                 self.prev.push(old);
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
+                self.note_order(ctx, crate::sym::ORDER_COMPOUND, t0, t1);
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
@@ -3246,6 +3360,24 @@ impl<'a> CExec<'a> {
 
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         let p = self.prog();
+        // The arguments are evaluated in any order (C11 6.5.2.2p10): here from the first to
+        // the last, or the other way round.
+        if args.len() > 1 && args.iter().all(|a| p.is_scalar(a.ty)) {
+            let back = ctx.order & crate::sym::ORDER_ARGS != 0;
+            let n = args.len();
+            let mut seen = Vec::with_capacity(n + 1);
+            seen.push(self.activity());
+            for i in 0..n {
+                self.eval_ahead(ctx, &args[if back { n - 1 - i } else { i }])?;
+                seen.push(self.activity());
+            }
+            // (Any two of them: one that did something observable, another that looked.)
+            let did = |i: usize| seen[i + 1].0 != seen[i].0;
+            let looked = |i: usize| seen[i + 1].1 != seen[i].1;
+            if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j)))) {
+                ctx.order_seen |= crate::sym::ORDER_ARGS;
+            }
+        }
         let fid = match &callee.kind {
             EK::Addr(f) if matches!(f.kind, EK::Func(_)) => {
                 let EK::Func(id) = f.kind else { unreachable!() };
