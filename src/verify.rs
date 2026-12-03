@@ -6646,9 +6646,30 @@ pub(crate) fn trial(
     fid: u32,
     opts: &Options,
 ) -> (Status, usize, Vec<String>) {
-    let o = verify_function(prog, image, env, fid, opts);
+    let o = in_trial(|| verify_function(prog, image, env, fid, opts));
     let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
     (o.report.status, o.report.paths, modulo)
+}
+
+thread_local! {
+    /// Set during a trial of a source function at an address of the binary (discovery).
+    static TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as a trial (see `TRIAL`).
+fn in_trial<V>(f: impl FnOnce() -> V) -> V {
+    let was = TRIAL.with(|t| t.replace(true));
+    let v = f();
+    TRIAL.with(|t| t.set(was));
+    v
+}
+
+/// Is a discovery trial under way?  A source function is then tried at addresses that may be
+/// another function's: the loops of the functions it calls are not cut there (followed into
+/// `main`, a start-up routine whose copy loops do nothing in the image's initial state is
+/// `main`'s code, which names nothing).
+pub(super) fn trying() -> bool {
+    TRIAL.with(|t| t.get())
 }
 
 thread_local! {
@@ -6670,7 +6691,7 @@ pub(crate) fn trial_unifying(
     opts: &Options,
 ) -> (Status, usize, Vec<String>, Vec<(String, u32)>) {
     UNIFIED.with(|u| *u.borrow_mut() = Some(BTreeMap::new()));
-    let o = verify_function(prog, image, env, fid, opts);
+    let o = in_trial(|| verify_function(prog, image, env, fid, opts));
     let bound = UNIFIED.with(|u| u.borrow_mut().take()).unwrap_or_default();
     let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
     (o.report.status, o.report.paths, modulo, bound.into_iter().collect())

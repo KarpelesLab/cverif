@@ -75,7 +75,9 @@
 //! among their own locals.  A function with loops of its own is tried with those alone first
 //! (what it was before callees' loops were cut), then with its callees' loops as well, the
 //! cut points of all of them together before any alone (one of two nested loops cannot be
-//! proved without a cut point in the other).
+//! proved without a cut point in the other).  Discovery's trials of a source function at
+//! addresses that may be another function's cut only the function's own loops
+//! (`verify::trying`).
 //!
 //! # Copies of a loop head
 //!
@@ -2959,7 +2961,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     // The loops of the functions the source follows into, which the binary has inline.
     let mut chains = Chains::new(job.fid);
     let mut inlined = Vec::new();
-    callee_loops(job, &mut chains, 0, &mut inlined);
+    if !super::trying() {
+        callee_loops(job, &mut chains, 0, &mut inlined);
+    }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!(
             "loops: {} of its own, {} inside callees, call stacks {:?}",
