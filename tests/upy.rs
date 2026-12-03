@@ -447,6 +447,18 @@ fn internal_functions_fitted_to_their_callers() {
                         describe(&r)
                     );
                 }
+                // The unit has a function the front end cannot read, but nothing uses it.
+                let emit = r.funcs.iter().find(|f| f.name == "emit");
+                assert!(
+                    emit.is_none_or(|f| f.given.is_some()),
+                    "{ctx}: emit is not verified for its callers' arguments\n{}",
+                    describe(&r)
+                );
+                // Where such a function is used, nothing is known about the callers.
+                let live = check(&tc.compile("specialise_live.c", level), &["specialise_live.c"], opts());
+                for f in &live.funcs {
+                    assert!(f.given.is_none(), "{ctx}: {} fitted in an unread unit", f.name);
+                }
                 for (n, names) in MUTANTS {
                     let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
                     let r = check(&obj, &["specialise.c"], opts());

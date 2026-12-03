@@ -10,6 +10,14 @@
 
 extern int sink(int value, int mode);
 
+/* A helper nothing uses, of a kind the front end cannot read (the fortified <string.h> of
+ * newlib has one in every unit of MicroPython): it cannot run, so it does not make the
+ * unit's internal functions reachable in ways the source does not show. */
+static inline void *never_used(int n) {
+    (void)n;
+    return __builtin_return_address(0);
+}
+
 NOINLINE static int emit(int n, const int *a, unsigned char flags) {
 #if MUTANT == 1
     return sink(a[n] + (flags & 1), (flags & 1) ? 1 : 2);

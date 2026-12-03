@@ -232,9 +232,10 @@ pub fn callers(prog: &Program) -> Callers {
     }
     // A unit with a function the front end could not read may do anything with its statics.
     let mut unread = BTreeSet::new();
+    let mut unread_funcs = Vec::new();
     for (i, f) in prog.funcs.iter().enumerate() {
         if f.unsupported.is_some() || f.opaque {
-            unread.insert(prog.func_unit[i]);
+            unread_funcs.push(i);
         }
         let Some(body) = &f.body else { continue };
         scan.caller = i as u32;
@@ -252,6 +253,17 @@ pub fn callers(prog: &Program) -> Callers {
                 Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => scan.expr(e),
                 Term::Jump(_) | Term::Ret(None) | Term::Unreachable => {}
             }
+        }
+    }
+    // ... unless it cannot run at all: a function with internal linkage that no function
+    // that was read calls or mentions, in a unit where the same holds for every unread
+    // function (an unused `static inline` of a header, typically).  Code only reachable
+    // from such functions is dead: whatever starts executing one of them is itself one of
+    // them, and none can be entered from outside the unit or from what was read.
+    let mentioned = |i: usize| scan.taken[i] || scan.calls.iter().any(|c| c.1 == i as u32);
+    for &i in &unread_funcs {
+        if !prog.funcs[i].is_static || mentioned(i) {
+            unread.insert(prog.func_unit[i]);
         }
     }
     let eligible: Vec<bool> = (0..n)
