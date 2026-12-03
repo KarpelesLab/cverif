@@ -3570,8 +3570,10 @@ impl<'a> CExec<'a> {
             }
             // A variable is aligned as its type requires (C11 6.2.8); where the binary keeps
             // it is checked against that when the two are identified.
+            // (Said for the objects whose address is what the code works with; a fact per
+            // scalar would be carried by every question the prover is asked.)
             let align = p.align_of(l.ty).clamp(1, 8);
-            if align > 1 && align.is_power_of_two() {
+            if align > 1 && align.is_power_of_two() && matches!(p.ty(l.ty), Type::Array(..) | Type::Record(_)) {
                 let bits = align.trailing_zeros() as u8;
                 let low = ctx.tm.extract(base, 0, bits);
                 let zero = ctx.tm.konst(bits, 0);
