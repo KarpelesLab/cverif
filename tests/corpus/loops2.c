@@ -502,3 +502,74 @@ again:
     }
     r->last = c;
 }
+
+/* ---- a fold whose start value is a constant on one path in and an argument on the other ---- */
+
+extern void *ext_fold(void *acc, void *item);
+
+void *q_iter_fold(size_t n, void **args) {
+    void *value;
+    switch (n) {
+        case 1:
+            value = (void *)1;
+            break;
+        default:
+            value = args[1];
+            break;
+    }
+    iterbuf_t buf;
+    void *it = ext_getiter(args[0], &buf);
+    void *item;
+#if MUTANT == 28
+    size_t k = 0;
+#endif
+    while ((item = ext_next(it)) != NULL) {
+#if MUTANT == 28
+        if (k++ == 9) {
+            continue;
+        }
+#endif
+        value = ext_fold(value, item);
+    }
+    return value;
+}
+
+/* ---- a copy loop: the compiler may test a walking pointer against an end pointer, which
+ * is the source's test only because no object has 2^30 words ---- */
+
+void q_copy_words(uint32_t *dst, const uint32_t *src, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+#if MUTANT == 29
+        dst[i] = src[i + (i == 12)];
+#else
+        dst[i] = src[i];
+#endif
+    }
+}
+
+/* ---- the same bound where the loop can stop early: a count of 2^30 or more is then no
+ * undefined behaviour, and a binary that drops its high bits is wrong ---- */
+
+size_t q_find_word(const uint32_t *a, size_t n, uint32_t key) {
+    size_t i;
+#if MUTANT == 30
+    for (i = 0; i < (n & 0x3fffffff); i++) {
+#else
+    for (i = 0; i < n; i++) {
+#endif
+        if (a[i] == key) {
+            break;
+        }
+    }
+    return i;
+}
+
+void q_put_words(const uint32_t *a, size_t n) {
+#if MUTANT == 31
+    for (size_t i = 0; i < (n & 0x3fffffff); i++) {
+#else
+    for (size_t i = 0; i < n; i++) {
+#endif
+        ext_put((int)a[i]);
+    }
+}

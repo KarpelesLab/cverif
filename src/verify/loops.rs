@@ -61,6 +61,8 @@ pub(super) struct Proof {
     pub cov: Vec<u32>,
     pub bytes: Vec<(u32, u8)>,
     pub paths: usize,
+    /// The proof rests on the size limit of objects (see `size_assumption`).
+    pub object_size: bool,
 }
 
 /// Why no proof by induction was found: a short stable code for the kind of obstacle and the
@@ -218,6 +220,9 @@ struct Cut {
     /// Comparisons between variables of the source believed to hold on every arrival.
     facts: Vec<(Expr, bool)>,
     fail_facts: BTreeSet<usize>,
+    /// Conditions on the source's state that hold at this point in every execution without
+    /// undefined behaviour (`size_assumption`): assumed at the start of the step, not proved.
+    assumed: Vec<(Expr, bool)>,
     /// World memory is not modified by the loop: both sides keep the write log of the first arrival.
     world_same: bool,
     c_world: Vec<Write>,
@@ -260,6 +265,7 @@ struct CLoop {
     /// Candidate cut blocks: the blocks entered from the head inside the loop, then the head.
     cands: Vec<usize>,
     head: usize,
+    inside: Vec<usize>,
 }
 
 /// Natural loops of the control-flow graph, by head.
@@ -351,7 +357,9 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
             more.sort_unstable();
             more.truncate(6);
             cands.extend(more);
-            CLoop { cands, head }
+            let mut inside: Vec<usize> = inside.into_iter().collect();
+            inside.sort_unstable();
+            CLoop { cands, head, inside }
         })
         .collect()
 }
@@ -1127,10 +1135,14 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         let kept = matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. });
         if kept && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
             for (j, &c) in cv1.iter().enumerate() {
+                // (a constant in the source at the first arrival may be an input in the
+                // binary that the path condition pins)
                 if ctx.tm.width(c) != w
-                    || ctx.tm.as_const(c).is_some()
                     || ctx.mentions_uninit(c)
                     || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
+                    || cv2
+                        .as_ref()
+                        .is_some_and(|c2| c2[j] == c && ctx.tm.as_const(c).is_some())
                 {
                     continue;
                 }
@@ -1296,6 +1308,7 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         exprs,
         facts: simple_facts(p, f.body.as_ref()?),
         fail_facts: BTreeSet::new(),
+        assumed: Vec::new(),
         world_same,
         c_world: c1.mem.world.clone(),
         c_epoch: c1.mem.epoch,
@@ -1735,7 +1748,10 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
     let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
     ctx.limits.max_depth = depth;
     for _round in 0..60 {
-        let mut proof = Proof::default();
+        let mut proof = Proof {
+            object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
+            ..Proof::default()
+        };
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
@@ -1754,6 +1770,7 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                     exprs.extend(cuts[j].pred_exprs.iter().cloned());
                 }
                 exprs.extend(cuts[j].facts.iter().cloned());
+                exprs.extend(cuts[j].assumed.iter().cloned());
             }
             ctx.decisions.clear();
             let mut n = 0;
@@ -1855,6 +1872,152 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
     Err(Stop::Truncated("the loop relation did not stabilise".into()))
 }
 
+/// What the size limit of objects says about a counted loop, as a condition on the source's
+/// state that holds at every point of the loop in an execution without undefined behaviour.
+///
+/// The loop must be `while (i < n) { ... }` with `i` and `n` unsigned 32-bit locals whose
+/// address is never taken, a body that is a straight line of blocks without calls, in which
+/// `n` is not assigned, `i` is incremented by one exactly once, and some `p + i` with elements
+/// of `size` bytes is computed on every iteration.  Then, from any point of the loop where
+/// `i < n`, nothing can stop the loop before the iteration with `i == n - 1` has run (or it
+/// is running), and that iteration computes a pointer `(n - 1) * size` bytes or more into an
+/// object.  No object is larger than `PTRDIFF_MAX` bytes, so `(n - 1) * size < 2^31` or the
+/// behaviour is undefined: `i >= n || n <= (2^31 - 1) / size + 1`.  Compilers rely on this
+/// when they replace the test `i < n` by a comparison of a walking pointer with an end
+/// pointer, which is the same test only if `n * size` does not wrap.
+fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> {
+    use crate::c::ast::OpKind;
+    let Term::Br(cond, t, e) = &body.blocks[l.head].term else {
+        return None;
+    };
+    if !l.inside.contains(t) || l.inside.contains(e) {
+        return None;
+    }
+    let EK::Bin(BinOp::Lt, a, b) = &cond.kind else {
+        return None;
+    };
+    let local = |x: &Expr| match &x.kind {
+        EK::Load(v) => match v.kind {
+            EK::Local(i) if p.bits(x.ty) == 32 && !p.is_signed(x.ty) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (i, n) = (local(a)?, local(b)?);
+    // Everything evaluated in the loop, and what the rest of the function does with `i` and `n`.
+    struct Seen {
+        i: u32,
+        n: u32,
+        bad: bool,
+        steps: usize,
+        size: Option<u32>,
+    }
+    fn walk(p: &Program, e: &Expr, always: bool, in_loop: bool, s: &mut Seen) {
+        let is = |x: &Expr, v: u32| matches!(x.kind, EK::Local(w) if w == v);
+        match &e.kind {
+            EK::Addr(x) if is(x, s.i) || is(x, s.n) => s.bad = true,
+            _ if !in_loop => {}
+            EK::Call(..) | EK::Asm(..) | EK::VaArg(..) | EK::VaStart(..) | EK::Alloca(..) | EK::Compound { .. } => {
+                s.bad = true
+            }
+            EK::Assign(x, _) if is(x, s.i) || is(x, s.n) => s.bad = true,
+            EK::AssignOp(x, v, _) if is(x, s.n) || (is(x, s.i) && !always) => {
+                let _ = v;
+                s.bad = true
+            }
+            EK::AssignOp(x, v, _) if is(x, s.i) => match &v.kind {
+                EK::Bin(BinOp::Add, a, b) if matches!(a.kind, EK::Prev) => {
+                    let mut one: &Expr = b;
+                    while let EK::Cast(y) = &one.kind {
+                        one = y;
+                    }
+                    if matches!(one.kind, EK::Const(1)) {
+                        s.steps += 1
+                    } else {
+                        s.bad = true
+                    }
+                }
+                _ => s.bad = true,
+            },
+            EK::PtrAdd(_, idx, size) if always => {
+                // (the index itself, not a narrower view of it)
+                let mut x: &Expr = idx;
+                let mut whole = true;
+                while let EK::Cast(y) = &x.kind {
+                    whole &= p.bits(x.ty) == 32;
+                    x = y;
+                }
+                if let EK::Load(v) = &x.kind
+                    && is(v, s.i)
+                    && whole
+                {
+                    s.size = Some(s.size.map_or(*size, |z| z.max(*size)));
+                }
+            }
+            _ => {}
+        }
+        match &e.kind {
+            // Only the first operand is evaluated every time.
+            EK::LogAnd(a, b) | EK::LogOr(a, b) => {
+                walk(p, a, always, in_loop, s);
+                walk(p, b, false, in_loop, s);
+            }
+            EK::Cond(a, b, c) => {
+                walk(p, a, always, in_loop, s);
+                walk(p, b, false, in_loop, s);
+                walk(p, c, false, in_loop, s);
+            }
+            _ => e.children().into_iter().for_each(|c| walk(p, c, always, in_loop, s)),
+        }
+    }
+    let mut s = Seen {
+        i,
+        n,
+        bad: false,
+        steps: 0,
+        size: None,
+    };
+    for (k, b) in body.blocks.iter().enumerate() {
+        let in_loop = l.inside.contains(&k);
+        if in_loop && k != l.head && !matches!(b.term, Term::Jump(_)) {
+            return None;
+        }
+        for op in &b.ops {
+            match &op.kind {
+                OpKind::Eval(e) => walk(p, e, true, in_loop, &mut s),
+                OpKind::Init { var, items, .. } => {
+                    s.bad |= in_loop && (*var == i || *var == n);
+                    items.iter().for_each(|x| walk(p, &x.1, true, in_loop, &mut s));
+                }
+            }
+        }
+        match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(p, e, true, in_loop, &mut s),
+            _ => {}
+        }
+    }
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        eprintln!(
+            "counted loop at block {}: size {:?} bad {} steps {}",
+            l.head, s.size, s.bad, s.steps
+        );
+    }
+    let size = s.size.filter(|&z| z >= 2 && !s.bad && s.steps == 1)?;
+    let with = |kind: EK| Expr {
+        kind,
+        ty: cond.ty,
+        loc: cond.loc,
+    };
+    let limit = Expr {
+        kind: EK::Const(((1u64 << 31) - 1) / size as u64 + 1),
+        ty: b.ty,
+        loc: b.loc,
+    };
+    let done = with(EK::Bin(BinOp::Le, b.clone(), a.clone()));
+    let small = with(EK::Bin(BinOp::Le, b.clone(), Box::new(limit)));
+    Some((with(EK::Bin(BinOp::Or, Box::new(done), Box::new(small))), true))
+}
+
 /// A function with a loop among those `fid` mentions (calls, most of the time), directly or
 /// through other functions: where the loop of a function without one may be.
 fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
@@ -1870,7 +2033,9 @@ fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
     let mut seen = HashSet::from([fid]);
     let mut work = vec![(fid, 0)];
     while let Some((f, depth)) = work.pop() {
-        let Some(body) = &p.funcs[f as usize].body else { continue };
+        let Some(body) = &p.funcs[f as usize].body else {
+            continue;
+        };
         if body.blocks.is_empty() {
             continue;
         }
@@ -1921,6 +2086,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     if loops.is_empty() {
         return Err(no_loop());
     }
+    let sizes: Vec<(usize, (Expr, bool))> = (0..loops.len())
+        .filter_map(|l| Some((l, size_assumption(job.prog, body, &loops[l])?)))
+        .collect();
     let mut worst: Option<Failure> = None;
     let note = |f: Failure, worst: &mut Option<Failure>| {
         if worst.as_ref().is_none_or(|w| f.rank > w.rank) {
@@ -2101,7 +2269,26 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                         }
                     }
                 }
-                match attempt(ctx, job, pre, &mut cuts, 16) {
+                let fresh = cuts.clone();
+                let mut r = attempt(ctx, job, pre, &mut cuts, 16);
+                if r.is_err() && !sizes.is_empty() {
+                    // Once more with what the size limit of objects says about the loops
+                    // the cut points are in.
+                    cuts = fresh;
+                    let mut any = false;
+                    for cut in cuts.iter_mut() {
+                        for (l, a) in &sizes {
+                            if loops[*l].inside.contains(&cut.c_block) {
+                                cut.assumed.push(a.clone());
+                                any = true;
+                            }
+                        }
+                    }
+                    if any {
+                        r = attempt(ctx, job, pre, &mut cuts, 16);
+                    }
+                }
+                match r {
                     Ok(proof) => return Some(proof),
                     Err(e) => {
                         if debug {

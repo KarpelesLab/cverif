@@ -3708,6 +3708,9 @@ fn verify_attempt(
             ctx.prover.forget_unknown();
             match proof {
                 Ok(proof) => {
+                    if proof.object_size {
+                        out.report.assumes.push("no object larger than PTRDIFF_MAX".into());
+                    }
                     out.report.paths += proof.paths;
                     out.cov.extend(proof.cov);
                     for (a, n) in proof.bytes {
