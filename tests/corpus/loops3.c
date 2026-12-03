@@ -212,3 +212,30 @@ uint32_t *r_new_zeroed(size_t n) {
     c_clear(w, n);
     return w;
 }
+
+/* ---- a loop of a callee inside a loop of the function ---- */
+
+INLINE int c_cmp(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return a[i] - b[i];
+        }
+    }
+    return 0;
+}
+
+int r_any_prefix(const uint8_t *s, size_t slen, const uint8_t **pre, const size_t *plen, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+#if MUTANT == 9
+        if (plen[i] < slen) {
+#else
+        if (plen[i] <= slen) {
+#endif
+            int c = c_cmp(s, pre[i], plen[i]);
+            if (c == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}

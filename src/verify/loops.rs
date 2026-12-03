@@ -56,8 +56,6 @@
 //! exception region) is proved like any other, with what the second return needs: see
 //! `verify::RtPath`.
 //!
-//! Not done: loops inside a callee in a function that has loops of its own.
-//!
 //! # Loops inside a followed callee
 //!
 //! Where the binary has a callee inline, the source is followed into it and its loop is the
@@ -74,7 +72,10 @@
 //! the calls followed are those whose value is converted, tested against a constant, returned
 //! or stored in a local (`c::exec::resumable`), and a resumed operation that does not take the
 //! value fails the attempt.  The facts guessed include the callers' comparisons, evaluated
-//! among their own locals.
+//! among their own locals.  A function with loops of its own is tried with those alone first
+//! (what it was before callees' loops were cut), then with its callees' loops as well, the
+//! cut points of all of them together before any alone (one of two nested loops cannot be
+//! proved without a cut point in the other).
 //!
 //! # Copies of a loop head
 //!
@@ -392,6 +393,7 @@ fn successors(t: &Term) -> Vec<usize> {
     }
 }
 
+#[derive(Clone)]
 struct CLoop {
     /// Candidate cut blocks: the blocks entered from the head inside the loop, then the head.
     cands: Vec<usize>,
@@ -1073,6 +1075,11 @@ fn explore(
     avoid: &[u32],
 ) -> Result<Explored, Failure> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    let want = if loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
+        loops.len()
+    } else {
+        1
+    };
     // (score, branch decisions, targets of backward jumps, block boundaries passed)
     #[allow(clippy::type_complexity)]
     let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>)> = None;
@@ -1104,10 +1111,12 @@ fn explore(
                     let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
                     // Prefer a path on which the machine code looped too (at a loop head other
                     // than those of `avoid`, when looking for another copy of a loop).
+                    // (With loops inside callees, which are often inside the function's own,
+                    // a path on which the binary goes round as many loops.)
                     let new = avoid.is_empty() || targets.iter().any(|t| !avoid.contains(t));
-                    let score = twice * 2 + usize::from(!targets.is_empty());
+                    let score = twice * 2 + targets.len().min(want);
                     if twice > 0 && new && best.as_ref().is_none_or(|b| score > b.0) {
-                        let done = twice == loops.len() && !targets.is_empty();
+                        let done = twice == loops.len() && targets.len() >= want;
                         best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets, leaders));
                         if done {
                             break 'search;
@@ -2467,6 +2476,12 @@ fn attempt_in(
                     }
                     Err(Stop::Undefined) => {}
                     Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_) | Stop::Unsupported(_))) if start.is_some() => {
+                        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && pending.is_none() {
+                            eprintln!(
+                                "    step from cut {start:?} path {:?}: {e:?}",
+                                &ctx.decisions[..ctx.pos]
+                            );
+                        }
                         pending.get_or_insert(e);
                     }
                     Err(e) => return Err(e),
@@ -2914,10 +2929,8 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
 
 /// Prove the whole function by induction over its loops.  None if no proof was found.
 pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
-    let debug = std::env::var_os("CVERIF_DEBUG").is_some();
-    // (a loop in a function called from here is not a loop of this function: where the
-    // binary calls that function too it is a call on both sides, and where the binary has
-    // it inline the source is followed into it and there is no cut point to stop at)
+    // (a loop in a function called from here is a loop of this function only where the
+    // binary has the callee inline: where it calls it, it is a call on both sides)
     let no_loop = || match callee_with_loop(job.prog, job.fid) {
         Some(g) => Failure::new(
             "callee-loop",
@@ -2929,13 +2942,20 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
         None => Failure::new("no-source-loop", "neither the function nor what it calls has a loop", 0),
     };
     let body = job.prog.funcs[job.fid as usize].body.as_ref().ok_or_else(no_loop)?;
-    let mut loops = c_loops(body);
+    let own = c_loops(body);
+    // The loops of the functions the source follows into, which the binary has inline.
     let mut chains = Chains::new(job.fid);
-    if loops.is_empty() {
-        // The loops of the functions the source follows into, which the binary has inline.
-        callee_loops(job, &mut chains, 0, &mut loops);
+    let mut inlined = Vec::new();
+    callee_loops(job, &mut chains, 0, &mut inlined);
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        eprintln!(
+            "loops: {} of its own, {} inside callees, call stacks {:?}",
+            own.len(),
+            inlined.len(),
+            chains.sites
+        );
     }
-    if loops.is_empty() {
+    if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
     if job.ct.is_some() {
@@ -2947,6 +2967,35 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
             1,
         ));
     }
+    if own.is_empty() {
+        return prove_loops(ctx, job, pre, range, inlined, &chains);
+    }
+    // The function's own loops alone first, as they are most of the time all there is to it;
+    // with those of its callees if that fails.
+    let first = prove_loops(ctx, job, pre, range, own.clone(), &Chains::new(job.fid));
+    let Err(f) = first else { return first };
+    if inlined.is_empty() || ctx.check_deadline().is_err() {
+        return Err(f);
+    }
+    let mut all = own;
+    all.extend(inlined);
+    match prove_loops(ctx, job, pre, range, all, &chains) {
+        Ok(proof) => Ok(proof),
+        Err(g) if g.rank > f.rank => Err(g),
+        Err(_) => Err(f),
+    }
+}
+
+/// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
+fn prove_loops(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    range: (u32, u32),
+    loops: Vec<CLoop>,
+    chains: &Chains,
+) -> Result<Proof, Failure> {
+    let debug = std::env::var_os("CVERIF_DEBUG").is_some();
     let sizes: Vec<(usize, (Expr, bool))> = (0..loops.len())
         .filter_map(|l| {
             let (_, body) = chains.body(job.prog, loops[l].head)?;
@@ -2992,10 +3041,18 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
             if per_loop.len() >= 2 && plain {
                 // With several loops, the likeliest cut of each together comes first: a loop
                 // without a cut point can only be unrolled.
-                let first: Vec<Pair> = per_loop.iter().map(|p| p[0]).collect();
-                if (0..first.len())
-                    .all(|i| (0..i).all(|j| first[i].pc != first[j].pc && first[i].block != first[j].block))
-                {
+                // (the likeliest of each whose address and block no earlier loop took)
+                let mut first: Vec<Pair> = Vec::new();
+                for pairs in &per_loop {
+                    if let Some(&p) = pairs
+                        .iter()
+                        .find(|p| first.iter().all(|q| q.pc != p.pc && q.block != p.block))
+                    {
+                        first.push(p);
+                    }
+                }
+                let leading = first.len() == per_loop.len();
+                if leading {
                     plans.insert(0, first);
                 }
                 let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
@@ -3014,7 +3071,16 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                     combos = next;
                     combos.truncate(24);
                 }
-                plans.extend(combos);
+                if loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
+                    // (Loops of callees are mostly inside the function's own, or the other way
+                    // round: one loop alone is unrolled in the other, without end.)
+                    let lone = plans.len() - usize::from(leading);
+                    let tail: Vec<Vec<Pair>> = plans.drain(plans.len() - lone..).collect();
+                    plans.extend(combos);
+                    plans.extend(tail);
+                } else {
+                    plans.extend(combos);
+                }
             }
             if plans.is_empty() {
                 let f = Failure::new(
@@ -3043,6 +3109,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                     cuts.push(cut);
                 }
                 if cuts.len() != plan.len() {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("no relation can be set up at {plan:x?}");
+                    }
                     let f = Failure::new(
                         "no-cut-pair",
                         "no relation can be set up at the candidate cut points",
@@ -3176,8 +3245,26 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
             ctx.set_budget(whole.0.max(more), whole.1, whole.2);
             ctx.prover.forget_unknown();
         }
-        let r = prefix_plan(ctx, job, &chains, pre, &loops, range, debug)
-            .map(|mut cuts| attempt(ctx, job, &chains, pre, &mut cuts, 16));
+        let r = prefix_plan(ctx, job, &chains, pre, &loops, range, debug).map(|cuts| {
+            let mut all = cuts.clone();
+            let r = attempt(ctx, job, &chains, pre, &mut all, 16);
+            // (A cut point paired wrongly spoils the others: then each alone, those of loops
+            // of callees too, whose prefixes are the least reliable.)
+            if r.is_err() && cuts.len() >= 2 && cuts.iter().any(|c| c.c_block >> CHAIN_SHIFT != 0) {
+                for (i, cut) in cuts.iter().enumerate().take(3) {
+                    if ctx.check_deadline().is_err() {
+                        break;
+                    }
+                    let mut one = vec![cut.clone()];
+                    match attempt(ctx, job, &chains, pre, &mut one, 16) {
+                        Ok(proof) => return Ok(proof),
+                        Err(e) if debug => eprintln!("loop proof with cut {i} from a path prefix failed: {e:?}"),
+                        Err(_) => {}
+                    }
+                }
+            }
+            r
+        });
         ctx.set_budget(whole.0, whole.1, whole.2);
         match r? {
             Ok(proof) => return Some(proof),

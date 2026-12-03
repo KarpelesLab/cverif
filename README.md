@@ -1973,6 +1973,8 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   compiler copied (one copy per way into the loop, a test duplicated by jump
   threading) has a cut point per copy, the relation at the source's loop head
   being the one of whichever copy the binary is at.
+  A function with loops of its own is tried with those alone first, then with
+  the loops of its callees too (a comparison loop inlined into a search loop).
   Loops unrolled with a remainder are proved too
   (clang's unroll-by-N with the remainder after the loop, gcc
   `-funroll-loops` entering a chain of copies Duff-style before it): N source
@@ -1993,8 +1995,9 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   binary's code computes on its arguments) — as far as the prover can show it:
   linear forms are proved, products such as clang's `n * (n - 1) / 2` are
   beyond it. Vectorised loops (gcc `-O3` sums bytes a word at a time), loops
-  replaced by a closed form or a library call, callees whose callers rely on registers the callee happens not to
-  clobber (gcc's `-fipa-ra`), and mutual recursion are explored to a bound and
+  replaced by a closed form or a library call, callees whose callers rely on
+  registers the callee happens not to clobber (gcc's `-fipa-ra`), and mutual
+  recursion are explored to a bound and
   reported `BOUNDED`; the text after the limit says what stopped the proof by
   induction (`induction exposed-local`, `step-failed`, `budget`,
   `no-source-loop`, ..., with the detail of the attempt that got furthest). A

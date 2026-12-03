@@ -191,11 +191,16 @@ const MUTANTS: &[(u32, &str)] = &[
     (6, "r_sum_buf"),
     (7, "r_longer"),
     (8, "r_new_zeroed"),
+    (9, "r_any_prefix"),
 ];
 
 /// Not proved by every compiler at `-O2` (clang unrolls the loops or duplicates their tests
 /// into shapes the induction does not take yet).
 const MAY_BE_BOUNDED_AT_O2: &[&str] = &["r_hash", "r_lookup", "r_longer", "r_new_zeroed"];
+
+/// A callee's loop inside the function's own: proved with gcc at `-Os` (clang and `-O2` keep
+/// more of the outer loop's state in the inner one than the relation guesses yet).
+const GCC_OS_ONLY: &[&str] = &["r_any_prefix"];
 
 #[test]
 fn callee_loops_are_proved() {
@@ -209,7 +214,8 @@ fn callee_loops_are_proved() {
             bad.push(format!("{ctx}: {} functions verified", r.funcs.len()));
         }
         for f in &r.funcs {
-            let may = level == "-O2" && MAY_BE_BOUNDED_AT_O2.contains(&f.name.as_str());
+            let may = (level == "-O2" && MAY_BE_BOUNDED_AT_O2.contains(&f.name.as_str()))
+                || ((level != "-Os" || tc.cc != GCC) && GCC_OS_ONLY.contains(&f.name.as_str()));
             let ok = if may {
                 acceptable(&f.status)
             } else {
