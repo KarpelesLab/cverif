@@ -2993,8 +2993,12 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             verify_following(prog, image, env, fid, opts, &[])
         })
     };
-    if !opts.merge {
-        return run(opts);
+    // (A dump shows what each path computes: one path per way through, then.)
+    if !opts.merge || opts.dump > 0 {
+        return run(&Options {
+            merge: false,
+            ..opts.clone()
+        });
     }
     // Merging conditional regions trades paths for larger terms, and what is then asked of
     // the prover at once can be harder than the paths were one by one; a few things are

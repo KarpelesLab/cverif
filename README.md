@@ -993,7 +993,8 @@ Merging trades paths for larger terms, and one large question can be harder
 for the prover than many small ones. So merging is tried first with a quarter
 of the function's budget; anything short of a proof is then decided by the
 exploration path by path with the whole budget, and a difference is only ever
-reported from that one. `--no-merge` turns merging off. What it does not
+reported from that one. `--no-merge` turns merging off, and so does `--dump`,
+which shows what each path computes. What it does not
 reach: regions with calls (the usual shape in MicroPython: a test, then a call
 on one side), loops whose bodies fork, and `switch`.
 
