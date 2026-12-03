@@ -159,3 +159,100 @@ fn aliases_do_not_hide_differences() {
         }
     }
 }
+
+/// Identical functions folded by the compiler (one becomes a jump to the other) or by the
+/// linker (one copy of the code under both names).
+#[test]
+fn folded_identical_functions() {
+    let src = corpus("folded.c");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let have_lld = run(Command::new("ld.lld").arg("--version"));
+    // (toolchain, compiler flags, fold at link time)
+    let builds: [(&Tc, &[&str], bool); 4] = [
+        (&TCS[0], &["-O2", "-fno-inline"], false),
+        (&TCS[1], &["-Os", "-fno-inline"], false),
+        (&TCS[2], &["-Os", "-fno-inline", "-ffunction-sections"], false),
+        (&TCS[2], &["-Os", "-fno-inline", "-ffunction-sections"], true),
+    ];
+    for (n, (tc, flags, fold)) in builds.into_iter().enumerate() {
+        if fold && !have_lld {
+            eprintln!("skipping: no ld.lld");
+            continue;
+        }
+        for mutant in 0..3u32 {
+            let uniq = format!("{}-{n}-{mutant}", std::process::id());
+            let obj = dir.join(format!("folded-{uniq}.o"));
+            let mut cc = Command::new(tc.cc);
+            cc.args(tc.flags).args(flags).args(["-ffreestanding", "-c"]);
+            cc.arg(format!("-DMUTANT={mutant}"));
+            if fold {
+                // (What `same` says is not true of an image whose linker folded the two.)
+                cc.arg("-DNO_SAME");
+            }
+            if !run(cc.arg(&src).arg("-o").arg(&obj)) {
+                eprintln!("skipping: {} cannot build", tc.name);
+                continue;
+            }
+            let image_path = if fold {
+                let ext = dir.join(format!("ext-{uniq}.o"));
+                let elf = dir.join(format!("folded-{uniq}.elf"));
+                let ok = run(Command::new(tc.cc)
+                    .args(tc.flags)
+                    .args(["-Os", "-ffreestanding", "-c"])
+                    .arg(corpus("ext.c"))
+                    .arg("-o")
+                    .arg(&ext))
+                    && run(Command::new("ld.lld")
+                        .args(["--icf=all", "-e", "g1"])
+                        .arg(&obj)
+                        .arg(&ext)
+                        .arg("-o")
+                        .arg(&elf));
+                if !ok {
+                    eprintln!("skipping: ld.lld cannot link for {}", tc.name);
+                    continue;
+                }
+                elf
+            } else {
+                obj
+            };
+            let image = cverif::inputs::load(&std::fs::read(&image_path).unwrap(), 0, &[], &[], None).unwrap();
+            if fold {
+                let at = |n: &str| image.func(n).map(|s| s.addr);
+                assert_eq!(at("f1"), at("f2"), "the linker was expected to fold f1 and f2");
+            }
+            let mut copts = cverif::c::Options::for_image(&image);
+            if fold {
+                copts.defines.push(("NO_SAME".into(), "1".into()));
+            }
+            let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
+            for modular in [true, false] {
+                let opts = Options {
+                    jobs: 2,
+                    work_limit: 30_000,
+                    modular,
+                    ..Default::default()
+                };
+                let r = verify(&prog, &image, &opts);
+                let wrong = match mutant {
+                    1 => "g2",
+                    2 => "t2",
+                    _ => "",
+                };
+                for f in &r.funcs {
+                    let what = format!(
+                        "{} {flags:?} fold={fold} mutant {mutant} modular={modular}: {}",
+                        tc.name, f.name
+                    );
+                    if f.name == wrong {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{what} is {:?}", f.status);
+                    } else {
+                        assert!(matches!(f.status, Status::Proved), "{what} is {:?}", f.status);
+                    }
+                }
+                assert!(r.funcs.len() >= 14, "{} functions", r.funcs.len());
+            }
+        }
+    }
+}
