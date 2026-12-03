@@ -401,10 +401,17 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     let mut first: HashMap<u32, &str> = HashMap::new();
     for s in funcs() {
         *count.entry(s.name.as_str()).or_default() += 1;
-        first.entry(s.addr).or_insert(s.name.as_str());
+        // (The name `Image::func_at` gives: the one the binary's side of a call gets.)
+        if let Some(f) = image.func_at(s.addr) {
+            first.entry(s.addr).or_insert(f.name.as_str());
+        }
     }
     for s in funcs() {
         let to = first[&s.addr];
+        // (Code the source defines is known by the function placed there, not by a name.)
+        if env.addr_to_func.contains_key(&s.addr) {
+            continue;
+        }
         if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
             env.canon.insert(s.name.clone(), to.to_string());
         }
@@ -448,7 +455,11 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
         .map(|(fid, f)| {
             f.body.is_some()
                 && f.ty.proto
-                && env.func_addr[fid].is_some_and(|a| at.contains(&(a, &*f.name)))
+                && env.func_addr[fid].is_some_and(|a| {
+                    // (Of identical functions folded into one piece of code, one stands for
+                    // that code in calls; the others are followed.)
+                    at.contains(&(a, &*f.name)) && env.addr_to_func.get(&a) == Some(&(fid as u32))
+                })
                 && count.get(&*f.name) == Some(&1)
         })
         .collect()

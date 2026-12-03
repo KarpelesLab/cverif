@@ -256,3 +256,72 @@ fn folded_identical_functions() {
         }
     }
 }
+
+/// One run-time routine under two ABI names (`__aeabi_uidiv` and `__aeabi_uidivmod` at one
+/// address): callers that use the quotient, the remainder or both are all verified.
+#[test]
+fn division_routine_with_two_names() {
+    let tc = &TCS[0];
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = corpus("div.c");
+    for level in ["-O0", "-Os", "-O2"] {
+        for mutant in 0..3u32 {
+            let uniq = format!("{}-{level}-{mutant}", std::process::id());
+            let (o, lib, obj) = (
+                dir.join(format!("div-{uniq}.o")),
+                dir.join(format!("divmod-{uniq}.o")),
+                dir.join(format!("divall-{uniq}.o")),
+            );
+            let ok = run(Command::new(tc.cc)
+                .args(tc.flags)
+                .args(["-ffreestanding", "-c", level])
+                .arg(format!("-DMUTANT={mutant}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&o))
+                && run(Command::new(tc.cc)
+                    .args(tc.flags)
+                    .arg("-c")
+                    .arg(corpus("divmod.S"))
+                    .arg("-o")
+                    .arg(&lib))
+                && run(Command::new("arm-none-eabi-ld")
+                    .arg("-r")
+                    .arg(&o)
+                    .arg(&lib)
+                    .arg("-o")
+                    .arg(&obj));
+            if !ok {
+                eprintln!("skipping: {} cannot build", tc.name);
+                return;
+            }
+            let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
+            assert_eq!(
+                image.func("__aeabi_uidiv").map(|s| s.addr),
+                image.func("__aeabi_uidivmod").map(|s| s.addr)
+            );
+            let copts = cverif::c::Options::for_image(&image);
+            let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
+            for modular in [true, false] {
+                let opts = Options {
+                    jobs: 2,
+                    work_limit: 30_000,
+                    modular,
+                    ..Default::default()
+                };
+                let r = verify(&prog, &image, &opts);
+                let wrong = ["", "qr", "sr"][mutant as usize];
+                assert_eq!(r.funcs.len(), 5);
+                for f in &r.funcs {
+                    let what = format!("{level} mutant {mutant} modular={modular}: {}", f.name);
+                    if f.name == wrong {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{what} is {:?}", f.status);
+                    } else {
+                        assert!(matches!(f.status, Status::Proved), "{what} is {:?}", f.status);
+                    }
+                }
+            }
+        }
+    }
+}
