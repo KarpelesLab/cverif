@@ -266,6 +266,11 @@ invalidates every entry, and code that moves is proved again. `tests/cache.rs` c
 changed code byte, source token, callee, initialiser or option invalidates exactly the entries
 it should, and that a damaged entry is not taken for a result.
 
+The cache directory is trusted input. An entry is a plain file: whoever can write to the
+directory can plant a `PROVED`, and the key is a fast hash, not a cryptographic one. Keep the
+directory where only the verifying user writes, and do not share it with the party whose
+binary is being checked.
+
 ## Comparing two binaries
 
 `cverif --compare old new` answers a different question: are two pieces of machine code
@@ -803,7 +808,9 @@ A loop that never ends and does nothing (`for (;;) {}`, the usual body of a
 default interrupt handler or a fatal-error routine) ends the path on both
 sides: the binary must reach a branch to itself having made the same calls and
 the same accesses to volatile objects. Plain stores on the way in can no
-longer be observed by the program and are not compared (GCC removes them). A
+longer be observed by the program and are not compared (GCC removes them):
+an interrupt handler or a debugger that reads such a variable after the hang
+sees whatever the binary left there. A
 call to a function declared `noreturn` ends the path in the same way.
 
 ### Inline assembly
