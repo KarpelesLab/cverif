@@ -229,7 +229,11 @@ pub struct Ctx {
     /// the address of the body and the block) and of the machine code (keyed by address).
     pub src_joins: HashMap<(usize, usize), Option<usize>>,
     pub bin_joins: HashMap<u32, Option<u32>>,
-    pub pure_exprs: HashMap<usize, bool>,
+    /// Conditions of the regions merged so far.
+    pub merge_conds: HashSet<T>,
+    /// What `Terms::resolve` found for the condition being joined on: (condition, where it
+    /// holds, where it does not).
+    join_memo: (T, HashMap<T, T>, HashMap<T, T>),
     pub pos: usize,
     pub steps: u64,
     pub limits: Limits,
@@ -289,7 +293,8 @@ impl Ctx {
             merges: (0, 0),
             src_joins: HashMap::new(),
             bin_joins: HashMap::new(),
-            pure_exprs: HashMap::new(),
+            merge_conds: HashSet::new(),
+            join_memo: (T::MAX, HashMap::new(), HashMap::new()),
             pos: 0,
             steps: 0,
             limits,
@@ -504,6 +509,10 @@ impl Ctx {
 
     /// Prove `goal` on this path.  On failure returns a counterexample if one exists (None = solver gave up).
     pub fn check(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
+        if self.tm.is_true(goal) {
+            return Ok(());
+        }
+        let goal = self.decide(goal);
         if self.tm.is_true(goal) {
             return Ok(());
         }
@@ -725,6 +734,109 @@ impl Ctx {
         self.model_sat = None;
     }
 
+    /// The address `t` free of choices made by merged regions: which object an access
+    /// touches is read off the address, so the path is split there after all, on the
+    /// condition of the region (or the condition is already settled, and the choice goes).
+    pub fn settle(&mut self, mut t: T) -> R<T> {
+        if self.merge_conds.is_empty() {
+            return Ok(t);
+        }
+        while let Some(c) = self.merged_choice(t) {
+            let d = self.branch(c)?;
+            let r = self.tm.resolve(t, c, d, &mut HashMap::new());
+            if r == t {
+                // (A choice where `resolve` does not look: left as it is.)
+                break;
+            }
+            t = r;
+        }
+        Ok(t)
+    }
+
+    /// `goal` with the choices of merged regions resolved whose condition the path has
+    /// decided since (by a later branch on it, or because one side turned out undefined):
+    /// the same under what the path assumes, and without the side that is not taken.
+    fn decide(&mut self, goal: T) -> T {
+        if self.merge_conds.is_empty() {
+            return goal;
+        }
+        let mut stack: Vec<T> = self.pc.iter().chain(self.ub.iter()).copied().collect();
+        let mut decided = Vec::new();
+        let mut steps = 0;
+        while let Some(x) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            if self.merge_conds.contains(&x) {
+                decided.push(x);
+            } else if let Node::And(a, b) = *self.tm.node(x) {
+                stack.extend([a, b]);
+            } else if let Node::Not(o) = *self.tm.node(x)
+                && let Node::Or(a, b) = *self.tm.node(o)
+            {
+                let (na, nb) = (self.tm.not(a), self.tm.not(b));
+                stack.extend([na, nb]);
+            }
+        }
+        let mut goal = goal;
+        for c in decided {
+            let (c, v) = match *self.tm.node(c) {
+                Node::Not(a) => (a, false),
+                _ => (c, true),
+            };
+            goal = self.tm.resolve(goal, c, v, &mut HashMap::new());
+        }
+        goal
+    }
+
+    /// The condition of a merged region that a choice inside `t` is made on.
+    fn merged_choice(&self, t: T) -> Option<T> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let n = self.tm.node(x);
+            if let Node::Ite(c, ..) = n {
+                // The condition itself, or a combination of conditions.
+                let mut inner = vec![*c];
+                let mut steps = 0;
+                while let Some(y) = inner.pop() {
+                    if self.merge_conds.contains(&y) {
+                        return Some(y);
+                    }
+                    steps += 1;
+                    if steps < 16
+                        && let Node::Not(a) | Node::And(a, _) | Node::Or(a, _) = self.tm.node(y)
+                    {
+                        inner.push(*a);
+                        if let Node::And(_, b) | Node::Or(_, b) = self.tm.node(y) {
+                            inner.push(*b);
+                        }
+                    }
+                }
+            }
+            if matches!(n, Node::Load(..)) {
+                // (What a load yields does not depend on how its address is written.)
+                continue;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        None
+    }
+
+    /// Debugging aid (`CVERIF_DEBUG_MERGE=1`): say what became of a region.
+    pub fn merge_note(&self, what: impl FnOnce() -> String) {
+        thread_local! {
+            static ON: bool = std::env::var_os("CVERIF_DEBUG_MERGE").is_some();
+        }
+        if ON.with(|x| *x) {
+            eprintln!("merge[{}]: {}", self.no_fork, what());
+        }
+    }
+
     /// The condition under which the code being executed runs: all enclosing arms.
     pub fn guard(&mut self) -> T {
         let mut g = self.tm.tru();
@@ -737,14 +849,37 @@ impl Ctx {
     /// The arms merged on this path that some input of the path takes, now that the path is
     /// complete: what a later condition for defined behaviour excludes is not covered.
     pub fn feasible_arms(&mut self) -> Vec<Arm> {
-        let arms = std::mem::take(&mut self.arms);
+        let mut left = std::mem::take(&mut self.arms);
         let mut out = Vec::new();
-        for a in arms {
-            let n = self.tm.not(a.guard);
-            if self.check(n).is_ok() {
-                continue;
+        if left.is_empty() {
+            return out;
+        }
+        // One input of the path shows many arms at once: all those it takes.
+        let never = self.tm.fals();
+        let mut witness = match self.check(never) {
+            Err(w) => w,
+            // No input takes the path at all.
+            Ok(()) => return out,
+        };
+        while !left.is_empty() {
+            if let Some(env) = witness.take() {
+                let mut memo = HashMap::new();
+                let (taken, rest): (Vec<Arm>, Vec<Arm>) =
+                    left.into_iter().partition(|a| self.tm.eval(a.guard, &env, &mut memo) == 1);
+                out.extend(taken);
+                left = rest;
             }
-            out.push(a);
+            let Some(a) = left.pop() else { break };
+            let n = self.tm.not(a.guard);
+            match self.check(n) {
+                Ok(()) => {}
+                Err(w) => {
+                    // (Taken by some input, or the prover cannot say: counted, as a
+                    // branch it cannot decide is followed.)
+                    witness = w;
+                    out.push(a);
+                }
+            }
         }
         out
     }
@@ -914,6 +1049,16 @@ impl Ctx {
         if self.private_address(a) || self.private_address(b) {
             return None;
         }
+        self.merge_conds.insert(cond);
+        let n = self.tm.not(cond);
+        self.merge_conds.insert(n);
+        // Inside each side the condition is decided: earlier choices on it go, so that
+        // the two executors arrive at the same term for the same value.
+        if self.join_memo.0 != cond {
+            self.join_memo = (cond, HashMap::new(), HashMap::new());
+        }
+        let a = self.tm.resolve(a, cond, true, &mut self.join_memo.1);
+        let b = self.tm.resolve(b, cond, false, &mut self.join_memo.2);
         Some(self.tm.ite(cond, a, b))
     }
 
@@ -942,12 +1087,17 @@ impl Ctx {
     /// `a` (where `cond` holds) and `b` (where it does not): every place either arm stored
     /// to holds the one or the other arm's final value.  None when the arms did more than a
     /// few plain stores.  `read` reads a memory as its side does.
+    ///
+    /// `source`: the memories are the C program's.  A local that only one arm has given a
+    /// value then has that value after the region: on the other side it is indeterminate,
+    /// and whatever the binary does with it there is as good as this choice.
     pub fn join_mem(
         &mut self,
         cond: T,
         base: &Mem,
         a: &Mem,
         b: &Mem,
+        source: bool,
         read: &mut dyn FnMut(&mut Ctx, &Mem, T, u8) -> T,
     ) -> Option<Mem> {
         if a.epoch != base.epoch
@@ -976,7 +1126,14 @@ impl Ctx {
         for (addr, size) in places {
             let va = read(self, a, addr, size);
             let vb = read(self, b, addr, size);
-            let v = self.join_value(cond, va, vb)?;
+            let fresh = |tm: &Terms, v: T| matches!(tm.node(v), Node::Load(m, at) if *m == UNINIT_EPOCH && *at == addr);
+            let v = if source && fresh(&self.tm, vb) {
+                va
+            } else if source && fresh(&self.tm, va) {
+                vb
+            } else {
+                self.join_value(cond, va, vb)?
+            };
             self.mem_write(&mut out, addr, size, v);
         }
         Some(out)

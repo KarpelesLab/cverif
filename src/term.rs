@@ -1827,6 +1827,32 @@ impl Terms {
                         (false, false) => self.fals(),
                     };
                 }
+                // One side is a constant other than the one compared with: the other side
+                // was chosen.
+                // One side is the constant compared with: that side, or the other where it
+                // is equal too.
+                if self.as_const(x) == Some(rv) {
+                    let k = self.konst(w, rv);
+                    let e = self.eq(y, k);
+                    return self.or(c, e);
+                }
+                if self.as_const(y) == Some(rv) {
+                    let n = self.not(c);
+                    let k = self.konst(w, rv);
+                    let e = self.eq(x, k);
+                    return self.or(n, e);
+                }
+                if self.as_const(x).is_some_and(|x| x != rv) {
+                    let n = self.not(c);
+                    let k = self.konst(w, rv);
+                    let e = self.eq(y, k);
+                    return self.and(n, e);
+                }
+                if self.as_const(y).is_some_and(|y| y != rv) {
+                    let k = self.konst(w, rv);
+                    let e = self.eq(x, k);
+                    return self.and(c, e);
+                }
             }
             _ => {}
         }
@@ -1935,6 +1961,98 @@ impl Terms {
         self.not(r)
     }
 
+    /// `t` with every choice on `cond` (an if-then-else whose condition is `cond` or its
+    /// negation) replaced by the side taken when `cond` has the given value.
+    pub fn resolve(&mut self, t: T, cond: T, value: bool, memo: &mut HashMap<T, T>) -> T {
+        if t == cond {
+            return self.boolean(value);
+        }
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
+        let w = self.width(t);
+        let node = self.node(t).clone();
+        let mut go = |tm: &mut Terms, x: T| tm.resolve(x, cond, value, memo);
+        let r = match node {
+            Node::Const(_) | Node::Sym(_) | Node::Fp(..) => t,
+            Node::Sum(ts, k) => {
+                let new: Vec<(T, u64)> = ts.iter().map(|&(x, c)| (go(self, x), c)).collect();
+                if new.iter().zip(ts.iter()).all(|(a, b)| a.0 == b.0) { t } else { self.mk_sum(w, new, k) }
+            }
+            Node::Ite(c, a, b) => {
+                let c2 = go(self, c);
+                match self.as_const(c2) {
+                    Some(1) => go(self, a),
+                    Some(_) => go(self, b),
+                    None => {
+                        let (a2, b2) = (go(self, a), go(self, b));
+                        if (c2, a2, b2) == (c, a, b) { t } else { self.ite(c2, a2, b2) }
+                    }
+                }
+            }
+            Node::Not(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.not(a2) }
+            }
+            Node::Extract(a, lo) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.extract(a2, lo, w) }
+            }
+            Node::ZExt(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.zext(a2, w) }
+            }
+            Node::SExt(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.sext(a2, w) }
+            }
+            Node::Load(m, a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.load(m, a2, w / 8) }
+            }
+            Node::Clz(a) => {
+                let a2 = go(self, a);
+                if a2 == a { t } else { self.clz(a2) }
+            }
+            Node::Mul(a, b)
+            | Node::UDiv(a, b)
+            | Node::SDiv(a, b)
+            | Node::And(a, b)
+            | Node::Or(a, b)
+            | Node::Xor(a, b)
+            | Node::Shl(a, b)
+            | Node::LShr(a, b)
+            | Node::AShr(a, b)
+            | Node::Eq(a, b)
+            | Node::Ult(a, b)
+            | Node::Slt(a, b)
+            | Node::Concat(a, b) => {
+                let (a2, b2) = (go(self, a), go(self, b));
+                if (a2, b2) == (a, b) {
+                    t
+                } else {
+                    match node {
+                        Node::Mul(..) => self.mul(a2, b2),
+                        Node::UDiv(..) => self.udiv(a2, b2),
+                        Node::SDiv(..) => self.sdiv(a2, b2),
+                        Node::And(..) => self.and(a2, b2),
+                        Node::Or(..) => self.or(a2, b2),
+                        Node::Xor(..) => self.xor(a2, b2),
+                        Node::Shl(..) => self.shl(a2, b2),
+                        Node::LShr(..) => self.lshr(a2, b2),
+                        Node::AShr(..) => self.ashr(a2, b2),
+                        Node::Eq(..) => self.eq(a2, b2),
+                        Node::Ult(..) => self.ult(a2, b2),
+                        Node::Slt(..) => self.slt(a2, b2),
+                        _ => self.concat(a2, b2),
+                    }
+                }
+            }
+        };
+        memo.insert(t, r);
+        r
+    }
+
     #[track_caller]
     pub fn ite(&mut self, c: T, a: T, b: T) -> T {
         let w = self.width(a);
@@ -1961,6 +2079,33 @@ impl Terms {
                 let n = self.not(c);
                 return self.zext(n, w);
             }
+        }
+        // A choice between truth values is a connective.
+        if w == 1 {
+            match (self.as_const(a), self.as_const(b)) {
+                (Some(1), _) => return self.or(c, b),
+                (Some(_), _) => {
+                    let n = self.not(c);
+                    return self.and(n, b);
+                }
+                (_, Some(0)) => return self.and(c, a),
+                (_, Some(_)) => {
+                    let n = self.not(c);
+                    return self.or(n, a);
+                }
+                _ => {}
+            }
+        }
+        // A choice on the same condition inside a side is already made.
+        if let Node::Ite(c2, x, _) = *self.node(a)
+            && c2 == c
+        {
+            return self.ite(c, x, b);
+        }
+        if let Node::Ite(c2, _, y) = *self.node(b)
+            && c2 == c
+        {
+            return self.ite(c, a, y);
         }
         self.intern(Node::Ite(c, a, b), w)
     }

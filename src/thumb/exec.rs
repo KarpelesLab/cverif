@@ -1142,8 +1142,8 @@ impl Machine {
 
     // ----- memory ---------------------------------------------------------------
 
-    fn address(&self, ctx: &mut Ctx, a: Addr) -> (T, Option<(Reg, T)>) {
-        match a {
+    fn address(&self, ctx: &mut Ctx, a: Addr) -> R<(T, Option<(Reg, T)>)> {
+        Ok(match a {
             Addr::Lit(x) => (ctx.tm.konst(32, x as u64), None),
             Addr::Base {
                 rn,
@@ -1159,10 +1159,13 @@ impl Machine {
                         ctx.tm.shl_c(m, shift as u32)
                     }
                 };
+                // (An address is not left a choice between the sides of a merged region.)
+                let base = ctx.settle(base)?;
                 let sum = ctx.tm.add(base, off);
+                let sum = ctx.settle(sum)?;
                 (if index { sum } else { base }, wback.then_some((rn, sum)))
             }
-        }
+        })
     }
 
     /// Is this access one to a volatile object of the source?  Some(true): it is the next
@@ -1406,7 +1409,7 @@ impl Machine {
                 self.set(rd, v)
             }
             Op::Load { rt, size, signed, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let v = self.rd_mem(ctx, image, a, size);
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
@@ -1416,7 +1419,7 @@ impl Machine {
                 self.set(rt, v)
             }
             Op::Store { rt, size, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let v = self.reg(ctx, rt);
                 let v = ctx.tm.trunc(v, size * 8);
                 self.sp_store = matches!(wb, Some((13, _)));
@@ -1428,7 +1431,7 @@ impl Machine {
                 Flow::Next
             }
             Op::LoadDual { rt, rt2, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let a2 = ctx.tm.add_const(a, 4);
                 let v1 = self.rd_mem(ctx, image, a, 4);
                 let v2 = self.rd_mem(ctx, image, a2, 4);
@@ -1440,7 +1443,7 @@ impl Machine {
                 Flow::Next
             }
             Op::StoreDual { rt, rt2, addr } => {
-                let (a, wb) = self.address(ctx, addr);
+                let (a, wb) = self.address(ctx, addr)?;
                 let a2 = ctx.tm.add_const(a, 4);
                 let (v1, v2) = (self.reg(ctx, rt), self.reg(ctx, rt2));
                 self.sp_store = matches!(wb, Some((13, _)));
@@ -1460,6 +1463,7 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                let base = ctx.settle(base)?;
                 let start = if before {
                     ctx.tm.add_const(base, (4 * n).wrapping_neg())
                 } else {
@@ -1495,6 +1499,7 @@ impl Machine {
             } => {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
+                let base = ctx.settle(base)?;
                 let start = if before {
                     ctx.tm.add_const(base, (4 * n).wrapping_neg())
                 } else {
@@ -2002,6 +2007,17 @@ impl Machine {
             // (The machine code has no undefined behaviour to assume away.)
             clean &= ctx.arm_end(&mark).is_empty();
             self.join = base.join;
+            ctx.merge_note(|| {
+                format!(
+                    "binary arm {start:#x}..{join:#x}: {}",
+                    match &r {
+                        Ok(Exit::Cut(a)) => format!("stops at {a:#x}"),
+                        Ok(Exit::Return) => "returns".into(),
+                        Ok(_) => "leaves".into(),
+                        Err(e) => format!("{e:?}"),
+                    }
+                )
+            });
             ends.push(match r {
                 Ok(Exit::Cut(a)) if a == join => Some(false),
                 Ok(Exit::Return) if join == JOIN_EXIT => Some(true),
@@ -2019,6 +2035,7 @@ impl Machine {
         match done {
             Some(_) => ctx.merges.0 += 1,
             None => {
+                ctx.merge_note(|| format!("binary: not merged at {:#x}", base.pc));
                 ctx.arms.truncate(narms);
                 *self = base;
                 ctx.merges.1 += 1;
@@ -2112,7 +2129,7 @@ impl Machine {
         };
         let mut scratch = Vec::new();
         let mut read = |ctx: &mut Ctx, m: &Mem, addr: T, size: u8| load(ctx, image, m, &mut scratch, addr, size);
-        let Some(mem) = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, &mut read) else {
+        let Some(mem) = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, false, &mut read) else {
             return false;
         };
         self.mem = mem;

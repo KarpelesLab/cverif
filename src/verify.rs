@@ -2984,19 +2984,65 @@ fn locate_blocks(
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    guarded(prog, env, fid, || {
-        // (For the tests of `guarded`.)
-        if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
-            panic!("requested by CVERIF_TEST_PANIC");
-        }
-        verify_following(prog, image, env, fid, opts, &[])
-    })
+    let run = |opts: &Options| {
+        guarded(prog, env, fid, || {
+            // (For the tests of `guarded`.)
+            if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
+                panic!("requested by CVERIF_TEST_PANIC");
+            }
+            verify_following(prog, image, env, fid, opts, &[])
+        })
+    };
+    if !opts.merge {
+        return run(opts);
+    }
+    // Merging conditional regions trades paths for larger terms, and what is then asked of
+    // the prover at once can be harder than the paths were one by one; a few things are
+    // also only recognised on a path that pins a value down.  Where merging pays it pays
+    // quickly, so it gets a part of the budget, and anything short of a proof is decided
+    // by the exploration path by path: the merged one only counts where neither is
+    // complete and it got further.
+    MERGED.with(|m| m.set(0));
+    let merged = run(&Options {
+        work_limit: opts.work_limit / MERGE_SHARE,
+        ..opts.clone()
+    });
+    if merged.report.status == Status::Proved {
+        return merged;
+    }
+    let untouched = MERGED.with(|m| m.get()) == 0;
+    let plain = run(&Options {
+        merge: false,
+        ..opts.clone()
+    });
+    if untouched {
+        // (Nothing was merged: the same exploration, now with the whole budget.)
+        return plain;
+    }
+    let further = |o: &FuncOutcome| o.cov.len() + o.bytes.len();
+    let both_bounded =
+        matches!(merged.report.status, Status::Bounded(_)) && matches!(plain.report.status, Status::Bounded(_));
+    let (mut kept, other) = if both_bounded && further(&merged) > further(&plain) {
+        (merged, plain)
+    } else {
+        (plain, merged)
+    };
+    kept.report.millis += other.report.millis;
+    kept.report.sat_calls += other.report.sat_calls;
+    kept.report.conflicts += other.report.conflicts;
+    kept.report.work += other.report.work;
+    kept
 }
+
+/// The exploration with merged regions gets this fraction of a function's work budget.
+const MERGE_SHARE: u64 = 4;
 
 thread_local! {
     /// The functions the image has at several addresses, for the function being verified
     /// on this thread: (address, name) of every copy.
     static COPIES: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Regions merged while verifying the current function (see `verify_function`).
+    static MERGED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Where the last panic of this thread happened and what it said (see `guarded`).
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// This thread is inside `guarded`: its panics are caught and reported there.
@@ -4003,6 +4049,7 @@ fn verify_attempt(
             .push("nothing reads what the source stores before a loop that never ends".into());
     }
     out.report.hazards = ctx.hazards.iter().copied().collect();
+    MERGED.with(|m| m.set(m.get() + ctx.merges.0));
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",

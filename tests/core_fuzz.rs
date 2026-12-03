@@ -852,6 +852,83 @@ fn substitution_of_known_terms() {
     }
 }
 
+/// Choices on one condition, as state merging builds them (a value that is one thing where
+/// a branch condition holds and another elsewhere, nested and combined), and their
+/// resolution once the condition is decided: `Terms::resolve` must agree with the term it
+/// was given wherever the condition has the value assumed.
+#[test]
+fn merged_choices_exhaustive() {
+    let mut r = Rng::new(seed(9));
+    for round in 0..iters(40) {
+        let w = r.pick(&[2u8, 3, 4]);
+        let cfg = Cfg {
+            widths: vec![1, w, w + 1, 2 * w],
+            sym_widths: vec![1, w],
+            loads: 0,
+            div: false,
+            maxw: 2 * w,
+        };
+        let all: Vec<REnv> = (0..1u64 << (2 * w))
+            .flat_map(|a| [a, a | 1 << 62])
+            .map(|a| REnv {
+                exhaustive: Some(a),
+                ..REnv::new(0)
+            })
+            .collect();
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        for _ in 0..120 {
+            let c = if r.below(3) == 0 { Sym(1, 0) } else { gen_cmp(&mut r, 1, &cfg) };
+            let tw = r.pick(&[w, w, 1]);
+            let g = |r: &mut Rng, w: u8| {
+                let d = r.below(3) as u32;
+                generate(r, w, d, &cfg)
+            };
+            let k = |r: &mut Rng, w: u8| Const(w, edge(r, w));
+            let pick = |a: E, b: E| Ite(bx(c.clone()), bx(a), bx(b));
+            let e = match r.below(10) {
+                0 => pick(pick(g(&mut r, tw), g(&mut r, tw)), g(&mut r, tw)),
+                1 => pick(g(&mut r, tw), pick(g(&mut r, tw), g(&mut r, tw))),
+                2 => pick(k(&mut r, 1), g(&mut r, 1)),
+                3 => pick(g(&mut r, 1), k(&mut r, 1)),
+                4 => bin(B::Eq, pick(k(&mut r, w), g(&mut r, w)), k(&mut r, w)),
+                5 => bin(B::Eq, pick(g(&mut r, w), k(&mut r, w)), k(&mut r, w)),
+                6 => bin(B::Add, pick(g(&mut r, tw), g(&mut r, tw)), pick(g(&mut r, tw), g(&mut r, tw))),
+                7 => {
+                    let both = bin(B::And, c.clone(), gen_cmp(&mut r, 1, &cfg));
+                    Ite(bx(both), bx(pick(g(&mut r, tw), g(&mut r, tw))), bx(g(&mut r, tw)))
+                }
+                8 => Ite(
+                    bx(Un(U::Not, bx(c.clone()))),
+                    bx(g(&mut r, tw)),
+                    bx(pick(g(&mut r, tw), g(&mut r, tw))),
+                ),
+                _ => bin(B::Ult, pick(g(&mut r, w), g(&mut r, w)), pick(k(&mut r, w), g(&mut r, w))),
+            };
+            let what = format!("merged choice w={w} round {round}");
+            assert_sound(&e, &mut tm, &mut sy, &all, &what);
+            let (t, ct) = (build(&e, &mut tm, &mut sy), build(&c, &mut tm, &mut sy));
+            for value in [false, true] {
+                let res = tm.resolve(t, ct, value, &mut HashMap::new());
+                for env in &all {
+                    let (want, tenv) = reference(&[&e, &c], env, &tm, &sy);
+                    if (want[1] == 1) != value {
+                        continue;
+                    }
+                    let got = tm.eval(res, &tenv, &mut HashMap::new());
+                    assert_eq!(
+                        got,
+                        want[0],
+                        "{what}: resolved for condition {value}\n  expr: {e:?}\n  cond: {c:?}\n  term: {}\n  resolved: {}",
+                        tm.show(t),
+                        tm.show(res)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Loads, their pieces and their reassembly: the rules that split and merge memory reads.
 #[test]
 fn constructors_memory_shapes() {

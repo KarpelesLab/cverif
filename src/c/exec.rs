@@ -2341,6 +2341,11 @@ impl<'a> CExec<'a> {
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
             EK::Deref(ptr) => {
                 let (a, bounds) = self.pointer(ctx, ptr)?;
+                let a = ctx.settle(a)?;
+                let bounds = match bounds {
+                    Some((base, size)) => Some((ctx.settle(base)?, size)),
+                    None => None,
+                };
                 // Accessing an object through a pointer that is not suitably aligned for its
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
                 let align = p.align_of(e.ty);
@@ -4079,6 +4084,15 @@ impl<'a> CExec<'a> {
         let rb = arm(self, ctx, false);
         let ub = ctx.arm_end(&mark_b);
         let ncov = base.cov.len();
+        ctx.merge_note(|| {
+            let show = |r: &R<ArmEnd>| match r {
+                Ok(ArmEnd::Val(_)) => "value".to_string(),
+                Ok(ArmEnd::Join) => "join".to_string(),
+                Ok(ArmEnd::Ret(_)) => "return".to_string(),
+                Err(e) => format!("{e:?}"),
+            };
+            format!("source arms: {} / {}", show(&ra), show(&rb))
+        });
         let done = match (ra, rb) {
             (Ok(x), Ok(y)) => match self.join(ctx, cond, &base, a, x, y) {
                 Some((end, cov_a)) => {
@@ -4114,6 +4128,7 @@ impl<'a> CExec<'a> {
         match done {
             Some(_) => ctx.merges.0 += 1,
             None => {
+                ctx.merge_note(|| "source: not merged".into());
                 *self = base;
                 ctx.arm_discard(&mark);
             }
@@ -4179,7 +4194,7 @@ impl<'a> CExec<'a> {
             let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
             ctx.mem_read(m, addr, size, &mut init)
         };
-        self.mem = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, &mut read)?;
+        self.mem = ctx.join_mem(cond, &base.mem, &a.mem, &self.mem, true, &mut read)?;
         // What each arm accessed was accessed where that arm was taken.
         let n = ctx.tm.not(cond);
         let old = base.access_seq;

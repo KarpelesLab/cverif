@@ -206,3 +206,16 @@ int pick(int sel, int x, int y) {
 #endif
     return have ? v + 1 : 0;
 }
+
+/* 12. An arm no defined execution takes: with `c` set the division below is by zero.
+ * Merged or not, the statement in that arm is not covered by any proof. */
+int dead_arm(int c, int x, int y) {
+    int d;
+    if (c) {
+        d = 0; /* DEAD */
+        y += 3; /* DEAD */
+    } else {
+        d = x;
+    }
+    return y / d;
+}
