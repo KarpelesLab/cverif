@@ -1420,6 +1420,7 @@ impl Machine {
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
                 self.leader(next);
+                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1446,6 +1447,7 @@ impl Machine {
                 let z = ctx.tm.eq(v, zero);
                 let c = if nonzero { ctx.tm.not(z) } else { z };
                 self.leader(next);
+                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 if ctx.branch(c)? {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -1520,6 +1522,7 @@ impl Machine {
                         cond = ctx.tm.or(cond, c);
                         j += len as usize;
                     }
+                    ctx.fork_kind = 10;
                     if ctx.branch(cond)? {
                         found = Some((entry, members));
                         break;
@@ -1926,6 +1929,7 @@ impl Machine {
                     (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
                 };
                 let c = self.cond_term(ctx, cond);
+                ctx.fork_kind = 9;
                 if !ctx.branch(c)? {
                     self.pc = next;
                     continue;

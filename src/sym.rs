@@ -118,6 +118,22 @@ impl Default for Limits {
     }
 }
 
+/// Kinds of branch that open a new path, for the profile printed under `CVERIF_DEBUG`.
+pub const FORK_KINDS: [&str; 12] = [
+    "other",
+    "src-logical",
+    "src-cond",
+    "src-if",
+    "src-switch",
+    "src-callee",
+    "src-in-callee",
+    "bin-forward",
+    "bin-backward",
+    "bin-it",
+    "bin-table",
+    "bin-in-callee",
+];
+
 pub struct Ctx {
     pub tm: Terms,
     pub prover: Prover,
@@ -156,6 +172,10 @@ pub struct Ctx {
     pub track_overlaps: bool,
     pub overlaps: Vec<T>,
     pub decisions: Vec<bool>,
+    /// What kind of branch is about to be decided (see `FORK_KINDS`), and how many new
+    /// decisions each kind opened: a profile of where the paths of a function come from.
+    pub fork_kind: usize,
+    pub forks: [u32; FORK_KINDS.len()],
     pub pos: usize,
     pub steps: u64,
     pub limits: Limits,
@@ -206,6 +226,8 @@ impl Ctx {
             track_overlaps: false,
             overlaps: Vec::new(),
             decisions: Vec::new(),
+            fork_kind: 0,
+            forks: [0; FORK_KINDS.len()],
             pos: 0,
             steps: 0,
             limits,
@@ -557,6 +579,7 @@ impl Ctx {
 
     /// Decide a branch condition, forking the path if it is not determined.
     pub fn branch(&mut self, cond: T) -> R<bool> {
+        let kind = std::mem::take(&mut self.fork_kind);
         if let Some(c) = self.tm.as_const(cond) {
             return Ok(c == 1);
         }
@@ -585,6 +608,7 @@ impl Ctx {
                 return Err(Stop::Truncated("branch depth limit".into()));
             }
             self.decisions.push(true);
+            self.forks[kind] += 1;
             true
         };
         self.pos += 1;

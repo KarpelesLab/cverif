@@ -4004,6 +4004,11 @@ fn verify_attempt(
             explored,
             retry.map(|f| &*prog.funcs[f as usize].name)
         );
+        let forks: Vec<String> = (crate::sym::FORK_KINDS.iter().zip(&ctx.forks))
+            .filter(|f| *f.1 > 0)
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect();
+        eprintln!("forks: {}", forks.join(", "));
     }
     out.report.modulo = (job.used.borrow().iter())
         .map(|&f| (prog.funcs[f as usize].name.to_string(), String::new()))

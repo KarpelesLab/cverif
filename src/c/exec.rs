@@ -2546,6 +2546,7 @@ impl<'a> CExec<'a> {
                 let va = self.eval(ctx, a)?;
                 self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
+                ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 1 };
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
                 }
@@ -2557,6 +2558,7 @@ impl<'a> CExec<'a> {
                 let vc = self.eval(ctx, c)?;
                 self.seq_points += 1;
                 let nz = self.truth(ctx, vc, c.ty);
+                ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 2 };
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
                 } else {
@@ -3029,6 +3031,7 @@ impl<'a> CExec<'a> {
                         }
                         let k = ctx.tm.konst(32, (addr | 1) as u64);
                         let same = ctx.tm.eq(v, k);
+                        ctx.fork_kind = 5;
                         if ctx.branch(same)? {
                             known = Some(id as u32);
                             break;
@@ -3443,7 +3446,10 @@ impl<'a> CExec<'a> {
                 // Calling a function through a pointer to an incompatible type is undefined.
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
-            } else if ctx.branch(c)? {
+            } else if {
+                ctx.fork_kind = 5;
+                ctx.branch(c)?
+            } {
                 return Ok(Some(id));
             }
         }
@@ -3925,6 +3931,7 @@ impl<'a> CExec<'a> {
                 Term::Br(c, t, f) => {
                     let v = self.eval(ctx, c)?;
                     let nz = self.truth(ctx, v, c.ty);
+                    ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 3 };
                     let taken = ctx.branch(nz)?;
                     if self.frames.len() == 1 {
                         self.last_br = Some((b, taken));
@@ -3945,6 +3952,7 @@ impl<'a> CExec<'a> {
                             let span = ctx.tm.konst(w, hi.wrapping_sub(*lo));
                             ctx.tm.ule(d, span)
                         };
+                        ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
                         if ctx.branch(c)? {
                             target = *blk;
                             break;
