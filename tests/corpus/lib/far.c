@@ -18,4 +18,9 @@ int use(int a) { return far_add(a, 2) + near_mul(a); }
 #endif
 int use2(int a) { return far_twice(a) - far_add(1, a); }
 __attribute__((section(".far"))) int back(int a) { return near_mul(a) + 5; }
+/* A function of the source that is nothing but a jump to another one is not a stub: it has
+   an address of its own, and the program tells the two apart. */
+int twin(int a) { return near_mul(a); }
+int is_twin(int (*f)(int)) { return f == twin; }
+int via(int k, int a) { return (k ? twin : near_mul)(a) + is_twin(k ? twin : near_mul); }
 void _start(void) { for (;;) {} }

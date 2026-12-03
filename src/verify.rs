@@ -5133,7 +5133,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             env.set_func(f, Some(a));
         }
     }
+    // (A function of the source that only jumps to another one is a function, with an
+    // address of its own that the program may compare and store; a stub is code the source
+    // does not have.)
     env.veneers = veneers(image);
+    env.veneers
+        .retain(|at, _| !env.addr_to_func.contains_key(at) && !env.copies.contains_key(at));
     crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
     aliases(prog, image, &mut env);

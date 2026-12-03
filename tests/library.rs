@@ -264,7 +264,17 @@ fn linker_stubs_are_calls_to_their_targets() {
         let r = check(&elf, "far.c");
         let d = describe(&r);
         assert_eq!(r.veneers, 3, "{cpu}:\n{d}");
-        for f in ["far_add", "far_twice", "near_mul", "use", "use2", "back"] {
+        for f in [
+            "far_add",
+            "far_twice",
+            "near_mul",
+            "use",
+            "use2",
+            "back",
+            "twin",
+            "is_twin",
+            "via",
+        ] {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
             assert!(func(&r, f).unconditional, "{cpu} {f}:\n{d}");
         }
