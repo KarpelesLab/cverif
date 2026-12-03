@@ -945,6 +945,111 @@ fn can_bind(ctx: &mut Ctx, base: T, bb: T, name: &str, what: &str) -> R<()> {
     )))
 }
 
+/// A value the function leaves behind (its result, or something it stored) that is computed
+/// from the address of one of its local variables, as a routine that measures the stack does.
+/// The standard does not say where a local lives, so the source's value is whatever the
+/// implementation's choice of address makes it: the binary is right if its value is the
+/// source's for *some* place in its own frame that could hold the variable.  Such a place is
+/// looked for (an input on which the two sides agree gives the candidate), checked (a fixed
+/// offset from the entry stack pointer, inside the frame the function's code can allocate,
+/// aligned for the type, apart from the places of the other locals whose address is out),
+/// and then the two addresses are one: every later comparison on the path uses the same place.
+/// The candidate may be a wrong guess when the value does not determine the place: a
+/// difference found after binding is therefore not reported as one (see `eq_at_return`).
+fn bind_dangling(ctx: &mut Ctx, job: &Job, cx: &crate::c::exec::CExec, esc: &mut Escapes, c: T, b: T, what: &str) -> R<()> {
+    for _ in 0..4 {
+        let mut found = None;
+        let (mut seen, mut stack) = (HashSet::new(), vec![c]);
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if ctx.private_bases.contains(&x) && !ctx.bound.contains(&x) {
+                found = Some(x);
+                break;
+            }
+            stack.extend(crate::bv::Prover::children_of(ctx.tm.node(x)));
+        }
+        let Some(base) = found else { return Ok(()) };
+        let Some((size, align, name)) = cx.local_shapes.get(&base).cloned() else {
+            return Ok(());
+        };
+        let name = name.trim_start_matches('&');
+        let differ = ctx.tm.ne(c, b);
+        let Err(Some(env)) = ctx.check(differ) else { return Ok(()) };
+        let sp0 = job.regs[13];
+        let mut memo = Default::default();
+        let d = ctx.tm.eval(base, &env, &mut memo).wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
+        let d = d as u32 as i32 as i64;
+        let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+        let depth = (job.env.func_addr[job.fid as usize]).map_or(0, |a| frame_depth(job.image, a));
+        if d + size as i64 > top
+            || d < -depth
+            || esc.map.values().any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
+        {
+            return Ok(());
+        }
+        let bb = ctx.tm.add_const(sp0, d as u64);
+        // (The stack pointer is aligned to 8 bytes at the entry of a function.)
+        if d.rem_euclid(align as i64) != 0 || can_bind(ctx, base, bb, name, what).is_err() {
+            return Ok(());
+        }
+        esc.map.insert(base, (bb, d, size));
+        let same = ctx.tm.eq(base, bb);
+        ctx.pc.push(same);
+        ctx.bound.insert(base);
+        ctx.bound.insert(sp0);
+    }
+    Ok(())
+}
+
+/// How far below its entry stack pointer the function at `addr` can bring the stack pointer
+/// by its own instructions: the sum of everything they subtract from it (an over-estimate of
+/// the frame), or the whole span when the stack pointer is set in a way this does not follow.
+fn frame_depth(image: &Image, addr: u32) -> i64 {
+    use crate::thumb::decode::{Addr, DpOp, Offset, Op, Operand, decode};
+    let Some(f) = image.func_at(addr & !1) else { return 0 };
+    let (mut a, end, mut depth) = (f.addr, f.addr + f.size, 0i64);
+    while a < end {
+        if image.is_data_in_code(a) {
+            a += 2;
+            continue;
+        }
+        let Some(insn) = image.read(a, 4).or_else(|| image.read(a, 2)).and_then(|b| decode(b, a, false)) else {
+            break;
+        };
+        match insn.op {
+            Op::StoreMulti { rn: 13, regs, wback: true, .. } => depth += 4 * regs.count_ones() as i64,
+            Op::Dp { op: DpOp::Sub, rd: Some(13), rn: Some(13), src: Operand::Imm { value, .. }, .. } => {
+                depth += value as i64
+            }
+            Op::Dp { op: DpOp::Add, rd: Some(13), rn: Some(13), src: Operand::Imm { .. }, .. } => {}
+            Op::Store { addr: Addr::Base { rn: 13, offset: Offset::Imm(o), wback: true, .. }, .. }
+            | Op::StoreDual { addr: Addr::Base { rn: 13, offset: Offset::Imm(o), wback: true, .. }, .. } => {
+                depth += (-(o as i64)).max(0)
+            }
+            Op::Dp { rd: Some(13), .. } | Op::Load { rt: 13, .. } => return FRAME_SPAN as i64,
+            _ => {}
+        }
+        a += insn.len as u32;
+    }
+    depth
+}
+
+/// Compare a value the function leaves behind, which may depend on where a local lives.
+fn eq_at_return(ctx: &mut Ctx, job: &Job, cx: &crate::c::exec::CExec, esc: &mut Escapes, c: T, b: T, what: &str) -> R<()> {
+    if !ctx.mentions_unbound_private(c) {
+        return prove_eq(ctx, c, b, what);
+    }
+    bind_dangling(ctx, job, cx, esc, c, b, what)?;
+    match prove_eq(ctx, c, b, what) {
+        Err(Stop::Mismatch(..)) => Err(Stop::Unsupported(format!(
+            "{what}: the address of a local object escapes"
+        ))),
+        r => r,
+    }
+}
+
 /// The place the binary gives an object whose address a callee receives is aligned as the
 /// object's type requires: the callee, compiled for that type, may rely on it (and an
 /// unaligned word access faults on ARMv6-M).
@@ -2373,7 +2478,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                                 let _ = ctx.unique_value(m.regs[0]);
                                 ctx.prover.budget = full;
                             }
-                            prove_eq(ctx, expect, m.regs[0], "return value")?;
+                            eq_at_return(ctx, job, &cx, &mut esc, expect, m.regs[0], "return value")?;
                         }
                     }
                 }
@@ -2385,7 +2490,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     &cx.mem.exposed,
                     &m,
                     "memory at return",
-                    &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    &mut |ctx, c, b, what| eq_at_return(ctx, job, &cx, &mut esc, c, b, what),
                 )?;
                 for r in (4..=11).chain([13]) {
                     let name = if r == 13 { "sp".to_string() } else { format!("r{r}") };

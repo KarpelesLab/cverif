@@ -423,3 +423,12 @@ fn objects_handed_to_a_callee_are_aligned() {
 fn structure_split_into_its_members() {
     case("split", &["get2", "get3"], &["set", "get"]);
 }
+
+/// A result computed from the address of a local (a routine that measures the stack) is
+/// right for any place in the function's own frame that could hold the local, and for no
+/// other address.  A pointer into a local reaches no further than the local: the binary's
+/// reads past it (of whatever the frame holds there) are not compared.
+#[test]
+fn values_computed_from_the_address_of_a_local() {
+    case("dangling", &["usage2", "mark2", "put2"], &["usage", "mark"]);
+}

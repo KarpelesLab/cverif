@@ -687,6 +687,23 @@ impl<'a> CEnv<'a> {
             }
         }
         self.no_store.clear();
+        // Nothing the program may store to lives in memory the image marks read-only: what is
+        // there is code, objects defined `const`, string literals and the compiler's own
+        // constants.  (Taken as a whole where that is a handful of ranges; an object file
+        // with a section per function has too many to state for every store.)
+        let mut ro = self.ro_segments.clone();
+        ro.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (lo, hi) in ro {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 + 64 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        if merged.len() <= 4 {
+            self.no_store = merged;
+            return;
+        }
         for i in 0..self.rom_ranges.len() {
             let (lo, hi) = self.rom_ranges[i];
             let seg = self.ro_segments.iter().find(|s| lo >= s.0 && hi <= s.1);
@@ -1257,6 +1274,8 @@ pub struct CExec<'a> {
     consts_ready: HashSet<u32>,
     /// Private objects holding string literals that were not located in the image: base -> string index.
     pub str_bases: HashMap<T, u32>,
+    /// Every local variable created on this path, live or not: base -> (size, alignment, name).
+    pub local_shapes: HashMap<T, (u32, u32, String)>,
     /// Live local objects: base -> (size, name).
     objs: HashMap<T, (u32, String)>,
     /// Declared types of the local variables among them.
@@ -1402,6 +1421,7 @@ impl<'a> CExec<'a> {
             consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
             objs: HashMap::new(),
+            local_shapes: HashMap::new(),
             obj_types: HashMap::new(),
             obj_aligns: HashMap::new(),
             dyn_objs: HashMap::new(),
@@ -1477,6 +1497,14 @@ impl<'a> CExec<'a> {
     }
 
     fn check_bounds(&mut self, ctx: &mut Ctx, addr: T, size: u32, bounds: Bounds) -> R<()> {
+        // A pointer computed from the address of a local variable designates that variable
+        // or nothing: arithmetic that leaves the object (but for one past its end) and an
+        // access outside it are undefined (C11 6.5.6p8), whatever route the value took.
+        let bounds = bounds.or_else(|| {
+            let (base, _) = ctx.private_split(addr)?;
+            let n = self.objs.get(&base)?.0;
+            (n > 0 && self.obj_types.contains_key(&base)).then_some((base, n))
+        });
         let Some((base, osize)) = bounds else { return Ok(()) };
         if size > osize {
             return Err(Stop::Undefined);
@@ -2973,6 +3001,9 @@ impl<'a> CExec<'a> {
                     && n <= MAX_MEM_INLINE
                 {
                     let dst = vals[0].0;
+                    if n > 0 {
+                        self.not_const_object(ctx, dst, n as u32);
+                    }
                     if &*f.name == "memset" {
                         let byte = ctx.tm.trunc(vals[1].0, 8);
                         mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
@@ -3500,6 +3531,10 @@ impl<'a> CExec<'a> {
         for (i, l) in f.locals.iter().enumerate() {
             let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
             let base = ctx.private_base(&name);
+            if let Some(size) = p.size_of(l.ty) {
+                self.local_shapes
+                    .insert(base, (size, p.align_of(l.ty).clamp(1, 8), name.clone()));
+            }
             self.objs.insert(base, (p.size_of(l.ty).unwrap_or(0), name));
             self.obj_types.insert(base, l.ty);
             self.obj_aligns.insert(base, p.align_of(l.ty).clamp(1, 8));
