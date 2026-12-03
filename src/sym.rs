@@ -68,6 +68,11 @@ pub struct Exposed {
     pub dyn_size: Option<T>,
     /// First world-memory snapshot in which the address may be found.
     pub since: u32,
+    /// Another term for `base` that the path condition makes equal to it: the source's
+    /// object, for the binary's copy of an object both sides share.  Reads through pointers of
+    /// unknown target are then expressed relative to it, as the source's are, so that the
+    /// two sides build the same terms where they read the same bytes.
+    pub alias: Option<T>,
 }
 
 /// Memory of one side: a write log for "world" memory (anything reachable by the
@@ -1330,6 +1335,33 @@ impl Ctx {
                     })
                     .cloned()
                     .collect();
+                let (inside, log) = match e.alias {
+                    // Every entry placed at a constant offset from the object moves to the
+                    // same offset from the alias, which is the same address.
+                    Some(alias) if e.dyn_size.is_none() => {
+                        let moved = Exposed {
+                            base: alias,
+                            alias: None,
+                            ..e.clone()
+                        };
+                        let inside = self.inside(addr, &moved);
+                        let log: Vec<Write> = (log.into_iter())
+                            .map(|mut w| {
+                                if let Some(d) = self.tm.const_diff(w.addr, e.base) {
+                                    w.addr = self.tm.add_const(alias, d);
+                                }
+                                if let Some((g, n)) = w.guard
+                                    && g == e.base
+                                {
+                                    w.guard = Some((alias, n));
+                                }
+                                w
+                            })
+                            .collect();
+                        (inside, log)
+                    }
+                    _ => (inside, log),
+                };
                 let inner = self.read_log(&log, log.len(), addr, size, init);
                 v = self.tm.ite(inside, inner, v);
             }
@@ -1486,11 +1518,19 @@ impl Ctx {
         let sel = if e.size == 1 {
             e.val
         } else {
-            let vw = self.tm.width(e.val);
-            let d8 = self.tm.scale(d, 8);
-            let amt = self.tm.resize(d8, vw, false);
-            let sh = self.tm.lshr(e.val, amt);
-            self.tm.trunc(sh, 8)
+            // The byte at offset `d` of the stored value, which is only used where `d` is
+            // below the size of the store: there `d` is its own low bits, and a choice among
+            // the bytes is a much smaller formula than a shift by a 32-bit amount.
+            let bits = (e.size as u32).next_power_of_two().trailing_zeros() as u8;
+            let low = self.tm.extract(d, 0, bits);
+            let mut sel = self.tm.extract(e.val, 0, 8);
+            for k in 1..e.size {
+                let kk = self.tm.konst(bits, k as u64);
+                let is = self.tm.eq(low, kk);
+                let byte = self.tm.extract(e.val, k * 8, 8);
+                sel = self.tm.ite(is, byte, sel);
+            }
+            sel
         };
         if self.implied(inside) {
             return sel;

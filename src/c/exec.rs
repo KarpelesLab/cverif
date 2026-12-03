@@ -2430,6 +2430,10 @@ const MAX_ACCESSES: usize = 96;
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
 
+/// A local of the function under verification at a call that may return twice: (index among
+/// the function's locals, size in bytes, value at the call, value after the return).
+pub type RtLocal = (u32, u8, T, T);
+
 #[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
@@ -2443,10 +2447,40 @@ pub struct CExec<'a> {
     pub fell_off: bool,
     /// Such calls made from activations still running: (index of the event, depth).
     rt_open: Vec<(usize, usize)>,
-    /// After such a call the path (reads, writes) a volatile local.  Unlike other locals it
-    /// has, after the second return, the value last stored: not the one of the first return
-    /// that the proof of the path assumes.
-    pub rt_volatile: (bool, bool),
+    /// After such a call the path reads (`false`) or writes (`true`) a volatile local.
+    /// Unlike other locals it has, after the second return, the value last stored: not the
+    /// one of the first return.  The local is named by its index among the locals of the
+    /// function under verification when the path models its value at the second return (see
+    /// `rt_model`), None otherwise.
+    pub rt_volatile: Vec<(Option<u32>, bool)>,
+    /// Locals of the function under verification whose value at a second return is the value
+    /// they have when the later call jumps back, on both sides (see `verify::RtPath`):
+    /// (index among the function's locals, size in bytes).  Set by the verifier before the
+    /// path runs.
+    pub rt_model: std::rc::Rc<[(u32, u8)]>,
+    /// Locals that may be worth modelling so (volatile, or assigned somewhere besides their
+    /// declaration): their values are recorded at the calls that may return twice.
+    pub rt_cands: std::rc::Rc<[(u32, u8)]>,
+    /// The values of the modelled locals are recorded at every call, not only after a call
+    /// that may return twice on this path: the path starts inside a loop, after such a call
+    /// made in an earlier iteration.
+    pub rt_watch_all: bool,
+    /// A call that may return twice was made by the function under verification itself.
+    rt_seen: bool,
+    /// The path only needs to reach the first such call (see `verify::rt_probe`): it stops
+    /// there.
+    pub rt_probe: bool,
+    /// Locals of the function under verification assigned since the last such call.  One
+    /// that is not volatile has an indeterminate value after a second return to that call
+    /// or to an earlier one (C11 7.13.2.1p3): its frame cell need not hold its value then.
+    rt_dirty: Vec<u32>,
+    /// Values of the modelled locals when a call is made: (event, [(local, value)]).
+    pub rt_snaps: Vec<(usize, Vec<(u32, T)>)>,
+    /// At each call that may return twice made by the function under verification:
+    /// (event, [(local, size, value at the call, value after the return)]).  The candidates
+    /// (`rt_cands`) are listed with both values the same; the modelled locals, on the path
+    /// where the call returns a second time, with an unknown for the second.
+    pub rt_locals: Vec<(usize, Vec<RtLocal>)>,
     /// Coverage points reached on this path.
     pub cov: Vec<u32>,
     frames: Vec<Frame>,
@@ -2782,7 +2816,15 @@ impl<'a> CExec<'a> {
             rt_ended: Vec::new(),
             fell_off: false,
             rt_open: Vec::new(),
-            rt_volatile: (false, false),
+            rt_volatile: Vec::new(),
+            rt_model: std::rc::Rc::from([]),
+            rt_cands: std::rc::Rc::from([]),
+            rt_watch_all: false,
+            rt_seen: false,
+            rt_probe: false,
+            rt_dirty: Vec::new(),
+            rt_snaps: Vec::new(),
+            rt_locals: Vec::new(),
             cov: Vec::new(),
             frames: Vec::new(),
             prev: Vec::new(),
@@ -3341,12 +3383,49 @@ impl<'a> CExec<'a> {
 
     /// Note an access to a volatile local made after a call that may return twice.
     fn note_rt_volatile(&mut self, lv: &Expr, write: bool) {
-        if (!self.rt_open.is_empty() || !self.rt_ended.is_empty()) && self.prog().is_volatile(lv.ty) {
-            match write {
-                true => self.rt_volatile.1 = true,
-                false => self.rt_volatile.0 = true,
+        if (!self.rt_open.is_empty() || !self.rt_ended.is_empty() || self.rt_watch_all)
+            && self.prog().is_volatile(lv.ty)
+        {
+            // (Modelled only where every such call on the path was made by the function
+            // under verification, whose locals the model covers.)
+            let own = self.frames.len() == 1 && self.rt_ended.is_empty() && self.rt_open.iter().all(|o| o.1 == 1);
+            let local = match lv.kind {
+                EK::Local(i) if own && self.rt_model.iter().any(|m| m.0 == i) => Some(i),
+                _ => None,
+            };
+            if !self.rt_volatile.contains(&(local, write)) {
+                self.rt_volatile.push((local, write));
             }
         }
+    }
+
+    /// Note an assignment to a local of the function under verification (see `rt_dirty`).
+    fn note_rt_write(&mut self, lv: &Expr) {
+        if let EK::Local(i) = lv.kind
+            && self.frames.len() == 1
+            && !self.rt_dirty.contains(&i)
+        {
+            self.rt_dirty.push(i);
+        }
+    }
+
+    /// The values of the given locals of the function under verification (those whose
+    /// address no callee has seen).
+    fn rt_values(&mut self, ctx: &mut Ctx, which: &[(u32, u8)]) -> Vec<(u32, u8, T)> {
+        let Some(frame) = self.frames.first() else {
+            return Vec::new();
+        };
+        let bases: Vec<(u32, u8, T)> = (which.iter())
+            .filter_map(|&(i, size)| Some((i, size, *frame.locals.get(i as usize)?)))
+            .filter(|(_, _, b)| !self.escaped.contains(b) && !self.mem.exposed.iter().any(|e| e.base == *b))
+            .collect();
+        let env = self.env;
+        let epoch = self.mem.epoch;
+        let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        bases
+            .into_iter()
+            .map(|(i, size, b)| (i, size, ctx.mem_read(&self.mem, b, size, &mut init)))
+            .collect()
     }
 
     fn volatile_size(&self, lv: &Expr) -> R<u8> {
@@ -4278,6 +4357,7 @@ impl<'a> CExec<'a> {
                     return Ok(v);
                 }
                 self.note_rt_volatile(lv, true);
+                self.note_rt_write(lv);
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     no_partial_overlap(ctx, addr, v, size);
@@ -4321,6 +4401,7 @@ impl<'a> CExec<'a> {
                     self.note_rt_volatile(lv, false);
                     self.note_rt_volatile(lv, true);
                 }
+                self.note_rt_write(lv);
                 // In `a op= b` the value of `a` is read and `b` is evaluated in either order.
                 let t0 = self.activity();
                 let ahead = ctx.order & crate::sym::ORDER_COMPOUND != 0;
@@ -5271,7 +5352,41 @@ impl<'a> CExec<'a> {
         }
         if twice && let Some(ev) = self.events.last_mut() {
             ev.returns_twice = true;
-            self.rt_open.push((self.events.len() - 1, self.frames.len()));
+            let k = self.events.len() - 1;
+            self.rt_open.push((k, self.frames.len()));
+            if self.frames.len() == 1
+                && let Some(r) = r
+            {
+                self.rt_seen = true;
+                self.rt_dirty.clear();
+                let cands = self.rt_cands.clone();
+                let mut list: Vec<RtLocal> = (self.rt_values(ctx, &cands).into_iter())
+                    .map(|(i, n, v)| (i, n, v, v))
+                    .collect();
+                let model = self.rt_model.clone();
+                let modelled = self.rt_values(ctx, &model);
+                if !modelled.is_empty() {
+                    // A second return never yields zero: decide here which return this is,
+                    // and after the second give each modelled local the value it has when
+                    // the later call jumps back, unknown here and the same on both sides.
+                    let w = ctx.tm.width(r);
+                    let zero = ctx.tm.konst(w, 0);
+                    let first = ctx.tm.eq(r, zero);
+                    if !ctx.branch(first)? {
+                        let frame = self.frames[0].locals.clone();
+                        for (i, size, old) in modelled {
+                            let u = ctx.event_sym(&format!("rt{k}.{i}"), size * 8);
+                            ctx.mem_write(&mut self.mem, frame[i as usize], size, u);
+                            list.retain(|c| c.0 != i);
+                            list.push((i, size, old, u));
+                        }
+                    }
+                }
+                self.rt_locals.push((k, list));
+                if self.rt_probe {
+                    return Err(Stop::Halt);
+                }
+            }
         }
         let had = r.is_some();
         let r = self.event_result(ctx, ret_ty, r)?;
@@ -5465,6 +5580,17 @@ impl<'a> CExec<'a> {
     ) -> Option<T> {
         let name = self.env.canon.get(name).map_or(name, |n| n.as_str());
         let k = self.events.len();
+        if (self.rt_seen || self.rt_watch_all) && !self.rt_model.is_empty() {
+            // The callee may jump back to a call that may return twice: the binary must then
+            // hold the values the modelled locals have now (see `verify::RtPath`).
+            let p = self.prog();
+            let f = &p.funcs[self.frames[0].func as usize];
+            let model: Vec<(u32, u8)> = (self.rt_model.iter().copied())
+                .filter(|&(i, _)| !self.rt_dirty.contains(&i) || p.is_volatile(f.locals[i as usize].ty))
+                .collect();
+            let vals = self.rt_values(ctx, &model);
+            self.rt_snaps.push((k, vals.into_iter().map(|v| (v.0, v.2)).collect()));
+        }
         let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.events.push(Event {
@@ -5637,6 +5763,7 @@ impl<'a> CExec<'a> {
                     size: e.size,
                     dyn_size: e.dynamic.as_ref().map(|d| d.size),
                     since: self.mem.epoch + 1,
+                    alias: None,
                 });
             }
         }

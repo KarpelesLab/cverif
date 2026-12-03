@@ -52,8 +52,11 @@
 //! The source side decides a `switch` of more than four ordered cases by halving, so an arm is
 //! a path of depth log2(cases), not of depth cases.
 //!
-//! Not done: a loop that calls a function that may return twice (a bytecode interpreter inside
-//! its exception region), several addresses of the binary for one loop head of the source
+//! A loop that calls a function that may return twice (a bytecode interpreter inside its
+//! exception region) is proved like any other, with what the second return needs: see
+//! `verify::RtPath`.
+//!
+//! Not done: several addresses of the binary for one loop head of the source
 //! (jump threading at `-O2`), and loops inside a callee the binary inlined.
 //!
 //! # What is assumed rather than guessed
@@ -797,14 +800,19 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
 
 /// Could `t` be the address of (part of) a private object?  Indeterminate contents of private
 /// memory are values, not addresses.
-fn may_point_private(ctx: &Ctx, t: T) -> bool {
+pub(super) fn may_point_private(ctx: &Ctx, t: T) -> bool {
+    may_point_private_besides(ctx, t, &[])
+}
+
+/// The same, for private objects other than those listed.
+fn may_point_private_besides(ctx: &Ctx, t: T, allowed: &[T]) -> bool {
     let mut seen = HashSet::new();
     let mut stack = vec![t];
     while let Some(x) = stack.pop() {
         if !seen.insert(x) {
             continue;
         }
-        if ctx.private_bases.contains(&x) {
+        if ctx.private_bases.contains(&x) && !allowed.contains(&x) {
             return true;
         }
         if let Node::Load(m, _) = ctx.tm.node(x)
@@ -915,6 +923,15 @@ fn extents(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>) -> Option<Vec<(T, i64, u
             continue;
         }
         for e in &mem.private[&base] {
+            // A store through a pointer of unknown target that may land in an exposed object:
+            // somewhere in that object, all of whose bytes are then locations.
+            if let Some((g, size)) = e.guard
+                && size != crate::sym::DYN_GUARD
+                && let Some(d) = ctx.tm.const_diff(g, base)
+            {
+                out.push((base, d as u32 as i32 as i64, size));
+                continue;
+            }
             let d = ctx.tm.const_diff(e.addr, base)?;
             out.push((base, d as u32 as i32 as i64, e.size as u32));
         }
@@ -1593,6 +1610,23 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
             }
         }
     }
+    // The frame cell of a local whose value at a second return is modelled holds that local
+    // at every call (see `verify::RtPath`): a guess worth trying at every cut point, whatever
+    // the path explored shows (the local may be a constant there that the cell holds as an
+    // input the path pins).
+    for &(i, size, off) in job.rt_map.borrow().iter().flatten() {
+        let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, f.locals[i as usize].name));
+        let place = |l: &Loc, b: T, o: i64| matches!(l.place, Place::Mem { base, off, size: n } if base == b && off == o && n == size);
+        let Some(j) = c_locs.iter().position(|l| place(l, base, 0)) else {
+            continue;
+        };
+        if let Some(l) = m_locs.iter_mut().find(|l| place(l, job.regs[13], off))
+            && !matches!(l.cands.first(), Some(Cand::Obj(..)))
+            && !l.cands.iter().any(|c| matches!(c, Cand::Rel(k, View::Same) if *k == j))
+        {
+            l.cands.push(Cand::Rel(j, View::Same));
+        }
+    }
     // The branch condition under which the cut block is entered.
     let mut pred = None;
     let mut pred_exprs = Vec::new();
@@ -1834,7 +1868,21 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         match l.cands.first() {
             Some(_) => {}
             None => {
-                if may_point_private(ctx, cvals[i]) {
+                // (An address of an object external code can reach is a value the start
+                // state's unknowns may have: see `start_state`.)
+                let exposed: Vec<T> = cut.exposed.iter().map(|e| e.base).collect();
+                if may_point_private_besides(ctx, cvals[i], &exposed) {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        let Place::Mem { base, .. } = l.place else {
+                            unreachable!()
+                        };
+                        eprintln!(
+                            "  source {i} {} {:?} = {}",
+                            ctx.tm.show(base),
+                            l.place,
+                            ctx.tm.show(cvals[i])
+                        );
+                    }
                     return Err(fail(
                         "a pointer to a local object changes in the loop in a way that is not understood",
                     ));
@@ -1888,12 +1936,18 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     // checked for that.
                     match l.place {
                         Place::Reg(r @ (0..=12 | 14)) => {
+                            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && cut.stale >> r & 1 == 0 {
+                                eprintln!("  stale r{r} = {}", ctx.tm.show(got));
+                            }
                             if cut.stale >> r & 1 == 0 {
                                 cut.stale |= 1 << r;
                                 cut.grew = true;
                             }
                         }
                         _ => {
+                            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                                eprintln!("  machine {i} {:?} = {}", l.place, ctx.tm.show(got));
+                            }
                             return Err(fail(
                                 "a stack address changes in the loop in a way that is not understood",
                             ));
@@ -2016,6 +2070,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             size: e.size,
             dyn_size: None,
             since: 0,
+            alias: None,
         });
     }
     // A location with several candidates standing starts with the value the first gives it
@@ -2103,6 +2158,34 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     })
 }
 
+/// Arrivals at a loop head on paths where a call that may return twice may have returned a
+/// second time (`verify::RtReader`).  The state at such an arrival was computed from the
+/// state of the first return, which differs from the true one in the frame cells written
+/// after the call (the jump back does not restore the frame).  What the relation of the loop
+/// head says about the binary's frame is a claim about those cells, so each cell it
+/// constrains counts as read after the call: `rt_conflict` then requires that no path writes
+/// it after the call.  (Recorded once the relation is final; the cells of objects external
+/// code can reach and those of modelled locals are the same on both sides already.)
+fn rt_arrivals_read(job: &Job, cuts: &[Cut], arrivals: &[(usize, Vec<RtReader>)]) {
+    let sp0 = job.regs[13];
+    for (j, readers) in arrivals {
+        let cut = &cuts[*j];
+        let cells: Vec<(i64, u8)> = (cut.m_locs.iter())
+            .filter(|l| !l.cands.is_empty() && !matches!(l.cands[0], Cand::Obj(..)))
+            .filter_map(|l| match l.place {
+                Place::Mem { base, off, size } if base == sp0 => Some((off, size)),
+                _ => None,
+            })
+            .filter(|&(off, size)| {
+                !(cut.exposed.iter()).any(|e| off >= e.at && off + size as i64 <= e.at + e.size as i64)
+            })
+            .collect();
+        for r in readers {
+            r.record(job, &cells);
+        }
+    }
+}
+
 /// Try to prove the function with the given cut points.  Err: the attempt failed.
 fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) -> Result<Proof, Failure> {
     let mut step = false;
@@ -2124,6 +2207,8 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
         // that the one path explored did not change, as most arms of a dispatch loop leave
         // most variables alone).  The failure counts only if the round refutes nothing.
         let mut pending: Option<Stop> = None;
+        // Arrivals after a call that may have returned a second time on the path.
+        let mut rt_arrivals: Vec<(usize, Vec<RtReader>)> = Vec::new();
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
@@ -2162,12 +2247,20 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                     sync: None,
                     visits: false,
                     prefix: None,
+                    probe: false,
                 };
                 match run_seg(ctx, job, &ctl) {
                     Ok(mut end) => {
                         if let Some(j) = start
                             && end.m.first_reads.get() & cuts[j].stale != 0
                         {
+                            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                                eprintln!(
+                                    "  stale read from cut {j}: {:#x} (path ends at {:?})",
+                                    end.m.first_reads.get() & cuts[j].stale,
+                                    end.cut
+                                );
+                            }
                             return Err(fail(
                                 "a stack address changes in the loop in a way that is not understood",
                             ));
@@ -2176,6 +2269,9 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                             let j = blocks.iter().position(|&x| x == b).expect("a cut block");
                             if cuts[j].m_pc != pc {
                                 return Err(fail("the two sides arrive at different loops"));
+                            }
+                            if !end.rt_readers.is_empty() {
+                                rt_arrivals.push((j, std::mem::take(&mut end.rt_readers)));
                             }
                             match arrive(ctx, job, &mut cuts[j], &mut end) {
                                 Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
@@ -2251,6 +2347,9 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
             changed |= std::mem::take(&mut cut.grew);
         }
         if !changed {
+            if pending.is_none() {
+                rt_arrivals_read(job, cuts, &rt_arrivals);
+            }
             return match pending {
                 Some(e) => Err(e),
                 None => Ok(proof),
@@ -2540,7 +2639,13 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                                     lead,
                                     ratio: 1,
                                 };
-                                let score = (nc + 1 - lead).abs_diff(nm) * 4 + order + 3 * usize::from(!is_back);
+                                // (A place the path passed once is not shown to be in the
+                                // loop's every iteration: an arm of a dispatch loop the path
+                                // took on its way out.)
+                                let score = (nc + 1 - lead).abs_diff(nm) * 4
+                                    + order
+                                    + 3 * usize::from(!is_back)
+                                    + 4 * usize::from(nc < 2 || nm < 2);
                                 pairs.push((score + 2 * (lead - 1), pair));
                                 break;
                             }
@@ -2562,6 +2667,9 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                 }
                 pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
                 pairs.truncate(if stage == 0 { 8 } else { 30 });
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!("loop head {} pairs {:x?}", l.head, pairs);
+                }
                 if !pairs.is_empty() {
                     per_loop.push(pairs.into_iter().map(|p| p.1).collect());
                 }

@@ -180,6 +180,8 @@ const PROVED: &[(&str, &str, &[&str])] = &[
     ("vm_state", "gcc", &["-Os"]),
     ("scan", "gcc", &["-Os"]),
     ("scan", "clang", &["-Os", "-O2"]),
+    ("vm_exc", "gcc-m3", &["-Os"]),
+    ("vm_exc", "clang", &["-Os"]),
 ];
 
 #[test]

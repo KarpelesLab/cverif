@@ -113,9 +113,10 @@ fn scan_back_from_the_end() {
 
 /// Protected calls: the right binary is proved, and no binary with one change is.  `counted`
 /// keeps a volatile local across the jump back, which the comparison of the first return
-/// cannot vouch for: it is never proved, and the binary that returns the value of the first
-/// return (mutant 4) must not be either.  (Found here: it was, when it kept that value in a
-/// register and so never read the frame.)
+/// cannot vouch for: it is proved only where the value at the second return is modelled (the
+/// binary keeps the local in a cell of its frame that holds its value at every later call),
+/// and the binary that returns the value of the first return (mutant 4) must not be.  (Found
+/// here: it was, when it kept that value in a register and so never read the frame.)
 #[test]
 fn protected_calls() {
     let src = corpus("nlr.c");
@@ -131,7 +132,7 @@ fn protected_calls() {
             assert_eq!(*status(&r, f), Status::Proved, "{config:?}: {f}\n{}", describe(&r));
         }
         assert!(
-            matches!(status(&r, "counted"), Status::Inconclusive(_)),
+            matches!(status(&r, "counted"), Status::Inconclusive(_) | Status::Proved),
             "{config:?}\n{}",
             describe(&r)
         );
@@ -203,6 +204,55 @@ fn internal_function_given_narrow_values() {
             let r = check(&build(&src, config, mutant), &src);
             assert!(
                 matches!(status(&r, f), Status::Mismatch(_)),
+                "{config:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// Dispatch loops inside a region protected by a call that may return twice (`vmloop.c`, in
+/// the shape of MicroPython's `mp_execute_bytecode`): the outer loop re-arms the region after
+/// each jump back, and a volatile local read after the jump changes inside the loop.  Never
+/// rejected; `counted_loop` (a volatile counter kept across the jump back) is proved by
+/// induction everywhere, `plain` at `-Os`; no binary with one change is proved.
+#[test]
+fn protected_loops() {
+    let src = corpus("vmloop.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in ["interp", "plain", "counted_loop"] {
+            assert!(
+                matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+                "{config:?}: {f}\n{}",
+                describe(&r)
+            );
+        }
+        assert_eq!(
+            *status(&r, "counted_loop"),
+            Status::Proved,
+            "{config:?}\n{}",
+            describe(&r)
+        );
+        if config.contains(&"-Os") {
+            assert_eq!(*status(&r, "plain"), Status::Proved, "{config:?}\n{}", describe(&r));
+        }
+        for (mutant, f) in [
+            (1, "interp"),
+            (2, "interp"),
+            (3, "interp"),
+            (4, "interp"),
+            (5, "interp"),
+            (6, "interp"),
+            (7, "plain"),
+            (8, "counted_loop"),
+        ] {
+            let r = check(&build(&src, config, mutant), &src);
+            assert!(
+                !matches!(status(&r, f), Status::Proved),
                 "{config:?} mutant {mutant}: {f}\n{}",
                 describe(&r)
             );
