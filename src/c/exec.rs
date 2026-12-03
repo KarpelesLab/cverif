@@ -940,6 +940,54 @@ fn clz64(ctx: &mut Ctx, v: T) -> T {
     ctx.tm.ite(hz, a, b)
 }
 
+/// Library functions of one `int` whose value a compiler of a hosted program computes itself
+/// (GCC and clang treat them as built-in): the value, as both sides of a proof see it.
+/// `isdigit` and `isascii` are specified to return "non-zero"; the value here is the one the
+/// compilers produce, 1 (see `Ctx::library_values` for a binary that calls the library).
+pub fn library_value(ctx: &mut Ctx, name: &str, v: T) -> Option<T> {
+    if ctx.tm.width(v) != 32 {
+        return None;
+    }
+    let tm = &mut ctx.tm;
+    Some(match name {
+        "isdigit" => {
+            let d = tm.add_const(v, (-48i64) as u64);
+            let ten = tm.konst(32, 10);
+            let b = tm.ult(d, ten);
+            tm.zext(b, 32)
+        }
+        "isascii" => {
+            let lim = tm.konst(32, 128);
+            let b = tm.ult(v, lim);
+            tm.zext(b, 32)
+        }
+        "toascii" => {
+            let m = tm.konst(32, 0x7f);
+            tm.and(v, m)
+        }
+        "abs" | "labs" => {
+            let z = tm.konst(32, 0);
+            let neg = tm.slt(v, z);
+            let n = tm.neg(v);
+            tm.ite(neg, n, v)
+        }
+        "ffs" | "ffsl" => {
+            let nz = tm.nonzero(v);
+            let t = ctz(ctx, v);
+            let t1 = ctx.tm.add_const(t, 1);
+            let zero = ctx.tm.konst(32, 0);
+            ctx.tm.ite(nz, t1, zero)
+        }
+        _ => return None,
+    })
+}
+
+/// `memcmp` of one byte, as the compilers expand it: the difference of the two bytes.
+pub fn byte_difference(ctx: &mut Ctx, a: T, b: T) -> T {
+    let (a, b) = (ctx.tm.zext(a, 32), ctx.tm.zext(b, 32));
+    ctx.tm.sub(a, b)
+}
+
 /// Trailing zeros (of a non-zero 32- or 64-bit value) as a 32-bit count: the lowest set bit
 /// `v & -v` has `width - 1 - ctz` leading zeros.
 fn ctz(ctx: &mut Ctx, v: T) -> T {
@@ -3406,6 +3454,12 @@ impl<'a> CExec<'a> {
                 {
                     return Ok(compare_result(ctx, a, b));
                 }
+                // One byte: what a hosted program's compiler expands the call to.
+                if self.env.hosted && ctx.tm.as_const(vals[2].0) == Some(1) {
+                    let a = self.read(ctx, vals[0].0, 1);
+                    let b = self.read(ctx, vals[1].0, 1);
+                    return Ok(byte_difference(ctx, a, b));
+                }
             }
             "__builtin_clz" | "__builtin_clzl" if vals.len() == 1 => {
                 let v = vals[0].0;
@@ -3444,6 +3498,17 @@ impl<'a> CExec<'a> {
                     acc = ctx.tm.xor(acc, b);
                 }
                 return Ok(ctx.tm.zext(acc, 32));
+            }
+            // What a hosted program's compiler computes in place of the call.
+            "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl" if vals.len() == 1 && self.env.hosted => {
+                if let Some(v) = library_value(ctx, &f.name, vals[0].0) {
+                    return Ok(v);
+                }
+            }
+            "__builtin_isdigit" | "__builtin_isascii" | "__builtin_toascii" if vals.len() == 1 => {
+                if let Some(v) = library_value(ctx, &f.name["__builtin_".len()..], vals[0].0) {
+                    return Ok(v);
+                }
             }
             "__builtin_fabsf" | "__builtin_fabs" | "__builtin_fabsl" | "fabsf" | "fabs" | "fabsl"
                 if vals.len() == 1 && p.is_float(ret_ty) && ctx.tm.width(vals[0].0) == p.bits(ret_ty) =>

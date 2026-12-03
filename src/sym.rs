@@ -189,6 +189,10 @@ pub struct Ctx {
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
     /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
     pub library_used: std::collections::BTreeSet<u32>,
+    /// The binary calls a library function whose value the source side computed, where the
+    /// library only promises less than the value compilers produce (`isdigit`: non-zero):
+    /// the call was given that value.
+    pub library_values: std::collections::BTreeSet<&'static str>,
     /// Functions called through a declaration whose type is not the one they are defined
     /// with: the call was given the meaning the calling convention gives it (see
     /// `CExec::through_abi`), which the language leaves undefined.
@@ -281,6 +285,7 @@ impl Ctx {
             model: HashSet::new(),
             model_used: false,
             library_used: Default::default(),
+            library_values: Default::default(),
             abi_calls: Default::default(),
             hang_dropped: false,
             model_sat: None,

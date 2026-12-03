@@ -386,6 +386,9 @@ struct CallMap {
     void: bool,
     /// A fortified `printf` function: the register that holds its flag.
     flag: Option<usize>,
+    /// `memchr` for `strchr` in a string constant: the third register holds the length of
+    /// the string in the first, with its terminator.
+    whole_string: bool,
 }
 
 /// See `CallMap::pos`.
@@ -406,6 +409,16 @@ impl CallMap {
             "memset" if n == 3 && aeabi("__aeabi_memset") => (vec![0, 2, 1], true),
             // `__aeabi_memclr(dest, n)` is `memset(dest, 0, n)`.
             "memset" if n == 3 && aeabi("__aeabi_memclr") => (vec![0, GONE, 1], true),
+            // `strchr(s, c)` in a string whose length the compiler knows is
+            // `memchr(s, c, strlen(s) + 1)`: the terminator is part of what `strchr` searches.
+            "strchr" if n == 2 && name == "memchr" => {
+                return Some(CallMap {
+                    pos: vec![0, 1],
+                    void: false,
+                    flag: None,
+                    whole_string: true,
+                });
+            }
             _ => {
                 // `__snprintf_chk(s, n, flag, size of s, format, ...)`.
                 let fortified = name.strip_prefix("__").and_then(|p| p.strip_suffix("_chk"));
@@ -416,7 +429,12 @@ impl CallMap {
                 ((0..n).map(|i| if i < at { i } else { i + 2 }).collect(), false)
             }
         };
-        Some(CallMap { pos, void, flag })
+        Some(CallMap {
+            pos,
+            void,
+            flag,
+            whole_string: false,
+        })
     }
 }
 
@@ -1888,6 +1906,39 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     true
 }
 
+/// The binary calls a library function whose value the source side computed itself (see
+/// `c::exec::library_value`): the call is that value.
+fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    // (Not a function of that name the program defines: its calls are what its body says.)
+    if !job.env.hosted || job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()) {
+        return false;
+    }
+    let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
+    let v = match name {
+        "memcmp" | "bcmp" if ctx.unique_value(r2) == Some(1) => {
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let a = ctx.mem_read(&m.mem, r0, 1, &mut init);
+            let b = ctx.mem_read(&m.mem, r1, 1, &mut init);
+            ctx.library_values.insert("memcmp of one byte returns the difference of the two bytes");
+            crate::c::exec::byte_difference(ctx, a, b)
+        }
+        _ => {
+            let Some(v) = crate::c::exec::library_value(ctx, name, r0) else {
+                return false;
+            };
+            match name {
+                "isdigit" => drop(ctx.library_values.insert("isdigit returns 1 for a digit")),
+                "isascii" => drop(ctx.library_values.insert("isascii returns 1 for a character below 128")),
+                _ => {}
+            }
+            v
+        }
+    };
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(v), None);
+    true
+}
+
 /// The binary calls a compiler runtime routine (libgcc / AEABI) where the source has an operator:
 /// apply the routine's defined result to the machine state.  Division by zero follows the term
 /// convention; the source's own no-undefined-behaviour conditions exclude it.
@@ -2418,6 +2469,22 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if let Some(at) = map.as_ref().and_then(|m| m.flag) {
                     fortified_flag(ctx, job, &m, &name, at)?;
                 }
+                if map.as_ref().is_some_and(|m| m.whole_string) {
+                    let whole = (ctx.unique_value(m.regs[0]))
+                        .and_then(|a| {
+                            let a = a as u32;
+                            let s = job.image.segment_at(a).filter(|s| !s.writable)?;
+                            crate::c::exec::c_str(s.data.get((a - s.addr) as usize..)?)
+                        })
+                        .map(|s| s.len() as u64 + 1);
+                    if whole.is_none() || ctx.unique_value(m.regs[2]) != whole {
+                        return Err(Stop::Mismatch(
+                            "binary calls memchr where the source calls strchr, on other than the whole string"
+                                .to_string(),
+                            None,
+                        ));
+                    }
+                }
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
@@ -2427,7 +2494,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
-                        || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
+                        || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)
+                        || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
                     if let Some((dest, size)) = fortified {
                         fortified_local(ctx, job, &esc, dest, size, &name)?;
@@ -4072,6 +4140,9 @@ fn verify_attempt(
             "the calling convention's meaning for a call to {}, declared here with another type than it is defined with",
             names.join(", ")
         ));
+    }
+    for what in &ctx.library_values {
+        out.report.assumes.push(format!("the library's {what}"));
     }
     if ctx.hang_dropped {
         out.report
