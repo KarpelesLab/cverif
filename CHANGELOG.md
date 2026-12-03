@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/KarpelesLab/cverif/compare/v0.0.4...v0.0.5) - 2026-12-03
+
+### Other
+
+- Merge branch 'wt-cmp'
+- test module last
+- The verifier's panic hook leaves other panics alone
+- MicroPython scoreboard after the alias-query work
+- the provenance column of a recovered table is read back; README numbers
+- Merge master into wt-alias
+- Merge master into wt-cmp
+- names that share code are one callee; discover: ambiguous matches, retraction prefers the unproved name; tests and README
+- Merge branch 'wt-rt3'
+- Merge master into wt-alias
+- When the solver gives up with the no-UB assumptions, what the path alone proves stands
+- Merge master into wt-cmp
+- mid-size stripped image test; tests verify as the command line does
+- Merge branch 'master' of github.com:KarpelesLab/cverif
+- tests reduced from the patch review (moved code and data, load/store order, a source per image, a patch that moves the layout); flagless pointer comparisons
+- Merge master into wt-rt3
+- differences that need overlapping accesses, tables of pointers, callees followed one at a time, a source per image; discover: weak matches, names taken back by verification
+- Folded functions and shared run-time routines; fuzz generator fix
+- the generator of overlapping bit fields does not ask for an extract of no bits
+- Merge master into wt-rt3
+- Merge master into wt-alias
+- A panic while verifying one function is an INCONCLUSIVE 'internal error' for it
+- identical functions folded by the compiler or the linker
+- Ask with the no-UB assumptions from the start; equality of a sum with a constant stays bitwise
+- Aliased function symbols: calls are compared by the code they reach, not by name
+- A static function with a global alias is not fitted to the calls in its unit
+- sums share one base, comparisons with a constant are intervals of it
+- Name the assumption when a call to the program's own memcpy is read as the library's
+- ignored reproducer for a plain store before an endless loop
+- character members of two structure types are the compilers' reading; README
+- calls whose return address is padding before data do not return; code that decides on call garbage is dead; a witness for differing calls
+- the cache directory is trusted; stores before an endless loop
+- Memory below the stack pointer does not survive an instruction that takes an exception
+- pointers of the new image in comparisons, composite values and stored words; functions that cannot return
+- fitted functions, aliasing tiers, callee facts, endless loops, cache
+- Returned-parameter fact not for replaceable callees; cache key covers may_alias, coverage points and borrowed parameters; note on recovered symbol tables
+- Callers' constants converted as the call converts them; fitted functions rest on their callers; struct-type aliasing only in the compilers' model
+- Internal functions fitted to their callers: an unused unreadable helper does not disable it
+
 ## [0.0.4](https://github.com/KarpelesLab/cverif/compare/v0.0.3...v0.0.4) - 2026-12-02
 
 ### Other
