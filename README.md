@@ -538,10 +538,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | time, memory |
 |---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 536 | 99 | 5 | 0 | 59.9% | 51 s at 4 jobs |
-| GCC `-O2` | 598 | 433 | 159 | 6 | 0 | 59.2% | 82 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 640 | 548 | 85 | 7 | 0 | 62.6% | 55 s at 4 jobs |
+| GCC `-O2` | 598 | 448 | 143 | 7 | 0 | 61.9% | 90 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 554 | 157 | 10 | 0 | 67.8% | 96 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 573 | 136 | 12 | 0 | 72.5% | 77 s at 4 jobs |
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
