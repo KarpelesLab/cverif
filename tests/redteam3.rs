@@ -317,6 +317,14 @@ fn before_an_endless_loop() {
     case("hang", &["h2", "h3", "h4", "h5", "h6", "h7"], &[]);
 }
 
+/// What the binary keeps below its stack pointer is gone after a call, and after an
+/// instruction that takes an exception or lets one in (`svc`, `wfi`, `cpsie`): the
+/// exception frame is pushed there.  Without either it is a hazard, not a difference.
+#[test]
+fn below_the_stack_pointer_across_an_exception() {
+    case("below", &["g1", "g2", "g3", "g4"], &["g6"]);
+}
+
 // ----- the proof cache --------------------------------------------------------------------------
 
 /// A result is not reused when the source gains a `may_alias` type (no access is then told
