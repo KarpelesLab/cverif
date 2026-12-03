@@ -711,10 +711,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
 |---|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 564 | 79 | 0 | 0 | 81.6% | 78.7% | 55 s at 4 jobs |
-| GCC `-O2` | 602 | 462 | 140 | 0 | 0 | 77.5% | 76.9% | 90 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 566 | 77 | 0 | 0 | 81.8% | 78.8% | 67 s at 4 jobs |
+| GCC `-O2` | 602 | 463 | 139 | 0 | 0 | 77.7% | 77.0% | 108 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 603 | 118 | 0 | 0 | 77.6% | 79.0% | 77 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 605 | 116 | 0 | 0 | 78.8% | 80.1% | 96 s at 4 jobs |
 
 The two coverage columns count what
 [the coverage section](#what-the-two-coverage-figures-count) says. In the
@@ -728,10 +728,10 @@ of the source and 62.6% of the bytes for the same proofs.
 
 Merging conditionals (see "Conditionals that join again") is on in these runs,
 except in the Cortex-M0+ GCC row, which was measured before it. It accounts for
-at most two functions and two tenths of a percent per build, for 10 to 15%
-more time (`--no-merge`: 548, 449 and 573 proved, 79.7%, 75.4% and 72.8% of
-the bytes): what stays `BOUNDED` in MicroPython is conditionals with a call on
-one side, loops and one very large `switch`, none of which it reaches.
+at most two functions per build and 0.2% of the bytes (1.1% under clang), for
+20 to 25% more time (`--no-merge`: 564, 463 and 604 proved, 81.6%, 77.5% and
+77.7% of the bytes): what stays `BOUNDED` in MicroPython is conditionals with a
+call on one side, loops and one very large `switch`, none of which it reaches.
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
