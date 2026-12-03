@@ -312,6 +312,8 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             .max_by_key(|f| f.loc.line)
     };
     let digits = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
+    // Local statics bound by what their function's code accesses (see below).
+    let mut by_access: Vec<usize> = Vec::new();
     for (i, g) in prog.globals.iter().enumerate() {
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
         let objects = || image.symbols.iter().filter(|s| s.kind != SymKind::Func);
@@ -382,7 +384,44 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                     .count();
                 let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(unit)) || prog.units.len() == 1;
-                (sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1).then(|| sized[0])
+                if sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1 {
+                    Some(sized[0])
+                } else {
+                    // Several of this name and size (`static int acc;` in two functions): the
+                    // one of them the enclosing function's code is seen to load or store.
+                    // Which object of the binary a private static is does not matter as long
+                    // as no two of the source's are the same object, each has the size and
+                    // the initial contents of the source's (compared like every bound object),
+                    // and each function is verified against the object chosen for its own:
+                    // a function that uses another one is then a difference.  The choice is
+                    // made unique (one candidate, one such static in the function, the
+                    // function's code at one address that no other source function has) and
+                    // made injective below; when it is not, the object stays unbound.
+                    let me = enclosing(g).and_then(|f| prog.funcs.iter().position(|h| std::ptr::eq(h, f)));
+                    let here = me.and_then(|k| out.funcs.get(k).copied().flatten());
+                    let in_fn = (same_name(true).iter())
+                        .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
+                        .count();
+                    let shared = here.is_some_and(|a| out.funcs.iter().filter(|x| **x == Some(a)).count() > 1);
+                    match (here, sure && gcc.len() == peers.len() && in_fn == 1 && !shared) {
+                        (Some(fa), true) => {
+                            let len = image.func_at(fa).map_or(0, |s| s.size);
+                            let seen = constant_accesses(image, fa & !1, len);
+                            let mine: Vec<u32> = (gcc.iter())
+                                .filter(|(_, s)| Some(s.size) == size)
+                                .filter(|(_, s)| seen.iter().any(|&a| a >= s.addr && a - s.addr < s.size))
+                                .map(|(_, s)| s.addr)
+                                .collect();
+                            if mine.len() == 1 {
+                                by_access.push(i);
+                                Some(mine[0])
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
             }
         } else {
             let cands: Vec<&crate::image::Symbol> = objects()
@@ -438,6 +477,150 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             }
         };
         out.globals.push(a);
+    }
+    // No object of the binary is two of the source's: one bound by what its function
+    // accesses that another one is also bound to stays unbound.
+    // (All of them are found before any is unbound, so that two that are one object both go.)
+    let twice: Vec<usize> = (by_access.iter().copied())
+        .filter(|&i| (out.globals.iter().enumerate()).any(|(j, b)| j != i && b.is_some() && *b == out.globals[i]))
+        .collect();
+    for i in twice {
+        out.globals[i] = None;
+    }
+    out
+}
+
+/// The addresses a function's code loads from or stores to through a base register that
+/// holds a constant (a literal-pool word, `adr`, `movw`/`movt`, plus immediates), found by
+/// reading the instructions in order.  A guess, not a fact (it ignores where branches lead):
+/// only used to choose among objects that are then checked by verification.
+fn constant_accesses(image: &Image, start: u32, size: u32) -> Vec<u32> {
+    use crate::thumb::decode::{Addr, DpOp, Offset, Op, Operand, decode};
+    let mut regs: [Option<u32>; 16] = [None; 16];
+    let mut out = Vec::new();
+    let end = start.saturating_add(size);
+    let mut pc = start;
+    while pc + 2 <= end {
+        if image.is_data_in_code(pc) {
+            pc += 2;
+            continue;
+        }
+        let Some(bytes) = image.read(pc, (end - pc).min(4)) else {
+            break;
+        };
+        let Some(insn) = decode(bytes, pc, false) else { break };
+        pc += insn.len as u32;
+        let mut access = |a: &Addr, regs: &mut [Option<u32>; 16]| match *a {
+            Addr::Base {
+                rn,
+                offset,
+                index,
+                wback,
+            } => {
+                if let (Some(b), Offset::Imm(o)) = (regs[rn as usize & 15], offset) {
+                    out.push(if index { b.wrapping_add(o as u32) } else { b });
+                    if wback {
+                        regs[rn as usize & 15] = Some(b.wrapping_add(o as u32));
+                    }
+                } else if wback {
+                    regs[rn as usize & 15] = None;
+                }
+            }
+            Addr::Lit(_) => {}
+        };
+        let set = |regs: &mut [Option<u32>; 16], r: u8, v: Option<u32>| regs[r as usize & 15] = v;
+        match insn.op {
+            Op::Load {
+                rt,
+                size: 4,
+                addr: Addr::Lit(a),
+                ..
+            } => {
+                let v = image.read(a, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                set(&mut regs, rt, v);
+            }
+            Op::Load { rt, ref addr, .. } => {
+                access(addr, &mut regs);
+                set(&mut regs, rt, None);
+            }
+            Op::Store { ref addr, .. } | Op::StoreDual { ref addr, .. } => access(addr, &mut regs),
+            Op::LoadDual { rt, rt2, ref addr } => {
+                access(addr, &mut regs);
+                set(&mut regs, rt, None);
+                set(&mut regs, rt2, None);
+            }
+            Op::Adr { rd, target } => set(&mut regs, rd, Some(target)),
+            Op::Movt { rd, imm } => {
+                let v = regs[rd as usize & 15].map(|v| (v & 0xffff) | (imm as u32) << 16);
+                set(&mut regs, rd, v);
+            }
+            Op::Dp {
+                op,
+                rd: Some(rd),
+                rn,
+                src,
+                ..
+            } => {
+                let v = match (op, rn.map(|r| regs[r as usize & 15]), src) {
+                    (DpOp::Mov, None, Operand::Imm { value, .. }) => Some(value),
+                    (DpOp::Mov, None, Operand::Reg { rm, amount: 0, .. }) => regs[rm as usize & 15],
+                    (DpOp::Add, Some(Some(b)), Operand::Imm { value, .. }) => Some(b.wrapping_add(value)),
+                    (DpOp::Sub, Some(Some(b)), Operand::Imm { value, .. }) => Some(b.wrapping_sub(value)),
+                    _ => None,
+                };
+                set(&mut regs, rd, v);
+            }
+            Op::Dp { rd: None, .. }
+            | Op::B { .. }
+            | Op::Cbz { .. }
+            | Op::It { .. }
+            | Op::Nop
+            | Op::Bx { .. }
+            | Op::TableBranch { .. } => {}
+            Op::StoreMulti { rn, wback, .. } => {
+                if wback {
+                    set(&mut regs, rn, None);
+                }
+            }
+            Op::ShiftReg { rd, .. }
+            | Op::Mul { rd, .. }
+            | Op::Mla { rd, .. }
+            | Op::MulHalves { rd, .. }
+            | Op::Mls { rd, .. }
+            | Op::Div { rd, .. }
+            | Op::Bfi { rd, .. }
+            | Op::Bfc { rd, .. }
+            | Op::Bfx { rd, .. }
+            | Op::Extend { rd, .. }
+            | Op::Clz { rd, .. }
+            | Op::Rbit { rd, .. }
+            | Op::Rev { rd, .. }
+            | Op::Rev16 { rd, .. }
+            | Op::Revsh { rd, .. }
+            | Op::Sat { rd, .. } => set(&mut regs, rd, None),
+            Op::MulLong { rdlo, rdhi, .. } => {
+                set(&mut regs, rdlo, None);
+                set(&mut regs, rdhi, None);
+            }
+            Op::LoadMulti {
+                rn, regs: list, wback, ..
+            } => {
+                for r in 0..16 {
+                    if list & (1 << r) != 0 {
+                        regs[r] = None;
+                    }
+                }
+                if wback {
+                    set(&mut regs, rn, None);
+                }
+            }
+            Op::Bl { .. } | Op::Blx { .. } => {
+                for r in [0, 1, 2, 3, 12, 14] {
+                    regs[r] = None;
+                }
+            }
+            _ => regs = [None; 16],
+        }
     }
     out
 }

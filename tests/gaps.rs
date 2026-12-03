@@ -162,3 +162,49 @@ fn clones_with_a_parameter_removed() {
     }
     eprintln!("clones.c: {seen} clones verified");
 }
+
+/// Local statics of one name and size in several functions (`static int acc;` twice), which
+/// GCC names `acc.N` in an order of its own: each is the object its function's code is seen
+/// to use, as long as no two of them are one object.
+#[test]
+fn local_statics_of_one_name_and_size() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("statics.c");
+    for flags in [
+        ["-mcpu=cortex-m3", "-Os"],
+        ["-mcpu=cortex-m3", "-O2"],
+        ["-mcpu=cortex-m0plus", "-Os"],
+    ] {
+        // The source itself, and the binaries whose objects are the source's under some names.
+        for mutant in [0, 1, 2] {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            for f in ["g", "h", "k"] {
+                assert_eq!(
+                    *status(&r, f),
+                    Status::Proved,
+                    "{flags:?} {mutant}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+            assert!(r.data_issues.is_empty(), "{flags:?} {mutant}: {:?}", r.data_issues);
+        }
+        // One object for both, or one function using both: neither is proved.
+        for (mutant, funcs) in [(3, &["g", "h"][..]), (5, &["g"][..])] {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            for f in funcs {
+                assert!(
+                    !matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+                    "{flags:?} mutant {mutant}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        // An object chosen this way has its initial contents compared.
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=4"]), &src);
+        assert!(r.has_mismatch(), "{flags:?} mutant 4\n{}", describe(&r));
+    }
+}
