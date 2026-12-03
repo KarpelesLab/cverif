@@ -747,16 +747,16 @@ What the numbers say:
   about a third of the proved functions rest only on proved functions.
   Recursion is the usual induction: the function is right if its recursive
   calls are, which says nothing about termination.
-- **What is not proved**, for the port's own build (13.5 KB of 66 KB, and
-  2017 of 8598 statements): 10.9 KB in the 66 functions that run out of
-  budget, ten of which hold 9.7 KB (the bytecode interpreter alone 3.5 KB,
-  then the parser, string formatting, the compiler's entry point); 1.6 KB in
-  three functions with a `setjmp`-like `nlr_push` inlined into them; 0.3 KB
-  each in a function that stops at the path limit and in two clones GCC made
-  (`.isra`, `.constprop`) that no proved caller reaches; the assembly of
-  `nlr_push` and the reset handler; and under 100 bytes of unread jump-table
-  entries, short string literals that were not located and code inside
-  proved functions that no path of the source reaches. On the source side
+- **What is not proved**, for the port's own build (12.5 KB of 66 KB, and
+  1884 of 8617 statements): 12.0 KB in the 87 functions that run out of
+  budget (the bytecode interpreter alone 3.5 KB, then the lexer's entry
+  point, string formatting, the parser, the compiler's entry point); 0.3 KB
+  in a function that stops at the path limit; and under 200 bytes of code
+  without source, unread jump-table entries and code inside proved functions
+  that no path of the source reaches. No function is `UNSUPPORTED` or
+  `INCONCLUSIVE`: `nlr_push`, `nlr_jump` and the reset handler are compared
+  with their assembly (see "Assembly"), and the clones GCC made (`.isra`,
+  `.constprop`) are verified on their own. On the source side
   the rest is statements of functions inlined into the unproved ones. 237
   definitions (948 statements) have no code in this image and 13 statements
   sit under a constant-false condition; both are listed, not counted.
