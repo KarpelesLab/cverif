@@ -6,6 +6,7 @@
 #endif
 int foo_a(int), foo_b(int), other(int), bar(int);
 int scale_a(int, int), scale_b(int, int);
+int vsum_a(int, ...), vsum_b(int, ...);
 
 __attribute__((noinline)) int other(int x) { return x * 5; }
 
@@ -38,3 +39,9 @@ int through(int x) {
     fn f = foo_b;
     return bar(x) + f(x);
 }
+
+int sums(int x, int y) { return vsum_a(2, x, y) + vsum_b(1, y); }
+int sum_a(int x) { return vsum_a(1, x); }
+
+int cg_a(int), cg_b(int);
+int jumps(int x) { return cg_a(x) + cg_b(x + 1); }

@@ -3,6 +3,7 @@
 #define MUTANT 0
 #endif
 int bar(int);
+#include <stdarg.h>
 
 #ifdef FOO_ELSEWHERE
 int foo(int x);
@@ -32,3 +33,27 @@ int through(int x) {
     fn f = foo;
     return bar(x) + f(x);
 }
+
+int vsum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = 0;
+    while (n-- > 0)
+        s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+
+int sums(int x, int y) { return vsum(2, x, y) + vsum(1, y); }
+int sum_a(int x) { return vsum(1, x); }
+
+int cg(int x) {
+    void *t = x ? &&one : &&two;
+    goto *t;
+one:
+    return 1;
+two:
+    return 2;
+}
+
+int jumps(int x) { return cg(x) + cg(x + 1); }

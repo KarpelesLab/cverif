@@ -448,7 +448,7 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     for s in funcs() {
         let to = first[&s.addr];
         // (Code the source defines is known by the function placed there, not by a name.)
-        if env.addr_to_func.contains_key(&s.addr) {
+        if env.addr_to_func.contains_key(&s.addr) || env.copies.contains_key(&s.addr) {
             continue;
         }
         if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
@@ -466,7 +466,8 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
         let Some(addr) = image.func(&f.name).map(|s| s.addr) else {
             continue;
         };
-        let Some(&def) = env.addr_to_func.get(&addr) else {
+        // (Also where a further copy of the definition was placed: see `resolve_ambiguous`.)
+        let Some(&def) = env.addr_to_func.get(&addr).or_else(|| env.copies.get(&addr)) else {
             continue;
         };
         let d = &prog.funcs[def as usize];
@@ -2170,7 +2171,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     .iter()
                     .any(|f| f.body.is_some() && !f.opaque && *f.name == *base_name(&s.name))
                     // (The first symbol at the address may be another name of that code.)
-                    || (job.env.addr_to_func.get(&addr))
+                    || (job.env.addr_to_func.get(&addr).or_else(|| job.env.copies.get(&addr)))
                         .is_some_and(|&f| p.funcs[f as usize].body.is_some() && !p.funcs[f as usize].opaque);
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
@@ -4147,6 +4148,30 @@ fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
 /// Internal-linkage functions that several symbols of the image could be (the same static name
 /// in several translation units, and no record of which file a symbol comes from): try each
 /// candidate and keep the assignment under which the code proves to be the function.
+///
+/// # One name, several addresses
+///
+/// A source function may also be in the image more than once under its own name, so that no
+/// single address is "the" function: the source's `foo(); bar(); foo();` is `bl A; bl bar;
+/// bl B`.  Nothing is chosen.  One candidate becomes the function's address (`func_addr`), the
+/// others its copies (`CEnv::copies`), and:
+///
+/// * each address is verified against the source on its own, with its own verdict;
+/// * a call of the binary to any of them is, where calls are compared as calls, the event
+///   the source's call to the function is (`classify`), and the caller records which
+///   address the call went to (`Job::used`, `Job::used_at`): its proof rests on the verdicts
+///   of exactly those, like on any callee compared as a call (`modulo`).  This is the usual
+///   modular argument: "the caller does what the source does if the code its calls reach
+///   does what `foo` does", with the premise discharged per address;
+/// * where calls are followed instead, the code at the address the binary calls is
+///   executed against the source's body, which needs no premise at all;
+/// * a function fitted to its callers (`c::callers`) is fitted to the callers of the
+///   *source* function, a superset of the callers of each copy.
+///
+/// A candidate the trial refutes is not a copy: nothing is claimed about it, and a call to
+/// it is always followed.  The value of a pointer to the function is the first address on the
+/// source's side; a binary that holds another copy's address there is not proved equal
+/// (`prove_eq` reports it as unsupported).
 fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) {
     let pending = std::mem::take(&mut env.ambiguous);
     if pending.is_empty() {

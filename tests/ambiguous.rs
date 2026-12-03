@@ -58,7 +58,7 @@ fn run(cmd: &mut Command) -> Option<Vec<u8>> {
 }
 
 /// The raw image and its symbol table, in which `foo_a`/`foo_b` are both `foo` and
-/// `scale_a`/`scale_b` both `scale`.  (Files are built under names of their own: tests run
+/// likewise `scale`, `vsum` and `cg`.  (Files are built under names of their own: tests run
 /// in parallel.)
 fn build(tc: &Tc, level: &str, mutant: u32) -> Option<(Vec<u8>, String)> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -103,8 +103,15 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<(Vec<u8>, String)> {
     let syms: String = nm
         .lines()
         .map(|l| {
-            let l = l.replace(" foo_a", " foo").replace(" foo_b", " foo");
-            l.replace(" scale_a", " scale").replace(" scale_b", " scale") + "\n"
+            let mut l = l.to_string();
+            for name in ["foo", "scale", "vsum", "cg"] {
+                for copy in ["a", "b"] {
+                    if let Some(rest) = l.strip_suffix(&format!(" {name}_{copy}")) {
+                        l = format!("{rest} {name}");
+                    }
+                }
+            }
+            l + "\n"
         })
         .collect();
     Some((std::fs::read(&bin).ok()?, syms))
@@ -315,4 +322,95 @@ fn name_without_source() {
         }
         assert!(func(&r, "scaled").assumes.is_empty(), "{what}");
     });
+}
+
+/// Functions no short trial can decide (one that takes variable arguments, one the model
+/// cannot read): every address under the name is verified in full on its own, calls to
+/// them are compared as calls, and each caller rests on the verdicts of the addresses its
+/// calls reach, which are not proofs here.
+#[test]
+fn undecided_copies_are_callees_like_any_other() {
+    each(0, |what, b| {
+        let r = check(b, true, &[]);
+        for name in ["vsum", "cg"] {
+            let copies: Vec<&cverif::verify::FuncReport> = (r.funcs.iter())
+                .filter(|f| f.name == name || f.name.starts_with(&format!("{name} @ ")))
+                .collect();
+            assert_eq!(copies.len(), 2, "{what}: {name}");
+            assert_ne!(copies[0].addr, copies[1].addr, "{what}: {name}");
+            for c in &copies {
+                assert!(
+                    !matches!(c.status, Status::Mismatch(_)),
+                    "{what}: {} is {:?}",
+                    c.name,
+                    c.status
+                );
+            }
+        }
+        assert!(matches!(func(&r, "cg").status, Status::Unsupported(_)), "{what}");
+        for (caller, callee, n) in [("sums", "vsum", 2), ("sum_a", "vsum", 1), ("jumps", "cg", 2)] {
+            let f = func(&r, caller);
+            assert!(matches!(f.status, Status::Proved), "{what}: {caller} is {:?}", f.status);
+            let on: Vec<&(String, String)> = f.modulo.iter().filter(|m| m.0.starts_with(callee)).collect();
+            assert_eq!(on.len(), n, "{what}: {caller} rests on {:?}", f.modulo);
+            assert!(
+                on.iter().all(|m| m.1 != "PROVED"),
+                "{what}: {caller} rests on {:?}",
+                f.modulo
+            );
+            assert!(!f.unconditional, "{what}: {caller}");
+        }
+    });
+}
+
+/// Whatever clones the compiler makes of a private function for its callers: a correct build
+/// has no difference, and a caller that passes another constant than the source is one.
+#[test]
+fn compiler_clones() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ambiguous");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ran = 0;
+    for tc in TCS {
+        for level in ["-Os", "-O2", "-O3"] {
+            for mutant in [0, 1] {
+                let tmp = dir.join(format!("clones-{}{level}-{mutant}-{}.o", tc.name, std::process::id()));
+                let built = run(Command::new(tc.cc)
+                    .args(tc.flags)
+                    .args(["-ffreestanding", "-c", level])
+                    .arg(format!("-DMUTANT={mutant}"))
+                    .arg(corpus("clones.c"))
+                    .arg("-o")
+                    .arg(&tmp));
+                if built.is_none() {
+                    eprintln!("skipping: {} {level} cannot build", tc.name);
+                    continue;
+                }
+                ran += 1;
+                let image = cverif::inputs::load(&std::fs::read(&tmp).unwrap(), 0, &[], &[], None).unwrap();
+                let copts = cverif::c::Options::for_image(&image);
+                let prog = cverif::c::parse_files(&[corpus("clones.c")], &copts).expect("parse C");
+                let opts = Options {
+                    jobs: 2,
+                    work_limit: 30_000,
+                    ..Default::default()
+                };
+                let r = verify(&prog, &image, &opts);
+                let what = format!("{} {level} mutant {mutant}", tc.name);
+                for f in &r.funcs {
+                    let wrong = mutant == 1 && f.name == "by_five";
+                    assert_eq!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        wrong,
+                        "{what}: {} is {:?}",
+                        f.name,
+                        f.status
+                    );
+                }
+                assert!(r.funcs.iter().any(|f| f.name == "by_five"), "{what}");
+            }
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no ARM toolchain");
+    }
 }

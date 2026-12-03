@@ -1034,6 +1034,54 @@ Stores to the function's own local objects are not compared, even when their
 address was given away earlier. A
 call to a function declared `noreturn` ends the path in the same way.
 
+### One name at several addresses
+
+Function symbols that share an *address* are one piece of code and a call is
+compared by the code it reaches, whatever the name at the call site. The
+opposite also happens: one *name* at several addresses. The image may hold the
+code of a function more than once (a copy per translation unit, a copy the
+linker did not fold), and a symbol table written for a stripped image may call
+several addresses by the one name. Within one function the source's
+`foo(); bar(); foo();` can then be `bl 0xAAAA; bl bar; bl 0xBBBB`, and no
+single address for `foo` fits both calls. Nothing has to be chosen:
+
+- **The source defines `foo`.** Every address named `foo` that a short trial
+  does not refute as the function is verified against the source on its own.
+  The first is listed as `foo`, the others as `foo @ 0xBBBB`, each with its own
+  verdict and its bytes in the binary coverage. A call the binary makes to any
+  of them is the call the source makes to `foo`, compared as a call (arguments,
+  memory, result). The caller's proof then rests on the copy its call
+  *reaches*, exactly as it rests on any callee compared as a call: the report
+  says `modulo foo @ 0xBBBB: MISMATCH` for the callers whose calls go to a copy
+  that is wrong, and not for those that only reach the others.
+- **An address named `foo` that is not `foo`** for every argument (code
+  specialised for some callers, or simply wrong code) is refuted by the trial
+  and is no copy. It gets no verdict of its own; a call to it is followed, on
+  both sides, like a call to an inlined function, and the caller is proved or
+  not with the code that is really there. A version that only fits the
+  constant 5 is fine for the caller that passes 5 and a `MISMATCH` for one
+  that reaches it with 3.
+- **The source only declares `foo`.** Calls are compared by name, so several
+  addresses under the name are taken for one function. Where they hold the
+  same instructions (equal bytes, branches to the same places, literals within
+  the code) they are one function, and nothing is assumed. Otherwise the names
+  are the only evidence, and every result that compares a call under the name
+  says `(assuming the 2 addresses named foo are one function)`, also as
+  `"assumes"` in the JSON.
+- **Pointers.** The source's `&foo` is one value; the binary may hold the
+  address of any copy. Where a comparison comes down to exactly that (the
+  source gives one address of `foo`, the binary another), the function is
+  `UNSUPPORTED` with that reason: neither proved, since the program could
+  compare the two pointers, nor a difference.
+
+Symbol tables (`--symbols`, a link map, an ELF symbol table, the table
+`--discover` writes) may list a name any number of times; the sizes are per
+address. Limits: a wrong copy whose own verification is refuted by the trial is
+not listed as such (its callers are); the copies of a function are verified for
+every argument unless the function is fitted to its callers, in which case the
+callers of all copies together are what it is fitted to; and a linker veneer
+(`__foo_veneer`) is still another name, not another address of `foo`.
+
 ### Assembly
 
 **Assembly sources.** A `.s` or `.S` file on the command line (GNU `as`
