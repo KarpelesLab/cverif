@@ -401,9 +401,9 @@ fn sample(
     let mut out = Vec::new();
     let mut seen: HashSet<Vec<bool>> = HashSet::new();
     let mut taken_all: Vec<Vec<bool>> = Vec::new();
-    // At most a quarter of what is left of the budget.
+    // At most a third of what is left of the budget.
     let w0 = ctx.work();
-    let share = ctx.work_limit.saturating_sub(w0) / 4;
+    let share = ctx.work_limit.saturating_sub(w0) / 3;
     for i in 0..MAX_SAMPLES {
         if ctx.check_deadline().is_err() || ctx.work() - w0 > share || (i >= SAMPLES && out.len() >= SAMPLES * 2) {
             break;
@@ -491,6 +491,8 @@ struct Locals {
     /// Locals with a definition fact (`definitions`): the relation keeps them without a
     /// machine location.
     derived: BTreeSet<u32>,
+    /// Blocks at the head of loops (see `CLoop::cands`).
+    heads: HashSet<usize>,
 }
 
 fn local_value(ctx: &mut Ctx, job: &Job, mem: &Mem, i: u32) -> T {
@@ -581,6 +583,7 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
     }
     let Some(places) = places else { return Some(Vec::new()) };
     let mut found: Kept = Vec::new();
+    let mut unkept = 0;
     for i in live {
         // First with samples of the inputs to choose what to ask the prover; where none of the
         // places is equal to the local that way, the prover for every place (a model of a
@@ -635,7 +638,12 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
             );
         }
         if !held && !matches!(konst, Some(Some(_)) | None) {
-            return None;
+            // (At a loop's head one variable may be kept as a function of others: a count as
+            // the distance between two pointers.  The relation may find that, from two arrivals.)
+            if !info.heads.contains(&s) || unkept >= 1 {
+                return None;
+            }
+            unkept += 1;
         }
     }
     Some(found)
@@ -903,10 +911,8 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
         let got: Vec<T> = (arrivals.iter())
             .map(|&(_, _, _, m)| m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, place))
             .collect();
-        // (the same constant everywhere: kept as that)
-        if got.iter().all(|&g| ctx.tm.as_const(g).is_some() && g == got[0]) {
-            continue;
-        }
+        // (the same constant everywhere is kept as that, but may be a flag the samples
+        // happened to set the same way: what else it equals is tried too)
         // Source variables, a source variable plus a constant (a pointer the binary advances
         // later or earlier than the source does), then expressions of the source.
         let mut tries: Vec<Cand> = Vec::new();
@@ -934,6 +940,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
             tries.push(Cand::Val(k, View::Zext));
             tries.push(Cand::Val(k, View::Sext));
         }
+        let mut found = 0;
         for cand in tries {
             if asks > 400 || ctx.check_deadline().is_err() {
                 return;
@@ -977,7 +984,10 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
             }
             if ok {
                 cut.m_locs[i].cands.push(cand);
-                break;
+                found += 1;
+                if found >= 4 {
+                    break;
+                }
             }
         }
     }
@@ -1001,6 +1011,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
         live: live_at(body, &c_pts),
         plain,
         derived: defs.iter().map(|d| d.0).collect(),
+        heads: loops.iter().flat_map(|l| l.cands.iter().copied()).collect(),
     };
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
@@ -1060,9 +1071,11 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
         let mut cuts: Vec<Cut> = Vec::new();
         for (id, (s, a, places)) in chosen.iter().enumerate() {
             let (s, a) = (*s, *a);
+            // (The path with the most arrivals: two or more show how a loop's variables move.)
             let Some((ex, _)) = samples
                 .iter()
-                .find(|(ex, _)| aligned(ex, s, a).is_some_and(|v| !v.is_empty()))
+                .filter(|(ex, _)| aligned(ex, s, a).is_some_and(|v| !v.is_empty()))
+                .max_by_key(|(ex, _)| aligned(ex, s, a).map_or(0, |v| v.len().min(2)))
             else {
                 continue;
             };

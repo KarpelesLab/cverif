@@ -1508,6 +1508,42 @@ on both, with what it may have changed in memory under that condition too. A
 side that ends in a call that does not return (`if (bad) raise();`) costs one
 short path per check, not a doubling: the path that takes it ends there.
 
+### Cutting a function where its paths join
+
+Conditionals that merging cannot join (a call on a side, a callee the source
+follows, a region too large) still meet again at the next statement. Where the
+exploration path by path runs out of budget without finding a difference, the
+function is tried once more cut into segments at such points, each a statement
+of the source paired with an address of the binary, and every segment between
+consecutive cut points is proved separately: the cost is the sum of the
+segments instead of their product. It is the proof of loops (see "Current
+limits") with cut points that need not be loop heads:
+
+- the source stops at its first arrival at any cut statement and the binary at
+  its first arrival at any cut address; the two must be the two halves of one
+  pair, after the same calls;
+- at every arrival a relation between the two states must hold: a machine
+  location holds a source variable, a variable plus a constant, the value of
+  an expression of the source, or a value it keeps on every arrival; a local
+  set once from other locals keeps that definition; memory either side wrote
+  is compared;
+- each segment from a cut point starts from an arbitrary state satisfying its
+  relation.
+
+The relation is guessed from paths sampled through the function and checked,
+never assumed: a candidate that some arrival does not prove is dropped, and
+the segments that started from a state the dropped candidate constrained are
+explored again. Which statement pairs with which address is a guess too (the
+two are reached on the same sampled paths after the same calls, and the
+binary keeps every variable the source still needs there); where the compiler
+duplicated the code after a join, one statement pairs with several addresses,
+each reached from its own way into the join. A wrong guess shows as a
+segment in which the two sides stop at different cut points: that pair is
+dropped and the attempt starts again. A segment that cannot be related, or
+fails from its relation, leaves the function `BOUNDED`; a difference is only
+ever reported from a whole path explored from the entry. `--no-joins` turns
+this off.
+
 ### Variable-length arrays and `alloca`
 
 `T a[n]`, `alloca(n)`, `__builtin_alloca(n)` and

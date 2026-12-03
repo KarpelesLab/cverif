@@ -3356,7 +3356,22 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             )?;
             break;
         }
-        let exit = m.run(ctx, job.image, job.lr0, &classify)?;
+        let exit = match m.run(ctx, job.image, job.lr0, &classify) {
+            // (A sample whose machine code wanders off once the source has stopped: what it
+            // showed up to the source's last event is what counts.)
+            Err(Stop::Truncated(_)) if ctl.sample && c_cut.is_some() && ctx.check_deadline().is_ok() => {
+                let res = path_result(ctx, &cx, &m);
+                return Ok(SegEnd {
+                    res,
+                    cut: None,
+                    cx,
+                    m,
+                    bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                    bound_dynamic: !esc.dynamic.is_empty(),
+                });
+            }
+            r => r?,
+        };
         if ctl.sample
             && c_cut.is_some()
             && k == cx.events.len()
