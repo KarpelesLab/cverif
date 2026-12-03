@@ -129,9 +129,17 @@ fn clones_with_a_parameter_removed() {
             .unwrap_or_default();
         assert!(given.contains(&format!("as {f}.")), "{f}: {given}");
     }
-    for f in ["use_a", "use_b"] {
+    for f in ["use_a", "use_b", "through"] {
         assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
     }
+    let m3 = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=3"]), &src);
+    // (Not a mismatch: a difference in code that involves a function without an address is
+    // reported as that.)
+    assert!(
+        matches!(status(&m3, "through"), Status::Mismatch(_) | Status::Unsupported(_)),
+        "{}",
+        describe(&m3)
+    );
     // A clone that is not the function is the function under no interface.
     for (mutant, f) in [(1, "walk"), (2, "scale")] {
         let m = format!("-DMUTANT={mutant}");

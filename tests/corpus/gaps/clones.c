@@ -30,3 +30,15 @@ static __attribute__((noinline)) u32 scale(u32 x, u32 mode, u32 y) {
 
 u32 use_a(const u32 *v, u32 n) { return walk(v, n, 1) + scale(n, 3, v[0]); }
 u32 use_b(const u32 *v, u32 n) { return walk(v + 1, n, 2) ^ scale(v[1], 3, n); }
+
+/* A function only reached through a pointer the compiler sees through: it has no code of
+   its own in the binary, and the call through the pointer is the function. */
+static u32 twice(u32 x) {
+#if MUTANT == 3
+    return ext(x) * 3;
+#else
+    return ext(x) * 2;
+#endif
+}
+static inline __attribute__((always_inline)) u32 apply(u32 (*f)(u32), u32 x) { return f(x) + 1; }
+u32 through(u32 x) { return apply(twice, x); }

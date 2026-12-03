@@ -2897,7 +2897,17 @@ impl<'a> CExec<'a> {
                     Some(Type::Func(ft)) => Some(&**ft),
                     _ => None,
                 };
-                if self.modular && ctx.unique_value(v).is_none() {
+                // The address of a function the binary does not have under a symbol (the compiler
+                // saw where the pointer comes from and inlined the function): the pointer is that
+                // function, whatever address it would have had.
+                if let crate::term::Node::Sym(id) = *ctx.tm.node(v)
+                    && let Some((_, f)) = ctx.tm.sym_name(id).strip_prefix('&').and_then(|n| n.rsplit_once("#f"))
+                    && let Ok(f) = f.parse::<u32>()
+                    && self.env.func_addr.get(f as usize) == Some(&None)
+                    && self.prog().funcs.get(f as usize).is_some_and(|g| g.body.is_some())
+                {
+                    f
+                } else if self.modular && ctx.unique_value(v).is_none() {
                     // The binary may test the pointer against a function it has a copy of
                     // inline (speculative devirtualisation): the source makes the same
                     // distinction for the callees it follows.
