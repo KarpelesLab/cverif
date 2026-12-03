@@ -1870,11 +1870,13 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     let len = ctx.settle(len)?;
     // (A block at a fixed address may be longer: start-up code clears and copies whole
     // sections, where the source has loops with constant bounds.)
-    let fixed = ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some());
-    let most = if fixed { MAX_MEM_FIXED } else { MAX_MEM_INLINE };
-    let Some(n) = ctx.unique_value(len).filter(|&n| n <= most) else {
+    // (Asked only for a long one.)
+    let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_FIXED) else {
         return Ok(false);
     };
+    if n > MAX_MEM_INLINE && !(ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some())) {
+        return Ok(false);
+    }
     let n = n as u32;
     if fill {
         let byte = ctx.tm.trunc(arg, 8);

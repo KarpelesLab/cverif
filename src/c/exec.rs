@@ -3712,10 +3712,12 @@ impl<'a> CExec<'a> {
                 // (A length that is a choice made by a merged region is one length on each
                 // side of it.)
                 let len = ctx.settle(vals[2].0)?;
-                let fixed = ctx.unique_value(vals[0].0).is_some()
-                    && (&*f.name == "memset" || ctx.unique_value(vals[1].0).is_some());
+                // (Whether the block is at a fixed address is asked only for a long one.)
                 if let Some(n) = ctx.unique_value(len)
-                    && n <= if fixed { MAX_MEM_FIXED } else { MAX_MEM_INLINE }
+                    && (n <= MAX_MEM_INLINE
+                        || (n <= MAX_MEM_FIXED
+                            && ctx.unique_value(vals[0].0).is_some()
+                            && (&*f.name == "memset" || ctx.unique_value(vals[1].0).is_some())))
                 {
                     let dst = vals[0].0;
                     if n > 0 {
