@@ -438,7 +438,7 @@ function.  With the source all of them are `DIFFERENT`.
 
 A release that differs from the last one by a patch moves code and constant data, and
 nothing else should change. Measured on MicroPython v1.29.0 (`ports/minimal`, 640 functions)
-against a build with one condition of `list_pop` changed (`-j 4`, 90 s, no source): 628
+against a build with one condition of `list_pop` changed (`-j 4`, 16 s, no source): 628
 `EQUIVALENT`, 10 `BOUNDED`, and
 
     DIFFERENT    list_pop    120 -> 124 bytes  after 0 matching call(s): old calls mp_get_index, new calls mp_raise_msg for r0=0x80000001 ...
@@ -453,14 +453,48 @@ returns, or some call to it is the last instruction of its caller), and code tha
 a register such a call clobbers is dead; where one image calls a function and the other has
 its code in place, that function alone is followed on both sides.
 
+Each pair is decided by the cheapest means that decides it, and the summary says how many by
+each (`decided by:`). A pair that consists of the same instructions, with call targets and
+address constants that designate the same things, is equivalent without being explored: 614
+of the 640 here. Such a pair is analysed only when a function that differs needs to know
+what it does (which argument words it reads, whether its callers read its result); the other
+26 are compared path by path. That is where the time went: 90 s before, 16 s now, the same
+verdicts. `CVERIF_COMPARE_FULL=1` explores every pair.
+
+A `DIFFERENT` verdict comes with an input, and that input is run: both functions are
+executed on it by an interpreter that shares nothing with the symbolic executor (the
+reference of the red-team tests), calls returning what the counterexample says they return.
+If the two runs do not show the difference, the verdict is `INCONCLUSIVE` and says so: the
+prover's model and the machine disagree, and nothing is established. `CVERIF_REPLAY=1` prints
+what each run did (`{run on that input: after 0 matching call(s) the old code calls ...}`), or
+why an input was not run (the replay gives up after 50000 instructions, and does not model
+what a followed callee does to a peripheral).
+
 Two builds may order a load and a store made through different pointers differently (the
 language lets them when the types differ). Such a pair differs only when the two overlap:
 `MAY-DIFFER ..., only when a load overlaps a store made through another address`, and the
 callers that call the function are not reported for it. MicroPython `-Os` against `-O2`
-without sources: of 595 paired functions 268 `EQUIVALENT`, 159 `MAY-DIFFER`, 35 `DIFFERENT`,
-62 `BOUNDED`, 71 `UNSUPPORTED` (frames laid out differently around an escaping local); the
-35 are not all examined, and include code after inlining that the comparison does not line
-up.
+without sources (159 s): of 595 paired functions 274 `EQUIVALENT`, 155 `MAY-DIFFER`, 21
+`DIFFERENT`, 63 `BOUNDED`, 10 `INCONCLUSIVE`, 72 `UNSUPPORTED` (frames laid out differently
+around an escaping local). The prover gave 31 counterexamples. Run on the two functions, 14
+show the difference, 10 do not (these are the `INCONCLUSIVE` ones: `strictly_equal`, the two
+`emit_write_bytecode_byte` functions, five string methods and two more; the prover's model
+and the machine disagree on them, which is a defect of the comparison and not a difference
+of the images), and 7 are not run to their end by the replay (they stay `DIFFERENT`,
+unconfirmed). Of the 14 that are confirmed, 8 are a difference in which calls are made: the
+old code calls `plat_print_strn` (in seven printing functions) or
+`instance_count_native_bases` where the new code does not make that call. That is what a
+callee copied into its caller looks like, and the comparison, which follows such a callee
+only where it can tell which one it is, still reports it as `DIFFERENT`. With the sources
+none of the 31 is a difference:
+
+The same pair with the sources (three-way, 343 s) has no difference: 451 `EQUIVALENT` (360
+through the source, both images proved against it; 54 the same instructions; the rest by
+machine code), 137 `BOUNDED`, 4 `INCONCLUSIVE`, 3 `UNSUPPORTED`, no `DIFFERENT` and no
+`MAY-DIFFER`. Equivalence through the source is transitive (old = source = new) and holds
+under what both proofs assume: the inputs for which the source is defined, the aliasing
+rules it was held to, and for a function fitted to its callers the argument values they
+pass; a function that is `BOUNDED` against the source on either side is `BOUNDED` here.
 
 With the sources, `--old-root DIR --new-root DIR` (or `--old-source`/`--new-source`) gives
 each image its own tree; relative sources and `-I` paths are taken from it:
@@ -468,14 +502,27 @@ each image its own tree; relative sources and `-I` paths are taken from it:
     cverif --compare old/firmware.elf new/firmware.elf --old-root old/ports/minimal \
         --new-root new/ports/minimal ../../py ... -I. -I../.. -Ibuild
 
-Each image is verified against its own source. A function whose definition is the same in
-both sources (compared as parsed, with the types and macros it uses) and that is proved in
-both is equivalent through the source. One that changed, or calls one that did, is reported
-with `CHANGED IN SOURCE` and what each image is against its own source, and is decided by its
-machine code. On the patched MicroPython (184 s) the summary reads `5 function(s) changed
-between the two sources`: `list_pop`, the function that prints the banner, and three functions
-written in inline assembly, which are always taken as changed; 517 more call one of them, 629
-functions are `EQUIVALENT`, 9 `BOUNDED`, and the two verdicts are those above.
+What the instructions do not settle is verified against the source, each image against its
+own. Definitions are compared exactly, as parsed after preprocessing with the types and
+macros they use: white space, comments and the place of a definition in its file are no
+change; a function written in assembly is compared as text; a definition whose only change
+is a line number or file name that `__LINE__` or `__FILE__` put there is
+`CHANGED IN SOURCE (line numbers and file names only)`. A function that is the same in both
+sources and proved in both images is equivalent through the source, and so is one that
+*calls* a changed function, when both proofs compared that call as a call: a caller depends
+on its callee through the interface only (signature, `noreturn`, parameters that are only
+borrowed or returned unchanged, the argument values its callers pass, a result nobody uses),
+and the verdict lists the callee (`EQUIVALENT ... modulo list_pop (DIFFERENT)`). A function
+that has changed code in place (an inlined callee, with or without a symbol of its own), uses
+an object whose definition changed, or calls a function whose interface changed is decided by
+its machine code and says why. On the patched MicroPython (62 s, 184 s before) the summary
+reads `2 function(s) changed between the two sources: list_pop, pyexec_friendly_repl`; one
+more (`mp_execute_bytecode`) depends on the changed version object; 614 pairs are the same
+instructions, 6 are equivalent through the source and 20 are compared as machine code (11
+that are not proved against the source, 9 for what a differing function needs to know of
+them); 630 are `EQUIVALENT`, 8 `BOUNDED`, and the two verdicts are those above. Pairs with
+the same instructions are not verified against the source in this mode (`--cache` keeps the
+proofs of each image between runs, as it does for plain verification).
 
 Names that are one piece of code in one image (aliases, identical functions folded by the
 linker, a division routine under two ABI names) are one callee: functions folded in one
