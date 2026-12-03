@@ -325,6 +325,10 @@ pub struct Explanation {
     pub bin_addr: Option<u32>,
     /// For a BOUNDED result: whether a proof by induction over the loop was attempted.
     pub induction: Option<bool>,
+    /// Why no proof by induction was found: a stable code (`exposed-local`, `step-failed`,
+    /// `budget`, ...) and the detail of the attempt that got furthest.
+    pub induction_code: String,
+    pub induction_detail: String,
 }
 
 /// What a path of one side does.
@@ -861,6 +865,15 @@ impl Explanation {
                     }
                     None => {}
                 }
+                match (self.induction_code.as_str(), self.induction_detail.as_str()) {
+                    ("", _) => {}
+                    (code, "") => {
+                        let _ = writeln!(o, "  obstacle:  {code}");
+                    }
+                    (code, detail) => {
+                        let _ = writeln!(o, "  obstacle:  {code}: {detail}");
+                    }
+                }
                 if !self.what.is_empty() {
                     let _ = writeln!(o, "  undecided: {}", self.what);
                 }
@@ -1001,6 +1014,14 @@ impl Explanation {
         );
         if let Some(i) = self.induction {
             let _ = write!(o, ",\"induction_attempted\":{i}");
+            if !self.induction_code.is_empty() {
+                let _ = write!(
+                    o,
+                    ",\"induction\":{},\"induction_detail\":{}",
+                    json_str(&self.induction_code),
+                    json_str(&self.induction_detail)
+                );
+            }
         }
         o.push_str(",\"location\":{");
         let mut loc = Vec::new();

@@ -34,6 +34,62 @@ pub(super) struct Proof {
     pub paths: usize,
 }
 
+/// Why no proof by induction was found: a short stable code for the kind of obstacle and the
+/// detail of the attempt that got furthest.
+#[derive(Clone, Debug)]
+pub(super) struct Failure {
+    pub code: &'static str,
+    pub detail: String,
+    /// How far the attempt got; of several attempts the furthest is reported.
+    rank: u8,
+}
+
+impl Failure {
+    fn new(code: &'static str, detail: impl Into<String>, rank: u8) -> Failure {
+        Failure {
+            code,
+            detail: detail.into(),
+            rank,
+        }
+    }
+
+    /// The failure of one attempt with given cut points, in the base case or in the step.
+    fn of(stop: &Stop, step: bool, cuts: &[Cut]) -> Failure {
+        let at: Vec<String> = cuts.iter().map(|c| format!("{:#x}", c.m_pc)).collect();
+        let phase = if step { "step" } else { "base case" };
+        let place = format!("{phase}, cut at {}", at.join(" "));
+        let rank = 4 + u8::from(step);
+        match stop {
+            Stop::Truncated(w) if w.contains("did not stabilise") => {
+                Failure::new("no-relation", format!("{w} ({place})"), rank)
+            }
+            Stop::Truncated(w) if w.contains("branch depth") || w.contains("too many paths") => {
+                Failure::new("body-too-large", format!("{w} ({place})"), rank)
+            }
+            Stop::Truncated(w) => Failure::new("budget", format!("{w} ({place})"), rank),
+            Stop::Unsupported(w) => {
+                let w = w.strip_prefix("loop proof: ").unwrap_or(w);
+                let code = if w.contains("visible to external code") {
+                    "exposed-local"
+                } else if w.contains("dynamic size") {
+                    "dynamic-object"
+                } else if w.contains("loop head") || w.contains("different loops") {
+                    "events"
+                } else {
+                    "unsupported-shape"
+                };
+                Failure::new(code, format!("{w} ({place})"), rank)
+            }
+            Stop::Mismatch(w, _) | Stop::Inconclusive(w) => Failure::new(
+                if step { "step-failed" } else { "base-failed" },
+                format!("{w} ({place})"),
+                rank,
+            ),
+            _ => Failure::new("unsupported-shape", format!("{stop:?} ({place})"), rank),
+        }
+    }
+}
+
 /// How a source value is seen in a machine location of another width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
@@ -646,7 +702,7 @@ fn explore(
     loops: &[CLoop],
     range: (u32, u32),
     depths: &[usize],
-) -> Option<Explored> {
+) -> Result<Explored, Failure> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     // (score, branch decisions, targets of backward jumps, block boundaries passed)
     #[allow(clippy::type_complexity)]
@@ -685,7 +741,11 @@ fn explore(
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!("explore: {why}");
                     }
-                    return None;
+                    return Err(Failure::new(
+                        "budget",
+                        format!("{why} while looking for a path through the loop"),
+                        1,
+                    ));
                 }
                 Err(e) => {
                     deeper |= matches!(&e, Stop::Truncated(_));
@@ -705,9 +765,19 @@ fn explore(
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("explore: best {best:x?}");
     }
-    let (_, decisions, back, mut targets) = best?;
+    let Some((_, decisions, back, mut targets)) = best else {
+        return Err(Failure::new(
+            "no-looping-path",
+            "no explored path goes round a loop of the source twice",
+            0,
+        ));
+    };
     if back.is_empty() {
-        return None;
+        return Err(Failure::new(
+            "no-looping-path",
+            "the binary takes no backward jump where the source loops",
+            0,
+        ));
     }
     for &a in &back {
         if !targets.contains(&a) {
@@ -723,10 +793,16 @@ fn explore(
         m_cuts: &targets,
         ..Default::default()
     };
-    let end = run_seg(ctx, job, &ctl).ok()?;
+    let end = run_seg(ctx, job, &ctl).map_err(|e| {
+        Failure::new(
+            "unsupported-shape",
+            format!("the looping path cannot be replayed: {e:?}"),
+            1,
+        )
+    })?;
     let mut known = ctx.pc.clone();
     known.extend_from_slice(&ctx.ub);
-    Some(Explored {
+    Ok(Explored {
         c: end.cx.cut_snaps,
         m: end.m.cut_snaps,
         back,
@@ -1262,7 +1338,13 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
 }
 
 /// Try to prove the function with the given cut points.  Err: the attempt failed.
-fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) -> R<Proof> {
+fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) -> Result<Proof, Failure> {
+    let mut step = false;
+    let r = attempt_in(ctx, job, pre, cuts, depth, &mut step);
+    r.map_err(|e| Failure::of(&e, step, cuts))
+}
+
+fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize, step: &mut bool) -> R<Proof> {
     let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
     let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
     ctx.limits.max_depth = depth;
@@ -1270,6 +1352,7 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
         let mut proof = Proof::default();
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
+            *step = start.is_some();
             let init = match start {
                 Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
                 None => None,
@@ -1380,21 +1463,32 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usize) 
 }
 
 /// Prove the whole function by induction over its loops.  None if no proof was found.
-pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Option<Proof> {
+pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG").is_some();
-    let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
+    let no_loop = || Failure::new("no-source-loop", "the function's own body has no loop", 0);
+    let body = job.prog.funcs[job.fid as usize].body.as_ref().ok_or_else(no_loop)?;
     let loops = c_loops(body);
     if loops.is_empty() {
-        return None;
+        return Err(no_loop());
     }
+    let mut worst: Option<Failure> = None;
+    let note = |f: Failure, worst: &mut Option<Failure>| {
+        if worst.as_ref().is_none_or(|w| f.rank > w.rank) {
+            *worst = Some(f);
+        }
+    };
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
         // A short path through the loops first; a long one if that is not enough (unrolled
         // loops only show their period after several iterations).
         let mut short = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            let Some(ex) = explore(ctx, job, pre, &loops, range, depths) else {
-                continue;
+            let ex = match explore(ctx, job, pre, &loops, range, depths) {
+                Ok(ex) => ex,
+                Err(f) => {
+                    note(f, &mut worst);
+                    continue;
+                }
             };
             let plain = !short;
             short = true;
@@ -1485,8 +1579,22 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                 }
                 plans.extend(combos);
             }
+            if plans.is_empty() {
+                let f = Failure::new(
+                    "no-cut-pair",
+                    "no address of the binary is reached as often as a loop head of the source, with the same calls made",
+                    2,
+                );
+                note(f, &mut worst);
+            }
             for plan in plans.into_iter().take(64) {
-                if ctx.check_deadline().is_err() {
+                if let Err(e) = ctx.check_deadline() {
+                    let w = match e {
+                        Stop::Truncated(w) => w,
+                        e => format!("{e:?}"),
+                    };
+                    // The attempts made so far say more than the limit that ended them.
+                    note(Failure::new("budget", format!("{w} before any attempt"), 3), &mut worst);
                     return None;
                 }
                 let mut cuts = Vec::new();
@@ -1497,6 +1605,12 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                     cuts.push(cut);
                 }
                 if cuts.len() != plan.len() {
+                    let f = Failure::new(
+                        "no-cut-pair",
+                        "no relation can be set up at the candidate cut points",
+                        3,
+                    );
+                    note(f, &mut worst);
                     continue;
                 }
                 if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -1530,6 +1644,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
                         if debug {
                             eprintln!("loop proof with cuts {plan:x?} failed: {e:?}");
                         }
+                        note(e, &mut worst);
                     }
                 }
             }
@@ -1539,5 +1654,5 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> O
     ctx.limits = saved.0;
     ctx.seg = saved.1;
     ctx.decisions.clear();
-    result
+    result.ok_or_else(|| worst.unwrap_or_else(|| Failure::new("unsupported-shape", "no attempt was made", 0)))
 }

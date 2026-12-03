@@ -3446,6 +3446,7 @@ fn verify_attempt(
     schedule.push(max_depth);
     let mut best_paths = 0usize;
     let mut tried_induction = false;
+    let mut induction_failure: Option<loops::Failure> = None;
     'rounds: for (round, &depth) in schedule.iter().enumerate() {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
@@ -3643,13 +3644,16 @@ fn verify_attempt(
             ctx.set_budget(saved.0, saved.1, saved.2);
             // What the prover gave up on under the reduced budget is not settled.
             ctx.prover.forget_unknown();
-            if let Some(proof) = proof {
-                out.report.paths += proof.paths;
-                out.cov.extend(proof.cov);
-                for (a, n) in proof.bytes {
-                    out.bytes.extend(a..a + n as u32);
+            match proof {
+                Ok(proof) => {
+                    out.report.paths += proof.paths;
+                    out.cov.extend(proof.cov);
+                    for (a, n) in proof.bytes {
+                        out.bytes.extend(a..a + n as u32);
+                    }
+                    break;
                 }
-                break;
+                Err(f) => induction_failure = Some(f),
             }
         }
         if last {
@@ -3657,6 +3661,7 @@ fn verify_attempt(
         }
     }
     out.report.paths = out.report.paths.max(best_paths);
+    let mut induction_note: Option<(&'static str, String)> = None;
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
             // The proofs of the paths hold for the first return only: none of them counts.
@@ -3666,7 +3671,21 @@ fn verify_attempt(
         } else if let Some(why) = inconclusive {
             out.report.status = Status::Inconclusive(why);
         } else if let Some(why) = bounded {
-            out.report.status = Status::Bounded(format!("{why}; {} paths proved", out.report.paths));
+            // Why the loop was not proved for every trip count.
+            let (code, detail) = match &induction_failure {
+                Some(f) => (f.code, f.detail.clone()),
+                None if tried_induction => ("unsupported-shape", String::new()),
+                None => (
+                    "not-attempted",
+                    format!("{} reached first", why.split(" (").next().unwrap_or(&why)),
+                ),
+            };
+            induction_note = Some((code, detail.clone()));
+            let sep = if detail.is_empty() { "" } else { ": " };
+            out.report.status = Status::Bounded(format!(
+                "{why}; {} paths proved; induction {code}{sep}{detail}",
+                out.report.paths
+            ));
         }
     }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
@@ -3682,6 +3701,10 @@ fn verify_attempt(
             let mut e = why_bounded.unwrap_or_else(|| crate::explain::report::limit_only(limit));
             e.reason = limit.to_string();
             e.induction = Some(tried_induction);
+            if let Some((code, detail)) = &induction_note {
+                e.induction_code = code.to_string();
+                e.induction_detail = detail.clone();
+            }
             Some(e)
         }
         _ => None,
