@@ -471,15 +471,18 @@ impl Terms {
         self.mk_sum(w, ta, ka.wrapping_mul(c))
     }
 
+    #[track_caller]
     pub fn neg(&mut self, a: T) -> T {
         self.scale(a, u64::MAX)
     }
 
+    #[track_caller]
     pub fn sub(&mut self, a: T, b: T) -> T {
         let nb = self.neg(b);
         self.add(a, nb)
     }
 
+    #[track_caller]
     pub fn add_const(&mut self, a: T, c: u64) -> T {
         let w = self.width(a);
         let k = self.konst(w, c);
@@ -998,6 +1001,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn urem(&mut self, a: T, b: T) -> T {
         // A double-width value modulo a divisor of 2^n - 1 (3, 5, 15, 17, 255, 257, 65535, ...):
         // 2^n == 1 (mod d), so the remainder is that of the sum of the two halves.  With the
@@ -1030,6 +1034,7 @@ impl Terms {
         r
     }
 
+    #[track_caller]
     pub fn srem(&mut self, a: T, b: T) -> T {
         let q = self.sdiv(a, b);
         let p = self.mul(q, b);
@@ -1096,6 +1101,7 @@ impl Terms {
 
     // ----- bitwise --------------------------------------------------------
 
+    #[track_caller]
     pub fn not(&mut self, a: T) -> T {
         let w = self.width(a);
         match self.node(a) {
@@ -1257,6 +1263,7 @@ impl Terms {
         matches!(self.node(a), Node::Not(x) if *x == b) || matches!(self.node(b), Node::Not(x) if *x == a)
     }
 
+    #[track_caller]
     pub fn implies(&mut self, a: T, b: T) -> T {
         let na = self.not(a);
         self.or(na, b)
@@ -1264,6 +1271,7 @@ impl Terms {
 
     // ----- shifts ---------------------------------------------------------
 
+    #[track_caller]
     pub fn shl(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1278,6 +1286,7 @@ impl Terms {
         self.intern(Node::Shl(a, b), w)
     }
 
+    #[track_caller]
     pub fn lshr(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1296,6 +1305,7 @@ impl Terms {
         self.intern(Node::LShr(a, b), w)
     }
 
+    #[track_caller]
     pub fn ashr(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         if let Some(c) = self.as_const(b) {
@@ -1522,6 +1532,7 @@ impl Terms {
         }
     }
 
+    #[track_caller]
     pub fn trunc(&mut self, a: T, w: u8) -> T {
         self.extract(a, 0, w)
     }
@@ -1823,6 +1834,7 @@ impl Terms {
         self.intern(Node::Eq(lhs, r), 1)
     }
 
+    #[track_caller]
     pub fn ne(&mut self, a: T, b: T) -> T {
         let e = self.eq(a, b);
         self.not(e)
@@ -1911,11 +1923,13 @@ impl Terms {
         self.intern(Node::Slt(a, b), 1)
     }
 
+    #[track_caller]
     pub fn ule(&mut self, a: T, b: T) -> T {
         let r = self.ult(b, a);
         self.not(r)
     }
 
+    #[track_caller]
     pub fn sle(&mut self, a: T, b: T) -> T {
         let r = self.slt(b, a);
         self.not(r)
@@ -1952,6 +1966,7 @@ impl Terms {
     }
 
     /// `t != 0` as a boolean.
+    #[track_caller]
     pub fn nonzero(&mut self, t: T) -> T {
         let w = self.width(t);
         if w == 1 {

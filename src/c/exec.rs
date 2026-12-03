@@ -2900,6 +2900,50 @@ impl<'a> CExec<'a> {
 
     // ----- calls ----------------------------------------------------------------
 
+    /// A value of type `from` handed over in a register to code compiled to receive a value of
+    /// type `to` there: an argument or a result of a call made through a declaration that
+    /// disagrees with the function's definition (declarations of two translation units that
+    /// drifted apart).  The language leaves such a call undefined (C11 6.5.2.2p9); each side
+    /// was compiled for its own declaration, so what happens is what the calling convention
+    /// says: an integer narrower than a register is passed extended to 32 bits as its type
+    /// says, by whoever produces it, and whoever receives it relies on that.  Where the
+    /// extension of `from` is one of `to` for every value, the receiver sees that value;
+    /// otherwise it may see a value outside its type, which has no meaning in the source.
+    fn through_abi(&self, ctx: &mut Ctx, v: T, from: TypeId, to: TypeId, f: &Func, what: &str) -> R<T> {
+        let p = self.prog();
+        if !p.is_scalar(from) || !p.is_scalar(to) {
+            return Ok(v);
+        }
+        let (wf, wt) = (p.bits(from), p.bits(to));
+        let (sf, st) = (p.is_signed(from), p.is_signed(to));
+        // (A `_Bool` is received as 0 or 1 only from a `_Bool`.)
+        let to_bool = p.unqual(to) == BOOL && p.unqual(from) != BOOL;
+        if ctx.tm.width(v) != wf {
+            // (Not a value of the type it is said to have: left for whoever uses it.)
+            return Ok(v);
+        }
+        if wf == wt && (wf >= 32 || sf == st) && p.is_float(from) == p.is_float(to) && !to_bool {
+            return Ok(v);
+        }
+        let fits = wf <= 32
+            && !to_bool
+            && !p.is_float(from)
+            && !p.is_float(to)
+            && (wt == 32 || (wf <= wt && wt < 32 && (sf == st || (!sf && wf < wt))));
+        if !fits {
+            return Err(Stop::Unsupported(format!(
+                "{what} of {}: {} where it is defined and {} in the declaration this call is made through, \
+                 which do not hold the same values in a register",
+                f.name,
+                p.type_name(if what == "result" { from } else { to }),
+                p.type_name(if what == "result" { to } else { from }),
+            )));
+        }
+        ctx.abi_calls.insert(f.name.to_string());
+        let image = ctx.tm.resize(v, 32, sf);
+        Ok(ctx.tm.resize(image, wt, false))
+    }
+
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         let p = self.prog();
         let fid = match &callee.kind {
@@ -2976,7 +3020,13 @@ impl<'a> CExec<'a> {
                 if !(p.is_scalar(a.ty) || matches!(p.ty(a.ty), Type::Record(_))) {
                     return self.unsupported("non-integer argument", a);
                 }
-                vals.push(self.eval(ctx, a)?);
+                let v = self.eval(ctx, a)?;
+                // (The argument was converted to the type the call site knows.)
+                // (What the definition is passed: for an old-style one the promoted type.)
+                vals.push(match f.ty.params.get(vals.len()) {
+                    Some(&t) => self.through_abi(ctx, v, a.ty, t, f, "an argument")?,
+                    None => v,
+                });
             }
             // The program's own `strcmp` applied to two string literals, followed because the
             // binary makes no such call: a compiler for a hosted implementation evaluates the
@@ -2998,11 +3048,24 @@ impl<'a> CExec<'a> {
                 return Ok(r);
             }
             let r = self.run_function(ctx, fid, &vals)?;
-            return Ok(r.unwrap_or(void));
+            return match r {
+                Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
+                None => Ok(void),
+            };
         }
         let vals = self.event_args(ctx, args)?;
         // Built-ins with known semantics (a function the source defines is what its body says).
-        match if opaque && !library { "" } else { &*f.name } {
+        // (A function of one of these names declared with other types than the library's,
+        // such as an `abs` of the program's own on bytes, is not the library function: its
+        // calls are calls.  The `__builtin_` ones have the types the compiler gives them.)
+        let as_library = f.name.starts_with("__builtin_")
+            || f.name.starts_with("fabs")
+            || (vals.iter().all(|v| ctx.tm.width(v.0) == 32) && (ret_ty == VOID || p.bits(ret_ty) == 32));
+        match if (opaque && !library) || !as_library {
+            ""
+        } else {
+            &*f.name
+        } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
@@ -3222,7 +3285,20 @@ impl<'a> CExec<'a> {
             ev.returns_twice = true;
             self.rt_open.push((self.events.len() - 1, self.frames.len()));
         }
-        self.event_result(ctx, ret_ty, r)
+        let had = r.is_some();
+        let r = self.event_result(ctx, ret_ty, r)?;
+        if had && p.unqual(ret_ty) == BOOL {
+            // A `_Bool` comes back as 0 or 1 (AAPCS 7.1.1), which the caller's code relies on
+            // the way it relies on a narrow integer coming back extended.
+            let two = ctx.tm.konst(ctx.tm.width(r), 2);
+            let ok = ctx.tm.ult(r, two);
+            ctx.assume(ok)?;
+        }
+        if had {
+            self.through_abi(ctx, r, ret_ty, e.ty, f, "result")
+        } else {
+            Ok(r)
+        }
     }
 
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.

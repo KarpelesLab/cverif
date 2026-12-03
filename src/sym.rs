@@ -137,6 +137,10 @@ pub struct Ctx {
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
     /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
     pub library_used: std::collections::BTreeSet<u32>,
+    /// Functions called through a declaration whose type is not the one they are defined
+    /// with: the call was given the meaning the calling convention gives it (see
+    /// `CExec::through_abi`), which the language leaves undefined.
+    pub abi_calls: std::collections::BTreeSet<String>,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -193,6 +197,7 @@ impl Ctx {
             model: HashSet::new(),
             model_used: false,
             library_used: Default::default(),
+            abi_calls: Default::default(),
             hang_dropped: false,
             model_sat: None,
             dead_garbage: false,
@@ -639,8 +644,15 @@ impl Ctx {
         ts.iter().map(|x| x.0).find(|t| self.private_bases.contains(t))
     }
 
+    #[track_caller]
     pub fn mem_write(&mut self, mem: &mut Mem, addr: T, size: u8, val: T) {
-        debug_assert_eq!(self.tm.width(val), size * 8);
+        // (In every build: a store whose value is narrower than its size is only found out
+        // by a later load, far from here.)
+        assert!(
+            (1..=8).contains(&size) && self.tm.width(val) == size * 8,
+            "ill-formed store: a {}-bit value stored in {size} bytes",
+            self.tm.width(val)
+        );
         let region = self.region(addr);
         if region.is_none() {
             // A store through a pointer of unknown target may land in an exposed private object.
@@ -686,7 +698,20 @@ impl Ctx {
     }
 
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.
+    #[track_caller]
     pub fn mem_read(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
+        let v = self.mem_read_unchecked(mem, addr, size, init);
+        // (What a load yields has the width of the load, whoever supplied it: a stored value,
+        // unknown contents, or `init`.)
+        assert!(
+            self.tm.width(v) == size.wrapping_mul(8),
+            "ill-formed load: {size} bytes read as a {}-bit value",
+            self.tm.width(v)
+        );
+        v
+    }
+
+    fn mem_read_unchecked(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         static EMPTY: Vec<Write> = Vec::new();
         let Some(r) = self.region(addr) else {
             let mut v = self.read_log(&mem.world, mem.world.len(), addr, size, init);

@@ -3034,7 +3034,9 @@ fn call_chain(backtrace: &str) -> String {
     let mut names: Vec<&str> = Vec::new();
     for line in backtrace.lines() {
         // Frame lines read "  12: path::to::function"; the "at file:line" lines are skipped.
-        let Some((n, name)) = line.trim().split_once(": ") else { continue };
+        let Some((n, name)) = line.trim().split_once(": ") else {
+            continue;
+        };
         if n.parse::<u32>().is_err() || !name.starts_with("cverif::") {
             continue;
         }
@@ -3911,6 +3913,13 @@ fn verify_attempt(
         out.report
             .assumes
             .push("the library's meaning for a function the program defines".into());
+    }
+    if !ctx.abi_calls.is_empty() {
+        let names: Vec<&str> = ctx.abi_calls.iter().map(|n| n.as_str()).collect();
+        out.report.assumes.push(format!(
+            "the calling convention's meaning for a call to {}, declared here with another type than it is defined with",
+            names.join(", ")
+        ));
     }
     if ctx.hang_dropped {
         out.report
@@ -5174,7 +5183,10 @@ mod tests {
         })
         .expect_err("a 32-bit slice of a byte is refused");
         assert!(what.contains("bits 0..32 taken from a 8-bit value"), "{what}");
-        assert!(what.contains(concat!(" at ", file!(), ":")), "the caller's place: {what}");
+        assert!(
+            what.contains(concat!(" at ", file!(), ":")),
+            "the caller's place: {what}"
+        );
         assert!(!what.contains("term.rs"), "not the constructor's: {what}");
         let chain = super::call_chain("   3: cverif::c::exec::load\n   4: cverif::verify::caught::<x>\n");
         assert_eq!(chain, ", called from c::exec::load");

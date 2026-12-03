@@ -75,6 +75,13 @@ pub struct Parser<'a> {
     /// Inline definitions of this unit standing in for an external function: function ->
     /// whether it is the GNU kind (`extern inline`), which a later definition replaces.
     local_inlines: HashMap<u32, bool>,
+    /// The type each function is declared with in this unit, which is the type its calls here
+    /// are made through.  Another unit may declare it otherwise, and the definition may be of
+    /// yet another type (see `CExec::call`).
+    decl_ty: HashMap<u32, Rc<FuncType>>,
+    /// Likewise the scalar type each object is declared with in this unit: what an access
+    /// here reads and writes, whatever the object is defined as elsewhere.
+    gdecl_ty: HashMap<u32, TypeId>,
     /// Likewise the `naked` and `returns_twice` attributes.
     naked_seen: bool,
     /// Inside a `naked` function made of assembly statements only: the templates so far, or
@@ -207,6 +214,8 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         noreturn_seen: false,
         gnu_inline_seen: false,
         local_inlines: HashMap::new(),
+        decl_ty: HashMap::new(),
+        gdecl_ty: HashMap::new(),
         naked_seen: false,
         asm_text: None,
         asm_blocks: Vec::new(),
@@ -1201,6 +1210,7 @@ impl<'a> Parser<'a> {
             },
             _ => None,
         };
+        let seen = ft.clone();
         let id = match existing {
             Some(id) => {
                 let f = &mut self.prog.funcs[id as usize];
@@ -1233,6 +1243,10 @@ impl<'a> Parser<'a> {
         };
         if local_inline {
             self.local_inlines.insert(id, self.gnu_inline_seen);
+        }
+        // (A declaration without a prototype adds nothing to one with.)
+        if !self.decl_ty.get(&id).is_some_and(|old| old.proto && !seen.proto) {
+            self.decl_ty.insert(id, seen);
         }
         self.scopes[0].insert(name.clone(), Sym::Func(id));
         if !self.prog.funcs[id as usize].is_static {
@@ -1269,6 +1283,9 @@ impl<'a> Parser<'a> {
             }
         };
         self.scopes[0].insert(name.clone(), Sym::Global(id));
+        if self.prog.is_scalar(d.ty) {
+            self.gdecl_ty.insert(id, d.ty);
+        }
         if !self.prog.globals[id as usize].is_static {
             self.externs.insert(name.clone(), Sym::Global(id));
         }
@@ -1755,7 +1772,13 @@ impl<'a> Parser<'a> {
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
-                    Some(Sym::Global(g)) => *g,
+                    Some(Sym::Global(g)) => {
+                        let g = *g;
+                        if self.prog.is_scalar(d.ty) {
+                            self.gdecl_ty.insert(g, d.ty);
+                        }
+                        g
+                    }
                     _ => {
                         let save = self.scopes.len();
                         let _ = save;
@@ -3520,11 +3543,12 @@ impl<'a> Parser<'a> {
                     }
                     Sym::Global(i) => Expr {
                         kind: EK::Global(i),
-                        ty: self.prog.globals[i as usize].ty,
+                        ty: (self.gdecl_ty.get(&i).copied()).unwrap_or(self.prog.globals[i as usize].ty),
                         loc,
                     },
                     Sym::Func(i) => {
-                        let ft = self.prog.funcs[i as usize].ty.clone();
+                        let ft =
+                            (self.decl_ty.get(&i).cloned()).unwrap_or_else(|| self.prog.funcs[i as usize].ty.clone());
                         let ty = self.prog.intern(Type::Func(ft));
                         Expr {
                             kind: EK::Func(i),
