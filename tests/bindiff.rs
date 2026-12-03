@@ -7,7 +7,7 @@
 //! assertions are about what may never happen (a difference reported in an unchanged pure
 //! function) and the measured rates are printed, not asserted.
 
-use cverif::bindiff::{Assumptions, Comparison, Options, Route, Verdict, compare};
+use cverif::bindiff::{Assumptions, Comparison, Options, Route, Verdict, compare, compare_replayed};
 use cverif::image::Image;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -181,11 +181,30 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
                 };
                 (parse(&a), parse(&b))
             });
-            compare(&a, &b, progs.as_ref().map(|p| (&p.0, &p.1)), &opts)
+            let c = compare_replayed(&a, &b, progs.as_ref().map(|p| (&p.0, &p.1)), &opts);
+            replays_hold(&c);
+            c
         })
         .unwrap()
         .join()
         .unwrap()
+}
+
+/// Every counterexample that was run on the two functions (by an interpreter that shares
+/// nothing with the comparison) shows the difference the verdict states.
+fn replays_hold(c: &Comparison) {
+    use cverif::bindiff::replay::Replay;
+    for f in &c.funcs {
+        match &f.replay {
+            Some(Replay::NotReproduced(how)) => panic!(
+                "{}: DIFFERENT ({}), and running both functions on the counterexample shows no difference: {how}",
+                f.name,
+                f.detail()
+            ),
+            Some(Replay::NotModelled(how)) => eprintln!("{}: counterexample not run: {how}", f.name),
+            _ => {}
+        }
+    }
 }
 
 fn run(a: &Path, b: &Path, src: Option<&Path>) -> Comparison {

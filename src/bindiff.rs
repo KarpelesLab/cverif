@@ -20,6 +20,12 @@
 //!   function leaves garbage in r0) is a class of its own or a stated condition, never
 //!   silently dropped.  See [`Assumptions`].
 
+/// The reference interpreter of the tests, used to run counterexamples (see `replay`).
+#[allow(dead_code, clippy::all)]
+#[path = "../tests/support/armsim.rs"]
+mod armsim;
+pub mod replay;
+
 use crate::c::ast::{Program, VOID};
 use crate::image::{Image, Segment, SymKind};
 use crate::sym::{Ctx, R, Stop};
@@ -194,6 +200,9 @@ pub struct FuncDiff {
     pub via_source: Option<String>,
     /// What settled the verdict.
     pub route: Route,
+    /// With `CVERIF_REPLAY` set (or `compare_replayed`): what became of the counterexample
+    /// of a DIFFERENT verdict when both functions were run on it (see `replay`).
+    pub replay: Option<replay::Replay>,
     pub paths: usize,
     pub millis: u128,
     /// With `Options::explain`: the difference in detail and both listings.
@@ -303,6 +312,18 @@ impl Comparison {
                 line.push_str("  ");
                 line.push_str(&d);
             }
+            match &f.replay {
+                Some(replay::Replay::Reproduced(how)) => {
+                    let _ = write!(line, "  {{run on that input: {how}}}");
+                }
+                Some(replay::Replay::NotReproduced(how)) => {
+                    let _ = write!(line, "  {{NOT REPRODUCED when run on that input: {how}}}");
+                }
+                Some(replay::Replay::NotModelled(how)) => {
+                    let _ = write!(line, "  {{not run on that input: {how}}}");
+                }
+                None => {}
+            }
             let _ = writeln!(o, "{}", line.trim_end());
             if let Some(e) = &f.explanation {
                 for l in e.lines() {
@@ -376,6 +397,16 @@ impl Comparison {
                 "machine code against machine code, no source"
             }
         );
+        if self.funcs.iter().any(|f| f.replay.is_some()) {
+            let n = |p: fn(&replay::Replay) -> bool| self.funcs.iter().filter(|f| f.replay.as_ref().is_some_and(p)).count();
+            let _ = writeln!(
+                o,
+                "counterexamples: {} reproduced by running both functions, {} not reproduced, {} not run",
+                n(|r| matches!(r, replay::Replay::Reproduced(_))),
+                n(|r| matches!(r, replay::Replay::NotReproduced(_))),
+                n(|r| matches!(r, replay::Replay::NotModelled(_)))
+            );
+        }
         let by = |r: Route| self.funcs.iter().filter(|f| f.route == r).count();
         let _ = writeln!(
             o,
@@ -1679,7 +1710,29 @@ impl Facts {
     }
 }
 
+thread_local! {
+    /// The counterexamples printed while the current function was analysed.
+    static MODELS: RefCell<Vec<replay::Model>> = const { RefCell::new(Vec::new()) };
+}
+
 fn witness(ctx: &Ctx, env: &Env) -> String {
+    let text = witness_text(ctx, env);
+    MODELS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() < 32 {
+            m.push(replay::Model {
+                text: text.clone(),
+                syms: (env.syms.iter())
+                    .map(|(id, v)| (ctx.tm.sym_name(*id).to_string(), *v))
+                    .collect(),
+                mem: env.mem.clone(),
+            });
+        }
+    });
+    text
+}
+
+fn witness_text(ctx: &Ctx, env: &Env) -> String {
     let mut items: Vec<(String, u64)> = env
         .syms
         .iter()
@@ -2694,6 +2747,8 @@ struct Raw {
     inline: bool,
     paths: usize,
     millis: u128,
+    /// The counterexamples met, and whether calls were followed when they were.
+    models: Vec<(replay::Model, bool)>,
 }
 
 /// What two sources say differently, and what each function of them depends on.
@@ -3152,6 +3207,7 @@ fn analyse_calls(sp: &Space, entry: [u32; 2], opts: &Options) -> Raw {
 fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, opts: &Options) -> Raw {
     let v = &opts.verify;
     let start = Instant::now();
+    MODELS.with(|m| m.borrow_mut().clear());
     let mut ctx = Ctx::new(v.limits);
     if v.check_solver {
         ctx.prover = crate::bv::Prover::new_checked();
@@ -3299,6 +3355,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, 
         inline,
         paths,
         millis: start.elapsed().as_millis(),
+        models: MODELS.with(|m| m.borrow_mut().drain(..).map(|m| (m, inline)).collect()),
     }
 }
 
@@ -3353,6 +3410,19 @@ fn compare_data(sp: &Space, out: &mut Comparison) {
 }
 
 // ----- the whole comparison -----------------------------------------------------------------
+
+thread_local! {
+    static REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `compare`, with the counterexample of every DIFFERENT verdict run on both functions by
+/// the reference interpreter (`FuncDiff::replay`).
+pub fn compare_replayed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &Options) -> Comparison {
+    REPLAY.with(|r| r.set(true));
+    let c = compare(a, b, src, opts);
+    REPLAY.with(|r| r.set(false));
+    c
+}
 
 /// Compare two images.  With `src` (the source parsed for the old and for the new image) every
 /// function is first verified against the source on both sides.
@@ -3551,6 +3621,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             inline: false,
             paths: 0,
             millis: 0,
+            models: Vec::new(),
         })
         .collect();
     let active: Vec<u32> = all.iter().copied().filter(|&i| !skipped[i as usize]).collect();
@@ -3574,7 +3645,9 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     (Verdict::Different(why), Verdict::Different(_)) => Some(why.clone()),
                     _ => None,
                 };
+                let mut models = std::mem::take(&mut raw[i].models);
                 raw[i] = r;
+                raw[i].models.append(&mut models);
                 if let Some(why) = own {
                     raw[i].verdict = Verdict::Different(why);
                 }
@@ -3876,6 +3949,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             inlined: r.inline,
             via_source: None,
             route: Route::Machine,
+            replay: None,
             paths: r.paths,
             millis: r.millis,
             explanation: None,
@@ -4091,6 +4165,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             inlined: false,
             via_source: Some(how),
             route: Route::Source,
+            replay: None,
             paths: 0,
             millis: 0,
             explanation: None,
@@ -4115,9 +4190,28 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 inlined: false,
                 via_source: None,
                 route: Route::None,
+                replay: None,
                 paths: 0,
                 millis: 0,
                 explanation: None,
+            });
+        }
+    }
+    if REPLAY.with(|r| r.get()) || std::env::var_os("CVERIF_REPLAY").is_some() {
+        for d in diffs.iter_mut() {
+            let Verdict::Different(why) = &d.verdict else { continue };
+            let Some(&i) = index.get(d.name.as_str()) else { continue };
+            // The counterexample the verdict prints.
+            let found = (raw[i].models.iter())
+                .filter(|(m, _)| m.text != "any input" && why.contains(&m.text))
+                .max_by_key(|(m, _)| m.text.len())
+                .or_else(|| raw[i].models.iter().find(|(m, _)| why.contains(&m.text)));
+            d.replay = Some(match found {
+                _ if src_diff.contains_key(&d.name) => replay::Replay::NotModelled(
+                    "the verdict and its counterexample come from the comparison with the source".into(),
+                ),
+                Some((m, inline)) => replay::replay(&sp, sp.paired[&d.name], m, *inline, why),
+                None => replay::Replay::NotModelled("the verdict has no counterexample of the machine code".into()),
             });
         }
     }
