@@ -2456,17 +2456,30 @@ fn attempt_in(
                             // of the loop head in the binary: the relation there is the
                             // disjunction of theirs, and an arrival has to satisfy one of
                             // them, the one of the address the binary arrived at.)
-                            let Some(j) = cuts.iter().position(|c| c.c_block == b && c.m_pc == pc) else {
-                                return Err(fail("the two sides arrive at different loops"));
-                            };
-                            if !end.rt_readers.is_empty() {
-                                rt_arrivals.push((j, std::mem::take(&mut end.rt_readers)));
-                            }
-                            match arrive(ctx, job, &mut cuts[j], &mut end) {
-                                Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
-                                    pending.get_or_insert(e);
+                            // (In the step, from a state a guess not refuted yet allows, as any
+                            // other failure of a path of the step: see `pending`.)
+                            match cuts.iter().position(|c| c.c_block == b && c.m_pc == pc) {
+                                None if start.is_some() => {
+                                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && pending.is_none() {
+                                        eprintln!(
+                                            "    step from cut {start:?} path {:?}: arrives at ({b:x}, {pc:#x})",
+                                            &ctx.decisions[..ctx.pos]
+                                        );
+                                    }
+                                    pending.get_or_insert(fail("the two sides arrive at different loops"));
                                 }
-                                r => r?,
+                                None => return Err(fail("the two sides arrive at different loops")),
+                                Some(j) => {
+                                    if !end.rt_readers.is_empty() {
+                                        rt_arrivals.push((j, std::mem::take(&mut end.rt_readers)));
+                                    }
+                                    match arrive(ctx, job, &mut cuts[j], &mut end) {
+                                        Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
+                                            pending.get_or_insert(e);
+                                        }
+                                        r => r?,
+                                    }
+                                }
                             }
                         }
                         proof.paths += 1;
