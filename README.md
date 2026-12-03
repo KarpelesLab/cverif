@@ -302,7 +302,7 @@ unsupported functions; the report's `"version"` is unchanged since nothing else 
 | `goal` | what kind of thing was compared: `return_value`, `memory`, `argument`, `call_target`, `register`, `volatile`, `call_sequence`, `limit` (bounded), `other` |
 | `what`, `reason` | the goal and the result in words (`reason` is the limit's name when bounded) |
 | `induction_attempted` | bounded only: whether a proof by induction was tried |
-| `induction`, `induction_detail` | bounded only: why no proof by induction was found. `induction` is one of `not-attempted`, `no-source-loop` (the loop is in a callee followed from this function, or there is none), `no-looping-path`, `no-cut-pair`, `base-failed`, `step-failed`, `no-relation`, `body-too-large`, `budget`, `exposed-local`, `dynamic-object`, `events` (the two sides do not reach the loop head with the same calls made), `unsupported-shape`; the detail names the phase and the cut address of the attempt that got furthest |
+| `induction`, `induction_detail` | bounded only: why no proof by induction was found. `induction` is one of `not-attempted`, `no-source-loop` (there is no loop in the function or in what it calls), `callee-loop` (the function has none of its own and no loop of a callee could be cut: the binary calls it, or the call cannot be resumed), `no-looping-path`, `no-cut-pair`, `base-failed`, `step-failed`, `no-relation`, `body-too-large`, `budget`, `exposed-local`, `dynamic-object`, `events` (the two sides do not reach the loop head with the same calls made), `unsupported-shape`; the detail names the phase and the cut address of the attempt that got furthest |
 | `location` | `file`, `line` of the last source statement and `address` of the last instruction executed |
 | `address` | for `memory`: the address compared, as a term (see below) |
 | `path` | the path condition: one object per entry with `side` (`precondition`, `source`, `binary`, `comparison`), `condition` (text), `node`, and `file`/`line` or `address` of the branch that decided it |
@@ -1964,8 +1964,15 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   may overwrite a frame cell read after the call, and a volatile local kept
   across the jump (or a local the binary updates in its frame cell) is given its
   value at the jump on both sides, with the cell checked to hold the local at
-  every call that may jump back. A dispatch loop whose head the compiler split
-  into several by threading jumps is not proved yet.
+  every call that may jump back.
+  A loop of a function the source is followed into (the binary has the callee
+  inline) is cut inside the callee: the cut point names the calls that lead
+  there, the relation covers the callers' locals too, and a step that leaves
+  the callee goes on in the caller with the operation of the call (a call
+  whose value is stored in a local, tested or returned). A loop head the
+  compiler copied (one copy per way into the loop, a test duplicated by jump
+  threading) has a cut point per copy, the relation at the source's loop head
+  being the one of whichever copy the binary is at.
   Loops unrolled with a remainder are proved too
   (clang's unroll-by-N with the remainder after the loop, gcc
   `-funroll-loops` entering a chain of copies Duff-style before it): N source
@@ -1986,8 +1993,7 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   binary's code computes on its arguments) — as far as the prover can show it:
   linear forms are proved, products such as clang's `n * (n - 1) / 2` are
   beyond it. Vectorised loops (gcc `-O3` sums bytes a word at a time), loops
-  replaced by a closed form or a library call, loops in callees the binary
-  inlines, callees whose callers rely on registers the callee happens not to
+  replaced by a closed form or a library call, callees whose callers rely on registers the callee happens not to
   clobber (gcc's `-fipa-ra`), and mutual recursion are explored to a bound and
   reported `BOUNDED`; the text after the limit says what stopped the proof by
   induction (`induction exposed-local`, `step-failed`, `budget`,

@@ -3053,8 +3053,11 @@ struct ExposedLocal {
 struct SegCtl<'s> {
     init: Option<&'s SegInit>,
     /// Branch conditions of the source known to hold at the start: (expression, truth value).
-    assume: Vec<(&'s crate::c::ast::Expr, bool)>,
+    /// (the activation whose locals they are of, see `loops::Cut::frames`)
+    assume: Vec<(usize, &'s crate::c::ast::Expr, bool)>,
     c_cuts: &'s [usize],
+    /// Call stacks of the cut points inside followed functions (`CExec::cut_chains`).
+    chains: &'s [Vec<crate::c::exec::Site>],
     m_cuts: &'s [u32],
     /// Arrivals at cut points after which the source stops (0: never, the cut points are only watched).
     stop: usize,
@@ -3144,6 +3147,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_points = ctl.c_cuts.iter().any(|&c| crate::c::exec::point_parts(c).1 > 0);
+    cx.cut_chains = ctl.chains.to_vec();
     cx.cut_stop = stop;
     if ctl.init.is_none()
         && let Some(ct) = &job.ct

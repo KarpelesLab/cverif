@@ -919,7 +919,7 @@ fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, 
     let live: Vec<u32> = info.live.get(&cut.c_block).into_iter().flatten().copied().collect();
     for (v, e) in defs {
         if live.contains(v) {
-            cut.facts.push((e.clone(), true));
+            cut.facts.push((e.clone(), true, 0));
         }
     }
 }
@@ -1024,7 +1024,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
                     Cand::Val(k, _) => (0..cut.exprs.len())
                         .map(|x| {
                             if x == k {
-                                value_of(ctx, job, &c.mem, &cut.exprs[x])
+                                value_of(ctx, job, &cut.frames[0], &c.mem, &cut.exprs[x])
                             } else {
                                 None
                             }
@@ -1171,7 +1171,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
                 lead: 1,
                 ratio: 1,
             };
-            if let Some(mut cut) = build_cut(ctx, job, ex, id, pair) {
+            if let Some(mut cut) = build_cut(ctx, job, &Chains::new(job.fid), ex, id, pair, &[]) {
                 cut.id = cuts.len();
                 cover_all(ctx, &samples, &mut cut);
                 widen(ctx, job, &mut cut, &info, places, &defs);
@@ -1310,13 +1310,14 @@ fn attempt_dirty(
             Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
             None => None,
         };
-        let mut exprs: Vec<(Expr, bool)> = Vec::new();
+        // (points of the function itself: every condition is on its locals, activation 0)
+        let mut exprs: Vec<(Expr, bool, usize)> = Vec::new();
         if let Some(j) = start {
             if cuts[j].pred.is_some() {
-                exprs.extend(cuts[j].pred_exprs.iter().cloned());
+                exprs.extend(cuts[j].pred_exprs.iter().map(|(e, w)| (e.clone(), *w, 0)));
             }
             exprs.extend(cuts[j].facts.iter().cloned());
-            exprs.extend(cuts[j].assumed.iter().cloned());
+            exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, 0)));
         }
         let mut res = SegResult::default();
         ctx.decisions.clear();
@@ -1325,8 +1326,9 @@ fn attempt_dirty(
             ctx.restart(pre);
             let ctl = SegCtl {
                 init: init.as_ref(),
-                assume: exprs.iter().map(|(e, w)| (e, *w)).collect(),
+                assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
                 c_cuts: &blocks,
+                chains: &[],
                 m_cuts: &pcs,
                 stop: 1,
                 m_stop: 1,

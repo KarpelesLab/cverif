@@ -2200,6 +2200,64 @@ struct Frame {
     vlas: Vec<(u32, T)>,
     /// Base of the variable-argument area of a variadic function.
     va: Option<T>,
+    /// The call stack of this activation, as an index into `CExec::cut_chains`, where it is
+    /// one of those (see `Site`).
+    chain: Option<usize>,
+    /// Number of live `restrict` pointers when the activation began.
+    restricts: usize,
+}
+
+/// A call of the source: the `call`-th call expression (in the order `site_calls` lists them)
+/// of operation `op` of block `block` of the calling function, `op` being the number of
+/// operations of the block for a call in its terminator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Site {
+    pub block: usize,
+    pub op: usize,
+    pub call: usize,
+}
+
+/// Loop cut points inside functions the source follows into (the binary has them inline)
+/// are identified as `block | chain << CHAIN_SHIFT`, where `chain` indexes `CExec::cut_chains`.
+pub const CHAIN_SHIFT: u32 = 20;
+
+/// The call stack (index into `CExec::cut_chains`) of cut point `at`: 0 for a point of the
+/// outermost function.  (A point inside a block, `point`, has its statement above the block
+/// and the call stack.)
+pub fn cut_chain(at: usize) -> usize {
+    point_parts(at).0 >> CHAIN_SHIFT
+}
+
+/// The roots of the expressions of operation `op` of block `b` (the terminator when `op` is
+/// the number of operations).
+pub fn op_exprs(blk: &crate::c::ast::Block, op: usize) -> Vec<&Expr> {
+    match blk.ops.get(op) {
+        Some(o) => match &o.kind {
+            OpKind::Eval(e) => vec![e],
+            OpKind::Init { items, .. } => items.iter().map(|i| &i.1).collect(),
+        },
+        None => match &blk.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => vec![e],
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// The call expressions of operation `op` of block `blk`, outermost first, left to right.
+pub fn site_calls(blk: &crate::c::ast::Block, op: usize) -> Vec<&Expr> {
+    fn walk<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        if matches!(e.kind, EK::Call(..)) {
+            out.push(e);
+        }
+        for c in e.children() {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for e in op_exprs(blk, op) {
+        walk(e, &mut out);
+    }
+    out
 }
 
 /// Position, in the AAPCS argument word sequence (r0-r3 are words 0-3, the stack follows), of
@@ -2555,8 +2613,9 @@ pub struct CExec<'a> {
     seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
-    /// Points of the outermost function at which a proof segment may end (loop cut points,
-    /// and statements where paths join: see `point`).
+    /// Points at which a proof segment may end (loop cut points, and statements where paths
+    /// join: see `point`): of the outermost function, or `block | chain << CHAIN_SHIFT` at the
+    /// start of a block of a function followed from it (see `cut_chains`).
     pub cut_blocks: Vec<usize>,
     /// Some of `cut_blocks` are statements inside a block (set with `cut_blocks`).
     pub cut_points: bool,
@@ -2564,6 +2623,19 @@ pub struct CExec<'a> {
     start_op: usize,
     /// The block of the outermost function executed before the current one.
     came_from: Option<usize>,
+    /// Call stacks of the cut points inside followed functions, closed under prefixes; the
+    /// first is the empty one (the outermost function).  An activation with one of these call
+    /// stacks names its locals after it and not after the count of activations: arrivals at
+    /// the cut point by different paths then see the same objects (see `run_segment`).
+    pub cut_chains: Vec<Vec<Site>>,
+    /// Where each live activation is: (block, operation).
+    at: Vec<(usize, usize)>,
+    /// Set when the segment stopped at a cut point inside a followed function: the error that
+    /// unwinds the callers then leaves their activations live.
+    pub stopped_inside: bool,
+    /// The call whose value the operation a resumed activation starts at (`start_op`) takes
+    /// from `pre` (see `resume_at`).
+    resume_call: Option<*const Expr>,
     /// Number of arrivals at cut blocks after which execution stops.
     pub cut_stop: usize,
     /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
@@ -2574,12 +2646,12 @@ pub struct CExec<'a> {
     pub last_br: Option<(usize, bool)>,
     /// `asm` statements executed on this path.
     asm_runs: u32,
-    /// Live `restrict` pointers when the outermost activation started.
-    seg_restricts: usize,
     /// A function whose calls give the value the binary's code for it computes on the
     /// arguments (the induction hypothesis of a proof over the depth of recursion, when the
     /// binary computes the function without recursion): (function, the binary's value).
     pub machine_model: Option<(u32, MachineModel<'a>)>,
+    /// The depth of the activation that branched there.
+    last_br_depth: usize,
 }
 
 /// The value the binary's code for a function returns, on the given argument registers.
@@ -2609,6 +2681,57 @@ pub struct CutSnap {
     pub last_br: Option<(usize, bool)>,
     /// Events performed before this arrival.
     pub nev: u32,
+}
+
+/// The error that unwinds the activations live when the segment stops at a cut point inside
+/// a followed function (`CExec::stopped_inside` tells it from a limit).
+pub const AT_CUT: &str = "stopped at a loop cut point";
+
+/// The call `site` of function `fid` as a cut point inside the callee may stop at and resume
+/// from (see `CExec::resume_at`): a direct call of a function the source defines, returning an
+/// integer, a pointer or nothing, whose value the operation only converts, negates, compares
+/// with or combines with constants, or stores in a non-volatile local variable.  Returns the
+/// call and the callee.
+pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr, u32)> {
+    fn within(p: &Program, e: &Expr, call: &Expr) -> bool {
+        if std::ptr::eq(e, call) {
+            return true;
+        }
+        let konst = |x: &Expr| matches!(x.kind, EK::Const(_));
+        match &e.kind {
+            EK::Cast(x) | EK::LogNot(x) | EK::Neg(x) | EK::BitNot(x) => within(p, x, call),
+            EK::Bin(_, a, b) if konst(b) => within(p, a, call),
+            EK::Bin(_, a, b) if konst(a) => within(p, b, call),
+            EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, r, call),
+            _ => false,
+        }
+    }
+    let body = p.funcs.get(fid as usize)?.body.as_ref()?;
+    let blk = body.blocks.get(site.block)?;
+    let call = *site_calls(blk, site.op).get(site.call)?;
+    let EK::Call(callee, _) = &call.kind else { return None };
+    let EK::Addr(f) = &callee.kind else { return None };
+    let EK::Func(g) = f.kind else { return None };
+    let gf = p.funcs.get(g as usize)?;
+    if gf.body.is_none() || gf.variadic_def || !(gf.ty.ret == VOID || p.is_scalar(gf.ty.ret)) {
+        return None;
+    }
+    let roots = op_exprs(blk, site.op);
+    let ok = match blk.ops.get(site.op).map(|o| &o.kind) {
+        Some(OpKind::Init {
+            var,
+            zero: false,
+            items,
+        }) => {
+            items.len() == 1
+                && p.is_scalar(p.funcs[fid as usize].locals[*var as usize].ty)
+                && !p.is_volatile(p.funcs[fid as usize].locals[*var as usize].ty)
+                && within(p, &items[0].1, call)
+        }
+        Some(OpKind::Init { .. }) => false,
+        _ => roots.len() == 1 && within(p, roots[0], call),
+    };
+    ok.then_some((call, g))
 }
 
 /// How the execution of a function body ended.
@@ -2888,13 +3011,17 @@ impl<'a> CExec<'a> {
             cut_points: false,
             start_op: 0,
             came_from: None,
+            cut_chains: Vec::new(),
+            at: Vec::new(),
+            stopped_inside: false,
+            resume_call: None,
             cut_stop: usize::MAX,
             cut_only: None,
             cut_snaps: Vec::new(),
             last_br: None,
             asm_runs: 0,
-            seg_restricts: 0,
             machine_model: None,
+            last_br_depth: 0,
         }
     }
 
@@ -5050,7 +5177,22 @@ impl<'a> CExec<'a> {
                 let r = ctx.tm.konst(32, if a < b { u32::MAX as u64 } else { 1 });
                 return Ok(r);
             }
-            let r = self.run_function(ctx, fid, &vals)?;
+            // (Where the segment has cut points inside followed functions: which call this is.)
+            let site = if self.cut_chains.len() > 1
+                && let (Some(fr), Some(&(block, op))) = (self.frames.last(), self.at.last())
+                && let Some(blk) = p.funcs[fr.func as usize]
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.blocks.get(block))
+            {
+                site_calls(blk, op)
+                    .iter()
+                    .position(|c| std::ptr::eq(*c, e))
+                    .map(|call| Site { block, op, call })
+            } else {
+                None
+            };
+            let r = self.run_function(ctx, fid, &vals, site)?;
             return match r {
                 Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
                 None => Ok(void),
@@ -5820,31 +5962,223 @@ impl<'a> CExec<'a> {
     }
 
     /// Execute function `fid` with the given argument values.  Returns its value (None for void
-    /// functions and for a missing `return` value).
-    pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T]) -> R<Option<T>> {
-        match self.run_segment(ctx, fid, Some(args), 0, &[])? {
+    /// functions and for a missing `return` value).  `site` is the call, where the segment has
+    /// cut points inside followed functions.
+    pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T], site: Option<Site>) -> R<Option<T>> {
+        self.enter(ctx, fid, Some(args), site, &[])?;
+        let body = self.prog().funcs[fid as usize].body.as_ref().expect("entered");
+        let r = self.run_body(ctx, body, self.prog().funcs[fid as usize].ty.ret, 0, true, None);
+        match self.leave(ctx, r)? {
             BodyEnd::Ret(v) => Ok(v),
-            BodyEnd::Cut(_) | BodyEnd::Join => {
-                unreachable!("a segment from the entry of a callee ends at its return")
+            BodyEnd::Cut(_) => {
+                // Stopped at a cut point inside this function: unwound to the outermost one
+                // with every activation left live (see `stopped_inside`).
+                self.stopped_inside = true;
+                Err(Stop::Truncated(AT_CUT.into()))
             }
+            BodyEnd::Join => unreachable!("a segment from the entry of a callee ends at its return"),
+        }
+    }
+
+    /// The index in `cut_chains` of the call stack of an activation made by the call `site`
+    /// from the current one.
+    fn chain_of(&self, site: Option<Site>) -> Option<usize> {
+        if self.cut_chains.len() <= 1 {
+            return if self.frames.is_empty() { Some(0) } else { None };
+        }
+        match (self.frames.last(), site) {
+            (None, _) => Some(0),
+            (Some(parent), Some(site)) => {
+                let k = parent.chain?;
+                let want = &self.cut_chains[k];
+                self.cut_chains
+                    .iter()
+                    .position(|c| c.len() == want.len() + 1 && c[..want.len()] == want[..] && c[want.len()] == site)
+            }
+            _ => None,
         }
     }
 
     /// Run a function as one proof segment: from its entry (with `args`) or, for the outermost
     /// function, from point `start` (see `point`) with the memory already in `self.mem`, until it returns or
     /// reaches a cut block for the `cut_stop`-th time.  `assume` lists branch conditions known
-    /// to hold at `start` (expression, truth value); they join the path condition.
+    /// to hold at `start` (expression, truth value); they join the path condition.  A `start`
+    /// inside a followed function (`block | chain << CHAIN_SHIFT`) starts with the activations
+    /// of its call stack (see `resume_at`).
     pub fn run_segment(
         &mut self,
         ctx: &mut Ctx,
         fid: u32,
         args: Option<&[T]>,
         start: usize,
-        assume: &[(&Expr, bool)],
+        assume: &[(usize, &Expr, bool)],
     ) -> R<BodyEnd> {
+        let r = if cut_chain(start) != 0 && args.is_none() {
+            self.resume_at(ctx, fid, start, assume)
+        } else {
+            if assume.iter().any(|a| a.0 != 0) {
+                return Err(Stop::Unsupported(
+                    "loop proof: a condition on an activation that is not live".into(),
+                ));
+            }
+            let assume: Vec<(&Expr, bool)> = assume.iter().map(|a| (a.1, a.2)).collect();
+            self.enter(ctx, fid, args, None, &assume)?;
+            let f = &self.prog().funcs[fid as usize];
+            let body = f.body.as_ref().expect("entered");
+            let (start, op) = point_parts(start);
+            self.start_op = if args.is_none() { op } else { 0 };
+            let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
+            self.leave(ctx, r)
+        };
+        match r {
+            Err(Stop::Truncated(w)) if self.stopped_inside && w == AT_CUT => {
+                let b = self.cut_snaps.last().expect("stopped at a cut point").block;
+                Ok(BodyEnd::Cut(b))
+            }
+            r => r,
+        }
+    }
+
+    /// Start inside a followed function: with an activation of the outermost function `fid`
+    /// and one of each function its call stack `chain` goes through, at block `block` of the
+    /// innermost, in the memory already in `self.mem`.  When an activation returns, its caller
+    /// goes on with the operation of the call, which is made again with the call's value in
+    /// place of the call: what the cut points allow there (`resumable`) is a call whose value
+    /// is only converted, compared with a constant, or stored in a local variable, so that
+    /// nothing of that operation but the call has been done before it, and doing the rest
+    /// afterwards is what the source does.
+    fn resume_at(&mut self, ctx: &mut Ctx, fid: u32, start: usize, assume: &[(usize, &Expr, bool)]) -> R<BodyEnd> {
+        let p = self.prog();
+        let k = cut_chain(start);
+        let block = start & ((1 << CHAIN_SHIFT) - 1);
+        let Some(chain) = self.cut_chains.get(k).cloned() else {
+            return Err(Stop::Unsupported(
+                "loop proof: unknown call stack of a cut point".into(),
+            ));
+        };
+        let mut fids = vec![fid];
+        let mut calls: Vec<&'a Expr> = Vec::new();
+        for site in &chain {
+            let caller = *fids.last().unwrap();
+            let Some((call, callee)) = resumable(p, caller, site) else {
+                return Err(Stop::Unsupported(
+                    "loop proof: a call on the way to a cut point cannot be resumed".into(),
+                ));
+            };
+            let callee = (self.env.alias_of.get(callee as usize).copied().flatten()).unwrap_or(callee);
+            calls.push(call);
+            fids.push(callee);
+        }
+        if assume.iter().any(|a| a.0 > chain.len()) {
+            return Err(Stop::Unsupported(
+                "loop proof: a condition on an activation that is not live".into(),
+            ));
+        }
+        let at = |i: usize| -> Vec<(&Expr, bool)> { assume.iter().filter(|a| a.0 == i).map(|a| (a.1, a.2)).collect() };
+        self.enter(ctx, fid, None, None, &at(0))?;
+        for (i, site) in chain.iter().enumerate() {
+            self.at.last_mut().expect("an activation").0 = site.block;
+            self.at.last_mut().expect("an activation").1 = site.op;
+            self.enter(ctx, fids[i + 1], None, Some(*site), &at(i + 1))?;
+        }
+        let inner = &p.funcs[*fids.last().unwrap() as usize];
+        let mut r = self.run_body(
+            ctx,
+            inner.body.as_ref().expect("entered"),
+            inner.ty.ret,
+            block,
+            true,
+            None,
+        );
+        for level in (0..chain.len()).rev() {
+            let v = match self.leave(ctx, r)? {
+                BodyEnd::Ret(v) => v,
+                end => return Ok(end),
+            };
+            let (callee, caller) = (&p.funcs[fids[level + 1] as usize], &p.funcs[fids[level] as usize]);
+            let call = calls[level];
+            let v = match v {
+                Some(v) => self.through_abi(ctx, v, callee.ty.ret, call.ty, callee, "result")?,
+                None => ctx.tm.konst(32, 0),
+            };
+            self.pre.push((call as *const Expr, v));
+            self.start_op = chain[level].op;
+            self.resume_call = Some(call as *const Expr);
+            r = self.run_body(
+                ctx,
+                caller.body.as_ref().expect("entered"),
+                caller.ty.ret,
+                chain[level].block,
+                true,
+                None,
+            );
+        }
+        self.leave(ctx, r)
+    }
+
+    /// Continue a segment that stopped at cut block `block` of the outermost function (see
+    /// `run_segment`), until it returns or arrives at a cut block for the `cut_stop`-th time
+    /// (counting all arrivals so far).  The arrival it stopped at is not counted again.
+    pub fn resume(&mut self, ctx: &mut Ctx, block: usize) -> R<BodyEnd> {
+        if cut_chain(block) != 0 || self.frames.len() != 1 {
+            return Err(Stop::Unsupported(
+                "loop proof: going on from a cut point inside a followed function".into(),
+            ));
+        }
+        let p = self.prog();
+        let fid = self.frames.last().expect("a live frame").func;
+        let f = &p.funcs[fid as usize];
+        let body = f.body.as_ref().expect("a function with a body");
+        let (block, op) = point_parts(block);
+        self.start_op = op;
+        let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
+        match self.leave(ctx, r) {
+            Err(Stop::Truncated(w)) if self.stopped_inside && w == AT_CUT => {
+                let b = self.cut_snaps.last().expect("stopped at a cut point").block;
+                Ok(BodyEnd::Cut(b))
+            }
+            r => r,
+        }
+    }
+
+    /// Evaluate `e` among the locals of the `depth`-th live activation (0: the outermost).
+    /// For the conditions of loop proofs, which read local variables and nothing else.
+    pub fn eval_in(&mut self, ctx: &mut Ctx, depth: usize, e: &Expr) -> R<T> {
+        if depth + 1 >= self.frames.len() {
+            return self.eval(ctx, e);
+        }
+        let inner = self.frames.split_off(depth + 1);
+        let r = self.eval(ctx, e);
+        self.frames.extend(inner);
+        r
+    }
+
+    /// After the operation a resumed activation starts with: it must have taken the call's
+    /// value (an operation that did not would leave the value to a later evaluation).
+    fn resumed(&mut self) -> R<()> {
+        if let Some(call) = self.resume_call.take()
+            && self.pre.iter().any(|x| std::ptr::eq(x.0, call))
+        {
+            return Err(Stop::Unsupported(
+                "loop proof: a call on the way to a cut point was not resumed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Begin an activation of `fid`: its locals, its arguments (`None` at a cut point, where
+    /// `self.mem` already holds them), the conditions `assume` known to hold.
+    fn enter(
+        &mut self,
+        ctx: &mut Ctx,
+        fid: u32,
+        args: Option<&[T]>,
+        site: Option<Site>,
+        assume: &[(&Expr, bool)],
+    ) -> R<()> {
         let p = self.prog();
         let f = &p.funcs[fid as usize];
-        let Some(body) = &f.body else {
+        let Some(_) = &f.body else {
             return Err(Stop::Unsupported(format!("function {} has no body", f.name)));
         };
         if let Some(why) = &f.unsupported {
@@ -5858,7 +6192,18 @@ impl<'a> CExec<'a> {
             return Err(Stop::Truncated("call depth limit".into()));
         }
         self.activations += 1;
-        let act = self.activations;
+        // An activation whose call stack is that of a cut point (or leads to one) names its
+        // locals after that call stack, so that every arrival at the cut point, whatever path
+        // led there, sees the same objects, and the step can start from them.  Two
+        // activations alive at the same time have different call stacks, so these objects are
+        // as distinct as the others; only activations that have ended may have had the same
+        // names, and what the source does with an object whose lifetime has ended (or with
+        // the value of a pointer to it) is undefined (C11 6.2.4p2).
+        let chain = self.chain_of(site);
+        let act = match chain {
+            Some(k) if k > 0 => format!("c{k}"),
+            _ => self.activations.to_string(),
+        };
         let mut locals = Vec::with_capacity(f.locals.len());
         for (i, l) in f.locals.iter().enumerate() {
             let name = format!("&{}.{}#{i}@{act}", f.name, l.name);
@@ -5966,7 +6311,10 @@ impl<'a> CExec<'a> {
             va,
             allocas: Vec::new(),
             vlas: Vec::new(),
+            chain,
+            restricts: live_restricts,
         });
+        self.at.push((0, 0));
         for &(e, want) in assume {
             let v = self.eval(ctx, e)?;
             let nz = ctx.tm.nonzero(v);
@@ -5978,41 +6326,30 @@ impl<'a> CExec<'a> {
                 ctx.pc.push(c);
             }
         }
-        if self.frames.len() == 1 {
-            self.seg_restricts = live_restricts;
+        Ok(())
+    }
+
+    /// End the activation `enter` began, unless it stopped at a cut point.
+    fn leave(&mut self, ctx: &mut Ctx, r: R<BodyEnd>) -> R<BodyEnd> {
+        let _ = ctx;
+        if let Ok(BodyEnd::Cut(_)) = r {
+            // Stopped at a cut point: the frame stays live for the state to be examined.
+            return r;
         }
-        let (start, op) = point_parts(start);
-        self.start_op = if args.is_none() { op } else { 0 };
-        let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
+        if self.stopped_inside {
+            // (unwinding from a cut point inside a function called from here)
+            return r;
+        }
+        let fid = self.frames.last().expect("an activation").func;
+        let f = &self.prog().funcs[fid as usize];
         if f.naked && r.is_ok() {
             // A naked function has no return sequence: what happens past its end is not
             // defined.  Everything it did before is, and is compared.
             self.fell_off = true;
             return Err(Stop::Halt);
         }
-        self.end_frame(r, live_restricts)
-    }
-
-    /// Continue a segment that stopped at cut block `block` (see `run_segment`), until it
-    /// returns or arrives at a cut block for the `cut_stop`-th time (counting all arrivals so
-    /// far).  The arrival it stopped at is not counted again.
-    pub fn resume(&mut self, ctx: &mut Ctx, block: usize) -> R<BodyEnd> {
-        let p = self.prog();
-        let fid = self.frames.last().expect("a live frame").func;
-        let f = &p.funcs[fid as usize];
-        let body = f.body.as_ref().expect("a function with a body");
-        let (block, op) = point_parts(block);
-        self.start_op = op;
-        let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
-        self.end_frame(r, self.seg_restricts)
-    }
-
-    fn end_frame(&mut self, r: R<BodyEnd>, live_restricts: usize) -> R<BodyEnd> {
-        if let Ok(BodyEnd::Cut(_)) = r {
-            // Stopped at a cut point: the frame stays live for the state to be examined.
-            return r;
-        }
-        let va = self.frames.last().and_then(|f| f.va);
+        let live_restricts = self.frames.last().expect("an activation").restricts;
+        let va = self.frames.last().expect("an activation").va;
         self.restricts.truncate(live_restricts);
         if let Some(base) = va {
             self.mem.private.remove(&base);
@@ -6027,6 +6364,7 @@ impl<'a> CExec<'a> {
             self.rt_ended.push((ev, self.events.len()));
         }
         let frame = self.frames.pop().unwrap();
+        self.at.pop();
         // Locals die with the activation.
         for l in frame.locals.into_iter().chain(frame.allocas) {
             self.dyn_objs.remove(&l);
@@ -6265,11 +6603,14 @@ impl<'a> CExec<'a> {
                 "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
             ));
         }
+        // (the branch that led here, if it was one of this activation's)
+        let depth = self.frames.len();
+        let last_br = self.last_br.filter(|_| self.last_br_depth == depth);
         self.cut_snaps.push(CutSnap {
             block: at,
             from: self.came_from,
             mem: self.mem.clone(),
-            last_br: self.last_br,
+            last_br,
             nev: self.events.len() as u32,
         });
         let arrivals = match self.cut_only {
@@ -6277,6 +6618,7 @@ impl<'a> CExec<'a> {
             None => self.cut_snaps.len(),
         };
         if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == at) {
+            self.last_br = last_br;
             return Ok(Some(BodyEnd::Cut(at)));
         }
         Ok(None)
@@ -6316,8 +6658,15 @@ impl<'a> CExec<'a> {
             } else {
                 0
             };
-            if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
-                if !skip_cut && let Some(end) = self.at_cut(ctx, b)? {
+            // The cut point this block is, if any.
+            let here = match self.frames.last().map(|f| f.chain) {
+                _ if self.cut_blocks.is_empty() => None,
+                _ if self.frames.len() == 1 => Some(b),
+                Some(Some(k)) => Some(b | k << CHAIN_SHIFT),
+                _ => None,
+            };
+            if let Some(id) = here {
+                if !skip_cut && let Some(end) = self.at_cut(ctx, id)? {
                     return Ok(end);
                 }
                 if first == 0 {
@@ -6335,6 +6684,7 @@ impl<'a> CExec<'a> {
                 {
                     return Ok(end);
                 }
+                *self.at.last_mut().expect("an activation") = (b, i);
                 self.cov.push(op.cov);
                 crate::explain::report::at_src(ctx.pc.len(), op.cov);
                 match &op.kind {
@@ -6347,6 +6697,7 @@ impl<'a> CExec<'a> {
                         self.init_object(ctx, base, lty, *zero, items)?;
                     }
                 }
+                self.resumed()?;
             }
             let n = blk.ops.len();
             if n > 0
@@ -6357,6 +6708,7 @@ impl<'a> CExec<'a> {
             {
                 return Ok(end);
             }
+            *self.at.last_mut().expect("an activation") = (b, blk.ops.len());
             if blk.term_cov != super::lower::NO_COV {
                 self.cov.push(blk.term_cov);
                 crate::explain::report::at_src(ctx.pc.len(), blk.term_cov);
@@ -6365,6 +6717,7 @@ impl<'a> CExec<'a> {
                 Term::Jump(t) => b = *t,
                 Term::Br(c, t, f) => {
                     let v = self.eval(ctx, c)?;
+                    self.resumed()?;
                     let nz = self.truth(ctx, v, c.ty);
                     if ctx.merge {
                         let key = (body as *const Body as usize, b);
@@ -6417,13 +6770,15 @@ impl<'a> CExec<'a> {
                         ctx.fork_why = Some("tried");
                     }
                     let taken = ctx.branch(nz)?;
-                    if self.frames.len() == 1 {
+                    if !self.cut_blocks.is_empty() {
                         self.last_br = Some((b, taken));
+                        self.last_br_depth = self.frames.len();
                     }
                     b = if taken { *t } else { *f };
                 }
                 Term::Switch(e, cases, default) => {
                     let v = self.eval(ctx, e)?;
+                    self.resumed()?;
                     let w = ctx.tm.width(v);
                     let mut target = *default;
                     // The cases by value, when none of them wraps round as an unsigned range:
@@ -6467,6 +6822,7 @@ impl<'a> CExec<'a> {
                 Term::Ret(Some(e)) if matches!(p.ty(ret_ty), Type::Record(_)) => {
                     // The result outlives the locals: copy it to a temporary.
                     let v = self.eval(ctx, e)?;
+                    self.resumed()?;
                     let t = self.temp(ctx, "ret");
                     self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));
                     return Ok(BodyEnd::Ret(Some(t)));
@@ -6475,7 +6831,9 @@ impl<'a> CExec<'a> {
                     if !p.is_scalar(ret_ty) {
                         return self.unsupported("returning a non-integer value", e);
                     }
-                    return Ok(BodyEnd::Ret(Some(self.eval(ctx, e)?)));
+                    let v = self.eval(ctx, e)?;
+                    self.resumed()?;
+                    return Ok(BodyEnd::Ret(Some(v)));
                 }
                 Term::Unreachable => return Err(Stop::Undefined),
             }
