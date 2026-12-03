@@ -2275,3 +2275,99 @@ fn blaster_bounded_products() {
         }
     }
 }
+
+/// Comparisons of a sum with a constant, which the bit-blaster states as an interval the
+/// sum's base lies in (`Prover::sum_atom`): every atom, and every implication between two
+/// atoms over sums that differ by sign and constant, is decided as exhaustive evaluation
+/// says.  The terms are built through the constructors, so whatever shape they leave is
+/// what is tested.
+#[test]
+fn sums_against_constants() {
+    let mut r = Rng::new(seed(40));
+    let (mut proved, mut refuted) = (0u32, 0u32);
+    for _ in 0..iters(150) {
+        let w = r.pick(&[1u8, 2, 3, 4, 5]);
+        let m = mk(w);
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let (a, b) = (tm.sym("a", w), tm.sym("b", w));
+        let ids: Vec<u32> = [a, b]
+            .iter()
+            .map(|&t| match *tm.node(t) {
+                Node::Sym(id) => id,
+                _ => unreachable!(),
+            })
+            .collect();
+        // One base, used with both signs and several constants.
+        let coef = |r: &mut Rng| match r.below(4) {
+            0 => 1,
+            1 => m,
+            _ => r.below(m + 1),
+        };
+        let (ca, cb) = (coef(&mut r), coef(&mut r));
+        let atom = |r: &mut Rng, tm: &mut Terms| {
+            let (sa, sb) = (tm.scale(a, ca), tm.scale(b, cb));
+            let mut s = tm.add(sa, sb);
+            if r.below(2) == 0 {
+                s = tm.neg(s);
+            }
+            let s = tm.add_const(s, r.below(m + 1));
+            let c = tm.konst(
+                w,
+                if r.below(3) == 0 {
+                    edge(r, w) & m
+                } else {
+                    r.below(m + 1)
+                },
+            );
+            let t = match r.below(5) {
+                0 => tm.ult(s, c),
+                1 => tm.ult(c, s),
+                2 => tm.slt(s, c),
+                3 => tm.slt(c, s),
+                _ => tm.eq(s, c),
+            };
+            if r.below(2) == 0 { tm.not(t) } else { t }
+        };
+        for _ in 0..12 {
+            let n = r.below(3) as usize;
+            let assume: Vec<T> = (0..n).map(|_| atom(&mut r, &mut tm)).collect();
+            let goal = atom(&mut r, &mut tm);
+            let mut valid = true;
+            for x in 0..=m {
+                for y in 0..=m {
+                    let mut env = Env::default();
+                    env.syms.insert(ids[0], x);
+                    env.syms.insert(ids[1], y);
+                    let mut memo = HashMap::new();
+                    if assume.iter().all(|&t| tm.eval(t, &env, &mut memo) == 1) && tm.eval(goal, &env, &mut memo) == 0 {
+                        valid = false;
+                    }
+                }
+            }
+            match p.prove(&mut tm, &assume, goal) {
+                Verdict::Proved => {
+                    assert!(
+                        valid,
+                        "proved, but false for some input: {} from {:?}",
+                        tm.show(goal),
+                        assume
+                    );
+                    proved += 1;
+                }
+                Verdict::Refuted(env) => {
+                    assert!(!valid, "refuted, but valid: {}", tm.show(goal));
+                    let mut memo = HashMap::new();
+                    assert!(
+                        assume.iter().all(|&t| tm.eval(t, &env, &mut memo) == 1),
+                        "model breaks an assumption"
+                    );
+                    assert_eq!(tm.eval(goal, &env, &mut memo), 0, "model satisfies the goal");
+                    refuted += 1;
+                }
+                Verdict::Unknown => panic!("undecided: {}", tm.show(goal)),
+            }
+        }
+    }
+    assert!(proved > 50 && refuted > 50, "{proved} proved, {refuted} refuted");
+}
