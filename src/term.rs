@@ -2700,7 +2700,7 @@ impl Terms {
         let m = mask(w);
         let v = match self.node(t).clone() {
             Node::Const(v) => v,
-            Node::Sym(id) => env.syms.get(&id).copied().unwrap_or(0),
+            Node::Sym(id) => env.syms.get(&id).copied().unwrap_or_else(|| env.filler(id as u64, 0)),
             Node::Sum(ts, k) => {
                 let mut acc = k;
                 for &(x, c) in ts.iter() {
@@ -2755,7 +2755,12 @@ impl Terms {
                 let mut v = 0u64;
                 for i in (0..(w / 8) as u64).rev() {
                     let addr = a.wrapping_add(i) & mask(self.width_of_addr(t));
-                    v = (v << 8) | env.mem.get(&(mem, addr)).copied().unwrap_or(0) as u64;
+                    v = (v << 8)
+                        | env
+                            .mem
+                            .get(&(mem, addr))
+                            .copied()
+                            .unwrap_or_else(|| env.filler(addr, mem as u64 + 1) as u8) as u64;
                 }
                 v
             }
@@ -2926,4 +2931,21 @@ pub struct Env {
     pub syms: HashMap<u32, u64>,
     /// (memory snapshot, address) -> byte
     pub mem: HashMap<(u32, u64), u8>,
+    /// What a symbol or a byte of memory not given above is: 0, or with a seed other than
+    /// 0, a value that seed scatters (a sample of the inputs, to tell terms apart cheaply).
+    pub seed: u64,
+}
+
+impl Env {
+    fn filler(&self, what: u64, kind: u64) -> u64 {
+        if self.seed == 0 {
+            return 0;
+        }
+        let mut x = self.seed ^ what.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ kind.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 29;
+        // (Small values too: they are what tests against constants pick out.)
+        if x & 3 == 0 { x >> 60 } else { x }
+    }
 }

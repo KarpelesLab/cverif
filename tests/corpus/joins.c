@@ -1,0 +1,235 @@
+/* Functions whose paths multiply at conditionals that state merging cannot join (a call on
+ * a side, a callee the source follows), but whose paths meet again at a statement: proved
+ * segment by segment with cut points at those joins (tests/joins.rs).  With -DMUTANT=n one
+ * function differs from this source on one combination of conditionals only. */
+
+#ifndef MUTANT
+#define MUTANT 0
+#endif
+
+extern int ext(int);
+extern void note(int, int);
+
+/* 1. The test-then-call shape: 2^12 ways through, each conditional joined after its call. */
+int steps(unsigned a, int b) {
+    int n = b;
+    if (a & 0x001) n += ext(1);
+    if (a & 0x002) n += ext(2);
+    if (a & 0x004) n ^= ext(3);
+    if (a & 0x008) n += ext(4);
+    if (a & 0x010) n -= ext(5);
+#if MUTANT == 1
+    /* wrong on one combination of three of the tests only */
+    if ((a & 0x001) && !(a & 0x004) && (a & 0x010)) n += 1;
+#endif
+    if (a & 0x020) n += ext(6);
+    if (a & 0x040) n |= ext(7);
+    if (a & 0x080) n += ext(8);
+    if (a & 0x100) n += ext(9);
+    if (a & 0x200) n += ext(10);
+    if (a & 0x400) n -= ext(11);
+    if (a & 0x800) n += ext(12);
+    return n;
+}
+
+/* 2. A code emitter: helpers the compiler inlines, each with tests of its own, and the
+ * encoding of an operand that depends on the pass. */
+struct scope {
+    unsigned short stack_size;
+};
+
+struct em {
+    unsigned char pass;
+    unsigned char suppress;
+    unsigned char overflow;
+    int depth;
+    struct scope *scope;
+    unsigned off;
+    unsigned char *code;
+    unsigned *labels;
+    unsigned char scratch[4];
+};
+
+static void em_adjust(struct em *e, int delta) {
+    if (e->pass == 1) {
+        return;
+    }
+    e->depth += delta;
+    if (e->depth > e->scope->stack_size) {
+        e->scope->stack_size = e->depth;
+    }
+}
+
+static unsigned char *em_cur(struct em *e, unsigned n) {
+    if (e->suppress) {
+        return e->scratch;
+    }
+    if (e->pass < 4) {
+        e->off += n;
+        return e->scratch;
+    }
+    unsigned char *c = e->code + e->off;
+    e->off += n;
+    return c;
+}
+
+void em_label(struct em *e, int adj, unsigned char op, unsigned label) {
+    em_adjust(e, adj);
+    if (e->suppress) {
+        return;
+    }
+    const int is_signed = op <= 0x40;
+    unsigned wide = 1;
+    int rel = 0;
+    if (e->pass >= 3) {
+        rel = (int)e->labels[label] - (int)e->off - 2;
+        if ((is_signed && -64 <= rel && rel <= 63) || (!is_signed && (unsigned)rel <= 127)) {
+            wide = 0;
+        }
+        rel -= wide;
+    }
+    unsigned char *c = em_cur(e, 2 + wide);
+    c[0] = op;
+    if (wide == 0) {
+        if (is_signed) {
+            rel += 0x40;
+        }
+        c[1] = rel;
+    } else {
+        if (is_signed) {
+            rel += 0x4000;
+        }
+#if MUTANT == 2
+        if (e->pass == 4 && !(0 <= rel && rel <= 0x7ffe)) {
+#else
+        if (e->pass == 4 && !(0 <= rel && rel <= 0x7fff)) {
+#endif
+            e->overflow = 1;
+        }
+        c[1] = 0x80 | (rel & 0x7f);
+        c[2] = rel >> 7;
+    }
+}
+
+/* 3. Guards that return early, then tests with calls between them, on locals the calls
+ * cannot see. */
+int classify(int kind, int x, int y) {
+    int r = 0;
+    if (kind < 0) {
+        return -1;
+    }
+    if (x > y) {
+        note(1, x);
+        r = x - y;
+    } else {
+        note(2, y);
+        r = y - x;
+    }
+    if (kind & 1) {
+        r += ext(r);
+    }
+    if (kind & 2) {
+        note(3, r);
+#if MUTANT == 3
+        r = r * 2 + (x > y);
+#else
+        r = r * 2;
+#endif
+    }
+    if (kind & 4) {
+        r ^= ext(x + y);
+    }
+    if (kind & 8) {
+        note(4, r);
+    } else {
+        note(5, r);
+    }
+    if (kind & 16) {
+        r -= ext(kind);
+    }
+    return r;
+}
+
+/* 4. A formatter: a loop over a format string whose body is a chain of tests that each join
+ * again before the next, with calls on their sides. */
+extern void put(const char *s, unsigned n);
+extern void pad(int n, char c);
+
+int fmt_loop(const char *f, int x) {
+    int n = 0;
+    while (*f) {
+        int width = 0;
+        int left = 0;
+        char fill = ' ';
+        if (*f != '%') {
+            put(f, 1);
+            n++;
+            f++;
+            continue;
+        }
+        f++;
+        if (*f == '-') {
+            left = 1;
+            f++;
+        }
+        if (*f == '0') {
+            fill = '0';
+            f++;
+        }
+        if (*f == '+') {
+            left |= 2;
+            f++;
+        }
+        if (*f == ' ') {
+            left |= 4;
+            f++;
+        }
+        if (*f == '#') {
+            left |= 8;
+            f++;
+        }
+        if (*f >= '1' && *f <= '9') {
+            width = *f - '0';
+            f++;
+        }
+        if (*f == '.') {
+            f++;
+            if (*f >= '0' && *f <= '9') {
+                width += *f - '0';
+                f++;
+            }
+        }
+        if (left & 2) {
+            put("+", 1);
+        } else if (left & 4) {
+            put(" ", 1);
+        }
+        if (left & 8) {
+            note(left, width);
+        }
+        if (!(left & 1) && width > 1) {
+            pad(width - 1, fill);
+        }
+        if (*f == 'd') {
+            note(x, 10);
+            n += 2;
+        } else if (*f == 'x') {
+            note(x, 16);
+            n += 3;
+        } else if (*f == 'c') {
+            put(f, 1);
+            n += 1;
+        }
+#if MUTANT == 4
+        if ((left & 1) && width > 2) {
+#else
+        if ((left & 1) && width > 1) {
+#endif
+            pad(width - 1, ' ');
+        }
+        if (*f) {
+            f++;
+        }
+    }
+    return n;
+}

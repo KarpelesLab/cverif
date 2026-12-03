@@ -189,6 +189,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
     let mut env = Env {
         syms: HashMap::new(),
         mem: HashMap::new(),
+        seed: 0,
     };
     for (&a, &b) in reads {
         env.mem.insert((0, a as u64), b);

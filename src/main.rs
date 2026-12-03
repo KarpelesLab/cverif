@@ -91,6 +91,8 @@ OPTIONS:
     --no-merge             Never explore with small conditional regions merged into
                            if-then-else values (tried where path by path runs out of budget)
     --merge-only           Explore with merged regions only (for measurements)
+    --no-joins             Never prove a function segment by segment, cut where its paths
+                           join (tried where path by path runs out of budget)
     -fno-strict-aliasing   The code was built with -fno-strict-aliasing: assume nothing
                            about which types may share memory
     --standard-aliasing    Hold the source to the C rules on effective types only, not to
@@ -372,6 +374,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--no-modular" => a.opts.modular = false,
             "--no-merge" => a.opts.merge = false,
             "--merge-only" => a.opts.merge_only = true,
+            "--no-joins" => a.opts.joins = false,
             // The former opt-in name of what is now the default.
             "--typed-memory" | "-fstrict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Compiler,
             "-fno-strict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Off,

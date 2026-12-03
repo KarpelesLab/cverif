@@ -64,6 +64,10 @@ pub struct Options {
     /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
     /// merged exploration says by itself, for measurements and for the tests of merging.
     pub merge_only: bool,
+    /// Where the exploration path by path runs out of budget without finding a difference,
+    /// try once more with the function cut into segments at the points where its paths join
+    /// (`--no-joins` turns it off; see `verify::loops::joins`).
+    pub joins: bool,
     /// Which of the evaluation orders the language leaves open the source is run with
     /// (`sym::ORDER_*`).  Set by the driver: a difference found with one order is reported
     /// only if the other orders do not prove the function.
@@ -114,6 +118,7 @@ impl Default for Options {
             modular: true,
             merge: true,
             merge_only: false,
+            joins: true,
             order: 0,
             aliasing: Default::default(),
             check_solver: false,
@@ -474,6 +479,9 @@ struct Job<'a> {
     self_model: bool,
     /// Constant-time obligations, for a function marked constant time.
     ct: Option<std::rc::Rc<std::cell::RefCell<crate::ct::Checker>>>,
+    /// The last segment failed because one side arrived at a cut point and the other did not:
+    /// (the source's cut point, the binary's cut address), whichever was reached.
+    cut_miss: std::cell::Cell<(Option<usize>, Option<u32>)>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -3121,6 +3129,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     cx.modular = job.modular;
     *job.trace.borrow_mut() = (Vec::new(), 0);
     job.stray.set(None);
+    job.cut_miss.set((None, None));
     job.targets.borrow_mut().clear();
     if job.self_model {
         let (image, entry, count) = (job.image, job.entry, std::cell::Cell::new(0u32));
@@ -3130,6 +3139,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         ));
     }
     cx.cut_blocks = ctl.c_cuts.to_vec();
+    cx.cut_points = ctl.c_cuts.iter().any(|&c| crate::c::exec::point_parts(c).1 > 0);
     cx.cut_stop = stop;
     if ctl.init.is_none()
         && let Some(ct) = &job.ct
@@ -3748,6 +3758,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             }
             Exit::Cut(pc) => {
                 let Some(mut b) = c_cut else {
+                    job.cut_miss.set((None, Some(pc)));
                     return Err(cut_error(
                         "the binary reaches a loop head where the source leaves the function",
                     ));
@@ -3775,6 +3786,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                 }
                 if k != cx.events.len() {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!(
+                            "segment: binary at cut {pc:#x} after {k} events, source at {:?} after {}",
+                            c_cut.map(crate::c::exec::point_parts),
+                            cx.events.len()
+                        );
+                    }
+                    job.cut_miss.set((None, Some(pc)));
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
                 }
                 check_volatile(ctx, &cx, &m, usize::MAX)?;
@@ -3803,6 +3822,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     c_cut = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?.2;
                 }
                 if c_cut.is_some() {
+                    job.cut_miss.set((c_cut, None));
                     return Err(cut_error(&format!(
                         "the binary {does} where the source reaches a loop head"
                     )));
@@ -3848,6 +3868,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
+                    job.cut_miss.set((c_cut, None));
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }
                 if let Some(ev) = cx.events.get(k) {
@@ -4007,6 +4028,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     // The path ended in a call that does not return.
     if c_cut.is_some() {
+        job.cut_miss.set((c_cut, None));
         return Err(cut_error("the binary stops where the source reaches a loop head"));
     }
     if k != cx.events.len() {
@@ -4373,6 +4395,9 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     kept.report.work += other.report.work;
     kept
 }
+
+/// The proof cut at joins gets this fraction of a function's work budget on top of it.
+const JOIN_SHARE: u64 = 2;
 
 /// The exploration with merged regions gets this fraction of a function's work budget.
 const MERGE_SHARE: u64 = 4;
@@ -5246,6 +5271,7 @@ fn verify_attempt(
         asm_keeps: Default::default(),
         self_model,
         ct,
+        cut_miss: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;
@@ -5493,6 +5519,44 @@ fn verify_attempt(
         }
     }
     out.report.paths = out.report.paths.max(best_paths);
+    // Out of budget path by path, with no difference seen: try once more cut into segments
+    // at the points where the paths join (see `loops::joins`), with an allowance of its own.
+    let mut join_failure: Option<loops::Failure> = None;
+    if out.report.status == Status::Proved
+        && retry.is_none()
+        && inconclusive.is_none()
+        && bounded.is_some()
+        && opts.joins
+        && !opts.merge
+        && opts.work_limit != u64::MAX
+    {
+        let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+        ctx.set_budget(ctx.work() + opts.work_limit / JOIN_SHARE, saved.1, saved.2);
+        ctx.prover.forget_unknown();
+        let proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+        ctx.set_budget(saved.0, saved.1, saved.2);
+        ctx.prover.forget_unknown();
+        match proof {
+            Ok(proof) => {
+                if proof.object_size {
+                    out.report.assumes.push("no object larger than PTRDIFF_MAX".into());
+                }
+                out.report.paths = proof.paths;
+                out.cov.extend(proof.cov);
+                for (a, n) in proof.bytes {
+                    out.bytes.extend(a..a + n as u32);
+                }
+                bounded = None;
+            }
+            Err(f) => {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("join cuts: {f:?}");
+                }
+                join_failure = Some(f);
+            }
+        }
+    }
+    let _ = &join_failure;
     let mut induction_note: Option<(&'static str, String)> = None;
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {

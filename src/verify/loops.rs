@@ -94,6 +94,8 @@ use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
 
+pub(super) mod joins;
+
 /// Coverage established by a successful proof.
 #[derive(Default)]
 pub(super) struct Proof {

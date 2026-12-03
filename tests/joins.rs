@@ -1,0 +1,194 @@
+//! Cut points at joins: functions whose paths multiply at conditionals that merging cannot
+//! join (a call on a side, a callee the source follows) are proved segment by segment, cut
+//! where their paths meet again (`verify::loops::joins`).  `tests/corpus/joins.c` holds the
+//! shapes, verified for the firmware profiles with the cuts and without; mutants that differ
+//! on one combination of conditionals only must not be proved.
+
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Tc {
+    name: &'static str,
+    cc: &'static str,
+    flags: &'static [&'static str],
+}
+
+const TCS: &[Tc] = &[
+    Tc {
+        name: "gcc-m0plus",
+        cc: "arm-none-eabi-gcc",
+        flags: &[
+            "-fomit-frame-pointer",
+            "-mcpu=cortex-m0plus",
+            "-mthumb",
+            "-mno-unaligned-access",
+            "-fno-jump-tables",
+        ],
+    },
+    Tc {
+        name: "gcc-m4",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mcpu=cortex-m4", "-mthumb"],
+    },
+    Tc {
+        name: "clang-m0plus-ropi",
+        cc: "clang",
+        flags: &[
+            "--target=armv6m-none-eabi",
+            "-fomit-frame-pointer",
+            "-momit-leaf-frame-pointer",
+            "-mcpu=cortex-m0plus",
+            "-mthumb",
+            "-mno-unaligned-access",
+            "-fropi",
+            "-fno-jump-tables",
+        ],
+    },
+];
+
+const LEVELS: &[&str] = &["-Os", "-O2"];
+
+fn source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/joins.c")
+}
+
+/// joins.c compiled with `-DMUTANT=n` (built under a name of its own and renamed: tests run
+/// in parallel).
+fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("joins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(format!("{}{level}-m{mutant}.o", tc.name));
+    let part = dir.join(format!(
+        "{}{level}-m{mutant}-{}-{}.part.o",
+        tc.name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let ok = Command::new(tc.cc)
+        .args(tc.flags)
+        .args(["-ffreestanding", "-c", level])
+        .arg(format!("-DMUTANT={mutant}"))
+        .arg(source())
+        .arg("-o")
+        .arg(&part)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        return None;
+    }
+    std::fs::rename(&part, &out).unwrap();
+    Some(out)
+}
+
+fn check(obj: &Path, joins: bool) -> Report {
+    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let copts = cverif::c::Options::for_image(&image);
+    let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
+    let opts = Options {
+        jobs: 2,
+        work_limit: 30_000,
+        joins,
+        ..Default::default()
+    };
+    verify(&prog, &image, &opts)
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
+    r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} not verified"))
+}
+
+const FUNCS: &[&str] = &["steps", "em_label", "classify", "fmt_loop"];
+
+/// Every shape is proved with the cuts; without them the budget runs out on some.
+#[test]
+fn joined_paths_are_proved() {
+    let mut ran = 0;
+    let mut bounded_without = 0;
+    for tc in TCS {
+        for level in LEVELS {
+            let Some(obj) = build(tc, level, 0) else {
+                eprintln!("skipping: {} {level} cannot build", tc.name);
+                continue;
+            };
+            ran += 1;
+            let with = check(&obj, true);
+            let without = check(&obj, false);
+            eprintln!("{} {level}:", tc.name);
+            for name in FUNCS {
+                let (a, b) = (func(&with, name), func(&without, name));
+                eprintln!(
+                    "  {:10} {:8} {:4} paths {:6} work | without cuts {:8} {:5} paths {:6} work",
+                    name,
+                    a.status.label(),
+                    a.paths,
+                    a.work,
+                    b.status.label(),
+                    b.paths,
+                    b.work
+                );
+                assert!(
+                    matches!(a.status, Status::Proved),
+                    "{} {level}: {name} is {:?}",
+                    tc.name,
+                    a.status
+                );
+                assert!(
+                    matches!(b.status, Status::Proved | Status::Bounded(_)),
+                    "{} {level}: {name} without cuts is {:?}",
+                    tc.name,
+                    b.status
+                );
+                bounded_without += usize::from(matches!(b.status, Status::Bounded(_)));
+            }
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no ARM toolchain");
+        return;
+    }
+    assert!(bounded_without > 0, "the shapes are within the budget path by path");
+}
+
+/// A binary that differs from the source on one combination of conditionals is not proved:
+/// the segment the difference is in fails, and the difference itself is reported only where
+/// the exploration path by path reaches it.
+#[test]
+fn cuts_do_not_hide_differences() {
+    let changed = [(1, "steps"), (2, "em_label"), (3, "classify"), (4, "fmt_loop")];
+    for tc in TCS {
+        for level in LEVELS {
+            for (mutant, name) in changed {
+                let Some(obj) = build(tc, level, mutant) else {
+                    eprintln!("skipping: {} {level} cannot build", tc.name);
+                    continue;
+                };
+                let r = check(&obj, true);
+                for f in &r.funcs {
+                    if f.name == name {
+                        eprintln!("{} {level} mutant {mutant}: {name} is {:?}", tc.name, f.status);
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_) | Status::Bounded(_)),
+                            "{} {level} mutant {mutant}: {name} is {:?}",
+                            tc.name,
+                            f.status
+                        );
+                    } else if FUNCS.contains(&f.name.as_str()) {
+                        assert!(
+                            matches!(f.status, Status::Proved),
+                            "{} {level} mutant {mutant}: {} is {:?}",
+                            tc.name,
+                            f.name,
+                            f.status
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

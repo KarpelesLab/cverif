@@ -2555,8 +2555,13 @@ pub struct CExec<'a> {
     seq_points: u64,
     /// Live `restrict` pointers: (the pointer's value, number of the first access made while it is live).
     restricts: Vec<(T, u64)>,
-    /// Blocks of the outermost function at which a proof segment may end (loop cut points).
+    /// Points of the outermost function at which a proof segment may end (loop cut points,
+    /// and statements where paths join: see `point`).
     pub cut_blocks: Vec<usize>,
+    /// Some of `cut_blocks` are statements inside a block (set with `cut_blocks`).
+    pub cut_points: bool,
+    /// The statement of the start block a segment starts at (see `run_segment`).
+    start_op: usize,
     /// Number of arrivals at cut blocks after which execution stops.
     pub cut_stop: usize,
     /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
@@ -2577,6 +2582,20 @@ pub struct CExec<'a> {
 
 /// The value the binary's code for a function returns, on the given argument registers.
 pub type MachineModel<'a> = std::rc::Rc<dyn Fn(&mut Ctx, &[T]) -> R<T> + 'a>;
+
+/// A point of a function body where a proof segment may start or end: before statement `op`
+/// of block `block` (0: at the start of the block; the number of statements: before its
+/// terminator).  A point at the start of a block is the block's own number.
+pub fn point(block: usize, op: usize) -> usize {
+    block | op << POINT_SHIFT
+}
+
+/// The block and the statement of a point.
+pub fn point_parts(at: usize) -> (usize, usize) {
+    (at & ((1 << POINT_SHIFT) - 1), at >> POINT_SHIFT)
+}
+
+const POINT_SHIFT: u32 = usize::BITS / 2;
 
 /// The C-side state when control reached a cut block.
 #[derive(Clone, Debug)]
@@ -2862,6 +2881,8 @@ impl<'a> CExec<'a> {
             seq_points: 0,
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
+            cut_points: false,
+            start_op: 0,
             cut_stop: usize::MAX,
             cut_only: None,
             cut_snaps: Vec::new(),
@@ -5805,7 +5826,7 @@ impl<'a> CExec<'a> {
     }
 
     /// Run a function as one proof segment: from its entry (with `args`) or, for the outermost
-    /// function, from block `start` with the memory already in `self.mem`, until it returns or
+    /// function, from point `start` (see `point`) with the memory already in `self.mem`, until it returns or
     /// reaches a cut block for the `cut_stop`-th time.  `assume` lists branch conditions known
     /// to hold at `start` (expression, truth value); they join the path condition.
     pub fn run_segment(
@@ -5955,6 +5976,8 @@ impl<'a> CExec<'a> {
         if self.frames.len() == 1 {
             self.seg_restricts = live_restricts;
         }
+        let (start, op) = point_parts(start);
+        self.start_op = if args.is_none() { op } else { 0 };
         let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
         if f.naked && r.is_ok() {
             // A naked function has no return sequence: what happens past its end is not
@@ -5973,6 +5996,8 @@ impl<'a> CExec<'a> {
         let fid = self.frames.last().expect("a live frame").func;
         let f = &p.funcs[fid as usize];
         let body = f.body.as_ref().expect("a function with a body");
+        let (block, op) = point_parts(block);
+        self.start_op = op;
         let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
         self.end_frame(r, self.seg_restricts)
     }
@@ -6220,6 +6245,37 @@ impl<'a> CExec<'a> {
         Some((end, cov.split_off(base.cov.len())))
     }
 
+    /// Arrival at cut point `at` (a block, or a statement inside one: see `point`): record
+    /// the state, and stop if this is the arrival the segment ends at.
+    fn at_cut(&mut self, ctx: &mut Ctx, at: usize) -> R<Option<BodyEnd>> {
+        if !self.cut_blocks.contains(&at) {
+            return Ok(None);
+        }
+        if ctx.no_fork > 0 {
+            // A loop head inside an arm: the region is not merged.
+            return Err(Stop::Truncated(crate::sym::NO_FORK.into()));
+        }
+        if !self.dyn_objs.is_empty() {
+            return Err(Stop::Unsupported(
+                "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
+            ));
+        }
+        self.cut_snaps.push(CutSnap {
+            block: at,
+            mem: self.mem.clone(),
+            last_br: self.last_br,
+            nev: self.events.len() as u32,
+        });
+        let arrivals = match self.cut_only {
+            Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
+            None => self.cut_snaps.len(),
+        };
+        if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == at) {
+            return Ok(Some(BodyEnd::Cut(at)));
+        }
+        Ok(None)
+    }
+
     fn run_body(
         &mut self,
         ctx: &mut Ctx,
@@ -6243,36 +6299,31 @@ impl<'a> CExec<'a> {
                 self.event(ctx, "<hang>", Vec::new(), None, true);
                 return Err(Stop::Halt);
             }
+            // (A segment that starts inside a block starts at that statement: see `point`.)
+            let first = if skip_cut {
+                std::mem::take(&mut self.start_op)
+            } else {
+                0
+            };
             if self.frames.len() == 1 && !self.cut_blocks.is_empty() {
-                if !skip_cut && self.cut_blocks.contains(&b) {
-                    if ctx.no_fork > 0 {
-                        // A loop head inside an arm: the region is not merged.
-                        return Err(Stop::Truncated(crate::sym::NO_FORK.into()));
-                    }
-                    if !self.dyn_objs.is_empty() {
-                        return Err(Stop::Unsupported(
-                            "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
-                        ));
-                    }
-                    self.cut_snaps.push(CutSnap {
-                        block: b,
-                        mem: self.mem.clone(),
-                        last_br: self.last_br,
-                        nev: self.events.len() as u32,
-                    });
-                    let arrivals = match self.cut_only {
-                        Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
-                        None => self.cut_snaps.len(),
-                    };
-                    if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == b) {
-                        return Ok(BodyEnd::Cut(b));
-                    }
+                if !skip_cut && let Some(end) = self.at_cut(ctx, b)? {
+                    return Ok(end);
                 }
-                self.last_br = None;
+                if first == 0 {
+                    self.last_br = None;
+                }
             }
             skip_cut = false;
             let blk = &body.blocks[b];
-            for op in &blk.ops {
+            for (i, op) in blk.ops.iter().enumerate().skip(first) {
+                if i > 0
+                    && i != first
+                    && self.frames.len() == 1
+                    && self.cut_points
+                    && let Some(end) = self.at_cut(ctx, point(b, i))?
+                {
+                    return Ok(end);
+                }
                 self.cov.push(op.cov);
                 crate::explain::report::at_src(ctx.pc.len(), op.cov);
                 match &op.kind {
@@ -6285,6 +6336,15 @@ impl<'a> CExec<'a> {
                         self.init_object(ctx, base, lty, *zero, items)?;
                     }
                 }
+            }
+            let n = blk.ops.len();
+            if n > 0
+                && n != first
+                && self.frames.len() == 1
+                && self.cut_points
+                && let Some(end) = self.at_cut(ctx, point(b, n))?
+            {
+                return Ok(end);
             }
             if blk.term_cov != super::lower::NO_COV {
                 self.cov.push(blk.term_cov);
