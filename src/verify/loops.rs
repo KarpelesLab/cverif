@@ -2469,30 +2469,16 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
         }
     };
     let saved = (ctx.limits, ctx.seg);
+    let work0 = ctx.work();
     let result = (|| {
         // A short path through the loops first; a long one if that is not enough (unrolled
         // loops only show their period after several iterations).
         let mut short = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            // (Looking for a whole path that goes round the loops may use two fifths of what is
-            // left: a function too large for that still has `prefix_plan` to try.)
-            let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
-            let used = ctx.work();
-            if whole.0 != u64::MAX {
-                ctx.set_budget(used + whole.0.saturating_sub(used) * 2 / 5, whole.1, whole.2);
-            }
-            let ex = explore(ctx, job, pre, &loops, range, depths);
-            ctx.set_budget(whole.0, whole.1, whole.2);
-            ctx.prover.forget_unknown();
-            let ex = match ex {
+            let ex = match explore(ctx, job, pre, &loops, range, depths) {
                 Ok(ex) => ex,
                 Err(f) => {
-                    // (a longer path through a function too large for the short one costs more still)
-                    let large = f.code == "budget";
                     note(f, &mut worst);
-                    if large {
-                        break;
-                    }
                     continue;
                 }
             };
@@ -2689,8 +2675,20 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
         }
         // No whole path through the loops was found, or none gave a proof: cut every loop
         // where a path *prefix* shows it going round once.
-        let mut cuts = prefix_plan(ctx, job, pre, &loops, range, debug)?;
-        match attempt(ctx, job, pre, &mut cuts, 16) {
+        // (A function too large for a whole path has used the budget looking for one: this
+        // stage has half as much again, a fixed amount of work like the rest.)
+        let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+        if whole.0 != u64::MAX {
+            let more = ctx.work() + whole.0.saturating_sub(work0) / 2;
+            ctx.set_budget(whole.0.max(more), whole.1, whole.2);
+            ctx.prover.forget_unknown();
+        }
+        let r = match prefix_plan(ctx, job, pre, &loops, range, debug) {
+            Some(mut cuts) => Some(attempt(ctx, job, pre, &mut cuts, 16)),
+            None => None,
+        };
+        ctx.set_budget(whole.0, whole.1, whole.2);
+        match r? {
             Ok(proof) => return Some(proof),
             Err(e) => {
                 if debug {

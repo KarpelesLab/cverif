@@ -4142,7 +4142,10 @@ fn verify_attempt(
             };
             ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
-            ctx.set_budget(saved.0, saved.1, saved.2);
+            // (The stage that cuts at path prefixes has an allowance of its own, see
+            // `loops::prove`: what it used beyond the half is not taken from the rest.)
+            let over = ctx.work().saturating_sub(half_work);
+            ctx.set_budget(saved.0.saturating_add(over), saved.1, saved.2);
             // What the prover gave up on under the reduced budget is not settled.
             ctx.prover.forget_unknown();
             match proof {
