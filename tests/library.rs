@@ -20,6 +20,10 @@ fn run(cmd: &mut Command) -> bool {
 /// Compile `units` (file, extra flags) and link them with `link.ld` and libgcc into an
 /// executable, built under a name of its own and renamed (tests run in parallel).
 fn link(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
+    link_with(tag, cpu, units, "link.ld")
+}
+
+fn link_with(tag: &str, cpu: &str, units: &[(&str, &[&str])], script: &str) -> Option<PathBuf> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
     std::fs::create_dir_all(&dir).unwrap();
@@ -49,7 +53,7 @@ fn link(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
     let part = dir.join(format!("{tag}-{cpu}-{uniq}.part.elf"));
     let ok = run(Command::new("arm-none-eabi-gcc")
         .args([&mcpu, "-mthumb", "-nostdlib"])
-        .arg(format!("-Wl,-T,{}", corpus("link.ld").display()))
+        .arg(format!("-Wl,-T,{}", corpus(script).display()))
         .args(&objs)
         .arg("-o")
         .arg(&part)
@@ -63,8 +67,15 @@ fn link(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
 }
 
 fn check(elf: &Path, source: &str) -> Report {
+    check_with(elf, source, &[])
+}
+
+fn check_with(elf: &Path, source: &str, defines: &[&str]) -> Report {
     let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
-    let copts = cverif::c::Options::for_image(&image);
+    let mut copts = cverif::c::Options::for_image(&image);
+    copts
+        .defines
+        .extend(defines.iter().map(|d| (d.to_string(), "1".to_string())));
     let prog = cverif::c::parse_files(&[corpus(source)], &copts).expect("parse C");
     let opts = Options {
         jobs: 2,
@@ -270,6 +281,54 @@ fn linker_stubs_are_calls_to_their_targets() {
             describe(&r)
         );
         assert_eq!(func(&r, "use2").status, Status::Proved, "{cpu}:\n{}", describe(&r));
+    }
+    if ran == 0 {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+    }
+}
+
+/// Start-up code that copies and clears sections: loops in the source and calls to `memcpy`
+/// and `memset` in the binary (what -O2 makes of the loops), or the other way round, are the
+/// same stores at the addresses the linker fixed.
+#[test]
+fn startup_loops_and_library_calls_are_the_same() {
+    // The binary: (flags of start.c), and how the source is read.
+    const LOOPS: &[&str] = &[];
+    const TO_CALLS: &[&str] = &["-O2", "-ftree-loop-distribute-patterns"];
+    const CALLS: &[&str] = &["-DCALLS"];
+    let mut ran = 0;
+    for cpu in CPUS {
+        for (what, flags, defines) in [
+            ("loops, loops", LOOPS, &[][..]),
+            ("loops made calls by the compiler", TO_CALLS, &[][..]),
+            ("calls in the binary, loops in the source", CALLS, &[][..]),
+            ("loops in the binary, calls in the source", LOOPS, &["CALLS"][..]),
+            ("calls, calls", CALLS, &["CALLS"][..]),
+        ] {
+            let build = |tag: &str, mutant: &str| {
+                let mut f: Vec<&str> = flags.to_vec();
+                f.push(mutant);
+                link_with(tag, cpu, &[("start.c", &f), ("mini.c", &[])], "start.ld")
+            };
+            let Some(elf) = build("start", "-DMUTANT=0") else {
+                eprintln!("skipping: cannot build for {cpu}");
+                continue;
+            };
+            ran += 1;
+            let r = check_with(&elf, "start.c", defines);
+            let d = describe(&r);
+            assert_eq!(func(&r, "Reset_Handler").status, Status::Proved, "{cpu}, {what}:\n{d}");
+            assert!(!r.has_mismatch(), "{cpu}, {what}:\n{d}");
+            for mutant in ["-DMUTANT=1", "-DMUTANT=2"] {
+                let elf = build("start-m", mutant).unwrap();
+                let r = check_with(&elf, "start.c", defines);
+                assert!(
+                    matches!(func(&r, "Reset_Handler").status, Status::Mismatch(_)),
+                    "{cpu}, {what}, {mutant}:\n{}",
+                    describe(&r)
+                );
+            }
+        }
     }
     if ran == 0 {
         eprintln!("skipping: no arm-none-eabi-gcc");

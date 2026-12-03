@@ -1853,12 +1853,8 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
 /// The binary calls a memory helper the source does not call at this point (the compiler
 /// turned a loop or an aggregate copy into a library call).  With a known length it is a
 /// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
-/// The longest block at a constant address that a call to `memset` or `memcpy` is modelled for
-/// when the source has stores of its own there (see `model_mem_call`).
-const MAX_MEM_FIXED: u64 = 1 << 16;
-
 fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
-    use crate::c::exec::{MAX_MEM_INLINE, mem_fill};
+    use crate::c::exec::{MAX_MEM_FIXED, MAX_MEM_INLINE, mem_fill};
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let zero = ctx.tm.konst(32, 0);
     // (destination, source or fill value, length, is a fill)

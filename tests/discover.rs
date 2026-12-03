@@ -281,12 +281,13 @@ fn proved_set(r: &Report) -> BTreeSet<String> {
     r.funcs
         .iter()
         // The start-up code (two loops over linker symbols, then an endless loop) is proved
-        // with the ELF file and only bounded on the raw image, also when `_sdata`, `_edata`,
-        // `_sbss`, `_ebss` and `_sidata` are given with --symbols ("path limit; 0 paths
-        // proved"): the symbols are not what is missing.  Discovery solves for such symbols
-        // among the constants of the code (see `emitted_table_round_trip` for `_estack`),
-        // which needs a proof to confirm them, so they are not inferred here either.  Left
-        // out of the comparison of the two.
+        // with the ELF file and with the raw image when `_sdata`, `_edata`, `_sbss`, `_ebss`
+        // and `_sidata` are in the table given.  A table repaired by discovery does not have
+        // them: five symbols, each any of the five constants of the code, are more
+        // assignments than the trials allowed for linker symbols confirm (see
+        // `emitted_table_round_trip` for `_estack`, which is one), so the loops keep unknown
+        // bounds and the function is BOUNDED ("path limit; 0 paths proved").  Left out of
+        // the comparison of the two.
         .filter(|f| f.name != "Reset_Handler")
         .filter(|f| f.status == Status::Proved)
         .map(|f| f.name.clone())
@@ -692,7 +693,9 @@ fn restores(what: &str, b: &Build, o: &Outcome, base: &BTreeSet<String>) {
     assert!(
         base.is_subset(&got),
         "{what}: lost {:?}",
-        base.difference(&got).collect::<Vec<_>>()
+        (base.difference(&got))
+            .map(|n| (n, r.funcs.iter().find(|f| f.name == *n).map(|f| &f.status)))
+            .collect::<Vec<_>>()
     );
     let emitted = o.d.symbols_text(&o.image);
     let again = plain(&b.bin, &emitted);

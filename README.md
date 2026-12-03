@@ -1248,6 +1248,23 @@ nothing but `ip` (which the procedure call standard reserves for exactly this) a
 scratch slot below the stack pointer.  Stubs proved to be that are followed through at
 every call, counted (`linker stubs: 3`), and their bytes are proved bytes.
 
+### Start-up code: a loop in the source, a library call in the binary
+
+The reset handler copies `.data` from flash and clears `.bss`, as two loops over symbols of
+the linker script.  At `-O2` the compiler replaces the loops by calls to `memcpy` and
+`memset`; other start-up code is written with the calls and compiled to loops.  Both are the
+same stores, and in a linked image the bounds are numbers: a `memset` or `memcpy` on a block
+whose address and length are constants of the image (and whose source address is, for a
+copy) is carried out as its stores on either side, up to 64 KB, where a block at an unknown
+address stops at 1 KB.  The loop on the other side runs its iterations, each with a constant
+condition, and the two memories are compared where they are next observed (the call to
+`main`).  MicroPython's `Reset_Handler` at `-O2` is proved that way, in 55 ms.
+
+Limits: this needs the linked addresses (in an object file the bounds are relocations and
+the loop is proved by induction or not at all), sections of at most 64 KB, and it compares
+what a later call or return can read: a store the rest of the program never reads back,
+before a loop that never ends, is not a difference (the line says so).
+
 ### Assembly
 
 **Assembly sources.** A `.s` or `.S` file on the command line (GNU `as`

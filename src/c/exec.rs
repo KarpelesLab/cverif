@@ -1217,6 +1217,11 @@ const MAX_DYN_OBJECTS: u32 = 8;
 /// Longest memset/memcpy that is modelled as individual memory writes.
 pub const MAX_MEM_INLINE: u64 = 1024;
 
+/// The same for a block at a constant address (and from one, for a copy): start-up code
+/// clears and copies whole sections, as loops with constant bounds or as calls, and the two
+/// are the same stores.
+pub const MAX_MEM_FIXED: u64 = 1 << 16;
+
 /// Fill `n` bytes at `dst` with `byte` (an 8-bit term).
 pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     let b2 = ctx.tm.concat(byte, byte);
@@ -3707,8 +3712,10 @@ impl<'a> CExec<'a> {
                 // (A length that is a choice made by a merged region is one length on each
                 // side of it.)
                 let len = ctx.settle(vals[2].0)?;
+                let fixed = ctx.unique_value(vals[0].0).is_some()
+                    && (&*f.name == "memset" || ctx.unique_value(vals[1].0).is_some());
                 if let Some(n) = ctx.unique_value(len)
-                    && n <= MAX_MEM_INLINE
+                    && n <= if fixed { MAX_MEM_FIXED } else { MAX_MEM_INLINE }
                 {
                     let dst = vals[0].0;
                     if n > 0 {
