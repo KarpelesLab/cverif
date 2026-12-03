@@ -3368,6 +3368,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     m,
                     bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
                     bound_dynamic: !esc.dynamic.is_empty(),
+                    rt_readers: Vec::new(),
                 });
             }
             r => r?,
