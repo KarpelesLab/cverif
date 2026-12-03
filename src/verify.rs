@@ -2882,12 +2882,15 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
     Ok(r0)
 }
 
-/// Does the source of function `fid` (or of a function it calls, to any depth) mention a
-/// function that may return twice?  And which of its own locals are candidates for the model
-/// of the value at the second return (see `RtPath`): scalars of one, two or four bytes that
-/// are volatile or assigned somewhere besides their declaration (a local that keeps the value
-/// of its declaration has that value at the second return as at the first).
-fn rt_locals_of(p: &Program, fid: u32) -> (bool, std::rc::Rc<[(u32, u8)]>) {
+/// Does the source of function `fid` (or of a function it calls that is followed rather than
+/// compared as a call, to any depth) mention a function that may return twice?  And, if the
+/// function mentions one itself, which of its own locals are candidates for the model of the
+/// value at the second return (see `RtPath`): scalars of one, two or four bytes that are
+/// volatile or assigned somewhere besides their declaration (a local that keeps the value of
+/// its declaration has that value at the second return as at the first).  (A call compared as
+/// a call runs the callee's activation to its end: a jump back into it afterwards is
+/// undefined, so what it calls does not return twice into this function.)
+fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, std::rc::Rc<[(u32, u8)]>) {
     use crate::c::ast::{EK, Expr, OpKind, Term};
     fn walk(e: &Expr, names: &mut Vec<u32>, assigned: &mut HashSet<u32>) {
         match &e.kind {
@@ -2925,7 +2928,7 @@ fn rt_locals_of(p: &Program, fid: u32) -> (bool, std::rc::Rc<[(u32, u8)]>) {
     let mut own_assigned = HashSet::new();
     let mut seen = HashSet::from([fid]);
     let mut work = vec![fid];
-    let mut any = false;
+    let (mut any, mut own) = (false, false);
     while let Some(f) = work.pop() {
         let mut names = Vec::new();
         let mut assigned = HashSet::new();
@@ -2935,7 +2938,8 @@ fn rt_locals_of(p: &Program, fid: u32) -> (bool, std::rc::Rc<[(u32, u8)]>) {
         }
         for g in names {
             any |= twice(g);
-            if seen.insert(g) {
+            own |= f == fid && twice(g);
+            if !opaque.get(g as usize).copied().unwrap_or(false) && seen.insert(g) {
                 work.push(g);
             }
         }
@@ -2950,7 +2954,7 @@ fn rt_locals_of(p: &Program, fid: u32) -> (bool, std::rc::Rc<[(u32, u8)]>) {
             .then_some((i as u32, size as u8))
         })
         .collect();
-    (any, if any { cands.into() } else { std::rc::Rc::from([]) })
+    (any, if own { cands.into() } else { std::rc::Rc::from([]) })
 }
 
 /// Decide where the binary keeps the candidate locals at a call that may return twice (see
@@ -5198,7 +5202,7 @@ fn verify_attempt(
         }
     }
     let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre);
-    let (rt_fn, rt_cands) = rt_locals_of(prog, fid);
+    let (rt_fn, rt_cands) = rt_locals_of(prog, fid, &opaque);
     let job = Job {
         prog,
         image,
