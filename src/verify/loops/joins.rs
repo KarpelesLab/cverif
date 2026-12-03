@@ -428,9 +428,14 @@ fn sample(
             _ => pattern(i, 64),
         };
         ctx.restart(pre);
+        // Path prefixes of several lengths, whole paths too: in a large function a whole path
+        // costs much, and goes round its loops until the depth runs out.
+        let stop = [8, 16, 0, 32][i % 4];
         let ctl = SegCtl {
             c_cuts: c_watch,
             m_cuts: m_watch,
+            stop,
+            sample: true,
             ..Default::default()
         };
         let r = run_seg(ctx, job, &ctl);
@@ -446,10 +451,18 @@ fn sample(
                 };
                 model.seed = 0x5eed_0001 + i as u64;
                 taken_all.push(taken);
+                let (mut c, mut m) = (end.cx.cut_snaps, end.m.cut_snaps);
+                if stop > 0 && c.len() >= stop {
+                    // A prefix: where either side was after the source's last event, the
+                    // other may not have got to yet.
+                    let last = end.cx.events.len() as u32;
+                    c.retain(|x| x.nev < last);
+                    m.retain(|x| x.nev < last);
+                }
                 out.push((
                     Explored {
-                        c: end.cx.cut_snaps,
-                        m: end.m.cut_snaps,
+                        c,
+                        m,
                         back: Vec::new(),
                         known,
                         bound: end.bound,
@@ -671,9 +684,9 @@ fn pairs(
         // Cheaply first (terms and samples of the inputs), then with the prover for the few
         // best addresses: what one path pins down (a flag that is a constant on it) the
         // binary may hold as a term equal to it on that path only.
-        let mut cheap: Vec<(i64, u32, Vec<usize>)> = Vec::new();
+        let mut cheap: Vec<((bool, i64, i64, i64), u32, Vec<usize>)> = Vec::new();
         for &a in m_pts {
-            let mut score = 0i64;
+            let (mut n, mut progress_sum, mut held_sum, mut missing) = (0i64, 0i64, 0i64, false);
             let mut whole = true;
             let mut covered = vec![0usize; samples.len()];
             for (k, (ex, model)) in samples.iter().enumerate() {
@@ -683,41 +696,65 @@ fn pairs(
                 };
                 covered[k] = pairs.len();
                 for (c, m) in pairs {
-                    let (world, held, miss) = likeness(ctx, job, info, model, c, m);
-                    whole &= world;
-                    // (Of addresses that keep as much, the one the binary reaches first after
-                    // the last event: a later one may be past a branch the source has yet to
-                    // take.)
+                    let (_, held, miss) = likeness(ctx, job, info, model, c, m);
+                    // How far the binary got since the last event: of the addresses that keep
+                    // what the source has, the one it reaches first (a later one may be past a
+                    // branch the source has yet to take, or past the next point's work).
                     let progress = (ex.m.iter().take_while(|x| !std::ptr::eq(*x, m)))
                         .filter(|x| x.nev == m.nev)
                         .count() as i64;
-                    score += 1000 + 10 * held as i64 - 100 * miss.len() as i64 - progress;
+                    n += 1;
+                    progress_sum += progress;
+                    held_sum += held as i64;
+                    missing |= !miss.is_empty();
                 }
             }
-            if whole && covered.iter().any(|&c| c > 0) {
-                cheap.push((score, a, covered));
+            if whole && n > 0 {
+                let _ = missing;
+                cheap.push(((false, -n, 16 * progress_sum / n, -held_sum), a, covered));
             }
         }
-        cheap.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+        cheap.sort();
         if std::env::var_os("CVERIF_DEBUG_JOINS").is_some() {
             let shown: Vec<String> = cheap
                 .iter()
                 .take(6)
-                .map(|c| format!("{:#x}:{}:{:?}", c.1, c.0, c.2))
+                .map(|c| format!("{:#x}:{:?}:{:?}", c.1, c.0, c.2))
                 .collect();
             eprintln!("  candidates for {:?}: {}", point_parts(s), shown.join(" "));
         }
         // Addresses that together take every arrival, best first.
+        // Where the binary duplicated the code after the join, which copy an arrival reaches
+        // depends on the way it came, not on where it goes next: every arrival from one
+        // predecessor of the point must be at the same address (an address past a branch the
+        // source takes after the point splits the arrivals by that branch instead).
+        let froms = |a: u32| -> Option<(BTreeSet<Option<usize>>, BTreeSet<Option<usize>>)> {
+            let (mut here, mut elsewhere) = (BTreeSet::new(), BTreeSet::new());
+            for (ex, _) in samples {
+                let pairs = aligned(ex, s, a)?;
+                for c in ex.c.iter().filter(|x| x.block == s) {
+                    if pairs.iter().any(|p| std::ptr::eq(p.0, c)) {
+                        here.insert(c.from);
+                    } else {
+                        elsewhere.insert(c.from);
+                    }
+                }
+            }
+            Some((here, elsewhere))
+        };
         let mut chosen: Vec<(u32, Kept)> = Vec::new();
         let mut left = visits.clone();
-        let mut total = 0;
         let mut tried = 0;
-        for (score, a, covered) in &cheap {
+        for (_, a, covered) in &cheap {
             if left.iter().all(|&l| l == 0) || tried >= 8 || chosen.len() >= 4 {
                 break;
             }
             if covered.iter().zip(&left).any(|(c, l)| c > l) || covered.iter().all(|&c| c == 0) {
                 continue;
+            }
+            match froms(*a) {
+                Some((here, elsewhere)) if here.is_disjoint(&elsewhere) => {}
+                _ => continue,
             }
             tried += 1;
             let Some(places) = kept(ctx, job, info, samples, s, *a) else {
@@ -727,7 +764,6 @@ fn pairs(
                 *l -= c;
             }
             chosen.push((*a, places));
-            total += score;
         }
         let complete = left.iter().all(|&l| l == 0);
         if debug {
@@ -739,10 +775,9 @@ fn pairs(
             );
         }
         if complete && !chosen.is_empty() {
-            ranked.push((total, s, chosen));
+            ranked.push((0, s, chosen));
         }
     }
-    ranked.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
     // One point per address, and the order of arrivals the same on both sides on every path.
     let mut chosen: Vec<(usize, u32, Kept)> = Vec::new();
     for (_, s, addrs) in ranked {
@@ -1210,6 +1245,8 @@ fn attempt_dirty(
                 finish: 0,
                 sync: None,
                 visits: false,
+                probe: false,
+                sample: false,
             };
             match run_seg(ctx, job, &ctl) {
                 Ok(mut end) => {

@@ -2562,6 +2562,8 @@ pub struct CExec<'a> {
     pub cut_points: bool,
     /// The statement of the start block a segment starts at (see `run_segment`).
     start_op: usize,
+    /// The block of the outermost function executed before the current one.
+    came_from: Option<usize>,
     /// Number of arrivals at cut blocks after which execution stops.
     pub cut_stop: usize,
     /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
@@ -2601,6 +2603,8 @@ const POINT_SHIFT: u32 = usize::BITS / 2;
 #[derive(Clone, Debug)]
 pub struct CutSnap {
     pub block: usize,
+    /// The block executed before the one this point is in (None at the start of a segment).
+    pub from: Option<usize>,
     pub mem: Mem,
     pub last_br: Option<(usize, bool)>,
     /// Events performed before this arrival.
@@ -2883,6 +2887,7 @@ impl<'a> CExec<'a> {
             cut_blocks: Vec::new(),
             cut_points: false,
             start_op: 0,
+            came_from: None,
             cut_stop: usize::MAX,
             cut_only: None,
             cut_snaps: Vec::new(),
@@ -6262,6 +6267,7 @@ impl<'a> CExec<'a> {
         }
         self.cut_snaps.push(CutSnap {
             block: at,
+            from: self.came_from,
             mem: self.mem.clone(),
             last_br: self.last_br,
             nev: self.events.len() as u32,
@@ -6287,11 +6293,16 @@ impl<'a> CExec<'a> {
     ) -> R<BodyEnd> {
         let p = self.prog();
         let mut b = start;
+        let mut last: Option<usize> = None;
         loop {
             ctx.step()?;
             if until == Some(b) {
                 return Ok(BodyEnd::Join);
             }
+            if self.frames.len() == 1 && last.is_some() {
+                self.came_from = last;
+            }
+            last = Some(b);
             if endless(body, b) {
                 // `for (;;) {}`: the function stays here for ever and does nothing more.
                 // That is an end of the path, which the binary must reach in the same way

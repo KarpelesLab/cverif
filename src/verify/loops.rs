@@ -2250,6 +2250,7 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                     visits: false,
                     prefix: None,
                     probe: false,
+                    sample: false,
                 };
                 match run_seg(ctx, job, &ctl) {
                     Ok(mut end) => {

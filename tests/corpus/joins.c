@@ -29,6 +29,11 @@ int steps(unsigned a, int b) {
     if (a & 0x200) n += ext(10);
     if (a & 0x400) n -= ext(11);
     if (a & 0x800) n += ext(12);
+#if MUTANT == 5
+    /* wrong where the first two tests fail and the last succeeds: far from the paths the
+     * exploration path by path reaches within its budget */
+    if (!(a & 0x001) && !(a & 0x002) && (a & 0x800)) n ^= 4;
+#endif
     return n;
 }
 

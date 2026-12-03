@@ -160,7 +160,13 @@ fn joined_paths_are_proved() {
 /// the exploration path by path reaches it.
 #[test]
 fn cuts_do_not_hide_differences() {
-    let changed = [(1, "steps"), (2, "em_label"), (3, "classify"), (4, "fmt_loop")];
+    let changed = [
+        (1, "steps"),
+        (2, "em_label"),
+        (3, "classify"),
+        (4, "fmt_loop"),
+        (5, "steps"),
+    ];
     for tc in TCS {
         for level in LEVELS {
             for (mutant, name) in changed {

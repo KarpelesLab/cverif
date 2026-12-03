@@ -3079,6 +3079,10 @@ struct SegCtl<'s> {
     /// The path only looks for where the binary keeps the source's locals at the first call
     /// that may return twice (see `rt_probe`), and stops there.
     probe: bool,
+    /// A sample of a path prefix (`loops::joins`): the source stops at its `stop`-th arrival at
+    /// a cut point, and the machine code where it would do more than the source did (an event
+    /// beyond the source's, or a return).  Nothing is proved by such a path either.
+    sample: bool,
 }
 
 /// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
@@ -3352,7 +3356,27 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             )?;
             break;
         }
-        match m.run(ctx, job.image, job.lr0, &classify)? {
+        let exit = m.run(ctx, job.image, job.lr0, &classify)?;
+        if ctl.sample
+            && c_cut.is_some()
+            && k == cx.events.len()
+            && matches!(
+                exit,
+                Exit::Call { .. } | Exit::Asm { .. } | Exit::Return | Exit::Trap | Exit::Hang
+            )
+        {
+            let res = path_result(ctx, &cx, &m);
+            return Ok(SegEnd {
+                res,
+                cut: None,
+                cx,
+                m,
+                bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                bound_dynamic: !esc.dynamic.is_empty(),
+                rt_readers: Vec::new(),
+            });
+        }
+        match exit {
             Exit::Asm { name, arg, out } => {
                 m.note_read(0xffff);
                 check_result_slot(ctx, job, &m)?;
