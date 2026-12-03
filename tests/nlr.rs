@@ -171,3 +171,41 @@ fn protected_calls() {
         );
     }
 }
+
+/// An internal function that only receives values of narrow unsigned types is verified for
+/// those: the compiler tests `n > 0` as `n != 0`, which differs for the negative values no
+/// call passes.  (MicroPython's `close_over_variables_etc`: on its own a difference, then
+/// followed from callers too large to finish.)  A caller passing a signed value gives no
+/// bound.
+#[test]
+fn internal_function_given_narrow_values() {
+    let src = corpus("fit.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in ["setup", "lean", "use_both", "use_const", "use_signed"] {
+            assert_eq!(*status(&r, f), Status::Proved, "{config:?}: {f}\n{}", describe(&r));
+        }
+        let setup = r.funcs.iter().find(|f| f.name == "setup").unwrap();
+        assert!(
+            setup
+                .given
+                .as_deref()
+                .is_some_and(|g| g.contains("nkw < 256") && g.contains("npos < 65536")),
+            "{config:?}: {:?}",
+            setup.given
+        );
+        let lean = r.funcs.iter().find(|f| f.name == "lean").unwrap();
+        assert!(lean.given.is_none(), "{config:?}: {:?}", lean.given);
+        for (mutant, f) in [(1, "setup"), (2, "setup"), (3, "lean")] {
+            let r = check(&build(&src, config, mutant), &src);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{config:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

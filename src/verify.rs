@@ -3169,9 +3169,32 @@ fn verify_following(
         o.report.work += spent.2;
         o
     };
+    // The callees compared as calls when the prover first gave up on a path: following the
+    // callee it had just returned from is then a guess, and where the guess leads to no
+    // verdict either (the callee may be one the model cannot follow here), that attempt is
+    // the result: it names what was not settled.
+    let mut unsettled: Option<Vec<bool>> = None;
+    let settle = |o: FuncOutcome, unsettled: Option<Vec<bool>>, spent: &mut (u64, u64, u64)| match unsettled {
+        Some(opaque) if matches!(o.report.status, Status::Unsupported(_) | Status::Inconclusive(_)) => {
+            *spent = (
+                spent.0 + o.report.sat_calls,
+                spent.1 + o.report.conflicts,
+                spent.2 + o.report.work,
+            );
+            verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false)).0
+        }
+        _ => o,
+    };
     for _ in 0..MODULAR_RETRIES {
+        GAVE_UP.with(|g| g.set(false));
         let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque.clone()), true));
-        let Some(c) = culprit else { return finish(o, spent) };
+        let Some(c) = culprit else {
+            let o = settle(o, unsettled, &mut spent);
+            return finish(o, spent);
+        };
+        if unsettled.is_none() && GAVE_UP.with(|g| g.get()) {
+            unsettled = Some(opaque.clone());
+        }
         if std::env::var_os("CVERIF_DEBUG").is_some() {
             eprintln!("  following {}", prog.funcs[c as usize].name);
         }
@@ -3184,11 +3207,13 @@ fn verify_following(
             // The callee to follow is one that cannot be followed: the attempt stands, and
             // is run to its end (an attempt that names a callee stops early).
             let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false)).0;
+            let o = settle(o, unsettled, &mut spent);
             return finish(o, spent);
         }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false)).0;
+    let o = settle(o, unsettled, &mut spent);
     finish(o, spent)
 }
 
@@ -3301,6 +3326,12 @@ const FORTIFIED: [&str; 10] = [
 /// `printf` functions with a fortified variant, and where it takes a flag and the size of
 /// the destination.
 const FORTIFIED_PRINTF: [(&str, usize); 4] = [("sprintf", 1), ("vsprintf", 1), ("snprintf", 2), ("vsnprintf", 2)];
+
+thread_local! {
+    /// The attempt in progress named a callee to follow because the prover gave up on a path
+    /// (not because the two sides differed there).
+    static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Callees followed one after the other before every callee is followed.
 const MODULAR_RETRIES: usize = 6;
@@ -3533,6 +3564,19 @@ fn verify_attempt(
     {
         let mut said = Vec::new();
         for (i, set) in given.iter().enumerate() {
+            let name = || {
+                f.locals
+                    .get(i)
+                    .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string())
+            };
+            let bound = (env.callers.below.get(fid as usize)).and_then(|b| b.get(i).copied().flatten());
+            if let (None, Some(bound), Some(&v)) = (set, bound, args.get(i))
+                && ctx.tm.width(v) == 32
+            {
+                let k = ctx.tm.konst(32, bound);
+                pre.push(ctx.tm.ult(v, k));
+                said.push(format!("{} < {bound}", name()));
+            }
             let (Some(set), Some(&v)) = (set, args.get(i)) else {
                 continue;
             };
@@ -3729,7 +3773,11 @@ fn verify_attempt(
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }
-                Err(Stop::Inconclusive(_)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
+                Err(Stop::Inconclusive(why)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        eprintln!("  attempt failed: inconclusive: {why}");
+                    }
+                    GAVE_UP.with(|g| g.set(true));
                     retry = job.culprit(&mut ctx);
                     break 'rounds;
                 }

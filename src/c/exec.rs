@@ -2325,21 +2325,23 @@ impl<'a> CExec<'a> {
                     // Nor is any object larger than PTRDIFF_MAX bytes (GCC and clang create
                     // none, and compile `p + n` as an offset that has a sign): a count that
                     // reaches further leaves every object the pointer could point into.
+                    // (Said of a count that is a variable as it stands.  A computed one,
+                    // `p + (n - 1)` with `n` zero, is a step back in every compiler: nothing
+                    // more is assumed of it than the line above.)
+                    let plain = matches!(count.kind, EK::Load(_));
                     let most = ctx.tm.konst(32, (i32::MAX as u64) / (*es).max(1) as u64);
                     let ok = ctx.tm.ule(iv, most);
-                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    if plain && ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }
                 } else if let Some(c) = ctx.tm.as_const(iv)
                     && ctx.region(pv).is_none()
-                    && c != 0
+                    && (c as u32 as i32) < 0
                 {
-                    // A step by a known count stays on its side of the pointer: `--s` does
-                    // not come out above `s` (nor `s + 1` below it).
-                    let ok = match (c as u32 as i32) < 0 {
-                        true => ctx.tm.ule(sum, pv),
-                        false => ctx.tm.ule(pv, sum),
-                    };
+                    // A step back stays below the pointer: `--s` does not pass address zero
+                    // and come out above `s`.  (The same holds of a step forward, which is
+                    // left out: it is everywhere, and nothing was seen to need it.)
+                    let ok = ctx.tm.ule(sum, pv);
                     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }

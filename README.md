@@ -765,7 +765,11 @@ read:
   every caller passes 0 to 3, an argument the function ignores is not passed,
   a result no caller uses is not computed. Such a function is verified for
   the values its callers pass (constants, also handed on through other such
-  functions), reported as `PROVED (for flags in 0..3: all callers)`; its
+  functions), reported as `PROVED (for flags in 0..3: all callers)`; where the
+  values are too many to list but every call passes a constant or a value of a
+  narrower unsigned type (a `uint8_t` member, a `bool`), for the bound that
+  gives, `PROVED (for n < 256: all callers)`: GCC tests such a parameter with
+  `n != 0` where the source says `n > 0`; its
   result is not compared when every call is an expression statement (the
   binary's callers then get an unknown value where the result would be); and
   when it still differs on its own it is verified again through its callers
@@ -1171,6 +1175,12 @@ releases that slot (raises the stack pointer above it) before a later call,
 which may then use it; cverif checks that over all paths and reports the
 function `INCONCLUSIVE` otherwise, with none of its paths counted as coverage
 (typically a `volatile` local updated before the jump and read after it).
+The same verdict is given from the source's side, whatever the binary does:
+a function that reads a `volatile` local after such a call and stores to one
+before a later call is `INCONCLUSIVE`, since after the jump back the local
+holds the value stored, not the one of the first return that the comparison
+is about (a binary that kept the first value in a register reads no frame
+slot, and is wrong).
 
 When the call is in a function the compiler inlined (`nlr_push` called from a
 small wrapper), the same argument is made for the function under verification,
@@ -1212,6 +1222,13 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   attempt that got furthest). A proof by induction shows that the binary
   computes what the source computes whenever the source terminates; it does
   not show that the loop terminates.
+- **Pointer arithmetic.** The source is assumed not to step outside an object:
+  a pointer plus an unsigned count does not wrap around the address space, a
+  count that is a variable (`str + len`) is at most `PTRDIFF_MAX` bytes, since
+  GCC and clang create no larger object and compile the sum as a signed
+  offset, and a step back by a constant (`--s`) does not pass address zero.
+  clang tests the sign of `len` before `for (s = str + len; --s >= str;)`,
+  which is the source's loop only under these three.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see the MicroPython
   section. Termination is not proved, for loops or for recursion.

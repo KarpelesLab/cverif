@@ -31,6 +31,12 @@ pub type Given = Vec<Vec<Option<BTreeSet<u64>>>>;
 #[derive(Default, Clone, Debug)]
 pub struct Callers {
     pub given: Given,
+    /// Where the values are not few enough to list: a bound every call's argument is below,
+    /// when each call passes a constant, a value of a narrower unsigned type (which the
+    /// conversion to the parameter's type extends with zeros) or a parameter of the caller
+    /// that has such a bound.  Compilers use it like the listed values (`n > 0` becomes
+    /// `n != 0` for a parameter that only receives `uint8_t` values).
+    pub below: Vec<Vec<Option<u64>>>,
     /// The function has internal linkage, its address is never taken and every function of
     /// its translation unit was read: it is only entered from `callers`.  How such a
     /// function is called is the compiler's business (it may drop an unused argument or a
@@ -50,6 +56,8 @@ enum Arg {
     Const(u64),
     /// The caller's own parameter, passed on unchanged.
     Param(u32),
+    /// A value of an unsigned type of this many bits, extended with zeros.
+    Narrow(u32),
     Unknown,
 }
 
@@ -137,6 +145,34 @@ impl Scan<'_> {
         if let Some(c) = self.konst(e) {
             return Arg::Const(convert(p, c, e.ty, to));
         }
+        // A value of a narrower unsigned type, whatever computes it: the conversions up to
+        // the parameter's type (each to a type at least as wide) leave it below 2^bits.
+        let narrow = |e: &Expr| {
+            let mut x = e;
+            loop {
+                let unsigned = matches!(p.ty(p.unqual(x.ty)), Type::Bool)
+                    || (matches!(p.ty(p.unqual(x.ty)), Type::Int { .. }) && !p.is_signed(x.ty));
+                let bits = if matches!(p.ty(p.unqual(x.ty)), Type::Bool) {
+                    1
+                } else {
+                    p.bits(x.ty) as u32
+                };
+                if unsigned && bits < p.bits(to) as u32 && bits <= 16 {
+                    return Some(bits);
+                }
+                match &x.kind {
+                    EK::Cast(inner)
+                        if int(inner.ty)
+                            && p.bits(x.ty) >= p.bits(inner.ty)
+                            && !matches!(p.ty(p.unqual(x.ty)), Type::Bool) =>
+                    {
+                        x = inner
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let fallback = || narrow(e).map_or(Arg::Unknown, Arg::Narrow);
         match &e.kind {
             // A conversion that keeps the value: to a type at least as wide.
             EK::Cast(inner) => match self.arg(inner, to) {
@@ -147,7 +183,7 @@ impl Scan<'_> {
                 {
                     Arg::Param(i)
                 }
-                _ => Arg::Unknown,
+                _ => fallback(),
             },
             EK::Load(l) => match &l.kind {
                 EK::Local(i)
@@ -157,9 +193,9 @@ impl Scan<'_> {
                 {
                     Arg::Param(*i)
                 }
-                _ => Arg::Unknown,
+                _ => fallback(),
             },
-            _ => Arg::Unknown,
+            _ => fallback(),
         }
     }
 
@@ -366,6 +402,46 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             break;
         }
     }
+    // The bounds, the same way: the least bound every call stays below, growing until
+    // nothing changes; one unknown argument and there is none.
+    let mut below: Vec<Vec<Option<u64>>> = (0..n)
+        .map(|i| vec![eligible[i].then_some(0); prog.funcs[i].ty.params.len()])
+        .collect();
+    loop {
+        let mut changed = false;
+        for (caller, callee, args) in &scan.calls {
+            let (caller, callee) = (*caller as usize, *callee as usize);
+            if !eligible[callee] {
+                continue;
+            }
+            for k in 0..below[callee].len() {
+                let Some(cur) = below[callee][k] else { continue };
+                let add: Option<u64> = match args.get(k) {
+                    Some(Arg::Const(c)) if *c < 1 << 16 => Some(*c + 1),
+                    Some(Arg::Narrow(bits)) => Some(1 << *bits),
+                    Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
+                        below[caller].get(*i as usize).copied().flatten()
+                    }
+                    _ => None,
+                };
+                let next = add.map(|a| a.max(cur));
+                if next != Some(cur) {
+                    below[callee][k] = next;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for f in &mut below {
+        for b in f.iter_mut() {
+            if *b == Some(0) {
+                *b = None;
+            }
+        }
+    }
     // A set still empty belongs to a function only called from callers that are themselves
     // never called with known values: nothing is known.
     for f in &mut sets {
@@ -402,6 +478,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     let void = |i: usize| prog.funcs[i].ty.ret == super::ast::VOID;
     Callers {
         given: sets,
+        below,
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         private: eligible,
         callers,

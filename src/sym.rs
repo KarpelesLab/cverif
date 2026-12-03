@@ -426,6 +426,11 @@ impl Ctx {
         if self.tm.is_true(plain) {
             return Ok(());
         }
+        let goal = if std::env::var_os("CVERIF_WIDE2").is_some() {
+            plain
+        } else {
+            goal
+        };
         // (Not first without the assumptions: most questions are answered "no", and a
         // counterexample that ignores them answers nothing.  Only the compilers' model is
         // kept apart, because its use is reported.)
@@ -494,6 +499,18 @@ impl Ctx {
                 crate::term::Node::Not(t) => (t, 0),
                 _ => (h, 1),
             };
+            if std::env::var_os("CVERIF_WIDE").is_some() {
+                if let crate::term::Node::Eq(a, b) = *self.tm.node(h) {
+                    if self.tm.as_const(b).is_some() && self.tm.as_const(a).is_none() {
+                        facts.insert(a, b);
+                    } else if self.tm.as_const(a).is_some() && self.tm.as_const(b).is_none() {
+                        facts.insert(b, a);
+                    }
+                }
+                let k = self.tm.konst(1, v);
+                facts.insert(t, k);
+                continue;
+            }
             if matches!(self.tm.node(t), crate::term::Node::Extract(..)) {
                 let k = self.tm.konst(1, v);
                 facts.insert(t, k);
