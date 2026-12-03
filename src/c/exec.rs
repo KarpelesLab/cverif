@@ -1420,6 +1420,11 @@ fn mergeable(e: &Expr) -> bool {
 /// if what lies between is a few blocks without loops, calls or `switch`:
 /// `Some(usize::MAX)` when every way through it returns from the function.
 fn region_join(body: &Body, b: usize) -> Option<usize> {
+    region_join_of(body, b, &mergeable)
+}
+
+/// `region_join` with `fits` deciding which expressions an arm may contain.
+fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option<usize> {
     const EXIT: usize = usize::MAX;
     let Term::Br(_, t, f) = &body.blocks[b].term else {
         return None;
@@ -1500,13 +1505,13 @@ fn region_join(body: &Body, b: usize) -> Option<usize> {
     for &x in &region {
         let blk = &body.blocks[x];
         let ops = blk.ops.iter().all(|op| match &op.kind {
-            OpKind::Eval(e) => mergeable(e),
-            OpKind::Init { items, .. } => items.iter().all(|i| mergeable(&i.1)),
+            OpKind::Eval(e) => fits(e),
+            OpKind::Init { items, .. } => items.iter().all(|i| fits(&i.1)),
         });
         let term = match &blk.term {
             Term::Jump(_) | Term::Unreachable | Term::Ret(None) => true,
-            Term::Br(c, ..) => mergeable(c),
-            Term::Ret(Some(e)) => mergeable(e),
+            Term::Br(c, ..) => fits(c),
+            Term::Ret(Some(e)) => fits(e),
             Term::Switch(..) => false,
         };
         if !ops || !term {
@@ -1514,6 +1519,21 @@ fn region_join(body: &Body, b: usize) -> Option<usize> {
         }
     }
     Some(join)
+}
+
+/// Why the conditional region at block `b` is not one `region_join` accepts (for the fork
+/// profile printed under `CVERIF_DEBUG`).
+fn region_obstacle(body: &Body, b: usize) -> &'static str {
+    fn calls(e: &Expr) -> bool {
+        matches!(e.kind, EK::Call(..)) || e.children().into_iter().any(calls)
+    }
+    if region_join_of(body, b, &|_| true).is_none() {
+        "shape"
+    } else if region_join_of(body, b, &|e| mergeable(e) || calls(e)).is_some() {
+        "call"
+    } else {
+        "construct"
+    }
 }
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
@@ -1533,6 +1553,9 @@ pub struct VolAccess {
 /// standard ones (which compilers recognise by name) and MicroPython's `nlr_push`, an
 /// assembly routine with the same contract.
 pub const RETURNS_TWICE: &[&str] = &["setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "vfork", "nlr_push"];
+
+/// Label of a branch decided path by path that merging could have joined (`Ctx::fork_why`).
+pub const MERGEABLE: &str = "mergeable";
 
 /// Event name of a call through a pointer to unknown code.
 pub const INDIRECT: &str = "<indirect call>";
@@ -2716,6 +2739,9 @@ impl<'a> CExec<'a> {
                     }
                 }
                 ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 1 };
+                if !ctx.merge && mergeable(b) {
+                    ctx.fork_why = Some(MERGEABLE);
+                }
                 if ctx.branch(nz)? != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
                 }
@@ -2736,6 +2762,9 @@ impl<'a> CExec<'a> {
                     }
                 }
                 ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 2 };
+                if !ctx.merge && mergeable(a) && mergeable(b) && p.is_scalar(e.ty) {
+                    ctx.fork_why = Some(MERGEABLE);
+                }
                 if ctx.branch(nz)? {
                     self.eval(ctx, a)
                 } else {
@@ -4129,7 +4158,7 @@ impl<'a> CExec<'a> {
             _ => None,
         };
         match done {
-            Some(_) => ctx.merges.0 += 1,
+            Some(_) => ctx.merge_done(),
             None => {
                 ctx.merge_note(|| "source: not merged".into());
                 *self = base;
@@ -4340,6 +4369,25 @@ impl<'a> CExec<'a> {
                         }
                     }
                     ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 3 };
+                    if !ctx.merge {
+                        // (For `verify::verify_function`: is this a region merging could join?)
+                        let key = (body as *const Body as usize, b);
+                        let join = match ctx.src_joins.get(&key) {
+                            Some(j) => *j,
+                            None => {
+                                let j = region_join(body, b);
+                                ctx.src_joins.insert(key, j);
+                                j
+                            }
+                        };
+                        if join.is_some() {
+                            ctx.fork_why = Some(MERGEABLE);
+                        } else if ctx.profile {
+                            ctx.fork_why = Some(region_obstacle(body, b));
+                        }
+                    } else if ctx.profile {
+                        ctx.fork_why = Some("tried");
+                    }
                     let taken = ctx.branch(nz)?;
                     if self.frames.len() == 1 {
                         self.last_br = Some((b, taken));

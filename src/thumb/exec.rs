@@ -2033,7 +2033,7 @@ impl Machine {
             _ => None,
         };
         match done {
-            Some(_) => ctx.merges.0 += 1,
+            Some(_) => ctx.merge_done(),
             None => {
                 ctx.merge_note(|| format!("binary: not merged at {:#x}", base.pc));
                 ctx.arms.truncate(narms);
@@ -2064,7 +2064,7 @@ impl Machine {
             && a.vol_err.is_none()
             && self.join_state(ctx, image, cond, outer, &base, a);
         if ok {
-            ctx.merges.0 += 1;
+            ctx.merge_done();
         } else {
             ctx.arms.truncate(narms);
             ctx.merges.1 += 1;

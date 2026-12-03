@@ -51,9 +51,14 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
-    /// Merge small conditional regions without calls into if-then-else terms on both sides
-    /// instead of exploring one path per way through them (`--no-merge` turns it off).
+    /// Where the exploration path by path runs out of budget on a function whose paths
+    /// mostly come from small conditional regions without calls, try once more with those
+    /// regions merged into if-then-else terms on both sides (`--no-merge` turns it off; see
+    /// `verify_function`).
     pub merge: bool,
+    /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
+    /// merged exploration says by itself, for measurements and for the tests of merging.
+    pub merge_only: bool,
     /// Keep results in this directory and reuse those whose key still fits (see `cache`).
     pub cache: Option<std::path::PathBuf>,
     /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
@@ -81,6 +86,7 @@ impl Default for Options {
             deadline: None,
             modular: true,
             merge: true,
+            merge_only: false,
             aliasing: Default::default(),
             check_solver: false,
             cache: None,
@@ -3002,37 +3008,53 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             ..opts.clone()
         });
     }
+    if opts.merge_only {
+        let merged = run(&Options {
+            merge: true,
+            ..opts.clone()
+        });
+        // (A difference is only ever reported from an exploration path by path, whose
+        // counterexample names one way through the function.)
+        if !matches!(merged.report.status, Status::Mismatch(_)) {
+            return merged;
+        }
+        return run(&Options {
+            merge: false,
+            ..opts.clone()
+        });
+    }
     // Merging conditional regions trades paths for larger terms, and what is then asked of
     // the prover at once can be harder than the paths were one by one; a few things are
-    // also only recognised on a path that pins a value down.  Where merging pays it pays
-    // quickly, so it gets a part of the budget, and anything short of a proof is decided
-    // by the exploration path by path: the merged one only counts where neither is
-    // complete and it got further.
-    MERGED.with(|m| m.set(0));
-    let merged = run(&Options {
-        work_limit: opts.work_limit / MERGE_SHARE,
-        ..opts.clone()
-    });
-    if merged.report.status == Status::Proved {
-        return merged;
-    }
-    let untouched = MERGED.with(|m| m.get()) == 0;
+    // also only recognised on a path that pins a value down.  So the exploration path by
+    // path comes first, with the whole budget, and its verdict stands whenever it is one:
+    // a proof, a difference, something unsupported.  Only where it runs out of budget and
+    // at least two thirds of the paths it opened were opened at regions that merging joins
+    // does an exploration with merging get a share of the budget on top (measured on
+    // MicroPython: every function merging proves is of that kind, one function in ten of
+    // those left open is, and trying it on all of them cost a fifth of the run time for
+    // nothing).  It counts if it is a proof, or if neither is complete and it got further.
+    MERGED.with(|m| m.set((0, 0)));
     let plain = run(&Options {
         merge: false,
         ..opts.clone()
     });
-    if untouched {
-        // (Nothing was merged: the same exploration, now with the whole budget.)
+    let (mergeable, forks) = MERGED.with(|m| m.replace((0, 0)));
+    let open = matches!(plain.report.status, Status::Bounded(_) | Status::Inconclusive(_));
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!("policy: {mergeable} of {forks} forks at regions merging joins; open {open}");
+    }
+    if !open || mergeable * 3 < forks * 2 || mergeable == 0 {
         return plain;
     }
+    let merged = run(&Options {
+        work_limit: opts.work_limit / MERGE_SHARE,
+        ..opts.clone()
+    });
     let further = |o: &FuncOutcome| o.cov.len() + o.bytes.len();
     let both_bounded =
         matches!(merged.report.status, Status::Bounded(_)) && matches!(plain.report.status, Status::Bounded(_));
-    let (mut kept, other) = if both_bounded && further(&merged) > further(&plain) {
-        (merged, plain)
-    } else {
-        (plain, merged)
-    };
+    let better = merged.report.status == Status::Proved || (both_bounded && further(&merged) > further(&plain));
+    let (mut kept, other) = if better { (merged, plain) } else { (plain, merged) };
     kept.report.millis += other.report.millis;
     kept.report.sat_calls += other.report.sat_calls;
     kept.report.conflicts += other.report.conflicts;
@@ -3047,8 +3069,9 @@ thread_local! {
     /// The functions the image has at several addresses, for the function being verified
     /// on this thread: (address, name) of every copy.
     static COPIES: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Regions merged while verifying the current function (see `verify_function`).
-    static MERGED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Of the current function's exploration path by path: paths opened at regions that
+    /// merging joins, and paths opened in all (see `verify_function`).
+    static MERGED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
     /// Where the last panic of this thread happened and what it said (see `guarded`).
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// This thread is inside `guarded`: its panics are caught and reported there.
@@ -3465,6 +3488,7 @@ fn verify_attempt(
     };
     let mut ctx = Ctx::new(opts.limits);
     ctx.merge = opts.merge;
+    ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
         if let Some(map) = u.borrow_mut().as_mut() {
@@ -4055,7 +4079,8 @@ fn verify_attempt(
             .push("nothing reads what the source stores before a loop that never ends".into());
     }
     out.report.hazards = ctx.hazards.iter().copied().collect();
-    MERGED.with(|m| m.set(m.get() + ctx.merges.0));
+    let joinable = ctx.fork_whys.get(crate::c::exec::MERGEABLE).copied().unwrap_or(0);
+    MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",
@@ -4072,10 +4097,11 @@ fn verify_attempt(
             .map(|(k, n)| format!("{k} {n}"))
             .collect();
         eprintln!(
-            "forks: {}; merged {} regions, gave up on {}",
+            "forks: {}; merged {} regions, gave up on {}; unmerged {:?}",
             forks.join(", "),
             ctx.merges.0,
-            ctx.merges.1
+            ctx.merges.1,
+            ctx.fork_whys
         );
     }
     out.report.modulo = (job.used.borrow().iter())

@@ -80,8 +80,9 @@ OPTIONS:
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
-    --no-merge             Explore one path per way through every conditional instead of
-                           merging small regions without calls into if-then-else values
+    --no-merge             Never explore with small conditional regions merged into
+                           if-then-else values (tried where path by path runs out of budget)
+    --merge-only           Explore with merged regions only (for measurements)
     -fno-strict-aliasing   The code was built with -fno-strict-aliasing: assume nothing
                            about which types may share memory
     --standard-aliasing    Hold the source to the C rules on effective types only, not to
@@ -336,6 +337,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--no-modular" => a.opts.modular = false,
             "--no-merge" => a.opts.merge = false,
+            "--merge-only" => a.opts.merge_only = true,
             // The former opt-in name of what is now the default.
             "--typed-memory" | "-fstrict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Compiler,
             "-fno-strict-aliasing" => a.opts.aliasing = cverif::c::exec::Aliasing::Off,

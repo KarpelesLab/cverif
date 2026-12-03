@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 11;
+const FORMAT: u32 = 13;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -131,6 +131,7 @@ impl<'a> Cache<'a> {
             opts.check_solver,
             opts.modular,
             opts.merge,
+            opts.merge_only,
             opts.aliasing,
         ));
         // The source as a whole: its types, and what is declared about functions by name.

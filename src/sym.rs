@@ -212,6 +212,12 @@ pub struct Ctx {
     /// decisions each kind opened: a profile of where the paths of a function come from.
     pub fork_kind: usize,
     pub forks: [u32; FORK_KINDS.len()],
+    /// What is known of the source branch about to be decided: that merging could join its
+    /// region (`c::exec::MERGEABLE`), or, under `CVERIF_DEBUG`, why not; and how many new
+    /// decisions each kind opened.
+    pub profile: bool,
+    pub fork_why: Option<&'static str>,
+    pub fork_whys: std::collections::BTreeMap<&'static str, u32>,
     /// State merging is on: a small conditional region without calls is executed on both
     /// sides of its condition and the results joined into if-then-else terms, instead of
     /// one path per side.
@@ -286,6 +292,9 @@ impl Ctx {
             decisions: Vec::new(),
             fork_kind: 0,
             forks: [0; FORK_KINDS.len()],
+            profile: false,
+            fork_why: None,
+            fork_whys: std::collections::BTreeMap::new(),
             merge: false,
             no_fork: 0,
             guards: Vec::new(),
@@ -751,6 +760,11 @@ impl Ctx {
         self.merges.1 += 1;
     }
 
+    /// A region was merged.
+    pub fn merge_done(&mut self) {
+        self.merges.0 += 1;
+    }
+
     /// The source is defined on the arm taken under `g` only if `conds` hold.
     pub fn arm_commit(&mut self, g: T, conds: Vec<(T, bool)>) {
         let ng = self.tm.not(g);
@@ -921,6 +935,7 @@ impl Ctx {
     /// Decide a branch condition, forking the path if it is not determined.
     pub fn branch(&mut self, cond: T) -> R<bool> {
         let kind = std::mem::take(&mut self.fork_kind);
+        let why = self.fork_why.take();
         if let Some(c) = self.tm.as_const(cond) {
             return Ok(c == 1);
         }
@@ -953,6 +968,9 @@ impl Ctx {
             }
             self.decisions.push(true);
             self.forks[kind] += 1;
+            if let Some(w) = why {
+                *self.fork_whys.entry(w).or_insert(0) += 1;
+            }
             true
         };
         self.pos += 1;

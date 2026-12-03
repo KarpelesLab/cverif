@@ -96,7 +96,9 @@ fn check(obj: &Path, merge: bool) -> Report {
     let opts = Options {
         jobs: 2,
         work_limit: 30_000,
+        // (Merging by itself: by default it is only tried where path by path runs out.)
         merge,
+        merge_only: merge,
         ..Default::default()
     };
     verify(&prog, &image, &opts)

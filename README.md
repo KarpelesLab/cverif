@@ -990,13 +990,33 @@ merged path was proved *and* some defined execution of that path takes the
 side (a side nothing can take is reported as not covered, as before).
 
 Merging trades paths for larger terms, and one large question can be harder
-for the prover than many small ones. So merging is tried first with a quarter
-of the function's budget; anything short of a proof is then decided by the
-exploration path by path with the whole budget, and a difference is only ever
-reported from that one. `--no-merge` turns merging off, and so does `--dump`,
-which shows what each path computes. What it does not
-reach: regions with calls (the usual shape in MicroPython: a test, then a call
-on one side), loops whose bodies fork, and `switch`.
+for the prover than many small ones; some things are also only recognised on a
+path that pins a value down. So every function is first explored path by path
+with its whole budget, and that verdict stands whenever it is one. Only where
+that exploration runs out of budget, and at least two thirds of the paths it
+opened were opened at conditionals of the kinds above, is the function explored
+once more with those merged, with a quarter of the budget on top. That second
+result counts if it is a proof, or if neither is complete and it covers more; a
+difference is only ever reported from the exploration path by path, whose
+counterexample names one way through the function. (Trying the merged
+exploration first, or on every function left open, cost a fifth of the run
+time on MicroPython for the same proofs.) `--no-merge` turns merging off, and
+so does `--dump`, which shows what each path computes; `--merge-only` explores
+with merging alone, for measurements. A length or a fill value that a merged
+region chose is settled by a branch where `memcpy`, `memset` or `memmove` is
+modelled, which copies one length at a time.
+
+What it does not reach, counted on the 78 functions of the gcc -Os build that
+stay `BOUNDED` (paths opened at a source conditional, by the reason it is not
+joined): 62% at conditionals whose sides do not meet again inside the region
+(a side returns, breaks out of a loop or is the loop's own test), 22% at ones
+merging does join, 15% at ones with a call on a side (the test-then-call
+shape), under 1% at a `switch` or another construct. A call on a side is not
+merged: calls are compared one by one in the order each side makes them, and
+a call that happens on one side only would have to be a call under a condition
+on both, with what it may have changed in memory under that condition too. A
+side that ends in a call that does not return (`if (bad) raise();`) costs one
+short path per check, not a doubling: the path that takes it ends there.
 
 ### Variable-length arrays and `alloca`
 
