@@ -2162,6 +2162,8 @@ struct SegInit {
     m_pc: u32,
     m_regs: [T; 16],
     m_mem: Mem,
+    /// What else is known of the start state (see `loops::start_state`).
+    also: Vec<T>,
     /// Prefix of the symbols standing for unknown flags.
     tag: String,
     /// Locals of the source that external code can reach at the start, and where the binary
@@ -2192,6 +2194,10 @@ struct SegCtl<'s> {
     stop: usize,
     /// The same for the machine code.
     m_stop: usize,
+    /// Exploration of a path prefix: the source stops at its `stop`-th arrival at this block
+    /// alone, and the machine code at the first backward jump it takes once it has made all
+    /// the source's calls.  Nothing is proved by such a path; it only shows where to cut.
+    prefix: Option<usize>,
 }
 
 struct SegEnd<'a> {
@@ -2226,6 +2232,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     job.targets.borrow_mut().clear();
     cx.cut_blocks = ctl.c_cuts.to_vec();
     cx.cut_stop = stop;
+    cx.cut_only = ctl.prefix;
     let c_end = match ctl.init {
         None => {
             for (base, words) in &job.struct_args {
@@ -2237,6 +2244,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             cx.run_segment(ctx, job.fid, Some(&job.args), 0, &[])
         }
         Some(init) => {
+            ctx.pc.extend_from_slice(&init.also);
             cx.mem = init.c_mem.clone();
             cx.set_escaped(init.exposed.iter().map(|e| e.base).collect());
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
@@ -2324,6 +2332,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     };
     m.cuts = ctl.m_cuts.to_vec();
     m.cut_stop = m_stop;
+    if ctl.prefix.is_some() {
+        m.halt_back = Some(cx.events.len() as u32);
+    }
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
     m.modular = job.modular;

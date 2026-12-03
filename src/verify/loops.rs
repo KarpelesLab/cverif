@@ -230,8 +230,9 @@ struct Cut {
     m_world: Vec<Write>,
     m_epoch: u32,
     // Facts refuted in the current round.
-    fail_c: BTreeSet<usize>,
-    fail_m: BTreeSet<usize>,
+    // (location, which of its candidates)
+    fail_c: BTreeSet<(usize, usize)>,
+    fail_m: BTreeSet<(usize, usize)>,
     fail_pred: bool,
     fail_world: bool,
     grew: bool,
@@ -887,6 +888,136 @@ fn explore(
     })
 }
 
+/// The start of a path on which the source arrives twice at the first block of loop `li`,
+/// with the machine code followed until the first backward jump it takes after the source's
+/// calls of that stretch.  Unlike `explore` this needs no path through the whole function,
+/// which a function with a large loop body (an interpreter's dispatch loop) does not yield
+/// within any budget: the path stops as soon as the loop has gone round once.  Like `explore`
+/// it proves nothing; what it shows are places to cut and facts to try there.
+fn explore_prefix(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    loops: &[CLoop],
+    li: usize,
+    range: (u32, u32),
+) -> Option<Explored> {
+    let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    let target = loops[li].cands[0];
+    let within = |a: &u32| *a >= range.0 && *a < range.1;
+    let mut found: Option<(Vec<bool>, Vec<u32>, Vec<u32>)> = None;
+    'search: for depth in [4usize, 8, 14, 24] {
+        ctx.limits.max_depth = depth;
+        ctx.decisions.clear();
+        let mut deeper = false;
+        for _ in 0..40 {
+            ctx.restart(pre);
+            let ctl = SegCtl {
+                c_cuts: &watch,
+                stop: 2,
+                prefix: Some(target),
+                ..Default::default()
+            };
+            match run_seg(ctx, job, &ctl) {
+                Ok(end) if end.cut.is_some() => {
+                    let back: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
+                    let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+                    if !back.is_empty() {
+                        found = Some((ctx.decisions[..ctx.pos].to_vec(), back, leaders));
+                        break 'search;
+                    }
+                }
+                Ok(_) => {}
+                Err(Stop::Truncated(why)) if why != "branch depth limit" => return None,
+                Err(e) => deeper |= matches!(&e, Stop::Truncated(_)),
+            }
+            if !ctx.next_path() {
+                if deeper {
+                    break;
+                }
+                break 'search;
+            }
+        }
+    }
+    let (decisions, back, mut targets) = found?;
+    for &a in &back {
+        if !targets.contains(&a) {
+            targets.push(a);
+        }
+    }
+    ctx.limits.max_depth = decisions.len();
+    ctx.decisions = decisions;
+    ctx.restart(pre);
+    let ctl = SegCtl {
+        c_cuts: &watch,
+        m_cuts: &targets,
+        stop: 2,
+        prefix: Some(target),
+        ..Default::default()
+    };
+    let end = run_seg(ctx, job, &ctl).ok()?;
+    let mut known = ctx.pc.clone();
+    known.extend_from_slice(&ctx.ub);
+    Some(Explored {
+        c: end.cx.cut_snaps,
+        m: end.m.cut_snaps,
+        back,
+        known,
+        bound: end.bound,
+        asked: Default::default(),
+    })
+}
+
+/// One cut point per loop of the source, each from its own path prefix (`explore_prefix`):
+/// the first block of the loop with the address the machine code jumped back to.  A loop no
+/// prefix reaches twice gets none and has to be unrolled by the paths of the proof.
+fn prefix_plan(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    loops: &[CLoop],
+    range: (u32, u32),
+    debug: bool,
+) -> Option<Vec<Cut>> {
+    let mut cuts: Vec<Cut> = Vec::new();
+    for li in 0..loops.len() {
+        ctx.check_deadline().ok()?;
+        let Some(ex) = explore_prefix(ctx, job, pre, loops, li, range) else {
+            if debug {
+                eprintln!("no path prefix goes round loop {li}");
+            }
+            continue;
+        };
+        let block = loops[li].cands[0];
+        let c_ev: Vec<u32> = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev).collect();
+        // The address the path ended at, reached with the same calls made as the source.
+        let Some(last) = ex.m.last() else { continue };
+        let pc = last.pc;
+        if cuts.iter().any(|c| c.m_pc == pc || c.c_block == block) {
+            continue;
+        }
+        let m_ev: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
+        let Some(lead) =
+            (1..=2usize).find(|&lead| c_ev.len() >= lead && c_ev[lead - 1..].iter().zip(&m_ev).all(|(a, b)| a == b))
+        else {
+            continue;
+        };
+        let pair = Pair {
+            block,
+            pc,
+            lead,
+            ratio: 1,
+        };
+        if debug {
+            eprintln!("path prefix: loop {li} cut at block {block}, {pc:#x}, lead {lead}");
+        }
+        if let Some(cut) = build_cut(ctx, job, &ex, cuts.len(), pair) {
+            cuts.push(cut);
+        }
+    }
+    (!cuts.is_empty()).then_some(cuts)
+}
+
 /// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
 /// the two arrivals seen, over the first `n` source locations (values at the first arrival
 /// and their change; None where the change is not a constant).
@@ -1342,8 +1473,10 @@ fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
 fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>> {
     let mut used = vec![false; cut.exprs.len()];
     for l in &cut.m_locs {
-        if let Some(Cand::Val(k, _) | Cand::Lin2(_, _, _, Base::Expr(k), _)) = l.cands.get(l.active) {
-            used[*k] = true;
+        for cand in &l.cands {
+            if let Cand::Val(k, _) | Cand::Lin2(_, _, _, Base::Expr(k), _) = cand {
+                used[*k] = true;
+            }
         }
     }
     (0..cut.exprs.len())
@@ -1492,22 +1625,24 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     let mut c_moved: Vec<(usize, T, i64)> = Vec::new();
     let mut m_moved: Vec<(usize, T, i64)> = Vec::new();
     for (i, l) in cut.c_locs.iter().enumerate() {
-        match l.cands.get(l.active) {
-            Some(cand) => {
-                let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
-                    Some(want) => holds(ctx, cvals[i], want),
-                    None => false,
-                };
-                if !ok {
-                    cut.fail_c.insert(i);
-                    if let Cand::Inv(v) = cand
-                        && let Some(d) = ctx.tm.const_diff(cvals[i], *v)
-                        && d != 0
-                    {
-                        c_moved.push((i, *v, crate::term::sext64(d, l.width())));
-                    }
+        // Every candidate still standing is part of the relation (see `start_state`).
+        for (n, cand) in l.cands.iter().enumerate() {
+            let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
+                Some(want) => holds(ctx, cvals[i], want),
+                None => false,
+            };
+            if !ok {
+                cut.fail_c.insert((i, n));
+                if let Cand::Inv(v) = cand
+                    && let Some(d) = ctx.tm.const_diff(cvals[i], *v)
+                    && d != 0
+                {
+                    c_moved.push((i, *v, crate::term::sext64(d, l.width())));
                 }
             }
+        }
+        match l.cands.first() {
+            Some(_) => {}
             None => {
                 if may_point_private(ctx, cvals[i]) {
                     return Err(fail(
@@ -1520,32 +1655,42 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
         let got = m_read(ctx, job, &end.m.regs, &end.m.mem, l.place);
-        match l.cands.get(l.active) {
-            Some(&Cand::Obj(base, off)) => {
+        for (n, cand) in l.cands.iter().enumerate() {
+            if let &Cand::Obj(base, off) = cand {
                 let Place::Mem { size, .. } = l.place else {
                     unreachable!("a cell of the frame")
                 };
                 let want = c_read(ctx, job, &end.cx.mem, Place::Mem { base, off, size });
                 if !ctx.mentions_uninit(want) && !holds(ctx, got, want) {
-                    cut.fail_m.insert(i);
+                    cut.fail_m.insert((i, n));
+                }
+                continue;
+            }
+            let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
+                Some(want) => holds(ctx, got, want),
+                None => false,
+            };
+            if !ok {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && !cut.fail_m.contains(&(i, n)) {
+                    let want = expected(ctx, cand, &cvals, &evals, l.width());
+                    eprintln!(
+                        "    machine {i}.{n} refuted: holds {} wanted {:?}",
+                        ctx.tm.show(got),
+                        want.map(|w| ctx.tm.show(w))
+                    );
+                }
+                cut.fail_m.insert((i, n));
+                if let Cand::Inv(v) = cand
+                    && l.width() == 32
+                    && let Some(d) = ctx.tm.const_diff(got, *v)
+                    && d != 0
+                {
+                    m_moved.push((i, *v, d as u32 as i32 as i64));
                 }
             }
-            Some(cand) => {
-                let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
-                    Some(want) => holds(ctx, got, want),
-                    None => false,
-                };
-                if !ok {
-                    cut.fail_m.insert(i);
-                    if let Cand::Inv(v) = cand
-                        && l.width() == 32
-                        && let Some(d) = ctx.tm.const_diff(got, *v)
-                        && d != 0
-                    {
-                        m_moved.push((i, *v, d as u32 as i32 as i64));
-                    }
-                }
-            }
+        }
+        match l.cands.first() {
+            Some(_) => {}
             None => {
                 if may_point_private(ctx, got) {
                     // A stack address left in a register is harmless as long as the code
@@ -1677,13 +1822,28 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             since: 0,
         });
     }
+    // A location with several candidates standing starts with the value the first gives it
+    // and the others are assumed of that value: the start state satisfies them all, as the
+    // arrivals are required to.  (Trying them one after the other instead would start the
+    // step from states an untested guess allows, and a wrong guess there refutes right ones
+    // elsewhere.  With all of them in force together, every state the step starts from
+    // satisfies whatever subset is truly inductive, so what a round refutes is rightly gone.)
+    let mut also: Vec<T> = Vec::new();
     let mut cvals = Vec::with_capacity(cut.c_locs.len());
     for (i, l) in cut.c_locs.iter().enumerate() {
         let Place::Mem { base, off, size } = l.place else {
             unreachable!()
         };
-        let v = match l.cands.get(l.active) {
-            Some(cand) => expected(ctx, cand, &cvals, &[], size * 8)?,
+        let v = match l.cands.first() {
+            Some(cand) => {
+                let v = expected(ctx, cand, &cvals, &[], size * 8)?;
+                for other in &l.cands[1..] {
+                    if let Some(w) = expected(ctx, other, &cvals, &[], size * 8) {
+                        also.push(ctx.tm.eq(v, w));
+                    }
+                }
+                v
+            }
             None => {
                 let v = ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8);
                 if open {
@@ -1700,14 +1860,22 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     let mut regs = [ctx.tm.konst(32, 0); 16];
     for (i, l) in cut.m_locs.iter().enumerate() {
         let w = l.width();
-        let v = match l.cands.get(l.active) {
+        let v = match l.cands.first() {
             Some(&Cand::Obj(base, off)) => {
                 let Place::Mem { size, .. } = l.place else {
                     unreachable!("a cell of the frame")
                 };
                 c_read(ctx, job, &c_mem, Place::Mem { base, off, size })
             }
-            Some(cand) => expected(ctx, cand, &cvals, &evals, w)?,
+            Some(cand) => {
+                let v = expected(ctx, cand, &cvals, &evals, w)?;
+                for other in &l.cands[1..] {
+                    if let Some(x) = expected(ctx, other, &cvals, &evals, w) {
+                        also.push(ctx.tm.eq(v, x));
+                    }
+                }
+                v
+            }
             None => {
                 let v = ctx.named_sym(&format!("{tag}.m{i}.{w}"), w);
                 if open {
@@ -1730,6 +1898,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         m_pc: cut.m_pc,
         m_regs: regs,
         m_mem,
+        also,
         tag,
         exposed: cut.exposed.clone(),
     })
@@ -1751,6 +1920,11 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
             object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
             ..Proof::default()
         };
+        // A path of the step that fails outright while the relation is still being weakened:
+        // it started from a state some wrong guess allowed (a register taken for a variable
+        // that the one path explored did not change, as most arms of a dispatch loop leave
+        // most variables alone).  The failure counts only if the round refutes nothing.
+        let mut pending: Option<Stop> = None;
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
@@ -1785,6 +1959,7 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                         Some(j) => cuts[j].ratio,
                     },
                     m_stop: 1,
+                    prefix: None,
                 };
                 match run_seg(ctx, job, &ctl) {
                     Ok(mut end) => {
@@ -1800,7 +1975,12 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                             if cuts[j].m_pc != pc {
                                 return Err(fail("the two sides arrive at different loops"));
                             }
-                            arrive(ctx, job, &mut cuts[j], &mut end)?;
+                            match arrive(ctx, job, &mut cuts[j], &mut end) {
+                                Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
+                                    pending.get_or_insert(e);
+                                }
+                                r => r?,
+                            }
                         }
                         proof.paths += 1;
                         proof.cov.extend(end.res.cov);
@@ -1808,6 +1988,9 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                         proof.bytes.extend(end.res.data);
                     }
                     Err(Stop::Undefined) => {}
+                    Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_) | Stop::Unsupported(_))) if start.is_some() => {
+                        pending.get_or_insert(e);
+                    }
                     Err(e) => return Err(e),
                 }
                 n += 1;
@@ -1837,12 +2020,13 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
             }
         }
         for cut in cuts.iter_mut() {
-            for i in std::mem::take(&mut cut.fail_c) {
-                cut.c_locs[i].active += 1;
+            // (highest index first, so that the others keep their places)
+            for (i, n) in std::mem::take(&mut cut.fail_c).into_iter().rev() {
+                cut.c_locs[i].cands.remove(n);
                 changed = true;
             }
-            for i in std::mem::take(&mut cut.fail_m) {
-                cut.m_locs[i].active += 1;
+            for (i, n) in std::mem::take(&mut cut.fail_m).into_iter().rev() {
+                cut.m_locs[i].cands.remove(n);
                 changed = true;
             }
             let dead = std::mem::take(&mut cut.fail_facts);
@@ -1865,7 +2049,10 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
             changed |= std::mem::take(&mut cut.grew);
         }
         if !changed {
-            return Ok(proof);
+            return match pending {
+                Some(e) => Err(e),
+                None => Ok(proof),
+            };
         }
     }
     Err(Stop::Truncated("the loop relation did not stabilise".into()))
@@ -2100,10 +2287,25 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
         // loops only show their period after several iterations).
         let mut short = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
-            let ex = match explore(ctx, job, pre, &loops, range, depths) {
+            // (Looking for a whole path that goes round the loops may use two fifths of what is
+            // left: a function too large for that still has `prefix_plan` to try.)
+            let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+            let used = ctx.work();
+            if whole.0 != u64::MAX {
+                ctx.set_budget(used + whole.0.saturating_sub(used) * 2 / 5, whole.1, whole.2);
+            }
+            let ex = explore(ctx, job, pre, &loops, range, depths);
+            ctx.set_budget(whole.0, whole.1, whole.2);
+            ctx.prover.forget_unknown();
+            let ex = match ex {
                 Ok(ex) => ex,
                 Err(f) => {
+                    // (a longer path through a function too large for the short one costs more still)
+                    let large = f.code == "budget";
                     note(f, &mut worst);
+                    if large {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -2296,6 +2498,18 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                         note(e, &mut worst);
                     }
                 }
+            }
+        }
+        // No whole path through the loops was found, or none gave a proof: cut every loop
+        // where a path *prefix* shows it going round once.
+        let mut cuts = prefix_plan(ctx, job, pre, &loops, range, debug)?;
+        match attempt(ctx, job, pre, &mut cuts, 16) {
+            Ok(proof) => return Some(proof),
+            Err(e) => {
+                if debug {
+                    eprintln!("loop proof with cuts from path prefixes failed: {e:?}");
+                }
+                note(e, &mut worst);
             }
         }
         None

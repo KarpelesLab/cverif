@@ -129,6 +129,9 @@ pub struct Machine {
     pub leaders: Vec<u32>,
     /// Number of events (calls, system instructions) matched so far; kept by the driver.
     pub nev: u32,
+    /// Exploration of a path prefix (`verify::loops`): the number of events after which
+    /// the first backward jump ends the path, as an arrival at its target.
+    pub halt_back: Option<u32>,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// Accesses to the function's stack since tracing was switched on.
@@ -365,6 +368,7 @@ impl Machine {
             back_targets: Vec::new(),
             leaders: Vec::new(),
             nev: 0,
+            halt_back: None,
             sp_store: false,
             trace: None,
             call_addr: None,
@@ -1957,7 +1961,19 @@ impl Machine {
                 if ret_to.is_none() {
                     self.leader(addr);
                 }
+                let back = addr <= self.pc && ret_to.is_none();
                 self.pc = addr;
+                if back && self.halt_back == Some(self.nev) {
+                    if self.cuts.contains(&addr) {
+                        self.cut_snaps.push(MachSnap {
+                            pc: addr,
+                            regs: self.regs,
+                            mem: self.mem.clone(),
+                            nev: self.nev,
+                        });
+                    }
+                    return Ok(Some(Exit::Cut(addr)));
+                }
                 Ok(None)
             }
             Callee::External(name) => {

@@ -1506,6 +1506,8 @@ pub struct CExec<'a> {
     pub cut_blocks: Vec<usize>,
     /// Number of arrivals at cut blocks after which execution stops.
     pub cut_stop: usize,
+    /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
+    pub cut_only: Option<usize>,
     /// State at each arrival at a cut block.
     pub cut_snaps: Vec<CutSnap>,
     /// The conditional branch that led directly into the current block: (block, taken).
@@ -1783,6 +1785,7 @@ impl<'a> CExec<'a> {
             restricts: Vec::new(),
             cut_blocks: Vec::new(),
             cut_stop: usize::MAX,
+            cut_only: None,
             cut_snaps: Vec::new(),
             last_br: None,
         }
@@ -4673,7 +4676,11 @@ impl<'a> CExec<'a> {
                         last_br: self.last_br,
                         nev: self.events.len() as u32,
                     });
-                    if self.cut_snaps.len() >= self.cut_stop {
+                    let arrivals = match self.cut_only {
+                        Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
+                        None => self.cut_snaps.len(),
+                    };
+                    if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == b) {
                         return Ok(BodyEnd::Cut(b));
                     }
                 }
@@ -4764,7 +4771,26 @@ impl<'a> CExec<'a> {
                     let v = self.eval(ctx, e)?;
                     let w = ctx.tm.width(v);
                     let mut target = *default;
-                    for (lo, hi, blk) in cases {
+                    // The cases by value, when none of them wraps round as an unsigned range:
+                    // a large `switch` is then decided by halving (a dozen decisions for a
+                    // hundred cases) and not case by case, which would make every path through
+                    // an interpreter's dispatch as deep as the number of its opcodes.
+                    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                    let mut sorted: Vec<(u64, u64, usize)> =
+                        cases.iter().map(|&(lo, hi, blk)| (lo & mask, hi & mask, blk)).collect();
+                    sorted.sort_unstable();
+                    let ordered = sorted.len() > 4
+                        && sorted.iter().all(|c| c.0 <= c.1)
+                        && sorted.windows(2).all(|p| p[0].1 < p[1].0);
+                    let mut rest: &[(u64, u64, usize)] = if ordered { &sorted } else { cases };
+                    while ordered && rest.len() > 2 {
+                        let mid = rest.len() / 2;
+                        let k = ctx.tm.konst(w, rest[mid].0);
+                        let below = ctx.tm.ult(v, k);
+                        ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        rest = if ctx.branch(below)? { &rest[..mid] } else { &rest[mid..] };
+                    }
+                    for (lo, hi, blk) in rest {
                         let k = ctx.tm.konst(w, *lo);
                         let c = if lo == hi {
                             ctx.tm.eq(v, k)
