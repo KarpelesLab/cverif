@@ -266,6 +266,11 @@ invalidates every entry, and code that moves is proved again. `tests/cache.rs` c
 changed code byte, source token, callee, initialiser or option invalidates exactly the entries
 it should, and that a damaged entry is not taken for a result.
 
+The cache directory is trusted input. An entry is a plain file: whoever can write to the
+directory can plant a `PROVED`, and the key is a fast hash, not a cryptographic one. Keep the
+directory where only the verifying user writes, and do not share it with the party whose
+binary is being checked.
+
 ## Comparing two binaries
 
 `cverif --compare old new` answers a different question: are two pieces of machine code
@@ -558,7 +563,9 @@ read:
      with; character types, unions and compatible types excepted) is assumed
      like any other "no undefined behaviour" condition;
   2. the rest of the compilers' model (store after load, store after store,
-     structures of unrelated types are distinct objects) is tried last, never
+     structures of unrelated types are distinct objects, and members of two
+     structure types are told apart by the structure types even when the
+     members themselves have the same type or a character type) is tried last, never
      on a path where the source provably accesses one object with both
      types, and every result that needed it says `(assuming strict-aliasing)`
      (`"assumes"` in the JSON, and a count in the summary).
@@ -581,14 +588,18 @@ read:
   when it still differs on its own it is verified again through its callers
   with its code followed on both sides (`as called from ...`). This is sound
   because each caller is itself verified to pass what the source passes, and
-  nothing else can reach the function. Nothing of the kind is done for a
+  nothing else can reach the function: the function's line therefore lists its
+  callers among what it rests on (`modulo c: MISMATCH` when a caller is not
+  proved). Nothing of the kind is done for a
   function with external linkage, one whose address is taken, or one in a
   unit with a function the front end could not read.
 
 A program that defines `memcpy`, `memmove` or `memset` itself and is not built
 `-ffreestanding` still has its calls to them compiled as C library calls
 (`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
-are compared as library calls first and as calls to the program's code second.
+are compared as library calls first and as calls to the program's code second. A result
+that took the library's meaning says `(assuming the library's meaning for a function the
+program defines)`: the program's own definition may do something else.
 
 What the numbers say:
 
@@ -803,7 +814,9 @@ A loop that never ends and does nothing (`for (;;) {}`, the usual body of a
 default interrupt handler or a fatal-error routine) ends the path on both
 sides: the binary must reach a branch to itself having made the same calls and
 the same accesses to volatile objects. Plain stores on the way in can no
-longer be observed by the program and are not compared (GCC removes them). A
+longer be observed by the program and are not compared (GCC removes them):
+an interrupt handler or a debugger that reads such a variable after the hang
+sees whatever the binary left there. A
 call to a function declared `noreturn` ends the path in the same way.
 
 ### Inline assembly
