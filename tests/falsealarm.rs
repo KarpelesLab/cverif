@@ -1,0 +1,219 @@
+//! Correct compiler output that used to be reported as a difference: library calls a hosted
+//! compiler expands, orders of evaluation the language leaves open, members of one structure
+//! type, built-ins.  Each comes with a wrong binary that must still be rejected.
+//!
+//! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv6-M); skipped without.
+
+use cverif::c::exec::Aliasing;
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn have(cc: &Cc) -> bool {
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/falsealarm/order.c");
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fa-probe-{}-{}.o", cc.name, std::process::id()));
+    let ok = Command::new(cc.name)
+        .args(cc.flags)
+        .args(["-w", "-c"])
+        .arg(&probe)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&out);
+    ok
+}
+
+struct Cc {
+    name: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m0plus"],
+};
+/// The flags of a production build with clang.
+const CLANG: Cc = Cc {
+    name: "clang",
+    flags: &[
+        "--target=armv6m-none-eabi",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-fomit-frame-pointer",
+        "-mno-unaligned-access",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/falsealarm")
+        .join(name)
+}
+
+/// Compile under a name of its own, so that tests running at the same time share nothing.
+fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("falsealarm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!(
+        "{}-{}.o",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let out = Command::new(cc.name)
+        .args(cc.flags)
+        .args(["-std=gnu11", "-w", "-c"])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    image
+}
+
+fn check(image: &Image, src: &Path, aliasing: Aliasing) -> Report {
+    let srcs = [src.to_path_buf()];
+    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+    let opts = Options {
+        work_limit: 30_000,
+        jobs: 2,
+        aliasing,
+        ..Default::default()
+    };
+    verify(&prog, image, &opts)
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| format!("  {:?} {}: {}\n", f.status, f.name, f.status.detail()))
+        .collect()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .status
+}
+
+/// Every function of `file` is proved for every compiler and level, and each mutant (the
+/// binary built with `-DMUTANT=n`, the source read without) is a mismatch of `victim` alone.
+fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], extra: &[&str]) {
+    let src = corpus(file);
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            let flags = [&[opt][..], extra].concat();
+            let r = check(&build(cc, &src, &flags), &src, Aliasing::Compiler);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{} {opt}: {}\n{}", cc.name, f.name, describe(&r));
+            }
+            for &(n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[&flags[..], &[&d]].concat()), &src, Aliasing::Compiler);
+                assert!(
+                    matches!(status(&r, victim), Status::Mismatch(_)),
+                    "{} {opt} mutant {n}: {victim}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+                for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {opt} mutant {n}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn library_calls_a_hosted_compiler_expands() {
+    all_proved_and_mutants_rejected(
+        "hosted.c",
+        &[(1, "digit"), (2, "one_byte"), (3, "in_string"), (4, "in_string_found")],
+        &[],
+    );
+}
+
+#[test]
+fn orders_the_language_leaves_open() {
+    all_proved_and_mutants_rejected(
+        "order.c",
+        &[(1, "or_call"), (2, "sequenced"), (3, "both"), (4, "comma")],
+        &[],
+    );
+}
+
+#[test]
+fn members_of_one_structure_type_and_builtins() {
+    all_proved_and_mutants_rejected(
+        "paths.c",
+        &[(1, "members"), (2, "parity"), (3, "sign_bits")],
+        &[],
+    );
+}
+
+/// The members are told apart by the compilers' rule only: without it the binary, which
+/// reads the member once, is not what the source says.
+#[test]
+fn members_are_not_apart_by_the_standard_alone() {
+    let src = corpus("paths.c");
+    if !have(&GCC) {
+        return;
+    }
+    let image = build(&GCC, &src, &["-Os"]);
+    for aliasing in [Aliasing::Standard, Aliasing::Off] {
+        let r = check(&image, &src, aliasing);
+        assert!(matches!(status(&r, "members"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+    let r = check(&image, &src, Aliasing::Compiler);
+    let f = r.funcs.iter().find(|f| f.name == "members").unwrap();
+    assert!(f.assumes.iter().any(|a| a.contains("aliasing")), "{:?}", f.assumes);
+}
+
+#[test]
+fn undeclared_functions() {
+    all_proved_and_mutants_rejected("misc.c", &[(1, "implicit")], &["-std=gnu89"]);
+}
+
+/// Where GCC makes `through_again` a call of `through`, that function's code is followed.
+/// (The path on which the pointer is `through` itself recurses without end, so that the
+/// verdict is "no difference up to the call depth limit" rather than a proof.)
+#[test]
+fn a_function_folded_into_a_call_of_its_twin() {
+    let src = corpus("folded.c");
+    if !have(&GCC) {
+        return;
+    }
+    for opt in ["-Os", "-O2"] {
+        let r = check(&build(&GCC, &src, &[opt]), &src, Aliasing::Compiler);
+        assert_eq!(*status(&r, "through"), Status::Proved, "{opt}\n{}", describe(&r));
+        let s = status(&r, "through_again");
+        assert!(
+            *s == Status::Proved || matches!(s, Status::Bounded(w) if w.contains("call depth")),
+            "{opt}\n{}",
+            describe(&r)
+        );
+        let r = check(&build(&GCC, &src, &[opt, "-DMUTANT=1"]), &src, Aliasing::Compiler);
+        assert!(matches!(status(&r, "through_again"), Status::Mismatch(_)), "{opt}\n{}", describe(&r));
+    }
+}

@@ -3542,6 +3542,17 @@ impl<'a> Parser<'a> {
                             && let Some(s) = self.lookup(plain)
                         {
                             s.clone()
+                        } else if self.is("(") {
+                            // A call of a function never declared: `int name()`, as the
+                            // compilers that accept it read it.
+                            let ft = Rc::new(FuncType {
+                                ret: INT,
+                                params: Vec::new(),
+                                variadic: false,
+                                proto: false,
+                            });
+                            let id = self.declare_func(name, ft, &Spec::default(), loc);
+                            Sym::Func(id)
                         } else {
                             return err(loc, format!("undeclared identifier {name}"));
                         }
