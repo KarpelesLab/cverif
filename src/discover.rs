@@ -2336,6 +2336,113 @@ pub fn discover_with_source(
     (a, out.preset)
 }
 
+/// Most rounds of verification and retraction.
+const MAX_RETRACTIONS: usize = 6;
+
+/// Verify the source against the recovered table and take back the names that verification
+/// refutes, until none is left: a name discovery chose is a hypothesis, and a MISMATCH at the
+/// code it was given to says that the hypothesis is wrong (or that one about a function it
+/// calls is: where the mismatch is about a call to a function whose name is not proved, that
+/// name goes first).  Returns the last report and the names taken back.
+pub fn settle(
+    prog: &crate::c::ast::Program,
+    a: &mut Analysis,
+    preset: &mut crate::verify::Preset,
+    vopts: &crate::verify::Options,
+) -> (crate::verify::Report, Vec<(String, u32, String)>) {
+    use crate::verify::Status;
+    let mut retracted: Vec<(String, u32, String)> = Vec::new();
+    for round in 0.. {
+        let report = crate::verify::verify_with(prog, &a.image, vopts, preset);
+        let d = &a.discovery;
+        let guess = |name: &str, addr: u32| {
+            d.matches
+                .iter()
+                .find(|m| m.source == name && m.addr == addr && !matches!(m.how, "given" | "recognised" | "weak"))
+        };
+        let mut drop: Vec<(String, u32, String)> = Vec::new();
+        for f in &report.funcs {
+            let Status::Mismatch(why) = &f.status else { continue };
+            if guess(&f.name, f.addr).is_none() {
+                continue;
+            }
+            // A call to a function whose name is itself not proved: that name first.
+            let word = |text: &str, name: &str| {
+                text.match_indices(name).any(|(i, _)| {
+                    let b = text.as_bytes();
+                    let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                    (i == 0 || !id(b[i - 1])) && b.get(i + name.len()).is_none_or(|c| !id(*c))
+                })
+            };
+            let callee = d.matches.iter().find(|m| {
+                matches!(m.how, "bounded" | "by-data" | "by-calls") && m.source != f.name && word(why, &m.source)
+            });
+            let (name, addr, text) = match callee {
+                Some(m) => (
+                    m.source.clone(),
+                    m.addr,
+                    format!(
+                        "the {} name is refuted by the verification of {} ({why})",
+                        m.how, f.name
+                    ),
+                ),
+                None => (f.name.clone(), f.addr, format!("verification against this code fails: {why}")),
+            };
+            if !drop.iter().any(|x| x.0 == name && x.1 == addr) {
+                drop.push((name, addr, text));
+            }
+        }
+        if drop.is_empty() || round >= MAX_RETRACTIONS || vopts.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return (report, retracted);
+        }
+        eprintln!(
+            "discover: verification refutes {} name(s) (round {}): taken back, verifying again",
+            drop.len(),
+            round + 1
+        );
+        for (name, addr, why) in &drop {
+            let d = &mut a.discovery;
+            d.matches.retain(|m| !(m.source == *name && m.addr == *addr));
+            d.not_found.push(name.clone());
+            d.not_found_why.push(format!("name taken back from {addr:#x}: {why}"));
+            let anon = format!("fn_{addr:08x}");
+            // (Another name the proofs gave this address stays.)
+            let other = d
+                .matches
+                .iter()
+                .find(|m| m.addr == *addr && m.how != "weak")
+                .map(|m| m.source.clone());
+            for f in d.funcs.iter_mut().filter(|f| f.addr == *addr && f.name == *name) {
+                f.name = other.clone().unwrap_or(anon.clone());
+            }
+            if !d.matches.iter().any(|m| m.addr == *addr) && !d.binary_only.contains(addr) {
+                d.binary_only.push(*addr);
+            }
+            for s in a.image.symbols.iter_mut() {
+                if s.kind == SymKind::Func && s.addr & !1 == *addr & !1 && s.name == *name {
+                    s.name = other.clone().unwrap_or(anon.clone());
+                }
+            }
+            preset
+                .funcs
+                .retain(|(fid, at)| !(at == addr && *prog.funcs[*fid as usize].name == **name));
+        }
+        retracted.extend(drop);
+    }
+    unreachable!()
+}
+
+/// Write a file so that a reader sees the old contents or the new ones, never a part.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 // ----- output ---------------------------------------------------------------------------
 
 impl Discovery {
@@ -2356,7 +2463,7 @@ impl Discovery {
                 continue;
             }
             let mut names: Vec<(String, String)> = vec![(f.name.clone(), f.provenance.label().to_string())];
-            for m in self.matches.iter().filter(|m| m.addr == f.addr) {
+            for m in self.matches.iter().filter(|m| m.addr == f.addr && m.how != "weak") {
                 match names.iter_mut().find(|n| n.0 == m.source) {
                     Some(n) => n.1 = format!("{}, {}", n.1, m.how),
                     None => names.push((m.source.clone(), format!("{}, {}", f.provenance.label(), m.how))),
@@ -2497,6 +2604,13 @@ impl Discovery {
         }
         if !self.matches.is_empty() || !self.not_found.is_empty() {
             let n = |how: &str| self.matches.iter().filter(|m| m.how == how).count();
+            if n("weak") > 0 {
+                let _ = writeln!(
+                    o,
+                    "weak matches: {} source function(s) without observable behaviour fit code that has none; no address is named after them",
+                    n("weak")
+                );
+            }
             let _ = writeln!(
                 o,
                 "source matching: {} proved, {} proved given the names of their callees (conditional), {} bounded match(es), {} named by the source's data (not proved), {} named by the calls of their callers (not proved), {} recognised by test vectors (not proved), {} kept as given; {} source function(s) not found, {} function(s) of the binary without source",

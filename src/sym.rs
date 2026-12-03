@@ -139,6 +139,12 @@ pub struct Ctx {
     /// return if the code after the call does that.
     pub dead_garbage: bool,
     pub dead_hit: bool,
+    /// Differences set aside by a comparison of two machines, with the reason.
+    pub notes: Vec<String>,
+    /// Conditions under which a byte read is one that a store through another address
+    /// expression wrote, when `track_overlaps` is set.
+    pub track_overlaps: bool,
+    pub overlaps: Vec<T>,
     pub decisions: Vec<bool>,
     pub pos: usize,
     pub steps: u64,
@@ -183,6 +189,9 @@ impl Ctx {
             model_sat: None,
             dead_garbage: false,
             dead_hit: false,
+            notes: Vec::new(),
+            track_overlaps: false,
+            overlaps: Vec::new(),
             decisions: Vec::new(),
             pos: 0,
             steps: 0,
@@ -754,6 +763,14 @@ impl Ctx {
         let d = self.tm.sub(addr, e.addr);
         let sz = self.tm.konst(w, e.size as u64);
         let inside = self.tm.ult(d, sz);
+        if self.track_overlaps
+            && self.overlaps.len() < 256
+            && !self.tm.is_true(inside)
+            && !self.tm.is_false(inside)
+            && !self.overlaps.contains(&inside)
+        {
+            self.overlaps.push(inside);
+        }
         let sel = if e.size == 1 {
             e.val
         } else {

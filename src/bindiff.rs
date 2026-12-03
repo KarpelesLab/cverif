@@ -238,6 +238,10 @@ pub struct Comparison {
     pub data_removed: Vec<String>,
     pub assume: Assumptions,
     pub with_source: bool,
+    /// With one source per image: the functions whose definition differs between the two,
+    /// and those that call one of them (directly or not).
+    pub source_changed: Vec<String>,
+    pub source_affected: Vec<String>,
 }
 
 impl Comparison {
@@ -351,6 +355,33 @@ impl Comparison {
                 "machine code against machine code, no source"
             }
         );
+        if !self.source_changed.is_empty() {
+            let list = |v: &[String]| {
+                let mut s = v.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+                if v.len() > 12 {
+                    let _ = write!(s, ", ... ({} in all)", v.len());
+                }
+                s
+            };
+            let _ = writeln!(
+                o,
+                "source:          {} function(s) changed between the two sources: {}",
+                self.source_changed.len(),
+                list(&self.source_changed)
+            );
+            if !self.source_affected.is_empty() {
+                let _ = writeln!(
+                    o,
+                    "                 {} more call one of them: {}",
+                    self.source_affected.len(),
+                    list(&self.source_affected)
+                );
+            }
+            let _ = writeln!(
+                o,
+                "                 these are compared as machine code; every other function that matches its source in both images is equivalent through the source"
+            );
+        }
         let _ = writeln!(o, "assumptions:");
         for (name, on, what) in self.assume.list() {
             let _ = writeln!(o, "  {} {name:<10} {what}", if on { "[x]" } else { "[ ]" });
@@ -536,6 +567,8 @@ struct Layout {
 
 /// Most values a pointer read from a constant table may take for it to be followed.
 const MAX_TABLE_VALUES: usize = 32;
+/// Most pairs of corresponding pointers set aside one by one when two values are compared.
+const MAX_POINTER_PAIRS: usize = 400;
 
 /// Every value `t` can take on the current path, if there are few.
 fn enumerate(ctx: &mut Ctx, t: T, max: usize) -> Option<Vec<u32>> {
@@ -1034,8 +1067,9 @@ struct Space<'a> {
     /// Names each image leaves undefined.
     ext_names: [HashSet<String>; 2],
     mmio: Vec<(u32, u32)>,
-    /// Paired functions that cannot return in either image: no path through their code
-    /// reaches a return (it ends in a call that is the last instruction, or in a loop).
+    /// Paired functions that cannot return: in one of the images no path through their code
+    /// reaches a return (it ends in a call that is the last instruction, or in a loop), or
+    /// a call to them is the last instruction of its function.
     noreturn: HashSet<String>,
     /// Lowest and highest address of the segments of both images.
     span: (u32, u32),
@@ -1310,7 +1344,8 @@ impl<'a> Space<'a> {
         };
         let (na, nb) = (stuck(a), stuck(b));
         let noreturn: HashSet<String> = (paired.iter())
-            .filter(|(_, e)| na.contains(&e[0]) && nb.contains(&e[1]))
+            // (What one compiler knew about a function holds for the function.)
+            .filter(|(_, e)| na.contains(&e[0]) || nb.contains(&e[1]))
             .map(|(n, _)| n.clone())
             .collect();
         let layout = Arc::new(layout);
@@ -1420,6 +1455,9 @@ struct Job<'a> {
     stack: Vec<(u32, T)>,
     /// Follow every call into the code of the image instead of matching calls one to one.
     inline: bool,
+    /// Functions followed on both sides although calls are matched one to one: one image
+    /// calls them where the other has their code in place.
+    follow: &'a HashSet<String>,
     /// Compare the stack at and above the entry stack pointer (assumption `caller-stack`).
     caller_stack: bool,
 }
@@ -1432,6 +1470,10 @@ struct Facts {
     /// Callees after a call to which the old code decides on what the call left in a
     /// scratch register: taken not to return.
     stuck: BTreeSet<String>,
+    /// A difference that needs a load to overlap a store made through another address.
+    overlap: Option<String>,
+    /// Functions one image called where the other did something else.
+    culprits: BTreeSet<String>,
     saw_internal: RefCell<bool>,
     ret0_diff: Option<String>,
     ret1_diff: bool,
@@ -1590,13 +1632,43 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
             "old gives {x:#x}, new gives {y:#x}, which do not designate the same thing in the two images"
         )));
     }
-    let e = ctx.tm.eq(va, vb);
+    // Equal, or a pair of pointers to the same thing: an input for which the two are such
+    // a pair is no counterexample, and is set aside (a large table of pointers, or one
+    // indexed without a visible bound).
+    let mut e = ctx.tm.eq(va, vb);
+    for round in 0.. {
+        let env = match ctx.check(e) {
+            Ok(()) => return Ok(None),
+            Err(Some(env)) => env,
+            Err(None) => break,
+        };
+        let mut memo = Default::default();
+        let (x, y) = (ctx.tm.eval(va, &env, &mut memo), ctx.tm.eval(vb, &env, &mut memo));
+        if ctx.tm.width(va) != 32 || x == y || !sp.same_const(x as u32, y as u32) {
+            break;
+        }
+        if round >= MAX_POINTER_PAIRS {
+            return Err(Stop::Truncated(format!(
+                "{what}: more than {MAX_POINTER_PAIRS} pairs of corresponding pointers"
+            )));
+        }
+        let (kx, ky) = (ctx.tm.konst(32, x), ctx.tm.konst(32, y));
+        let (ex, ey) = (ctx.tm.eq(va, kx), ctx.tm.eq(vb, ky));
+        let pair = ctx.tm.and(ex, ey);
+        e = ctx.tm.or(e, pair);
+    }
     match ctx.check(e) {
         Ok(()) => Ok(None),
         Err(Some(env)) => {
             let mut memo = Default::default();
             let (x, y) = (ctx.tm.eval(va, &env, &mut memo), ctx.tm.eval(vb, &env, &mut memo));
             let how = format!("old gives {x:#x}, new gives {y:#x} for {}", witness(ctx, &env));
+            if overlap_only(ctx, va, vb) {
+                if ctx.notes.len() < 4 {
+                    ctx.notes.push(format!("{what}: {how}"));
+                }
+                return Ok(None);
+            }
             if sp.explain {
                 let note = explain_terms(ctx, sp, va, vb, &env);
                 sp.notes
@@ -1608,6 +1680,51 @@ fn difference(ctx: &mut Ctx, sp: &Space, va: T, vb: T, what: &str) -> R<Option<S
         }
         Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
     }
+}
+
+/// Do two values differ only for inputs where a load overlaps a store made through another
+/// address expression?  Both compilers may order such a pair as they like when the language
+/// says the two are distinct objects, which machine code does not show.
+fn overlap_only(ctx: &mut Ctx, va: T, vb: T) -> bool {
+    let base = ctx.pc.len();
+    if !assume_no_overlap(ctx) {
+        return false;
+    }
+    let f = ctx.tm.fals();
+    let e = ctx.tm.eq(va, vb);
+    // (A path that itself needs an overlap is one too.)
+    let sat = ctx.check(f);
+    let same = ctx.check(e);
+    let only = sat.is_ok() || (matches!(sat, Err(Some(_))) && same.is_ok());
+    ctx.pc.truncate(base);
+    only
+}
+
+/// Is the path taken only by inputs for which a load overlaps such a store?
+fn path_needs_overlap(ctx: &mut Ctx) -> bool {
+    let base = ctx.pc.len();
+    if !assume_no_overlap(ctx) {
+        return false;
+    }
+    let f = ctx.tm.fals();
+    let only = ctx.check(f).is_ok();
+    ctx.pc.truncate(base);
+    only
+}
+
+/// Add to the path condition that no byte read was one a store through another address
+/// expression wrote; false (and nothing added) when there was no such possibility.  (Where
+/// the path itself says that two such addresses are one, what differs there does need them
+/// to be.)
+fn assume_no_overlap(ctx: &mut Ctx) -> bool {
+    let base = ctx.pc.len();
+    for c in ctx.overlaps.clone() {
+        let no = ctx.tm.not(c);
+        if !ctx.pc.contains(&no) {
+            ctx.pc.push(no);
+        }
+    }
+    ctx.pc.len() > base
 }
 
 /// The two values that differ as expressions over the inputs, with their values under the
@@ -1676,7 +1793,7 @@ fn classify(job: &Job, side: usize, facts: &Facts, addr: u32) -> Callee {
             return Callee::External(key.clone());
         }
         *facts.saw_internal.borrow_mut() = true;
-        if !job.inline {
+        if !job.inline && !job.follow.contains(key) {
             return Callee::External(key.clone());
         }
     }
@@ -2395,6 +2512,23 @@ fn run_path(ctx: &mut Ctx, job: &Job, facts: &mut Facts) -> R<()> {
                 k += 1;
             }
             _ => {
+                if path_needs_overlap(ctx) {
+                    if ctx.notes.len() < 4 {
+                        ctx.notes.push(format!(
+                            "after {k} matching call(s): old {}, new {}",
+                            describe(&ea),
+                            describe(&eb)
+                        ));
+                    }
+                    return Err(Stop::Halt);
+                }
+                for e in [&ea, &eb] {
+                    if let Exit::Call { name } = e
+                        && sp.paired.contains_key(name.as_str())
+                    {
+                        facts.culprits.insert(name.clone());
+                    }
+                }
                 // An input that takes this path.
                 let f = ctx.tm.fals();
                 let on = match ctx.check(f) {
@@ -2427,7 +2561,91 @@ struct Raw {
     millis: u128,
 }
 
-fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
+/// The functions defined differently in two sources (or in one of them only), and with them
+/// those from which one of these is reached through direct calls.  Definitions are compared
+/// as parsed, without their positions: a function that only moved in its file is unchanged,
+/// one whose text is the same and that uses a changed macro or type is changed.  (A source
+/// that gains a function or a type numbers the later ones differently, and more functions
+/// than necessary count as changed: they are compared as machine code, which is never
+/// wrong.)
+fn source_changes(pa: &Program, pb: &Program) -> (BTreeSet<String>, BTreeSet<String>) {
+    let shape = |f: &crate::c::ast::Func| -> String {
+        let text = format!("{:?} {:?} {:?} {:?}", f.ty, f.locals, f.body, f.unsupported);
+        // Without the positions.
+        let mut o = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find("Loc {") {
+            o.push_str(&rest[..i]);
+            rest = &rest[i..];
+            rest = rest.find('}').map_or("", |j| &rest[j + 1..]);
+        }
+        o.push_str(rest);
+        o
+    };
+    let defs = |p: &Program| -> BTreeMap<String, Vec<String>> {
+        let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in p.funcs.iter().filter(|f| f.body.is_some()) {
+            m.entry(f.name.to_string()).or_default().push(shape(f));
+        }
+        for v in m.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        m
+    };
+    let (da, db) = (defs(pa), defs(pb));
+    let changed: BTreeSet<String> = (da.keys().chain(db.keys()))
+        .filter(|n| da.get(*n) != db.get(*n))
+        .cloned()
+        .collect();
+    let mut reach = changed.clone();
+    if !changed.is_empty() {
+        loop {
+            let before = reach.len();
+            for p in [pa, pb] {
+                for (i, f) in p.funcs.iter().enumerate() {
+                    if f.body.is_none() || reach.contains(&*f.name) {
+                        continue;
+                    }
+                    let sig = crate::discover::matcher::refs(p, i as u32);
+                    if (sig.callees.iter()).any(|c| reach.contains(&*p.funcs[*c as usize].name)) {
+                        reach.insert(f.name.to_string());
+                    }
+                }
+            }
+            if reach.len() == before {
+                break;
+            }
+        }
+    }
+    (changed, reach)
+}
+
+/// Most functions followed one at a time before every call is followed.
+const MAX_FOLLOWED: usize = 8;
+
+/// Calls matched one to one; where one image calls a function and the other does something
+/// else (it has the function's code in place, say), that function is followed on both sides
+/// and the comparison starts again.
+fn analyse_calls(sp: &Space, entry: [u32; 2], opts: &Options) -> Raw {
+    let mut follow: HashSet<String> = HashSet::new();
+    loop {
+        let r = analyse(sp, entry, false, &follow, opts);
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("compare: {:#x} following {follow:?}: {:?}", entry[0], r.verdict);
+        }
+        let more: Vec<String> = match &r.verdict {
+            Verdict::Different(_) => r.facts.culprits.iter().filter(|c| !follow.contains(*c)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        if more.is_empty() || follow.len() + more.len() > MAX_FOLLOWED {
+            return r;
+        }
+        follow.extend(more);
+    }
+}
+
+fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, opts: &Options) -> Raw {
     let v = &opts.verify;
     let start = Instant::now();
     let mut ctx = Ctx::new(v.limits);
@@ -2439,6 +2657,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         deadline = deadline.min(d);
     }
     ctx.set_budget(v.work_limit, v.max_terms, Some(deadline));
+    ctx.track_overlaps = true;
     ctx.prover.rom = sp
         .db
         .segments
@@ -2482,6 +2701,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
         lr0: shared[14],
         stack,
         inline,
+        follow,
         caller_stack: opts.assume.caller_stack,
     };
     let mut verdict = Verdict::Equivalent;
@@ -2568,6 +2788,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, opts: &Options) -> Raw {
             verdict = Verdict::Bounded(format!("{why}; {paths} paths compared"));
         }
     }
+    facts.overlap = ctx.notes.first().cloned();
     Raw {
         verdict,
         facts,
@@ -2649,6 +2870,23 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     // on which the source check said nothing: (no mismatch, some bound).
     let mut in_source: HashMap<String, (bool, bool)> = HashMap::new();
     let mut src_diff: HashMap<String, (String, &'static str)> = HashMap::new();
+    // With a source for each image: what "both match the source" says about a function
+    // holds only where the two sources say the same.
+    let mut affected: HashMap<String, &'static str> = HashMap::new();
+    if let Some((pa, pb)) = src {
+        let (changed, reach) = source_changes(pa, pb);
+        out.source_changed = changed.iter().cloned().collect();
+        out.source_affected = reach.iter().filter(|n| !changed.contains(*n)).cloned().collect();
+        for n in reach {
+            let how = if changed.contains(&n) {
+                "CHANGED IN SOURCE"
+            } else {
+                "calls a function that is changed in the source"
+            };
+            affected.insert(n, how);
+        }
+    }
+    let mut src_status: HashMap<String, String> = HashMap::new();
     if let Some((pa, pb)) = src {
         let (ra, rb) = (verify(pa, a, &opts.verify), verify(pb, b, &opts.verify));
         for f in pa.funcs.iter().filter(|f| f.body.is_some()) {
@@ -2658,6 +2896,25 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             let Some(fb) = rb.funcs.iter().find(|f| f.name == fa.name) else {
                 continue;
             };
+            if let Some(how) = affected.get(fa.name.as_str()) {
+                // Each image against its own source says nothing about the two together:
+                // the machine code decides.
+                let word = |s: &Status| match s {
+                    Status::Proved => "PROVED".to_string(),
+                    Status::Bounded(_) => "BOUNDED".to_string(),
+                    Status::Mismatch(why) => format!("MISMATCH ({why})"),
+                    _ => "not established".to_string(),
+                };
+                src_status.insert(
+                    fa.name.clone(),
+                    format!(
+                        "{how}; against its own source the old image is {}, the new image is {}",
+                        word(&fa.status),
+                        word(&fb.status)
+                    ),
+                );
+                continue;
+            }
             let r = match (&fa.status, &fb.status) {
                 (Status::Proved, Status::Proved) => (Verdict::Equivalent, "both match the source".to_string()),
                 // One side does not match the source.  The source side follows calls, so the
@@ -2702,7 +2959,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
     let run = |which: &[u32], inline: bool| -> Vec<Raw> {
         run_jobs(which, opts.verify.jobs, |i| {
             let n = names[i as usize];
-            analyse(&sp, sp.paired[n], inline, opts)
+            if inline {
+                analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
+            } else {
+                analyse_calls(&sp, sp.paired[n], opts)
+            }
         })
     };
     let all: Vec<u32> = (0..names.len() as u32).collect();
@@ -2768,7 +3029,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
 
     // Which argument words each function reads, and whose results are read.
     let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let solve = |raw: &[Raw]| -> (Vec<u8>, Vec<[bool; 2]>) {
+    let solve_with = |raw: &[Raw], passed_on: bool| -> (Vec<u8>, Vec<[bool; 2]>) {
         let n = raw.len();
         let mut uses = vec![0u8; n];
         let mut read = vec![[false; 2]; n];
@@ -2806,7 +3067,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 }
                 // Only what a callee is known to read shows that a result is read.
                 for (callee, word, id) in &f.ret_arg {
-                    if index
+                    if passed_on
+                        && index
                         .get(callee.as_str())
                         .is_some_and(|&j| complete(&raw[j].verdict) && uses[j] >> word & 1 != 0)
                     {
@@ -2820,6 +3082,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     {
                         read[j][*high as usize] = true;
                         changed = true;
+
                     }
                 }
             }
@@ -2828,6 +3091,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             }
         }
     };
+    let solve = |raw: &[Raw]| solve_with(raw, true);
     let (mut uses, mut read) = solve(&raw);
     // Argument words some call site shows the callee does not read.
     let dead_of = |raw: &[Raw], callee: &str| -> u8 {
@@ -2855,6 +3119,26 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             None => mask,
         }
     };
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        for (i, r) in raw.iter().enumerate() {
+            let f = &r.facts;
+            let who = |ids: &BTreeSet<u32>| -> Vec<String> {
+                ids.iter().map(|id| format!("{}{}", f.ret_syms[id].0, if f.ret_syms[id].1 { ":hi" } else { "" })).collect()
+            };
+            eprintln!(
+                "compare: {} inputs {:#x}/{:#x}/{:#x} {:?} complete={} reads results always {:?}, if its r0 is read {:?}, if its r1 is read {:?}",
+                names[i],
+                f.in_always,
+                f.in_r0,
+                f.in_r1,
+                f.in_arg,
+                complete(&r.verdict),
+                who(&f.ret_always),
+                who(&f.ret_r0),
+                who(&f.ret_r1)
+            );
+        }
+    }
     for _ in 0..names.len() {
         // A function that passes different values in a word its callee reads is decided with
         // the callee followed.
@@ -2878,6 +3162,8 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         (uses, read) = solve(&raw);
     }
 
+    // Results some caller computes with, as opposed to leaving them where the call put them.
+    let used = solve_with(&raw, false).1;
     // Verdicts.
     let mut diffs: Vec<FuncDiff> = Vec::new();
     // Functions whose only possible difference is r0 at return.
@@ -2937,6 +3223,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     "{callee} does not return here (the old code after the call decides on a register the call may clobber)"
                 ));
             }
+            if let Some(why) = &f.overlap {
+                weak.push(format!(
+                    "{why}, only when a load overlaps a store made through another address (not a difference if the two are distinct objects)"
+                ));
+            }
             if let Some(why) = &f.slot_diff {
                 weak.push(format!("{why} (not a difference outside the object it was given)"));
             }
@@ -2958,8 +3249,16 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                 }
             }
             if f.ret1_diff && hard.is_none() {
-                if read[i][1] {
+                if used[i][1] {
                     hard = Some("r1 differs at return and callers read it".into());
+                } else if read[i][1] {
+                    // A caller that leaves r1 as a call left it and calls a function that
+                    // reads r1: code after a call that does not return, or a caller that
+                    // knows which registers its callee keeps.
+                    weak.push(
+                        "r1 differs at return, and some caller leaves it in place for its next call (not a difference unless it returns a 64-bit value or a caller relies on the registers it keeps)"
+                            .into(),
+                    );
                 } else if !opts.assume.ret32 {
                     weak.push("r1 differs at return (not a difference unless it returns a 64-bit value)".into());
                 } else if !voids.contains_key(n.as_str()) {
@@ -3009,6 +3308,11 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             );
         }
         diffs.push(d);
+    }
+    for d in diffs.iter_mut() {
+        if let Some(how) = src_status.get(&d.name) {
+            d.via_source = Some(how.clone());
+        }
     }
     // Callees assumed equivalent that are not proved so.
     let status: HashMap<String, &'static str> = diffs
