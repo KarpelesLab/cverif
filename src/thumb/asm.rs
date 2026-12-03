@@ -1037,6 +1037,9 @@ pub struct Matched {
     pub insns: usize,
     /// Every byte of the image that was compared: (start, end).
     pub ranges: Vec<(u32, u32)>,
+    /// The last instruction never falls through (an unconditional branch, a return): what
+    /// follows in the binary is not reached from the routine.
+    pub closed: bool,
 }
 
 /// One form for each instruction, whatever its encoding.
@@ -1320,6 +1323,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                         )));
                     }
                 }
+                m.closed = false;
                 m.ranges.push((pc, pc + insn.len as u32));
                 m.insns += 1;
                 pc += insn.len as u32;
@@ -1368,6 +1372,12 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                         targets.push((v, t, l, true));
                     }
                 }
+                m.closed = it_left == 0
+                    && match insn.op {
+                        Op::B { cond: Cond::Al, .. } | Op::Bx { .. } | Op::Udf => true,
+                        Op::LoadMulti { regs, .. } => regs & 0x8000 != 0,
+                        _ => false,
+                    };
                 it_left = match insn.op {
                     Op::It { mask, .. } if mask & 0xf != 0 => 4 - (mask & 0xf).trailing_zeros() as u8,
                     _ => it_left.saturating_sub(1),

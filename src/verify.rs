@@ -2641,6 +2641,12 @@ fn assembly_outcome(
         let fill = image.read(a, n).is_some_and(|b| {
             b.iter().all(|&x| x == 0) || (n == 2 && matches!(u16::from_le_bytes([b[0], b[1]]), 0xbf00 | 0x46c0))
         });
+        // (After an instruction that never falls through, whatever the compiler left there
+        // is not reached from the routine; it is not counted as verified either.)
+        if !fill && m.closed {
+            a += n;
+            continue;
+        }
         if !fill {
             return assembly_report(
                 image,

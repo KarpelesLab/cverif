@@ -414,9 +414,12 @@ fn asm_baseline(tc: &Toolchain, level: &str) -> Report {
     for f in &r.funcs {
         let detail = f.status.detail();
         let ok = match (f.name.as_str(), &f.status) {
-            // Written in assembly: nothing to compare with, and said so.
-            ("as_raw" | "as_naked", Status::Unsupported(_)) => detail.contains("assembly"),
-            ("as_raw" | "as_naked", _) => false,
+            // Assembly statements in a function the compiler gives a frame: nothing to compare
+            // with, and said so.
+            ("as_raw", Status::Unsupported(_)) => detail.contains("assembly"),
+            ("as_raw", _) => false,
+            // A naked function made of assembly: compared instruction by instruction.
+            ("as_naked", s) => *s == Status::Proved && f.assembly,
             // A frame slot changes between the two returns of the routine: not followed.
             ("as_try_volatile", Status::Inconclusive(_)) => detail.contains("return"),
             ("as_try_volatile", _) => false,
