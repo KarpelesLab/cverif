@@ -533,6 +533,7 @@ fn sample(
                     Explored {
                         c,
                         m,
+                        env: None,
                         back: Vec::new(),
                         known,
                         bound: end.bound,
@@ -1159,6 +1160,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
             let ex = Explored {
                 c: both.iter().map(|p| p.0.clone()).collect(),
                 m: both.iter().map(|p| p.1.clone()).collect(),
+                env: None,
                 back: Vec::new(),
                 known: ex.known.clone(),
                 bound: ex.bound.clone(),
@@ -1170,6 +1172,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
                 pc: a,
                 lead: 1,
                 ratio: 1,
+                sync: false,
             };
             if let Some(mut cut) = build_cut(ctx, job, &Chains::new(job.fid), ex, id, pair, &[]) {
                 cut.id = cuts.len();
