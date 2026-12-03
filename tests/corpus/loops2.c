@@ -466,3 +466,39 @@ uint8_t *q_map_bytes(int (*op)(int), obj_t *o, int boxed) {
     }
     return dst;
 }
+
+/* ---- a loop made with goto: the head branches two ways, both inside the loop ---- */
+
+typedef struct reader {
+    int (*get)(void *data);
+    void *data;
+    int pending;
+    int last;
+    unsigned line;
+} reader_t;
+
+void q_goto_fetch(reader_t *r) {
+    int c;
+again:
+    if (r->pending) {
+        c = r->pending;
+        r->pending = 0;
+    } else {
+        c = r->get(r->data);
+        if (c < 0) {
+            c = 0;
+        }
+    }
+    if (r->last == '\r') {
+        r->last = '\n';
+        if (c == '\n') {
+#if MUTANT == 27
+            r->line += 1 + (r->line == 40);
+#else
+            r->line++;
+#endif
+            goto again;
+        }
+    }
+    r->last = c;
+}

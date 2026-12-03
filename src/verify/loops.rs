@@ -230,6 +230,7 @@ fn successors(t: &Term) -> Vec<usize> {
 struct CLoop {
     /// Candidate cut blocks: the blocks entered from the head inside the loop, then the head.
     cands: Vec<usize>,
+    head: usize,
 }
 
 /// Natural loops of the control-flow graph, by head.
@@ -321,7 +322,7 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
             more.sort_unstable();
             more.truncate(6);
             cands.extend(more);
-            CLoop { cands }
+            CLoop { cands, head }
         })
         .collect()
 }
@@ -754,7 +755,12 @@ fn explore(
                 Ok(end) => {
                     let twice = loops
                         .iter()
-                        .filter(|l| end.cx.cut_snaps.iter().filter(|s| s.block == l.cands[0]).count() >= 2)
+                        .filter(|l| {
+                            // (a loop whose head branches two ways inside the loop, as one
+                            // made with `goto` does, need not pass the first of them)
+                            let at = |b: usize| end.cx.cut_snaps.iter().filter(|s| s.block == b).count();
+                            at(l.cands[0]) >= 2 || at(l.head) >= 3
+                        })
                         .count();
                     let within = |a: &u32| *a >= range.0 && *a < range.1;
                     let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
