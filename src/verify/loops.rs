@@ -2683,10 +2683,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
             ctx.set_budget(whole.0.max(more), whole.1, whole.2);
             ctx.prover.forget_unknown();
         }
-        let r = match prefix_plan(ctx, job, pre, &loops, range, debug) {
-            Some(mut cuts) => Some(attempt(ctx, job, pre, &mut cuts, 16)),
-            None => None,
-        };
+        let r = prefix_plan(ctx, job, pre, &loops, range, debug).map(|mut cuts| attempt(ctx, job, pre, &mut cuts, 16));
         ctx.set_budget(whole.0, whole.1, whole.2);
         match r? {
             Ok(proof) => return Some(proof),
