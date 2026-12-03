@@ -1140,9 +1140,8 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                 if ctx.tm.width(c) != w
                     || ctx.mentions_uninit(c)
                     || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
-                    || cv2
-                        .as_ref()
-                        .is_some_and(|c2| c2[j] == c && ctx.tm.as_const(c).is_some())
+                    || (ctx.tm.as_const(c).is_some()
+                        && !matches!((&cv2, &mv2), (Some(c2), Some(m2)) if c2[j] == m2[i] && c2[j] != c))
                 {
                     continue;
                 }
