@@ -307,6 +307,34 @@ fn pointers_a_callee_keeps() {
     );
 }
 
+/// A hosted program that defines `memcpy` or `memset` itself has its calls compiled as the
+/// library's, whatever its definitions do (count the calls, return something else).  A
+/// proof that reads the calls the same way says so; string literals are compared by content.
+#[test]
+fn library_meaning_of_a_function_the_program_defines() {
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("ownmem", modular);
+        let d = describe(&r);
+        for f in ["m2", "m3"] {
+            let x = find(&r, f);
+            assert!(
+                !accepted(&x.status) || x.assumes.iter().any(|a| a.contains("library")),
+                "modular {modular}: {f} accepted without naming the assumption\n{d}"
+            );
+        }
+        for f in ["m4", "m5"] {
+            assert!(
+                !accepted(&find(&r, f).status),
+                "modular {modular}: the wrong {f} is accepted\n{d}"
+            );
+        }
+    }
+}
+
 // ----- functions that do not return -----------------------------------------------------------
 
 /// Before a loop that never ends: volatile and device stores and calls are compared, and a

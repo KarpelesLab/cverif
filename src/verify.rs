@@ -3007,6 +3007,12 @@ fn verify_attempt(
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());
     }
+    if ctx.library_used {
+        // The program defines the function itself: its calls were compared as the library's.
+        out.report
+            .assumes
+            .push("the library's meaning for a function the program defines".into());
+    }
     out.report.hazards = ctx.hazards.iter().copied().collect();
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(

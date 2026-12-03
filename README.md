@@ -597,7 +597,9 @@ read:
 A program that defines `memcpy`, `memmove` or `memset` itself and is not built
 `-ffreestanding` still has its calls to them compiled as C library calls
 (`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
-are compared as library calls first and as calls to the program's code second.
+are compared as library calls first and as calls to the program's code second. A result
+that took the library's meaning says `(assuming the library's meaning for a function the
+program defines)`: the program's own definition may do something else.
 
 What the numbers say:
 

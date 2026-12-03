@@ -2829,6 +2829,9 @@ impl<'a> CExec<'a> {
         // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
         // the library function of that name; followed, it is what its body says.
         let library = opaque && self.env.is_library(f);
+        if library {
+            ctx.library_used = true;
+        }
         if f.body.is_some() && !opaque {
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
@@ -2847,6 +2850,7 @@ impl<'a> CExec<'a> {
                 && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
                 && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
             {
+                ctx.library_used = true;
                 let (a, b) = (&a[..na], &b[..nb]);
                 if a == b {
                     return Ok(void);
