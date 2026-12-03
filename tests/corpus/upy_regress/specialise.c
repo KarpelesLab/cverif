@@ -188,3 +188,24 @@ void note_both(int a, int b, int *count) {
     note(a, count);
     (void)note(b, count);
 }
+
+/* Called with 1 and -1: a direction, which the compiler may take to be one or the other. */
+NOINLINE static int pick(const int *a, int n, int dir) {
+#if MUTANT == 11
+    return sink(dir > 1 ? a[0] : a[n - 1], dir);
+#else
+    return sink(dir == 1 ? a[0] : a[n - 1], dir);
+#endif
+}
+
+int pick_first(const int *a, int n) {
+    return pick(a, n, 1);
+}
+
+int pick_last(const int *a, int n) {
+#if MUTANT == 12
+    return pick(a, n, -2);
+#else
+    return pick(a, n, -1);
+#endif
+}

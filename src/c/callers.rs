@@ -111,6 +111,9 @@ impl Scan<'_> {
         match &e.kind {
             EK::Const(c) => Some(convert(p, *c, e.ty, e.ty)),
             EK::Cast(inner) => Some(convert(p, self.konst(inner)?, inner.ty, e.ty)),
+            // (`-1`: the operand is already of the type of the result.)
+            EK::Neg(a) if p.bits(a.ty) == w => Some(self.konst(a)?.wrapping_neg() & mask),
+            EK::BitNot(a) if p.bits(a.ty) == w => Some(!self.konst(a)? & mask),
             // Operations that commute with truncation, on operands already converted to
             // the type of the result.
             EK::Bin(op, a, b) if p.bits(a.ty) == w && p.bits(b.ty) == w => {

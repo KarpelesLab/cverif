@@ -409,8 +409,10 @@ fn strict_aliasing_as_compilers_implement_it() {
 #[test]
 fn internal_functions_fitted_to_their_callers() {
     // (mutant, the functions one of which must be reported)
-    const MUTANTS: [(u32, &[&str]); 10] = [
+    const MUTANTS: [(u32, &[&str]); 12] = [
         (9, &["first_of", "nth_word"]),
+        (11, &["pick"]),
+        (12, &["pick", "pick_last"]),
         (10, &["note", "note_both"]),
         (1, &["emit"]),
         (2, &["emit_w1"]),
@@ -439,6 +441,7 @@ fn internal_functions_fitted_to_their_callers() {
                         "unused_arg",
                         "always_five",
                         "note",
+                        "pick",
                     ];
                     assert!(
                         f.given.is_none() || fitted.contains(&f.name.as_str()),
@@ -452,6 +455,13 @@ fn internal_functions_fitted_to_their_callers() {
                 assert!(
                     emit.is_none_or(|f| f.given.is_some()),
                     "{ctx}: emit is not verified for its callers' arguments\n{}",
+                    describe(&r)
+                );
+                // A negated constant is a value like any other.
+                let pick = r.funcs.iter().find(|f| f.name == "pick");
+                assert!(
+                    pick.is_none_or(|f| f.given.as_ref().is_some_and(|g| g.contains("dir"))),
+                    "{ctx}: pick is not verified for its callers' arguments\n{}",
                     describe(&r)
                 );
                 // Where such a function is used, nothing is known about the callers.
