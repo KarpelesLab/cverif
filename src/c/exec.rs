@@ -325,12 +325,23 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             } else if gcc.len() == 1 && same_name(false).len() == 1 {
                 Some(gcc[0].1.addr)
             } else {
+                // Several of that name: GCC numbers them in the order it emits them, which
+                // is not the order of their declarations (and what a function's literal
+                // pool points at may be a neighbour the object is reached from).  Only the
+                // size tells them apart: the one of this object's size, if the name has one
+                // object of that size.  Otherwise it stays unbound, and what uses it is
+                // reported as not verified.
+                let size = prog.size_of(g.ty);
+                let sized: Vec<u32> = (gcc.iter())
+                    .filter(|(_, s)| Some(s.size) == size)
+                    .map(|(_, s)| s.addr)
+                    .collect();
                 let peers = same_name(false);
-                // Positional matching is only safe when the file is known to be this unit's.
+                let alike = (peers.iter())
+                    .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
+                    .count();
                 let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(unit)) || prog.units.len() == 1;
-                (sure && !gcc.is_empty() && gcc.len() == peers.len())
-                    .then(|| peers.iter().position(|&j| j == i).map(|k| gcc[k].1.addr))
-                    .flatten()
+                (sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1).then(|| sized[0])
             }
         } else {
             let cands: Vec<&crate::image::Symbol> = objects()
@@ -3789,6 +3800,8 @@ impl<'a> CExec<'a> {
             // reachable by the callee for the duration of this call only.
             let t = self.temp(ctx, "ret");
             self.objs.insert(t, (size, format!("&tmp.ret#{}", self.temps)));
+            // (Aligned as its type requires, which may be less than a word.)
+            self.obj_aligns.insert(t, p.align_of(ret_ty).clamp(1, 8));
             let mut vals = vals;
             vals.insert(0, (t, false));
             self.pending_masks.iter_mut().for_each(|m| m.0 += 1);
@@ -3994,7 +4007,15 @@ impl<'a> CExec<'a> {
         let ret = self.event_ret(e, ft.ret)?;
         self.indirect.push((self.events.len(), target));
         let r = self.event(ctx, INDIRECT, vals, ret, false);
-        self.event_result(ctx, ft.ret, r)
+        let had = r.is_some();
+        let r = self.event_result(ctx, ft.ret, r)?;
+        if had && self.prog().unqual(ft.ret) == BOOL {
+            // A `_Bool` comes back as 0 or 1, whoever the callee is (see `call`).
+            let two = ctx.tm.konst(ctx.tm.width(r), 2);
+            let ok = ctx.tm.ult(r, two);
+            ctx.assume(ok)?;
+        }
+        Ok(r)
     }
 
     fn event(
