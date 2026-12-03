@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/KarpelesLab/cverif/compare/v0.0.6...v0.0.7) - 2026-12-03
+
+### Other
+
+- MicroPython rows and floor after the loop relation changes
+- Cuts from path prefixes have a work allowance of their own; the search for a whole path keeps its budget
+- Dispatch loops: tests, mutants and the argument written down; cache format 12
+- Loop facts: a variable only ever given constants stays within them
+- Loop relations hold all their candidates at once; large switches decided by halving; cuts from path prefixes
+- Members of one structure type: only a load against a store with a character type
+- An unknown built-in is not an undeclared function
+- A pointer pinned to one function keeps its inlined-target reading; the bounded sweep always holds what once failed
+- An order that cannot be decided is not a difference; README on library values and evaluation orders; cache format 14
+- A wider sweep as a test; static locals of one name, Boolean results of pointer calls, returned structures aligned below a word
+- Calls of undeclared functions; regression tests for the false alarms, each with wrong binaries
+- A direct call in the binary where the source calls through a pointer: follow the callee if it is not the pointer's target
+- Members of one structure type are apart or the same; more built-ins; strchr in a constant string
+- Orders of evaluation the language leaves open are tried before a difference is reported
+- Library calls a hosted compiler computes itself: isdigit, isascii, toascii, ffs, one-byte memcmp, strchr as memchr
+- A load written [pc, #n] is the literal load the binary has
+- merging after path by path; MicroPython rows on this tip
+- Merging is tried after the exploration path by path, and only where it can pay
+- A library copy whose length a merged region chose is settled by a branch
+- Whole-value path facts only where they settle the goal or fold a read
+
 ## [0.0.6](https://github.com/KarpelesLab/cverif/compare/v0.0.5...v0.0.6) - 2026-12-03
 
 ### Other
