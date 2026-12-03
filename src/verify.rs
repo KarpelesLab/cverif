@@ -5007,7 +5007,9 @@ fn verify_attempt(
     }
     ctx.tm.set_aligned(regs[13], 3);
     // Nor is it in read-only memory of the image (code, constants): the frame is written.
-    // (A pointer into a table of constants is then not a pointer into a local.)
+    // (A pointer into a table of constants is then not a pointer into a local: see
+    // `Ctx::stack_facts`.)
+    ctx.stack_facts.clear();
     for seg in image.segments.iter().filter(|s| !s.writable && !s.data.is_empty()) {
         let lo = seg.addr as u64;
         let hi = lo + seg.data.len() as u64;
@@ -5019,7 +5021,8 @@ fn verify_attempt(
         let above = ctx.tm.konst(32, hi + FRAME_SPAN as u64);
         let a = ctx.tm.ule(regs[13], below);
         let b = ctx.tm.ule(above, regs[13]);
-        pre.push(ctx.tm.or(a, b));
+        let apart = ctx.tm.or(a, b);
+        ctx.stack_facts.push(apart);
     }
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is

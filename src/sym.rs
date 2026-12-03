@@ -193,6 +193,10 @@ pub struct Ctx {
     pub prover: Prover,
     /// Path condition: preconditions and branch decisions.
     pub pc: Vec<T>,
+    /// Facts about where the stack is that hold on every path, added to the path condition
+    /// only once a path reads through a pointer that may point into a local (see
+    /// `mem_read`): elsewhere they are only weight for the solver.
+    pub stack_facts: Vec<T>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
     /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
@@ -309,6 +313,7 @@ impl Ctx {
             tm: Terms::new(),
             prover: Prover::new(),
             pc: Vec::new(),
+            stack_facts: Vec::new(),
             ub: Vec::new(),
             no_snan: false,
             snan_assumed: false,
@@ -1316,6 +1321,12 @@ impl Ctx {
                     continue;
                 }
                 let Some(r) = self.region(e.base) else { continue };
+                for i in 0..self.stack_facts.len() {
+                    let f = self.stack_facts[i];
+                    if !self.pc.contains(&f) {
+                        self.pc.push(f);
+                    }
+                }
                 let inside = self.inside(addr, e);
                 // Settled by the path (or by what the language guarantees about it): the
                 // access does not touch this object.
