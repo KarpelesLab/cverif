@@ -1746,7 +1746,7 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
 /// The binary calls a memory helper the source does not call at this point (the compiler
 /// turned a loop or an aggregate copy into a library call).  With a known length it is a
 /// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
-fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
     use crate::c::exec::{MAX_MEM_INLINE, mem_fill};
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let zero = ctx.tm.konst(32, 0);
@@ -1757,10 +1757,12 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => (r0, zero, r1, true),
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
         | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
-        _ => return false,
+        _ => return Ok(false),
     };
+    // (A length that is a choice made by a merged region is one length on each side of it.)
+    let len = ctx.settle(len)?;
     let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_INLINE) else {
-        return false;
+        return Ok(false);
     };
     let n = n as u32;
     if fill {
@@ -1785,7 +1787,7 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     // mem* return the destination; the __aeabi_ variants return nothing.
     let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
     m.finish_call(ctx, 1000 + *count, ret, None);
-    true
+    Ok(true)
 }
 
 /// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
@@ -2417,7 +2419,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     continue;
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
-                    && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)
+                    && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {

@@ -3333,7 +3333,10 @@ impl<'a> CExec<'a> {
             }
             "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
                 // With a known length these are plain memory effects (the compiler may expand them inline).
-                if let Some(n) = ctx.unique_value(vals[2].0)
+                // (A length that is a choice made by a merged region is one length on each
+                // side of it.)
+                let len = ctx.settle(vals[2].0)?;
+                if let Some(n) = ctx.unique_value(len)
                     && n <= MAX_MEM_INLINE
                 {
                     let dst = vals[0].0;

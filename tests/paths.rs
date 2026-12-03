@@ -139,7 +139,7 @@ fn merged_regions_are_proved() {
             // merging everything is proved.
             let complete = plain.funcs.iter().all(|f| matches!(f.status, Status::Proved));
             for (r, is_merged) in [(&plain, false), (&merged, true)] {
-                assert!(r.funcs.len() >= 12, "{} {level}: {} functions", tc.name, r.funcs.len());
+                assert!(r.funcs.len() >= 14, "{} {level}: {} functions", tc.name, r.funcs.len());
                 for f in &r.funcs {
                     assert!(
                         matches!(f.status, Status::Proved) || (!is_merged && matches!(f.status, Status::Bounded(_))),
@@ -202,6 +202,8 @@ fn merging_does_not_hide_differences() {
         (9, "pad_and_emit"),
         (10, "cmp3"),
         (11, "pick"),
+        (12, "sized_copy"),
+        (13, "sized_fill"),
     ];
     for tc in TCS {
         for level in LEVELS {

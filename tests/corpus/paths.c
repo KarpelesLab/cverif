@@ -9,6 +9,8 @@
 
 extern int sink(int);
 extern void emit(const char *s, unsigned n);
+void *memcpy(void *, const void *, __SIZE_TYPE__);
+void *memset(void *, int, __SIZE_TYPE__);
 
 struct fmt {
     unsigned flags;
@@ -218,4 +220,28 @@ int dead_arm(int c, int x, int y) {
         d = x;
     }
     return y / d;
+}
+
+/* 13. A length chosen by a conditional region and handed to a library copy: the copy is
+ * modelled for one length at a time, so the choice is settled there. */
+void sized_copy(unsigned char *d, const unsigned char *s, unsigned wide, unsigned odd) {
+    unsigned n = 2;
+    if (wide) n = 4;
+    if (odd) n += 1;
+#if MUTANT == 12
+    if (wide && odd == 7) n = 4;
+#endif
+    memcpy(d, s, n);
+}
+
+/* 14. The same for a fill whose length and value both come out of regions. */
+void sized_fill(unsigned char *d, unsigned wide, int neg) {
+    unsigned n = 3;
+    unsigned char v = 0;
+    if (wide) n = 8;
+    if (neg) v = 0xff;
+#if MUTANT == 13
+    if (wide && neg == 5) v = 0xfe;
+#endif
+    memset(d, v, n);
 }
