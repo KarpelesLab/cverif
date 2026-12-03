@@ -189,7 +189,7 @@ counterexample with the value of each side:
 
 For INCONCLUSIVE and BOUNDED results the same block names the goal that was left
 undecided, both terms, and the limit that stopped the proof (and whether a proof by
-induction over the loop was attempted). `--explain` and `-v` also print the text of
+induction over the loop was attempted, with the obstacle it met). `--explain` and `-v` also print the text of
 every unproved source line and a disassembly of every unproved range of machine code,
 with its symbolic summary when the range is a whole function.
 
@@ -251,6 +251,7 @@ unsupported functions; the report's `"version"` is unchanged since nothing else 
 | `goal` | what kind of thing was compared: `return_value`, `memory`, `argument`, `call_target`, `register`, `volatile`, `call_sequence`, `limit` (bounded), `other` |
 | `what`, `reason` | the goal and the result in words (`reason` is the limit's name when bounded) |
 | `induction_attempted` | bounded only: whether a proof by induction was tried |
+| `induction`, `induction_detail` | bounded only: why no proof by induction was found. `induction` is one of `not-attempted`, `no-source-loop` (the loop is in a callee followed from this function, or there is none), `no-looping-path`, `no-cut-pair`, `base-failed`, `step-failed`, `no-relation`, `body-too-large`, `budget`, `exposed-local`, `dynamic-object`, `events` (the two sides do not reach the loop head with the same calls made), `unsupported-shape`; the detail names the phase and the cut address of the attempt that got furthest |
 | `location` | `file`, `line` of the last source statement and `address` of the last instruction executed |
 | `address` | for `memory`: the address compared, as a term (see below) |
 | `path` | the path condition: one object per entry with `side` (`precondition`, `source`, `binary`, `comparison`), `condition` (text), `node`, and `file`/`line` or `address` of the branch that decided it |
@@ -1142,15 +1143,27 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   point in the source loop with one in the machine loop, finds a relation
   between the two states and proves that it holds on entry and is preserved by
   every iteration. Peeled, rotated and plainly unrolled loops are handled,
-  as are loops around calls and loops the compiler tests at another point
-  than the source does. A loop during which a local is visible to the
-  functions it calls is not, and a loop whose memory accesses the prover
-  cannot tell apart within the budget is not either.
+  as are loops around calls, loops made with `goto`, and loops the compiler
+  tests at another point than the source does. The relation is a conjunction
+  of guesses, each of which the base case and the step must prove: a machine
+  location equals a source variable or expression, or is a linear function of
+  one or two of them (an array walked by a pointer, an index kept as the
+  distance between two pointers, an end pointer, a count running down).
+  A local the loop's callees can see (a buffer handed to an iterator, an
+  out-parameter filled on every iteration) is carried across the loop head
+  as the same memory on both sides, at the place of the frame where the
+  binary keeps it. A loop whose memory accesses the prover cannot tell apart
+  within the budget is not proved, nor is one whose exit test the compiler
+  replaced by a comparison of pointers that is only equivalent because no
+  object is larger than half the address space.
   Loops unrolled with a remainder loop, vectorised, or replaced by a closed
   form or a library call, loops in callees followed from their caller, and
-  recursion are explored to a bound and reported `BOUNDED`. A proof by
-  induction shows that the binary computes what the source computes whenever
-  the source terminates; it does not show that the loop terminates.
+  recursion are explored to a bound and reported `BOUNDED`; the text after the
+  limit says what stopped the proof by induction (`induction exposed-local`,
+  `step-failed`, `budget`, `no-source-loop`, ..., with the detail of the
+  attempt that got furthest). A proof by induction shows that the binary
+  computes what the source computes whenever the source terminates; it does
+  not show that the loop terminates.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see the MicroPython
   section. Termination is not proved, for loops or for recursion.

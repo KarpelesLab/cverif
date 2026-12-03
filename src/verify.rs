@@ -3699,13 +3699,7 @@ fn verify_attempt(
             let used = ctx.work();
             let half_work = match saved.0 {
                 u64::MAX => u64::MAX,
-                limit => {
-                    let pc: u64 = std::env::var("CVERIF_X_SHARE")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(50);
-                    used + limit.saturating_sub(used) * pc / 100
-                }
+                limit => used + limit.saturating_sub(used) / 2,
             };
             ctx.set_budget(half_work, saved.1, half_time);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));

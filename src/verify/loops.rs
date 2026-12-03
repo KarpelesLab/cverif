@@ -19,6 +19,35 @@
 //! the relation admits.  Any difficulty makes the attempt fail, leaving the function to the
 //! bounded exploration; nothing found here is ever reported as a difference.
 
+//!
+//! # What is assumed rather than guessed
+//!
+//! Every fact of the relation is a guess that the base case and the step must prove, so a
+//! wrong or lucky guess costs a proof, never soundness.  Three things are not of that kind:
+//!
+//! * **Locals visible to external code.**  A cut point carries the set of locals whose address
+//!   external code has seen at some arrival, each with its place in the binary's frame, and
+//!   the step starts with all of them exposed and bound (source object and frame cells are the
+//!   same memory).  At an arrival where one of them is not exposed yet this is an
+//!   over-approximation on both sides at once: more pointers may alias the object than can,
+//!   so the step covers more states than occur.  Binding early is the choice of the address
+//!   of a source object, which the source's behaviour does not depend on beyond what it
+//!   assumed about that address (`can_bind` checks that the choice contradicts none of it);
+//!   the step then has to show that the binary passes exactly that address at every call, as
+//!   the first call of an ordinary path does, and that the place is aligned.  An arrival with
+//!   the object bound elsewhere, or with an object of dynamic size exposed, fails the attempt.
+//!   Unknown values of the start state are marked as possibly pointing into exposed objects.
+//! * **Bytes the source never wrote.**  A frame cell of an exposed local "holds the object's
+//!   bytes" also where the source's bytes are indeterminate: the step then starts with the
+//!   source's byte equal to whatever the cell holds.  An indeterminate byte may be any value,
+//!   this one included, and the binary only has to behave as the source may.
+//! * **Stale stack addresses.**  A register that holds a stack address at some arrival and
+//!   that no fact describes starts the step as an unknown that is *not* treated as a pointer
+//!   into the frame.  That is harmless only if the value is never used, so every path of the
+//!   step is checked: the code must write the register before reading it, and before any call
+//!   that could read it as an argument.  (Returned in r0, or left in a callee-saved register
+//!   at the return, the unknown fails the ordinary comparisons.)
+
 use super::*;
 use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
 use crate::c::exec::CutSnap;
@@ -1826,10 +1855,67 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
     Err(Stop::Truncated("the loop relation did not stabilise".into()))
 }
 
+/// A function with a loop among those `fid` mentions (calls, most of the time), directly or
+/// through other functions: where the loop of a function without one may be.
+fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
+    use crate::c::ast::OpKind;
+    fn mentions(e: &Expr, out: &mut Vec<u32>) {
+        if let EK::Func(id) = e.kind {
+            out.push(id);
+        }
+        for c in e.children() {
+            mentions(c, out);
+        }
+    }
+    let mut seen = HashSet::from([fid]);
+    let mut work = vec![(fid, 0)];
+    while let Some((f, depth)) = work.pop() {
+        let Some(body) = &p.funcs[f as usize].body else { continue };
+        if body.blocks.is_empty() {
+            continue;
+        }
+        if f != fid && !c_loops(body).is_empty() {
+            return Some(&p.funcs[f as usize].name);
+        }
+        if depth >= 4 {
+            continue;
+        }
+        let mut found = Vec::new();
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    OpKind::Eval(e) => mentions(e, &mut found),
+                    OpKind::Init { items, .. } => items.iter().for_each(|i| mentions(&i.1, &mut found)),
+                }
+            }
+            match &b.term {
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => mentions(e, &mut found),
+                _ => {}
+            }
+        }
+        for g in found {
+            if seen.insert(g) {
+                work.push((g, depth + 1));
+            }
+        }
+    }
+    None
+}
+
 /// Prove the whole function by induction over its loops.  None if no proof was found.
 pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG").is_some();
-    let no_loop = || Failure::new("no-source-loop", "the function's own body has no loop", 0);
+    // (a loop in a function called from here is not a loop of this function: where the
+    // binary calls that function too it is a call on both sides, and where the binary has
+    // it inline the source is followed into it and there is no cut point to stop at)
+    let no_loop = || match callee_with_loop(job.prog, job.fid) {
+        Some(g) => Failure::new(
+            "callee-loop",
+            format!("the function's own body has no loop; {g}, which it calls, has one"),
+            0,
+        ),
+        None => Failure::new("no-source-loop", "neither the function nor what it calls has a loop", 0),
+    };
     let body = job.prog.funcs[job.fid as usize].body.as_ref().ok_or_else(no_loop)?;
     let loops = c_loops(body);
     if loops.is_empty() {
