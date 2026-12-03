@@ -3329,7 +3329,19 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
     }
     env.aliasing = opts.aliasing;
-    env.callers = crate::c::callers::callers(prog);
+    // A function with internal linkage that another, global symbol names as well (an alias)
+    // can be called from anywhere.
+    let exported: Vec<bool> = (env.func_addr.iter())
+        .map(|a| {
+            a.is_some_and(|a| {
+                image
+                    .symbols
+                    .iter()
+                    .any(|s| s.global && s.addr == a && s.kind == crate::image::SymKind::Func)
+            })
+        })
+        .collect();
+    env.callers = crate::c::callers::callers_except(prog, &exported);
     let env = env;
     let mut report = Report {
         aliasing: match opts.aliasing {

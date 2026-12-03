@@ -248,10 +248,17 @@ impl Scan<'_> {
 
 /// See the module documentation.
 pub fn callers(prog: &Program) -> Callers {
+    callers_except(prog, &[])
+}
+
+/// The same, when some functions can be entered in ways the source does not show
+/// (`exported[f]`: the image has a global symbol at the function's address, as an `alias`
+/// attribute or a linker script makes one).
+pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
-        taken: vec![false; n],
+        taken: (0..n).map(|i| exported.get(i).copied().unwrap_or(false)).collect(),
         calls: Vec::new(),
         caller: 0,
         dirty: vec![BTreeSet::new(); n],

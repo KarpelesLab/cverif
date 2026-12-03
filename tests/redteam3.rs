@@ -240,6 +240,13 @@ fn a_fitted_function_rests_on_its_callers() {
     }
 }
 
+/// A static function that a global symbol names as well (an `alias`) is entered from
+/// outside its unit: what the calls in the source pass says nothing of its arguments.
+#[test]
+fn a_static_function_with_a_global_alias() {
+    case("alias", &["f"], &["g", "c", "c2"]);
+}
+
 // ----- aliasing -------------------------------------------------------------------------------
 
 /// What each tier of the aliasing rules may assume.  Members of one scalar type in two
