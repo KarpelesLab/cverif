@@ -728,10 +728,10 @@ of the source and 62.6% of the bytes for the same proofs.
 
 Merging conditionals (see "Conditionals that join again") is on in these runs,
 except in the Cortex-M0+ GCC row, which was measured before it. It accounts for
-one or two functions and a few tenths of a percent per build, for 15 to 30%
-more time (`--no-merge`: 548, 448 and 573 proved in 55, 90 and 77 s): what
-stays `BOUNDED` in MicroPython is conditionals with a call on one side, loops
-and one very large `switch`, none of which it reaches.
+at most two functions and two tenths of a percent per build, for 10 to 15%
+more time (`--no-merge`: 548, 449 and 573 proved, 79.7%, 75.4% and 72.8% of
+the bytes): what stays `BOUNDED` in MicroPython is conditionals with a call on
+one side, loops and one very large `switch`, none of which it reaches.
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
