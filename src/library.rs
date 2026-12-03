@@ -1,0 +1,256 @@
+//! What the routines of the C library and of the compiler's run-time library do, written as C.
+//!
+//! A call to one of these routines is not compared like a call to a function of the program:
+//! the compiler knows what `memcpy` or a division helper does and both sides are held to that
+//! meaning (see `verify::model_runtime_call`, `verify::model_mem_call` and the library calls
+//! of `c::exec`).  A result that rests on such a call therefore rests on the code the image has
+//! under that name doing what the name promises.  That is checked here, for the routines this
+//! file can state: each is verified, like any function against its source, against the plain
+//! C text below, and gets a verdict of its own that its callers are listed as resting on
+//! (`FuncReport::modulo`).
+//!
+//! The texts say what the routine returns and stores for every argument the caller may pass:
+//! what C leaves undefined (a zero divisor, overlapping blocks for `memcpy`, a shift by the
+//! width or more) is left undefined here in the same way, so nothing is required of the code
+//! there, as nothing is at a call site.
+//!
+//! Three kinds of text:
+//!
+//! * `Exact`: the routine's result is fully specified, and a difference is a difference.
+//! * `Sign`: only the sign of the result is specified (`strcmp`, `memcmp`); the text returns
+//!   one permitted value, so a proof is a proof but a difference in the returned value proves
+//!   nothing and is not reported as one.
+//! * A routine with no text here (soft-float arithmetic, 64-bit division) is trusted, and
+//!   listed as such.
+
+/// How much of a routine's behaviour its text pins down.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Exact,
+    Sign,
+}
+
+/// One routine: its names, what it is called in reports, and its C text with `NAME` for the
+/// function's name.
+pub struct Spec {
+    pub names: &'static [&'static str],
+    pub what: &'static str,
+    pub kind: Kind,
+    pub text: &'static str,
+}
+
+const PRELUDE: &str = "typedef unsigned int u32; typedef unsigned long long u64; typedef long long s64;\n\
+typedef unsigned char u8; typedef unsigned int size_t;\n";
+
+pub const SPECS: &[Spec] = &[
+    Spec {
+        names: &["__aeabi_uidiv", "__udivsi3"],
+        what: "unsigned 32-bit division",
+        kind: Kind::Exact,
+        text: "u32 NAME(u32 n, u32 d) { return n / d; }",
+    },
+    Spec {
+        names: &["__aeabi_idiv", "__divsi3"],
+        what: "signed 32-bit division",
+        kind: Kind::Exact,
+        text: "int NAME(int n, int d) { return n / d; }",
+    },
+    Spec {
+        names: &["__aeabi_uidivmod"],
+        what: "unsigned 32-bit division with remainder",
+        kind: Kind::Exact,
+        text: "u64 NAME(u32 n, u32 d) { return ((u64)(n % d) << 32) | (n / d); }",
+    },
+    Spec {
+        names: &["__aeabi_idivmod"],
+        what: "signed 32-bit division with remainder",
+        kind: Kind::Exact,
+        text: "u64 NAME(int n, int d) { return ((u64)(u32)(n % d) << 32) | (u32)(n / d); }",
+    },
+    Spec {
+        names: &["__umodsi3"],
+        what: "unsigned 32-bit remainder",
+        kind: Kind::Exact,
+        text: "u32 NAME(u32 n, u32 d) { return n % d; }",
+    },
+    Spec {
+        names: &["__modsi3"],
+        what: "signed 32-bit remainder",
+        kind: Kind::Exact,
+        text: "int NAME(int n, int d) { return n % d; }",
+    },
+    Spec {
+        names: &["__aeabi_lmul", "__muldi3"],
+        what: "64-bit multiplication",
+        kind: Kind::Exact,
+        text: "u64 NAME(u64 a, u64 b) { return a * b; }",
+    },
+    Spec {
+        names: &["__aeabi_llsl", "__ashldi3"],
+        what: "64-bit shift left",
+        kind: Kind::Exact,
+        text: "u64 NAME(u64 a, int n) { return a << n; }",
+    },
+    Spec {
+        names: &["__aeabi_llsr", "__lshrdi3"],
+        what: "64-bit logical shift right",
+        kind: Kind::Exact,
+        text: "u64 NAME(u64 a, int n) { return a >> n; }",
+    },
+    Spec {
+        names: &["__aeabi_lasr", "__ashrdi3"],
+        what: "64-bit arithmetic shift right",
+        kind: Kind::Exact,
+        text: "s64 NAME(s64 a, int n) { return a >> n; }",
+    },
+    Spec {
+        names: &["__aeabi_lcmp"],
+        what: "signed 64-bit comparison",
+        kind: Kind::Exact,
+        text: "int NAME(s64 a, s64 b) { return a < b ? -1 : a > b; }",
+    },
+    Spec {
+        names: &["__aeabi_ulcmp"],
+        what: "unsigned 64-bit comparison",
+        kind: Kind::Exact,
+        text: "int NAME(u64 a, u64 b) { return a < b ? -1 : a > b; }",
+    },
+    Spec {
+        names: &["__clzsi2"],
+        what: "count of leading zeros",
+        kind: Kind::Exact,
+        text: "int NAME(u32 x) { return __builtin_clz(x); }",
+    },
+    Spec {
+        names: &["__ctzsi2"],
+        what: "count of trailing zeros",
+        kind: Kind::Exact,
+        text: "int NAME(u32 x) { return __builtin_ctz(x); }",
+    },
+    Spec {
+        names: &["memset"],
+        what: "memset",
+        kind: Kind::Exact,
+        text: "void *NAME(void *d, int c, size_t n) { u8 *p = d; for (size_t i = 0; i != n; i++) p[i] = (u8)c; return d; }",
+    },
+    Spec {
+        names: &["__aeabi_memset", "__aeabi_memset4", "__aeabi_memset8"],
+        what: "memset (run-time ABI argument order)",
+        kind: Kind::Exact,
+        text: "void NAME(void *d, size_t n, int c) { u8 *p = d; for (size_t i = 0; i != n; i++) p[i] = (u8)c; }",
+    },
+    Spec {
+        names: &["__aeabi_memclr", "__aeabi_memclr4", "__aeabi_memclr8"],
+        what: "clearing memory",
+        kind: Kind::Exact,
+        text: "void NAME(void *d, size_t n) { u8 *p = d; for (size_t i = 0; i != n; i++) p[i] = 0; }",
+    },
+    Spec {
+        names: &["memcpy"],
+        what: "memcpy",
+        kind: Kind::Exact,
+        text: "void *NAME(void *restrict d, const void *restrict s, size_t n) { u8 *p = d; const u8 *q = s; \
+               for (size_t i = 0; i != n; i++) p[i] = q[i]; return d; }",
+    },
+    Spec {
+        names: &["__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8"],
+        what: "memcpy (run-time ABI)",
+        kind: Kind::Exact,
+        text: "void NAME(void *restrict d, const void *restrict s, size_t n) { u8 *p = d; const u8 *q = s; \
+               for (size_t i = 0; i != n; i++) p[i] = q[i]; }",
+    },
+    Spec {
+        names: &["memmove"],
+        what: "memmove",
+        kind: Kind::Exact,
+        text: "void *NAME(void *d, const void *s, size_t n) { u8 *p = d; const u8 *q = s; \
+               if ((u32)p - (u32)q >= n) { for (size_t i = 0; i != n; i++) p[i] = q[i]; } \
+               else { while (n) { n--; p[n] = q[n]; } } return d; }",
+    },
+    Spec {
+        names: &["strlen"],
+        what: "strlen",
+        kind: Kind::Exact,
+        text: "size_t NAME(const char *s) { size_t n = 0; while (s[n]) n++; return n; }",
+    },
+    Spec {
+        names: &["strcpy"],
+        what: "strcpy",
+        kind: Kind::Exact,
+        text: "char *NAME(char *restrict d, const char *restrict s) { size_t i = 0; \
+               for (;;) { char c = s[i]; d[i] = c; if (!c) break; i++; } return d; }",
+    },
+    Spec {
+        names: &["strchr"],
+        what: "strchr",
+        kind: Kind::Exact,
+        text: "char *NAME(const char *s, int c) { for (;; s++) { if (*s == (char)c) return (char *)s; \
+               if (!*s) return 0; } }",
+    },
+    Spec {
+        names: &["memchr"],
+        what: "memchr",
+        kind: Kind::Exact,
+        text: "void *NAME(const void *s, int c, size_t n) { const u8 *p = s; \
+               for (; n; n--, p++) if (*p == (u8)c) return (void *)p; return 0; }",
+    },
+    Spec {
+        names: &["strcmp"],
+        what: "strcmp",
+        kind: Kind::Sign,
+        text: "int NAME(const char *a, const char *b) { for (;; a++, b++) { u8 x = *a, y = *b; \
+               if (x != y || !x) return x - y; } }",
+    },
+    Spec {
+        names: &["strncmp"],
+        what: "strncmp",
+        kind: Kind::Sign,
+        text: "int NAME(const char *a, const char *b, size_t n) { for (; n; n--, a++, b++) { u8 x = *a, y = *b; \
+               if (x != y || !x) return x - y; } return 0; }",
+    },
+    Spec {
+        names: &["memcmp"],
+        what: "memcmp",
+        kind: Kind::Sign,
+        text: "int NAME(const void *a, const void *b, size_t n) { const u8 *p = a, *q = b; \
+               for (; n; n--, p++, q++) if (*p != *q) return *p - *q; return 0; }",
+    },
+];
+
+/// The text of a routine by one of its names.
+pub fn spec(name: &str) -> Option<&'static Spec> {
+    SPECS.iter().find(|s| s.names.contains(&name))
+}
+
+/// A translation unit defining `name` as its text says.
+pub fn source(name: &str) -> Option<String> {
+    let s = spec(name)?;
+    Some(format!("{PRELUDE}{}\n", s.text.replace("NAME", name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_text_parses() {
+        let opts = crate::c::Options::default();
+        for s in SPECS {
+            for n in s.names {
+                let src = source(n).unwrap();
+                let prog = crate::c::parse_text("<library>", &src, &opts).unwrap_or_else(|e| panic!("{n}: {e}"));
+                assert!(prog.funcs.iter().any(|f| *f.name == **n && f.body.is_some()), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for s in SPECS {
+            for n in s.names {
+                assert!(seen.insert(*n), "{n} twice");
+            }
+        }
+    }
+}

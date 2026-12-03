@@ -391,6 +391,15 @@ impl Machine {
     }
 
     /// Replace the condition flags by unknown values.
+    /// The terms the condition flags are made of: equal before and after means no
+    /// instruction in between set them.
+    pub fn flags_id(&self) -> [T; 4] {
+        match self.flags {
+            Flags::Cmp(a, b) => [a, b, T::MAX, T::MAX],
+            Flags::Nzcv(n, z, c, v) => [n, z, c, v],
+        }
+    }
+
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));

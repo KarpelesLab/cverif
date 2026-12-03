@@ -18,13 +18,16 @@ print("not counted: %d source functions without code (%d points), %d statements 
          len(r.get("source_no_code", [])), b.get("constants", 0)))
 # The ledger: every unproved byte by what stands in the way.
 byname = {f["name"]: f for f in fs}
+trusted = {t["name"] for t in r.get("library_trusted", [])}
 led = collections.Counter(); worst = collections.Counter()
 for g in b.get("ranges", []):
     if g["state"] != "unproved": continue
     f = byname.get(g.get("symbol"))
     if g.get("symbol") is None: k = "no function symbol (data not located, vector table)"
+    elif g.get("symbol") in trusted: k = "library routine relied on, no contract to verify it against (trusted)"
     elif f is None: k = "function without source (not verified)"
     elif f["status"] == "proved": k = "inside a proved function (no path of the source reaches it)"
+    elif f.get("library"): k = "library routine, " + f["status"] + " (" + f["library"] + ")"
     else: k = f["status"] + ": " + re.sub(r"[;(:].*", "", f["detail"]).strip()[:60]
     led[k] += g["size"]
     if f is not None and f["status"] != "proved": worst[f["name"]] += g["size"]

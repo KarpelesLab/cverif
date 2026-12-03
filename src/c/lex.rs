@@ -494,6 +494,22 @@ impl Preprocessor {
         Ok(out)
     }
 
+    /// Like [`Preprocessor::preprocess_file`], for text that is not in a file (`name` is what
+    /// messages call it).
+    pub fn preprocess_text(&mut self, name: &Path, src: &str) -> Res<Vec<Token>> {
+        let toks = self.load_text(name.to_path_buf(), src)?;
+        let mut out = self.run(toks.into(), true, Some(name.to_path_buf()))?;
+        let loc = out.last().map(|t| t.loc).unwrap_or_default();
+        out.push(Token {
+            tok: Tok::Eof,
+            loc,
+            bol: true,
+            space: false,
+            hide: None,
+        });
+        Ok(out)
+    }
+
     fn load(&mut self, path: &Path, loc: Loc) -> Res<Vec<Token>> {
         let src = match std::fs::read(path) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),

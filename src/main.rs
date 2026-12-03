@@ -768,6 +768,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         if f.assembly && matches!(f.status, Status::Proved) {
             line.push_str("  (assembly: every instruction is the source's)");
         }
+        if let Some(what) = f.library {
+            line.push_str(&format!("  (library: {what})"));
+        }
         if matches!(f.status, Status::Proved | Status::Bounded(_)) {
             if let Some(g) = &f.given {
                 line.push_str(&format!("  ({g})"));
@@ -973,6 +976,21 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
         }
     );
+    if r.veneers > 0 {
+        println!(
+            "linker stubs:    {} (each proved to be a jump to its target; a call to one is a call to the target)",
+            r.veneers
+        );
+    }
+    if !r.library_trusted.is_empty() {
+        let names: Vec<String> = (r.library_trusted.iter())
+            .map(|(n, size)| format!("{n} ({size} bytes)"))
+            .collect();
+        println!(
+            "library trusted: {} (results that rest on these names rest on code that was not verified)",
+            names.join(", ")
+        );
+    }
     for d in &r.library_differs {
         println!("library:         {d}: callers were compiled to rely on the library's meaning");
     }

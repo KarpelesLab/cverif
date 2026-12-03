@@ -10,6 +10,7 @@ pub mod explain;
 pub mod fp;
 pub mod image;
 pub mod inputs;
+pub mod library;
 pub mod report;
 pub mod sat;
 pub mod sym;

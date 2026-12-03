@@ -62,6 +62,23 @@ pub fn parse_files_lenient(
     }
 }
 
+/// Parse one translation unit given as text (`name` is what messages call it).
+pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
+    let mut prog = ast::Program::new();
+    prog.int_enums = opts.short_enums == Some(false);
+    let mut externs = parse::Externs::default();
+    let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
+    let toks = pp
+        .preprocess_text(Path::new(name), src)
+        .map_err(|e| fmt_err(&pp.files, &e))?;
+    prog.files = pp.files.iter().map(|f| f.display().to_string()).collect();
+    parse::parse_unit(&mut prog, &mut externs, toks).map_err(|e| fmt_err(&pp.files, &e))?;
+    prog.units.push(name.to_string());
+    prog.func_unit.resize(prog.funcs.len(), 0);
+    prog.global_unit.resize(prog.globals.len(), 0);
+    Ok(prog)
+}
+
 /// On failure, the index of the file at fault (none when the options themselves are wrong).
 fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Option<usize>, String)> {
     let mut prog = ast::Program::new();

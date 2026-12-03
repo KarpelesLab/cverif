@@ -183,6 +183,12 @@ impl<'a> Cache<'a> {
             },
             &env.ambiguous,
         ));
+        // Linker stubs: a call to one is a call to its target.
+        base.debug(&{
+            let mut v: Vec<_> = env.veneers.iter().collect();
+            v.sort();
+            v
+        });
         // Names that stand for several addresses: which code a call may reach.
         base.debug(&(
             {
@@ -545,6 +551,7 @@ fn parse(text: &str) -> Option<Entry> {
         given: None,
         hazards: Vec::new(),
         assembly: false,
+        library: None,
     };
     let (mut cov, mut bytes) = (BTreeSet::new(), BTreeSet::new());
     let mut complete = false;

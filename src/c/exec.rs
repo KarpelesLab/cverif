@@ -87,6 +87,12 @@ pub struct CEnv<'a> {
     /// For each function of `library`: whether the program's definition was proved to do
     /// what the library function of that name does (filled in by the verifier), and if it
     /// was found not to, how it differs.
+    /// Every call the binary makes into code of the image is followed, whatever its name
+    /// (set while a library routine is verified against its contract: what such a routine
+    /// expects of the routines it calls may be more than their contracts say).
+    pub follow_code: bool,
+    /// Linker stubs (see `verify::veneers`): the address of each and where it jumps.
+    pub veneers: HashMap<u32, u32>,
     pub library_proved: Vec<bool>,
     pub library_differs: Vec<(u32, String)>,
     /// A hosted program: the compiler may rely on what the C library promises.
@@ -660,6 +666,8 @@ impl<'a> CEnv<'a> {
             canon: HashMap::new(),
             borrowed: Vec::new(),
             replaceable: Vec::new(),
+            follow_code: false,
+            veneers: HashMap::new(),
             library_proved: Vec::new(),
             library_differs: Vec::new(),
             hosted: crate::c::target::Target::for_image(image).hosted != Some(false),

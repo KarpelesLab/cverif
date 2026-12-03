@@ -170,6 +170,10 @@ pub struct FuncReport {
     /// The function is written in assembly and was compared instruction by instruction with
     /// its source (see `thumb::asm`), not as C.
     pub assembly: bool,
+    /// The function is a routine of the C library or of the compiler's run-time library that
+    /// the image has without source, verified against what the name promises (see
+    /// `library`): what that is, in words.
+    pub library: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -187,6 +191,11 @@ pub struct Report {
     /// Library functions the program defines itself and whose definition was found not to do
     /// what the library's does, although its callers were compiled to rely on that.
     pub library_differs: Vec<String>,
+    /// Library routines of the image that results rest on (see `FuncReport::modulo`) and whose
+    /// code was not verified, because cverif has no statement of what they do: (name, size).
+    pub library_trusted: Vec<(String, u32)>,
+    /// Linker stubs between a call and its target, each proved to be a jump there.
+    pub veneers: usize,
     /// Binary functions that no verified path reaches: (name, size).
     pub unmatched: Vec<(String, u32)>,
     /// Source functions with no code in the binary: no symbol, and nothing that has code calls
@@ -365,6 +374,9 @@ struct Job<'a> {
     used_at: std::cell::RefCell<BTreeSet<u32>>,
     /// Names given to several addresses (see `CEnv::one_name`) under which a call was compared.
     one_name_used: std::cell::RefCell<BTreeSet<String>>,
+    /// Library routines the image has code for and no source, whose meaning some path relied
+    /// on (see `library`).
+    lib_used: std::cell::RefCell<BTreeSet<String>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -565,6 +577,72 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
 /// How a further copy of a function is listed: `name @ address`.
 pub(crate) fn copy_name(name: &str, addr: u32) -> String {
     format!("{name} @ {addr:#x}")
+}
+
+/// Linker stubs: code the linker put between a call and a function that the call
+/// instruction cannot reach (`__f_veneer`), or any other piece of code that does nothing
+/// but go on at a fixed address.  A call to such a stub is a call to its target.
+///
+/// What makes a stub one is what its code does, not its name: run from its first
+/// instruction with every register unknown, it reaches, without a choice, a jump to one
+/// constant address outside itself, with every register but `ip` (which the procedure call
+/// standard gives to exactly this use between a call and its target), the stack pointer,
+/// the link register and the flags as they were, and having stored nothing but below the
+/// stack pointer (a scratch slot it has released again).  Whatever the target then does,
+/// it does as if called directly.
+pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    for sym in &image.symbols {
+        if sym.kind != SymKind::Func || sym.size == 0 || sym.size > 32 || image.externals.contains_key(&sym.addr) {
+            continue;
+        }
+        let (lo, hi) = (sym.addr & !1, (sym.addr & !1) + sym.size);
+        if !image.segment_at(lo).is_some_and(|s| s.exec) {
+            continue;
+        }
+        let mut ctx = Ctx::new(Limits::default());
+        let mut regs = [0 as T; 16];
+        for (i, r) in regs.iter_mut().enumerate().take(13) {
+            *r = ctx.named_sym(&format!("r{i}"), 32);
+        }
+        regs[13] = ctx.private_base("SP0");
+        regs[14] = ctx.named_sym("LR0", 32);
+        regs[15] = ctx.tm.konst(32, 0);
+        let mut m = Machine::new(&mut ctx, lo, regs);
+        let flags = m.flags_id();
+        let target = std::cell::Cell::new(None);
+        let classify = |a: u32| {
+            if (lo..hi).contains(&a) {
+                Callee::Internal
+            } else {
+                target.set(Some(a));
+                Callee::External("?".into())
+            }
+        };
+        let Ok(Exit::Call { .. }) = m.run(&mut ctx, image, regs[14], &classify) else {
+            continue;
+        };
+        let kept = (0..15).all(|i| i == 12 || m.regs[i] == regs[i]);
+        let below = |ctx: &mut Ctx, w: &crate::sym::Write| {
+            w.havoc.is_none()
+                && ctx
+                    .tm
+                    .const_diff(w.addr, regs[13])
+                    .is_some_and(|d| (d as u32 as i32) < 0)
+        };
+        let stores: Vec<crate::sym::Write> = m.mem.private.values().flatten().cloned().collect();
+        if kept
+            && ctx.decisions.is_empty()
+            && m.flags_id() == flags
+            && m.mem.world.is_empty()
+            && stores.iter().all(|w| below(&mut ctx, w))
+            && let Some(t) = target.get()
+            && image.segment_at(t & !1).is_some_and(|s| s.exec)
+        {
+            out.insert(lo, t & !1);
+        }
+    }
+    out
 }
 
 /// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
@@ -1775,6 +1853,10 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
 /// The binary calls a memory helper the source does not call at this point (the compiler
 /// turned a loop or an aggregate copy into a library call).  With a known length it is a
 /// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
+/// The longest block at a constant address that a call to `memset` or `memcpy` is modelled for
+/// when the source has stores of its own there (see `model_mem_call`).
+const MAX_MEM_FIXED: u64 = 1 << 16;
+
 fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
     use crate::c::exec::{MAX_MEM_INLINE, mem_fill};
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
@@ -1790,7 +1872,11 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     };
     // (A length that is a choice made by a merged region is one length on each side of it.)
     let len = ctx.settle(len)?;
-    let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_INLINE) else {
+    // (A block at a fixed address may be longer: start-up code clears and copies whole
+    // sections, where the source has loops with constant bounds.)
+    let fixed = ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some());
+    let most = if fixed { MAX_MEM_FIXED } else { MAX_MEM_INLINE };
+    let Some(n) = ctx.unique_value(len).filter(|&n| n <= most) else {
         return Ok(false);
     };
     let n = n as u32;
@@ -2273,8 +2359,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
+        // (A call to a linker stub is a call to where the stub goes.)
+        let addr = job.env.veneers.get(&addr).copied().unwrap_or(addr);
         if let Some(name) = job.image.externals.get(&addr) {
             return Callee::External(name.clone());
+        }
+        if job.env.follow_code {
+            return Callee::Internal;
         }
         // (Also at any further address the image has that function's code under its name:
         // the call is the one the source makes whichever copy it reaches.)
@@ -2530,12 +2621,20 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
                 }
+                // The meaning of a library routine is taken from its name: the result rests
+                // on the code the image has under that name.
+                if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
+                    job.lib_used.borrow_mut().insert(name.clone());
+                }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)
                         || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
+                    if library_code(job.image, job.env, &name) {
+                        job.lib_used.borrow_mut().insert(name.clone());
+                    }
                     if let Some((dest, size)) = fortified {
                         fortified_local(ctx, job, &esc, dest, size, &name)?;
                     }
@@ -2932,6 +3031,7 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             given: None,
             hazards: Vec::new(),
             assembly: true,
+            library: None,
         },
         cov: BTreeSet::new(),
         bytes: ranges.iter().flat_map(|&(a, b)| a..b).collect(),
@@ -3374,6 +3474,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     given: None,
                     hazards: Vec::new(),
                     assembly: false,
+                    library: None,
                 },
                 cov: BTreeSet::new(),
                 bytes: BTreeSet::new(),
@@ -3655,6 +3756,7 @@ fn verify_attempt(
             given: None,
             hazards: Vec::new(),
             assembly: false,
+            library: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -3922,6 +4024,7 @@ fn verify_attempt(
         used: Default::default(),
         used_at: Default::default(),
         one_name_used: Default::default(),
+        lib_used: Default::default(),
         call_map: Default::default(),
         result_unused,
         rt: Default::default(),
@@ -4302,6 +4405,11 @@ fn verify_attempt(
         let name = copy_name(&prog.funcs[env.copies[&a] as usize].name, a);
         out.report.modulo.push((name, String::new()));
     }
+    for name in job.lib_used.borrow().iter() {
+        if !out.report.modulo.iter().any(|m| m.0 == *name) && *name != *prog.funcs[fid as usize].name {
+            out.report.modulo.push((name.clone(), String::new()));
+        }
+    }
     for name in job.one_name_used.borrow().iter() {
         out.report.assumes.push(format!(
             "the {} addresses named {name} are one function",
@@ -4344,6 +4452,111 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             ));
         }
     }
+}
+
+/// Work units spent on a library routine that was not asked for by name (see `library_routines`).
+const LIBRARY_WORK: u64 = 4_000;
+
+/// Does the image have code under the name of a library routine, with no source for it in
+/// the program?  (An object file that only refers to the routine has no code to speak of.)
+fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
+    image.func(name).is_some_and(|s| {
+        !image.externals.contains_key(&s.addr)
+            && !env.addr_to_func.contains_key(&s.addr)
+            && !env.copies.contains_key(&s.addr)
+            && image.segment_at(s.addr).is_some_and(|g| g.exec)
+    })
+}
+
+/// Verify the library routines of the image that results rest on (`relied`), and every other
+/// one whose meaning `library` states, against that statement.
+///
+/// What a verdict means.  PROVED: for every argument the routine's contract covers, the code
+/// returns and stores what the contract says (and calls nothing else that is observable);
+/// callers that relied on the name rest on a proved function, like on any callee.  MISMATCH:
+/// the code does something else for the arguments shown; every result resting on the name
+/// says so.  Anything else (a loop the tool cannot relate to the contract, a budget) leaves
+/// the routine unverified, and the results that rest on it are not unconditional.
+///
+/// A routine whose contract only fixes the sign of the result (`library::Kind::Sign`) is
+/// compared with one conforming implementation: a proof is a proof, a difference is not a
+/// defect and is reported as no verdict.
+fn library_routines(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    relied: &BTreeSet<String>,
+) -> Vec<FuncOutcome> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let copts = crate::c::Options::for_image(image);
+    for sym in &image.symbols {
+        if sym.kind != SymKind::Func || !library_code(image, env, &sym.name) {
+            continue;
+        }
+        // One routine may have several names: it is verified under the one calls are known by.
+        let Some(known) = image.func_at(sym.addr) else { continue };
+        let name = known.name.as_str();
+        let Some(spec) = crate::library::spec(name) else {
+            continue;
+        };
+        let wanted = if opts.only.is_empty() {
+            relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name)
+        } else {
+            opts.only.iter().any(|o| o == name)
+        };
+        if !wanted || !seen.insert(sym.addr) {
+            continue;
+        }
+        let text = crate::library::source(name).expect("a routine with a text");
+        let Ok(lib) = crate::c::parse_text("<library>", &text, &copts) else {
+            continue;
+        };
+        let Some(fid) = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some()) else {
+            continue;
+        };
+        let mut lenv = CEnv::new(&lib, image);
+        lenv.aliasing = env.aliasing;
+        lenv.follow_code = true;
+        lenv.set_func(fid as u32, Some(known.addr & !1));
+        lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
+        // Not the whole budget of a function of the program, unless the routine is asked
+        // for by name: the routines that can be proved at all are proved with little, and
+        // the others (a division routine against the quotient) would take all of any.
+        let named = !opts.only.is_empty();
+        let o = Options {
+            only: Vec::new(),
+            cache: None,
+            jobs: 1,
+            dump: 0,
+            at: None,
+            work_limit: if named {
+                opts.work_limit
+            } else {
+                opts.work_limit.min(LIBRARY_WORK)
+            },
+            time_limit: if named {
+                opts.time_limit
+            } else {
+                opts.time_limit.min(Duration::from_secs(20))
+            },
+            ..opts.clone()
+        };
+        let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
+        r.cov.clear();
+        r.report.library = Some(spec.what);
+        r.report.detail = None;
+        if spec.kind == crate::library::Kind::Sign
+            && let Status::Mismatch(why) = &r.report.status
+        {
+            r.report.status = Status::Inconclusive(format!(
+                "not the reference implementation, and the contract leaves the returned value open ({why})"
+            ));
+        }
+        out.push(r);
+    }
+    out
 }
 
 /// Plain implementations of the library functions a program may define itself, as Thumb code
@@ -4924,6 +5137,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             env.set_func(f, Some(a));
         }
     }
+    env.veneers = veneers(image);
     crate::timing::mark("source environment");
     resolve_ambiguous(prog, image, &mut env, opts);
     aliases(prog, image, &mut env);
@@ -5149,6 +5363,22 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
+    // A linker stub is proved to be one by what its code does (see `veneers`).
+    for &at in env.veneers.keys() {
+        if let Some(s) = image.func_at(at) {
+            bytes.extend(at..at + s.size);
+        }
+    }
+    report.veneers = env.veneers.len();
+    let relied: BTreeSet<String> = (report.funcs.iter())
+        .flat_map(|f| f.modulo.iter().map(|m| m.0.clone()))
+        .filter(|n| library_code(image, &env, n))
+        .collect();
+    for o in library_routines(prog, image, &env, opts, &relied) {
+        bytes.extend(o.bytes);
+        report.funcs.push(o.report);
+    }
+    crate::timing::mark("library routines");
     crate::timing::mark("verify functions");
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
@@ -5159,6 +5389,13 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             m.1 = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
         }
     }
+    let trusted: BTreeSet<&String> = (report.funcs.iter())
+        .flat_map(|f| f.modulo.iter().map(|m| &m.0))
+        .filter(|n| !verdict.contains_key(*n) && library_code(image, &env, n))
+        .collect();
+    report.library_trusted = (trusted.into_iter())
+        .map(|n| (n.clone(), image.func(n).map_or(0, |s| s.size)))
+        .collect();
     // Proved outright: the greatest set of proved functions closed under "calls" (a
     // recursive function rests on itself, which is the usual induction).
     let mut solid: HashSet<String> = (report.funcs.iter())

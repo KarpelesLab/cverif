@@ -297,6 +297,15 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         json_str(verdict),
         r.score()
     );
+    let trusted: Vec<String> = (r.library_trusted.iter())
+        .map(|(n, size)| format!("{{\"name\":{},\"size\":{size}}}", json_str(n)))
+        .collect();
+    let _ = writeln!(
+        o,
+        "  \"library_trusted\": [{}],\n  \"linker_stubs\": {},",
+        trusted.join(","),
+        r.veneers
+    );
     let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
     let _ = writeln!(o, "  \"aliasing\": {},", json_str(r.aliasing));
     if let Some(sb) = image.static_base {
@@ -331,6 +340,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         }
         if f.assembly {
             let _ = write!(o, ",\"assembly\":true");
+        }
+        if let Some(what) = f.library {
+            let _ = write!(o, ",\"library\":{}", json_str(what));
         }
         let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
         for (j, m) in f.modulo.iter().enumerate() {

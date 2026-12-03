@@ -1187,8 +1187,66 @@ Symbol tables (`--symbols`, a link map, an ELF symbol table, the table
 address. Limits: a wrong copy whose own verification is refuted by the trial is
 not listed as such (its callers are); the copies of a function are verified for
 every argument unless the function is fitted to its callers, in which case the
-callers of all copies together are what it is fitted to; and a linker veneer
-(`__foo_veneer`) is still another name, not another address of `foo`.
+callers of all copies together are what it is fitted to.  (A linker veneer,
+`__foo_veneer`, is not a copy: a call to it is a call to `foo`, see "Linker
+stubs".)
+
+### Library routines without source
+
+A division on a core without a divide instruction is a call to `__aeabi_uidiv`; a struct
+assignment may be a call to `memcpy`.  The compiler knows what those routines do, and so
+does cverif: both sides are held to the meaning of the name (the quotient, the copied
+bytes), not to a call the source never wrote.  A result obtained that way rests on the code
+the image has under that name really doing that, and that code usually comes from libgcc,
+compiler-rt or the C library, with no source at hand.
+
+So each such routine of the image gets a verdict of its own, against what its name promises.
+`src/library.rs` states the contracts as a few lines of C each (`n / d`, a loop over bytes
+for `memset`), and the routine's machine code is verified against that text like any
+function against its source, following whatever other code it calls:
+
+```
+PROVED       __aeabi_llsl         24 bytes   1 paths  (library: 64-bit shift left)
+PROVED       memset               14 bytes   3 paths  (library: memset)
+INCONCLUSIVE __aeabi_uidiv       268 bytes   8 paths  return value: prover gave up  (library: unsigned 32-bit division)
+PROVED       shl64                 8 bytes   1 paths
+PROVED       udiv                  8 bytes   1 paths  (modulo __aeabi_uidiv: INCONCLUSIVE)
+PROVED       fadd                  8 bytes   1 paths  (modulo __aeabi_fadd: NOT VERIFIED)
+library trusted: __aeabi_fadd (1052 bytes) (results that rest on these names rest on code that was not verified)
+```
+
+* **PROVED**: for every argument the contract covers, the code returns and stores what the
+  contract says.  Callers rest on it as on any proved callee, and its bytes count as proved.
+* **MISMATCH**: the code does something else, with the arguments that show it.  Every result
+  that rests on the name says `modulo NAME: MISMATCH`, and the run fails.
+* **anything else**: not verified.  The callers stay `PROVED` for what they do themselves,
+  list the routine under `modulo`, and are not counted among the functions that rest only
+  on proved ones (`"unconditional": false` in the JSON).
+* A routine cverif models at call sites but has no contract text for (soft-float
+  arithmetic, 64-bit division) is listed as trusted, with its size.
+
+What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts)
+and library functions written as loops over bytes (the size-optimised C libraries).  Not
+proved: the division routines (libgcc's and compiler-rt's unrolled shift-and-subtract code
+against the quotient is beyond the solver), 64-bit multiplication on cores without a long
+multiply, and the word-at-a-time `memcpy`/`memset`/`strlen` of speed-optimised C libraries,
+whose loops do not pair with a loop over bytes.  `strcmp`, `strncmp` and `memcmp` promise
+only the sign of their result: they are compared with one conforming implementation, so they
+can be proved but are never reported as different on the returned value alone.
+
+A routine the program defines itself (its own `memcpy`) is verified against its own source
+like any function; whether that source does what the library function does is a separate
+question, answered the same way (see the `library:` line of the summary).
+
+### Linker stubs
+
+Where a call instruction cannot reach its target the linker puts a stub in between
+(`__f_veneer`: load the address, jump).  A call to a stub is a call to its target.  What
+makes a piece of code a stub is what it does, not what it is called: run with every
+register unknown, it reaches without a choice a jump to one fixed address, having changed
+nothing but `ip` (which the procedure call standard reserves for exactly this) and a
+scratch slot below the stack pointer.  Stubs proved to be that are followed through at
+every call, counted (`linker stubs: 3`), and their bytes are proved bytes.
 
 ### Assembly
 

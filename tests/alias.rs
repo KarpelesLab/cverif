@@ -312,8 +312,15 @@ fn division_routine_with_two_names() {
                 };
                 let r = verify(&prog, &image, &opts);
                 let wrong = ["", "qr", "sr"][mutant as usize];
-                assert_eq!(r.funcs.len(), 5);
-                for f in &r.funcs {
+                // (The routines themselves are placeholders, and are found not to divide:
+                // that is theirs to answer for, see tests/library.rs.  Here it is the
+                // callers that are looked at.)
+                assert!(
+                    (r.funcs.iter().filter(|f| f.library.is_some())).all(|f| matches!(f.status, Status::Mismatch(_))),
+                    "{level} mutant {mutant}"
+                );
+                assert_eq!(r.funcs.iter().filter(|f| f.library.is_none()).count(), 5);
+                for f in r.funcs.iter().filter(|f| f.library.is_none()) {
                     let what = format!("{level} mutant {mutant} modular={modular}: {}", f.name);
                     if f.name == wrong {
                         assert!(matches!(f.status, Status::Mismatch(_)), "{what} is {:?}", f.status);

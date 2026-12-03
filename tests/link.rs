@@ -430,7 +430,9 @@ fn per_object_coverage() {
         let crc = of("crc.");
         assert!(crc.1 > 0 && crc.1 <= crc.2, "{cov:?}");
         let lib = of("divsi3");
-        assert!(lib.1 == 0 && lib.2 > 100, "{cov:?}");
+        // (The division routine is verified against the quotient and not proved: only the
+        // paths of small quotients are.)
+        assert!(lib.1 < lib.2 && lib.2 > 100, "{cov:?}");
         assert_eq!(cov.iter().map(|c| c.2).sum::<usize>(), r.bin.1, "{cov:?}");
     }
 }
