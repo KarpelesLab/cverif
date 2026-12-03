@@ -402,7 +402,7 @@ impl Ctx {
             return match self.prover.prove(&mut self.tm, &all, goal) {
                 Verdict::Proved => Ok(()),
                 Verdict::Refuted(env) => Err(Some(env)),
-                Verdict::Unknown => Err(None),
+                Verdict::Unknown => self.check_plain(goal),
             };
         }
         // First what the standard itself guarantees, then the compiler's model as well.
@@ -410,7 +410,10 @@ impl Ctx {
         let strict = match self.prover.prove(&mut self.tm, &all, goal) {
             Verdict::Proved => return Ok(()),
             Verdict::Refuted(env) => Err(Some(env)),
-            Verdict::Unknown => Err(None),
+            Verdict::Unknown => match self.check_plain(goal) {
+                Ok(()) => return Ok(()),
+                e => e,
+            },
         };
         if !self.model_consistent() {
             return strict;
@@ -424,6 +427,15 @@ impl Ctx {
             }
             Verdict::Refuted(env) => Err(Some(env)),
             Verdict::Unknown => Err(None),
+        }
+    }
+
+    /// The solver gave up with the assumptions: they can be in its way, and what follows from
+    /// the path alone follows with them.  (A counterexample found here would ignore them.)
+    fn check_plain(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
+        match self.prover.prove(&mut self.tm, &self.pc, goal) {
+            Verdict::Proved => Ok(()),
+            _ => Err(None),
         }
     }
 

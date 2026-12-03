@@ -487,8 +487,12 @@ impl Prover {
     /// of the negated sum.  The terms must have been translated.
     fn sum_base(&mut self, ts: &[(T, u64)], w: usize) -> (Vec<Lit>, bool) {
         let m = mask(w as u8);
-        let top = 1u64 << (w - 1);
-        let neg = ts.first().is_some_and(|&(_, c)| c & m > top);
+        // The sign in which the first coefficient is the cheaper multiplier (-x rather than
+        // 0xffffffff * x, but 0x80000001 * x rather than -0x7fffffff * x).
+        let neg = ts.first().is_some_and(|&(_, c)| {
+            let (c, n) = (c & m, c.wrapping_neg() & m);
+            (n.count_ones(), n) < (c.count_ones(), c)
+        });
         let key: Box<[(T, u64)]> = if neg {
             ts.iter().map(|&(t, c)| (t, c.wrapping_neg() & m)).collect()
         } else {
