@@ -1083,6 +1083,10 @@ fn micropython_patch() {
     assert_eq!(different, ["list_pop"], "{}", describe(&c));
     assert!(got_only(&c, &["list_pop", "pyexec_friendly_repl"]), "{}", describe(&c));
     assert!(equivalent(&c) * 10 >= paired(&c) * 9, "{}", describe(&c));
+    // Measured: 628 equivalent, 614 of the 640 pairs settled by their instructions alone.
+    assert!(equivalent(&c) >= 620, "{}", row("", &c));
+    let same = (c.funcs.iter()).filter(|f| f.route == Route::SameInstructions).count();
+    assert!(same >= 600, "{same} pairs with the same instructions");
 }
 
 /// Several names for one piece of code.  Identical functions that the linker folds in one

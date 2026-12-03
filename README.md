@@ -663,18 +663,33 @@ run that reads it with `--symbols` says how many of its proved functions rest on
 user did not give and how many on names that are not proved either; this goes by the
 column, not by the header of the file. A table without that column cannot be told from one
 the build produced: it is the user's own statement and is trusted as any `--symbols` file
-is.
+is. The same run counts the binary coverage a second time without the code that is proved
+under a name that is not (`Binary coverage without the code under such names: ...`).
 
-Measured on the stripped MicroPython image (`-j 4`, 297 s): 426 functions named, 423 of them
-correctly; 64 `proved` (none wrong), 162 `conditional`, 105 `bounded`, 58 `by-data`, 34
-`by-calls`, 4 `ambiguous`, 2 `weak`. Two names were taken back; verification with the table
-then gives 327 proved and no mismatch (before these rules: 467 named, 461 correctly, 318
-proved, 10 mismatches, and `check_is_str_or_bytes`, whose body is empty in this
-configuration, "proved" at the address of `mp_obj_get_type`). The three wrong names that
-remain are two `bounded` ones and one `ambiguous` (`arg_looks_numeric` is the same code as
-`arg_looks_integer` in this configuration). Not found by content: objects that the
-source only declares and the linker defines (`_sdata`, `_ebss`, ...), which leaves start-up
-code bounded after a discovery where it is proved with the linker's table.
+A name that is `conditional` is proved given the names of the functions it calls; when those
+become proved, it is proved, and this is repeated until nothing changes. What remains is
+listed with the reason: `conditional on: mp_map_lookup (bounded; 18), ...` gives each name
+that conditional ones rest on, how that name stands, and how many rest on it.
+
+A symbol that the source only declares and the linker script defines (`_estack`, `_sdata`)
+has no content to find it by. It is reported as `inferred   _estack = 0x20002000 (...)`, and
+written to the table with that provenance, when the image holds an address where the
+initialised data of the source holds the symbol (the first word of a vector table), or
+when a function that uses it is proved with that address among the constants of its code.
+The second needs the proof: start-up code that is only bounded (see below) gives none.
+
+Measured on the stripped MicroPython image (`-j 4`, about 280 s): 412 functions named, 408
+of them correctly; about 60 `proved` (none wrong), 150 `conditional`, 100 `bounded`, 65
+`by-data`, 30 `by-calls`, 5 `ambiguous`. Two names were taken back; verification with the
+table then gives 311 proved and no mismatch. The conditional names rest on 109 others, most
+often `mp_map_lookup` (bounded; 18 rest on it) and `mp_printf` (conditional; 13). The wrong
+names that remain are `bounded` or `ambiguous` ones (`arg_looks_numeric` is the same code as
+`arg_looks_integer` in this configuration). No linker symbol is inferred on this image: its
+start-up code is assembly. On the small firmware of the tests `_estack` is inferred from the
+vector table; `_sdata`, `_edata`, `_sbss`, `_ebss` and `_sidata` are not, because the
+start-up function that uses them is only bounded on a raw image ("path limit; 0 paths
+proved"), also when the five are given with `--symbols`, while it is proved with the ELF
+file. That difference is not understood yet.
 
 ## Trying it on real firmware: MicroPython
 
