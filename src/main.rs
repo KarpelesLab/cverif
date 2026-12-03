@@ -576,8 +576,8 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     // A table that `--discover --emit-symbols` wrote is not a symbol table from the build:
     // the names in it are discovery's, and say so only in their comments.
     for p in &a.symbols {
-        let recovered = std::fs::read_to_string(p)
-            .is_ok_and(|t| t.starts_with("# symbol table recovered by cverif --discover"));
+        let recovered =
+            std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("# symbol table recovered by cverif --discover"));
         if recovered && discovery.is_none() {
             println!(
                 "note: {} is a symbol table recovered by --discover, not one from the build: names and \

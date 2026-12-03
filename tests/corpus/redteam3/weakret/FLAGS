@@ -1,0 +1,1 @@
+-fno-ipa-pure-const -fno-ipa-modref -w
