@@ -4704,11 +4704,20 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     more.sort_unstable();
     let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
     let copies = run_jobs(&addrs, opts.jobs, |a| {
+        let fid = env.copies[&a];
+        // (A routine written in assembly is compared with its text there as well.)
+        if let Some(text) = &prog.funcs[fid as usize].asm {
+            let name = copy_name(&prog.funcs[fid as usize].name, a);
+            return match crate::thumb::asm::parse(text) {
+                Ok(src) => assembly_outcome(image, &name, a, &src, &src.lines),
+                Err(e) => assembly_report(image, &name, a, Status::Unsupported(format!("assembly: {e}")), &[]),
+            };
+        }
         let at = Options {
             at: Some(a),
             ..opts.clone()
         };
-        verify_function(prog, image, &env, env.copies[&a], &at)
+        verify_function(prog, image, &env, fid, &at)
     });
     let fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
     outs.extend(copies);

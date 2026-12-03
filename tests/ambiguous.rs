@@ -414,3 +414,104 @@ fn compiler_clones() {
         eprintln!("skipping: no ARM toolchain");
     }
 }
+
+/// The same static function in two translation units, in an object file and in a raw image
+/// whose symbol table does not say which copy belongs to which file: both copies are
+/// verified and each caller is proved.
+#[test]
+fn a_copy_per_translation_unit() {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ambiguous");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ran = 0;
+    for tc in TCS {
+        for level in ["-Os", "-O2"] {
+            let uniq = format!(
+                "tu-{}{level}-{}-{}",
+                tc.name,
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut objs = Vec::new();
+            for f in ["tu1.c", "tu2.c", "bar.c"] {
+                let o = dir.join(format!("{uniq}-{f}.o"));
+                let ok = run(Command::new(tc.cc)
+                    .args(tc.flags)
+                    .args(["-ffreestanding", "-c", level])
+                    .arg(corpus(f))
+                    .arg("-o")
+                    .arg(&o));
+                if ok.is_some() {
+                    objs.push(o);
+                }
+            }
+            let joined = dir.join(format!("{uniq}.o"));
+            let elf = dir.join(format!("{uniq}.elf"));
+            let bin = dir.join(format!("{uniq}.bin"));
+            if objs.len() != 3
+                || run(Command::new("arm-none-eabi-ld")
+                    .arg("-r")
+                    .args(&objs)
+                    .arg("-o")
+                    .arg(&joined))
+                .is_none()
+                || run(Command::new("arm-none-eabi-ld")
+                    .args(["-Ttext=0x8000", "-Tbss=0x20000100", "-e", "first"])
+                    .args(&objs)
+                    .arg("-o")
+                    .arg(&elf))
+                .is_none()
+                || run(Command::new("arm-none-eabi-objcopy")
+                    .args(["-O", "binary", "-j", ".text"])
+                    .arg(&elf)
+                    .arg(&bin))
+                .is_none()
+            {
+                eprintln!("skipping: {} {level} cannot build", tc.name);
+                continue;
+            }
+            ran += 1;
+            let nm = String::from_utf8(run(Command::new("arm-none-eabi-nm").arg("-S").arg(&elf)).unwrap()).unwrap();
+            let images = [
+                cverif::inputs::load(&std::fs::read(&joined).unwrap(), 0, &[], &[], None).unwrap(),
+                cverif::inputs::load(&std::fs::read(&bin).unwrap(), BASE, &[], &[nm], None).unwrap(),
+            ];
+            for (i, image) in images.iter().enumerate() {
+                let copts = cverif::c::Options::for_image(image);
+                let prog = cverif::c::parse_files(&[corpus("tu1.c"), corpus("tu2.c")], &copts).expect("parse C");
+                let opts = Options {
+                    jobs: 2,
+                    work_limit: 30_000,
+                    ..Default::default()
+                };
+                let r = verify(&prog, image, &opts);
+                let what = format!("{} {level} image {i}", tc.name);
+                for f in &r.funcs {
+                    assert!(
+                        matches!(f.status, Status::Proved),
+                        "{what}: {} is {:?}",
+                        f.name,
+                        f.status
+                    );
+                }
+                let copies: Vec<u32> = (r.funcs.iter())
+                    .filter(|f| f.name.starts_with("twice"))
+                    .map(|f| f.addr)
+                    .collect();
+                assert_eq!(
+                    copies.len(),
+                    2,
+                    "{what}: {:?}",
+                    r.funcs.iter().map(|f| &f.name).collect::<Vec<_>>()
+                );
+                assert_ne!(copies[0], copies[1], "{what}");
+                for name in ["first", "second"] {
+                    assert!(func(&r, name).unconditional, "{what}: {name}");
+                }
+            }
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no ARM toolchain");
+    }
+}
