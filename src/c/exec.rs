@@ -3039,7 +3039,9 @@ impl<'a> CExec<'a> {
             // A function of the program that is compared as a call returns what its source
             // says: where that is plainly one of its parameters, the caller's compiler knew.
             .or_else(|| {
-                let k = opaque.then(|| p.returns_param(fid)).flatten()?;
+                // (Not of a definition the linker may replace: the one that runs may differ.)
+                let fixed = !self.env.replaceable.get(fid as usize).copied().unwrap_or(false);
+                let k = (opaque && fixed).then(|| p.returns_param(fid)).flatten()?;
                 vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
             });
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
