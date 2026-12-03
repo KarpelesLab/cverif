@@ -2021,6 +2021,20 @@ struct SegInit {
     m_mem: Mem,
     /// Prefix of the symbols standing for unknown flags.
     tag: String,
+    /// Locals of the source that external code can reach at the start, and where the binary
+    /// keeps them.
+    exposed: Vec<ExposedLocal>,
+}
+
+/// A local object of the source whose address external code has seen, with the place the
+/// binary gives it: `at` bytes from the stack pointer at function entry.
+#[derive(Clone, Debug, PartialEq)]
+struct ExposedLocal {
+    base: T,
+    at: i64,
+    size: u32,
+    align: u32,
+    name: String,
 }
 
 /// What a proof segment is: where it starts and where it may end besides the function's return.
@@ -2043,6 +2057,11 @@ struct SegEnd<'a> {
     cut: Option<(usize, u32)>,
     cx: CExec<'a>,
     m: Machine,
+    /// Where the binary keeps the locals external code can reach: (object, offset from the
+    /// entry stack pointer, size).
+    bound: Vec<(T, i64, u32)>,
+    /// Objects of dynamic size were bound too.
+    bound_dynamic: bool,
 }
 
 fn cut_error(what: &str) -> Stop {
@@ -2076,6 +2095,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         Some(init) => {
             cx.mem = init.c_mem.clone();
+            cx.set_escaped(init.exposed.iter().map(|e| e.base).collect());
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
@@ -2164,6 +2184,29 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut k = 0usize;
     let mut helper_calls = 0usize;
     let mut esc = Escapes::default();
+    if let Some(init) = ctl.init {
+        // The segment starts with these locals already visible to external code, at the
+        // places the relation of the cut point gives them.  The source's object and the
+        // binary's stack slot are the same memory, as after the call that first exposed one.
+        for e in &init.exposed {
+            let sp0 = job.regs[13];
+            let bb = ctx.tm.add_const(sp0, e.at as u64);
+            let name = e.name.trim_start_matches('&');
+            aligned(ctx, bb, e.align, name, "loop head")?;
+            esc.map.insert(e.base, (bb, e.at, e.size));
+            can_bind(ctx, e.base, bb, name, "loop head")?;
+            let same = ctx.tm.eq(e.base, bb);
+            ctx.pc.push(same);
+            ctx.bound.insert(e.base);
+            ctx.bound.insert(sp0);
+            m.mem.exposed.push(Exposed {
+                base: bb,
+                size: e.size,
+                dyn_size: None,
+                since: 0,
+            });
+        }
+    }
     // Calls that may return twice made so far: (return address, position in the machine's
     // trace of stack accesses, callee, the symbol standing for the value returned).
     let mut rt_sites: Vec<(u32, usize, String, Option<T>, usize)> = Vec::new();
@@ -2458,6 +2501,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     cut: Some((b, pc)),
                     cx,
                     m,
+                    bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                    bound_dynamic: !esc.dynamic.is_empty(),
                 });
             }
             ref e @ (Exit::Trap | Exit::Hang) => {
@@ -2620,7 +2665,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     insns: m.covered.clone(),
                     data: m.data_covered.clone(),
                 };
-                return Ok(SegEnd { res, cut: None, cx, m });
+                return Ok(SegEnd {
+                    res,
+                    cut: None,
+                    cx,
+                    m,
+                    bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+                    bound_dynamic: !esc.dynamic.is_empty(),
+                });
             }
         }
     }
@@ -2640,7 +2692,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         insns: m.covered.clone(),
         data: m.data_covered.clone(),
     };
-    Ok(SegEnd { res, cut: None, cx, m })
+    Ok(SegEnd {
+        res,
+        cut: None,
+        cx,
+        m,
+        bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
+        bound_dynamic: !esc.dynamic.is_empty(),
+    })
 }
 
 struct FuncOutcome {

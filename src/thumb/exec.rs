@@ -63,6 +63,11 @@ pub type Blocks = HashMap<u32, (String, Option<Reg>, u32)>;
 
 pub struct Machine {
     pub regs: [T; 16],
+    /// Registers the code read before writing them since this machine started (bit per
+    /// register), and those it has written.  Reads made outside the instruction semantics
+    /// (arguments of a call, the result) are not recorded.
+    pub first_reads: std::cell::Cell<u16>,
+    written: u16,
     pub mem: Mem,
     /// Executed instructions (address, length) on this path.
     pub covered: Vec<(u32, u8)>,
@@ -228,6 +233,8 @@ impl Machine {
         let v = ctx.named_sym("flag.v", 1);
         Machine {
             regs,
+            first_reads: std::cell::Cell::new(0),
+            written: 0,
             mem: Mem::default(),
             covered: Vec::new(),
             data_covered: Vec::new(),
@@ -613,16 +620,24 @@ impl Machine {
         if r == 15 {
             ctx.tm.konst(32, self.pc.wrapping_add(4) as u64)
         } else {
+            if self.written >> r & 1 == 0 {
+                self.first_reads.set(self.first_reads.get() | 1 << r);
+            }
             self.regs[r as usize]
         }
     }
 
+    /// Write a register other than the PC.
+    fn put(&mut self, r: Reg, v: T) {
+        self.written |= 1 << r;
+        self.regs[r as usize] = v;
+    }
     /// Write a register; writing the PC is a jump.
     fn set(&mut self, r: Reg, v: T) -> Flow {
         if r == 15 {
             Flow::Jump(v)
         } else {
-            self.regs[r as usize] = v;
+            self.put(r, v);
             Flow::Next
         }
     }
@@ -1272,8 +1287,8 @@ impl Machine {
                     p = ctx.tm.add(p, acc);
                 }
                 let (lo, hi) = (ctx.tm.extract(p, 0, 32), ctx.tm.extract(p, 32, 32));
-                self.regs[rdlo as usize] = lo;
-                self.regs[rdhi as usize] = hi;
+                self.put(rdlo, lo);
+                self.put(rdhi, hi);
                 Flow::Next
             }
             Op::Div { signed, rd, rn, rm } => {
@@ -1286,7 +1301,7 @@ impl Machine {
                 let v = self.rd_mem(ctx, image, a, size);
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 self.exchange = rt == 15;
                 self.set(rt, v)
@@ -1299,7 +1314,7 @@ impl Machine {
                 self.wr_mem(ctx, a, size, v);
                 self.sp_store = false;
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 Flow::Next
             }
@@ -1309,10 +1324,10 @@ impl Machine {
                 let v1 = self.rd_mem(ctx, image, a, 4);
                 let v2 = self.rd_mem(ctx, image, a2, 4);
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
-                self.regs[rt as usize] = v1;
-                self.regs[rt2 as usize] = v2;
+                self.put(rt, v1);
+                self.put(rt2, v2);
                 Flow::Next
             }
             Op::StoreDual { rt, rt2, addr } => {
@@ -1324,7 +1339,7 @@ impl Machine {
                 self.wr_mem(ctx, a2, 4, v2);
                 self.sp_store = false;
                 if let Some((r, nv)) = wb {
-                    self.regs[r as usize] = nv;
+                    self.put(r, nv);
                 }
                 Flow::Next
             }
@@ -1352,7 +1367,7 @@ impl Machine {
                     }
                 }
                 if wback {
-                    self.regs[rn as usize] = end;
+                    self.put(rn, end);
                 }
                 let mut flow = Flow::Next;
                 for (r, v) in vals {
@@ -1389,7 +1404,7 @@ impl Machine {
                 }
                 self.sp_store = false;
                 if wback {
-                    self.regs[rn as usize] = end;
+                    self.put(rn, end);
                 }
                 Flow::Next
             }

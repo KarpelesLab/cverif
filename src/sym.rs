@@ -236,6 +236,12 @@ impl Ctx {
         t
     }
 
+    /// The unknown `t` may hold anything a running path can have computed, the address of an
+    /// object exposed to external code included.
+    pub fn mark_young(&mut self, t: T) {
+        self.births.insert(t, 0);
+    }
+
     /// Symbols created while a path runs are named after the event that produces them:
     /// `ret{k}:…` and `esc{k}:…` exist from snapshot `k + 1`; register garbage after a call
     /// (`clob…`) and values read from volatile objects (`vol…`) are treated as always new.

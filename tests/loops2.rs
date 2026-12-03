@@ -212,6 +212,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (19, "q_parse_uint"),
     (20, "q_decode_uint"),
     (21, "q_seq_equal"),
+    (22, "q_iter_all"),
+    (23, "q_buf_keep"),
+    (24, "q_buf_put"),
 ];
 
 /// Proved by induction with every compiler tried when optimising for size.

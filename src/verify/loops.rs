@@ -112,6 +112,10 @@ enum Cand {
     /// state (the index is into `Cut::exprs`): what the compiler computed once and kept, such
     /// as the address of the element a loop is at, or a value loaded before the loop.
     Val(usize, View),
+    /// A cell of the binary's frame holds the bytes of the source's object `.0` at offset
+    /// `.1`: the object is visible to external code and the two are the same memory.  Bytes
+    /// the source never wrote are indeterminate there, and the cell may hold anything.
+    Obj(T, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +157,13 @@ struct Cut {
     m_locs: Vec<Loc>,
     /// Private objects of the source whose every byte is a location.
     c_full: HashSet<T>,
+    /// Locals of the source external code can reach at some arrival, and where the binary
+    /// keeps them.  At an arrival where one is not exposed yet, nothing is lost by treating it
+    /// as exposed already: the step then covers more states than occur.
+    exposed: Vec<ExposedLocal>,
+    /// Callee-saved registers that hold a stack address at some arrival and about which the
+    /// relation says nothing: the code must not read them before writing them.
+    stale: u16,
     /// The branch that leads into the cut block, known to have been taken on arrival.
     pred: Option<(usize, bool)>,
     pred_exprs: Vec<(Expr, bool)>,
@@ -691,6 +702,8 @@ struct Explored {
     /// What held on the explored path (path condition and assumptions), to compare the values
     /// seen along it.
     known: Vec<T>,
+    /// Where the binary kept the locals external code could reach on that path.
+    bound: Vec<(T, i64, u32)>,
 }
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -807,7 +820,23 @@ fn explore(
         m: end.m.cut_snaps,
         back,
         known,
+        bound: end.bound,
     })
+}
+
+/// Cover the binary's cells of an exposed local with locations that hold the object's bytes.
+fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) {
+    m_cover.add(m_locs, sp0, e.at, e.size);
+    for l in m_locs.iter_mut() {
+        if let Place::Mem { base, off, size } = l.place
+            && base == sp0
+            && off >= e.at
+            && off + size as i64 <= e.at + e.size as i64
+        {
+            l.cands = vec![Cand::Obj(e.base, off - e.at)];
+            l.active = 0;
+        }
+    }
 }
 
 /// Build the cut point (block, address) with the facts suggested by the explored path.
@@ -864,6 +893,31 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         for (base, off, size) in extents(ctx, &m.mem, &none)? {
             m_cover.add(&mut m_locs, base, off, size);
         }
+    }
+    // Locals external code can reach at an arrival seen, with the binary's cells for them.
+    let mut exposed: Vec<ExposedLocal> = Vec::new();
+    for c in &all {
+        for e in &c.mem.exposed {
+            if exposed.iter().any(|x| x.base == e.base) {
+                continue;
+            }
+            let (_, at, size) = *ex.bound.iter().find(|b| b.0 == e.base)?;
+            let i = (0..f.locals.len())
+                .find(|&i| ctx.private_base(&format!("&{}.{}#{i}@1", f.name, f.locals[i].name)) == e.base)?;
+            if e.dyn_size.is_some() || !c_full.contains(&e.base) {
+                return None;
+            }
+            exposed.push(ExposedLocal {
+                base: e.base,
+                at,
+                size,
+                align: p.align_of(f.locals[i].ty).clamp(1, 8),
+                name: format!("&{}.{}#{i}@1", f.name, f.locals[i].name),
+            });
+        }
+    }
+    for e in &exposed {
+        expose(&mut m_locs, &mut m_cover, job.regs[13], e);
     }
     // Values at the first and second arrival.
     let cv1: Vec<T> = c_locs.iter().map(|l| c_read(ctx, job, &c1.mem, l.place)).collect();
@@ -923,6 +977,9 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     for (i, l) in m_locs.iter_mut().enumerate() {
         let w = l.width();
         let steady = mv2.as_ref().is_none_or(|v| v[i] == mv1[i]);
+        if matches!(l.cands.first(), Some(Cand::Obj(..))) {
+            continue;
+        }
         if steady {
             l.cands.push(Cand::Inv(mv1[i]));
         }
@@ -1031,6 +1088,8 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
         c_locs,
         m_locs,
         c_full,
+        exposed,
+        stale: 0,
         pred,
         pred_exprs,
         exprs,
@@ -1083,6 +1142,7 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
 fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], w: u8) -> Option<T> {
     match cand {
         Cand::Inv(v) => Some(*v),
+        Cand::Obj(..) => None,
         Cand::Val(k, view) => apply_view(ctx, (*evals.get(*k)?)?, *view, w),
         Cand::Rel(j, view) => apply_view(ctx, cvals[*j], *view, w),
         Cand::Lin(j, view, a, b) => {
@@ -1103,8 +1163,46 @@ fn holds(ctx: &mut Ctx, a: T, b: T) -> bool {
 
 /// Both sides arrived at the cut point: check every fact of the relation in the state reached.
 fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
-    if end.cx.has_escaped() {
-        return Err(fail("a local object is visible to external code at the loop head"));
+    if end.bound_dynamic {
+        return Err(fail(
+            "an object of dynamic size is visible to external code at the loop head",
+        ));
+    }
+    for (base, dynamic) in end.cx.escaped_objects() {
+        let place = end.bound.iter().find(|b| b.0 == base);
+        if let Some(e) = cut.exposed.iter().find(|e| e.base == base) {
+            // The step assumes the object where the relation says it is.
+            if place.is_some_and(|b| b.1 != e.at) {
+                return Err(fail(
+                    "a local object visible to external code is at another place in the frame",
+                ));
+            }
+            continue;
+        }
+        // One more object to carry across the cut point, if it is the function's own local
+        // at a fixed place of the frame.
+        let (Some(&(_, at, size)), None, true) = (place, dynamic, cut.c_full.contains(&base)) else {
+            return Err(fail("a local object is visible to external code at the loop head"));
+        };
+        let Some((_, align, name)) = end.cx.object(base) else {
+            return Err(fail("a local object is visible to external code at the loop head"));
+        };
+        let e = ExposedLocal {
+            base,
+            at,
+            size,
+            align,
+            name,
+        };
+        let mut m_cover = Cover::default();
+        for l in &cut.m_locs {
+            if let Place::Mem { base, off, size } = l.place {
+                m_cover.0.entry(base).or_default().extend(off..off + size as i64);
+            }
+        }
+        expose(&mut cut.m_locs, &mut m_cover, job.regs[13], &e);
+        cut.exposed.push(e);
+        cut.grew = true;
     }
     // Private memory written anywhere must be a location, so that the step starts from a
     // state in which it is unknown.
@@ -1174,6 +1272,15 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         let l = &cut.m_locs[i];
         let got = m_read(ctx, job, &end.m.regs, &end.m.mem, l.place);
         match l.cands.get(l.active) {
+            Some(&Cand::Obj(base, off)) => {
+                let Place::Mem { size, .. } = l.place else {
+                    unreachable!("a cell of the frame")
+                };
+                let want = c_read(ctx, job, &end.cx.mem, Place::Mem { base, off, size });
+                if !ctx.mentions_uninit(want) && !holds(ctx, got, want) {
+                    cut.fail_m.insert(i);
+                }
+            }
             Some(cand) => {
                 let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
                     Some(want) => holds(ctx, got, want),
@@ -1192,9 +1299,22 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
             None => {
                 if may_point_private(ctx, got) {
-                    return Err(fail(
-                        "a stack address changes in the loop in a way that is not understood",
-                    ));
+                    // A stack address left in a callee-saved register is harmless as long
+                    // as the code overwrites the register before reading it: the step is
+                    // checked for that.
+                    match l.place {
+                        Place::Reg(r @ 4..=11) => {
+                            if cut.stale >> r & 1 == 0 {
+                                cut.stale |= 1 << r;
+                                cut.grew = true;
+                            }
+                        }
+                        _ => {
+                            return Err(fail(
+                                "a stack address changes in the loop in a way that is not understood",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1298,6 +1418,16 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         c_mem.epoch = fresh_epoch;
         m_mem.epoch = fresh_epoch;
     }
+    // With locals visible to external code, an unknown value may be the address of one.
+    let open = !cut.exposed.is_empty();
+    for e in &cut.exposed {
+        c_mem.exposed.push(Exposed {
+            base: e.base,
+            size: e.size,
+            dyn_size: None,
+            since: 0,
+        });
+    }
     let mut cvals = Vec::with_capacity(cut.c_locs.len());
     for (i, l) in cut.c_locs.iter().enumerate() {
         let Place::Mem { base, off, size } = l.place else {
@@ -1305,7 +1435,13 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         };
         let v = match l.cands.get(l.active) {
             Some(cand) => expected(ctx, cand, &cvals, &[], size * 8)?,
-            None => ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8),
+            None => {
+                let v = ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8);
+                if open {
+                    ctx.mark_young(v);
+                }
+                v
+            }
         };
         let a = ctx.tm.add_const(base, off as u64);
         ctx.mem_write(&mut c_mem, a, size, v);
@@ -1316,8 +1452,20 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     for (i, l) in cut.m_locs.iter().enumerate() {
         let w = l.width();
         let v = match l.cands.get(l.active) {
+            Some(&Cand::Obj(base, off)) => {
+                let Place::Mem { size, .. } = l.place else {
+                    unreachable!("a cell of the frame")
+                };
+                c_read(ctx, job, &c_mem, Place::Mem { base, off, size })
+            }
             Some(cand) => expected(ctx, cand, &cvals, &evals, w)?,
-            None => ctx.named_sym(&format!("{tag}.m{i}.{w}"), w),
+            None => {
+                let v = ctx.named_sym(&format!("{tag}.m{i}.{w}"), w);
+                if open {
+                    ctx.mark_young(v);
+                }
+                v
+            }
         };
         match l.place {
             Place::Reg(r) => regs[r as usize] = v,
@@ -1334,6 +1482,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         m_regs: regs,
         m_mem,
         tag,
+        exposed: cut.exposed.clone(),
     })
 }
 
@@ -1386,6 +1535,13 @@ fn attempt_in(ctx: &mut Ctx, job: &Job, pre: &[T], cuts: &mut [Cut], depth: usiz
                 };
                 match run_seg(ctx, job, &ctl) {
                     Ok(mut end) => {
+                        if let Some(j) = start
+                            && end.m.first_reads.get() & cuts[j].stale != 0
+                        {
+                            return Err(fail(
+                                "a stack address changes in the loop in a way that is not understood",
+                            ));
+                        }
                         if let Some((b, pc)) = end.cut {
                             let j = blocks.iter().position(|&x| x == b).expect("a cut block");
                             if cuts[j].m_pc != pc {
@@ -1628,6 +1784,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                                         Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
                                         Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
                                         Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
+                                        Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
                                         Cand::Lin(j, _, a, b) => {
                                             format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))
                                         }

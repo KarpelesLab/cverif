@@ -3706,6 +3706,28 @@ impl<'a> CExec<'a> {
         r
     }
 
+    /// Local objects external code can reach: those handed over and those it may still point into.
+    pub fn escaped_objects(&self) -> Vec<(T, Option<T>)> {
+        let mut out: Vec<(T, Option<T>)> = self.mem.exposed.iter().map(|e| (e.base, e.dyn_size)).collect();
+        for &b in &self.escaped {
+            if !out.iter().any(|o| o.0 == b) {
+                out.push((b, self.dyn_objs.get(&b).copied()));
+            }
+        }
+        out
+    }
+
+    /// Start with these local objects already handed over to external code.
+    pub fn set_escaped(&mut self, bases: Vec<T>) {
+        self.escaped = bases;
+    }
+
+    /// Size, alignment and name of a live local object.
+    pub fn object(&self, base: T) -> Option<(u32, u32, String)> {
+        let (size, name) = self.objs.get(&base)?.clone();
+        Some((size, self.obj_aligns.get(&base).copied().unwrap_or(4), name))
+    }
+
     /// Are there local objects whose address an external function has seen?
     pub fn has_escaped(&self) -> bool {
         !self.escaped.is_empty() || !self.mem.exposed.is_empty()

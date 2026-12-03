@@ -348,3 +348,65 @@ int q_seq_equal(void **a, size_t na, void **b, size_t nb) {
     }
     return 1;
 }
+
+/* ---- the iterator protocol: a buffer handed over before the loop, a call feeds the exit ---- */
+
+typedef struct iterbuf {
+    void *slot[3];
+} iterbuf_t;
+
+extern void *ext_getiter(void *o, iterbuf_t *buf);
+
+int q_iter_all(void *o) {
+    iterbuf_t buf;
+    void *it = ext_getiter(o, &buf);
+    void *item;
+    size_t n = 0;
+    while ((item = ext_next(it)) != NULL) {
+#if MUTANT == 22
+        if (!ext_pred(item) && n != 13) {
+#else
+        if (!ext_pred(item)) {
+#endif
+            return 0;
+        }
+        n++;
+    }
+    return 1;
+}
+
+/* ---- the loop writes a buffer the callee can read: every call must see the new contents ---- */
+
+unsigned q_buf_keep(size_t n) {
+    uint8_t buf[8];
+    unsigned s = 0;
+    buf[7] = 1;
+    for (size_t i = 0; i < n; i++) {
+        ext_fill(buf, 4);
+        s += buf[0] + buf[7];
+#if MUTANT == 23
+        if (i != 9) {
+            buf[7] = (uint8_t)i;
+        }
+#else
+        buf[7] = (uint8_t)i;
+#endif
+    }
+    return s;
+}
+
+/* ---- two calls per iteration around an exposed buffer ---- */
+
+void q_buf_put(size_t n) {
+    uint8_t buf[4];
+    for (size_t i = 0; i < n; i++) {
+        ext_fill(buf, sizeof(buf));
+#if MUTANT == 24
+        if (i != 11) {
+            ext_put(buf[0]);
+        }
+#else
+        ext_put(buf[0]);
+#endif
+    }
+}
