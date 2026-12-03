@@ -957,11 +957,15 @@ fn micropython_stripped() {
         defines.push(("_FORTIFY_SOURCE".into(), level));
     }
     let base = truth.segments.iter().map(|s| s.addr).min().unwrap();
+    // A raw image records no core, and without one only ARMv6-M code is executed: the core
+    // is named, as `--cpu cortex-m4` would (the ELF's build attributes say which).
+    let profile = truth.profile;
     let (d, r) = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
             let mut dopts = cverif::discover::Options::default();
-            let image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
+            let mut image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
+            image.profile = profile;
             let copts = cverif::c::Options {
                 include_dirs,
                 defines,
