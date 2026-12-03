@@ -220,6 +220,32 @@ fn a_function_written_in_assembly_in_a_c_file() {
     }
 }
 
+/// A literal load written `ldr rX, [pc, #n]` is the load of the word at Align(pc + 4, 4) + n,
+/// which is how the binary's instruction reads.
+#[test]
+fn literal_loads_written_with_their_offset() {
+    if !have_gcc() {
+        return;
+    }
+    let c = std::fs::read_to_string(corpus("litload.c")).unwrap();
+    for cpu in ["-march=armv6-m", "-mcpu=cortex-m3"] {
+        let image = build(&c, "c", &[cpu]);
+        let r = check(&image, &[corpus("litload.c")], &[]);
+        for f in ["litload", "litload_odd"] {
+            assert_eq!(*status(&r, f), Status::Proved, "{cpu}\n{}", describe(&r));
+        }
+        for (mutant, f) in [(1, "litload"), (2, "litload"), (3, "litload"), (4, "litload_odd")] {
+            let image = build(&c, "c", &[cpu, &format!("-DMUTANT={mutant}")]);
+            let r = check(&image, &[corpus("litload.c")], &[]);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{cpu} mutant {mutant}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// Inline assembly in the middle of C: a statement that never falls through is the end of
 /// the path, reached with the operand and the memory the source says; `ldr sp, =symbol` at
 /// the start of a naked function switches stacks and the C that follows is verified.

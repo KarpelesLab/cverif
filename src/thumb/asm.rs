@@ -1359,8 +1359,33 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             Item::Insn(op, sym) => {
                 let b = read(pc, 4).or_else(|_| read(pc, 2))?;
                 let insn = decode(b, pc, it_left > 0).unwrap();
-                let (have, target) = untarget(canon(insn.op));
-                let want = canon(*op);
+                let (mut have, mut target) = untarget(canon(insn.op));
+                let mut want = canon(*op);
+                // A load written `[pc, #n]` is the literal load of the word at
+                // Align(pc + 4, 4) + n: the address the binary's instruction has.
+                if let Op::Load {
+                    rt,
+                    size,
+                    signed,
+                    addr:
+                        Addr::Base {
+                            rn: 15,
+                            offset: Offset::Imm(n),
+                            index: true,
+                            wback: false,
+                        },
+                } = want
+                    && sym.is_none()
+                    && target.is_some()
+                    && matches!(have, Op::Load { .. })
+                {
+                    let addr = Addr::Lit(((pc + 4) & !3).wrapping_add(n as u32));
+                    want = Op::Load { rt, size, signed, addr };
+                    // (compared with its address; the word loaded is data of the routine,
+                    // compared where the source writes it)
+                    have = canon(insn.op);
+                    target = None;
+                }
                 // (The older syntax: `mov` between low registers is `adds rd, rm, #0`.)
                 let low_mov = match want {
                     Op::Dp {
