@@ -438,3 +438,31 @@ int q_cmp_swapped(int op, void **a, size_t na, void **b, size_t nb) {
     }
     return na != nb;
 }
+
+/* ---- two walking pointers and an index; where the bytes are depends on the path in ---- */
+
+extern const uint8_t *ext_bytes(void *o);
+extern uint8_t *ext_buf(size_t n);
+
+uint8_t *q_map_bytes(int (*op)(int), obj_t *o, int boxed) {
+    const uint8_t *src;
+    size_t len;
+    if (boxed) {
+        src = ext_bytes(o);
+        len = o->len;
+    } else {
+        src = (const uint8_t *)o->items;
+        len = o->alloc;
+    }
+    uint8_t *dst = ext_buf(len);
+    uint8_t *p = dst;
+    for (size_t i = 0; i < len; i++) {
+#if MUTANT == 26
+        *p++ = (uint8_t)op(src[i == 12]);
+        src++;
+#else
+        *p++ = (uint8_t)op(*src++);
+#endif
+    }
+    return dst;
+}

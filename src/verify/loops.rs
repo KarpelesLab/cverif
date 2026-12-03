@@ -116,6 +116,11 @@ enum Cand {
     /// the value of another source location or of an expression of the source: a pointer
     /// that walks an array whose address is not the same on every path into the loop.
     Lin2(usize, View, u64, Base, u64),
+    /// A location holds `a * (source location .0) + sign * (source location .2) + d`: two
+    /// variables of the source that both move, or a difference of them (an index kept as
+    /// the distance between two pointers), plus a third that does not move when `.4` names
+    /// one (the end of an array as pointer - index + length).
+    Two(usize, u64, usize, bool, Option<usize>, u64),
     /// A cell of the binary's frame holds the bytes of the source's object `.0` at offset
     /// `.1`: the object is visible to external code and the two are the same memory.  Bytes
     /// the source never wrote are indeterminate there, and the cell may hold anything.
@@ -839,6 +844,53 @@ fn explore(
     })
 }
 
+/// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
+/// the two arrivals seen, over the first `n` source locations (values at the first arrival
+/// and their change; None where the change is not a constant).
+fn two_term(ctx: &mut Ctx, t: T, dt: i64, cv: &[T], dc: &[Option<i64>], n: usize) -> Vec<Cand> {
+    let mut out = Vec::new();
+    let mut tried = 0;
+    for j in 0..n {
+        let Some(dj) = dc[j].filter(|&d| d != 0) else { continue };
+        for k in 0..n {
+            let Some(dk) = dc[k] else { continue };
+            if k == j || ctx.tm.as_const(cv[k]).is_some() {
+                continue;
+            }
+            for neg in [false, true] {
+                // (a fixed base added is the one-variable form with a base)
+                if dk == 0 && !neg {
+                    continue;
+                }
+                let rest = dt - if neg { -dk } else { dk };
+                if rest == 0 || rest % dj != 0 || !(-16..=16).contains(&(rest / dj)) || tried >= 48 {
+                    continue;
+                }
+                tried += 1;
+                let a = (rest / dj) as u64 & 0xffff_ffff;
+                let scaled = ctx.tm.scale(cv[j], a);
+                let part = if neg {
+                    ctx.tm.sub(scaled, cv[k])
+                } else {
+                    ctx.tm.add(scaled, cv[k])
+                };
+                let rest = ctx.tm.sub(t, part);
+                if let Some(d) = ctx.tm.as_const(rest) {
+                    out.push(Cand::Two(j, a, k, neg, None, d));
+                } else if let Some((x, d)) = (0..n).find_map(|x| {
+                    let fixed = x != j && x != k && dc[x] == Some(0) && ctx.tm.as_const(cv[x]).is_none();
+                    let d = if fixed { ctx.tm.const_diff(rest, cv[x]) } else { None };
+                    d.map(|d| (x, d))
+                }) {
+                    out.push(Cand::Two(j, a, k, neg, Some(x), d));
+                }
+            }
+        }
+    }
+    out.truncate(3);
+    out
+}
+
 /// Cover the binary's cells of an exposed local with locations that hold the object's bytes.
 fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) {
     m_cover.add(m_locs, sp0, e.at, e.size);
@@ -961,6 +1013,16 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
     let ev1: Vec<Option<T>> = exprs.iter().map(|e| value_of(ctx, job, &c1.mem, e)).collect();
     let ev2: Option<Vec<Option<T>>> =
         second.map(|(c2, _)| exprs.iter().map(|e| value_of(ctx, job, &c2.mem, e)).collect());
+    // How much each 32-bit source location changed between the two arrivals, where that is a constant.
+    let dc: Vec<Option<i64>> = (0..c_locs.len())
+        .map(|i| {
+            let c2 = cv2.as_ref()?;
+            if ctx.tm.width(cv1[i]) != 32 {
+                return None;
+            }
+            ctx.tm.const_diff(c2[i], cv1[i]).map(|d| crate::term::sext64(d, 32))
+        })
+        .collect();
     for i in 0..c_locs.len() {
         if cv2.as_ref().is_none_or(|v| v[i] == cv1[i]) {
             c_locs[i].cands.push(Cand::Inv(cv1[i]));
@@ -987,6 +1049,10 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
             let scaled = ctx.tm.scale(cv1[j], a);
             let b = ctx.tm.sub(cv1[i], scaled);
             c_locs[i].cands.push(Cand::Lin(j, View::Same, a, b));
+        }
+        if w == 32 {
+            let more = two_term(ctx, cv1[i], crate::term::sext64(di, 32), &cv1, &dc, i);
+            c_locs[i].cands.extend(more);
         }
     }
     let mut asks = 0;
@@ -1070,6 +1136,15 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                 }
             }
         }
+        // A combination of two source variables that move.
+        if w == 32
+            && let Some(m2) = &mv2
+            && ctx.tm.as_const(mv1[i]).is_none()
+            && let Some(dm) = ctx.tm.const_diff(m2[i], mv1[i])
+        {
+            let more = two_term(ctx, mv1[i], crate::term::sext64(dm, 32), &cv1, &dc, cv1.len());
+            l.cands.extend(more);
+        }
         // Moving in step with a source variable: m = a * c + b.
         if let (Some(c2), Some(m2), 32) = (&cv2, &mv2, w)
             && let Some(dm) = ctx.tm.const_diff(m2[i], mv1[i])
@@ -1125,7 +1200,28 @@ fn build_cut(ctx: &mut Ctx, job: &Job, ex: &Explored, id: usize, plan: Pair) -> 
                         more.push(Cand::Lin2(j, view, a, Base::Expr(k), d));
                     }
                 }
-                more.truncate(3);
+                if asks < 64 {
+                    // (or not as terms: a bound computed another way than the source did,
+                    // or equal to another variable on the path explored)
+                    for (k, &ck) in cv1.iter().enumerate() {
+                        if k == j
+                            || more
+                                .iter()
+                                .any(|c| matches!(c, Cand::Lin2(_, _, _, Base::Loc(x), _) if *x == k))
+                            || ctx.tm.width(ck) != 32
+                            || ctx.tm.as_const(ck).is_some()
+                            || c2[k] != ck
+                            || ctx.mentions_uninit(ck)
+                        {
+                            continue;
+                        }
+                        asks += 1;
+                        if same_on_path(ctx, ex, b, ck) {
+                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), 0));
+                        }
+                    }
+                }
+                more.truncate(4);
                 l.cands.extend(more);
             }
         }
@@ -1224,6 +1320,24 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], w: u8)
             let v = apply_view(ctx, cvals[*j], *view, w)?;
             let s = ctx.tm.scale(v, *a);
             Some(ctx.tm.add(s, *b))
+        }
+        Cand::Two(j, a, k, neg, x, d) => {
+            if w != 32 || ctx.tm.width(cvals[*j]) != 32 || ctx.tm.width(cvals[*k]) != 32 {
+                return None;
+            }
+            let s = ctx.tm.scale(cvals[*j], *a);
+            let mut t = if *neg {
+                ctx.tm.sub(s, cvals[*k])
+            } else {
+                ctx.tm.add(s, cvals[*k])
+            };
+            if let Some(x) = x {
+                if ctx.tm.width(cvals[*x]) != 32 {
+                    return None;
+                }
+                t = ctx.tm.add(t, cvals[*x]);
+            }
+            Some(ctx.tm.add_const(t, *d))
         }
         Cand::Lin2(j, view, a, base, d) => {
             let v = apply_view(ctx, cvals[*j], *view, w)?;
@@ -1872,6 +1986,12 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
                                         Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
                                         Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
                                         Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
+                                        Cand::Two(j, a, k, neg, x, d) => format!(
+                                            "= {}*source {j} {} source {k} + {x:?} + {}",
+                                            *a as u32 as i32,
+                                            if *neg { "-" } else { "+" },
+                                            *d as u32 as i32
+                                        ),
                                         Cand::Lin2(j, _, a, base, d) => {
                                             format!(
                                                 "= {}*source {j} + {base:?} + {}",
