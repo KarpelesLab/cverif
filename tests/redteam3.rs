@@ -253,7 +253,9 @@ fn a_static_function_with_a_global_alias() {
 /// structure types (`t1`) and a store moved before a load of another type (`t5`, `t6`) are
 /// the compilers' reading only: named by default, refused under the standard's rules.
 /// Types the model does not tell apart, unions and character types are never assumed
-/// distinct.
+/// distinct.  `int` and `long` (`t2`) are distinct types of the same size, which the model
+/// tells apart when the binary names its compiler (as this one does): like `int` and `float`,
+/// by the standard itself.
 #[test]
 fn aliasing_tiers() {
     use cverif::c::exec::Aliasing;
@@ -266,7 +268,7 @@ fn aliasing_tiers() {
             let r = check_with("tiers", modular, aliasing);
             let d = describe(&r);
             let ctx = format!("modular {modular} {aliasing:?}");
-            for f in ["t2", "t7", "t8", "t9", "t10", "t12", "t13", "t14"] {
+            for f in ["t7", "t8", "t9", "t10", "t12", "t13", "t14"] {
                 assert!(!accepted(&find(&r, f).status), "{ctx}: the wrong {f} is accepted\n{d}");
             }
             for f in ["t1", "t5", "t6"] {
@@ -280,11 +282,12 @@ fn aliasing_tiers() {
                     _ => assert!(!accepted(&x.status), "{ctx}: the wrong {f} is accepted\n{d}"),
                 }
             }
-            for f in ["t3", "t11"] {
+            for f in ["t2", "t3", "t11"] {
                 let x = find(&r, f);
                 match aliasing {
                     Aliasing::Off => assert!(!accepted(&x.status), "{ctx}: {f}\n{d}"),
-                    // Reading an `int` where a `float` was stored is undefined by the standard.
+                    // Reading an `int` where a `float` (a `long`) was stored is undefined by
+                    // the standard.
                     _ => assert!(x.assumes.is_empty(), "{ctx}: {f} needs no more than the standard\n{d}"),
                 }
             }

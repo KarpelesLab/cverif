@@ -1345,10 +1345,12 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
 /// An access of `n` bytes at `a` through a pointer of unknown origin, and an object of `size`
 /// bytes at `base` that the source accesses by name: an access lies within one object, so the
 /// source has defined behaviour only if the access lies inside the object or entirely outside
-/// it, and only outside if the object is sealed (no pointer to it can exist).
-fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool) {
+/// it, and only outside if the object is sealed (no pointer to it can exist).  With `model`,
+/// the condition is the compilers' reading rather than the standard's (see `apart_from_named`)
+/// and is recorded as such.
+fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool, model: bool) -> R<()> {
     if n <= 1 && !sealed {
-        return;
+        return Ok(());
     }
     let d1 = ctx.tm.sub(a, base);
     let s1 = ctx.tm.konst(32, size as u64);
@@ -1363,9 +1365,13 @@ fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool
         let inside = ctx.tm.ule(d1, room);
         ok = ctx.tm.or(ok, inside);
     }
+    if model {
+        return ctx.assume_model(ok);
+    }
     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
         ctx.ub.push(ok);
     }
+    Ok(())
 }
 
 /// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
@@ -3207,6 +3213,35 @@ impl<'a> CExec<'a> {
     ///
     /// Like other conditions for defined behaviour these are only used where the plain path
     /// condition does not settle a question.
+    /// A dereference of `n` bytes of type `lty` at `a` through a pointer of unknown origin,
+    /// and an object of type `gty` the source accesses by name (`inside_or_apart`).  Apart
+    /// for certain when the object is sealed, or (type-based rules in force) when its type
+    /// cannot be accessed through `lty`.  Otherwise not partly inside it: by the standard for
+    /// a scalar, which is the access itself; for a structure or an array, of which a member
+    /// access reads a part only, only by the compilers' reading that a whole object of that
+    /// type is at `a` (an access to `p->v` with `p` pointing one byte into a declared
+    /// structure is a byte access by the letter of C11 6.5p7).
+    fn apart_from_named(
+        &mut self,
+        ctx: &mut Ctx,
+        (a, n, lty): (T, u32, TypeId),
+        (base, size, gty): (T, u32, TypeId),
+        sealed: bool,
+    ) -> R<()> {
+        let p = self.prog();
+        let typed = self.env.aliasing != Aliasing::Off && !p.may_alias;
+        if sealed || (typed && !may_hold(p, gty, lty)) {
+            return inside_or_apart(ctx, a, n, base, size, true, false);
+        }
+        if matches!(p.ty(p.unqual(lty)), Type::Record(_) | Type::Array(..)) {
+            if self.env.aliasing == Aliasing::Compiler && !p.may_alias {
+                return inside_or_apart(ctx, a, n, base, size, false, true);
+            }
+            return Ok(());
+        }
+        inside_or_apart(ctx, a, n, base, size, false, false)
+    }
+
     fn note_access(
         &mut self,
         ctx: &mut Ctx,
@@ -3963,14 +3998,7 @@ impl<'a> CExec<'a> {
                     for i in 0..self.unknown_derefs.len() {
                         let (a, n, lty, holder) = self.unknown_derefs[i];
                         let sealed = sealed && !self.holds(holder, *g);
-                        inside_or_apart(
-                            ctx,
-                            a,
-                            n,
-                            base,
-                            size,
-                            sealed || (self.env.aliasing != Aliasing::Off && !p.may_alias && !may_hold(p, gty, lty)),
-                        );
+                        self.apart_from_named(ctx, (a, n, lty), (base, size, gty), sealed)?;
                     }
                 }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
@@ -3999,14 +4027,7 @@ impl<'a> CExec<'a> {
                     for i in 0..self.named.len() {
                         let (base, size, sealed, gty, g) = self.named[i];
                         let sealed = sealed && !self.holds(holder, g);
-                        inside_or_apart(
-                            ctx,
-                            a,
-                            n,
-                            base,
-                            size,
-                            sealed || (self.env.aliasing != Aliasing::Off && !p.may_alias && !may_hold(p, gty, e.ty)),
-                        );
+                        self.apart_from_named(ctx, (a, n, e.ty), (base, size, gty), sealed)?;
                     }
                 }
                 // Accessing an object through a pointer that is not suitably aligned for its
