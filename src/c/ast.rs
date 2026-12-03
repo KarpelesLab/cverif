@@ -119,6 +119,34 @@ pub struct Func {
     /// The whole body in assembly, statement after statement (a `naked` function made of
     /// assembly statements without operands): what its machine code must consist of.
     pub asm: Option<Rc<str>>,
+    /// Assembly statements of the body that are compared as blocks (see [`AsmBlock`]).
+    pub asm_blocks: Vec<AsmBlock>,
+    /// A `naked` function with a C body: it has no return sequence, and reaching its end
+    /// is undefined.
+    pub naked: bool,
+}
+
+/// An inline assembly statement that the front end has no meaning for, but whose place in
+/// the function makes it comparable all the same: the binary must contain exactly these
+/// instructions (see `thumb::asm`) and reach them when the source reaches the statement, with
+/// the operand the source gives.  Two kinds:
+///
+/// * a statement that never falls through (it ends in an unconditional branch or a return):
+///   control leaves C for good, like a call to a function that does not return;
+/// * `ldr sp, =symbol` as the first thing a `naked` function does: the stack is switched,
+///   and the rest of the function is verified for whatever stack it runs on.
+#[derive(Clone, Debug)]
+pub struct AsmBlock {
+    /// Name of the event (the statement's text, blanks collapsed, in braces).
+    pub name: Rc<str>,
+    /// The template; `%0` stands for the register of the operand.
+    pub text: Rc<str>,
+    /// The statement has a register input operand.
+    pub operand: bool,
+    /// The operand's constraint restricts it to r0-r7.
+    pub low: bool,
+    /// The second kind above.
+    pub sets_sp: bool,
 }
 
 /// One instruction of an inline assembly statement that the front end knows the meaning of: an
@@ -135,6 +163,10 @@ pub struct AsmInsn {
     /// The statement lists `memory` among the things it clobbers: as far as memory is concerned
     /// it is a call to an unknown function.
     pub memory: bool,
+    /// A statement compared as a block that never falls through (see [`AsmBlock`]).
+    pub noreturn: bool,
+    /// A statement compared as a block.
+    pub block: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -80,6 +80,12 @@ pub struct Parser<'a> {
     /// Inside a `naked` function made of assembly statements only: the templates so far, or
     /// None once a statement has operands (then the text alone does not say what the code is).
     asm_text: Option<Option<String>>,
+    /// Assembly statements of the function being parsed that are compared as blocks.
+    asm_blocks: Vec<AsmBlock>,
+    /// Functions declared `naked` (the definition need not repeat the attribute), and
+    /// whether the function being parsed is one.
+    naked_names: std::collections::HashSet<Rc<str>>,
+    cur_naked: bool,
     returns_twice_seen: bool,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
@@ -203,6 +209,9 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         local_inlines: HashMap::new(),
         naked_seen: false,
         asm_text: None,
+        asm_blocks: Vec::new(),
+        naked_names: Default::default(),
+        cur_naked: false,
         returns_twice_seen: false,
         aligned: 0,
         knr_types: HashMap::new(),
@@ -1053,17 +1062,31 @@ impl<'a> Parser<'a> {
                 if self.returns_twice_seen {
                     self.prog.returns_twice.insert(name.clone());
                 }
+                if self.naked_seen {
+                    self.naked_names.insert(name.clone());
+                }
                 if self.is("{") {
                     let start = self.pos;
                     let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
                     // A function written in assembly: `naked`, or nothing but assembly statements
                     // (which then are not ones the front end has a meaning for, see below).
-                    let naked = self.naked_seen;
+                    let naked = self.naked_names.contains(&name);
+                    self.cur_naked = naked;
                     let asm_body = naked || self.body_is_asm();
                     if naked && self.body_is_asm() {
                         self.asm_text = Some(Some(String::new()));
                     }
+                    self.asm_blocks.clear();
                     let parsed = self.func_body(id, &ft, &d);
+                    let blocks = std::mem::take(&mut self.asm_blocks);
+                    // A naked function that switches stacks and goes on in C.
+                    let c_naked = naked && parsed.is_ok() && blocks.first().is_some_and(|b| b.sets_sp);
+                    let naked = naked && !c_naked;
+                    if parsed.is_ok() {
+                        let f = &mut self.prog.funcs[id as usize];
+                        f.asm_blocks = blocks;
+                        f.naked = c_naked;
+                    }
                     if let Some(text) = self.asm_text.take()
                         && parsed.is_ok()
                     {
@@ -1202,6 +1225,8 @@ impl<'a> Parser<'a> {
                     variadic_def: false,
                     opaque: false,
                     asm: None,
+                    asm_blocks: Vec::new(),
+                    naked: false,
                 });
                 id
             }
@@ -2179,6 +2204,8 @@ impl<'a> Parser<'a> {
                     input,
                     output,
                     memory,
+                    noreturn: false,
+                    block: false,
                 })),
                 ty: UINT,
                 loc,
@@ -2233,13 +2260,96 @@ impl<'a> Parser<'a> {
                     let v = self.conv(v, UINT);
                     event(format!("msr {reg}"), Some(v), false)
                 }
-                _ => return refuse(""),
+                _ => {
+                    // No meaning of its own: comparable as a block of instructions, perhaps.
+                    let naked = self.cur_naked;
+                    return match self.asm_block(loc, &text, &outs, &ins, memory, naked) {
+                        Ok(s) => Ok(s),
+                        Err(why) => refuse(&why),
+                    };
+                }
             };
             stmts.push(Stmt { kind: SK::Expr(e), loc });
         }
         // Operands no instruction refers to are simply unused.
         Ok(Stmt {
             kind: SK::Block(stmts),
+            loc,
+        })
+    }
+
+    /// An assembly statement as a block (see [`AsmBlock`]), or why it cannot be one.
+    #[allow(clippy::type_complexity)]
+    fn asm_block(
+        &mut self,
+        loc: Loc,
+        text: &str,
+        outs: &[(Option<Rc<str>>, String, Option<Expr>)],
+        ins: &[(Option<Rc<str>>, String, Option<Expr>)],
+        memory: bool,
+        naked: bool,
+    ) -> Result<Stmt, String> {
+        use crate::thumb::asm::{Item, parse};
+        use crate::thumb::decode::{Cond, Op};
+        if !outs.is_empty() || ins.len() > 1 {
+            return Err(": operands other than one register input".into());
+        }
+        let mut low = false;
+        let input = match ins.first() {
+            None => None,
+            Some((_, c, Some(v))) if matches!(c.as_str(), "r" | "l") => {
+                low = c == "l";
+                let v = self.rval(v.clone());
+                if !self.prog.is_scalar(v.ty) || self.prog.is_float(v.ty) || self.prog.size_of(v.ty).unwrap_or(8) > 4 {
+                    return Err(": the input operand must be an integer or a pointer of at most 32 bits".into());
+                }
+                let pt = self.promote(v.ty);
+                let v = self.conv(v, pt);
+                Some(self.conv(v, UINT))
+            }
+            _ => return Err(": the input operand must be a register (\"r\")".into()),
+        };
+        let src = parse(&asm_operand(text, "r0")).map_err(|e| format!(": {e}"))?;
+        let items: Vec<&Item> = src.lines.iter().map(|l| &l.item).collect();
+        if items.iter().any(|i| !matches!(i, Item::Insn(..) | Item::LoadLit(..) | Item::Label(_))) {
+            return Err(": data or directives in the statement".into());
+        }
+        let terminal = match items.last() {
+            Some(Item::Insn(Op::B { cond: Cond::Al, .. } | Op::Bx { .. }, _)) => true,
+            Some(Item::Insn(Op::LoadMulti { regs, .. }, _)) => regs & 0x8000 != 0,
+            _ => false,
+        };
+        let sets_sp = !terminal && input.is_none() && naked && matches!(items[..], [Item::LoadLit(13, _)]);
+        if sets_sp && !self.asm_blocks.is_empty() {
+            return Err(": the stack is switched after other assembly".into());
+        }
+        if !terminal && !sets_sp {
+            return Err(String::new());
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let name: Rc<str> = format!("{{{}}}", words.join(" ")).into();
+        self.asm_blocks.push(AsmBlock {
+            name: name.clone(),
+            text: text.into(),
+            operand: input.is_some(),
+            low,
+            sets_sp,
+        });
+        let e = Expr {
+            kind: EK::Asm(Box::new(AsmInsn {
+                name,
+                input,
+                output: false,
+                // (Control leaves C: everything stored so far must be in place.)
+                memory: memory || terminal,
+                noreturn: terminal,
+                block: true,
+            })),
+            ty: UINT,
+            loc,
+        };
+        Ok(Stmt {
+            kind: SK::Block(vec![Stmt { kind: SK::Expr(e), loc }]),
             loc,
         })
     }
@@ -3609,4 +3719,30 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+}
+
+/// The template of an inline assembly statement with `reg` in place of its operand
+/// (`%0`, `%[name]`).
+pub fn asm_operand(text: &str, reg: &str) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < b.len() {
+        if b[i] == b'%' && b.get(i + 1) == Some(&b'%') {
+            out.push('%');
+            i += 2;
+        } else if b[i] == b'%' && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            out.push_str(reg);
+            i += 2;
+        } else if b[i] == b'%' && b.get(i + 1) == Some(&b'[') {
+            out.push_str(reg);
+            while i < b.len() && b[i] != b']' {
+                i += 1;
+            }
+            i += 1;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
 }

@@ -100,6 +100,11 @@ pub struct Machine {
     pub remap: Option<Remap>,
     pub io: Vec<VolAccess>,
     /// Addresses at which a proof segment may end (loop cut points), or that are being watched.
+    /// Inline assembly statements compared as blocks (see `c::ast::AsmBlock`): where each
+    /// starts, the name of its event, the register of its operand and where execution goes
+    /// on.  The block is not executed.  (An address inside a block is there too, under a name
+    /// no event has: nothing may jump into the middle of one.)
+    pub blocks: std::sync::Arc<HashMap<u32, (String, Option<Reg>, u32)>>,
     pub cuts: Vec<u32>,
     /// Number of arrivals at cut addresses after which execution stops.
     pub cut_stop: usize,
@@ -241,6 +246,7 @@ impl Machine {
             known_indirect: Vec::new(),
             modular: false,
             indirect: None,
+            blocks: Default::default(),
             cuts: Vec::new(),
             cut_stop: usize::MAX,
             cut_snaps: Vec::new(),
@@ -1849,6 +1855,13 @@ impl Machine {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
             let in_it = self.itstate & 0xf != 0;
+            if !self.blocks.is_empty()
+                && let Some((name, r, next)) = self.blocks.get(&pc).cloned()
+            {
+                let arg = r.map(|r| self.regs[r as usize]);
+                self.pc = next;
+                return Ok(Exit::Asm { name, arg, out: None });
+            }
             if !self.cuts.is_empty() {
                 if !self.at_start && !in_it && self.cuts.contains(&pc) {
                     self.cut_snaps.push(MachSnap {

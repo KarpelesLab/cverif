@@ -1260,6 +1260,8 @@ pub struct CExec<'a> {
     /// the event, number of events made when the activation ended).  A second return after
     /// that is undefined (C11 7.13.2.1p2).
     pub rt_ended: Vec<(usize, usize)>,
+    /// The path ended by running off the end of a `naked` function.
+    pub fell_off: bool,
     /// Such calls made from activations still running: (index of the event, depth).
     rt_open: Vec<(usize, usize)>,
     /// Coverage points reached on this path.
@@ -1411,6 +1413,7 @@ impl<'a> CExec<'a> {
             mem: Mem::default(),
             events: Vec::new(),
             rt_ended: Vec::new(),
+            fell_off: false,
             rt_open: Vec::new(),
             cov: Vec::new(),
             frames: Vec::new(),
@@ -2650,11 +2653,17 @@ impl<'a> CExec<'a> {
                     args.push((self.eval(ctx, x)?, false));
                 }
                 self.pending_masks.clear();
+                if a.block && self.frames.len() > 1 {
+                    return self.unsupported(
+                        "inline assembly compared as a block, in a function inlined into the one under verification",
+                        e,
+                    );
+                }
                 let name = format!("asm:{}", a.name);
                 let ret = a.output.then_some((32, false));
                 let r = if a.memory {
                     // Like a call to an unknown function, as far as memory is concerned.
-                    self.event(ctx, &name, args, ret, false)
+                    self.event(ctx, &name, args, ret, a.noreturn)
                 } else {
                     let k = self.events.len();
                     let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
@@ -2675,6 +2684,9 @@ impl<'a> CExec<'a> {
                 };
                 if let Some(ev) = self.events.last_mut() {
                     ev.asm = Some(a.memory);
+                }
+                if a.noreturn {
+                    return Err(Stop::Halt);
                 }
                 Ok(r.unwrap_or_else(|| ctx.tm.konst(32, 0)))
             }
@@ -3628,6 +3640,12 @@ impl<'a> CExec<'a> {
         if let Ok(BodyEnd::Cut(_)) = r {
             // Stopped at a cut point: the frame stays live for the state to be examined.
             return r;
+        }
+        if f.naked && r.is_ok() {
+            // A naked function has no return sequence: what happens past its end is not
+            // defined.  Everything it did before is, and is compared.
+            self.fell_off = true;
+            return Err(Stop::Halt);
         }
         self.restricts.truncate(live_restricts);
         if let Some(base) = va {

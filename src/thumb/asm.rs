@@ -1329,7 +1329,30 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                 let insn = decode(b, pc, it_left > 0).unwrap();
                 let (have, target) = untarget(canon(insn.op));
                 let want = canon(*op);
-                let same = have == want || (lenient_s && insn.len == 2 && it_left == 0 && have == with_s(want) && have != want);
+                // (The older syntax: `mov` between low registers is `adds rd, rm, #0`.)
+                let low_mov = match want {
+                    Op::Dp {
+                        op: DpOp::Mov,
+                        s: false,
+                        rd: Some(rd),
+                        rn: None,
+                        src:
+                            Operand::Reg {
+                                rm,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            },
+                    } if rd < 8 && rm < 8 => Some(Op::Dp {
+                        op: DpOp::Add,
+                        s: true,
+                        rd: Some(rd),
+                        rn: Some(rm),
+                        src: Operand::Imm { value: 0, carry: None },
+                    }),
+                    _ => None,
+                };
+                let same = have == want
+                    || (lenient_s && insn.len == 2 && it_left == 0 && (have == with_s(want) || Some(have) == low_mov));
                 if !same || target.is_some() != sym.is_some() {
                     return Err(Fail::Differs(format!(
                         "{}: the binary has `{}` at {pc:#x}",

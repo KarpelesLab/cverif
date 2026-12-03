@@ -194,6 +194,47 @@ fn a_function_written_in_assembly_in_a_c_file() {
     }
 }
 
+/// Inline assembly in the middle of C: a statement that never falls through is the end of
+/// the path, reached with the operand and the memory the source says; `ldr sp, =symbol` at
+/// the start of a naked function switches stacks and the C that follows is verified.
+#[test]
+fn assembly_statements_inside_c_functions() {
+    if !have_gcc() {
+        return;
+    }
+    let c = std::fs::read_to_string(corpus("blocks.c")).unwrap();
+    for cpu in ["-mcpu=cortex-m3", "-mcpu=cortex-m0plus"] {
+        let image = build(&c, "c", &[cpu]);
+        let r = check(&image, &[corpus("blocks.c")], &[]);
+        let m3 = cpu.ends_with("m3");
+        for f in ["jump", "reset"] {
+            if m3 || f == "jump" {
+                assert_eq!(*status(&r, f), Status::Proved, "{cpu}: {f}\n{}", describe(&r));
+            }
+        }
+        for (mutant, f, mismatch) in [
+            (1, "jump", false),
+            (2, "jump", true),
+            (3, "jump", true),
+            (4, "jump", true),
+            (5, "reset", false),
+            (6, "reset", true),
+            (7, "reset", true),
+            (8, "jump", false),
+        ] {
+            if !m3 && f == "reset" {
+                continue;
+            }
+            let image = build(&c, "c", &[cpu, &format!("-DMUTANT={mutant}")]);
+            let r = check(&image, &[corpus("blocks.c")], &[]);
+            let s = status(&r, f);
+            // (A block that is not in the binary is not found there: unsupported, not proved.)
+            let ok = if mismatch { matches!(s, Status::Mismatch(_)) } else { matches!(s, Status::Unsupported(_)) };
+            assert!(ok, "{cpu} mutant {mutant}: {f}\n{}", describe(&r));
+        }
+    }
+}
+
 #[test]
 fn what_the_front_end_does_not_know_is_unsupported() {
     if !have_gcc() {

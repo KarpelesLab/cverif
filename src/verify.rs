@@ -288,6 +288,8 @@ struct PathResult {
 const VA_STACK_WORDS: u32 = 8;
 
 struct Job<'a> {
+    /// Where the function's assembly blocks are in its code (see `Machine::blocks`).
+    blocks: std::sync::Arc<HashMap<u32, (String, Option<u8>, u32)>>,
     prog: &'a Program,
     image: &'a Image,
     env: &'a CEnv<'a>,
@@ -2060,6 +2062,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     let mut m = match ctl.init {
         None => {
             let mut m = Machine::new(ctx, job.entry, job.regs);
+            m.blocks = job.blocks.clone();
             for &(off, v) in &job.stack_args {
                 let a = ctx.tm.add_const(job.regs[13], off as u64);
                 ctx.mem_write(&mut m.mem, a, 4, v);
@@ -2068,6 +2071,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         Some(init) => {
             let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
+            m.blocks = job.blocks.clone();
             m.mem = init.m_mem.clone();
             // The frame is measured from the stack pointer at function entry, not from the
             // one at the loop head this path starts at.
@@ -2117,6 +2121,21 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     loop {
         job.trace.borrow_mut().1 = k;
         m.nev = k as u32;
+        if cx.fell_off && k == cx.events.len() {
+            // The source ran off the end of a naked function: the binary has done all the
+            // source did, and what either does next is not defined.
+            compare_world(
+                ctx,
+                job,
+                &cx.mem.world,
+                cx.mem.epoch,
+                &cx.mem.exposed,
+                &m,
+                "memory where the naked function ends",
+                &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+            )?;
+            break;
+        }
         match m.run(ctx, job.image, job.lr0, &classify)? {
             Exit::Asm { name, arg, out } => {
                 check_result_slot(ctx, job, &m)?;
@@ -2163,6 +2182,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     m.regs[rd as usize] = ctx.tm.resize(sym, 32, false);
                 }
                 k += 1;
+                // (A block of assembly that does not come back: see `c::ast::AsmBlock`.)
+                if ev.noreturn {
+                    break;
+                }
             }
             Exit::Call { name } => {
                 let name = if name.starts_with('?') {
@@ -2680,6 +2703,59 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
     out
 }
 
+/// Where the inline assembly statements of `f` that are compared as blocks (see
+/// `c::ast::AsmBlock`) are in its machine code: each must be there exactly once, instruction
+/// for instruction, with some register in place of its operand.  Also the bytes they occupy.
+#[allow(clippy::type_complexity)]
+fn locate_blocks(
+    image: &Image,
+    f: &crate::c::ast::Func,
+    sym: &crate::image::Symbol,
+) -> Result<(HashMap<u32, (String, Option<u8>, u32)>, Vec<(u32, u32)>), String> {
+    let (mut blocks, mut bytes) = (HashMap::new(), Vec::new());
+    for b in &f.asm_blocks {
+        let regs: Vec<Option<u8>> = match (b.operand, b.low || image.thumb1_only()) {
+            (false, _) => vec![None],
+            (true, true) => (0..8).map(Some).collect(),
+            (true, false) => (0..13).chain([14]).map(Some).collect(),
+        };
+        let mut found = Vec::new();
+        for r in regs {
+            let text = crate::c::parse::asm_operand(&b.text, &format!("r{}", r.unwrap_or(0)));
+            let src = crate::thumb::asm::parse(&text).map_err(|e| format!("inline assembly {}: {e}", b.name))?;
+            let lenient = !src.unified && image.thumb1_only();
+            for a in (sym.addr..sym.addr + sym.size).step_by(2) {
+                if !image.is_data_in_code(a)
+                    && let Ok(m) = crate::thumb::asm::compare(image, &src.lines, a, lenient)
+                {
+                    found.push((a, r, m));
+                }
+            }
+        }
+        let [(a, r, m)] = &found[..] else {
+            return Err(format!(
+                "inline assembly {}: {} in the code of {}",
+                b.name,
+                if found.is_empty() { "these instructions are not" } else { "these instructions are more than once" },
+                f.name
+            ));
+        };
+        if b.sets_sp && *a != sym.addr {
+            return Err(format!(
+                "inline assembly {}: not the first thing the binary's {} does",
+                b.name, f.name
+            ));
+        }
+        let first_end = m.ranges.first().map_or(*a, |r| r.1);
+        for &(lo, _) in m.ranges.iter().filter(|r| r.0 > *a && r.0 < m.end) {
+            blocks.entry(lo).or_insert(("<the middle of an assembly statement>".to_string(), None, lo));
+        }
+        blocks.insert(*a, (b.name.to_string(), *r, if b.sets_sp { first_end } else { *a }));
+        bytes.extend(m.ranges.iter().copied());
+    }
+    Ok((blocks, bytes))
+}
+
 /// Verify one function.  Calls to functions that are verified on their own are first
 /// compared as events; where that fails because the compiler did not treat a callee as a
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
@@ -3016,6 +3092,16 @@ fn verify_attempt(
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
+    let blocks = match locate_blocks(image, f, sym) {
+        Ok((blocks, ranges)) => {
+            out.bytes.extend(ranges.iter().flat_map(|&(a, b)| a..b));
+            blocks
+        }
+        Err(why) => {
+            out.report.status = Status::Unsupported(why);
+            return (out, None);
+        }
+    };
     let mut ctx = Ctx::new(opts.limits);
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
@@ -3234,6 +3320,7 @@ fn verify_attempt(
         ret_slot,
         lr0,
         mmio: &opts.mmio,
+        blocks: std::sync::Arc::new(blocks),
         opaque_names: (opaque.iter().enumerate())
             .filter(|o| *o.1)
             .map(|(i, _)| (prog.funcs[i].name.to_string(), i as u32))
@@ -4004,7 +4091,11 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
                 Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
             };
         }
-        let key = cache.as_ref().and_then(|c| c.key(fid));
+        // (Not kept for a function with assembly blocks: their literals may lie outside
+        // the code the key covers.)
+        let key = (cache.as_ref())
+            .filter(|_| prog.funcs[fid as usize].asm_blocks.is_empty())
+            .and_then(|c| c.key(fid));
         if let (Some(c), Some(k)) = (&cache, &key)
             && let Some(e) = c.get(k)
             && *e.report.name == *prog.funcs[fid as usize].name
