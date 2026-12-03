@@ -711,10 +711,10 @@ budget of 500000 proves a few percent more in ten times the time):
 
 | build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
 |---|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 565 | 78 | 0 | 0 | 82.0% | 79.0% | 67 s at 4 jobs |
-| GCC `-O2` | 602 | 463 | 139 | 0 | 0 | 77.7% | 77.0% | 108 s at 4 jobs |
+| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 566 | 77 | 0 | 0 | 81.9% | 79.0% | 63 s at 4 jobs |
+| GCC `-O2` | 602 | 465 | 137 | 0 | 0 | 77.6% | 77.1% | 163 s at 4 jobs |
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 605 | 116 | 0 | 0 | 78.8% | 80.1% | 96 s at 4 jobs |
+| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 604 | 117 | 0 | 0 | 77.9% | 79.1% | 92 s at 4 jobs |
 
 The two coverage columns count what
 [the coverage section](#what-the-two-coverage-figures-count) says. In the
@@ -727,11 +727,13 @@ code, and data in the text section as unproved code) the first row read 16.5%
 of the source and 62.6% of the bytes for the same proofs.
 
 Merging conditionals (see "Conditionals that join again") is on in these runs,
-except in the Cortex-M0+ GCC row, which was measured before it. It accounts for
-at most two functions per build and 0.2% of the bytes (1.1% under clang), for
-20 to 25% more time (`--no-merge`: 563, 463 and 604 proved, 81.8%, 77.5% and
-77.7% of the bytes): what stays `BOUNDED` in MicroPython is conditionals with a
-call on one side, loops and one very large `switch`, none of which it reaches.
+except in the Cortex-M0+ GCC row, which was measured before it. It is tried on
+the few functions the exploration path by path leaves open and that are mostly
+small conditionals, and proves two more functions in the first row and one in
+the last, for 3 to 8% more time (`--no-merge`: 564, 465 and 603 proved in 61,
+158 and 85 s): what stays `BOUNDED` in MicroPython is conditionals a side of
+which returns or calls, loops and one very large `switch`, none of which it
+reaches.
 
 No run reports a difference that is one. Every `MISMATCH` met on the way was
 looked into and was a false alarm, now fixed with a reduced test, with one
@@ -1008,10 +1010,11 @@ modelled, which copies one length at a time.
 
 What it does not reach, counted on the 78 functions of the gcc -Os build that
 stay `BOUNDED` (paths opened at a source conditional, by the reason it is not
-joined): 62% at conditionals whose sides do not meet again inside the region
-(a side returns, breaks out of a loop or is the loop's own test), 22% at ones
-merging does join, 15% at ones with a call on a side (the test-then-call
-shape), under 1% at a `switch` or another construct. A call on a side is not
+joined): 62% at conditionals whose sides do not meet again within a dozen
+blocks (a side returns or leaves a loop, the test is a loop's own, a `switch`
+or a loop lies inside), 22% at ones merging does join, 15% at ones that would
+join but for a call on a side (the test-then-call shape), under 1% at another
+construct. A call on a side is not
 merged: calls are compared one by one in the order each side makes them, and
 a call that happens on one side only would have to be a call under a condition
 on both, with what it may have changed in memory under that condition too. A
