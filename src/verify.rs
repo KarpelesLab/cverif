@@ -2552,7 +2552,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         .expect("indirect event has a target")
                         .1;
                     let got = ctx.tm.konst(32, (addr | 1) as u64);
-                    prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
+                    let same = prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1));
+                    if same.is_err() {
+                        // Not that function: then the binary calls one whose body does what
+                        // the source does here (the compiler found two functions to be the
+                        // same code and made one call the other).  Its code is followed.
+                        job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    }
+                    same?;
                 } else if ev.name != name || ev.asm.is_some() {
                     if !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
