@@ -638,7 +638,8 @@ fn stripped_midsize(tc: Toolchain) {
     let Some(b) = build(tc, level, "mid", &sources, None) else {
         return;
     };
-    let o = analyse(&b.bin, &[], &sources, true);
+    // (A raw image records no core: named, as a user of the build would.)
+    let o = analyse_on(&b.bin, &[], &sources, true, Some(tc.cpu));
     // (Verification silences panics while it runs; an assertion below is to be seen.)
     drop(std::panic::take_hook());
     let s = score(&b, &o);
