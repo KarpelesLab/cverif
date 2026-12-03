@@ -119,11 +119,22 @@ fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], extra: &
             let flags = [&[opt][..], extra].concat();
             let r = check(&build(cc, &src, &flags), &src, Aliasing::Compiler);
             for f in &r.funcs {
-                assert_eq!(f.status, Status::Proved, "{} {opt}: {}\n{}", cc.name, f.name, describe(&r));
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {opt}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
             }
             for &(n, victim) in mutants {
                 let d = format!("-DMUTANT={n}");
-                let r = check(&build(cc, &src, &[&flags[..], &[&d]].concat()), &src, Aliasing::Compiler);
+                let r = check(
+                    &build(cc, &src, &[&flags[..], &[&d]].concat()),
+                    &src,
+                    Aliasing::Compiler,
+                );
                 assert!(
                     matches!(status(&r, victim), Status::Mismatch(_)),
                     "{} {opt} mutant {n}: {victim}\n{}",
@@ -165,11 +176,7 @@ fn orders_the_language_leaves_open() {
 
 #[test]
 fn members_of_one_structure_type_and_builtins() {
-    all_proved_and_mutants_rejected(
-        "paths.c",
-        &[(1, "members"), (2, "parity"), (3, "sign_bits")],
-        &[],
-    );
+    all_proved_and_mutants_rejected("paths.c", &[(1, "members"), (2, "parity"), (3, "sign_bits")], &[]);
 }
 
 /// The members are told apart by the compilers' rule only: without it the binary, which
@@ -214,6 +221,10 @@ fn a_function_folded_into_a_call_of_its_twin() {
             describe(&r)
         );
         let r = check(&build(&GCC, &src, &[opt, "-DMUTANT=1"]), &src, Aliasing::Compiler);
-        assert!(matches!(status(&r, "through_again"), Status::Mismatch(_)), "{opt}\n{}", describe(&r));
+        assert!(
+            matches!(status(&r, "through_again"), Status::Mismatch(_)),
+            "{opt}\n{}",
+            describe(&r)
+        );
     }
 }

@@ -1049,7 +1049,11 @@ pub fn clrsb(tm: &mut crate::term::Terms, v: T) -> T {
 /// part of what is searched).
 pub fn strchr_index(s: &[u8], c: u64) -> Option<usize> {
     let c = c as u8;
-    if c == 0 { Some(s.len()) } else { s.iter().position(|&b| b == c) }
+    if c == 0 {
+        Some(s.len())
+    } else {
+        s.iter().position(|&b| b == c)
+    }
 }
 
 /// `memcmp` of one byte, as the compilers expand it: the difference of the two bytes.

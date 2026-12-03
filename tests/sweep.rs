@@ -4,7 +4,7 @@
 //! point, two translation units) for each type, compiled correctly and verified.  Nothing
 //! may be reported as a difference, and nothing may end in an internal error.
 //!
-//! By default two configurations and every third function; `CVERIF_SWEEP=full` runs them
+//! By default three configurations and every third function; `CVERIF_SWEEP=full` runs them
 //! all on GCC (Cortex-M0+ and M3, -Os and -O2) and on clang with the flags of three
 //! production builds (-Os, -O2, -O0), and lists what was not proved.
 //!
@@ -116,8 +116,11 @@ fn sources(step: usize) -> [String; 2] {
         for (j, tpl) in list.iter().enumerate() {
             for i in 0..TYPES.len() {
                 n += 1;
-                // (The objects the others use come with the first function of each type.)
-                if (k == 0 && j < 2) || tpl.contains("mk_$T") && k == 0 || tpl.contains("sl_$T") && k == 0 || n % step == 0 {
+                // (The objects the others use come with the first function of each type;
+                // what was once reported as a difference is always there.)
+                let always =
+                    k == 0 && (j < 2 || ["mk_$T", "sl_$T", "fps_$T", " ps_$T"].iter().any(|n| tpl.contains(n)));
+                if always || n % step == 0 {
                     writeln!(out[k], "{}", expand(tpl, i)).unwrap();
                 }
             }
@@ -165,11 +168,31 @@ const CLANG_M35: &[&str] = &[
 ];
 
 const CONFIGS: &[Config] = &[
-    Config { name: "gcc-m0", cc: GCC, flags: M0 },
-    Config { name: "clang-m0", cc: "clang", flags: CLANG_M0 },
-    Config { name: "gcc-m3", cc: GCC, flags: M3 },
-    Config { name: "clang-m3", cc: "clang", flags: CLANG_M3 },
-    Config { name: "clang-m35", cc: "clang", flags: CLANG_M35 },
+    Config {
+        name: "gcc-m0",
+        cc: GCC,
+        flags: M0,
+    },
+    Config {
+        name: "clang-m0",
+        cc: "clang",
+        flags: CLANG_M0,
+    },
+    Config {
+        name: "clang-m3",
+        cc: "clang",
+        flags: CLANG_M3,
+    },
+    Config {
+        name: "gcc-m3",
+        cc: GCC,
+        flags: M3,
+    },
+    Config {
+        name: "clang-m35",
+        cc: "clang",
+        flags: CLANG_M35,
+    },
 ];
 
 /// Compile the two units and link them into one relocatable object; None when the compiler
@@ -188,7 +211,11 @@ fn build(dir: &Path, cfg: &Config, opt: &str, srcs: &[PathBuf]) -> Option<Image>
             .output()
             .ok()?;
         if !out.status.success() {
-            eprintln!("{}: {}", cfg.name, String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or(""));
+            eprintln!(
+                "{}: {}",
+                cfg.name,
+                String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")
+            );
             return None;
         }
         objs.push(o);
@@ -223,7 +250,7 @@ fn correct_builds_are_never_a_difference() {
     let mut bad = Vec::new();
     let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut counts = (0, 0);
-    let configs = if full { CONFIGS } else { &CONFIGS[..2] };
+    let configs = if full { CONFIGS } else { &CONFIGS[..3] };
     for cfg in configs {
         let levels: &[&str] = match (full, cfg.cc == GCC) {
             (false, _) => &["-Os"],
@@ -270,6 +297,11 @@ fn correct_builds_are_never_a_difference() {
     for s in &srcs {
         let _ = std::fs::remove_file(s);
     }
-    assert!(bad.is_empty(), "{} wrong verdicts on correct builds:\n{}", bad.len(), bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{} wrong verdicts on correct builds:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
     assert!(counts.0 > 0);
 }

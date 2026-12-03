@@ -1933,7 +1933,8 @@ fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count
             let mut init = image_init(job.image, m.mem.epoch, None);
             let a = ctx.mem_read(&m.mem, r0, 1, &mut init);
             let b = ctx.mem_read(&m.mem, r1, 1, &mut init);
-            ctx.library_values.insert("memcmp of one byte returns the difference of the two bytes");
+            ctx.library_values
+                .insert("memcmp of one byte returns the difference of the two bytes");
             crate::c::exec::byte_difference(ctx, a, b)
         }
         _ => {
@@ -2553,10 +2554,12 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         .1;
                     let got = ctx.tm.konst(32, (addr | 1) as u64);
                     let same = prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1));
-                    if same.is_err() {
+                    if same.is_err() && ctx.unique_value(want).is_none() {
                         // Not that function: then the binary calls one whose body does what
                         // the source does here (the compiler found two functions to be the
                         // same code and made one call the other).  Its code is followed.
+                        // (A pointer that is one function here is that function inlined: see
+                        // `culprit`.)
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
                     same?;
