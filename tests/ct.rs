@@ -269,13 +269,41 @@ const COMPILER_LEAKS: &[(&str, &str, &[&str], &[&str])] = &[
 /// bounded: GCC -O3 versions the swap loop on whether the two arrays overlap.
 const EQUIVALENCE_BOUNDED: &[(&str, &[&str], &str)] = &[("gcc", &["-O3"], "ct_cswap8")];
 
+/// Leaks of `COMPILER_LEAKS` that later releases of LLVM's clang no longer make: (function,
+/// first major version without it).  clang 22 makes the absolute value a predicated negation
+/// (`cmp r0, #0; it mi; negmi r0, r0`), with no branch and no conditional return.
+const FIXED_IN_CLANG: &[(&str, u32)] = &[("cand_abs", 22)];
+
+/// The major version of LLVM's clang (`clang version 22.1.8`); None for another clang (Apple's
+/// numbers its releases differently) or none.
+fn clang_major() -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let out = Command::new(CLANG.bin).arg("--version").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next()?;
+        let rest = first.strip_prefix("clang version ").or_else(|| {
+            // (a distribution's build: "Ubuntu clang version 18.1.3 (...)")
+            (!first.starts_with("Apple")).then(|| first.split_once(" clang version ").map(|s| s.1))?
+        })?;
+        rest.split('.').next()?.trim().parse().ok()
+    })
+}
+
 /// The entries of a core apply to its hard-float builds too (`cortex-m4+hard`).
 fn compiler_leaks(cc: &str, cpu: &str, level: &str) -> Vec<&'static str> {
     let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
+    let fixed = |f: &str| {
+        cc == "clang"
+            && FIXED_IN_CLANG
+                .iter()
+                .any(|&(g, v)| g == f && clang_major().is_some_and(|m| m >= v))
+    };
     COMPILER_LEAKS
         .iter()
         .filter(|l| l.0 == cc && l.1 == core && l.2.contains(&level))
         .flat_map(|l| l.3.iter().copied())
+        .filter(|f| !fixed(f))
         .collect()
 }
 
