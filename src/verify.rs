@@ -3103,6 +3103,10 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     if matches!(first.report.status, Status::Mismatch(_)) && seen != 0 && opts.order == 0 && opts.dump == 0 {
         let mut orders: Vec<u8> = (1..16u8).filter(|o| o & !seen == 0).collect();
         orders.sort_by_key(|o| (o.count_ones(), *o));
+        // A difference is one in every order: an order in which nothing could be decided
+        // leaves the question open, and that is then the verdict.
+        let mut undecided: Option<FuncOutcome> = None;
+        let mut chosen: Option<FuncOutcome> = None;
         for order in orders.into_iter().take(ORDERS_TRIED) {
             let other = verify_in_order(
                 prog,
@@ -3120,21 +3124,27 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             first.report.conflicts += other.report.conflicts;
             first.report.work += other.report.work;
             if other.report.status == Status::Proved {
-                let spent = (
-                    first.report.millis,
-                    first.report.sat_calls,
-                    first.report.conflicts,
-                    first.report.work,
-                );
-                first = other;
-                (
-                    first.report.millis,
-                    first.report.sat_calls,
-                    first.report.conflicts,
-                    first.report.work,
-                ) = spent;
+                chosen = Some(other);
                 break;
             }
+            if !matches!(other.report.status, Status::Mismatch(_)) && undecided.is_none() {
+                undecided = Some(other);
+            }
+        }
+        if let Some(other) = chosen.or(undecided) {
+            let spent = (
+                first.report.millis,
+                first.report.sat_calls,
+                first.report.conflicts,
+                first.report.work,
+            );
+            first = other;
+            (
+                first.report.millis,
+                first.report.sat_calls,
+                first.report.conflicts,
+                first.report.work,
+            ) = spent;
         }
         ORDER_SEEN.with(|m| m.set(outer));
     }
@@ -3142,7 +3152,7 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 }
 
 /// Orders of evaluation tried after the usual one before a difference is reported.
-const ORDERS_TRIED: usize = 7;
+const ORDERS_TRIED: usize = 15;
 
 thread_local! {
     /// The kinds of expression (`sym::ORDER_*`) where the order of evaluation could be told

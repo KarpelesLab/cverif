@@ -757,7 +757,10 @@ read:
   2. the rest of the compilers' model (store after load, store after store,
      structures of unrelated types are distinct objects, and members of two
      structure types are told apart by the structure types even when the
-     members themselves have the same type or a character type) is tried last, never
+     members themselves have the same type or a character type; two members
+     of *one* structure type that share no byte are apart too, since two
+     structures of a type coincide or do not overlap, which is why
+     `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
      on a path where the source provably accesses one object with both
      types, and every result that needed it says `(assuming strict-aliasing)`
      (`"assumes"` in the JSON, and a count in the summary).
@@ -789,6 +792,34 @@ read:
   proved). Nothing of the kind is done for a
   function with external linkage, one whose address is taken, or one in a
   unit with a function the front end could not read.
+
+**Library functions a hosted compiler computes itself.** Without
+`-ffreestanding` the compiler knows what some C library functions return and
+emits code for it, or calls another function: `isdigit`, `isascii` and
+`toascii` become a comparison or a mask, `ffs` a bit count, `memcmp` of one
+byte the difference of the two bytes, `strchr` in a string constant with a
+known character its result, and `strchr(s, c)` for a string constant `s`
+becomes `memchr(s, c, strlen(s) + 1)`. The source is read with the same
+meaning, for a hosted program only and only where the program does not define
+the function itself; a binary that calls the function is compared with that
+value, and the result then says what it rests on (`the library's isdigit`
+among the assumptions). An expansion that computes something else (`x - '0' <
+9`, the wrong byte, a `memchr` over less than the whole string) is a
+`MISMATCH`.
+
+**Orders of evaluation the language leaves open.** The operands of a binary
+operator, the two sides of an assignment, the old value and the right-hand
+side of `a op= b`, and the arguments of a call are evaluated in no order C
+fixes; GCC and clang choose differently (`MMIO |= f()` reads the register
+before the call with one and after it with the other). The source is run in
+one order first; if the binary differs from that and the order could have been
+observed (a call or volatile access on one side, anything the other side reads
+or does), the other orders are tried, and the function is a `MISMATCH` only if
+it differs in every one of them (and not proved, but not a difference either,
+if one of them could not be decided). What is sequenced stays sequenced:
+statements, `&&`, `||`, `?:`, the comma operator, and a call's arguments
+before the call. Initialiser lists and the operands of subscripts are run
+left to right only.
 
 A program that defines `memcpy`, `memmove` or `memset` itself and is not built
 `-ffreestanding` still has its calls to them compiled as C library calls
