@@ -780,12 +780,22 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
 /// Locals that are only ever given constant values (the state of a state machine): each
 /// stays between the least and the greatest of them, once it has been given one.  As every
 /// fact these are guesses, proved or dropped with the rest of the relation.
+///
+/// Also a local given constants and otherwise only reflected about a constant (`q = 3 - q`,
+/// a quote state toggled between "none" and one kind of quote under a test of its value)
+/// or toggled by one (`q ^= 1`): it may stay between the least and the greatest of the
+/// constants it is given or compared with for equality.  Whether it does depends on the tests
+/// around those updates, which nothing here looks at: it is only a guess like the others.
 fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     fn op_loc(items: &[(u32, Expr)]) -> crate::c::lex::Loc {
         items.first().map(|i| i.1.loc).unwrap_or_default()
     }
     // variable -> (its type and where, the constants assigned), None once anything else is done to it
     let mut vars: BTreeMap<u32, Option<(Expr, Vec<u64>)>> = BTreeMap::new();
+    // Variables updated from their own value (see above), and the constants each is tested
+    // for equality with.
+    let mut moved: BTreeSet<u32> = BTreeSet::new();
+    let mut tested: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     fn constant(e: &Expr) -> Option<u64> {
         match &e.kind {
             EK::Const(k) => Some(*k),
@@ -793,7 +803,31 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             _ => None,
         }
     }
-    fn walk(e: &Expr, vars: &mut BTreeMap<u32, Option<(Expr, Vec<u64>)>>) {
+    fn local_read(e: &Expr) -> Option<u32> {
+        match &e.kind {
+            EK::Load(x) => match x.kind {
+                EK::Local(v) => Some(v),
+                _ => None,
+            },
+            EK::Cast(x) => local_read(x),
+            _ => None,
+        }
+    }
+    // `K - v` (K not zero: a negated variable has no range of that kind) or `v ^ K`, `K ^ v`
+    // of the local `v`.
+    fn reflected(e: &Expr, v: u32) -> bool {
+        match &e.kind {
+            EK::Cast(x) => reflected(x, v),
+            EK::Bin(BinOp::Sub, a, b) => constant(a).is_some_and(|k| k != 0) && local_read(b) == Some(v),
+            EK::Bin(BinOp::Xor, a, b) => {
+                (constant(a).is_some() && local_read(b) == Some(v))
+                    || (constant(b).is_some() && local_read(a) == Some(v))
+            }
+            _ => false,
+        }
+    }
+    type Vars = BTreeMap<u32, Option<(Expr, Vec<u64>)>>;
+    fn walk(e: &Expr, vars: &mut Vars, moved: &mut BTreeSet<u32>, tested: &mut BTreeMap<u32, Vec<u64>>) {
         match &e.kind {
             EK::Assign(l, r) if matches!(l.kind, EK::Local(_)) => {
                 let EK::Local(v) = l.kind else { unreachable!() };
@@ -802,9 +836,21 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                     vars.entry(v).or_insert_with(|| Some(((**l).clone(), Vec::new()))),
                 ) {
                     (Some(k), Some((_, ks))) => ks.push(k),
+                    (None, Some(_)) if reflected(r, v) => {
+                        moved.insert(v);
+                    }
                     (_, slot) => *slot = None,
                 }
-                walk(r, vars);
+                walk(r, vars, moved, tested);
+            }
+            EK::Bin(BinOp::Eq | BinOp::Ne, a, b) => {
+                for (x, k) in [(a, b), (b, a)] {
+                    if let (Some(v), Some(k)) = (local_read(x), constant(k)) {
+                        tested.entry(v).or_default().push(k);
+                    }
+                }
+                walk(a, vars, moved, tested);
+                walk(b, vars, moved, tested);
             }
             // (read)
             EK::Load(x) if matches!(x.kind, EK::Local(_)) => {}
@@ -812,13 +858,13 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             EK::Local(v) => {
                 vars.insert(*v, None);
             }
-            _ => e.children().into_iter().for_each(|c| walk(c, vars)),
+            _ => e.children().into_iter().for_each(|c| walk(c, vars, moved, tested)),
         }
     }
     for b in &body.blocks {
         for op in &b.ops {
             match &op.kind {
-                crate::c::ast::OpKind::Eval(e) => walk(e, &mut vars),
+                crate::c::ast::OpKind::Eval(e) => walk(e, &mut vars, &mut moved, &mut tested),
                 crate::c::ast::OpKind::Init { var, items, zero } => {
                     let local = &p.funcs[fid as usize].locals[*var as usize];
                     let lv = Expr {
@@ -835,17 +881,23 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                         (Some(k), Some((_, ks))) => ks.push(k),
                         (_, slot) => *slot = None,
                     }
-                    items.iter().for_each(|i| walk(&i.1, &mut vars));
+                    items
+                        .iter()
+                        .for_each(|i| walk(&i.1, &mut vars, &mut moved, &mut tested));
                 }
             }
         }
         match &b.term {
-            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(e, &mut vars),
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(e, &mut vars, &mut moved, &mut tested),
             _ => {}
         }
     }
     let mut out = Vec::new();
-    for (lv, ks) in vars.into_values().flatten() {
+    for (v, slot) in vars {
+        let Some((lv, mut ks)) = slot else { continue };
+        if moved.contains(&v) {
+            ks.extend(tested.get(&v).into_iter().flatten());
+        }
         let w = p.size_of(lv.ty).unwrap_or(0) * 8;
         if ks.len() < 2 || !(8..=32).contains(&w) || p.is_volatile(lv.ty) || p.is_float(lv.ty) || out.len() >= 8 {
             continue;

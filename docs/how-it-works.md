@@ -332,7 +332,10 @@ one or two of them (an array walked by a pointer, an index kept as the
 distance between two pointers, an end pointer, a count running down), or a
 fact the binary relies on: the tag a rotated loop tested before its head
 where the source tests it after (`x & 3 == 0` of a pointer it follows), a
-signed bound that is not negative where the binary halves it by a shift.
+signed bound that is not negative where the binary halves it by a shift,
+a state variable that stays within the constants it is given or compared
+with (also one toggled or reflected about a constant, `q = 3 - q`, as a
+scanner's quote state is).
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the
