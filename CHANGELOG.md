@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/KarpelesLab/cverif/compare/v0.1.3...v0.1.4) - 2026-12-04
+
+### Added
+
+- *(loops)* a relation may say that a register holds a member read through a pointer local (`lex->chr0` of an inline helper) or a constant the explored path pins a value to, so clang's push_result_rule is proved
+- *(loops)* a call in the right operand of `&&` or `||`, or compared with a null pointer, can be resumed by a step from a loop inside it, its left operand taken as it was, so clang's strspn and strcspn with strchr inline are proved
+- *(loops)* a cut point added while an attempt runs at the head of an inner loop whose binary tests at the bottom of the body is tried again at the first block of the body when the attempt fails, so mp_map_rehash is proved on all three MicroPython builds
+- *(calls)* a caller may rely on the caller-saved registers a callee's code leaves alone on every path (gcc's -fipa-ra), not only an assembly routine's single path
+- *(loops)* an induction whose step from a loop head has too many paths is tried again, last, with cut points at the joins inside the loop body as well
+- *(loops)* a state variable toggled or reflected about a constant (`q = 3 - q`) gets a range guess, so a quote-state scanner such as mp_repl_continue_with_input is proved
+- *(calls)* a callee whose source never returns zero gives a nonzero result where its call is compared as a call, as the caller's compiler may have assumed
+
+### Fixed
+
+- *(loops)* a difference at a loop head on a path where the order of evaluation left open could be told apart (`f()->x = a[i]`) explores the path's subtree again in the other order, as a difference inside the segment does; cache format 48
+- *(cache)* a cached result is reused only under the same CVERIF_NO_FOCUS, CVERIF_NO_RANGES, CVERIF_NO_CANDIDATES and CVERIF_CHECK_SAT, which change how the solver searches
+- *(verify)* the checks that escaped locals lie apart, the range preconditions of statics and the label named by an asm-identity mismatch follow a fixed order, not a hasher's seed
+- *(verify)* the short trials (candidate addresses, clones, library functions of the program) and the induction attempt are bounded in work units, not in wall-clock time
+- *(joins)* a segment from a cut point on which the two sides arrive at different points counts only once the relations are settled, and the address implicated in more misses is the one dropped
+- *(c)* a local whose block has ended is no longer reachable by later callees, its storage may hold a later local, and a new round of its block starts without its contents; cache format 42
+- *(c)* an array is initialised from a wide string literal (u"…", U"…", L"…"), and universal character names in literals are code points
+- *(memory)* a byte the source hands over that is the contents of a local it never wrote (an unset member of a copied struct, padding, a local passed before it is written) is not compared, so such copies prove instead of being reported as an escaping address; cache format 39
+
+### Performance
+
+- *(loops)* the blind search for a path round the loops goes on from where it stopped instead of running its paths again
+- *(sym)* two accesses the path condition has twice been found to let overlap are not asked about again
+- *(sym)* a store through a pointer read from the bytes a fixed-address read reads splits the path once on where it landed, and a read meets a store of unknown place once per access, not once per byte
+- *(sym)* the rewrites of goals before the solver and the walks over terms use the crate's fast hash
+- *(ranges)* the union of two sets and the inclusion of one in another are found by merging their intervals
+- *(verify)* the largest functions are started first, so that a long one does not finish alone
+- *(sat)* the heap of variables holds their activities, so that restoring its order stays within the heap
+- *(bv)* term walks and the translation of terms reuse their buffers instead of allocating per term
+- *(sat)* a focused solve empties its heap of variables at once, not one pop at a time
+- *(verify)* the library contracts are checked while the functions are verified, not before
+
+### Testing
+
+- *(upy)* the MicroPython floor is 600 functions proved (603 measured)
+- *(determinism)* the same corpus gives the same per-function status, paths and work twice in one process, on one thread and on four, and in two processes
+- *(upy)* the MicroPython floor is 587 functions proved
+- *(upy)* the MicroPython floor is 585 functions proved
+- *(upy)* the MicroPython floor is 583 proved functions
+
 ## [0.1.3](https://github.com/KarpelesLab/cverif/compare/v0.1.2...v0.1.3) - 2026-12-04
 
 ### Documentation
