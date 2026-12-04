@@ -44,6 +44,34 @@ pub struct Options {
     /// `__FILE__` in a file cverif reads under OLD names it under NEW instead, whatever the
     /// build recorded.
     pub prefix_maps: Vec<(String, String)>,
+    /// `-ftrivial-auto-var-init=` given to cverif: for every unit, in place of what the
+    /// image records (a unit's own options in `per_file` still come first).
+    pub auto_var_init: Option<AutoVarInit>,
+}
+
+/// What the compiler stores in an automatic variable the source declares without an
+/// initialiser (`-ftrivial-auto-var-init=`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AutoVarInit {
+    /// Nothing (`uninitialized`, the default): the variable's value is indeterminate.
+    Uninitialized,
+    /// Zero bytes (`zero`).
+    Zero,
+    /// The compiler's pattern bytes (`pattern`): 0xFE for GCC, 0xFF for clang.
+    Pattern,
+}
+
+impl AutoVarInit {
+    /// The value of `-ftrivial-auto-var-init=VALUE`.
+    pub fn parse(value: &str) -> Option<AutoVarInit> {
+        match value {
+            "uninitialized" => Some(AutoVarInit::Uninitialized),
+            "zero" => Some(AutoVarInit::Zero),
+            "pattern" => Some(AutoVarInit::Pattern),
+            _ => None,
+        }
+    }
 }
 
 /// How one translation unit was compiled: what its command line says to the preprocessor.
@@ -72,6 +100,8 @@ pub struct UnitOptions {
     pub hosted: Option<bool>,
     /// `-ffile-prefix-map=OLD=NEW` / `-fmacro-prefix-map=OLD=NEW`, in order.
     pub prefix_maps: Vec<(String, String)>,
+    /// `-ftrivial-auto-var-init=`.
+    pub auto_var_init: Option<AutoVarInit>,
 }
 
 impl Options {
@@ -158,7 +188,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
-    type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>), (Option<usize>, String)>;
+    type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>), (Option<usize>, String)>;
     let preprocess = |index: usize| -> Pre {
         let path = &paths[index];
         let unit = (opts.per_file.iter())
@@ -205,6 +235,12 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         if unit.hosted.is_some() {
             target.hosted = unit.hosted;
         }
+        // What the compiler stores in locals declared without an initialiser: the unit's
+        // own command line, else cverif's option, else the unit's records.
+        let auto_init = (unit.auto_var_init.as_ref())
+            .or(opts.auto_var_init.as_ref())
+            .or(target.auto_var_init.as_ref());
+        let auto_fill = auto_init.and_then(|i| target.auto_fill(i));
         defs.extend(unit.defines.iter().cloned());
         // (cverif's own -D and -U override everything.)
         defs.extend(global_defs.iter().cloned());
@@ -234,7 +270,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let toks = pp
             .preprocess_file(unit.file.as_ref().unwrap_or(path), &forced)
             .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
-        Ok((toks, pp.files.clone()))
+        Ok((toks, pp.files.clone(), auto_fill))
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -258,7 +294,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
-        let (toks, files) = done[index]
+        let (toks, files, auto_fill) = done[index]
             .lock()
             .unwrap()
             .take()
@@ -289,7 +325,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
                 t
             })
             .collect();
-        parse::parse_unit(&mut prog, &mut externs, toks).map_err(|mut e| {
+        parse::parse_unit_filling(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
             // (Back to the unit's own numbering, for its file table.)
             e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
             (at, fmt_err(&files, &e))

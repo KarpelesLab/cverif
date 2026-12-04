@@ -66,8 +66,8 @@ with different flags is described by its compilation database
 `cverif BINARY --compile-commands compile_commands.json` takes every C file it
 lists as a source (and `.s`/`.S` files as assembly sources) and reads each one
 with its own command line: `-I`, `-isystem`, `-iquote`, `-idirafter`, `-D` and
-`-U` (in order), `-include`, `-imacros`, `-std=`, `-ansi`, `-ffreestanding` and
-`@file` response files, relative names taken from the entry's directory (so
+`-U` (in order), `-include`, `-imacros`, `-std=`, `-ansi`, `-ffreestanding`,
+`-ftrivial-auto-var-init=` and `@file` response files, relative names taken from the entry's directory (so
 `__FILE__` is the name the compiler was given). All of them are verified in one
 run, so a call from one unit to another is a call to code with a source. The
 options given to cverif itself apply to every file and come after the
@@ -91,6 +91,10 @@ image-wide values. `__STDC_HOSTED__` is 1 unless the records say
 information, a raw image) is read as hosted. `-std=<std>`, `-ffreestanding` and
 `-fhosted` given to cverif replace what the image records, for every file (a
 compilation database's own `-std=` still comes first); `-D` overrides everything.
+A unit's `-ftrivial-auto-var-init=zero` or `=pattern` is read the same way (GCC
+records it; clang records no options, so give it to cverif or in a compilation
+database); what it changes is in
+[how-it-works.md](how-it-works.md#locals-the-compiler-fills--ftrivial-auto-var-init).
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
@@ -250,7 +254,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--cpu`, `--fpu` | [The core](#the-core) |

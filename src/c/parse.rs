@@ -114,6 +114,13 @@ pub struct Parser<'a> {
     aligned: u32,
     /// Parameter types declared between the declarator and the body of an old-style definition.
     knr_types: HashMap<Rc<str>, TypeId>,
+    /// The unit was built with `-ftrivial-auto-var-init=zero` or `=pattern`: the byte the
+    /// compiler fills automatic variables declared without an initialiser with, and whether
+    /// that is the value of every such variable (clang) or only of a variable-length array
+    /// (GCC; see `parse_unit_filling`).
+    auto_fill: Option<(u8, bool)>,
+    /// `__attribute__((uninitialized))` seen since last reset: the variable is not filled.
+    uninit_seen: bool,
 }
 
 const TYPE_KEYWORDS: &[&str] = &[
@@ -250,6 +257,28 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
 pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
+    parse_unit_filling(prog, externs, toks, None)
+}
+
+/// [`parse_unit`] for a unit built with `-ftrivial-auto-var-init=zero` or `=pattern`, which
+/// fills each automatic variable declared without an initialiser with the byte of
+/// `auto_fill`, where it is declared.
+///
+/// With clang (`auto_fill.1`) that is the variable's value: clang stores the bytes as an
+/// initialiser would, and optimises with them (see `Parser::auto_init`).  GCC does not: its
+/// manual says it still optimises "as if the variable were uninitialized", and it does (a
+/// variable stored on one branch only is given the stored value on both; one declared in a
+/// loop body keeps the previous iteration's value, the fill hoisted out of the loop).  The
+/// value of such a variable stays indeterminate then, and the binary's fill is one of the
+/// values it may have; only a variable-length array has its fill in the source, because GCC
+/// makes it a call to `memset`, which the source must have to compare the binary's with
+/// (see `Parser::vla_fill`).
+pub(crate) fn parse_unit_filling(
+    prog: &mut Program,
+    externs: &mut Externs,
+    toks: Vec<Token>,
+    auto_fill: Option<(u8, bool)>,
+) -> Result<(), CError> {
     // A preprocessing token that is no C token and survived preprocessing: the compiler
     // rejects the unit, so no binary was built from it as read here.
     if let Some(t) = toks.iter().find(|t| matches!(t.tok, Tok::Other(_))) {
@@ -297,6 +326,8 @@ pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -
         in_naked: false,
         aligned: 0,
         knr_types: HashMap::new(),
+        auto_fill,
+        uninit_seen: false,
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -478,6 +509,8 @@ impl<'a> Parser<'a> {
                         self.naked_seen = true;
                     } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
                         self.returns_twice_seen = true;
+                    } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
+                        self.uninit_seen = true;
                     } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
                         self.secret_seen = true;
                     } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
@@ -1906,6 +1939,97 @@ impl<'a> Parser<'a> {
 
     // ----- statements -------------------------------------------------------
 
+    /// What `-ftrivial-auto-var-init=zero` or `=pattern` makes of the declaration of local
+    /// `var` without an initialiser: the compiler fills the variable where it is declared,
+    /// every time the declaration is reached (a declaration a jump passes, such as one at the
+    /// top of a `switch` body, is not filled, as with the compilers), with `byte` in every
+    /// byte of its members.  The padding between members keeps no value (GCC zeroes it under
+    /// `pattern`, clang fills it): reading it is reading an indeterminate value either way.
+    /// With zero bytes that is the initialiser `= {0}` (which leaves the padding as well).
+    fn auto_init(&mut self, var: u32, byte: u8, loc: Loc) -> Stmt {
+        let ty = self.locals[var as usize].ty;
+        if byte == 0 {
+            return Stmt {
+                kind: SK::Init {
+                    var,
+                    zero: true,
+                    items: Vec::new(),
+                },
+                loc,
+            };
+        }
+        let size = self.prog.size_of(ty).unwrap_or(0);
+        let mut items = Vec::new();
+        let mut at = 0;
+        for (off, len) in self.prog.padding(ty).into_iter().chain([(size, 0)]) {
+            while at < off {
+                let (n, t) = match off - at {
+                    4.. => (4, UINT),
+                    2 | 3 => (2, USHORT),
+                    _ => (1, UCHAR),
+                };
+                let v = (0..n).fold(0u64, |v, _| v << 8 | byte as u64);
+                items.push((at, self.konst(v, t, loc)));
+                at += n;
+            }
+            at = off + len;
+        }
+        Stmt {
+            kind: SK::Init {
+                var,
+                zero: false,
+                items,
+            },
+            loc,
+        }
+    }
+
+    /// The same for a variable-length array (storage at local `ptr`, size in bytes in local
+    /// `size`): the compilers fill it with a call to the library's `memset` (`__aeabi_memset`
+    /// or `__aeabi_memclr` with clang), which belongs to the declaration.
+    fn vla_fill(&mut self, ptr: u32, size: u32, byte: u8, loc: Loc) -> Stmt {
+        let vp = self.prog.ptr_to(VOID);
+        let ft = Rc::new(FuncType {
+            ret: vp,
+            params: vec![vp, INT, UINT],
+            variadic: false,
+            proto: true,
+        });
+        let name: Rc<str> = "memset".into();
+        let id = match self.lookup(&name) {
+            Some(Sym::Func(id)) => *id,
+            _ => self.declare_func(&name, None, ft.clone(), &Spec::default(), loc),
+        };
+        let fty = self.prog.intern(Type::Func(ft));
+        let callee = Expr {
+            kind: EK::Func(id),
+            ty: fty,
+            loc,
+        };
+        let callee = self.rval(callee);
+        let load = |i: u32, ty: TypeId| Expr {
+            kind: EK::Load(Box::new(Expr {
+                kind: EK::Local(i),
+                ty,
+                loc,
+            })),
+            ty,
+            loc,
+        };
+        let pty = self.locals[ptr as usize].ty;
+        let p = self.conv(load(ptr, pty), vp);
+        let b = self.konst(byte as u64, INT, loc);
+        let n = load(size, UINT);
+        Stmt {
+            kind: SK::Expr(Expr {
+                kind: EK::Call(Box::new(callee), vec![p, b, n]),
+                ty: vp,
+                loc,
+            }),
+            loc,
+        }
+    }
+
     fn block(&mut self) -> Res<SK> {
         self.expect("{")?;
         self.enter();
@@ -1943,11 +2067,14 @@ impl<'a> Parser<'a> {
     }
 
     fn local_decl(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
+        self.uninit_seen = false;
         let (base, spec) = self.declspec()?;
+        let spec_uninit = std::mem::take(&mut self.uninit_seen);
         if self.eat(";") {
             return Ok(());
         }
         loop {
+            self.uninit_seen = spec_uninit;
             self.last_const = spec.is_const;
             self.vla_dim = None;
             self.vla_ok = !spec.typedef && !spec.is_static && !spec.is_extern;
@@ -2012,6 +2139,11 @@ impl<'a> Parser<'a> {
                 let scale = self.konst(es as u64, UINT, d.loc);
                 let bytes = self.binop("*", n, scale, d.loc)?;
                 out.push(assign(local(size, UINT), bytes));
+                // (`__attribute__((uninitialized))` after the declarator.)
+                self.attrs()?;
+                if let Some((byte, _)) = self.auto_fill.filter(|_| !self.uninit_seen) {
+                    out.push(self.vla_fill(ptr, size, byte, d.loc));
+                }
                 self.vla_sizes.insert(ptr, size);
                 self.vla_live.push(ptr);
                 self.vla_total += 1;
@@ -2089,6 +2221,13 @@ impl<'a> Parser<'a> {
                     name: name.clone(),
                     ty: d.ty,
                 });
+                // (`__attribute__((uninitialized))` after the declarator.)
+                self.attrs()?;
+                if !self.is("=")
+                    && let Some((byte, true)) = self.auto_fill.filter(|_| !self.uninit_seen)
+                {
+                    out.push(self.auto_init(var, byte, d.loc));
+                }
                 if self.eat("=") {
                     // The variable is not in scope inside its own initializer for our purposes.
                     let mut items = Vec::new();

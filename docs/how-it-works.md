@@ -259,6 +259,29 @@ where a function's canary check does fail, the difference reported is the call t
 back where a callee may write, another object checked in place of the guard, or
 something else stored as the canary, are differences.
 
+### Locals the compiler fills (`-ftrivial-auto-var-init`)
+
+Built with `-ftrivial-auto-var-init=zero` or `=pattern`, GCC and clang fill each
+automatic variable the source declares without an initialiser where it is declared
+(zero bytes; the pattern is 0xFE in every byte with GCC, 0xFF with clang), and a
+variable-length array with a call to `memset` (`__aeabi_memset` or `__aeabi_memclr`
+with clang). The option is read from each unit's records (GCC's debug information),
+from a compilation database, or from cverif's own `-ftrivial-auto-var-init=`
+([usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit)). A
+variable-length array's fill is then part of its declaration in the source: the
+binary's `memset` call is compared with it (destination, byte, length), and another
+byte or another function is a difference. With clang the fill is the variable's value,
+as an initialiser's would be: a variable read before the program stores to it has the
+fill's value, and a binary that gives it another is a `MISMATCH`. GCC does not
+promise that much: its manual says it still optimises "as if the variable were
+uninitialized", and it does (a variable stored to on one branch only is given the
+stored value on the other, one declared in a loop keeps the last iteration's value).
+With GCC such a variable's value stays indeterminate in the source, as without the
+option, and the binary's fill is one of the values it may have. The padding between
+members is never given a value (GCC zeroes it under `pattern`, clang fills it). A
+variable with `__attribute__((uninitialized))`, and one whose declaration a jump
+passes (at the top of a `switch` body), is not filled, as with the compilers.
+
 ### Orders of evaluation the language leaves open
 
 The operands of a binary

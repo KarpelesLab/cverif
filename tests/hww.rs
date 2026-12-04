@@ -533,3 +533,127 @@ fn registers_at_addresses_read_from_memory() {
         }
     }
 }
+
+/// Verify `image` against `src` with `-ftrivial-auto-var-init=` given as `init` (None: what
+/// the image records).
+fn check_init(image: &Image, src: &Path, init: Option<&str>) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.auto_var_init = init.map(|i| cverif::c::AutoVarInit::parse(i).unwrap());
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// Code built with `-ftrivial-auto-var-init=zero` or `=pattern` fills the locals the source
+/// leaves uninitialised, a variable-length array with a call to `memset` (trezor-crypto's
+/// `b58tobin`): proved, the option read from GCC's debug information (clang records no
+/// options: given to cverif).
+#[test]
+fn trivial_auto_var_init() {
+    let src = corpus("autoinit.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for init in ["zero", "pattern"] {
+                let flag = format!("-ftrivial-auto-var-init={init}");
+                let image = build(cc, &src, &[opt, "-g", &flag]);
+                let given = (cc.name == "clang").then_some(init);
+                let r = check_init(&image, &src, given);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {:?} {opt} {flag}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A wrong fill is a difference: another byte in a variable-length array, a call of another
+/// function in place of `memset`, another value in a variable clang fills, and a fill the build
+/// did not make (or no fill where it made one).
+#[test]
+fn trivial_auto_var_init_mutants() {
+    let src = corpus("autoinit.c");
+    let mutants: [(&Cc, &str, &str, &str, Edit); 5] = [
+        (
+            &GCC_M3,
+            "zero",
+            "the array is filled with ones",
+            "vla",
+            Box::new(|t| in_function(t, "vla", |f| replace_nth(f, "movs\tr1, #0", "movs\tr1, #1", 0))),
+        ),
+        (
+            &GCC_M3,
+            "pattern",
+            "the array is filled with zeros",
+            "vla",
+            Box::new(|t| in_function(t, "vla", |f| replace_nth(f, "movs\tr1, #254", "movs\tr1, #0", 0))),
+        ),
+        (
+            &GCC_M3,
+            "zero",
+            "the array is copied, not filled",
+            "vla",
+            Box::new(|t| in_function(t, "vla", |f| replace_nth(f, "bl\tmemset", "bl\tmemmove", 0))),
+        ),
+        (
+            &CLANG_M3,
+            "zero",
+            "the variable declared in the loop is given one",
+            "in_loop",
+            Box::new(|t| replace_nth(t, "movne\tr0, #0", "movne\tr0, #1", 0)),
+        ),
+        (
+            &CLANG_M3,
+            "pattern",
+            "the scalar is given zero",
+            "scalar",
+            Box::new(|t| replace_nth(t, "moveq.w\tr0, #-1", "moveq.w\tr0, #0", 0)),
+        ),
+    ];
+    for (cc, init, what, victim, edit) in &mutants {
+        if !have(cc) {
+            continue;
+        }
+        let flag = format!("-ftrivial-auto-var-init={init}");
+        let image = build_edited(cc, &src, &["-Os", "-g", &flag], edit);
+        let given = (cc.name == "clang").then_some(*init);
+        let r = check_init(&image, &src, given);
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "{} {init}: {what}: {victim}\n{}",
+            cc.name,
+            describe(&r)
+        );
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    // Without the option the binary has a call the source does not make; the source does not
+    // fill what the build left alone.
+    let image = build(&GCC_M3, &src, &["-Os", "-g", "-ftrivial-auto-var-init=zero"]);
+    let r = check_init(&image, &src, Some("uninitialized"));
+    assert!(
+        matches!(func(&r, "vla").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    let image = build(&GCC_M3, &src, &["-Os", "-g"]);
+    let r = check_init(&image, &src, Some("zero"));
+    assert!(
+        matches!(func(&r, "vla").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}

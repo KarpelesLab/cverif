@@ -141,6 +141,11 @@ OPTIONS:
     -ffreestanding, -fhosted
                            Read the sources as a freestanding / hosted compilation
                            (__STDC_HOSTED__; default: what the image records, else hosted)
+    -ftrivial-auto-var-init=<uninitialized|zero|pattern>
+                           What the compiler stored in each local declared without an
+                           initialiser: nothing, zero bytes, or its pattern (0xFE for GCC,
+                           0xFF for clang).  Default: what each unit's debug information
+                           records, else nothing
     -ffile-prefix-map=<OLD>=<NEW>, -fmacro-prefix-map=<OLD>=<NEW>
                            __FILE__ in a source file cverif reads under OLD names it under
                            NEW, as GCC does (the last map that applies wins).  Default: the
@@ -150,7 +155,8 @@ OPTIONS:
     --compile-commands <FILE>
                            A compilation database (compile_commands.json): each C file listed
                            is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
-                           -U, -include, -imacros, -std, -ffreestanding and prefix maps of
+                           -U, -include, -imacros, -std, -ffreestanding,
+                           -ftrivial-auto-var-init and prefix maps of
                            its own command line (then the options above, which apply to
                            every file and come after them); .S and .s files listed are
                            assembly sources
@@ -455,6 +461,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .push(it.next().ok_or("--compile-commands needs a file")?.into()),
             "-ffreestanding" => a.copts.hosted = Some(false),
             "-fhosted" => a.copts.hosted = Some(true),
+            s if s.starts_with("-ftrivial-auto-var-init=") => {
+                a.copts.auto_var_init = Some(
+                    cverif::c::AutoVarInit::parse(&s["-ftrivial-auto-var-init=".len()..])
+                        .ok_or_else(|| format!("{s}: uninitialized, zero or pattern expected"))?,
+                );
+            }
             s if s.starts_with("-std=") => {
                 a.copts.std = match cverif::c::target::std_value(&s[5..]) {
                     Some(Some(v)) => Some(v),

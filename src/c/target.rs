@@ -36,6 +36,9 @@ pub struct Target {
     /// `-std=c..` or `-ansi` recorded (not `-std=gnu..`): `__STRICT_ANSI__`.
     pub strict_ansi: bool,
     pub hard_float: bool,
+    /// `-ftrivial-auto-var-init=` recorded, where every unit that records its flags agrees
+    /// (a unit without the option records `uninitialized`).
+    pub auto_var_init: Option<super::AutoVarInit>,
 }
 
 impl Target {
@@ -396,6 +399,18 @@ impl Target {
                     .any(|f| f == "-ffreestanding" || f == "-fno-builtin")
             }));
         }
+        // What each unit that records its flags stores in its uninitialised locals; with
+        // units that differ, nothing is known of any one of them.
+        let mut inits = (producers.iter().filter(|p| p.contains(" -"))).map(|p| {
+            (p.split_whitespace())
+                .rev()
+                .filter_map(|f| f.strip_prefix("-ftrivial-auto-var-init="))
+                .find_map(super::AutoVarInit::parse)
+                .unwrap_or(super::AutoVarInit::Uninitialized)
+        });
+        if let Some(first) = inits.next() {
+            self.auto_var_init = inits.all(|i| i == first).then_some(first);
+        }
         // GCC names the language in the producer string even without -std: "GNU C99 ...".
         let std = std.or_else(|| {
             (producers.iter())
@@ -415,6 +430,25 @@ impl Target {
         let mut t = self.clone();
         t.apply_records(&[producer]);
         t
+    }
+
+    /// The byte the compiler fills an automatic variable declared without an initialiser
+    /// with, under `init` (`-ftrivial-auto-var-init=`): None for `uninitialized`.  GCC's
+    /// pattern is 0xFE in every byte of every scalar; clang's is 0xFF (older releases used 0xAA:
+    /// such a build is read as 0xFF, which can only make its proofs fail).
+    ///
+    /// With it, whether the fill is the value of every such variable, as with clang, or only
+    /// of a variable-length array, as with GCC (and a compiler not identified): see
+    /// `parse::parse_unit_filling`.
+    pub fn auto_fill(&self, init: &super::AutoVarInit) -> Option<(u8, bool)> {
+        let clang = matches!(self.compiler, Compiler::Clang(..));
+        let byte = match init {
+            super::AutoVarInit::Uninitialized => return None,
+            super::AutoVarInit::Zero => 0,
+            super::AutoVarInit::Pattern if clang => 0xff,
+            super::AutoVarInit::Pattern => 0xfe,
+        };
+        Some((byte, clang))
     }
 
     /// Whether the compiler predefines `__FILE_NAME__`: GCC from 12, clang from 9 (and an
