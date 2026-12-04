@@ -1,12 +1,20 @@
 [changelog]
-# Merge commits are not changes: keep them out of the changelog.
+# Commits follow Conventional Commits (https://www.conventionalcommits.org):
+#   <type>(<optional scope>)!?: <description>
+# The type picks the changelog group; `!` or a `BREAKING CHANGE:` footer marks a breaking change.
 commit_parsers = [
+    # Merge commits are not changes: keep them out of the changelog.
     { message = "^Merge ", skip = true },
+    { message = "^chore\\(release\\)", skip = true },
     { message = "^feat", group = "added" },
-    { message = "^changed", group = "changed" },
+    { message = "^fix", group = "fixed" },
+    { message = "^perf", group = "performance" },
+    { message = "^security", group = "security" },
     { message = "^deprecated", group = "deprecated" },
     { message = "^removed", group = "removed" },
-    { message = "^fix", group = "fixed" },
-    { message = "^security", group = "security" },
+    { message = "^(changed|refactor)", group = "changed" },
+    { message = "^docs?", group = "documentation" },
+    { message = "^test", group = "testing" },
+    { message = "^(ci|build|chore|style)", skip = true },
     { message = ".*", group = "other" },
 ]
