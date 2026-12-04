@@ -321,6 +321,9 @@ pub struct Solver {
     learnt_buf: Vec<Lit>,
     stack: Vec<Lit>,
     toclear: Vec<Lit>,
+    /// Watchers that `propagate` moves to the list of another literal, while it walks the
+    /// list of the literal being propagated (pushed once that walk is over).
+    moved: Vec<(u32, Watcher)>,
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
     model: Vec<bool>,
@@ -370,6 +373,7 @@ impl Solver {
             learnt_buf: Vec::new(),
             stack: Vec::new(),
             toclear: Vec::new(),
+            moved: Vec::new(),
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
             model: Vec::new(),
@@ -469,7 +473,12 @@ impl Solver {
         }
         let mut c = std::mem::take(&mut self.learnt_buf);
         c.clear();
-        c.extend_from_slice(lits);
+        // (One literal at a time: a clause is a few literals the caller has just written, and
+        // a block copy reads them back wider than they were stored, which stalls.)
+        c.reserve(lits.len());
+        for &l in lits {
+            c.push(l);
+        }
         c.sort_unstable();
         c.dedup();
         if let Some(&max) = c.last() {
@@ -543,7 +552,11 @@ impl Solver {
         self.arena.push(lits.len() as u32);
         self.arena.push(if learnt { F_LEARNT | lbd << LBD_SHIFT } else { 0 });
         self.arena.push(id);
-        self.arena.extend(lits.iter().map(|l| l.0));
+        // (One literal at a time, as in `add_clause`.)
+        self.arena.reserve(lits.len() + 1);
+        for l in lits {
+            self.arena.push(l.0);
+        }
         if learnt {
             self.arena.push(0f32.to_bits());
         }
@@ -581,7 +594,11 @@ impl Solver {
             return self.propagate_logged();
         }
         // The same steps as `propagate_logged`, with `enqueue` written out (it has nothing to
-        // log): the solver's fields are borrowed once instead of at every access.
+        // log): the solver's fields are borrowed once instead of at every access.  The list of
+        // the literal is walked where it is (not moved out and back: a copy of an inline list
+        // at every literal); the watchers that move to another literal's list are pushed there
+        // once the walk is over, in the same order (no such list is this one: a clause holds
+        // no literal twice, nor a literal and its negation).
         let dl = self.trail_lim.len() as u32;
         let Solver {
             assigns,
@@ -592,6 +609,7 @@ impl Solver {
             watches,
             qhead,
             propagations,
+            moved,
             ..
         } = self;
         macro_rules! enqueue {
@@ -611,7 +629,8 @@ impl Solver {
             *qhead += 1;
             *propagations += 1;
             let false_lit = !p;
-            let mut ws = std::mem::take(&mut watches[p.0 as usize]);
+            let list = &mut watches[p.0 as usize];
+            let ws: &mut [Watcher] = list;
             let n = ws.len();
             let mut i = 0;
             let mut j = 0;
@@ -653,17 +672,17 @@ impl Solver {
                     continue;
                 }
                 // Look for a new literal to watch.
-                let mut moved = false;
+                let mut found = false;
                 for k in 2..len {
                     let lk = Lit(lits[k]);
                     if lit_val(assigns, lk) != V_FALSE {
                         lits.swap(1, k);
-                        watches[(!lk).0 as usize].push(nw);
-                        moved = true;
+                        moved.push(((!lk).0, nw));
+                        found = true;
                         break;
                     }
                 }
-                if moved {
+                if found {
                     continue;
                 }
                 // Clause is unit or conflicting.
@@ -677,15 +696,15 @@ impl Solver {
             }
             if confl != NO_REF {
                 // Keep the watchers that were not visited.
-                while i < n {
-                    ws[j] = ws[i];
-                    j += 1;
-                    i += 1;
-                }
+                ws.copy_within(i..n, j);
+                j += n - i;
                 *qhead = trail.len();
             }
-            ws.truncate(j);
-            watches[p.0 as usize] = ws;
+            list.truncate(j);
+            for (q, w) in moved.drain(..) {
+                debug_assert_ne!(q, p.0);
+                watches[q as usize].push(w);
+            }
         }
         confl
     }
