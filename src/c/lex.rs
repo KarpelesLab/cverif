@@ -281,10 +281,16 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                 i += 1;
             }
             Tok::Ident(src[start..i].into())
-        } else if let Some((d, p)) = DIGRAPHS.iter().find(|(d, _)| src[i..].starts_with(*d)) {
+        } else if let Some((d, p)) = DIGRAPHS
+            .iter()
+            .find(|(d, _)| d.as_bytes()[0] == c && b[i..].starts_with(d.as_bytes()))
+        {
             i += d.len();
             Tok::Punct(p)
-        } else if let Some(p) = PUNCTS.iter().find(|p| src[i..].starts_with(**p)) {
+        } else if let Some(p) = PUNCTS
+            .iter()
+            .find(|p| p.as_bytes()[0] == c && b[i..].starts_with(p.as_bytes()))
+        {
             i += p.len();
             Tok::Punct(p)
         } else {
@@ -315,7 +321,7 @@ struct Macro {
 
 pub struct Preprocessor {
     pub files: Vec<PathBuf>,
-    macros: HashMap<Rc<str>, Macro>,
+    macros: HashMap<Rc<str>, Rc<Macro>>,
     include_dirs: Vec<PathBuf>,
     once: Vec<PathBuf>,
     depth: u32,
@@ -977,7 +983,7 @@ impl Preprocessor {
                     }
                 }
                 m.body = rest[i..].to_vec();
-                self.macros.insert(id, m);
+                self.macros.insert(id, Rc::new(m));
             }
             "undef" => {
                 if let Some(id) = rest.first().and_then(|t| t.ident()) {
