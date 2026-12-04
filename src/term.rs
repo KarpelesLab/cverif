@@ -2936,6 +2936,16 @@ impl Terms {
     /// away.  The result equals `t` wherever each key equals its value.  (Loads and
     /// floating-point operations are left as they are.)
     pub fn subst(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
+        self.subst_in(t, map, memo, false)
+    }
+
+    /// [`Terms::subst`] into the addresses of loads as well: a load at an address replaced
+    /// by an equal one reads the same bytes of the same memory.
+    pub fn subst_deep(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
+        self.subst_in(t, map, memo, true)
+    }
+
+    fn subst_in(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>, loads: bool) -> T {
         let mut stack = vec![(t, false)];
         while let Some((x, ready)) = stack.pop() {
             if memo.contains_key(&x) {
@@ -2947,6 +2957,7 @@ impl Terms {
             }
             let (node, w) = (self.node(x).clone(), self.width(x));
             let kids: Vec<T> = match &node {
+                Node::Load(_, a) if loads => vec![*a],
                 Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => Vec::new(),
                 Node::Sum(ts, _) => ts.iter().map(|p| p.0).collect(),
                 Node::Mul(a, b)
@@ -2976,6 +2987,7 @@ impl Terms {
             }
             let m = |k: &T| memo[k];
             let r = match &node {
+                Node::Load(mem, a) if loads => self.load(*mem, m(a), w / 8),
                 Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => x,
                 Node::Sum(ts, k) => {
                     let mut acc = self.konst(w, *k);

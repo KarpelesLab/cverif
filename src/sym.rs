@@ -849,6 +849,9 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
+        if self.under_equalities(goal) {
+            return Ok(());
+        }
         // (A sample's input, where it takes the path, satisfies the assumptions and not the
         // goal, is a counterexample without the solver.)
         if self.sample_model.is_some() && self.model_value(goal) == Some(false) {
@@ -978,6 +981,117 @@ impl Ctx {
         } else {
             bits
         }
+    }
+
+    /// Does the goal become true once what the assumed conditions say outright is put in?
+    /// That is: a one-bit term they assert or deny (also as a part of a conjunction, or of a
+    /// denied disjunction) is that constant, a term they equate with a constant is that
+    /// constant, and a term they equate with another one is replaced by it.  (The library's
+    /// `memcpy` returns its destination: the source has `p` where the binary has what the call
+    /// returned, and the conditions say `ret:memcpy - p == 0`; no solver should have to
+    /// compare two copies of a large term that differ in that symbol alone.  Nor should it
+    /// have to see that a choice the conditions settle is settled.)
+    ///
+    /// Sound: the conditions used are the path condition and the conditions for defined
+    /// behaviour outside the compilers' model, all of which every proof of the goal assumes
+    /// (only `check_plain` drops some, and it is not reached from here).  Each replacement is
+    /// of a term by one equal to it wherever those conditions hold (loads included: a load
+    /// at an equal address reads the same bytes), so the result has the value of the goal
+    /// there.  An equality `x - y == c` replaces the newer of the two terms (`x`, say: the
+    /// higher index) by `y + c` when that is a symbol or a load (a larger term is better
+    /// left to be simplified through its parts); a term is newer than everything it is made
+    /// of, so `y` does not contain `x`.  The replacements are applied at most a few times.
+    fn under_equalities(&mut self, goal: T) -> bool {
+        let mut map: HashMap<T, T> = HashMap::new();
+        let mut stack: Vec<(T, bool)> = self
+            .pc
+            .iter()
+            .chain(self.ub.iter().filter(|u| !self.model.contains(u)))
+            .map(|&h| (h, true))
+            .collect();
+        let mut steps = 0;
+        while let Some((h, val)) = stack.pop() {
+            steps += 1;
+            if steps > 100_000 || self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
+                continue;
+            }
+            match *self.tm.node(h) {
+                Node::Not(x) => {
+                    stack.push((x, !val));
+                    continue;
+                }
+                Node::And(a, b) if val => {
+                    stack.extend([(a, true), (b, true)]);
+                    continue;
+                }
+                Node::Or(a, b) if !val => {
+                    stack.extend([(a, false), (b, false)]);
+                    continue;
+                }
+                _ => {}
+            }
+            let k = self.tm.konst(1, val as u64);
+            map.entry(h).or_insert(k);
+            if !val {
+                continue;
+            }
+            let Node::Eq(a, b) = *self.tm.node(h) else { continue };
+            if let Some(c) = self.tm.as_const(b) {
+                map.entry(a).or_insert(b);
+                // x - y + k == c
+                let Node::Sum(ts, k) = self.tm.node(a) else { continue };
+                let m = crate::term::mask(self.tm.width(a));
+                if ts.len() != 2 {
+                    continue;
+                }
+                let ((p, cp), (q, cq)) = (ts[0], ts[1]);
+                let (x, y) = if cp == 1 && cq == m {
+                    (p, q)
+                } else if cq == 1 && cp == m {
+                    (q, p)
+                } else {
+                    continue;
+                };
+                let d = c.wrapping_sub(*k) & m;
+                // x == y + d: replace the newer by the older, if it is a symbol or a load.
+                let (from, to) = if x > y {
+                    (x, self.tm.add_const(y, d))
+                } else {
+                    (y, self.tm.add_const(x, d.wrapping_neg() & m))
+                };
+                if self.is_leaf(from) {
+                    map.entry(from).or_insert(to);
+                }
+            } else if self.tm.as_const(a).is_some() {
+                map.entry(b).or_insert(a);
+            } else {
+                let (from, to) = if a > b { (a, b) } else { (b, a) };
+                if self.is_leaf(from) {
+                    map.entry(from).or_insert(to);
+                }
+            }
+        }
+        if map.is_empty() {
+            return false;
+        }
+        let mut g = goal;
+        for _ in 0..4 {
+            let n = self.tm.subst_deep(g, &map, &mut HashMap::new());
+            if n == g {
+                break;
+            }
+            g = n;
+            if self.tm.is_true(g) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A symbol or a read of memory: a term replaced as a whole (see `under_equalities`)
+    /// rather than one whose parts may be.
+    fn is_leaf(&self, t: T) -> bool {
+        matches!(self.tm.node(t), Node::Sym(_) | Node::Load(..))
     }
 
     /// Number of distinct reads of memory in a term (up to a few thousand nodes).
@@ -2413,4 +2527,61 @@ pub struct FpSig {
     pub ret: Option<(u8, u8)>,
     /// An argument or the result is a union containing floating point (not modelled).
     pub unmodelled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the conditions say outright is put into the goal (`Ctx::under_equalities`), and
+    /// only what they say: the same goals with the relation one off are not proved.
+    #[test]
+    fn equalities_of_the_conditions() {
+        let mut ctx = Ctx::new(Limits::default());
+        let x = ctx.tm.sym("x", 32);
+        let y = ctx.tm.sym("y", 32);
+        let z = ctx.tm.sym("z", 32);
+        let five = ctx.tm.konst(32, 5);
+        // The path says x - y == 3; a condition for defined behaviour says z <u 10 and more.
+        let d = ctx.tm.sub(x, y);
+        let three = ctx.tm.konst(32, 3);
+        let rel = ctx.tm.eq(d, three);
+        ctx.pc.push(rel);
+        let ten = ctx.tm.konst(32, 10);
+        let small = ctx.tm.ult(z, ten);
+        let nz = ctx.tm.ne(z, five);
+        let both = ctx.tm.and(small, nz);
+        ctx.ub.push(both);
+        let reads = |ctx: &mut Ctx, k: u64| {
+            let a = ctx.tm.mul(x, five);
+            let yk = ctx.tm.add_const(y, k);
+            let b = ctx.tm.mul(yk, five);
+            let la = ctx.tm.load(0, a, 4);
+            let lb = ctx.tm.load(0, b, 4);
+            ctx.tm.eq(la, lb)
+        };
+        let g = reads(&mut ctx, 3);
+        assert!(ctx.under_equalities(g));
+        assert!(ctx.check(g).is_ok());
+        let g = reads(&mut ctx, 2);
+        assert!(!ctx.under_equalities(g));
+        assert!(matches!(ctx.check(g), Err(Some(_))));
+        // A choice the conditions settle.
+        let (a, b) = (ctx.tm.sym("a", 32), ctx.tm.sym("b", 32));
+        let pick = ctx.tm.ite(small, a, b);
+        let g = ctx.tm.eq(pick, a);
+        assert!(ctx.under_equalities(g));
+        assert!(ctx.check(g).is_ok());
+        let g = ctx.tm.eq(pick, b);
+        assert!(!ctx.under_equalities(g));
+        assert!(matches!(ctx.check(g), Err(Some(_))));
+        // Not the conditions of the compilers' model.
+        let w = ctx.tm.sym("w", 32);
+        let zero = ctx.tm.konst(32, 0);
+        let wz = ctx.tm.eq(w, zero);
+        ctx.assume_model(wz).unwrap();
+        let pick = ctx.tm.ite(wz, a, b);
+        let g = ctx.tm.eq(pick, a);
+        assert!(!ctx.under_equalities(g));
+    }
 }
