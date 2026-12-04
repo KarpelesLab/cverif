@@ -5964,12 +5964,21 @@ impl<'a> CExec<'a> {
         p.strings[sid as usize].get(o..)
     }
 
-    /// If `v` points into a live local object, that object is from now on reachable from outside.
+    /// If `v` is computed from the address of a live local object, that object is from now on
+    /// reachable from outside.
+    ///
+    /// Not only a pointer into the object: any value computed from its address, such as one byte
+    /// of it (code that serialises a pointer into a byte buffer stores it a byte at a time).
+    /// Whoever reads the bytes back can put the pointer together again, and the object lives
+    /// until the end of its block whatever copies of its address there are: code outside the
+    /// function may read and write it through any of them while it does.  Treating more objects
+    /// as reachable than can be is safe: the source then lets the callee change them, so the
+    /// binary must keep them in memory, where the callee can, and read them back after the call.
     fn note_escape(&mut self, ctx: &mut Ctx, v: T) {
-        if ctx.tm.width(v) == 32
-            && let Some((base, _)) = ctx.private_split(v)
-            && self.objs.contains_key(&base)
-        {
+        for base in ctx.address_bases(v) {
+            if !self.objs.contains_key(&base) {
+                continue;
+            }
             if let Some(i) = self.borrowing.iter().position(|&b| b == base) {
                 // Reachable some other way than through the borrowed pointer: handed over.
                 self.borrowing.swap_remove(i);
@@ -6005,7 +6014,13 @@ impl<'a> CExec<'a> {
             }
         }
         // A pointer to a local stored in memory the callee can read hands the local over as well.
-        let stored: Vec<T> = self.mem.world.iter().filter(|w| w.size == 4).map(|w| w.val).collect();
+        let stored: Vec<T> = self
+            .mem
+            .world
+            .iter()
+            .filter(|w| w.havoc.is_none())
+            .map(|w| w.val)
+            .collect();
         for v in stored {
             self.note_escape(ctx, v);
         }
@@ -6024,7 +6039,7 @@ impl<'a> CExec<'a> {
                     .cloned()
                     .unwrap_or_default();
                 for w in &log {
-                    if w.havoc.is_none() && w.size == 4 {
+                    if w.havoc.is_none() {
                         self.note_escape(ctx, w.val);
                     }
                 }
@@ -6057,6 +6072,9 @@ impl<'a> CExec<'a> {
                         let a = ctx.tm.add_const(base, (off + j) as u64);
                         let b = self.read(ctx, a, 1);
                         let b = if ctx.mentions_uninit(b) { None } else { Some(b) };
+                        if let Some(b) = b {
+                            self.note_escape(ctx, b);
+                        }
                         pre.push((off + j, 1, b));
                     }
                 }

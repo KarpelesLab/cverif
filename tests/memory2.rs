@@ -247,6 +247,11 @@ const MUTANTS: &[(u32, &str)] = &[
     (34, "mm_restrict_other"),
     (35, "mm_restrict_derived"),
     (36, "mm_member_alias"),
+    (37, "mm_arena_value"),
+    (38, "mm_bytes_stale"),
+    (39, "mm_bytes_other"),
+    (40, "mm_tagged_value"),
+    (41, "mm_bytes_local"),
 ];
 
 fn all(tc: Toolchain) {

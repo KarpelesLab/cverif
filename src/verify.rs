@@ -1532,6 +1532,9 @@ struct Escapes {
     map: HashMap<T, (T, i64, u32)>,
     /// The same for objects of dynamic size: C object base -> (address in the binary's frame, size).
     dynamic: HashMap<T, (T, T)>,
+    /// The binary's stack pointer at the event being matched: a local the callee can reach
+    /// lies above it.
+    sp: Option<T>,
 }
 
 /// Position of a stack address in the megabyte-and-a-bit the function may own: its distance
@@ -1619,33 +1622,58 @@ fn bind_dangling(
             return Ok(());
         };
         let name = name.trim_start_matches('&');
-        let differ = ctx.tm.ne(c, b);
-        let Err(Some(env)) = ctx.check(differ) else {
-            return Ok(());
-        };
         let sp0 = job.regs[13];
-        let mut memo = Default::default();
-        let d = ctx
-            .tm
-            .eval(base, &env, &mut memo)
-            .wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
-        let d = d as u32 as i32 as i64;
         let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
         let depth = frame_depth(job.image, job.entry);
-        if d + size as i64 > top
-            || d < -depth
-            || esc
-                .map
-                .values()
-                .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
-        {
-            return Ok(());
+        let fits = |ctx: &mut Ctx, d: i64| -> Option<T> {
+            if d + size as i64 > top
+                || d < -depth
+                || esc
+                    .map
+                    .values()
+                    .any(|&(_, d2, s2)| d < d2 + s2 as i64 && d2 < d + size as i64)
+            {
+                return None;
+            }
+            let bb = ctx.tm.add_const(sp0, d as u64);
+            // (The stack pointer is aligned to 8 bytes at the entry of a function.)
+            if d.rem_euclid(align as i64) != 0 || can_bind(ctx, base, bb, name, what).is_err() {
+                return None;
+            }
+            Some(bb)
+        };
+        // A place the binary's value is computed from (its bytes, when the source stores the
+        // bytes of the address), if the two values agree there.
+        let mut chosen = None;
+        for d in slot_candidates(ctx, job, b) {
+            let Some(bb) = fits(ctx, d) else { continue };
+            let same = ctx.tm.eq(base, bb);
+            let agree = ctx.tm.eq(c, b);
+            ctx.pc.push(same);
+            let ok = ctx.check(agree).is_ok();
+            ctx.pc.pop();
+            if ok {
+                chosen = Some((bb, d));
+                break;
+            }
         }
-        let bb = ctx.tm.add_const(sp0, d as u64);
-        // (The stack pointer is aligned to 8 bytes at the entry of a function.)
-        if d.rem_euclid(align as i64) != 0 || can_bind(ctx, base, bb, name, what).is_err() {
-            return Ok(());
-        }
+        let (bb, d) = match chosen {
+            Some(x) => x,
+            None => {
+                let differ = ctx.tm.ne(c, b);
+                let Err(Some(env)) = ctx.check(differ) else {
+                    return Ok(());
+                };
+                let mut memo = Default::default();
+                let d = ctx
+                    .tm
+                    .eval(base, &env, &mut memo)
+                    .wrapping_sub(ctx.tm.eval(sp0, &env, &mut memo));
+                let d = d as u32 as i32 as i64;
+                let Some(bb) = fits(ctx, d) else { return Ok(()) };
+                (bb, d)
+            }
+        };
         esc.map.insert(base, (bb, d, size));
         let same = ctx.tm.eq(base, bb);
         ctx.pc.push(same);
@@ -2024,6 +2052,7 @@ fn match_value(
         return Ok(());
     }
     if ctx.tm.width(c) != 32 {
+        bind_from_bits(ctx, job, esc, ev, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     }
     // Two different constant addresses of identical read-only string contents.
@@ -2036,6 +2065,7 @@ fn match_value(
         return Ok(());
     }
     let Some((base, off)) = ctx.private_split(c) else {
+        bind_from_bits(ctx, job, esc, ev, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     };
     if let Some(&sid) = cx.str_bases.get(&base) {
@@ -2077,51 +2107,7 @@ fn match_value(
                 )));
             };
             let d = d as u32 as i32 as i64;
-            let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
-            if d + obj.size as i64 > top {
-                return Err(Stop::Mismatch(
-                    format!(
-                        "{what}: source passes the address of local {name}, binary passes a stack address outside its frame"
-                    ),
-                    None,
-                ));
-            }
-            // Objects the callee can reach at the same time must not share storage.
-            let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
-            if esc
-                .map
-                .iter()
-                .any(|(b2, &(_, d2, s2))| live(b2) && d < d2 + s2 as i64 && d2 < d + obj.size as i64)
-            {
-                return Err(Stop::Mismatch(
-                    format!("{what}: binary places local {name} over another local visible to the callee"),
-                    None,
-                ));
-            }
-            let live_dyn: Vec<(T, T)> = esc.dynamic.iter().filter(|(b2, _)| live(b2)).map(|(_, v)| *v).collect();
-            for (bb2, s2) in live_dyn {
-                let p = ctx.tm.konst(32, (FRAME_SPAN as i64 + d) as u64);
-                let n = ctx.tm.konst(32, obj.size as u64);
-                let p2 = frame_pos(ctx, job, bb2);
-                let ok = apart(ctx, p, n, p2, s2);
-                frame_rule(ctx, ok, || {
-                    format!("{what}: binary places local {name} over another local visible to the callee")
-                })?;
-            }
-            let bb = if ctx.tm.const_diff(bb, sp0).is_some() {
-                bb
-            } else {
-                ctx.tm.add_const(sp0, d as u64)
-            };
-            aligned(ctx, bb, obj.align, name, what)?;
-            esc.map.insert(base, (bb, d, obj.size));
-            // From here on the source's object and the binary's stack slot are the same memory.
-            can_bind(ctx, base, bb, name, what)?;
-            let same = ctx.tm.eq(base, bb);
-            ctx.pc.push(same);
-            ctx.bound.insert(base);
-            ctx.bound.insert(sp0);
-            bb
+            bind_slot(ctx, job, esc, ev, obj, (bb, d), what)?
         }
     };
     let expect = ctx.tm.add(bb, off);
@@ -2141,6 +2127,207 @@ fn match_value(
         )),
         Err(None) => Err(Stop::Inconclusive(format!("{what}: prover gave up"))),
     }
+}
+
+/// Places in the frame (offsets from the entry stack pointer) that the binary's value `b` is
+/// computed from: `SP0 + d` itself, or the low bits of it (`SP0[7:0] + d`, the low byte of
+/// such an address).  Candidates only: whoever uses one checks it.
+fn slot_candidates(ctx: &mut Ctx, job: &Job, b: T) -> Vec<i64> {
+    use crate::term::Node;
+    let sp0 = job.regs[13];
+    let mut out: Vec<i64> = Vec::new();
+    let (mut seen, mut stack) = (HashSet::new(), vec![b]);
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) || seen.len() > 256 {
+            continue;
+        }
+        let w = ctx.tm.width(x);
+        let d = if w == 32 {
+            ctx.tm.const_diff(x, sp0).map(|d| d as u32 as i32 as i64)
+        } else if let Node::Sum(ts, k) = ctx.tm.node(x).clone()
+            && w < 32
+            && ts.len() == 1
+            && ts[0].1 == 1
+            && ctx.tm.extract(sp0, 0, w) == ts[0].0
+        {
+            // The low w bits of SP0 + d, d sign-extended (a frame is small).
+            Some(((k << (64 - w)) as i64) >> (64 - w))
+        } else {
+            None
+        };
+        if let Some(d) = d {
+            if d.unsigned_abs() <= FRAME_SPAN as u64 && !out.contains(&d) {
+                out.push(d);
+            }
+            continue;
+        }
+        let n = ctx.tm.node(x);
+        if !matches!(n, crate::term::Node::Load(..)) {
+            stack.extend(crate::bv::Prover::children_of(n));
+        }
+    }
+    out
+}
+
+/// The source's value `c` is computed from the address of a local the callee of `ev` can reach
+/// (some bits of it: one byte of a pointer written out a byte at a time, a pointer with a tag in
+/// its low bits) and the place of that local in the binary's frame is not fixed yet.  Look for
+/// the place in the frame for which the binary's value `b` is the source's, and fix it there
+/// (see `bind_slot`, which checks that the place can hold the local).  When no place is found,
+/// or several would do (the value does not tell them apart, as a single byte of the address in
+/// a large frame does not), nothing is fixed, and the comparison that follows reports the escape.
+///
+/// Sound for whichever place is chosen: the standard leaves the address of a local open, so
+/// the binary may choose any place that can hold it, and from then on the source's object and
+/// the binary's slot are one memory, whose contents are compared wherever the outside world can
+/// see them.  Requiring the place to be the only one keeps a difference found afterwards a real
+/// one: no other choice of the binary's would have made the values agree.
+fn bind_from_bits(ctx: &mut Ctx, job: &Job, esc: &mut Escapes, ev: &Event, (c, b): (T, T), what: &str) -> R<()> {
+    for base in ctx.address_bases(c) {
+        let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
+            continue;
+        };
+        if obj.dynamic.is_some() || esc.map.contains_key(&base) || ctx.bound.contains(&base) {
+            continue;
+        }
+        let sp0 = job.regs[13];
+        let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+        // Between the stack pointer at the call (below it, the callee's own frame would be over
+        // the local) and the top of the frame; or as deep as the function's code can take the
+        // stack pointer, when the one at the call is not a known distance from the entry's.
+        let depth = match esc.sp.and_then(|sp| ctx.tm.const_diff(sp, sp0)) {
+            Some(d) => -(d as u32 as i32 as i64),
+            None => frame_depth(job.image, job.entry),
+        }
+        .min(FRAME_SPAN as i64);
+        if top - (obj.size as i64) < -depth {
+            continue;
+        }
+        // The places the local could have: inside the frame, aligned for its type.
+        let rel = ctx.tm.sub(base, sp0);
+        let pos = ctx.tm.add_const(rel, FRAME_SPAN as u64);
+        let lo = ctx.tm.konst(32, (FRAME_SPAN as i64 - depth) as u64);
+        let hi = ctx.tm.konst(32, (FRAME_SPAN as i64 + top - obj.size as i64) as u64);
+        let above = ctx.tm.ule(lo, pos);
+        let below = ctx.tm.ule(pos, hi);
+        let mask = ctx.tm.konst(32, obj.align.clamp(1, 8) as u64 - 1);
+        let low = ctx.tm.and(rel, mask);
+        let zero = ctx.tm.konst(32, 0);
+        let al = ctx.tm.eq(low, zero);
+        let agree = ctx.tm.eq(c, b);
+        let mut want = ctx.tm.and(above, below);
+        want = ctx.tm.and(want, al);
+        want = ctx.tm.and(want, agree);
+        let mut cands = slot_candidates(ctx, job, b);
+        // Failing those, a place for which the solver finds the two values equal on some input.
+        let not_want = ctx.tm.not(want);
+        if let Err(Some(env)) = ctx.check(not_want) {
+            let mut memo = Default::default();
+            let d = ctx.tm.eval(rel, &env, &mut memo) as u32 as i32 as i64;
+            if !cands.contains(&d) {
+                cands.push(d);
+            }
+        }
+        for d in cands {
+            // (The entry stack pointer is aligned to 8 bytes: an offset that is not aligned for
+            // the local gives an address that is not.)
+            if d.rem_euclid(obj.align.clamp(1, 8) as i64) != 0 {
+                continue;
+            }
+            let bb = ctx.tm.add_const(sp0, d as u64);
+            let same = ctx.tm.eq(base, bb);
+            ctx.pc.push(same);
+            let fits = ctx.check(agree).is_ok();
+            ctx.pc.pop();
+            if !fits {
+                continue;
+            }
+            // The only place: no other one in the frame makes the values agree on any input.
+            let other = ctx.tm.ne(base, bb);
+            let elsewhere = ctx.tm.and(want, other);
+            let never = ctx.tm.not(elsewhere);
+            if ctx.check(never).is_err() {
+                break;
+            }
+            return match bind_slot(ctx, job, esc, ev, obj, (bb, d), what) {
+                Ok(_) => Ok(()),
+                Err(Stop::Mismatch(m, _)) => Err(Stop::Unsupported(format!(
+                    "{m} (a place found from a value computed from the address of the local)"
+                ))),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Fix where the binary keeps the source's local `obj`, which the callee of event `ev` can
+/// reach: at `bb`, `d` bytes from the entry stack pointer.  The place must be inside the frame
+/// the function may use, apart from the other locals the callee can reach at the same time and
+/// aligned for the object's type; from then on the source's object and the binary's slot are
+/// the same memory (the path condition says the addresses are equal).
+///
+/// Any such place will do: the standard does not say where a local lives, only that it lives
+/// apart from every other object, and the comparisons made afterwards (the object's contents
+/// wherever the outside world can see them) hold the binary to its choice.
+#[allow(clippy::too_many_arguments)]
+fn bind_slot(
+    ctx: &mut Ctx,
+    job: &Job,
+    esc: &mut Escapes,
+    ev: &Event,
+    obj: &crate::sym::Escaped,
+    (bb, d): (T, i64),
+    what: &str,
+) -> R<T> {
+    let name = obj.name.trim_start_matches('&');
+    let base = obj.base;
+    let sp0 = job.regs[13];
+    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    if d + obj.size as i64 > top {
+        return Err(Stop::Mismatch(
+            format!(
+                "{what}: source passes the address of local {name}, binary passes a stack address outside its frame"
+            ),
+            None,
+        ));
+    }
+    // Objects the callee can reach at the same time must not share storage.
+    let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
+    if esc
+        .map
+        .iter()
+        .any(|(b2, &(_, d2, s2))| live(b2) && d < d2 + s2 as i64 && d2 < d + obj.size as i64)
+    {
+        return Err(Stop::Mismatch(
+            format!("{what}: binary places local {name} over another local visible to the callee"),
+            None,
+        ));
+    }
+    let live_dyn: Vec<(T, T)> = esc.dynamic.iter().filter(|(b2, _)| live(b2)).map(|(_, v)| *v).collect();
+    for (bb2, s2) in live_dyn {
+        let p = ctx.tm.konst(32, (FRAME_SPAN as i64 + d) as u64);
+        let n = ctx.tm.konst(32, obj.size as u64);
+        let p2 = frame_pos(ctx, job, bb2);
+        let ok = apart(ctx, p, n, p2, s2);
+        frame_rule(ctx, ok, || {
+            format!("{what}: binary places local {name} over another local visible to the callee")
+        })?;
+    }
+    let bb = if ctx.tm.const_diff(bb, sp0).is_some() {
+        bb
+    } else {
+        ctx.tm.add_const(sp0, d as u64)
+    };
+    aligned(ctx, bb, obj.align, name, what)?;
+    esc.map.insert(base, (bb, d, obj.size));
+    // From here on the source's object and the binary's stack slot are the same memory.
+    can_bind(ctx, base, bb, name, what)?;
+    let same = ctx.tm.eq(base, bb);
+    ctx.pc.push(same);
+    ctx.bound.insert(base);
+    ctx.bound.insert(sp0);
+    Ok(bb)
 }
 
 /// What the source does at an event, for messages: "calling f", "executing `cpsid i`".
@@ -2263,6 +2450,7 @@ fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>
 
 fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let sp = m.regs[13];
+    esc.sp = Some(sp);
     let hard = hard_call_words(ctx, job, ev)?;
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
@@ -2326,6 +2514,7 @@ fn match_memory(
     k: usize,
 ) -> R<()> {
     let sp = m.regs[13];
+    esc.sp = Some(sp);
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
     compare_world(
         ctx,

@@ -405,3 +405,85 @@ int mm_member_alias(struct mm_rec *s, int *p) {
     return s->val;
 #endif
 }
+
+/* ---- The address of a local stored where a dispatcher finds it: in a global table at a
+ * computed index, or a byte at a time into a buffer (a pointer serialised for a message), or
+ * with a tag in its low bits.  The local is visible to every callee from then on, wherever the
+ * address went, and lives until the end of its block. ---- */
+int *mm_arena[64];
+unsigned char mm_sbuf[64];
+unsigned mm_slen;
+extern int ext_dispatch(unsigned);
+
+static void mm_put_ptr(unsigned at, void *p) {
+    unsigned u = (unsigned)p;
+    mm_sbuf[at & 31] = u;
+    mm_sbuf[(at & 31) + 1] = u >> 8;
+    mm_sbuf[(at & 31) + 2] = u >> 16;
+    mm_sbuf[(at & 31) + 3] = u >> 24;
+}
+
+/* 37: the local holds another value than the source's when the dispatcher may read it. */
+int mm_arena_value(unsigned i) {
+#if MUTANT == 37
+    int v = 5;
+#else
+    int v = 4;
+#endif
+    mm_arena[(3 * i + 1) & 63] = &v;
+    int r = ext_dispatch(i);
+    mm_arena[(3 * i + 1) & 63] = 0;
+    return r + v;
+}
+
+/* 38: the local is read back as it was before the dispatcher, which may have changed it. */
+int mm_bytes_stale(unsigned i) {
+    int v = 4;
+    mm_put_ptr(i, &v);
+    int r = ext_dispatch(i);
+#if MUTANT == 38
+    return r + 4;
+#else
+    return r + v;
+#endif
+}
+
+/* 39: the bytes written are those of another local's address. */
+int mm_bytes_other(unsigned i) {
+    int v = 4;
+#if MUTANT == 39
+    volatile int w = 7;
+    mm_put_ptr(i, (void *)&w);
+#else
+    mm_put_ptr(i, &v);
+#endif
+    int r = ext_dispatch(i);
+    return r + v;
+}
+
+/* 40: the local holds another value than the source's when the dispatcher, given its tagged
+ * address, may read it. */
+int mm_tagged_value(void) {
+    int v = 4;
+#if MUTANT == 40
+    v = 6;
+#endif
+    int r = ext_dispatch((unsigned)&v | 1);
+    return r + v;
+}
+
+/* 41: the dispatcher's read of the arena and the bytes is in this file (and may be followed into). */
+__attribute__((noinline)) int mm_take_ptr(void) {
+    unsigned at = mm_slen & 31;
+    unsigned u = mm_sbuf[at] | mm_sbuf[at + 1] << 8 | mm_sbuf[at + 2] << 16 | (unsigned)mm_sbuf[at + 3] << 24;
+    return *(int *)u;
+}
+int mm_bytes_local(void) {
+#if MUTANT == 41
+    int v = 8;
+#else
+    int v = 9;
+#endif
+    mm_put_ptr(mm_slen, &v);
+    return mm_take_ptr();
+}

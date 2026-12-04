@@ -1930,6 +1930,31 @@ impl Ctx {
         false
     }
 
+    /// The private objects whose address `t` is computed from: the address itself, an offset
+    /// from it, or any function of its bits (a byte of it, as code that serialises a pointer
+    /// stores).  What is loaded from memory is its contents, not computed from the address it
+    /// was loaded from, and is not looked into.
+    pub fn address_bases(&self, t: T) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.private_bases.contains(&x) {
+                out.push(x);
+                continue;
+            }
+            let n = self.tm.node(x);
+            if matches!(n, Node::Load(..)) {
+                continue;
+            }
+            stack.extend(Prover::children_of(n));
+        }
+        out
+    }
+
     /// Does `t` mention the address of a private object?
     pub fn mentions_private(&self, t: T) -> bool {
         let mut seen = HashSet::new();
