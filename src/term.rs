@@ -70,6 +70,10 @@ pub struct Terms {
     /// term shared many times over (the state of a hash after many rounds, both branches of
     /// an if-then-else) is walked once per field, not once per path to it in the DAG.
     extracts: FxHashMap<(T, u8, u8), T>,
+    /// Results of logical right shifts by a constant: `t == x >> n` (the first `(x, n)` that
+    /// gave `t`).  The normal form of `x >> n` need not show x (the multiples of `2^n` in a sum
+    /// come out of the extract), and a rotation written with shifts is recognised by it.
+    shifted: FxHashMap<T, (T, u8)>,
     /// Inputs known to be multiples of `2^n` (the entry stack pointer under the AAPCS).
     aligned_syms: FxHashMap<u32, u8>,
 }
@@ -158,6 +162,7 @@ impl Terms {
             rem_facts: FxHashMap::default(),
             in_rem_test: false,
             extracts: FxHashMap::default(),
+            shifted: FxHashMap::default(),
             aligned_syms: FxHashMap::default(),
         }
     }
@@ -1631,22 +1636,32 @@ impl Terms {
 
     /// A rotation written with shifts, `(x >> n) | (x << (w - n))`, as the concatenation a
     /// rotate instruction gives: `x[0..n] :: x[n..w]`.  The left shift of a sum has already been
-    /// distributed over its terms, so it is recognised by building `x << (w - n)` again.
+    /// distributed over its terms, so it is recognised by building `x << (w - n)` again; x is
+    /// read off `x >> n`, or off the record of the shift that built it (see `shifted`).
     /// Exact: the two shifted values have no bit in common, and their union puts bits
     /// `[n, w)` of x at the bottom and bits `[0, n)` at the top.
     fn rotation(&mut self, a: T, b: T) -> Option<T> {
         let w = self.width(a);
         for (p, q) in [(a, b), (b, a)] {
-            let Node::ZExt(e) = *self.node(p) else { continue };
-            let Node::Extract(x, n) = *self.node(e) else { continue };
-            if self.width(x) != w || n == 0 || n as u32 + self.width(e) as u32 != w as u32 {
-                continue;
+            // p == x >> n: read off its form, else off the shift that built it.
+            let mut cands: [Option<(T, u8)>; 2] = [None, None];
+            if let Node::ZExt(e) = *self.node(p)
+                && let Node::Extract(x, n) = *self.node(e)
+                && self.width(x) == w
+                && n != 0
+                && n as u32 + self.width(e) as u32 == w as u32
+            {
+                cands[0] = Some((x, n));
             }
-            if self.shl_c(x, (w - n) as u32) != q {
-                continue;
+            cands[1] = self.shifted.get(&p).copied().filter(|&c| Some(c) != cands[0]);
+            for (x, n) in cands.into_iter().flatten() {
+                if self.width(x) != w || n == 0 || n >= w || self.shl_c(x, (w - n) as u32) != q {
+                    continue;
+                }
+                let lo = self.extract(x, 0, n);
+                let hi = self.extract(x, n, w - n);
+                return Some(self.concat(lo, hi));
             }
-            let lo = self.extract(x, 0, n);
-            return Some(self.concat(lo, e));
         }
         None
     }
@@ -1849,11 +1864,7 @@ impl Terms {
             if c >= w as u64 {
                 return self.konst(w, 0);
             }
-            if c == 0 {
-                return a;
-            }
-            let hi = self.extract(a, c as u8, w - c as u8);
-            return self.zext(hi, w);
+            return self.lshr_c(a, c as u32);
         }
         if self.as_const(a) == Some(0) {
             return a;
@@ -1898,7 +1909,9 @@ impl Terms {
             return a;
         }
         let hi = self.extract(a, c as u8, w - c as u8);
-        self.zext(hi, w)
+        let r = self.zext(hi, w);
+        self.shifted.entry(r).or_insert((a, c as u8));
+        r
     }
 
     pub fn ashr_c(&mut self, a: T, c: u32) -> T {

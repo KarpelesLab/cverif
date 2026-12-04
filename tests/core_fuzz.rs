@@ -2750,12 +2750,23 @@ fn reciprocals_of_expanded_operands() {
 fn bitwise_shape(r: &mut Rng, n: u8) -> E {
     let (a, b, c) = (Sym(n, 0), Sym(n, 1), Sym(n, 2));
     let pick = |r: &mut Rng| -> E {
-        match r.below(6) {
+        match r.below(7) {
             0 => Sym(n, 0),
             1 => Sym(n, 1),
             2 => Sym(n, 2),
             3 => add(Sym(n, 0), Sym(n, 1)),
             4 => Sum(n, vec![(Sym(n, 2), 1), (Sym(n, 1), mk(n))], r.below(3)),
+            // A sum with multiples of powers of two, which come out of a right shift's extract
+            // (the state of a hash after some rounds): `x >> k` does not show x.
+            5 => Sum(
+                n,
+                vec![
+                    (Sym(n, 0), r.pick(&[1, 3, 5, 9])),
+                    (Sym(n, 1), r.pick(&[2, 4, 8, 12])),
+                    (Sym(n, 2), r.pick(&[4, 6, 8, 16, 32])),
+                ],
+                r.below(9),
+            ),
             _ => Un(U::Not, bx(Sym(n, r.below(3) as u8))),
         }
     };
@@ -2897,6 +2908,17 @@ fn bitwise_normal_forms() {
         build(&rot2, &mut tm, &mut sy),
         "rotation"
     );
+    // Also of a sum whose right shift takes its multiples of 2^k out of the extract.
+    for k in [2u32, 3, 6, 13] {
+        let s = Sum(32, vec![(Sym(32, 0), 5), (Sym(32, 1), 8), (Sym(32, 2), 64)], 3);
+        let rot1 = bin(B::Or, ShC(1, bx(s.clone()), k), ShC(0, bx(s.clone()), 32 - k));
+        let rot2 = Concat(bx(Extract(bx(s.clone()), 0, k as u8)), bx(Extract(bx(s), k as u8, 32 - k as u8)));
+        assert_eq!(
+            build(&rot1, &mut tm, &mut sy),
+            build(&rot2, &mut tm, &mut sy),
+            "rotation of a sum by {k}"
+        );
+    }
 }
 
 /// Quotients divided again, tested against zero and compared with constants (`as_quotient`,
