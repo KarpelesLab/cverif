@@ -60,6 +60,19 @@
 //! exception region) is proved like any other, with what the second return needs: see
 //! `verify::RtPath`.
 //!
+//! An interpreter's loops nest in a way of their own: the `for (;;)` that re-arms its
+//! exception region around a label the handler jumps back to, the dispatch `for (;;)` around
+//! the label its opcodes jump back to.  The compiler makes one head of each pair, so a loop
+//! all of whose cycles go through the head of a loop inside it gets no cut point of its own
+//! (`cycles_cut`), and a cut block is one that every cycle of its loop goes through.  The arms
+//! of the dispatch may lie before it in the binary, an arm jumping back to a block of its own
+//! that jumps forward to the dispatch: the prefix of such a loop is run on past that jump
+//! (`explore_prefix`).  The dispatch may have two heads (one per register the opcode's
+//! address arrives in), one running straight into the other: a step in which the binary goes
+//! round through the other head gets it as a cut point, which replaces the first
+//! (`Lazy::add_copy`).  An exception handler is a long body: a path of an attempt that runs
+//! out of depth without going round a loop is explored again deeper, up to `DEPTH_MAX`.
+//!
 //! # Loops inside a followed callee
 //!
 //! Where the binary has a callee inline, the source is followed into it and its loop is the
@@ -411,6 +424,9 @@ struct Cut {
     /// leave the function (the exit test a rotated loop makes before its head): see
     /// `SegCtl::finish` and `retry_finishing`.
     finish: bool,
+    /// Replaced by a later copy of the same loop head that every path from this address
+    /// reaches before anything else (see `Lazy::add_copy`): no longer arrived at, nor a start.
+    retired: bool,
     /// Conditions on the source's state that hold at this point in every execution without
     /// undefined behaviour (`size_assumption`): assumed at the start of the step, not proved.
     assumed: Vec<(Expr, bool)>,
@@ -1440,7 +1456,7 @@ fn explore_prefix(
             }
         }
     }
-    let (decisions, back, mut targets) = found?;
+    let (decisions, mut back, mut targets) = found?;
     for &a in &back {
         if !targets.contains(&a) {
             targets.push(a);
@@ -1448,30 +1464,72 @@ fn explore_prefix(
     }
     ctx.limits.max_depth = decisions.len();
     ctx.decisions = decisions;
-    ctx.restart(pre);
-    let ctl = SegCtl {
-        chains: &chains.sites,
-        c_cuts: &watch,
-        m_cuts: &targets,
-        stop: 2,
-        prefix: Some(target),
-        halt_avoid: avoid,
-        ..Default::default()
-    };
-    let end = run_seg(ctx, job, &ctl).ok()?;
-    let mut known = ctx.pc.clone();
-    let pc_len = known.len();
-    known.extend_from_slice(&ctx.ub);
-    Some(Explored {
-        c: end.cx.cut_snaps,
-        m: end.m.cut_snaps,
-        env: None,
-        back,
-        known,
-        pc_len,
-        bound: end.bound,
-        asked: Default::default(),
-    })
+    // The machine code's first backward jump may come before it is back at the loop head:
+    // where the arms of a dispatch loop lie before the dispatch, an arm jumps back to a
+    // block of its own that then jumps forward to the dispatch.  Where no address is then
+    // seen arrived at twice with the source's block (`best_pair`), the path is run on as far
+    // as the machine code goes without doing more than the source did and without a branch
+    // the prefix did not decide (`SegCtl::sample`), once to find the block boundaries it
+    // passes there, once more to watch them.
+    let mut halted: Option<Explored> = None;
+    for run in 0..3 {
+        let sample = run > 0;
+        ctx.restart(pre);
+        let ctl = SegCtl {
+            chains: &chains.sites,
+            c_cuts: &watch,
+            m_cuts: &targets,
+            stop: 2,
+            prefix: Some(target),
+            sample,
+            halt_avoid: avoid,
+            ..Default::default()
+        };
+        let Ok(end) = run_seg(ctx, job, &ctl) else {
+            if run == 0 {
+                return None;
+            }
+            break;
+        };
+        if run == 1 {
+            for &a in end.m.leaders.iter().chain(&end.m.back_targets).filter(|a| within(a)) {
+                if !targets.contains(&a) {
+                    targets.push(a);
+                }
+            }
+            for &a in end.m.back_targets.iter().filter(|a| within(a)) {
+                if !back.contains(&a) {
+                    back.push(a);
+                }
+            }
+            continue;
+        }
+        let twice = end.cx.cut_snaps.iter().filter(|s| s.block == target).count() >= 2;
+        if !twice || (!sample && end.cut.is_none()) {
+            if run == 0 {
+                return None;
+            }
+            break;
+        }
+        let mut known = ctx.pc.clone();
+        let pc_len = known.len();
+        known.extend_from_slice(&ctx.ub);
+        let ex = Explored {
+            c: end.cx.cut_snaps,
+            m: end.m.cut_snaps,
+            env: None,
+            back: back.clone(),
+            known,
+            pc_len,
+            bound: end.bound,
+            asked: Default::default(),
+        };
+        if sample || best_pair(&ex, &loops[li].cands, 1, true, &|_, _| false).is_some_and(|b| b.0.0 >= 2) {
+            return Some(ex);
+        }
+        halted = Some(ex);
+    }
+    halted
 }
 
 /// What a path prefix shows of a loop besides its first cut point (`prefix_plan`).
@@ -1515,9 +1573,21 @@ fn prefix_pairs(ex: &Explored, l: &CLoop, pc: u32, taken: &[usize]) -> Vec<Pair>
 }
 
 /// One cut point per loop of the source, each from its own path prefix (`explore_prefix`):
-/// the first block of the loop with the address the machine code jumped back to.  A loop no
-/// prefix reaches twice gets none and has to be unrolled by the paths of the proof.  What else
-/// the prefixes show is kept for `prefix_more`.
+/// a block of the loop and an address of the binary that the two sides arrive at with the
+/// same calls made (`best_pair`).  A loop no prefix reaches twice gets none and has to be
+/// unrolled by the paths of the proof, or cut while the attempt runs (`Lazy`).
+///
+/// A loop every cycle of which goes through the head of a loop inside it gets no prefix of
+/// its own (`cycles_cut`), and loops are cut best first (those where two arrivals of each side
+/// agree before those where only one does), skipping those whose cycles all go through the
+/// block of a cut point already chosen: two nested loops whose heads the compiler made one
+/// (the `for (;;)` around a label jumped back to) are then cut once, at the pairing both
+/// sides agree on, and not also at the place one prefix happened to stop at.  This only
+/// chooses where to cut: every path of the attempt still has to arrive at the cut points.
+///
+/// What else the prefixes show is kept for `prefix_more`: the other pairings of each loop
+/// cut with the address its prefix ended at, and the loops whose best pairing is at an
+/// address already cut.
 fn prefix_plan(
     ctx: &mut Ctx,
     job: &Job,
@@ -1527,7 +1597,6 @@ fn prefix_plan(
     range: (u32, u32),
     debug: bool,
 ) -> Option<(Vec<Cut>, PrefixMore)> {
-    let mut cuts: Vec<Cut> = Vec::new();
     if debug {
         for (li, l) in loops.iter().enumerate() {
             let outer = loops
@@ -1546,14 +1615,31 @@ fn prefix_plan(
         alts: Vec::new(),
         later: Vec::new(),
     };
+    // (key, loop, pair, its path prefix)
+    // (with what the path of its prefix left known, which the relation is guessed under)
+    #[allow(clippy::type_complexity)]
+    let mut found: Vec<(PairKey, usize, Pair, Explored, (Vec<T>, Vec<T>, HashSet<T>))> = Vec::new();
+    let nested = |a: &CLoop, b: &CLoop| a.head != b.head && b.inside.contains(&a.head);
+    // An innermost loop inside another gets its cut point when a path of the attempt goes
+    // round it (see `Lazy`), and looking for a prefix that does is costly where there are
+    // many (an interpreter's loops decoding the operands of its opcodes).
+    let lazy =
+        |l: &CLoop| lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l));
     for li in 0..loops.len() {
         ctx.check_deadline().ok()?;
-        // An innermost loop inside another gets its cut point when a path of the attempt goes
-        // round it (see `Lazy`), and looking for a prefix that does is costly where there are
-        // many (an interpreter's loops decoding the operands of its opcodes).
         let l = &loops[li];
-        let nested = |a: &CLoop, b: &CLoop| a.head != b.head && b.inside.contains(&a.head);
-        if lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l)) {
+        if lazy(l) {
+            continue;
+        }
+        // A loop all of whose cycles go through the head of a loop inside it (the `for (;;)`
+        // around a label jumped back to) is left to that one.
+        if loops
+            .iter()
+            .any(|o| nested(o, l) && !lazy(o) && cycles_cut(job, chains, l, &[o.head]))
+        {
+            if debug {
+                eprintln!("loop {li}: every cycle goes through the head of a loop inside it");
+            }
             continue;
         }
         let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range, &[]) else {
@@ -1562,27 +1648,87 @@ fn prefix_plan(
             }
             continue;
         };
-        // The address the path ended at, reached with the same calls made as the source.
-        let Some(pc) = ex.m.last().map(|s| s.pc) else {
-            continue;
-        };
-        if cuts.iter().any(|c| c.m_pc == pc) {
-            more.later.push(li);
-            continue;
-        }
-        let taken: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
-        let pairs = prefix_pairs(&ex, &loops[li], pc, &taken);
-        let Some(&pair) = pairs.first() else { continue };
         if debug {
+            let ms: Vec<String> = ex.m.iter().map(|s| format!("{:x}@{}", s.pc, s.nev)).collect();
+            let cs: Vec<String> = ex.c.iter().map(|s| format!("{:x}@{}", s.block, s.nev)).collect();
             eprintln!(
-                "path prefix: loop {li} cut at block {}, {pc:#x}, lead {}",
-                pair.block, pair.lead
+                "prefix of loop {li}: source {} machine {} back {:x?} (work {})",
+                cs.join(" "),
+                ms.join(" "),
+                ex.back,
+                ctx.work()
             );
         }
-        if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), pair, &[]) {
-            let k = more.exs.len();
-            more.alts.extend(pairs[1..].iter().map(|&p| (cuts.len(), k, p)));
-            more.exs.push((li, ex));
+        // (A block that some cycle of the loop avoids leaves that cycle uncut: the block a
+        // test right after the head leads to, where the other side of the test goes round.)
+        let whole: Vec<usize> = (l.cands.iter().copied())
+            .filter(|&b| cycles_cut(job, chains, l, &[b]))
+            .collect();
+        let cands = if whole.is_empty() { &l.cands } else { &whole };
+        let Some((key, pair)) = best_pair(&ex, cands, 2, true, &|_, _| false) else {
+            continue;
+        };
+        let state = (ctx.pc.clone(), ctx.ub.clone(), ctx.bound.clone());
+        found.push((key, li, pair, ex, state));
+    }
+    // (chosen best first, numbered in the order of the loops)
+    let mut best: Vec<usize> = (0..found.len()).collect();
+    best.sort_by(|&a, &b| found[b].0.cmp(&found[a].0).then(a.cmp(&b)));
+    let mut chosen: Vec<usize> = Vec::new();
+    for i in best {
+        let (_, li, pair, ..) = &found[i];
+        if (chosen.iter().map(|&j| &found[j].2)).any(|p| p.pc == pair.pc || p.block == pair.block) {
+            continue;
+        }
+        let blocks: Vec<usize> = chosen.iter().map(|&j| found[j].2.block).collect();
+        if cycles_cut(job, chains, &loops[*li], &blocks) {
+            if debug {
+                eprintln!("loop {li}: every cycle goes through a cut block");
+            }
+            continue;
+        }
+        chosen.push(i);
+    }
+    // (a loop whose prefix ended at an address already cut: see `prefix_more`)
+    for (i, (_, li, _, ex, _)) in found.iter().enumerate() {
+        let end = ex.m.last().map(|s| s.pc);
+        if !chosen.contains(&i) && (chosen.iter()).any(|&j| Some(found[j].2.pc) == end) {
+            more.later.push(*li);
+        }
+    }
+    chosen.sort_unstable();
+    let mut cuts: Vec<Cut> = Vec::new();
+    let mut taken: Vec<usize> = Vec::new();
+    let chosen: Vec<_> = (found.into_iter().enumerate())
+        .filter(|(i, _)| chosen.contains(i))
+        .map(|f| f.1)
+        .collect();
+    for (_, li, pair, ex, state) in chosen {
+        let (li, pair) = (&li, &pair);
+        (ctx.pc, ctx.ub, ctx.bound) = state;
+        if debug {
+            eprintln!(
+                "path prefix: loop {li} cut at block {:x}, {:#x}, lead {}",
+                pair.block, pair.pc, pair.lead
+            );
+        }
+        if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), *pair, &[]) {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                show_cut(ctx, &cut);
+            }
+            // (the other pairings with the address the prefix ended at, see `prefix_more`)
+            if let Some(end) = ex.m.last().map(|s| s.pc) {
+                taken.push(pair.block);
+                let others = prefix_pairs(&ex, &loops[*li], end, &taken);
+                let k = more.exs.len();
+                (more.alts).extend(
+                    others
+                        .iter()
+                        .filter(|p| p.block != pair.block || p.pc != pair.pc)
+                        .map(|&p| (cuts.len(), k, p)),
+                );
+            }
+            more.exs.push((*li, ex));
             cuts.push(cut);
         }
     }
@@ -1660,6 +1806,114 @@ fn prefix_more(
         plans.push(all);
     }
     plans
+}
+
+/// How good a pairing of a block of the source with an address of the binary is, from one
+/// path: the number of arrivals that agree (at most 2), the first arrivals of both sides
+/// agreeing, then the address one the binary jumped back to, how soon after the last call both
+/// arrive (an arrival's rank is the number of arrivals at other places since the last call:
+/// where a call returns into the loop, the two sides then stand at the same point of it,
+/// before any test that may leave it), the address the path ended at and the block's place
+/// among the candidates; or, for a path prefix (see `best_pair`), the block's place first,
+/// then how soon, the jump back and the end.  Greater is better.
+type PairKey = (usize, bool, usize, usize, usize, usize);
+
+/// The best pairing of one of the blocks `cands` with an address of the binary on the path
+/// `ex`: both sides arrive there with the same calls made each time, the source's arrivals
+/// counted from its `lead`-th (at most `max_lead`).  `taken` rules pairs out.  With
+/// `soon_first` (a path prefix, see `PairKey`), how soon both sides arrive counts before
+/// whether the binary jumped back there: a path prefix that ran on past the machine code's
+/// first backward jump (see `explore_prefix`) shows the backward branches of the dispatch to
+/// an arm as well.
+fn best_pair(
+    ex: &Explored,
+    cands: &[usize],
+    max_lead: usize,
+    soon_first: bool,
+    taken: &dyn Fn(usize, u32) -> bool,
+) -> Option<(PairKey, Pair)> {
+    fn ranks(nevs: impl Iterator<Item = u32>) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let mut prev = None;
+        for nev in nevs {
+            let r = if prev == Some(nev) {
+                out.last().map_or(0, |r| r + 1)
+            } else {
+                0
+            };
+            out.push(r);
+            prev = Some(nev);
+        }
+        out
+    }
+    let c_rank = ranks(ex.c.iter().map(|s| s.nev));
+    let m_rank = ranks(ex.m.iter().map(|s| s.nev));
+    let last = ex.m.last().map(|m| m.pc);
+    let mut pcs: Vec<u32> = ex.m.iter().map(|m| m.pc).collect();
+    pcs.sort_unstable();
+    pcs.dedup();
+    let mut best: Option<(PairKey, Pair)> = None;
+    for (order, &b) in cands.iter().enumerate() {
+        let all: Vec<usize> = (0..ex.c.len()).filter(|&i| ex.c[i].block == b).collect();
+        for &pc in &pcs {
+            if taken(b, pc) {
+                continue;
+            }
+            let ms: Vec<usize> = (0..ex.m.len()).filter(|&i| ex.m[i].pc == pc).collect();
+            for lead in 1..=max_lead {
+                let Some(cs) = all.get(lead - 1..) else { break };
+                let n = cs.len().min(ms.len());
+                if n == 0 || cs[..n].iter().zip(&ms[..n]).any(|(&i, &j)| ex.c[i].nev != ex.m[j].nev) {
+                    continue;
+                }
+                let late: usize = cs[..n].iter().zip(&ms[..n]).map(|(&i, &j)| c_rank[i] + m_rank[j]).sum();
+                let (back, soon) = (ex.back.contains(&pc), usize::MAX - late);
+                let (back, last, order) = (usize::from(back), usize::from(Some(pc) == last), usize::MAX - order);
+                let key = if soon_first {
+                    (n.min(2), lead == 1, order, soon, back, last)
+                } else {
+                    (n.min(2), lead == 1, back, soon, last, order)
+                };
+                if best.as_ref().is_none_or(|x| key > x.0) {
+                    let pair = Pair {
+                        block: b,
+                        pc,
+                        lead,
+                        ratio: 1,
+                        sync: false,
+                    };
+                    best = Some((key, pair));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Does every cycle of the source through the head of loop `l` go through one of `blocks`?
+/// (Only for loops of the function itself, with plain blocks as cut blocks.)
+fn cycles_cut(job: &Job, chains: &Chains, l: &CLoop, blocks: &[usize]) -> bool {
+    if l.head >> CHAIN_SHIFT != 0 || blocks.is_empty() {
+        return false;
+    }
+    let Some((_, body)) = chains.body(job.prog, l.head) else {
+        return false;
+    };
+    if blocks.contains(&l.head) {
+        return true;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = successors(&body.blocks[l.head].term);
+    while let Some(b) = work.pop() {
+        if b == l.head {
+            return false;
+        }
+        if !l.inside.contains(&b) || blocks.contains(&b) || !seen.insert(b) {
+            continue;
+        }
+        work.extend(successors(&body.blocks[b].term));
+    }
+    true
 }
 
 /// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
@@ -2294,6 +2548,7 @@ fn build_cut(
         sync: plan.sync,
         c_steps,
         finish: false,
+        retired: false,
         assumed: Vec::new(),
         world_same,
         c_world: c1.mem.world.clone(),
@@ -3365,6 +3620,9 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
     keys.into_iter().nth(counter.unwrap_or(0))
 }
 
+/// Most branch decisions a path of an attempt may make (see `attempt_in`).
+const DEPTH_MAX: usize = 48;
+
 /// Most cut points an attempt may have, those added to it included (see `Lazy`).
 const LAZY_MAX: usize = 96;
 
@@ -3434,9 +3692,124 @@ struct Lazy {
     cuts: Vec<Cut>,
     /// The blocks the cut points added in this round are at.
     blocks: Vec<usize>,
+    /// The copies of loop heads added in this round, and those tried in vain.
+    copies: Vec<(usize, u32)>,
+    /// Cut points replaced by a copy added in this round (see `Cut::retired`).
+    retire: Vec<usize>,
 }
 
 impl Lazy {
+    /// The source arrived at cut block `block` after `at` branch decisions of the path
+    /// `ctx.decisions` of a segment, and the binary, which had made the same calls, did not
+    /// arrive at a cut address of that block but jumped back to `pc` and went round until the
+    /// path ran out of depth: the compiler made a copy of the loop head there (one per way
+    /// into the loop, say a dispatch reached from the arms that leave the opcode's address in
+    /// another register than the rest).  The pair (block, pc) gets a cut point of its own,
+    /// with its relation guessed from the path run again up to those two arrivals (the
+    /// source's at the block, the binary's at `pc` by its jump back).  Where a cut address of
+    /// the block runs straight into `pc` (`falls_into`), every path from it arrives there
+    /// next with nothing done, and the new cut point replaces it (`Cut::retired`): fewer cut
+    /// points only make the paths between them longer.  As every cut point added (see
+    /// `Lazy`), it is only a guess, with the unknowns of its own number: the base case and
+    /// every step still have to arrive at one of the cut points with its relation holding.
+    /// True if one was added (now or before, in this round).
+    #[allow(clippy::too_many_arguments)]
+    fn add_copy(
+        &mut self,
+        ctx: &mut Ctx,
+        job: &Job,
+        chains: &Chains,
+        pre: &[T],
+        (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+        (block, at, pc): (usize, usize, u32),
+        cuts: &[Cut],
+    ) -> bool {
+        if self.cuts.iter().any(|c| c.c_block == block && c.m_pc == pc) {
+            return true;
+        }
+        if self.copies.contains(&(block, pc))
+            || cuts.iter().any(|c| c.c_block == block && c.m_pc == pc)
+            || cuts.len() + self.cuts.len() >= LAZY_MAX
+            || at > ctx.decisions.len()
+        {
+            return false;
+        }
+        self.copies.push((block, pc));
+        // The path again up to the source's arrival, with the binary up to its jump back to
+        // `pc`: the two arrivals the relation is guessed from.
+        let saved = std::mem::take(&mut ctx.decisions);
+        ctx.decisions = saved[..at].to_vec();
+        ctx.limits.max_depth = at;
+        ctx.restart(pre);
+        let ctl = SegCtl {
+            chains: &chains.sites,
+            init,
+            assume: assume.to_vec(),
+            c_cuts: &[block],
+            m_cuts: &[pc],
+            stop: 1,
+            prefix: Some(block),
+            ..Default::default()
+        };
+        let end = run_seg(ctx, job, &ctl);
+        ctx.decisions = saved;
+        let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+        let ex = match end {
+            Ok(end) if end.cut == Some((block, pc)) => {
+                let mut known = ctx.pc.clone();
+                let pc_len = known.len();
+                known.extend_from_slice(&ctx.ub);
+                Explored {
+                    c: end.cx.cut_snaps.into_iter().rev().take(1).collect(),
+                    m: end.m.cut_snaps.into_iter().rev().take(1).collect(),
+                    env: None,
+                    back: vec![pc],
+                    pc_len,
+                    known,
+                    bound: end.bound,
+                    asked: Default::default(),
+                }
+            }
+            e => {
+                if debug {
+                    eprintln!(
+                        "  no copy of the loop head at ({block:x}, {pc:#x}): {:?}",
+                        e.map(|end| end.cut)
+                    );
+                }
+                return false;
+            }
+        };
+        // (Where the cut address of the block runs straight into the copy, every path from it
+        // arrives there with nothing done: the copy replaces it.)
+        let old: Vec<usize> = (0..cuts.len())
+            .filter(|&j| cuts[j].c_block == block && !cuts[j].retired && falls_into(ctx, job, cuts[j].m_pc, pc))
+            .collect();
+        let group: Vec<u32> = Vec::new();
+        let pair = Pair {
+            block,
+            pc,
+            lead: 1,
+            ratio: 1,
+            sync: false,
+        };
+        let id = cuts.len() + self.cuts.len();
+        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &group) else {
+            if debug {
+                let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
+                eprintln!("  no copy of the loop head at ({block:x}, {pc:#x}): no relation (binary {m:x?})");
+            }
+            return false;
+        };
+        if debug {
+            eprintln!("  cut point {id} to add at ({block:x}, {pc:#x}), a copy of the loop head");
+            show_cut(ctx, &cut);
+        }
+        self.cuts.push(cut);
+        self.retire.extend(old);
+        true
+    }
+
     /// The source arrived a second time at the first block of loop `l`, which has no cut point,
     /// after `at` branch decisions of the path `ctx.decisions` of a segment started from `init`
     /// (the base case if None) with `assume`.  True if the loop has a cut point added in this
@@ -3480,70 +3853,15 @@ impl Lazy {
         }
         // A block of the loop and an address of the binary that the two sides arrive at with
         // the same calls made, each time: best an address the binary jumped back to (the
-        // last one first), with two arrivals seen to guess the relation from.
-        // Of those, the pair both sides arrive at soonest after the calls made before (where
-        // a call returns into the loop, the two sides then stand at the same point of it,
-        // before any test that may leave it): an arrival's rank is the number of arrivals
-        // at other places seen since the last call.
-        fn ranks(nevs: impl Iterator<Item = u32>) -> Vec<usize> {
-            let mut out: Vec<usize> = Vec::new();
-            let mut prev = None;
-            for nev in nevs {
-                let r = if prev == Some(nev) {
-                    out.last().map_or(0, |r| r + 1)
-                } else {
-                    0
-                };
-                out.push(r);
-                prev = Some(nev);
-            }
-            out
-        }
-        let c_rank = ranks(ex.c.iter().map(|s| s.nev));
-        let m_rank = ranks(ex.m.iter().map(|s| s.nev));
-        let last = ex.m.last().map(|m| m.pc);
-        let mut pcs: Vec<u32> = ex.m.iter().map(|m| m.pc).collect();
-        pcs.sort_unstable();
-        pcs.dedup();
-        #[allow(clippy::type_complexity)]
-        let mut best: Option<((usize, bool, usize, bool, usize), usize, u32)> = None;
-        for (order, &b) in l.cands.iter().enumerate() {
-            let cs: Vec<usize> = (0..ex.c.len()).filter(|&i| ex.c[i].block == b).collect();
-            for &pc in &pcs {
-                let ms: Vec<usize> = (0..ex.m.len()).filter(|&i| ex.m[i].pc == pc).collect();
-                let n = cs.len().min(ms.len());
-                if n == 0 || cs[..n].iter().zip(&ms[..n]).any(|(&i, &j)| ex.c[i].nev != ex.m[j].nev) {
-                    continue;
-                }
-                if (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == pc) {
-                    continue;
-                }
-                let late: usize = cs[..n].iter().zip(&ms[..n]).map(|(&i, &j)| c_rank[i] + m_rank[j]).sum();
-                let key = (
-                    n.min(2),
-                    ex.back.contains(&pc),
-                    usize::MAX - late,
-                    Some(pc) == last,
-                    usize::MAX - order,
-                );
-                if best.as_ref().is_none_or(|x| key > x.0) {
-                    best = Some((key, b, pc));
-                }
-            }
-        }
-        let Some((_, b, pc)) = best else {
+        // last one first), with two arrivals seen to guess the relation from (`best_pair`).
+        let taken = |b: usize, pc: u32| (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == pc);
+        let Some((_, pair)) = best_pair(&ex, &l.cands, 1, false, &taken) else {
             if debug {
                 eprintln!("  no cut point at {block:x}: no address arrived at with the same calls made");
             }
             return false;
         };
-        let pair = Pair {
-            block: b,
-            pc,
-            lead: 1,
-            ratio: 1,
-            sync: false,
-        };
+        let (b, pc) = (pair.block, pair.pc);
         let id = cuts.len() + self.cuts.len();
         let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]) else {
             if debug {
@@ -3558,6 +3876,27 @@ impl Lazy {
         self.cuts.push(cut);
         true
     }
+}
+
+/// Does the binary go from `from` straight to `to`, a few instructions further on, without a
+/// branch, a call or anything else that could leave that line?
+fn falls_into(ctx: &mut Ctx, job: &Job, from: u32, to: u32) -> bool {
+    if to <= from || to - from > 32 {
+        return false;
+    }
+    let mut m = Machine::new(ctx, from, job.regs);
+    m.blocks = job.blocks.clone();
+    m.cuts = vec![to];
+    m.cut_stop = 1;
+    m.at_start = true;
+    let saved = (ctx.pc.len(), ctx.ub.len(), ctx.decisions.clone(), ctx.pos);
+    ctx.no_fork += 1;
+    let r = m.run(ctx, job.image, job.lr0, &|_| Callee::External("?".into()));
+    ctx.no_fork -= 1;
+    ctx.pc.truncate(saved.0);
+    ctx.ub.truncate(saved.1);
+    (ctx.decisions, ctx.pos) = (saved.2, saved.3);
+    matches!(r, Ok(Exit::Cut(a)) if a == to)
 }
 
 /// The path `ctx.decisions` of a segment (from `init`, or the entry), run until the source
@@ -3655,6 +3994,8 @@ fn attempt_in(
     step: &mut bool,
 ) -> R<Proof> {
     ctx.limits.max_depth = depth;
+    // (raised for the paths of a body deeper than `depth`, see below)
+    let mut depth = depth;
     // A pairing of several source iterations per machine iteration (an unrolled loop) or found
     // by value: one of several guesses at the same loop, most of them wrong.  A path of its
     // step on which the two sides do not even reach the same places (the binary returns where
@@ -3664,8 +4005,8 @@ fn attempt_in(
     // is left for the other pairings.  (Failing sooner never proves more.)
     let eager = cuts.iter().any(|c| c.ratio > 1 || c.sync);
     for _round in 0..60 {
-        let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
-        let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
+        let blocks: Vec<usize> = cuts.iter().filter(|c| !c.retired).map(|c| c.c_block).collect();
+        let pcs: Vec<u32> = cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc).collect();
         // Loops without a cut point, where one may be added (see `Lazy`).
         let watch = if eager || !lazy_ok(job, chains) || cuts.len() >= LAZY_MAX {
             Vec::new()
@@ -3689,6 +4030,9 @@ fn attempt_in(
             ct.borrow_mut().begin_round();
         }
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
+            if start.is_some_and(|j| cuts[j].retired) {
+                continue;
+            }
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
             let init = match start {
@@ -3796,6 +4140,45 @@ fn attempt_in(
                         r = Err(Stop::Undefined);
                     }
                 }
+                // A path on which the source arrived at a cut point and the binary went round
+                // a loop of its own instead, without arriving at the cut address: a copy of
+                // the loop head (see `Lazy::add_copy`).
+                if matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit")
+                    && !eager
+                    && lazy_ok(job, chains)
+                    && let Some((block, at, pc)) = job.copy_miss.get()
+                    && cuts.iter().any(|c| c.c_block == block)
+                    && ctx.check_deadline().is_ok()
+                {
+                    let assume: Vec<(usize, &Expr, bool)> = exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
+                    let added = lazy.add_copy(ctx, job, chains, pre, (init.as_ref(), &assume), (block, at, pc), cuts);
+                    ctx.limits.max_depth = depth;
+                    if added {
+                        ctx.decisions.truncate(at);
+                        r = Err(Stop::Undefined);
+                    }
+                }
+                // A path that ran out of depth without going round a loop without a cut point:
+                // a long body (an interpreter's exception handler), explored again with more
+                // depth, up to a bound.  (The depth only bounds the work: every path still
+                // has to arrive or leave correctly.)
+                if matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit")
+                    && job.revisited.get().is_none()
+                    && depth < DEPTH_MAX
+                    && ctx.check_deadline().is_ok()
+                {
+                    depth = (depth * 2).min(DEPTH_MAX);
+                    ctx.limits.max_depth = depth;
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("    depth raised to {depth}");
+                    }
+                    continue;
+                }
+                // (A difference where the order of evaluation could be told apart: the
+                // path's subtree again in the other order, see `Ctx::flip_order`.)
+                if matches!(r, Err(Stop::Mismatch(..))) && ctx.flip_order() {
+                    continue;
+                }
                 match r {
                     Ok(mut end) => {
                         if let Some(j) = start
@@ -3819,7 +4202,7 @@ fn attempt_in(
                             // them, the one of the address the binary arrived at.)
                             // (In the step, from a state a guess not refuted yet allows, as any
                             // other failure of a path of the step: see `pending`.)
-                            match cuts.iter().position(|c| c.c_block == b && c.m_pc == pc) {
+                            match cuts.iter().position(|c| c.c_block == b && c.m_pc == pc && !c.retired) {
                                 None if start.is_some() => {
                                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && pending.is_none() {
                                         eprintln!(
@@ -3873,6 +4256,9 @@ fn attempt_in(
                     }
                 }
                 n += 1;
+                if n % 25 == 0 && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!("    {n} paths from {start:?}, work {}", ctx.work());
+                }
                 if n > 400 {
                     return Err(Stop::Truncated("too many paths through a loop body".into()));
                 }
@@ -3887,6 +4273,10 @@ fn attempt_in(
             for c in &lazy.cuts {
                 eprintln!("  round {_round}: cut point added at ({:x}, {:#x})", c.c_block, c.m_pc);
             }
+        }
+        for j in std::mem::take(&mut lazy.retire) {
+            cuts[j].retired = true;
+            changed = true;
         }
         cuts.append(&mut lazy.cuts);
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -4467,6 +4857,41 @@ fn retry_finishing(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains, list: V
     out
 }
 
+/// The relation of a cut point, for `CVERIF_DEBUG_LOOPS`.
+fn show_cut(ctx: &Ctx, cut: &Cut) {
+    eprintln!(
+        "cut ({}, {:#x}) lead {} ratio {} pred {:?} world_same {}",
+        cut.c_block, cut.m_pc, cut.lead, cut.ratio, cut.pred, cut.world_same
+    );
+    for (side, locs) in [("source", &cut.c_locs), ("machine", &cut.m_locs)] {
+        for (i, l) in locs.iter().enumerate() {
+            let cands: Vec<String> = l
+                .cands
+                .iter()
+                .map(|c| match c {
+                    Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
+                    Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
+                    Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
+                    Cand::Two(j, a, k, neg, x, d) => format!(
+                        "= {}*source {j} {} source {k} + {x:?} + {}",
+                        *a as u32 as i32,
+                        if *neg { "-" } else { "+" },
+                        *d as u32 as i32
+                    ),
+                    Cand::Lin2(j, _, a, base, d) => {
+                        format!("= {}*source {j} + {base:?} + {}", *a as u32 as i32, *d as u32 as i32)
+                    }
+                    Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
+                    Cand::Lin(j, _, a, b) => {
+                        format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))
+                    }
+                })
+                .collect();
+            eprintln!("  {side} {i} {:?}: {}", l.place, cands.join(" | "));
+        }
+    }
+}
+
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
 fn prove_loops(
     ctx: &mut Ctx,
@@ -4613,40 +5038,7 @@ fn prove_loops(
                 }
                 if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                     for cut in &cuts {
-                        eprintln!(
-                            "cut ({}, {:#x}) lead {} ratio {} pred {:?} world_same {}",
-                            cut.c_block, cut.m_pc, cut.lead, cut.ratio, cut.pred, cut.world_same
-                        );
-                        for (side, locs) in [("source", &cut.c_locs), ("machine", &cut.m_locs)] {
-                            for (i, l) in locs.iter().enumerate() {
-                                let cands: Vec<String> = l
-                                    .cands
-                                    .iter()
-                                    .map(|c| match c {
-                                        Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
-                                        Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
-                                        Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
-                                        Cand::Two(j, a, k, neg, x, d) => format!(
-                                            "= {}*source {j} {} source {k} + {x:?} + {}",
-                                            *a as u32 as i32,
-                                            if *neg { "-" } else { "+" },
-                                            *d as u32 as i32
-                                        ),
-                                        Cand::Lin2(j, _, a, base, d) => {
-                                            format!(
-                                                "= {}*source {j} + {base:?} + {}",
-                                                *a as u32 as i32, *d as u32 as i32
-                                            )
-                                        }
-                                        Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
-                                        Cand::Lin(j, _, a, b) => {
-                                            format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))
-                                        }
-                                    })
-                                    .collect();
-                                eprintln!("  {side} {i} {:?}: {}", l.place, cands.join(" | "));
-                            }
-                        }
+                        show_cut(ctx, cut);
                     }
                 }
                 let fresh = cuts.clone();

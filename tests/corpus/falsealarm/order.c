@@ -61,3 +61,30 @@ int comma(void) {
     return (a(), b());
 #endif
 }
+/* A value stored through a pointer read from memory, where the call computing the value may
+   change that pointer: the language leaves open whether the pointer is read before or after
+   the call, and that choice is made at each evaluation (here once per path, then once per
+   iteration of a loop proved by induction, together with another such store that the
+   compiler may order the other way).  5 and 6: the value is stored one place further on. */
+struct T {
+    int *p;
+    int *q;
+};
+extern int get(struct T *);
+void store_call(struct T *t) {
+#if MUTANT == 5
+    t->p[1] = get(t);
+#else
+    *t->p = get(t);
+#endif
+}
+void store_calls(struct T *t, int n) {
+    for (int i = 0; i < n; i++) {
+        *t->q = a();
+#if MUTANT == 6
+        t->p[1] = get(t);
+#else
+        *t->p = get(t);
+#endif
+    }
+}

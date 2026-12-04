@@ -4338,13 +4338,13 @@ impl<'a> CExec<'a> {
     /// leaves the order open (`before`, `mid`, and now): another order is a different
     /// execution if one part did something observable and the other observed or did
     /// something too.  Remembered for the driver, which then tries the other orders before
-    /// it reports a difference.
-    fn note_order(&mut self, ctx: &mut Ctx, kind: u8, before: (usize, u64), mid: (usize, u64)) {
+    /// it reports a difference, and for the path (`Ctx::flip_order`).
+    fn note_order(&mut self, ctx: &mut Ctx, (kind, idx): (u8, usize), before: (usize, u64), mid: (usize, u64)) {
         let now = self.activity();
         let (x_obs, x_loads) = (mid.0 != before.0, mid.1 != before.1);
         let (y_obs, y_loads) = (now.0 != mid.0, now.1 != mid.1);
         if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
-            ctx.order_seen |= kind;
+            ctx.order_noted(kind, idx);
         }
     }
 
@@ -4466,17 +4466,19 @@ impl<'a> CExec<'a> {
             }
             EK::Bin(op, a, b) => {
                 let t0 = self.activity();
-                let (va, vb) = if ctx.order & crate::sym::ORDER_OPERANDS != 0 {
+                let kind = crate::sym::ORDER_OPERANDS;
+                let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
+                let (va, vb) = if other {
                     let vb = self.eval(ctx, b)?;
                     let t1 = self.activity();
                     let va = self.eval(ctx, a)?;
-                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 } else {
                     let va = self.eval(ctx, a)?;
                     let t1 = self.activity();
                     let vb = self.eval(ctx, b)?;
-                    self.note_order(ctx, crate::sym::ORDER_OPERANDS, t0, t1);
+                    self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 };
                 if p.is_float(a.ty) || p.is_float(b.ty) {
@@ -4621,9 +4623,11 @@ impl<'a> CExec<'a> {
                     EK::BitField(b, ..) => &**b,
                     _ => &**lv,
                 };
-                let first = (ctx.order & crate::sym::ORDER_ASSIGN != 0)
-                    .then(|| self.lvalue(ctx, whole))
-                    .transpose()?;
+                let point = (
+                    crate::sym::ORDER_ASSIGN,
+                    ctx.order_point(crate::sym::ORDER_ASSIGN, e as *const Expr as usize),
+                );
+                let first = point.1.0.then(|| self.lvalue(ctx, whole)).transpose()?;
                 let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
                 let t1 = if first.is_some() { t1 } else { self.activity() };
@@ -4632,7 +4636,7 @@ impl<'a> CExec<'a> {
                         Some(r) => r,
                         None => s.lvalue(ctx, whole)?,
                     };
-                    s.note_order(ctx, crate::sym::ORDER_ASSIGN, t0, t1);
+                    s.note_order(ctx, (point.0, point.1.1), t0, t1);
                     Ok(r)
                 };
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
@@ -4699,7 +4703,7 @@ impl<'a> CExec<'a> {
                 self.note_rt_write(lv);
                 // In `a op= b` the value of `a` is read and `b` is evaluated in either order.
                 let t0 = self.activity();
-                let ahead = ctx.order & crate::sym::ORDER_COMPOUND != 0;
+                let (ahead, at) = ctx.order_point(crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
                 if ahead {
                     let mut others = Vec::new();
                     if beside_prev(newv, &mut others) {
@@ -4720,7 +4724,7 @@ impl<'a> CExec<'a> {
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
-                self.note_order(ctx, crate::sym::ORDER_COMPOUND, t0, t1);
+                self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, t1);
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
@@ -5162,7 +5166,7 @@ impl<'a> CExec<'a> {
         // The arguments are evaluated in any order (C11 6.5.2.2p10): here from the first to
         // the last, or the other way round.
         if args.len() > 1 && args.iter().all(|a| p.is_scalar(a.ty)) {
-            let back = ctx.order & crate::sym::ORDER_ARGS != 0;
+            let (back, at) = ctx.order_point(crate::sym::ORDER_ARGS, e as *const Expr as usize);
             let n = args.len();
             let mut seen = Vec::with_capacity(n + 1);
             seen.push(self.activity());
@@ -5174,7 +5178,7 @@ impl<'a> CExec<'a> {
             let did = |i: usize| seen[i + 1].0 != seen[i].0;
             let looked = |i: usize| seen[i + 1].1 != seen[i].1;
             if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j)))) {
-                ctx.order_seen |= crate::sym::ORDER_ARGS;
+                ctx.order_noted(crate::sym::ORDER_ARGS, at);
             }
         }
         let fid = match &callee.kind {

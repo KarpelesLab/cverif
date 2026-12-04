@@ -175,7 +175,14 @@ fn library_calls_a_hosted_compiler_expands() {
 fn orders_the_language_leaves_open() {
     all_proved_and_mutants_rejected(
         "order.c",
-        &[(1, "or_call"), (2, "sequenced"), (3, "both"), (4, "comma")],
+        &[
+            (1, "or_call"),
+            (2, "sequenced"),
+            (3, "both"),
+            (4, "comma"),
+            (5, "store_call"),
+            (6, "store_calls"),
+        ],
         &[],
     );
 }

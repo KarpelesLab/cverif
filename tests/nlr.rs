@@ -282,3 +282,50 @@ fn protected_loops_clang_m0plus_os() {
 fn protected_loops_clang_m3_o2() {
     protected_loops(CONFIGS[3]);
 }
+
+/// An interpreter in the shape of MicroPython's `mp_execute_bytecode` (`vmexc.c`): the
+/// `for (;;)` that re-arms the protected region around the label the handler jumps back to,
+/// the dispatch label inside a second `for (;;)`, an operand decoded in a loop of its own,
+/// a handler that unwinds blocks, resumes a `for` or a `yield from` (a call's value stored
+/// through a pointer read from memory, in an order the language leaves open) or catches the
+/// exception.  Never rejected; no binary with one change is proved.
+fn interpreter_with_exception_blocks(config: &[&str]) {
+    let src = corpus("vmexc.c");
+    if !have(config[0]) {
+        return;
+    }
+    let r = check(&build(&src, config, 0), &src);
+    assert!(
+        matches!(status(&r, "vm"), Status::Proved | Status::Bounded(_)),
+        "{config:?}\n{}",
+        describe(&r)
+    );
+    for mutant in 1..=6 {
+        let r = check(&build(&src, config, mutant), &src);
+        assert!(
+            !matches!(status(&r, "vm"), Status::Proved),
+            "{config:?} mutant {mutant}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+#[test]
+fn interpreter_with_exception_blocks_gcc_m3_os() {
+    interpreter_with_exception_blocks(CONFIGS[0]);
+}
+
+#[test]
+fn interpreter_with_exception_blocks_gcc_m0plus_o2() {
+    interpreter_with_exception_blocks(CONFIGS[1]);
+}
+
+#[test]
+fn interpreter_with_exception_blocks_clang_m0plus_os() {
+    interpreter_with_exception_blocks(CONFIGS[2]);
+}
+
+#[test]
+fn interpreter_with_exception_blocks_clang_m3_o2() {
+    interpreter_with_exception_blocks(CONFIGS[3]);
+}

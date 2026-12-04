@@ -197,6 +197,35 @@ pub const ORDER_COMPOUND: u8 = 4;
 /// The arguments of a call are evaluated from the last to the first.
 pub const ORDER_ARGS: u8 = 8;
 
+/// Most order points turned round one by one per function (see `Ctx::flip_order`).
+const ORDER_FLIPS: usize = 4;
+
+/// A point of a path where the order of evaluation is open (see `Ctx::order_point`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrderPoint {
+    /// The expression evaluated there.
+    site: usize,
+    /// Branch decisions made before it.
+    pos: usize,
+    /// Turned round by itself (`Ctx::order_flips`).
+    flipped: bool,
+    /// Both parts did something the other could tell apart.
+    seen: bool,
+}
+
+/// An expression evaluated in the other order from some point of the exploration on (see
+/// `Ctx::flip_order`): the evaluations of it that paths explored before had already made
+/// keep the order they had.  Those are the ones down the decisions `spine` (the path being
+/// explored then, up to the point turned round) of the same exploration: before its `n`-th
+/// order point where the path had made all those decisions, anywhere before that otherwise.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderPref {
+    site: usize,
+    scope: u64,
+    spine: Vec<bool>,
+    n: u32,
+}
+
 pub struct Ctx {
     pub tm: Terms,
     pub prover: Prover,
@@ -277,6 +306,19 @@ pub struct Ctx {
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
+    /// The points of the current path where the language leaves the order of evaluation
+    /// open, in the order they were evaluated (see `Ctx::order_point`).
+    pub(crate) order_trail: Vec<OrderPoint>,
+    /// The points evaluated in the other order than `order` says: (the segment's start, see
+    /// `order_scope`; the branch decisions made before the point; its place among the
+    /// points of the path).
+    pub order_flips: HashSet<(u64, Vec<bool>, u32)>,
+    /// Expressions evaluated in the other order than `order` says from some point of the
+    /// exploration on (see `OrderPref`).
+    pub(crate) order_prefs: Vec<OrderPref>,
+    /// Where the paths being explored start (0: the function's entry), so that the points
+    /// of different explorations are told apart.
+    pub order_scope: u64,
     /// State merging is on: a small conditional region without calls is executed on both
     /// sides of its condition and the results joined into if-then-else terms, instead of
     /// one path per side.
@@ -346,6 +388,10 @@ impl Ctx {
             library_values: Default::default(),
             order: 0,
             order_seen: 0,
+            order_trail: Vec::new(),
+            order_flips: HashSet::new(),
+            order_prefs: Vec::new(),
+            order_scope: 0,
             abi_calls: Default::default(),
             hang_dropped: false,
             model_sat: None,
@@ -531,6 +577,98 @@ impl Ctx {
         self.no_fork = 0;
         self.guards.clear();
         self.arms.clear();
+        self.order_trail.clear();
+        self.order_scope = 0;
+    }
+
+    /// A point of the path where the language leaves the order of evaluation of two parts
+    /// of an expression open (`kind`, one of `ORDER_*`; `site`, the expression): true if they
+    /// are evaluated in the other order than the default (see `ORDER_*`), and the point's
+    /// index (for `order_noted`).
+    ///
+    /// The order is `order`, except where `flip_order` turned it round.  Which order is used
+    /// is the source's choice, and C lets it choose anew at each evaluation (unsequenced or
+    /// indeterminately sequenced, C11 6.5p2-3, 6.5.2.2p10, 6.5.16p3): a binary that behaves as
+    /// the source does with *some* choice at each evaluation is correct.  Here the choice is a
+    /// function of what the execution did before the point: of the branch decisions made
+    /// before it and of its place among the points of the path.  Every execution of the
+    /// source down the same decisions reaches the same point there, so as long as the
+    /// function does not change, the paths explored are those of one source whose choices
+    /// are fixed in advance, and every input takes one of them.  It changes only in
+    /// `flip_order`, and only for evaluations no path explored before had made (or made on
+    /// paths that are all explored again).
+    pub fn order_point(&mut self, kind: u8, site: usize) -> (bool, usize) {
+        let n = self.order_trail.len();
+        let pos = self.pos.min(self.decisions.len());
+        let made = &self.decisions[..pos];
+        let mut other = self.order & kind != 0;
+        for p in self.order_prefs.iter().filter(|p| p.site == site) {
+            let before = p.scope == self.order_scope
+                && p.spine.starts_with(made)
+                && (made.len() < p.spine.len() || n as u32 <= p.n);
+            other ^= !before;
+        }
+        let flipped =
+            !self.order_flips.is_empty() && self.order_flips.contains(&(self.order_scope, made.to_vec(), n as u32));
+        self.order_trail.push(OrderPoint {
+            site,
+            pos,
+            flipped,
+            seen: false,
+        });
+        (other ^ flipped, n)
+    }
+
+    /// The two parts evaluated at order point `idx` were both seen to do something the
+    /// other could tell apart (see `CExec::note_order`).
+    pub fn order_noted(&mut self, kind: u8, idx: usize) {
+        self.order_seen |= kind;
+        if let Some(p) = self.order_trail.get_mut(idx) {
+            p.seen = true;
+        }
+    }
+
+    /// The path failed: turn round the last order point of the path at which the other
+    /// order could be told apart and that has not been turned round yet, and go back to the
+    /// branch decisions made before it, so that every path through that point is explored
+    /// again in the other order (the next path is the first of them).  The expression of
+    /// the point is evaluated in the other order from then on, the first time it is turned
+    /// round (a compiler mostly chooses one order for an expression): where it then
+    /// differs, that one point is turned round by itself, a few at most.  False if there is
+    /// nothing to turn round.
+    ///
+    /// The paths explored before went through the point with the other choice; those that
+    /// share its decisions are all explored again.  Every evaluation those paths made that
+    /// another path may make again (one down the decisions of the path being explored, up to
+    /// the point) keeps its choice (`OrderPref`): the choice stays a function of the decisions
+    /// before each point, as `order_point` requires.
+    pub fn flip_order(&mut self) -> bool {
+        let Some(n) = self.order_trail.iter().rposition(|p| p.seen && !p.flipped) else {
+            return false;
+        };
+        let OrderPoint { site, pos, .. } = self.order_trail[n];
+        if pos > self.decisions.len() {
+            return false;
+        }
+        let first = !self.order_prefs.iter().any(|p| p.site == site);
+        if !first && self.order_flips.len() >= ORDER_FLIPS {
+            return false;
+        }
+        let spine = self.decisions[..pos].to_vec();
+        if !self.order_flips.insert((self.order_scope, spine.clone(), n as u32)) {
+            return false;
+        }
+        if first {
+            // (the point itself keeps the old order there and is turned round by its flip)
+            self.order_prefs.push(OrderPref {
+                site,
+                scope: self.order_scope,
+                spine,
+                n: n as u32,
+            });
+        }
+        self.decisions.truncate(pos);
+        true
     }
 
     /// Advance the decision vector to the next unexplored path.  False when done.

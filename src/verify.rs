@@ -493,6 +493,9 @@ struct Job<'a> {
     /// The loop block a segment's source arrived at twice, and the branch decisions made by
     /// then (`SegCtl::revisit`).
     revisited: std::cell::Cell<Option<(usize, usize)>>,
+    /// The source stopped at a cut point with the branch decisions made by then, and the
+    /// first backward jump the binary took after the source's last event (see `loops::Lazy`).
+    copy_miss: std::cell::Cell<Option<(usize, usize, u32)>>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -3076,7 +3079,8 @@ struct SegCtl<'s> {
     m_stop: usize,
     /// Exploration of a path prefix: the source stops at its `stop`-th arrival at this block
     /// alone, and the machine code at the first backward jump it takes once it has made all
-    /// the source's calls.  Nothing is proved by such a path; it only shows where to cut.
+    /// the source's calls (with `sample`: where it would do more than the source did, see
+    /// there).  Nothing is proved by such a path; it only shows where to cut.
     prefix: Option<usize>,
     /// Targets of backward jumps at which such a path does not end.
     halt_avoid: &'s [u32],
@@ -3175,6 +3179,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     cx.cut_only = ctl.prefix;
     cx.revisit_watch = ctl.revisit.to_vec();
     cx.steer = ctl.steer.clone();
+    // (The points where the order of evaluation is open are told apart by where the
+    // segment starts, see `Ctx::order_point`.)
+    ctx.order_scope = ctl
+        .init
+        .map_or(0, |i| 1 + ((i.c_block as u64) << 32 | u64::from(i.m_pc)));
     let rt_map: RtMap = job.rt_map.borrow().clone().unwrap_or_default();
     if job.rt_fn {
         cx.rt_cands = job.rt_cands.clone();
@@ -3203,6 +3212,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     if let Some(ct) = &job.ct {
         ct.borrow_mut().declassify(ctx, &cx.declassified);
     }
+    job.copy_miss.set(None);
+    // (the branch decisions made when the source stopped at a cut point)
+    let mut stop_pos = 0;
     let (mut ret, mut halted, mut c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
@@ -3302,7 +3314,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         // (A call made in an earlier iteration may return a second time: see `record_rt`.)
         m.trace = Some(Vec::new());
     }
-    if ctl.prefix.is_some() {
+    if ctl.prefix.is_some() && !ctl.sample {
         m.halt_back = Some(cx.events.len() as u32);
         m.halt_avoid = ctl.halt_avoid.to_vec();
     }
@@ -3385,7 +3397,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             )?;
             break;
         }
-        let exit = match m.run(ctx, job.image, job.lr0, &classify) {
+        // (Where the source stopped at a cut point: the binary's first backward jump once it
+        // has made the source's calls, a copy of the loop head if it never arrives at the
+        // cut address, see `loops::Lazy`.)
+        if c_cut.is_some() && k == cx.events.len() && m.watch_back.is_none() {
+            m.watch_back = Some(k as u32);
+            stop_pos = ctx.pos;
+        }
+        let run = m.run(ctx, job.image, job.lr0, &classify);
+        if let (Some(b), Some(a)) = (c_cut, m.first_back) {
+            job.copy_miss.set(Some((b, stop_pos, a)));
+        }
+        let exit = match run {
             // (A sample whose machine code wanders off once the source has stopped: what it
             // showed up to the source's last event is what counts.)
             Err(Stop::Truncated(_)) if ctl.sample && c_cut.is_some() && ctx.check_deadline().is_ok() => {
@@ -3507,10 +3530,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
             }
             Exit::Call { name } => {
-                // (the callee reads its arguments: none, when it is the function the source
-                // calls here and that takes none)
-                let none = cx.events.get(k).is_some_and(|ev| ev.args.is_empty() && ev.name == name);
-                m.note_read(if none { 0 } else { 0x000f });
+                // (the callee reads its arguments: where it is the function the source calls
+                // here, those in the registers its words take, r0 to r3 otherwise)
+                let words = cx.events.get(k).filter(|ev| ev.name == name).and_then(|ev| {
+                    let plain = ev.args.len() <= 4
+                        && ev.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
+                        && !ev.fp.variadic
+                        && !ev.fp.unmodelled
+                        && ev.fp.groups.len() == ev.args.len()
+                        && ev.fp.groups.iter().all(|g| *g == (1, None));
+                    plain.then_some(ev.args.len())
+                });
+                m.note_read(words.map_or(0x000f, |n| (1u16 << n) - 1));
                 let name = if name.starts_with('?') {
                     unify_call(job, &name, cx.events.get(k))?
                 } else {
@@ -5344,6 +5375,7 @@ fn verify_attempt(
         ct,
         cut_miss: Default::default(),
         revisited: Default::default(),
+        copy_miss: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;
@@ -5412,6 +5444,20 @@ fn verify_attempt(
                         }
                     );
                 }
+            }
+            // A difference on a path where the order of evaluation the language leaves open
+            // could be told apart: the path's subtree again, in the other order there (see
+            // `Ctx::flip_order`).  (Not where the two sides call different functions: that is
+            // mostly a callee the compiler did not treat as a black box, which the retry
+            // following it needs to see; the orders of the whole function remain for it.)
+            if let Err(Stop::Mismatch(why, _)) = &res
+                && !why.starts_with("binary calls")
+                && ctx.flip_order()
+            {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("order turned round after {:?}", res.as_ref().err());
+                }
+                continue;
             }
             match res {
                 Ok(r) => {
@@ -5560,7 +5606,16 @@ fn verify_attempt(
                 limit => used + limit.saturating_sub(used) / 2,
             };
             ctx.set_budget(half_work, saved.1, half_time);
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                eprintln!(
+                    "induction: from work {used} of {}, depth {depth}, {explored} paths explored",
+                    saved.0
+                );
+            }
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                eprintln!("induction: done at work {}", ctx.work());
+            }
             // (The stage that cuts at path prefixes has an allowance of its own, see
             // `loops::prove`: what it used beyond the half is not taken from the rest.)
             let over = ctx.work().saturating_sub(half_work);
