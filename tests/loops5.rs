@@ -46,7 +46,7 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
-const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan", "skip_space"];
+const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan", "skip_space", "find_global"];
 
 /// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
 /// the test of `accept` for an empty string taken out of the inner loop: no pairing of the
@@ -70,6 +70,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (5, "cspan"),
     (6, "skip_space"),
     (7, "skip_space"),
+    (8, "find_global"),
+    (9, "find_global"),
+    (10, "find_global"),
 ];
 
 fn src() -> PathBuf {

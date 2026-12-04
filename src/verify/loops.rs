@@ -2757,11 +2757,16 @@ fn build_cut_in(
         // explored makes two variables equal that are not on other paths.
         // (also a register that holds the same value at both arrivals, not an address in the
         // frame: a bound the paths into the loop compute differently, such as a clamped index)
+        // (and, guessed from a single arrival, any register: an induction variable the
+        // binary keeps in a scratch register, a term the path explored pins to the source
+        // variable's value)
+        let single = mv2.is_none() && matches!(l.place, Place::Reg(0..=12));
         let kept = matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. })
             || (mv2.is_some()
                 && steady
                 && matches!(l.place, Place::Reg(_))
-                && !may_point_private_besides(ctx, mv1[i], &[]));
+                && !may_point_private_besides(ctx, mv1[i], &[]))
+            || single;
         if kept && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
             for (j, &c) in cv1.iter().enumerate() {
                 // (a constant in the source at the first arrival may be an input in the
@@ -2770,6 +2775,7 @@ fn build_cut_in(
                     || ctx.mentions_uninit(c)
                     || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
                     || (ctx.tm.as_const(c).is_some()
+                        && !single
                         && !matches!((&cv2, &mv2), (Some(c2), Some(m2)) if c2[j] == m2[i] && c2[j] != c))
                 {
                     continue;
@@ -4465,6 +4471,42 @@ impl Lazy {
             eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
             show_cut(ctx, &cut);
         }
+        // A loop the binary enters by jumping over its test to the body, which lies after the
+        // test (`b body; test: ...; body: ...; bne test`): the body's first address, paired
+        // with the first candidate block the source arrives at as often with the same calls
+        // made (the block a true condition leads to, whose branch the relation then knows).
+        // Another pairing of the same loop, kept as an alternative to try if the attempt fails
+        // (see `Chains::alternates`): checked like every cut point, never assumed.
+        let first_back = ex.m.iter().position(|s| s.pc == pc);
+        let body_pc = first_back
+            .and_then(|i| ex.m[..i].iter().map(|s| s.pc).find(|&a| a > pc && a - pc <= 16))
+            .filter(|_| ex.back.contains(&pc));
+        if let Some(body_pc) = body_pc
+            && chains.alternates.borrow().len() < ALTERNATES
+            && let Some(&b2) = l
+                .cands
+                .iter()
+                .find(|&&c| same_calls(&ex, c, body_pc) && !taken(c, body_pc))
+            && let Some(c) = build_cut(
+                ctx,
+                job,
+                chains,
+                &ex,
+                id,
+                Pair {
+                    block: b2,
+                    pc: body_pc,
+                    ..pair
+                },
+                &[],
+            )
+        {
+            if debug {
+                eprintln!("  alternative cut point at ({b2:x}, {body_pc:#x}), the body of a loop entered there");
+                show_cut(ctx, &c);
+            }
+            chains.alternates.borrow_mut().push((ctx.seg, c));
+        }
         // The pairing the first arrivals favour may be the wrong one (the source's loop test
         // at the head where the binary tests at the bottom of the body and jumps back to its
         // start, so that the source arrives at the head once more than the binary arrives at
@@ -4487,7 +4529,16 @@ impl Lazy {
 }
 
 /// Alternative cut points noted in one attempt (see `Chains::alternates`).
-const ALTERNATES: usize = 2;
+const ALTERNATES: usize = 3;
+
+/// Does the source arrive at `block` on the path `ex`, each time with the same calls made as
+/// the binary on its arrivals at `pc`, in order?  (Only a guess at where to cut, as every
+/// pairing.)
+fn same_calls(ex: &Explored, block: usize, pc: u32) -> bool {
+    let cs: Vec<u32> = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev).collect();
+    let ms: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
+    !cs.is_empty() && !ms.is_empty() && cs.iter().zip(&ms).all(|(a, b)| a == b)
+}
 
 /// Does the binary go from `from` straight to `to`, a few instructions further on, without a
 /// branch, a call or anything else that could leave that line?

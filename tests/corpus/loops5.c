@@ -152,3 +152,45 @@ int skip_space(lexer_t *lex, int stop_at_newline) {
     return 0;
 #endif
 }
+
+/* scope_find_global of MicroPython's compiler: an inline search whose loop gcc -O2 rotates,
+   entering it by a jump over the test to the body, after a loop of the caller's own. */
+typedef struct {
+    unsigned short kind;
+    unsigned qst;
+} id_t;
+
+typedef struct scope {
+    struct scope *parent;
+    int pad[3];
+    unsigned short id_len;
+    id_t *ids;
+} scope_t;
+
+static id_t *find_id(scope_t *s, unsigned qst) {
+#if MUTANT == 8
+    for (size_t i = 0; i <= s->id_len; i++) {
+#else
+    for (size_t i = 0; i < s->id_len; i++) {
+#endif
+        if (s->ids[i].qst == qst) {
+#if MUTANT == 9
+            return &s->ids[i + 1];
+#else
+            return &s->ids[i];
+#endif
+        }
+    }
+    return NULL;
+}
+
+id_t *find_global(scope_t *s, unsigned qst) {
+#if MUTANT == 10
+    while (s->parent != NULL && s->parent->parent != NULL) {
+#else
+    while (s->parent != NULL) {
+#endif
+        s = s->parent;
+    }
+    return find_id(s, qst);
+}
