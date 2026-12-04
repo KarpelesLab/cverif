@@ -253,7 +253,7 @@ fn check_build(seed: u64, src: &Path, b: Build, tally: &Mutex<Tally>) {
                     match &f.status {
                         // An object with internal linkage that the compiler removed because it
                         // worked out its contents across functions: what the source computes
-                        // from it cannot be compared (README, "Current limits").
+                        // from it cannot be compared (`docs/limits.md`).
                         Status::Unsupported(d) if unlocated_static(&text, d) => {
                             counts.push("UNLOCATED");
                             soft.push(format!("seed {seed} {} {}: UNLOCATED {d}", b.tag(), f.name));

@@ -1,0 +1,693 @@
+# How it works
+
+Both the C function and the machine code are executed *symbolically* over the
+same symbolic inputs: the argument registers and stack slots defined by the
+AAPCS, the initial contents of memory, and the results of calls to functions
+defined elsewhere. Every value either side computes is a term in one shared,
+hash-consed bit-vector language whose constructors normalise aggressively, so
+the two sides usually arrive at the *same* term. What normalisation cannot
+settle goes to a built-in prover: terms are bit-blasted into an incremental
+CDCL SAT solver.
+
+For each path through the C function, the machine code is executed under that
+path's condition; where the machine code branches on something the condition
+does not determine, both directions are explored. At the end of every path —
+and at every call to an external function — cverif proves that:
+
+- the return value is the same;
+- every memory location either side wrote holds the same value;
+- external calls happen in the same order with the same arguments;
+- callee-saved registers and the stack pointer are restored;
+- the machine code stores nothing outside what the source writes: not into
+  its caller's frame and not into other objects. An access to the stack
+  *below* the stack pointer is reported as a hazard (see
+  [Hazards](#hazards-accesses-below-the-stack-pointer)).
+
+The stack the function runs on is 8-byte aligned at entry, more than a
+megabyte away from both ends of the address space, and not in read-only
+memory of the image (code and constants).
+
+Memory is modelled with the guarantees a compiler may use and no others. A
+local whose address has not been given away aliases nothing; once it has been
+passed to an external function or stored where one can find it, any pointer
+obtained afterwards may point into it. On top of that the source side assumes
+what the C standard makes undefined otherwise: lvalues of incompatible types
+do not overlap (the character types excepted), an object modified while a
+`restrict` pointer to it is live is accessed only through that pointer, a
+dereferenced pointer is not null, an access through a pointer lies entirely
+inside one object and has a type that the object's declared type allows (an
+access `p->m` implies an object of `p`'s structure type there, even for a
+character member), a pointer of unknown origin (a parameter, a value read from
+memory or returned by an external function) does not point into an object with
+internal linkage whose address does not escape (it is taken at most into local
+pointers used to access the object), and an object with internal linkage that
+the program never writes and whose address it never takes keeps its initial
+value.
+
+A function with internal linkage that the program only ever calls directly may
+be specialised by the compiler to its callers: argument ranges propagated into
+it, its result left undefined when no caller uses it. Its code is verified
+through its callers, which follow calls into it; on its own, a difference is
+reported as `INCONCLUSIVE`, not as a mismatch. An object with internal linkage
+that a relocatable object does not contain at all (the compiler deleted it, for
+example a static that is only ever written) is kept by the source side alone:
+its stores are not compared, and a result that depends on its contents is
+`UNSUPPORTED`.
+
+The C side records the conditions under which the program has defined
+behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
+accesses to known objects). The machine code only has to match on inputs that
+satisfy them, which is precisely the freedom the C standard gives a compiler.
+
+A proof never rests on sampled inputs or on running the code. A reported
+counterexample is a concrete input on which the two sides evaluate differently;
+for floating-point code the search for one also tries inputs near the solver's
+candidate, and each is checked with exact arithmetic before it is reported.
+
+## Certification
+
+"UNSAT, therefore proved" normally rests on cverif's own
+solver. With `--certify` the solver also writes a clausal proof: every clause
+the encoding adds, and every clause it learns together with LRAT-style hints —
+the earlier clauses which, once the learnt clause is assumed false, each become
+unit in turn until one is falsified. Incremental use is covered: assumptions,
+clauses added between calls and learnt clauses kept across calls. An UNSAT
+answer names a derived clause made only of negated assumptions (or the empty
+clause). The checker in `src/certify.rs` is a separate module of under 300
+lines that shares nothing with the solver but the literal encoding: it accepts
+input clauses as given, checks each derived clause by unit propagation along its
+hints (identifiers are consecutive, so a hint always names an earlier clause),
+and accepts the answer only if the named clause was checked and consists of
+negated assumptions. `tests/certify_fuzz.rs` feeds it real and corrupted proofs
+and checks everything it accepts against brute-force enumeration.
+
+What certification does not cover: the bit-blasting of terms into clauses
+(`src/bv.rs`: the circuits must mean what the terms mean), the normaliser's
+rewrites (`src/term.rs`: most obligations are settled there without reaching the
+solver), the C and Thumb semantics (`src/c`, `src/thumb`), and the reasoning that
+turns individual obligations into a verdict (`src/verify.rs`). Nor does it cover
+SAT answers: a counterexample is a claim of difference, not of equivalence, and is
+reported with the concrete values of both sides.
+
+## Arithmetic beyond the SAT solver
+
+Some arithmetic that compilers produce is out of reach for a SAT solver. For
+those the normaliser carries rewrite rules that are theorems checked on each
+use — for example, division by a constant compiled into a multiplication by a
+reciprocal is recognised and turned back into a division only when the exact
+Granlund–Montgomery condition holds, and a constant divided by a value of either
+sign (`INT_MIN / x`, which code without a signed divide computes as
+`-(0x80000000 / x)` where it knows x positive) is the unsigned quotient of the
+magnitudes, negated where the signs differ.
+
+## How the source is read
+
+Where C leaves the compiler a choice, or the compilers assume more than the
+standard says, the source is read the way GCC and clang read it.
+
+### Strict aliasing
+
+clang moves a store past a load or another store when
+the two go through incompatible types (a counter and a pointer; members of
+unrelated structure types). By the letter of C that is not always allowed:
+allocated storage takes the type of the last store, so storing a `float`
+where an `int` was just read is defined, and the two may be the same
+memory. GCC and clang do not track that; under `-fstrict-aliasing` (the
+default from `-O2` and `-Os`) *accesses through incompatible types, one of
+them a store, never overlap*. cverif reads the source the same way by
+default, in two tiers:
+1. what C11 6.5p6-7 states (a declared object has its declared type; memory
+   is not read with a type incompatible with the one it was last stored
+   with; character types, unions and compatible types excepted) is assumed
+   like any other "no undefined behaviour" condition;
+2. the rest of the compilers' model (store after load, store after store,
+   structures of unrelated types are distinct objects, and members of two
+   structure types are told apart by the structure types even when the
+   members themselves have the same type or a character type; a load and a
+   store of two members of *one* structure type that share no byte, one of
+   them of a character type, are apart too, since two
+   structures of a type coincide or do not overlap, which is why
+   `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
+   on a path where the source provably accesses one object with both
+   types, and every result that needed it says `(assuming strict-aliasing)`
+   (`"assumes"` in the JSON, and a count in the summary).
+
+A binary that exchanges accesses of the *same* type, of a character type,
+or of members of one union differs in every mode. `--standard-aliasing`
+keeps tier 1 only (a correct clang build may then be reported as different),
+and `-fno-strict-aliasing`, for code built with that option, assumes nothing
+about types. A program that declares any type `may_alias` gets no
+type-based assumption about distinct lvalue types.
+
+### Internal functions fitted to their callers
+
+A `static` function whose
+address is never taken can only be entered from the calls in its translation
+unit, and clang compiles it for those: `flags & 2` becomes `flags >= 2` when
+every caller passes 0 to 3, an argument the function ignores is not passed,
+a result no caller uses is not computed. Such a function is verified for
+the values its callers pass (constants, the length of an array
+`sizeof a / sizeof a[0]` among them, also handed on through other such
+functions), reported as `PROVED (for flags in 0..3: all callers)`; where the
+values are too many to list but every call passes a constant or a value of a
+narrower unsigned type (a `uint8_t` member, a `bool`), for the bound that
+gives, `PROVED (for n < 256: all callers)`: GCC tests such a parameter with
+`n != 0` where the source says `n > 0`; its
+result is not compared when every call is an expression statement (the
+binary's callers then get an unknown value where the result would be); and
+when it still differs on its own it is verified again through its callers
+with its code followed on both sides (`as called from ...`). This is sound
+because each caller is itself verified to pass what the source passes, and
+nothing else can reach the function: the function's line therefore lists its
+callers among what it rests on (`modulo c: MISMATCH` when a caller is not
+proved). Nothing of the kind is done for a
+function with external linkage, one whose address is taken, or one in a
+unit with a function the front end could not read.
+
+### Library functions a hosted compiler computes itself
+
+Without
+`-ffreestanding` the compiler knows what some C library functions return and
+emits code for it, or calls another function: `isdigit`, `isascii` and
+`toascii` become a comparison or a mask, `ffs` a bit count, `memcmp` of one
+byte the difference of the two bytes, `strchr` in a string constant with a
+known character its result, and `strchr(s, c)` for a string constant `s`
+becomes `memchr(s, c, strlen(s) + 1)`. The source is read with the same
+meaning, for a hosted program only and only where the program does not define
+the function itself; a binary that calls the function is compared with that
+value, and the result then says what it rests on (`the library's isdigit`
+among the assumptions). An expansion that computes something else (`x - '0' <
+9`, the wrong byte, a `memchr` over less than the whole string) is a
+`MISMATCH`.
+
+### Stack protector
+
+Code built with `-fstack-protector`, `-strong` or `-all` (GCC or
+clang) copies `__stack_chk_guard` into its frame on entry and, before each return, reads
+the guard again and calls `__stack_chk_fail` if it differs from the copy. The copy lies
+outside every object of the source, so a callee given a local cannot change it without
+writing out of bounds (undefined); the guard itself is an ordinary object that a callee
+could change. In an image that calls `__stack_chk_fail`, cverif takes the guard to keep
+the value it had when the function was entered, for both sides, across calls: then the
+check never fails, which is what the protector is for in a correct program. A result that
+relied on it says `(assuming stack-protector: nothing changes __stack_chk_guard while the
+function runs)`. A function that stores to the guard itself is not proved that way
+(`INCONCLUSIVE`, or a `MISMATCH` where its own check fails), and a canary kept or read
+back where a callee may write, another object checked in place of the guard, or
+something else stored as the canary, are differences.
+
+### Orders of evaluation the language leaves open
+
+The operands of a binary
+operator, the two sides of an assignment, the old value and the right-hand
+side of `a op= b`, and the arguments of a call are evaluated in no order C
+fixes; GCC and clang choose differently (`MMIO |= f()` reads the register
+before the call with one and after it with the other). The source is run in
+one order first; if the binary differs from that and the order could have been
+observed (a call or volatile access on one side, anything the other side reads
+or does), the other orders are tried, and the function is a `MISMATCH` only if
+it differs in every one of them (and not proved, but not a difference either,
+if one of them could not be decided). What is sequenced stays sequenced:
+statements, `&&`, `||`, `?:`, the comma operator, and a call's arguments
+before the call. Initialiser lists and the operands of subscripts are run
+left to right only.
+
+### A program's own `memcpy`, `memmove` and `memset`
+
+A program that defines `memcpy`, `memmove` or `memset` itself and is not built
+`-ffreestanding` still has its calls to them compiled as C library calls
+(`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
+are compared as library calls first and as calls to the program's code second.
+Whether the program's definition is the library function is settled once per
+program: each of the three is verified, like any function against its code,
+against a plain implementation of the library function that cverif carries
+(a byte loop; for `memcpy` a forward copy or a `memmove`).
+
+- Proved: the calls rest on nothing more.
+- Neither proved nor refuted (a word-at-a-time implementation whose loops do
+  not pair with the byte loop): a result that took the library's meaning
+  says `(assuming the library's meaning for a function the program
+  defines)`.
+- Refuted (`memset` or `memmove` return or store something else for some
+  arguments): the summary says `library: the program's memset differs from
+  the library's (...)`, and every result that relied on it carries the same
+  sentence. No difference is ever claimed for `memcpy`, which may do what it
+  likes with overlapping blocks.
+
+## Volatile bit-fields
+
+Volatile bit-fields are accessed as the AAPCS requires ("Volatile bit-fields –
+preserving number and width of container accesses"): the container is the
+naturally aligned unit of the field's declared type that holds it; reading the
+field is one read of the container, writing it is one read and one write of the
+whole container (even when the field fills it), so `r->f++` is two reads and a
+write, and accesses to several fields of one container are never merged. Where
+the ABI leaves the access width to the compiler — the container overlaps a
+non-bit-field member or a zero-length bit-field — and where no aligned container
+exists (packed structures, fields straddling two units), the function is
+`UNSUPPORTED`. The rule is not relaxed for compilers that deviate from it:
+GCC (always) and Clang (unless built with `-faapcs-bitfield-load`) write a
+field that fills its container without reading it first, and
+`-fno-strict-volatile-bitfields` makes GCC use other widths; the binary does not
+record such options, so these accesses are reported as `MISMATCH`.
+
+## Variadic functions
+
+Variadic functions follow the base procedure call standard: the variable
+arguments continue the argument word sequence after the named parameters (the
+rest of r0-r3, then the stack), and a `va_list` points into it. `va_arg` rounds
+up to an even word for types of 8-byte alignment (`long long`, `double`,
+structures containing them) and steps over whole words, structures included.
+A `va_list` passed to another function, defined or external (`vsnprintf`), is a
+pointer to the saved arguments. The first eight stack words of variable
+arguments are modelled; reading further is `BOUNDED`.
+
+## Loops and recursion
+
+A loop whose trip count depends on the input is proved by
+induction when the binary loops the way the source does: cverif pairs a
+point in the source loop with one in the machine loop, finds a relation
+between the two states and proves that it holds on entry and is preserved by
+every iteration. Peeled, rotated and plainly unrolled loops are handled,
+as are loops around calls, loops made with `goto`, and loops the compiler
+tests at another point than the source does. The relation is a conjunction
+of guesses, each of which the base case and the step must prove: a machine
+location equals a source variable or expression, or is a linear function of
+one or two of them (an array walked by a pointer, an index kept as the
+distance between two pointers, an end pointer, a count running down), or a
+fact the binary relies on: the tag a rotated loop tested before its head
+where the source tests it after (`x & 3 == 0` of a pointer it follows), a
+signed bound that is not negative where the binary halves it by a shift.
+A local the loop's callees can see (a buffer handed to an iterator, an
+out-parameter filled on every iteration) is carried across the loop head
+as the same memory on both sides, at the place of the frame where the
+binary keeps it. A loop whose memory accesses the prover cannot tell apart
+within the budget is not proved, nor is one whose exit test the compiler
+replaced by a comparison of pointers that is only equivalent because no
+object is larger than half the address space.
+
+A dispatch loop (an interpreter's `switch` over opcodes, a scanner driven by
+a state variable) is the same proof with one path of the step per arm; every
+arm must be proved for the function to be `PROVED`, and a function with
+some arms unproved stays `BOUNDED` with no part of it counted as proved.
+
+A loop that calls a function that may return twice (an interpreter inside its
+exception region, re-armed by an outer loop) is proved the same way: a second
+return may come back to a call made in an earlier iteration, so no iteration
+may overwrite a frame cell read after the call, and a volatile local kept
+across the jump (or a local the binary updates in its frame cell) is given its
+value at the jump on both sides, with the cell checked to hold the local at
+every call that may jump back.
+
+A loop of a function the source is followed into (the binary has the callee
+inline) is cut inside the callee: the cut point names the calls that lead
+there, the relation covers the callers' locals too, and a step that leaves
+the callee goes on in the caller with the operation of the call (a call
+whose value is stored in a local, tested or returned). A loop head the
+compiler copied (one copy per way into the loop, a test duplicated by jump
+threading) has a cut point per copy, the relation at the source's loop head
+being the one of whichever copy the binary is at.
+
+A function with loops of its own is tried with those alone first, then with
+the loops of its callees too (a comparison loop inlined into a search loop).
+
+Loops unrolled with a remainder are proved too
+(clang's unroll-by-N with the remainder after the loop, gcc
+`-funroll-loops` entering a chain of copies Duff-style before it): N source
+iterations are paired with one round of the machine loop, the source runs on
+to the return when the binary leaves for its remainder, the source iteration
+a machine loop head corresponds to is found by value when the remainder runs
+first, and facts about the counters (a multiple of N, at least N from the
+bound) make the unrolled exit test provable.
+
+A function that calls functions with loops relies on their own proofs: the
+calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
+than inlining the callee. Recursion is proved by
+assuming that the recursive calls compute what the source function computes
+(induction over the depth of recursion); a tail-recursive function, also one
+accumulating with `+`, `*` or a bitwise operation on an unsigned value, is
+first rewritten as a loop when the binary made it one, and a recursion the
+binary replaced by a closed form is proved by showing that the binary's
+value satisfies the recurrence (each recursive call is given the value the
+binary's code computes on its arguments) — as far as the prover can show it:
+linear forms are proved, products such as clang's `n * (n - 1) / 2` are
+beyond it. Vectorised loops (gcc `-O3` sums bytes a word at a time), loops
+replaced by a closed form or a library call, callees whose callers rely on
+registers the callee happens not to clobber (gcc's `-fipa-ra`), and mutual
+recursion are explored to a bound and
+reported `BOUNDED`; the text after the limit says what stopped the proof by
+induction (`induction exposed-local`, `step-failed`, `budget`,
+`no-source-loop`, ..., with the detail of the attempt that got furthest). A
+proof by induction shows that the binary computes what the source computes
+whenever the source terminates (the loop exits, the recursion ends); it does
+not show termination.
+
+## Conditionals that join again
+
+Exploring one path per way through a function makes the number of paths the
+product of its conditionals: eight independent `if (flags & X) n += …;` are
+256 paths of a few instructions each. Where a conditional is small, has no
+calls and its sides meet again, both executors run the two sides once from the
+same state and continue with one state in which every value the sides left
+different is an if-then-else term on the condition:
+
+- in the source, `&&`, `||` and `?:` whose operands have no side effects other
+  than plain reads and writes, and `if`/`else` regions of up to 12 basic blocks
+  without calls, loops, `switch`, variable-length arrays or inline assembly
+  (nested conditionals inside are merged the same way);
+- in the machine code, the instructions under an `IT` block and forward
+  conditional branches (`B<cond>`, `CBZ`/`CBNZ`) over at most 40 instructions
+  that come back together, without calls or changes of the stack pointer.
+
+Registers, flags and the memory either side wrote (at most 24 stores) are
+joined; a store made on one side only keeps the old value on the other. What
+the source must not do on one side (a division by zero, an out-of-range
+shift, an access outside an object) is assumed only where that side is taken:
+the condition recorded is "not taken, or defined". A side that is undefined
+outright leaves the other side and the assumption that it is the one taken. A
+merged value that ends up in an address is decided by an ordinary branch at
+that point, and a later branch on the same condition removes the choice from
+what is still to be proved.
+
+Nothing is assumed about a merged region that would not hold on each path
+through it; the two executors need not merge the same regions. Coverage stays
+per side taken: the statements and instructions of a side count only if the
+merged path was proved *and* some defined execution of that path takes the
+side (a side nothing can take is reported as not covered, as before).
+
+Merging trades paths for larger terms, and one large question can be harder
+for the prover than many small ones; some things are also only recognised on a
+path that pins a value down. So every function is first explored path by path
+with its whole budget, and that verdict stands whenever it is one. Only where
+that exploration runs out of budget, and at least two thirds of the paths it
+opened were opened at conditionals of the kinds above, is the function explored
+once more with those merged, with a quarter of the budget on top. That second
+result counts if it is a proof, or if neither is complete and it covers more; a
+difference is only ever reported from the exploration path by path, whose
+counterexample names one way through the function. (Trying the merged
+exploration first, or on every function left open, cost a fifth of the run
+time on MicroPython for the same proofs.) `--no-merge` turns merging off, and
+so does `--dump`, which shows what each path computes; `--merge-only` explores
+with merging alone, for measurements. A length or a fill value that a merged
+region chose is settled by a branch where `memcpy`, `memset` or `memmove` is
+modelled, which copies one length at a time.
+
+What it does not reach, counted on the 78 functions of the gcc -Os build that
+stay `BOUNDED` (paths opened at a source conditional, by the reason it is not
+joined): 62% at conditionals whose sides do not meet again within a dozen
+blocks (a side returns or leaves a loop, the test is a loop's own, a `switch`
+or a loop lies inside), 22% at ones merging does join, 15% at ones that would
+join but for a call on a side (the test-then-call shape), under 1% at another
+construct. A call on a side is not
+merged: calls are compared one by one in the order each side makes them, and
+a call that happens on one side only would have to be a call under a condition
+on both, with what it may have changed in memory under that condition too. A
+side that ends in a call that does not return (`if (bad) raise();`) costs one
+short path per check, not a doubling: the path that takes it ends there.
+
+## Cutting a function where its paths join
+
+Conditionals that merging cannot join (a call on a side, a callee the source
+follows, a region too large) still meet again at the next statement. Where the
+exploration path by path runs out of budget without finding a difference, the
+function is tried once more cut into segments at such points, each a statement
+of the source paired with an address of the binary, and every segment between
+consecutive cut points is proved separately: the cost is the sum of the
+segments instead of their product. It is the proof of loops (see [Loops and
+recursion](#loops-and-recursion)) with cut points that need not be loop heads:
+
+- the source stops at its first arrival at any cut statement and the binary at
+  its first arrival at any cut address; the two must be the two halves of one
+  pair, after the same calls;
+- at every arrival a relation between the two states must hold: a machine
+  location holds a source variable, a variable plus a constant, the value of
+  an expression of the source, or a value it keeps on every arrival; a local
+  set once from other locals keeps that definition; memory either side wrote
+  is compared;
+- each segment from a cut point starts from an arbitrary state satisfying its
+  relation.
+
+The relation is guessed from paths sampled through the function and checked,
+never assumed: a candidate that some arrival does not prove is dropped, and
+the segments that started from a state the dropped candidate constrained are
+explored again. A few sampled paths are random; then each join that fewer than
+two paths reach, and each way into a join that no path came by yet, is gone to
+on purpose: at every conditional branch the source takes the side from which
+the join is nearer in its control-flow graph (inside `&&` and `||` too), and
+the binary's branches follow from the path condition, since they test the same
+values. A path that does not get there (the way is ruled out by what the path
+did before, such as a format string that ends where a digit was wanted) is
+tried again from its last branch where either side led there, taken the other
+way, with the decisions before it replayed. A sampled path decides its
+branches by an input that takes it where it can and asks a solver of its own
+only for the other side, so that sampling a large function does not cost what
+its proof does. A count the binary keeps as the distance between two pointers
+(`end - p` for a loop the source counts down) is related to it together with
+the guess that the count times the element size does not wrap round, checked
+like the rest. Which statement pairs with which address is a guess too (the
+two are reached on the same sampled paths after the same calls, and the
+binary keeps every variable the source still needs there); where the compiler
+duplicated the code after a join, one statement pairs with several addresses,
+each reached from its own way into the join. A wrong guess shows as a
+segment in which the two sides stop at different cut points: that pair is
+dropped and the attempt starts again. A segment that cannot be related, or
+fails from its relation, leaves the function `BOUNDED`; a difference is only
+ever reported from a whole path explored from the entry. `--no-joins` turns
+this off.
+
+## Variable-length arrays and `alloca`
+
+`T a[n]`, `alloca(n)`, `__builtin_alloca(n)` and
+`__builtin_alloca_with_align(n, a)` create a stack object whose size is a
+term. In the source it is a fresh private object: uninitialised, unknown to
+every pointer that existed before it, private until its address is handed
+out. A variable-length array lives until its scope is left (by falling out,
+`break`, `goto`, or by reaching the declaration again); an `alloca` block
+lives until the function returns. `sizeof` of a variable-length array is the
+value computed at its declaration. A parameter declared `int a[n]`,
+`int a[static n]` or `int a[*]` is a pointer, as in C. Indexing inside the
+array, a bound of at least one element and a size that fits the stack are
+assumptions of defined behaviour, like any other.
+
+In the binary the stack pointer moves by a computed amount and the function
+continues through a frame pointer. Nothing is assumed about that frame:
+
+- every store and every load relative to the frame is proved to lie at or
+  above the *current* stack pointer and below the caller's frame;
+- at a call, the stack pointer is proved to be inside the megabyte below its
+  value at entry, and what the binary keeps on the stack survives the call only
+  where its address is proved to be at or above the stack pointer;
+- the first time the binary passes the address of such an object, its block
+  is proved to lie inside the function's own frame and not to overlap another
+  local the callee can reach; from then on the source's object and that block
+  are the same memory, and at every call the two sides must hold the same
+  contents wherever either stored something (bytes the source never wrote are
+  indeterminate and not compared). After the call the whole block is unknown,
+  the same unknown on both sides;
+- at return, the stack pointer and the callee-saved registers must be those of
+  entry, whatever the size was.
+
+When the path fixes the size (a bound the compiler folded, an inlined helper
+called with a constant) the object is an ordinary local. What is assumed about the
+size, and what is not supported, is in
+[limits.md](limits.md#variable-length-arrays-and-alloca).
+
+## Hazards: accesses below the stack pointer
+
+The procedure call standard gives a function nothing below its stack pointer,
+and an exception taken at any instruction pushes its frame there. GCC
+generating Thumb-1 code (Cortex-M0/M0+) at `-Os`/`-O2` has been seen to
+restore the stack pointer *before* its last access to a variable-length array
+(`mov sp, r7` followed by a load from the array).
+
+Such code computes what the source says as long as no exception is taken
+between the two instructions, which is the model every other result here is
+stated in. So the function is verified as usual, with the access allowed, and
+keeps the status the proof gives it; the access is reported next to it:
+
+    PROVED  vl_buf  32 bytes  1 paths  (hazard: read below the stack pointer)
+
+`-v` lists each instruction, the summary counts the functions, and the JSON
+report gives `"hazards": [{"kind": "below-sp read", "address": ..., "size": ...}]`
+per function. `--strict-stack` turns every such access into a `MISMATCH`
+(and so into a failing exit status). Whatever the option, nothing below the
+stack pointer survives a call, and an object whose address the function
+passes to a callee must lie above it.
+
+## Endless loops and functions that do not return
+
+A loop that never ends and does nothing (`for (;;) {}`, the usual body of a
+default interrupt handler or a fatal-error routine) ends the path on both
+sides: the binary must reach a branch to itself having made the same calls and
+the same accesses to volatile objects. Plain stores made on the way in to
+memory other code can see (globals, statics, anything reached through a
+pointer the function was given) are compared as well: what the binary stores
+there must be what the source stores. The program itself never reads that
+memory again, so a compiler may drop such a store, and GCC does: a binary
+that stores *nothing* where the source stores is accepted, and the result
+says `(assuming nothing reads what the source stores before a loop that never
+ends)`, since an interrupt handler or a debugger would see the old value.
+Stores to the function's own local objects are not compared, even when their
+address was given away earlier. A
+call to a function declared `noreturn` ends the path in the same way.
+
+## One name at several addresses
+
+Function symbols that share an *address* are one piece of code and a call is
+compared by the code it reaches, whatever the name at the call site. The
+opposite also happens: one *name* at several addresses. The image may hold the
+code of a function more than once (a copy per translation unit, a copy the
+linker did not fold), and a symbol table written for a stripped image may call
+several addresses by the one name. Within one function the source's
+`foo(); bar(); foo();` can then be `bl 0xAAAA; bl bar; bl 0xBBBB`, and no
+single address for `foo` fits both calls. Nothing has to be chosen:
+
+- **The source defines `foo`.** Every address named `foo` that a short trial
+  does not refute as the function is verified against the source on its own.
+  The first is listed as `foo`, the others as `foo @ 0xBBBB`, each with its own
+  verdict and its bytes in the binary coverage. A call the binary makes to any
+  of them is the call the source makes to `foo`, compared as a call (arguments,
+  memory, result). The caller's proof then rests on the copy its call
+  *reaches*, exactly as it rests on any callee compared as a call: the report
+  says `modulo foo @ 0xBBBB: MISMATCH` for the callers whose calls go to a copy
+  that is wrong, and not for those that only reach the others.
+- **An address named `foo` that is not `foo`** for every argument (code
+  specialised for some callers, or simply wrong code) is refuted by the trial
+  and is no copy. It gets no verdict of its own; a call to it is followed, on
+  both sides, like a call to an inlined function, and the caller is proved or
+  not with the code that is really there. A version that only fits the
+  constant 5 is fine for the caller that passes 5 and a `MISMATCH` for one
+  that reaches it with 3.
+- **The source only declares `foo`.** Calls are compared by name, so several
+  addresses under the name are taken for one function. Where they hold the
+  same instructions (equal bytes, branches to the same places, literals within
+  the code) they are one function, and nothing is assumed. Otherwise the names
+  are the only evidence, and every result that compares a call under the name
+  says `(assuming the 2 addresses named foo are one function)`, also as
+  `"assumes"` in the JSON.
+- **Pointers.** The source's `&foo` is one value; the binary may hold the
+  address of any copy. Where a comparison comes down to exactly that (the
+  source gives one address of `foo`, the binary another), the function is
+  `UNSUPPORTED` with that reason: neither proved, since the program could
+  compare the two pointers, nor a difference.
+
+Symbol tables (`--symbols`, a link map, an ELF symbol table, the table
+`--discover` writes) may list a name any number of times; the sizes are per
+address (for what is not handled, see
+[limits.md](limits.md#one-name-at-several-addresses)).  (A linker veneer,
+`__foo_veneer`, is not a copy: a call to it is a call to `foo`, see [Linker
+stubs](#linker-stubs).)
+
+## Library routines without source
+
+A division on a core without a divide instruction is a call to `__aeabi_uidiv`; a struct
+assignment may be a call to `memcpy`.  The compiler knows what those routines do, and so
+does cverif: both sides are held to the meaning of the name (the quotient, the copied
+bytes), not to a call the source never wrote.  A result obtained that way rests on the code
+the image has under that name really doing that, and that code usually comes from libgcc,
+compiler-rt or the C library, with no source at hand.
+
+So each such routine of the image gets a verdict of its own, against what its name promises.
+`src/library.rs` states the contracts as a few lines of C each (`n / d`, a loop over bytes
+for `memset`), and the routine's machine code is verified against that text like any
+function against its source, following whatever other code it calls:
+
+```
+PROVED       __aeabi_llsl         24 bytes   1 paths  (library: 64-bit shift left)
+PROVED       memset               14 bytes   3 paths  (library: memset)
+INCONCLUSIVE __aeabi_uidiv       268 bytes   8 paths  return value: prover gave up  (library: unsigned 32-bit division)
+PROVED       shl64                 8 bytes   1 paths
+PROVED       udiv                  8 bytes   1 paths  (modulo __aeabi_uidiv: INCONCLUSIVE)
+PROVED       fadd                  8 bytes   1 paths  (modulo __aeabi_fadd: NOT VERIFIED)
+library trusted: __aeabi_fadd (1052 bytes) (results that rest on these names rest on code that was not verified)
+```
+
+* **PROVED**: for every argument the contract covers, the code returns and stores what the
+  contract says.  Callers rest on it as on any proved callee, and its bytes count as proved.
+* **MISMATCH**: the code does something else, with the arguments that show it.  Every result
+  that rests on the name says `modulo NAME: MISMATCH`, and the run fails.
+* **anything else**: not verified.  The callers stay `PROVED` for what they do themselves,
+  list the routine under `modulo`, and are not counted among the functions that rest only
+  on proved ones (`"unconditional": false` in the JSON).
+* A routine cverif models at call sites but has no contract text for (soft-float
+  arithmetic, 64-bit division) is listed as trusted, with its size.
+
+What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts)
+and library functions written as loops over bytes (the size-optimised C libraries).  Not
+proved: the division routines (libgcc's and compiler-rt's unrolled shift-and-subtract code
+against the quotient is beyond the solver), 64-bit multiplication on cores without a long
+multiply, and the word-at-a-time `memcpy`/`memset`/`strlen` of speed-optimised C libraries,
+whose loops do not pair with a loop over bytes.  `strcmp`, `strncmp` and `memcmp` promise
+only the sign of their result: they are compared with one conforming implementation, so they
+can be proved but are never reported as different on the returned value alone.
+
+A routine the program defines itself (its own `memcpy`) is verified against its own source
+like any function; whether that source does what the library function does is a separate
+question, answered the same way (see the `library:` line of the summary).
+
+## Linker stubs
+
+Where a call instruction cannot reach its target the linker puts a stub in between
+(`__f_veneer`: load the address, jump).  A call to a stub is a call to its target.  What
+makes a piece of code a stub is what it does, not what it is called: run with every
+register unknown, it reaches without a choice a jump to one fixed address, having changed
+nothing but `ip` (which the procedure call standard reserves for exactly this) and a
+scratch slot below the stack pointer.  Stubs proved to be that are followed through at
+every call, counted (`linker stubs: 3`), and their bytes are proved bytes.
+
+Code of the same shape is also a function of its own when the symbol at its address has
+external linkage: in an image linked with Rust, `memcpy` and `memset` are weak wrappers
+that jump to compiler_builtins' `_RNv...3mem6memcpy` and `...6memset`, and newlib's
+`explicit_bzero` jumps to `bzero`. A call to one is the call of that symbol, the one the
+source names, as well as a call to where it goes; with no call of either name in the source
+at that point, a library function's name is taken (the `memset` a compiler calls for
+`T x[1] = {0}`). The library function is then verified under its name, its code followed
+through the wrapper. A linker's own stubs are local symbols and keep their target's name. A
+call to another function than the source's, through a wrapper or not, is still a
+difference, and a wrapper that goes to a routine doing something else makes the library
+function under its name a `MISMATCH`.
+
+## Start-up code: a loop in the source, a library call in the binary
+
+The reset handler copies `.data` from flash and clears `.bss`, as two loops over symbols of
+the linker script.  At `-O2` the compiler replaces the loops by calls to `memcpy` and
+`memset`; other start-up code is written with the calls and compiled to loops.  Both are the
+same stores, and in a linked image the bounds are numbers: a `memset` or `memcpy` on a block
+whose address and length are constants of the image (and whose source address is, for a
+copy) is carried out as its stores on either side, up to 64 KB, where a block at an unknown
+address stops at 1 KB.  The loop on the other side runs its iterations, each with a constant
+condition, and the two memories are compared where they are next observed (the call to
+`main`).  MicroPython's `Reset_Handler` at `-O2` is proved that way, in 55 ms. Its limits are in [limits.md](limits.md#start-up-code).
+
+## Functions that return twice
+
+A call to `setjmp`, `_setjmp`, `sigsetjmp`,
+`vfork`, MicroPython's `nlr_push`, or any function declared
+`__attribute__((returns_twice))` is proved as an ordinary call, which covers
+its first return. The second return resumes the same code with the same
+callee-saved registers and stack pointer (the contract of the routine), with
+memory that the proofs of the intervening code show to be equal on both sides,
+and with non-volatile locals that C leaves indeterminate if they were modified
+in between. What is *not* the same is the binary's stack frame, which the jump
+back does not restore. The proof therefore carries over to the second return
+only if no path of the function stores, after the call, to a frame slot that
+the code following a possibly non-zero return reads before writing it, nor
+releases that slot (raises the stack pointer above it) before a later call,
+which may then use it; cverif checks that over all paths and reports the
+function `INCONCLUSIVE` otherwise, with none of its paths counted as coverage
+(typically a `volatile` local updated before the jump and read after it).
+The same verdict is given from the source's side, whatever the binary does:
+a function that reads a `volatile` local after such a call and stores to one
+before a later call is `INCONCLUSIVE`, since after the jump back the local
+holds the value stored, not the one of the first return that the comparison
+is about (a binary that kept the first value in a register reads no frame
+slot, and is wrong).
+
+When the call is in a function the compiler inlined (`nlr_push` called from a
+small wrapper), the same argument is made for the function under verification,
+whose frame it is, with one more condition from C11 7.13.2.1p2: the second
+return is only defined while the activation that made the call is alive. Once
+the source's inlined callee has returned, a jump back is undefined behaviour
+and nothing is required of the binary; until then the frame slots read after
+a non-zero return are checked as above. Such a call inside a loop proved by
+induction is `UNSUPPORTED`.

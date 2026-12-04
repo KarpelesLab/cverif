@@ -4,8 +4,8 @@ Moritz Schneider, Daniele Lain, Ivan Puddu, Nicolas Dutly, Srdjan Čapkun (ETH Z
 ASIA CCS '25, Hanoi, pp. 1690–1706. DOI [10.1145/3708821.3733909](https://doi.org/10.1145/3708821.3733909);
 full text on arXiv as [2410.13489](https://arxiv.org/abs/2410.13489) (v2), which this review used.
 
-This review sets the paper against cverif's constant-time checking (`src/ct.rs`, README section
-"Constant-time code").  Every verdict below comes from a run of cverif on Thumb code: the paper's
+This review sets the paper against cverif's constant-time checking (`src/ct.rs`,
+[constant-time.md](constant-time.md)).  Every verdict below comes from a run of cverif on Thumb code: the paper's
 examples written as C (`tests/corpus/ct_paper.c`), compiled with arm-none-eabi-gcc 16.2 and LLVM
 clang 18.1, 19.1, 20.1 and 22.1 for the Cortex-M0, M3, M4 and M7 at every optimisation level (116
 builds), and the paper's own machine code transliterated to Thumb-2 (`tests/corpus/ct_paper.s`).
@@ -185,7 +185,7 @@ follows the source to the same release, so the hypothesis is the policy's own ("
 the same values take the same time"); otherwise nothing is assumed about the pair, so more pairs
 are checked, never fewer; extra conjuncts of `A` only weaken the hypothesis.  Calls are never
 inside source arms executed as selects, so `A` holds every source decision before the release.
-Limitations, in the README: the release is not tied to a moment, a release after a secret source
+Limitations, in [constant-time.md](constant-time.md#marking-functions-and-secrets): the release is not tied to a moment, a release after a secret source
 branch may not suffice (a false alarm, not a wrong proof), callees' releases are not propagated.
 
 Tests, `tests/ct_paper.rs` (corpus `tests/corpus/ct_paper.c`, `tests/corpus/ct_paper.s`):

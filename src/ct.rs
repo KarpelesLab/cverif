@@ -63,9 +63,9 @@ pub struct Options {
 }
 
 /// The timing model that applies to a core.  Taken from the cycle tables of the Technical
-/// Reference Manuals where they exist (see the README for the documents and what in them was
-/// checked); where nothing documents an instruction as taking a fixed time, it is taken to
-/// depend on its operands.
+/// Reference Manuals where they exist (see "Timing model" in `docs/constant-time.md` for the
+/// documents and what in them was checked); where nothing documents an instruction as taking a
+/// fixed time, it is taken to depend on its operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Timing {

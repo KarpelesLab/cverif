@@ -1013,7 +1013,7 @@ impl Explanation {
         o
     }
 
-    /// The explanation as a JSON object (see the README for the schema).
+    /// The explanation as a JSON object (see `docs/output.md` for the schema).
     pub fn json(&self, names: &Names) -> String {
         let mut roots = self.roots();
         roots.extend(self.path.iter().filter(|d| d.side == Side::Pre).map(|d| d.cond));

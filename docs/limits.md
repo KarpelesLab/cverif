@@ -1,0 +1,262 @@
+# Current limits
+
+cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
+`INCONCLUSIVE` or `BOUNDED` rather than silently accepted, except where noted.
+The limits of each mode and feature are gathered here; the pages that describe them
+link back.
+
+## General
+
+- **Loops.** What is proved by induction, and which loop shapes are explored to a
+  bound instead, is in [Loops and recursion](how-it-works.md#loops-and-recursion).
+- **Pointer arithmetic.** The source is assumed not to step outside an object:
+  a pointer plus an unsigned count does not wrap around the address space, a
+  count that is a variable (`str + len`) is at most `PTRDIFF_MAX` bytes, since
+  GCC and clang create no larger object and compile the sum as a signed
+  offset, and a step back by a constant (`--s`) does not pass address zero.
+  clang tests the sign of `len` before `for (s = str + len; --s >= str;)`,
+  which is the source's loop only under these three.
+- A function proved with its calls compared as calls (the default) is right
+  provided its callees behave as their source says; see
+  [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.
+- A `static` function fitted to its callers is only recognised when the
+  arguments are constants in the source (also passed on unchanged by another
+  such function, up to 16 values); a compiler that derives a range from
+  computed arguments still gets a `MISMATCH`, or `INCONCLUSIVE` when the
+  function could not be proved through its callers either.
+- Results marked `(assuming strict-aliasing)` hold for the semantics GCC and
+  clang implement, which is stricter on the program than ISO C for allocated
+  storage; `--standard-aliasing` shows what remains without it.
+- Decided, and kept as they are:
+  - the aliasing rules a source is held to by default are the compilers'
+    (both tiers of [Strict aliasing](how-it-works.md#strict-aliasing)), not ISO C's alone;
+  - a `static` function the linker folded with an identical one is verified
+    for every argument, not for what the callers of either name pass;
+  - comparing the addresses of two functions (`f1 == f2`) is taken to give
+    "different", as C says: a binary linked with `--icf=all`, where both
+    names are one address, is a `MISMATCH` for the function that compares
+    them.
+- Variadic function definitions: variable arguments past the first eight
+  stack words, and proofs by induction of loops in a variadic function, which
+  are explored to a bound instead.
+- Volatile bit-fields whose access width the AAPCS leaves open (see [how-it-works.md](how-it-works.md#volatile-bit-fields)), or
+  whose container is wider than a word, are `UNSUPPORTED`; so is one in an
+  anonymous structure inside a union with other members, which is not told apart
+  from a field overlapping them.
+- Inline assembly that cannot be given a meaning (see [assembly.md](assembly.md): sp/lr/pc
+  outside naked functions, symbols, exclusive accesses, `asm goto`). What system
+  instructions do is not modelled, only that both sides perform the same ones, and
+  interrupts are not modelled at all: an interrupt handler is verified as a function of
+  its own.
+- Assembly is compared, not understood, where it has no meaning of its own (a routine
+  proved "instruction by instruction", the two block forms of [assembly.md](assembly.md)): such a routine does
+  what its source does, and nothing is said about what that is. Macros and conditional
+  assembly are not read.
+- A GCC clone (`f.isra.0`, `f.constprop.0`) is verified on its own only when
+  its interface is the source's with at most one parameter left out; other
+  clones, and the pieces of a function (`.part`, `.cold`), are verified as
+  part of their callers. A wrong clone has no verdict of its own (no
+  interface fits) and is a `MISMATCH` in its callers.
+- Variable-length arrays with more than one variable bound, and pointers to
+  variable-length array types (see [below](#variable-length-arrays-and-alloca)).
+- Volatile objects wider than 32 bits (an access to one is not a single access
+  on this target).
+- A callee compared as a call that receives the address of a local is taken
+  to keep that address unless its own source shows that it only reads and
+  writes through it (a syntactic analysis that errs towards "kept"); a
+  compiler that proves more than that about a callee may release the local
+  earlier than the model allows, which shows as a false `MISMATCH`.
+- A library `memcpy`/`memset` into a local is taken to be able to change any
+  global memory, so a value the compiler keeps across it instead of loading
+  it again is a false `MISMATCH` (seen once, GCC for Cortex-M0+).
+- Peripheral registers: every access the source makes to a volatile object
+  must be reproduced in order, and the binary may make no other access to a
+  constant address in a peripheral range (`--mmio`). An extra read through a
+  *computed* address that the source never treats as volatile is not detected.
+  An access is the source's when its address is proved equal to the source's on
+  that path, not only when the two are the same expression: libopencm3 addresses
+  USB registers as `MMIO32(x + usbd_dev->driver->base_address)`, and the binary
+  uses a constant offset where the branch taken fixes the endpoint number, or
+  keeps the pointer `driver` across a store of a `uint32_t` (which cannot change
+  a pointer) where the source reads it again. A result that needed the
+  compilers' aliasing rules for it says `(assuming strict-aliasing)`; a base
+  address kept across a store that may change it is a difference.
+- A local whose address was given away stays reachable, as far as the binary
+  side is concerned, until the next external call even if its scope has ended.
+- `malloc` and friends are ordinary external functions: the freshness of the
+  memory they return is not known.
+- Some compiler arithmetic is beyond the prover. 64-bit division and
+  remainder by a constant are proved when they go through
+  `__aeabi_uldivmod` / `__aeabi_ldivmod` (any divisor), and when expanded
+  inline for an unsigned dividend and an odd divisor d with 2^b = 1 (mod d)
+  for some b from 17 to 32 (3, 5, 7, 9, 11, 13, 15, 17, 25, ...: the sum of the
+  b-bit chunks, then multiplication by the inverse), including clang's
+  `(x >> k) / d` for even divisors. GCC's inline forms for an even divisor
+  (`(x / d) >> k`, e.g. `x / 10`, `x / 100`, `x % 10` at `-O1` and above on
+  Cortex-M3/M4) and for signed 64-bit operands are not, nor are 64-bit
+  multiplications by a constant done as shifts and subtractions across the two
+  words: these are reported `BOUNDED` or `INCONCLUSIVE`.
+- Fully unrolled loops with a data-dependent branch in every iteration (an
+  integer square root unrolled sixteen times has 2^16 paths), and loops
+  unrolled several times per machine iteration with the branches turned into
+  conditional moves, are explored to a bound.
+- Products whose operands the path pins to a value only through a pair of
+  comparisons (a clamp at its exact boundary, where source and binary choose
+  different but equal values) can exceed the work budget: proving two
+  different multiplier circuits equal is hard for the SAT solver.
+- Targets other than Thumb (Cortex-M0, M3, M4, M4F, M7, M33 and M35P are
+  tested).
+- The core is the one the build attributes (or `--cpu`/`--fpu`) name: code run
+  on a larger core, or with a unit the attributes do not declare, may execute
+  what cverif reports as a trap; a declared unit is assumed to be enabled.
+  Images without attributes need `--cpu` for anything beyond ARMv6-M
+  (`UNSUPPORTED` otherwise). ARMv8.1-M (Cortex-M55, M85) is not known: its
+  images are treated as having no attributes, and `--cpu` does not accept it.
+  Misaligned halfword and word accesses, which fault on ARMv6-M, are not
+  detected (only those of `ldm`/`stm`/`ldrd`/`strd` at constant addresses).
+- Floating point: FPSCR is assumed to hold its reset value (round to nearest,
+  no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
+  it is `UNSUPPORTED`, as are half-precision conversions, unions with
+  floating-point members passed by value under the hard-float convention, and
+  calls to external functions returning a structure of floating-point members
+  larger than four bytes under that convention. Floating-point exceptions (the cumulative
+  flags, traps) and the `errno` of math functions are not modelled. Lazy
+  stacking of the floating-point context and FPCCR are out of scope. Contracted
+  `a * b + c` is a mismatch (build with `-ffp-contract=off`).
+- `<math.h>` functions other than `fabs`, `sqrt`, `fma`, `fmin`, `fmax`,
+  `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` are ordinary
+  external calls.
+- An object with internal linkage that the compiler removed after working out
+  its contents across functions (a static written only in dead code, or only
+  with the value it already holds), or stored in a representation of its own
+  (LLVM keeps a static that only ever holds its initial value or one other
+  constant as a one-byte flag, and may split a structure into separate objects),
+  cannot be
+  located in the binary: functions whose results depend on it, or that store to
+  it, are `UNSUPPORTED`.
+- Whole firmware: link-time optimisation removes most of what identifies a
+  function (file symbols, names, boundaries), so little beyond exported entry
+  points is proved for LTO builds. Function-local statics of the same name in
+  several files (GCC's `name.N`) cannot be told apart from an `nm` listing
+  alone. Initialised data is compared object by object; code that reads
+  constant data is proved against the image's bytes, so a changed table shows
+  up as a `DATA` difference, not in each function reading it.
+- The C front end is its own implementation and uses built-in versions of the
+  common standard headers; unusual GNU extensions may not parse. When the
+  binary names its compiler, `long` is a type distinct from `int` for the
+  aliasing rules, as both GCC and clang treat it (and `int32_t` is the
+  compiler's: `long` for GCC); when it names none, `int` and `long` are
+  assumed to alias.
+- Constant time: see [below](#limits-of-the-constant-time-claim).
+
+## Limits of the comparison
+
+Limits of the comparison: a pointer constant that is stored, partly overwritten and compared
+without a compare instruction is compared by its number (`MAY-DIFFER`); the overlap rule
+looks at loads and stores, not at what the language allows for their types;
+one loop per function is proved by induction (nested and consecutive loops are explored
+up to the usual bounds, `BOUNDED`); the address of a local stored in a global (rather than passed to the callee)
+is not followed; an access `a[i - 1]` whose constant part falls outside its object is attributed
+to the neighbour; an integer constant that happens to equal an address inside an image is
+taken for a pointer; functions are paired by name only, so a renamed function is one
+`REMOVED` and one `ADDED`; compiler-generated fragments (`.constprop`, `.isra`, `.part`,
+`.cold`, outlined code) have no interface of their own and are followed into, never listed.
+
+## Limits of discovery
+
+Limits of discovery:
+
+- Names are proved up to equivalence: two functions with identical behaviour
+  (identical-code folding, or two different sources that compute the same) are
+  interchangeable, and the report says which other functions a proof also
+  holds for. A function whose proof needs more than the limits allow (here
+  `main` and the start-up code) is found as code but stays unnamed unless its
+  address is in the source's data.
+- A function nothing reaches is only ever a guess until a proof names it. An
+  unreachable function without source, or one that cannot be proved, is
+  reported as `unknown` bytes that look like code — never as data, never as
+  certain code.
+- Code reached only through a computed jump that neither the table patterns
+  nor the symbolic executor resolve is not found; the jump is reported as
+  unresolved. A jump through a register to code that nothing else reaches,
+  after the jumping function and with at least two possible targets, is taken
+  to be inside that function: a tail call to one of several functions that
+  are called from nowhere else looks the same, and is taken in the same way.
+- The helper recognition is by test vectors and is not a proof; helpers stay
+  unverified code in the coverage, as library code does with a link map.
+- RAM contents are not known for a raw image: an object in `.data` is located
+  by the address the code uses, its initial values (stored somewhere in flash)
+  are not compared unless the table names it. With `-frwpi` the static base
+  must still be given (`--static-base`).
+- Function-local statics and file-local functions of the same name are written
+  to the emitted table under their plain name; read back as an ordinary table
+  they are told apart as for any `nm` listing.
+- Thumb only; an image that mixes in other code or holds a compressed second
+  stage shows it as `unknown`.
+
+## Limits of the constant-time claim
+
+* What is modelled is the core's instruction timing.  Caches and branch predictors (Cortex-M7,
+  cores with a flash accelerator) are not, beyond refusing secret-dependent addresses and
+  branches, which is what they need; neither are bus contention, wait states and DMA, which
+  likewise depend on addresses only.  Power and electromagnetic side channels are out of scope:
+  a value that is computed in constant time still leaks through what it is.
+* Public pointers are taken not to point into secret memory, and secret objects not to overlap
+  public ones; a pointer stored inside a secret object is itself secret, so code that follows it
+  is reported.  An index into an image object that cverif cannot attribute to an object counts
+  as a read of secret memory when there are secret objects.
+* After a call that was given secrets and may leave them in memory (see
+  [Functions given secrets](constant-time.md#functions-given-secrets)), all of memory is treated as secret:
+  later loads through public pointers then count as secret values, and a helper called later
+  is checked with all of memory secret, which may be a false alarm.
+* A function whose code is not here is assumed to read secret objects only through its
+  arguments (and, with `--no-ct-callees`, so is every callee that is not marked).
+* A callee is taken to read its caller's frame only through the addresses it is given, as its
+  source does: secrets the caller keeps in locals whose address does not escape (`-O0` spills
+  every value) are not counted as memory the callee may read.  The library routines accepted
+  with secret contents (`memcpy`, `memmove`, `memset`) are trusted by name not to depend on
+  contents.
+* A secret object in read-only memory is `UNSUPPORTED`: its contents are constants to the analysis.
+* Calls to functions verified on their own are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)):
+  a constant-time caller that gives secrets to such a function rests on that function's own
+  constant-time claim, which the report names; secrets given to a function that is not
+  constant time for them make the caller a violation.  A helper is checked once for all its
+  callers together (see [Functions given secrets](constant-time.md#functions-given-secrets)).
+* The claim covers the paths the equivalence proof explores; a `BOUNDED` function has a bounded
+  claim, and a function that is not proved equivalent no claim.
+* A function whose selects on secrets the equivalence proof cannot follow (a stack address
+  chosen by a secret) gets its equivalence verdict from a second run without the selects, and no
+  constant-time claim unless a violation was found.
+
+## Variable-length arrays and `alloca`
+
+Limits: an array or block is assumed to be at most 64 KiB (a program that
+allocates more than its stack holds has no defined behaviour; the bound is
+what keeps a frame inside the megabyte the model gives a function), and the
+stack is assumed not to lie in the lowest or highest megabytes of the address
+space. Only the outermost bound of a local array may be variable, and the
+only type name that may have a variable bound is the operand of
+`sizeof(T[n])` (the bound is evaluated, the result is `n * sizeof(T)`; this is
+also how an assertion written `(void)sizeof(char[1 - 2 * !(cond)])` on a
+condition the compiler folds is read). Arrays of variable-length arrays,
+pointers to and typedefs of variable-length array types and casts to them
+make the function `UNSUPPORTED` with the construct named. A loop that creates such objects is explored to a bound
+(eight per path) and reported `BOUNDED`; proofs by induction are not attempted
+while one is live. Code that fills an array in a loop whose trip count is the
+array's length is `BOUNDED` for the same reason as any such loop.
+
+## One name at several addresses
+
+(See [how-it-works.md](how-it-works.md#one-name-at-several-addresses).) A wrong copy whose
+own verification is refuted by the trial is not listed as such (its callers are); the copies
+of a function are verified for every argument unless the function is fitted to its callers,
+in which case the callers of all copies together are what it is fitted to.
+
+## Start-up code
+
+(See [how-it-works.md](how-it-works.md#start-up-code-a-loop-in-the-source-a-library-call-in-the-binary).)
+Proving a start-up loop against a library call needs the linked addresses (in an object file
+the bounds are relocations and the loop is proved by induction or not at all), sections of at
+most 64 KB, and it compares what a later call or return can read: a store the rest of the
+program never reads back, before a loop that never ends, is not a difference (the line says
+so).

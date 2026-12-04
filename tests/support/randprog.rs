@@ -991,7 +991,7 @@ impl Gen {
                 });
             } else if r == 6 && self.on("volatile") {
                 // At most 32 bits: a wider volatile access is not one access on this target, and
-                // cverif does not model how it is split (README, "Current limits").
+                // cverif does not model how it is split (`docs/limits.md`).
                 let (spell, t) = loop {
                     let s = self.int_spelling();
                     if s.1.bits <= 32 {

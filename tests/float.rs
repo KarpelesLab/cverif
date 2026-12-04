@@ -318,8 +318,8 @@ impl Toolchain {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             let ctx = format!("{file} {} {level}", self.name);
             assert!(r.funcs.len() > min, "{ctx}: only {} functions verified", r.funcs.len());
-            // Loops that clang unrolls with a remainder loop are explored to a bound (see the
-            // README); nothing else may be less than proved.
+            // Loops that clang unrolls with a remainder loop are explored to a bound (see
+            // `docs/limits.md`); nothing else may be less than proved.
             let unrolled = |f: &cverif::verify::FuncReport| {
                 matches!(f.status, Status::Bounded(_)) && self.cc == CLANG && UNROLLED.contains(&f.name.as_str())
             };

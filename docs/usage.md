@@ -1,0 +1,266 @@
+# Usage
+
+```
+cverif [OPTIONS] <BINARY> <SOURCE>...
+cverif --discover [OPTIONS] <IMAGE> [<SOURCE>...]
+cverif --compare [OPTIONS] <OLD-BINARY> <NEW-BINARY> [<SOURCE>...]
+```
+
+The second and third forms are described in [discovery.md](discovery.md) and
+[compare.md](compare.md); what the report says is in [output.md](output.md).
+
+## Supported targets
+
+The first
+supported target is ARM Thumb (Cortex-M0/M0+/M3/M4/M7/M33/M35P), as produced by GCC
+(`arm-none-eabi-gcc -mthumb`) or clang (`--target=arm*-none-eabi`), including
+position-independent code built with `-fropi` and `-frwpi`, and floating-point code
+for software floating point or for the floating-point units of the Cortex-M4F, M7 and M33
+(`-mfpu=fpv4-sp-d16`, `fpv5-d16`, `fpv5-sp-d16`) with either calling convention
+(`-mfloat-abi=hard` or `softfp`).
+
+## Inputs
+
+`<BINARY>` is an ELF file with symbols — a relocatable object or a linked
+executable — or a memory image without symbols: a raw binary (placed with
+`--base <hex>`), Intel HEX or Motorola S-records (recognised by content;
+`--load <file>@<hex>` adds further pieces). An image without symbols needs
+`--symbols <file>`, which may be repeated and takes `nm` output (BSD, POSIX or
+SysV format, sizes optional) and GNU ld link maps (`-Map`; `--map <file>` is the same
+option). A map also works
+alongside an ELF file, and gives binary coverage per object file, with
+library code that has no source counted as unverified. An `nm` table may also
+carry constant-time marks after its names, for an ELF file as well (see
+[Marks in the symbol table](constant-time.md#marks-in-the-symbol-table)).
+
+In a linked image, `.data` is compared where its initial values are stored
+(the load address), the vector table is compared as the array of function
+addresses it is in the source, and symbols defined by the linker script are
+constants. Static functions and objects with the same name in several source
+files are told apart by the file the symbol belongs to (ELF `FILE` symbols, or
+the object named in the map; build with `-ffunction-sections -fdata-sections`
+for a map to name statics at all). With a bare `nm` listing, objects are told
+apart by their initial contents and functions by proving which candidate is
+which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
+String literals are compared by content: a pointer to a literal is correct if
+it points to read-only bytes equal to the literal, wherever the linker put
+or merged them.
+
+`<SOURCE>` is any number of C files or directories. `-I`, `-D`, `-U` and
+`-include` work as they do for a compiler. `-v` lists the source lines and binary functions that no
+proof covers. For linked or raw code built with `-frwpi`, give the data base address the
+firmware loads into r9 with `--static-base <hex>` (relocatable objects need
+nothing). `--mmio <start>-<end>` (hex, repeatable) names the address ranges of
+memory-mapped peripherals, where the binary may access memory only as the
+source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
+`--assume no-snan` takes signalling-NaN inputs to be outside the contract (see
+[floating-point.md](floating-point.md); off by default, and printed on the `assumptions:` line and in the
+JSON `assumptions` member when on).
+Every option is listed in the [option index](#option-index) below and in `cverif --help`.
+
+## Per-file options: `--compile-commands`
+
+**Per-file options: `--compile-commands`.** A build whose files are compiled
+with different flags is described by its compilation database
+(`compile_commands.json`, as CMake, Meson or Bear write it):
+`cverif BINARY --compile-commands compile_commands.json` takes every C file it
+lists as a source (and `.s`/`.S` files as assembly sources) and reads each one
+with its own command line: `-I`, `-isystem`, `-iquote`, `-idirafter`, `-D` and
+`-U` (in order), `-include`, `-imacros`, `-std=`, `-ansi`, `-ffreestanding` and
+`@file` response files, relative names taken from the entry's directory (so
+`__FILE__` is the name the compiler was given). All of them are verified in one
+run, so a call from one unit to another is a call to code with a source. The
+options given to cverif itself apply to every file and come after the
+file's own: `-I` directories are searched last (the toolchain's include
+directories go there), and `-D`/`-U` override. The database may be combined
+with sources on the command line, which are read with cverif's options only.
+
+## The standard and the predefined macros of each unit
+
+**The standard and the predefined macros of each unit.** The compiler's
+predefined macros are derived from what the image records about its build (see
+[micropython.md](micropython.md#what-the-numbers-say)). GCC's debug information also records, per
+compile unit, the options of that unit (`DW_AT_producer`: `GNU C99 ... -std=c99
+-O2`): a source file whose compile unit is found there by its name is read with
+that unit's `-std` (`__STDC_VERSION__`, `__STRICT_ANSI__`), optimisation
+(`__OPTIMIZE__`) and `-ffreestanding`, so a library built `-std=c99` and the rest
+built `-std=gnu11` are each read as they were compiled. A file whose unit is not
+found (or several units of that name record different options) is read with the
+image-wide values. `__STDC_HOSTED__` is 1 unless the records say
+`-ffreestanding`, as GCC's default; an image that records nothing (no debug
+information, a raw image) is read as hosted. `-std=<std>`, `-ffreestanding` and
+`-fhosted` given to cverif replace what the image records, for every file (a
+compilation database's own `-std=` still comes first); `-D` overrides everything.
+`__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
+`__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
+compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
+undefined (a function that uses them is `UNSUPPORTED`).
+
+## File names
+
+**File names.** `__FILE__` and `__BASE_FILE__` are the names the build gave the
+compiler, not where cverif finds the files: a build run in `core/` that compiles
+`vendor/lib/bn.c` puts that name in its `assert` messages, while cverif may read a
+copy of the tree elsewhere. A compilation database's `file` is that name; otherwise
+the file's compile unit in the debug information (`DW_AT_name`) names the main file,
+and headers in the same tree are named from its root as a build with relative `-I`
+directories names them. `-ffile-prefix-map=OLD=NEW` and `-fmacro-prefix-map=OLD=NEW`
+rewrite names as GCC does (the last map that applies wins): those of a compilation
+database's command lines and of the image's records apply to the names the build
+gave; cverif's own apply to the names cverif reads the files under, else to the
+names the build gave. GCC records neither its prefix maps nor (with
+`-fdebug-prefix-map` alone) the names before the debug information's own rewriting:
+a build that used them needs the same maps given to cverif. Without debug
+information or a database, the names are those given to cverif.
+
+## Raw images: bytes no symbol covers
+
+A raw image whose only description is a symbol table (no link map) does not
+say where its code ends, so nothing in it is taken to be data on trust: every
+byte no symbol covers counts as unproved unless something accounts for it — a
+proved path executes or reads it, it is the initial value of a source object
+that was compared, or it is alignment fill. The summary gives the number of
+such bytes and `-v` lists them. `--data <start>-<end>` (hex, repeatable)
+declares a range to be data; it is then left out of the total and listed as
+*declared*, with the number of bytes that rest on that declaration alone.
+When the table itself is missing or not to be trusted, see
+[discovery.md](discovery.md).
+
+## The core
+
+Machine code is verified for the core it runs on: an instruction that core does not
+have faults there (UsageFault UNDEFINSTR, NOCP for the floating-point unit, HardFault on
+ARMv6-M), so cverif executes it as a trap, like a `udf`. A path through it is then a
+`MISMATCH` unless the source traps at the same point, however right the result the
+instruction would compute on a larger core. Concretely: Thumb-2 (any 32-bit instruction but
+`bl`, `mrs`, `msr` and the barriers) and `cbz`/`cbnz`/`it` on ARMv6-M (Cortex-M0, M0+); all
+of Thumb-2 but `b.w`, `movw`/`movt`, `sdiv`/`udiv` and the exclusives on ARMv8-M Baseline
+(Cortex-M23); the DSP extension (`smulbb`, `smlad`, `sxtah`, `sadd16`, `qadd`, `ssat16`,
+`pkhbt`, ...) on ARMv7-M (Cortex-M3) and on ARMv8-M Mainline without DSP
+(`cortex-m33+nodsp`); every floating-point instruction without a unit, double precision on
+a single-precision unit, and the ARMv8 additions on FPv4. Inside an IT block this happens
+only when the condition passes (a failing UNDEFINED instruction is a NOP).
+
+The core comes from the ELF build attributes (`Tag_CPU_arch`, `Tag_CPU_arch_profile`,
+`Tag_DSP_extension`, `Tag_FP_arch`, `Tag_ABI_HardFP_use`), as GCC and clang record them:
+
+| compiler options | core |
+|---|---|
+| `-mcpu=cortex-m0`, `cortex-m0plus`, `--target=armv6m-none-eabi` | ARMv6-M |
+| `-mcpu=cortex-m23` | ARMv8-M Baseline |
+| `-mcpu=cortex-m3`, `--target=armv7m-none-eabi` | ARMv7-M, no FPU |
+| `-mcpu=cortex-m4`, `cortex-m7` (GCC without `-mfpu`, clang with `-mfloat-abi=soft`) | ARMv7E-M, no FPU |
+| `-mcpu=cortex-m4 -mfpu=fpv4-sp-d16` (clang: the default) | ARMv7E-M, FPv4-SP |
+| `-mcpu=cortex-m7 -mfpu=fpv5-d16` / `fpv5-sp-d16` | ARMv7E-M, FPv5 double / single |
+| `-mcpu=cortex-m33` (clang adds FPv5-SP unless `-mfloat-abi=soft`) | ARMv8-M Mainline with DSP |
+| `-mcpu=cortex-m33+nodsp`, `cortex-m35p+nodsp`, `-march=armv8-m.main` | ARMv8-M Mainline, no DSP |
+
+The attributes describe what the compiler was told, which is taken to be the core: an
+ARMv6-M binary run on a Cortex-M3, or a soft-float binary on a core whose unit startup code
+enables, is outside what is verified. A unit that the attributes declare is assumed to be
+enabled (CPACR).
+
+An image without attributes (raw binary, Intel HEX, S-records, ELF without
+`.ARM.attributes`) says nothing about its core. cverif then executes only the ARMv6-M
+instructions, which every Cortex-M core has; any other instruction makes the function
+`UNSUPPORTED` with a request to name the core, never `PROVED` or `MISMATCH`. Name it with
+`--cpu` in GCC's `-mcpu` or `-march` spelling (`cortex-m0`, `cortex-m0plus`, `cortex-m3`,
+`cortex-m4`, `cortex-m7`, `cortex-m23`, `cortex-m33`, `cortex-m35p`, with `+nodsp` or
+`+nofp`; `armv6-m`, `armv7-m`, `armv7e-m`, `armv8-m.base`, `armv8-m.main`, with `+dsp`) and
+the floating-point unit with `--fpu` (`none`, `fpv4-sp-d16`, `fpv5-sp-d16`, `fpv5-d16`);
+until `--fpu` is given, floating-point instructions on a core whose unit is optional are
+`UNSUPPORTED`. Given for an ELF file, `--cpu` and `--fpu` replace what its attributes say.
+The report names the core it used (`core:` line).
+
+## Speed and limits
+
+Functions are verified independently and in parallel (`-j N`, default one per
+CPU). Each function has an effort budget, `--work-limit`, counted in work units
+(terms built plus thousands of solver propagations) rather than seconds, so
+the same input gives the same statuses on a fast machine, a slow one and a
+loaded one. A function that exhausts it is reported `BOUNDED` with the paths
+proved so far (default 500000). `--time-limit` (per function, default 300 s) and
+`--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
+nets on top. `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
+path, default 40) bound the exploration of each function. `--only <function>` (repeatable)
+verifies only the functions named.
+
+## Certified answers
+
+`--certify` (or the environment variable `CVERIF_CERTIFY=1`) has every UNSAT
+answer of the SAT solver checked by an independent proof checker before a proof
+may rely on it (see [Certification](how-it-works.md#certification)). A function whose proof
+depends on an answer the checker rejects is reported `INCONCLUSIVE` with the
+reason, and a loud message goes to standard error; it is never `PROVED` or
+`EQUIVALENT`. The summary gains a line with what was checked and the time the
+checker took:
+
+```
+certified:       578 UNSAT answers checked (22115 proof steps) in 7 ms (13.2% of 55 ms verifying)
+```
+
+The cost is CPU time, not the outcome: the work budget counts the same units with
+and without certification, so the statuses are the same. Over the test suites
+`e2e`, `realworld`, `loops`, `bindiff` and `float`, certification adds about 12%
+CPU time (2% to 19% per suite), split between writing the proof in the solver
+and checking it; the worst single function seen, a path-heavy loop whose queries
+are decided in throw-away solvers, takes about 20% more.
+
+## Keeping proofs between runs: `--cache`
+
+`--cache DIR` stores each function's result in `DIR` and reuses it when nothing the result
+can depend on has changed. The key covers the tool (version and the bytes of the executable),
+every option that bears on a result, the program's types, the function's source and
+everything it reaches in the source (callees, objects and their initialisers, string
+literals; the whole program when it calls through a pointer), where each of these is bound
+in the image, and the bytes of the image that the proof can read: all data, and the code of
+every function reachable from this one (the whole image when the code computes a jump or
+takes a code address). Only `PROVED`, `BOUNDED` and `UNSUPPORTED` results are stored, never a
+result cut short by the time limit, a `MISMATCH` or an `INCONCLUSIVE`. A reused result is
+marked `(cached)` in the report and `"cached": true` in the JSON. `--explain` and `--dump`
+bypass the cache.
+
+On the [MicroPython firmware](micropython.md), a second run takes 8 s instead of 57 s (`-j 4`). The key
+errs on the side of proving again: a change to any type, or to any data byte of the image,
+invalidates every entry, and code that moves is proved again. `tests/cache.rs` checks that a
+changed code byte, source token, callee, initialiser or option invalidates exactly the entries
+it should, and that a damaged entry is not taken for a result.
+
+The cache directory is trusted input. An entry is a plain file: whoever can write to the
+directory can plant a `PROVED`, and the key is a fast hash, not a cryptographic one. Keep the
+directory where only the verifying user writes, and do not share it with the party whose
+binary is being checked.
+
+## Other options
+
+- `-fshort-enums` / `-fno-short-enums`: enumerated types take the smallest type that fits,
+  or are at least `int` (default: what the ELF file records).
+- `--list-unsupported` summarises why functions are `UNSUPPORTED`, grouped by reason.
+- `--explain-flags` shows the evidence behind every compiler flag the report detects.
+
+## Option index
+
+| Option | Where |
+|---|---|
+| `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
+| `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
+| `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
+| `-std=`, `-ffreestanding`, `-fhosted` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
+| `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
+| `--cpu`, `--fpu` | [The core](#the-core) |
+| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--only` | [Speed and limits](#speed-and-limits) |
+| `--certify` | [Certified answers](#certified-answers) |
+| `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
+| `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |
+| `--lcov`, `--drcov`, `--json` | [output.md: Coverage output](output.md#coverage-output) |
+| `--explain`, `--dump`, `--dump-all`, `--dump-binary`, `--full` | [output.md: symbolic representation](output.md#looking-at-the-symbolic-representation) |
+| `--assume`, `--no-assume` | [compare.md](compare.md) (all names), [floating-point.md](floating-point.md) (`no-snan`) |
+| `--compare`, `--old-*`, `--new-*`, `--old-root`, `--new-root`, `--old-source`, `--new-source` | [compare.md](compare.md) |
+| `--discover`, `--vectors`, `--no-vectors`, `--emit-symbols` | [discovery.md](discovery.md) |
+| `--constant-time`, `--secret`, `--no-ct-callees` | [constant-time.md](constant-time.md) |
+| `--no-modular` | [micropython.md](micropython.md#what-the-numbers-say) |
+| `--no-merge`, `--merge-only` | [Conditionals that join again](how-it-works.md#conditionals-that-join-again) |
+| `--no-joins` | [Cutting a function](how-it-works.md#cutting-a-function-where-its-paths-join) |
+| `--standard-aliasing`, `-fno-strict-aliasing` | [Strict aliasing](how-it-works.md#strict-aliasing) |
+| `--strict-stack` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |

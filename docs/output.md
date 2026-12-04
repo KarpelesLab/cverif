@@ -1,0 +1,259 @@
+# Reading the results
+
+## An example
+
+```
+$ arm-none-eabi-gcc -mthumb -mcpu=cortex-m3 -O2 -c control.c
+$ cverif control.o control.c
+PROVED       nested            28 bytes     7 paths       0 ms
+PROVED       ternary_chain     28 bytes     4 paths       0 ms
+PROVED       goto_cleanup      18 bytes     3 paths       0 ms
+PROVED       classify          20 bytes     7 paths       0 ms
+PROVED       dense_switch      50 bytes     8 paths       0 ms
+PROVED       sum_to_10          4 bytes     1 paths       0 ms
+PROVED       sum_squares_8     12 bytes     1 paths       0 ms
+PROVED       popcount8         20 bytes     9 paths       1 ms
+PROVED       first_set         30 bytes    33 paths       8 ms
+PROVED       digits            32 bytes    10 paths      23 ms
+BOUNDED      sum_n             24 bytes    40 paths      62 ms  loop bound (40 branches per path); 40 paths proved
+BOUNDED      gcd               24 bytes     6 paths    7466 ms  time limit; 6 paths proved
+
+functions:       10 proved, 2 bounded, 0 mismatched, 0 inconclusive, 0 unsupported
+source coverage: 100.0%  (71 of 71 statements and branches proved)
+binary coverage:  99.0%  (287 of 290 code bytes proved)
+initialised data: 0 objects compared, 0 differ
+compiler:        GCC: (Gentoo 16.2.1_p20260926 p1) 16.2.1 20260926
+optimisation:    -O2 (70%)
+score:           99.5 / 100
+verdict:         no difference found
+```
+
+A binary built from a source with one extra line — `if (key == 0x5ec2e7u) return 1;` —
+is rejected, and the counterexample is the trigger value itself:
+
+```
+MISMATCH     m_backdoor     28 bytes     2 paths       0 ms  return value: source gives 0x0, binary gives 0x1 for r0=0x5ec2e7 r1=0xfffff000
+...
+score:           0.0 / 100
+verdict:         MISMATCH - the binary does not match the source
+```
+
+## What the output means
+
+Per function:
+
+| Status | Meaning |
+|---|---|
+| `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
+| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. |
+| `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
+| `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
+| `UNSUPPORTED` | The function uses something cverif does not model yet. |
+| `CT-VIOLATION` | A function marked constant time whose machine code is not: the message gives the instruction, the source line and two secret inputs that show it (see [constant-time.md](constant-time.md)). |
+
+Overall:
+
+- **Source coverage** — the share of statements and branch conditions that lie
+  on a proved path.
+- **Binary coverage** — the share of code bytes (instructions and literal
+  pools, excluding alignment padding) that lie on a proved path. Bytes that no
+  proof reaches are exactly the bytes nothing vouches for.
+- **Initialised data** — the initial contents of every object the source
+  defines are compared with the image.
+- **Score** — the mean of the two coverages, or 0 as soon as anything provably
+  differs or a function marked constant time is not.
+- **Optimisation** — a best guess at the `-O` level from the shape of the
+  code, with ties shown when levels produce indistinguishable code. Flags
+  recorded in debug info are reported separately as *declared*, because they
+  are a claim made by the binary, not evidence.
+
+## Exit status
+
+The exit status is 0 when no difference was found, 1 when the binary provably
+differs from the source, and 2 for usage or input errors.
+
+## Coverage output
+
+Three optional files describe exactly what the proofs cover:
+
+| Option | Format | Contents |
+|---|---|---|
+| `--lcov <file>` | LCOV tracefile | Source side, for `genhtml`, CI coverage services and editor plugins. A line is hit only when every statement and branch condition on it lies on a proved path; lines with several coverage points also get one branch record per point. |
+| `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
+| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding`) with section, enclosing function and offsets, and the data comparison. |
+
+For a relocatable object, addresses are positions in cverif's own layout of the
+sections; use the section and symbol offsets in the JSON instead. For a linked
+ELF or a raw binary they are the real addresses.
+
+### What the two coverage figures count
+
+*Source coverage* is the share of statements and branch conditions that lie on
+a proved path, with each **definition counted once**: a `static inline`
+function in a header is one function, however many translation units include
+it, and is proved where any copy of it is. A definition is in the total when
+it has code in the image: under its own symbol, or inlined into a function
+that has (found through the calls in the source, also across several inlined
+levels; its statements are then proved through its callers). Left out, and
+listed instead:
+
+- functions with **no code in the image** (no symbol, nothing with code calls
+  them: unused header helpers, functions the linker discarded). The summary
+  gives their number and their statements (`not in binary:`), `-v` and the
+  JSON (`"source_functions_not_in_binary"`, `"source_points_not_in_binary"`)
+  the names;
+- statements that **a constant condition rules out** inside functions that do
+  have code (`if (FEATURE) ...` with the feature configured to 0, the other
+  arm of `if (1)`): no code exists for them. The summary counts them, `-v`
+  and `"source_no_code"` list them. A statement that is unreachable for any
+  other reason stays in the total as unproved.
+
+*Binary coverage* is the share of the bytes of the executable sections that
+are accounted for: instructions on a proved path, literal pools and tables a
+proved path reads, and **constants among the code** that equal what the source
+says (the initial value of a `const` object or a string literal, where the
+linker script puts read-only data in the text section; the summary says how
+many, `"constants"` in the JSON). Not counted at all: fill between functions,
+the halfword of fill that aligns a literal pool inside a proved function (any
+other fill inside a function is code, proved or not), a lone zero byte that aligns a constant, and
+ranges set aside as data on somebody's word. Everything else is unproved and
+appears in the JSON with its section, function and offset. 100% on both sides
+therefore means: every statement that has code is on a proved path, and every
+byte of the code sections is proved code, a proved constant, or padding.
+
+## Looking at the symbolic representation
+
+cverif compares *terms*: for every path, what the source computes and what the machine
+code computes, as expressions over the function's inputs. Three options show them.
+
+`--explain` (every function that is not PROVED) or `--explain=<function>` says what was
+compared, on which path, what each side is and where the two differ, and gives the
+counterexample with the value of each side:
+
+```
+== MISMATCH m_add: return value: source gives 0x1, binary gives 0xffffffff for r1=0x1 ==
+  compared:  return value
+  at:        source mutants.c:27, binary 0x10002 <m_add+0x2>
+  path:      every input (no branch decision)
+  assuming:  the source has no undefined behaviour, that is
+    - !((bit31(a) != t1) && (t1 != bit31(b)))
+  where:
+    t1 = bit31(a + b)  = false
+  source:    a + b  = 1
+  binary:    a - b  = 0xffffffff (-1)
+  differ in: a + ⟦1⟧
+    ⟦1⟧ source: b   = 1
+        binary: -b  = 0xffffffff (-1)
+  counterexample:
+    a = 0  (r0)
+    b = 1  (r1)
+```
+
+For INCONCLUSIVE and BOUNDED results the same block names the goal that was left
+undecided, both terms, and the limit that stopped the proof (and whether a proof by
+induction over the loop was attempted, with the obstacle it met). `--explain` and `-v` also print the text of
+every unproved source line and a disassembly of every unproved range of machine code,
+with its symbolic summary when the range is a whole function.
+
+`--dump <function>` (verifies only that function) and `--dump-all` print, for every
+path, its condition (with the source line or the instruction that decided each branch)
+and what each side does: stores to memory, external calls with their arguments,
+accesses to volatile objects, the value returned.
+
+```
+== m_call at 0x1003c: PROVED ==
+  path 1 of 1: proved
+    when:   always
+    source: mutants.c:70
+      call #1 ext_a(x + 1) → ret(ext_a #1)
+      return  ret(ext_a #1)
+    binary: 0x1003c-0x10046
+      call #1 ext_a(r0 = x + 1)
+      return  r0 = ret(ext_a #1)
+```
+
+`--dump-binary <symbol | address | start-end>` needs no source: it disassembles the
+code and executes it symbolically with every register and all of memory unknown. Calls
+that leave the range are events whose results are fresh unknowns; a summary that does
+not cover every path says so.
+
+```
+$ cverif firmware.elf --dump-binary m_cmp
+m_cmp: 0x10004-0x10010 (12 bytes)
+  <m_cmp>:
+     10004:  2302       movs r3, #2
+     10006:  4288       cmp r0, r1
+     10008:  dc00       bgt 0x1000c  ; <m_cmp+0x8>
+     ...
+  symbolic summary: 2 paths (inputs: r0-r12, sp0, lr0 and memory at entry)
+  path 1 of 2: returns
+    when:   r1 <s r0  [binary 0x10008 <m_cmp+0x4>]
+    binary: 0x10004-0x1000a 0x1000c-0x10010
+      return  r0 = 2
+  ...
+```
+
+How to read the terms: C operators, with `<s`, `>=s`, `/s`, `%s`, `>>s` for the signed
+variants; `(u8)x` / `(s32)(s8)x` for truncation and extension; `bit31(x)`,
+`bits15_8(x)` for bit ranges. Parameters appear under their names (the register is
+shown in the counterexample), addresses through the symbol table (`table[i & 7]`,
+`&g_counter`, `"hello"[i % 5]`, `sp0[-8]` for the stack slot 8 bytes below the entry
+stack pointer), other memory as `*(u32 *)(p + 4)`. `ret(f #2)` is the result of the
+second external call, `x{after call #2 to f}` memory as that call left it,
+`uninit(...)` memory nothing has written. A sub-term used more than once is named
+(`t1 = ...`) and shown once; large terms are cut with `…` unless `--full` is given.
+
+### The explanation in the JSON report
+
+The JSON report carries the same explanation for every function that is not proved, as
+an `"explanation"` member of its entry in `"functions"` (absent for proved and
+unsupported functions; the report's `"version"` is unchanged since nothing else moved):
+
+| Member | Contents |
+|---|---|
+| `outcome` | `mismatch`, `inconclusive` or `bounded` |
+| `goal` | what kind of thing was compared: `return_value`, `memory`, `argument`, `call_target`, `register`, `volatile`, `call_sequence`, `limit` (bounded), `other` |
+| `what`, `reason` | the goal and the result in words (`reason` is the limit's name when bounded) |
+| `induction_attempted` | bounded only: whether a proof by induction was tried |
+| `induction`, `induction_detail` | bounded only: why no proof by induction was found. `induction` is one of `not-attempted`, `no-source-loop` (there is no loop in the function or in what it calls), `callee-loop` (the function has none of its own and no loop of a callee could be cut: the binary calls it, or the call cannot be resumed), `no-looping-path`, `no-cut-pair`, `base-failed`, `step-failed`, `no-relation`, `body-too-large`, `budget`, `exposed-local`, `dynamic-object`, `events` (the two sides do not reach the loop head with the same calls made), `unsupported-shape`; the detail names the phase and the cut address of the attempt that got furthest |
+| `location` | `file`, `line` of the last source statement and `address` of the last instruction executed |
+| `address` | for `memory`: the address compared, as a term (see below) |
+| `path` | the path condition: one object per entry with `side` (`precondition`, `source`, `binary`, `comparison`), `condition` (text), `node`, and `file`/`line` or `address` of the branch that decided it |
+| `assumptions` | terms the proof may assume because the source would otherwise have undefined behaviour |
+| `source`, `binary` | the two terms compared (absent when the difference is not between two values, e.g. a different call) |
+| `diff` | `skeleton` (the common structure with numbered holes) and `holes`: `label`, `source`, `binary` text and, under a counterexample, `source_value`, `binary_value` |
+| `lets` | shared sub-terms: `name`, `text`, `node`, `value` |
+| `counterexample` | mismatch only: `inputs` (`name`, `symbol` — the register or internal symbol —, `value`, `width`) and `memory` (`snapshot`, `address`, `bytes`, `symbol`) |
+| `nodes` | the terms as a graph, each node once |
+
+A term is `{"text": ..., "node": id, "value": ...}`. `nodes` lists every node with its
+`id`, `op`, `width` and `value`; operands are `args` (ids of earlier nodes). `op` is one
+of `const` (`const`), `sym` (`name`, `label`), `sum` (`terms`: `coef`/`node` pairs, and
+`const`: the linear form Σ coef·node + const), `mul`, `udiv`, `sdiv`, `and`, `or`,
+`xor`, `not`, `shl`, `lshr`, `ashr`, `eq`, `ult`, `slt`, `ite`, `extract` (`low_bit`),
+`zext`, `sext`, `concat` (high, low), `load` (`snapshot`; the argument is the address),
+`clz`, and the floating-point operations (`fadd`, `fmul`, ...). All bit-vector values
+are hexadecimal strings (`"0x1f"`), since they may exceed what a JSON number holds.
+Explanations keep at most 4000 nodes; what is cut off is a `sym` named `…`.
+
+## Assumptions a result may name
+
+A verdict says what it rests on. Besides the conditions for defined behaviour of the
+source (`assuming:` in `--explain`), a result may carry one of these notes; each is
+explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptions`).
+
+| Note on the result | Where it is explained |
+|---|---|
+| `(modulo g: ...)` — rests on a callee's own verdict | [Calls are compared as calls](micropython.md#what-the-numbers-say) |
+| `(for flags in 0..3: all callers)` — fitted to its callers | [Internal functions fitted to their callers](how-it-works.md#internal-functions-fitted-to-their-callers) |
+| `(assuming strict-aliasing)` | [Strict aliasing](how-it-works.md#strict-aliasing) |
+| `the library's isdigit` (and other functions a hosted compiler computes) | [Library functions a hosted compiler computes itself](how-it-works.md#library-functions-a-hosted-compiler-computes-itself) |
+| `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove` and `memset`](how-it-works.md#a-programs-own-memcpy-memmove-and-memset) |
+| `(assuming stack-protector: ...)` | [Stack protector](how-it-works.md#stack-protector) |
+| `(assuming nothing reads what the source stores before a loop that never ends)` | [Endless loops](how-it-works.md#endless-loops-and-functions-that-do-not-return) |
+| `(assuming the 2 addresses named foo are one function)` | [One name at several addresses](how-it-works.md#one-name-at-several-addresses) |
+| `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
+| `no-snan` | [Floating point](floating-point.md) |
+| `sp-aligned`, `ret32`, `caller-stack`, `void-r0`, `ext-arity` (`--compare`) | [compare.md](compare.md) |
+| `[constant time ...]` notes | [Constant-time results](constant-time.md#results) |
+| `library trusted: ...` | [Library routines without source](how-it-works.md#library-routines-without-source) |

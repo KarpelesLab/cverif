@@ -363,7 +363,7 @@ fn position_independence_with_source() {
     expect_same_with_source((CLANG_M3, "-Os"), (CLANG_M3_RWPI, "-Os"), CORPUS);
 }
 
-/// Without the source: what is proved is printed (the README quotes these tables), and the
+/// Without the source: what is proved is printed (`docs/compare.md` quotes these tables), and the
 /// pure functions of arith.c, which can differ in nothing but r0, are never DIFFERENT.
 #[test]
 fn source_free_rates() {
