@@ -59,7 +59,11 @@ pub(super) fn sampled<R>(
     let mut own = crate::bv::Prover::configured(false, false);
     own.rom = std::mem::take(&mut ctx.prover.rom);
     own.budget = super::joins::SAMPLE_CONFLICTS;
+    let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
     let main = std::mem::replace(&mut ctx.prover, own);
+    if crate::workprof::enabled() {
+        crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
+    }
     // (the work of the solver of its own counts from zero: what is left of the budget)
     ctx.set_budget(ctx.work().saturating_add(cap.min(left)), saved.1, saved.2);
     ctx.sample_model = Some((
@@ -75,9 +79,13 @@ pub(super) fn sampled<R>(
     ctx.no_compare = compare;
     ctx.follow_model = false;
     let model = ctx.sample_model.take().map(|m| m.0);
+    let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
     let mut own = std::mem::replace(&mut ctx.prover, main);
     ctx.prover.rom = std::mem::take(&mut own.rom);
     ctx.prover.absorb(&own);
+    if crate::workprof::enabled() {
+        crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
+    }
     ctx.set_budget(saved.0, saved.1, saved.2);
     (r, model)
 }

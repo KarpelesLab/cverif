@@ -3104,7 +3104,7 @@ fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T]
     let never = ctx.tm.fals();
     let model = match ex.env.as_deref() {
         Some(env) => env.clone(),
-        None => match ctx.prover.prove(&mut ctx.tm, pc, never) {
+        None => match ctx.prove_in("guess_tags", pc, never) {
             crate::bv::Verdict::Refuted(env) => *env,
             _ => return out,
         },
@@ -3250,7 +3250,7 @@ fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
         return r;
     }
     let e = ctx.tm.eq(a, b);
-    let r = matches!(ctx.prover.prove(&mut ctx.tm, &ex.known, e), crate::bv::Verdict::Proved);
+    let r = matches!(ctx.prove_in("same_on_path", &ex.known, e), crate::bv::Verdict::Proved);
     ex.asked.borrow_mut().insert((a, b), r);
     r
 }

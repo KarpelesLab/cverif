@@ -773,6 +773,15 @@ impl Ctx {
         }
     }
 
+    /// A question put to the prover directly (not through `check`): the same as
+    /// `self.prover.prove`, with its work in a scope of the work profile of its own (`p@what`).
+    pub fn prove_in(&mut self, what: &str, assumptions: &[T], goal: T) -> Verdict {
+        self.prof_enter(|| format!("p@{what}"));
+        let v = self.prover.prove(&mut self.tm, assumptions, goal);
+        self.prof_exit();
+        v
+    }
+
     /// Does the path condition (with the no-undefined-behaviour assumptions if needed) imply `goal`?
     #[track_caller]
     pub fn implied(&mut self, goal: T) -> bool {
@@ -1136,7 +1145,7 @@ impl Ctx {
         let mut all = self.pc.clone();
         all.extend_from_slice(&self.ub);
         let f = self.tm.fals();
-        let ok = matches!(self.prover.prove(&mut self.tm, &all, f), Verdict::Refuted(_));
+        let ok = matches!(self.prove_in("model_consistent", &all, f), Verdict::Refuted(_));
         self.model_sat = Some((key.0, key.1, key.2, ok));
         ok
     }
@@ -1410,7 +1419,7 @@ impl Ctx {
         if !holds {
             let never = self.tm.fals();
             let pc = self.pc.clone();
-            match self.prover.prove(&mut self.tm, &pc, never) {
+            match self.prove_in("model_value", &pc, never) {
                 crate::bv::Verdict::Refuted(env) => {
                     let mut memo = FxHashMap::default();
                     // (a model the terms' own evaluation does not agree with is no use)
@@ -1524,7 +1533,7 @@ impl Ctx {
                     // their products, and most inputs satisfy them.)
                     let mut cheap = self.pc.clone();
                     cheap.extend(self.ub.iter().copied().filter(|&u| !self.arithmetic(u)));
-                    match self.prover.prove(&mut self.tm, &cheap, other) {
+                    match self.prove_in("follow_model", &cheap, other) {
                         Verdict::Refuted(env) => {
                             let mut memo = HashMap::new();
                             let ok = (self.pc.iter().chain(&self.ub)).all(|&c| self.tm.eval(c, &env, &mut memo) == 1)

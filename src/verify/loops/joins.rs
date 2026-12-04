@@ -625,7 +625,7 @@ impl Sampling<'_> {
                     Some((env, _)) if known.iter().all(|&c| ctx.tm.eval(c, &env, &mut memo) == 1) => Some(env),
                     _ => {
                         let never = ctx.tm.fals();
-                        match ctx.prover.prove(&mut ctx.tm, &known, never) {
+                        match ctx.prove_in("sample_model", &known, never) {
                             crate::bv::Verdict::Refuted(env) => Some(env),
                             _ => None,
                         }
