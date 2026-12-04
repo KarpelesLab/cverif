@@ -415,8 +415,8 @@ fn strict_aliasing_as_compilers_implement_it() {
 /// to the argument values that are passed, an unused argument or an unused result dropped.
 /// Such a function is verified for what its callers pass, or together with them, and the
 /// report says so; a function anything can call is verified for everything.
-#[test]
-fn internal_functions_fitted_to_their_callers() {
+/// (One test per build, so that they run in parallel.)
+fn internal_functions_fitted_to_their_callers(tc: &Toolchain, level: &str) {
     // (mutant, the functions one of which must be reported)
     const MUTANTS: [(u32, &[&str]); 12] = [
         (9, &["first_of", "nth_word"]),
@@ -432,76 +432,105 @@ fn internal_functions_fitted_to_their_callers() {
         (7, &["unused_arg", "drop_arg"]),
         (8, &["always_five", "const_result"]),
     ];
-    for tc in PROFILES.iter().filter(|tc| tc.available()) {
-        for level in LEVELS {
-            for modular in [true, false] {
-                let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
-                let opts = || {
-                    let mut built = budget();
-                    built.modular = modular;
-                    built
-                };
-                let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
-                // Two loops over a string, one of them in a callee that is followed.
-                all_proved(&r, &ctx, &["first_of", "nth_word"]);
-                // Never a condition on a function that can be entered from elsewhere.
-                for f in &r.funcs {
-                    let fitted = [
-                        "emit",
-                        "scale",
-                        "scale_twice",
-                        "bump",
-                        "unused_arg",
-                        "always_five",
-                        "note",
-                        "pick",
-                    ];
-                    assert!(
-                        f.given.is_none() || fitted.contains(&f.name.as_str()),
-                        "{ctx}: {} is verified for some arguments only\n{}",
-                        f.name,
-                        describe(&r)
-                    );
-                }
-                // The unit has a function the front end cannot read, but nothing uses it.
-                let emit = r.funcs.iter().find(|f| f.name == "emit");
+    if !tc.available() {
+        return;
+    }
+    for modular in [true, false] {
+        let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
+        let opts = || {
+            let mut built = budget();
+            built.modular = modular;
+            built
+        };
+        let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
+        // Two loops over a string, one of them in a callee that is followed.
+        all_proved(&r, &ctx, &["first_of", "nth_word"]);
+        // Never a condition on a function that can be entered from elsewhere.
+        for f in &r.funcs {
+            let fitted = [
+                "emit",
+                "scale",
+                "scale_twice",
+                "bump",
+                "unused_arg",
+                "always_five",
+                "note",
+                "pick",
+            ];
+            assert!(
+                f.given.is_none() || fitted.contains(&f.name.as_str()),
+                "{ctx}: {} is verified for some arguments only\n{}",
+                f.name,
+                describe(&r)
+            );
+        }
+        // The unit has a function the front end cannot read, but nothing uses it.
+        let emit = r.funcs.iter().find(|f| f.name == "emit");
+        assert!(
+            emit.is_none_or(|f| f.given.is_some()),
+            "{ctx}: emit is not verified for its callers' arguments\n{}",
+            describe(&r)
+        );
+        // A negated constant is a value like any other.
+        let pick = r.funcs.iter().find(|f| f.name == "pick");
+        assert!(
+            pick.is_none_or(|f| f.given.as_ref().is_some_and(|g| g.contains("dir"))),
+            "{ctx}: pick is not verified for its callers' arguments\n{}",
+            describe(&r)
+        );
+        // Where such a function is used, nothing is known about the callers.
+        let live = check(&tc.compile("specialise_live.c", level), &["specialise_live.c"], opts());
+        for f in &live.funcs {
+            assert!(f.given.is_none(), "{ctx}: {} fitted in an unread unit", f.name);
+        }
+        for (n, names) in MUTANTS {
+            let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
+            let r = check(&obj, &["specialise.c"], opts());
+            let hit =
+                (r.funcs.iter()).any(|f| matches!(f.status, Status::Mismatch(_)) && names.contains(&f.name.as_str()));
+            assert!(hit, "{ctx}: mutant {n} not detected\n{}", describe(&r));
+            // Where every callee is followed, its callers differ as well.
+            for f in r.funcs.iter().filter(|_| modular) {
+                let related = names.contains(&f.name.as_str());
                 assert!(
-                    emit.is_none_or(|f| f.given.is_some()),
-                    "{ctx}: emit is not verified for its callers' arguments\n{}",
+                    related || !matches!(f.status, Status::Mismatch(_)),
+                    "{ctx}: mutant {n} reported in {}\n{}",
+                    f.name,
                     describe(&r)
                 );
-                // A negated constant is a value like any other.
-                let pick = r.funcs.iter().find(|f| f.name == "pick");
-                assert!(
-                    pick.is_none_or(|f| f.given.as_ref().is_some_and(|g| g.contains("dir"))),
-                    "{ctx}: pick is not verified for its callers' arguments\n{}",
-                    describe(&r)
-                );
-                // Where such a function is used, nothing is known about the callers.
-                let live = check(&tc.compile("specialise_live.c", level), &["specialise_live.c"], opts());
-                for f in &live.funcs {
-                    assert!(f.given.is_none(), "{ctx}: {} fitted in an unread unit", f.name);
-                }
-                for (n, names) in MUTANTS {
-                    let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
-                    let r = check(&obj, &["specialise.c"], opts());
-                    let hit = (r.funcs.iter())
-                        .any(|f| matches!(f.status, Status::Mismatch(_)) && names.contains(&f.name.as_str()));
-                    assert!(hit, "{ctx}: mutant {n} not detected\n{}", describe(&r));
-                    // Where every callee is followed, its callers differ as well.
-                    for f in r.funcs.iter().filter(|_| modular) {
-                        let related = names.contains(&f.name.as_str());
-                        assert!(
-                            related || !matches!(f.status, Status::Mismatch(_)),
-                            "{ctx}: mutant {n} reported in {}\n{}",
-                            f.name,
-                            describe(&r)
-                        );
-                    }
-                }
             }
         }
     }
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_gcc_m0plus_os() {
+    internal_functions_fitted_to_their_callers(&GCC_FW, "-Os");
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_gcc_m0plus_o2() {
+    internal_functions_fitted_to_their_callers(&GCC_FW, "-O2");
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_clang_m0plus_ropi_os() {
+    internal_functions_fitted_to_their_callers(&CLANG_FW, "-Os");
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_clang_m0plus_ropi_o2() {
+    internal_functions_fitted_to_their_callers(&CLANG_FW, "-O2");
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_gcc_m4_os() {
+    internal_functions_fitted_to_their_callers(&GCC_M4, "-Os");
+}
+
+#[test]
+fn internal_functions_fitted_to_their_callers_gcc_m4_o2() {
+    internal_functions_fitted_to_their_callers(&GCC_M4, "-O2");
 }
 
 /// A function the source defines in an object that is not in the image (MicroPython's
