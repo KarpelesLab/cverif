@@ -19,13 +19,26 @@ use crate::sym::{Ctx, Limits, Stop};
 use crate::thumb::exec::{Callee, Exit, Machine};
 use crate::verify::{Options as VerifyOptions, Preset, Status, run_jobs, trial};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// What the trials of one search for a source function may spend together, in units of
+/// effort (see `verify::trial`): when a linker symbol is solved for, on an image of some
+/// hundreds of functions, and otherwise.  A count, not a time: the names found do not depend
+/// on the speed of the machine or on what else runs on it.  (These replace limits of 10, 20
+/// and 60 seconds.  The searches on the test images and on MicroPython's stripped image that
+/// those let finish finish within these; those they cut short, the trials of `main` and of
+/// start-up code that clears and copies memory, are cut short by these too, and the same names
+/// are found.)
+const SEARCH_EFFORT_LINKER: u64 = 400_000;
+const SEARCH_EFFORT_BIG: u64 = 400_000;
+const SEARCH_EFFORT: u64 = 600_000;
 
 // ----- running machine code on its own ----------------------------------------------------
 
-fn new_ctx(limits: Limits, work: u64, time: Duration, image: &Image) -> Ctx {
+fn new_ctx(limits: Limits, work: u64, image: &Image) -> Ctx {
     let mut ctx = Ctx::new(limits);
-    ctx.set_budget(work, 4_000_000, Some(Instant::now() + time));
+    // (Work units, not time: what is found does not depend on the speed of the machine.)
+    ctx.set_budget(work, 4_000_000, None);
     ctx.prover.rom = image
         .segments
         .iter()
@@ -46,7 +59,7 @@ pub(super) fn trace(image: &Image, entry: u32, limit: u32) -> (BTreeSet<(u32, u8
         max_steps: 4000,
         ..Limits::default()
     };
-    let mut ctx = new_ctx(limits, 150_000, Duration::from_secs(5), image);
+    let mut ctx = new_ctx(limits, 150_000, image);
     let mut regs = [0; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
         *r = ctx.named_sym(&format!("r{i}"), 32);
@@ -115,7 +128,7 @@ fn concrete(image: &Image, entry: u32, args: [u32; 4]) -> Option<[u32; 4]> {
         max_steps: 3000,
         ..Limits::default()
     };
-    let mut ctx = new_ctx(limits, 60_000, Duration::from_millis(500), image);
+    let mut ctx = new_ctx(limits, 60_000, image);
     let mut regs = [0; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
         *r = match args.get(i) {
@@ -657,7 +670,6 @@ pub fn run(
         o.only = Vec::new();
         o.dump = 0;
         o.work_limit = o.work_limit.min(if big { 8_000 } else { 30_000 });
-        o.time_limit = o.time_limit.min(Duration::from_secs(if big { 3 } else { 5 }));
         o.limits.max_paths = o.limits.max_paths.min(if big { 120 } else { 300 });
         o
     };
@@ -668,7 +680,6 @@ pub fn run(
         o.dump = 0;
         o.cache = None;
         o.work_limit = o.work_limit.min(60_000);
-        o.time_limit = o.time_limit.min(Duration::from_secs(10));
         o
     };
     let mut claimed: BTreeMap<u32, Vec<u32>> = BTreeMap::new(); // address -> source functions
@@ -1482,16 +1493,17 @@ fn try_function(
     // (Solving for linker symbols multiplies the trials: only the best candidates, briefly.)
     ranked.truncate(if n_linker > 0 { keep.min(2) } else { keep });
 
-    let deadline = Instant::now()
-        + Duration::from_secs(if n_linker > 0 {
-            10
-        } else if big {
-            20
-        } else {
-            60
-        });
+    // What the trials of this search may spend in all.
+    let budget = if n_linker > 0 {
+        SEARCH_EFFORT_LINKER
+    } else if big {
+        SEARCH_EFFORT_BIG
+    } else {
+        SEARCH_EFFORT
+    };
+    let mut spent = 0u64;
     for &(_, _, addr) in &ranked {
-        if Instant::now() > deadline {
+        if spent >= budget {
             break;
         }
         if skip.is_some_and(|s| s.contains(&addr)) {
@@ -1645,18 +1657,20 @@ fn try_function(
                     e.set_global(image, g, at);
                 }
                 e.set_func(fid, Some(addr));
-                let (status, paths, mut modulo, bound) = if big {
+                let (status, paths, mut modulo, bound, w) = if big {
                     crate::verify::trial_unifying(prog, image, &e, fid, opts)
                 } else {
-                    let (s, p, m) = trial(prog, image, &e, fid, opts);
-                    (s, p, m, Vec::new())
+                    let (s, p, m, w) = trial(prog, image, &e, fid, opts);
+                    (s, p, m, Vec::new(), w)
                 };
+                spent += w;
                 modulo.extend(bound.iter().map(|b| b.0.clone()));
                 // A trial that ran out of its small budget says little: such a candidate is
                 // kept only if the full budget finds no difference either.
                 let (status, paths) = match (&status, big) {
                     (Status::Bounded(_), true) if paths > 0 => {
-                        let (s, p, ..) = crate::verify::trial_unifying(prog, image, &e, fid, full);
+                        let (s, p, _, _, w) = crate::verify::trial_unifying(prog, image, &e, fid, full);
+                        spent += w;
                         (s, p)
                     }
                     _ => (status, paths),
@@ -1698,7 +1712,7 @@ fn try_function(
                 }
             }
             // Next assignment.
-            if tried >= max_trials || Instant::now() > deadline {
+            if tried >= max_trials || spent >= budget {
                 break 'assign;
             }
             if n_linker > 0 {

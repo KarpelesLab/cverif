@@ -343,6 +343,9 @@ pub struct Ctx {
     join_memo: (T, HashMap<T, T>, HashMap<T, T>),
     pub pos: usize,
     pub steps: u64,
+    /// Entries of the memory logs looked at by the stores and loads of every path so far: a
+    /// measure of effort that work units miss (long logs are walked without building terms).
+    pub log_scans: u64,
     pub limits: Limits,
     /// Accesses below the stack pointer seen on any path so far.
     pub hazards: std::collections::BTreeSet<Hazard>,
@@ -420,6 +423,7 @@ impl Ctx {
             join_memo: (T::MAX, HashMap::new(), HashMap::new()),
             pos: 0,
             steps: 0,
+            log_scans: 0,
             limits,
             hazards: Default::default(),
             private_bases: HashSet::new(),
@@ -1400,6 +1404,7 @@ impl Ctx {
             None => &mut mem.world,
         };
         // Drop older writes that this one fully covers.
+        self.log_scans += log.len() as u64;
         let tm = &mut self.tm;
         // (`const_diff(e.addr, addr)` for every entry, with `-addr` built once, when first
         // needed: the same terms, in the same order.)
@@ -1662,6 +1667,7 @@ impl Ctx {
     ) -> T {
         let mut slow_at = None;
         for i in (0..n).rev() {
+            self.log_scans += 1;
             let e = &log[i];
             if let Some(h) = e.havoc {
                 let base = e.addr;

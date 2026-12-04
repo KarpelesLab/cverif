@@ -5996,6 +5996,7 @@ fn verify_attempt(
     out.report.sat_calls = sat_calls;
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
+    LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());
     }
@@ -6945,18 +6946,34 @@ pub struct Preset {
 /// One equivalence proof of source function `fid` against the code `env` places it at, for
 /// discovery to try candidates with: the status and the number of paths proved.
 ///
-/// With `env.callable` set, calls to those functions are compared as calls; the last value
-/// names the callees the result rests on.
+/// With `env.callable` set, calls to those functions are compared as calls; the third value
+/// names the callees the result rests on.  The last is the effort the trial took (see
+/// [`effort`]): discovery bounds a search by it, so that what it finds does not depend on time.
 pub(crate) fn trial(
     prog: &Program,
     image: &Image,
     env: &CEnv,
     fid: u32,
     opts: &Options,
-) -> (Status, usize, Vec<String>) {
+) -> (Status, usize, Vec<String>, u64) {
+    let s0 = LOG_SCANS.with(|c| c.get());
     let o = in_trial(|| verify_function(prog, image, env, fid, opts));
+    let scans = LOG_SCANS.with(|c| c.get()) - s0;
     let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
-    (o.report.status, o.report.paths, modulo)
+    (o.report.status, o.report.paths, modulo, effort(o.report.work, scans))
+}
+
+/// The effort of a trial: its work units, and a unit per thousand entries of the memory logs
+/// it looked at (start-up code that clears or copies memory word by word walks logs that grow
+/// at every store, and builds few terms doing so).
+fn effort(work: u64, scans: u64) -> u64 {
+    work + scans / 1000
+}
+
+thread_local! {
+    /// Memory-log entries scanned by the functions verified on this thread (see
+    /// `Ctx::log_scans`): with work units, the effort of a discovery trial.
+    static LOG_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -6997,12 +7014,20 @@ pub(crate) fn trial_unifying(
     env: &CEnv,
     fid: u32,
     opts: &Options,
-) -> (Status, usize, Vec<String>, Vec<(String, u32)>) {
+) -> (Status, usize, Vec<String>, Vec<(String, u32)>, u64) {
     UNIFIED.with(|u| *u.borrow_mut() = Some(BTreeMap::new()));
+    let s0 = LOG_SCANS.with(|c| c.get());
     let o = in_trial(|| verify_function(prog, image, env, fid, opts));
+    let scans = LOG_SCANS.with(|c| c.get()) - s0;
     let bound = UNIFIED.with(|u| u.borrow_mut().take()).unwrap_or_default();
     let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
-    (o.report.status, o.report.paths, modulo, bound.into_iter().collect())
+    (
+        o.report.status,
+        o.report.paths,
+        modulo,
+        bound.into_iter().collect(),
+        effort(o.report.work, scans),
+    )
 }
 
 /// The name a call of the binary to the unnamed function `wild` (`?address`) goes by: that of

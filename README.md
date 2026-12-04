@@ -800,6 +800,10 @@ mismatch is about), and verification runs again until no such mismatch is left; 
 taken back are listed. `--emit-symbols` is written (atomically) when matching ends and again
 after names were taken back, so an interrupted run leaves a whole table; progress is
 reported on stderr round by round, and `--timeout` ends matching with the names found so far.
+The search for each source function is bounded by effort, not by time: the work units of its
+trials (as for `--work-limit`) plus one per thousand entries of the memory logs they looked
+at (start-up code that clears memory word by word builds few terms but walks long logs). The
+names found are therefore the same on a fast machine, a slow one and a loaded one.
 
 A table written by `--emit-symbols` records after each name where it comes from, and a later
 run that reads it with `--symbols` says how many of its proved functions rest on names the
