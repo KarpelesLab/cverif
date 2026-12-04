@@ -491,6 +491,121 @@ impl Solver {
 
     /// Unit propagation. Returns the conflicting clause or `NO_REF`.
     fn propagate(&mut self) -> u32 {
+        if self.proof.is_some() {
+            return self.propagate_logged();
+        }
+        // The same steps as `propagate_logged`, with `enqueue` written out (it has nothing to
+        // log): the solver's fields are borrowed once instead of at every access.
+        let dl = self.trail_lim.len() as u32;
+        let Solver {
+            assigns,
+            level,
+            reason,
+            trail,
+            arena,
+            watches,
+            qhead,
+            propagations,
+            ..
+        } = self;
+        macro_rules! enqueue {
+            ($l:expr, $from:expr) => {{
+                let l: Lit = $l;
+                let v = l.var() as usize;
+                debug_assert!(assigns[v] >= V_UNDEF);
+                assigns[v] = l.is_neg() as u8;
+                level[v] = dl;
+                reason[v] = if dl == 0 { NO_REF } else { $from };
+                trail.push(l);
+            }};
+        }
+        let mut confl = NO_REF;
+        while *qhead < trail.len() {
+            let p = trail[*qhead];
+            *qhead += 1;
+            *propagations += 1;
+            let false_lit = !p;
+            let mut ws = std::mem::take(&mut watches[p.0 as usize]);
+            let n = ws.len();
+            let mut i = 0;
+            let mut j = 0;
+            while i < n {
+                let w = ws[i];
+                i += 1;
+                let bv = lit_val(assigns, w.blocker);
+                if bv == V_TRUE {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if w.cref & BIN != 0 {
+                    ws[j] = w;
+                    j += 1;
+                    if bv == V_FALSE {
+                        confl = w.cref & !BIN;
+                        break;
+                    }
+                    enqueue!(w.blocker, w.cref & !BIN);
+                    continue;
+                }
+                let c = w.cref as usize;
+                let len = arena[c] as usize;
+                let lits = &mut arena[c + HDR..c + HDR + len];
+                if lits[0] == false_lit.0 {
+                    lits.swap(0, 1);
+                }
+                debug_assert_eq!(lits[1], false_lit.0);
+                let first = Lit(lits[0]);
+                let nw = Watcher {
+                    cref: w.cref,
+                    blocker: first,
+                };
+                let fv = lit_val(assigns, first);
+                if fv == V_TRUE {
+                    ws[j] = nw;
+                    j += 1;
+                    continue;
+                }
+                // Look for a new literal to watch.
+                let mut moved = false;
+                for k in 2..len {
+                    let lk = Lit(lits[k]);
+                    if lit_val(assigns, lk) != V_FALSE {
+                        lits.swap(1, k);
+                        watches[(!lk).0 as usize].push(nw);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                // Clause is unit or conflicting.
+                ws[j] = nw;
+                j += 1;
+                if fv == V_FALSE {
+                    confl = w.cref;
+                    break;
+                }
+                enqueue!(first, w.cref);
+            }
+            if confl != NO_REF {
+                // Keep the watchers that were not visited.
+                while i < n {
+                    ws[j] = ws[i];
+                    j += 1;
+                    i += 1;
+                }
+                *qhead = trail.len();
+            }
+            ws.truncate(j);
+            watches[p.0 as usize] = ws;
+        }
+        confl
+    }
+
+    /// [`Solver::propagate`] with proof logging on: every level-0 assignment is derived.
+    fn propagate_logged(&mut self) -> u32 {
         let mut confl = NO_REF;
         while self.qhead < self.trail.len() {
             let p = self.trail[self.qhead];
