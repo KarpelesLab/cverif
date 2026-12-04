@@ -313,3 +313,74 @@ fn what_the_front_end_does_not_know_is_unsupported() {
         describe(&r)
     );
 }
+
+/// Routines and a table made by macros (`.macro` with required, default and keyword
+/// parameters, `\@`, `.irp`) as the GNU assembler expands them; a binary built from a source
+/// whose macros differ is not proved.
+#[test]
+fn routines_made_by_macros() {
+    if !have_gcc() {
+        return;
+    }
+    let text = r".syntax unified
+.thumb
+.text
+.macro func name:req
+  .global \name
+  .type \name, %function
+  .thumb_func
+\name:
+.endm
+.macro handler name, n:req, reg=r0
+  func \name
+  cbz r2, .Lskip\@
+  movs \reg, #\n
+.Lskip\@:
+  b common
+.endm
+.macro entry sym:req
+  .word \sym
+.endm
+
+  func common
+  adds r0, #1
+  bx lr
+
+  handler h1, 1
+  handler h2, 2, r1
+  HANDLER h3 n=3
+
+  func dispatch
+  adr r1, 1f
+  ldr r0, [r1, r0, lsl #2]
+  bx r0
+  .p2align 2
+1:
+  .irp h, h1, h2, h3
+  entry \h
+  .endr
+";
+    let image = build(text, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("macros.s", text)]);
+    for f in ["common", "h1", "h2", "h3", "dispatch"] {
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+    }
+    for (from, to, routines) in [
+        ("movs \\reg, #\\n", "movs \\reg, #\\n+1", &["h1", "h2", "h3"][..]),
+        ("cbz r2, .Lskip\\@", "cbnz r2, .Lskip\\@", &["h1", "h2", "h3"][..]),
+        ("reg=r0", "reg=r2", &["h1", "h3"][..]),
+        ("h2, 2, r1", "h2, 2, r3", &["h2"][..]),
+        (".irp h, h1, h2, h3", ".irp h, h1, h3, h2", &["dispatch"][..]),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "`{from}`");
+        let image = build(&text.replacen(from, to, 1), "s", &["-mcpu=cortex-m3"]);
+        let r = check(&image, &no_c(), &[("macros.s", text)]);
+        for f in routines {
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "`{from}` -> `{to}`: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

@@ -16,8 +16,13 @@
 //! Supported: labels (also numeric local ones, `1:` / `1b` / `1f`); `.equ` / `.set` / `=`;
 //! `.word` / `.long` / `.4byte` / `.short` / `.hword` / `.2byte` / `.byte` / `.space` / `.skip` /
 //! `.ascii` / `.asciz` / `.string`; `.align` / `.balign` / `.p2align`; `.pool` / `.ltorg`;
-//! `.syntax`, `.thumb`, `.thumb_func`, `.global`, `.type`, `.size`, `.section`, `.text` and the
-//! other directives that emit nothing.  Instructions: the data-processing group with immediate,
+//! `.syntax`, `.thumb`, `.thumb_func`, `.thumb_set`, `.global`, `.type`, `.size`, `.section`,
+//! `.text` and the other directives that emit nothing.  Macros, expanded as GNU `as` does before
+//! the statements are read: `.macro name params` / `.endm` (parameters `p`, `p:req`,
+//! `p:vararg`, `p=default`; arguments by position or `p=value`; `\p`, `\()` and `\@` in the
+//! body), invocations nested up to 100 deep, `.exitm`, `.purgem`; `.rept n` (a number written
+//! out) and `.irp p, values` up to `.endr`.  Not `.irpc`, `.altmacro`, `.if`, nor arguments
+//! with quotes or brackets.  Instructions: the data-processing group with immediate,
 //! register and shifted-register operands (`mov mvn add adc sub sbc rsb neg and orr orn eor bic
 //! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt mul mla mls
 //! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
@@ -836,7 +841,8 @@ impl Parser {
     }
 }
 
-/// Remove comments: `/* ... */`, `//` and `@` to the end of the line.  (Not inside strings.)
+/// Remove comments: `/* ... */`, `//` and `@` to the end of the line.  (Not inside strings, and
+/// not `\@`, which in a macro stands for the number of the invocation.)
 fn strip_comments(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -864,7 +870,7 @@ fn strip_comments(text: &str) -> String {
             }
             i += 1;
             out.push(' ');
-        } else if c == b'@' || (c == b'/' && b.get(i + 1) == Some(&b'/')) {
+        } else if (c == b'@' && !out.ends_with('\\')) || (c == b'/' && b.get(i + 1) == Some(&b'/')) {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
@@ -877,6 +883,534 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
+// ----- macros ----------------------------------------------------------------------------------
+//
+// GNU `as` expands macros as text: the body of `.macro` is kept, and an invocation is replaced
+// by the body with each `\param` replaced by its argument; the result is read again, so it may
+// invoke macros or define them.  `.rept` and `.irp` are the same kind of repetition.  The pass
+// below does that on the text, before the statements are read, and follows `gas/macro.c` where
+// it can; what it cannot be sure to read as GNU `as` would is an error.
+//
+// GNU `as` scrubs its input before macros see it: within the operands a blank is kept only
+// between two characters of names, elsewhere it goes (`m 4 -1` passes `4-1`).  So in arguments
+// and parameter lists a blank is accepted next to a comma (where it means nothing), or between
+// two name characters (where it separates arguments, as a comma does); any other blank is an
+// error rather than a guess about the scrubber.  Quotes and brackets in arguments are errors too
+// (GNU `as` strips the quotes of a quoted argument, and its bracket nesting is not that of
+// expressions: `m (1, 2)` passes `(1` and `2)`).
+
+/// How deep invocations may nest (GNU `as`'s default limit is 100 as well).
+const MACRO_DEPTH: usize = 100;
+/// How many lines the expansion may make in all.
+const MACRO_LINES: usize = 200_000;
+
+#[derive(Clone)]
+struct Formal {
+    name: String,
+    req: bool,
+    vararg: bool,
+    def: String,
+}
+
+#[derive(Clone)]
+struct Macro {
+    formals: Vec<Formal>,
+    body: Vec<String>,
+}
+
+fn name_begin(c: u8) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, b'_' | b'.' | b'$')
+}
+
+fn name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')
+}
+
+/// Labels at the start of a statement (as `parse` reads them), and what follows them.
+fn split_labels(s: &str) -> (&str, &str) {
+    let mut rest = s.trim();
+    while let Some(colon) = rest.find(':') {
+        let name = rest[..colon].trim();
+        if name.is_empty() || !name.bytes().all(name_char) {
+            break;
+        }
+        rest = rest[colon + 1..].trim();
+    }
+    let labels = s.trim();
+    (labels[..labels.len() - rest.len()].trim(), rest)
+}
+
+/// The first word of a statement after its labels (in lower case), and what follows it.
+fn first_word(stmt: &str) -> (bool, String, &str) {
+    let (labels, s) = split_labels(stmt);
+    let (word, rest) = match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim()),
+        None => (s, ""),
+    };
+    (!labels.is_empty(), word.to_ascii_lowercase(), rest)
+}
+
+/// The text of macro arguments (or of a parameter list) as GNU `as` sees it after scrubbing:
+/// blanks next to a comma (or to one of `soft`) dropped, a blank between name characters made
+/// one space.  Anything else is refused.
+fn scrubbed(s: &str, soft: &[u8]) -> Result<Vec<u8>, String> {
+    let b = s.trim().as_bytes();
+    if let Some(c) = b.iter().find(|c| b"\"'()[]".contains(c)) {
+        return Err(format!("`{}` in macro arguments is not supported", *c as char));
+    }
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b' ' || b[i] == b'\t' {
+            let mut j = i;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            let (prev, next) = (out.last().copied().unwrap_or(b','), b.get(j).copied().unwrap_or(b','));
+            if prev == b',' || next == b',' || soft.contains(&prev) || soft.contains(&next) {
+            } else if name_char(prev) && name_char(next) {
+                out.push(b' ');
+            } else {
+                return Err(format!(
+                    "a blank between `{}` and `{}` in macro arguments is not supported",
+                    prev as char, next as char
+                ));
+            }
+            i = j;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn skip_white(t: &[u8], mut i: usize) -> usize {
+    while i < t.len() && (t[i] == b' ' || t[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// `sb_skip_comma`: blanks, at most one comma, blanks.
+fn skip_comma(t: &[u8], i: usize) -> usize {
+    let i = skip_white(t, i);
+    if i < t.len() && t[i] == b',' {
+        skip_white(t, i + 1)
+    } else {
+        i
+    }
+}
+
+/// `get_token`: a name, or nothing.
+fn token(t: &[u8], mut i: usize) -> (String, usize) {
+    let start = i;
+    if i < t.len() && name_begin(t[i]) {
+        i += 1;
+        while i < t.len() && name_char(t[i]) {
+            i += 1;
+        }
+    }
+    (text(&t[start..i]), i)
+}
+
+/// `get_any_string` (no quotes nor brackets): up to a comma or a blank.
+fn any_string(t: &[u8], i: usize) -> (String, usize) {
+    let start = skip_white(t, i);
+    let mut i = start;
+    while i < t.len() && !matches!(t[i], b',' | b' ' | b'\t') {
+        i += 1;
+    }
+    (text(&t[start..i]), i)
+}
+
+/// `.macro name [params]`: the name (lower case) and the parameters (`do_formals`).
+fn macro_header(rest: &str) -> Result<(String, Vec<Formal>), String> {
+    let t = scrubbed(rest, b",=:")?;
+    let (name, mut i) = token(&t, skip_white(&t, 0));
+    if name.is_empty() {
+        return Err("macro name expected".into());
+    }
+    if name.starts_with('.') {
+        return Err("a macro named like a directive is not supported".into());
+    }
+    let mut formals: Vec<Formal> = Vec::new();
+    let cidx = skip_white(&t, i);
+    i = skip_comma(&t, cidx);
+    if i == cidx || i < t.len() {
+        while i < t.len() {
+            let (pname, j) = token(&t, i);
+            if pname.is_empty() {
+                break;
+            }
+            let mut f = Formal {
+                name: pname,
+                req: false,
+                vararg: false,
+                def: String::new(),
+            };
+            i = skip_white(&t, j);
+            if i < t.len() && t[i] == b':' {
+                let (qual, j) = token(&t, skip_white(&t, i + 1));
+                match qual.as_str() {
+                    "req" => f.req = true,
+                    "vararg" => f.vararg = true,
+                    _ => return Err(format!("parameter qualifier `{qual}`")),
+                }
+                i = skip_white(&t, j);
+            }
+            if i < t.len() && t[i] == b'=' {
+                let (def, j) = any_string(&t, i + 1);
+                i = skip_white(&t, j);
+                // (GNU `as` warns that the default of a required parameter is pointless, and
+                // drops it.)
+                if !f.req {
+                    f.def = def;
+                }
+            }
+            if formals.iter().any(|g| g.name == f.name) {
+                return Err(format!("parameter `{}` given twice", f.name));
+            }
+            let vararg = f.vararg;
+            formals.push(f);
+            if vararg {
+                break;
+            }
+            let cidx = i;
+            i = skip_comma(&t, i);
+            if i != cidx && i >= t.len() {
+                i = cidx;
+                break;
+            }
+        }
+    } else {
+        i = cidx;
+    }
+    if i < t.len() {
+        return Err("bad parameter list".into());
+    }
+    Ok((name.to_ascii_lowercase(), formals))
+}
+
+/// The arguments of an invocation, bound to the parameters (`macro_expand`): what each
+/// parameter stands for.
+fn bind(formals: &[Formal], args: &str) -> Result<Vec<String>, String> {
+    let t = scrubbed(args, b",")?;
+    let mut actual = vec![String::new(); formals.len()];
+    let mut given = vec![false; formals.len()];
+    let (mut i, mut pos, mut keyword) = (skip_white(&t, 0), 0, false);
+    while i < t.len() {
+        let mut scan = i;
+        while scan < t.len() && !b" \t,\";()<>=".contains(&t[scan]) {
+            scan += 1;
+        }
+        if scan < t.len() && t[scan] == b'=' {
+            keyword = true;
+            let (name, j) = token(&t, i);
+            if j >= t.len() || t[j] != b'=' {
+                return Err("confusion in formal parameters".into());
+            }
+            let k = (formals.iter().position(|f| f.name == name))
+                .ok_or_else(|| format!("the macro has no parameter `{name}`"))?;
+            if given[k] {
+                return Err(format!("parameter `{name}` given twice"));
+            }
+            let (v, j) = any_string(&t, j + 1);
+            (actual[k], given[k], i) = (v, true, j);
+        } else {
+            if keyword {
+                return Err("positional arguments after keyword ones".into());
+            }
+            let f = formals.get(pos).ok_or("too many arguments")?;
+            if f.vararg {
+                actual[pos] = text(&t[i..]);
+                i = t.len();
+            } else {
+                (actual[pos], i) = any_string(&t, i);
+            }
+            given[pos] = true;
+            pos += 1;
+        }
+        i = skip_comma(&t, i);
+    }
+    for (f, a) in formals.iter().zip(actual.iter_mut()) {
+        if a.is_empty() {
+            if f.req {
+                return Err(format!("missing value for required parameter `{}`", f.name));
+            }
+            a.clone_from(&f.def);
+        }
+    }
+    Ok(actual)
+}
+
+/// The body with the parameters replaced (`macro_expand_body`).  `number` is what `\@` stands
+/// for: `None` in `.irp`, where it is refused.
+fn substitute(body: &str, formals: &[Formal], actual: &[String], number: Option<u32>) -> Result<String, String> {
+    let b = body.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match b.get(i) {
+            // `\(text)` is the text: `\()` separates a parameter from what follows.
+            Some(b'(') => {
+                let close = (b[i..].iter().position(|&c| c == b')')).ok_or("missing `)` after `\\(`")?;
+                out.extend_from_slice(&b[i + 1..i + close]);
+                i += close + 1;
+            }
+            Some(b'@') => {
+                let n = number.ok_or("`\\@` outside a macro is not supported")?;
+                out.extend_from_slice(n.to_string().as_bytes());
+                i += 1;
+            }
+            Some(b'&') => {
+                out.extend_from_slice(b"\\&");
+                i += 1;
+            }
+            _ => {
+                let (name, j) = token(b, i);
+                match formals.iter().position(|f| f.name == name) {
+                    Some(k) => out.extend_from_slice(actual[k].as_bytes()),
+                    None => {
+                        out.push(b'\\');
+                        out.extend_from_slice(name.as_bytes());
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+    Ok(text(&out))
+}
+
+/// A `.rept` count: a number written out (an expression is not evaluated here).
+fn rept_count(s: &str) -> Option<u32> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => s.parse().ok(),
+        None => None,
+    }
+}
+
+/// The directives that open or close a block of lines.
+const BLOCKS: &[&str] = &[".macro", ".endm", ".rept", ".irp", ".irpc", ".endr"];
+
+/// The block directive a line is, if it is one.  Such a directive must be the line's only
+/// statement, without a label (where GNU `as` looks for it).
+fn block_word(full: &str) -> Result<Option<String>, String> {
+    if full.trim_start().starts_with('#') {
+        return Ok(None);
+    }
+    let stmts: Vec<&str> = full.split(';').filter(|s| !s.trim().is_empty()).collect();
+    for (k, stmt) in stmts.iter().enumerate() {
+        let (labels, word, _) = first_word(stmt);
+        if BLOCKS.contains(&word.as_str()) {
+            if k > 0 || labels || stmts.len() > 1 {
+                return Err(format!("`{word}` must be on a line of its own"));
+            }
+            return Ok(Some(word));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Default)]
+struct Expander {
+    macros: HashMap<String, Macro>,
+    /// Macro invocations so far (`\@`).
+    count: u32,
+    out: Vec<(u32, String)>,
+}
+
+impl Expander {
+    /// Whether a statement is for the expansion: `.exitm`, `.purgem`, or an invocation.  A
+    /// macro is named by the first word, whatever its case (GNU `as` folds macro names to
+    /// lower case, both where they are defined and where they are invoked); `name = value`
+    /// is an assignment, not an invocation.
+    fn special(&self, stmt: &str) -> bool {
+        let (_, word, rest) = first_word(stmt);
+        matches!(word.as_str(), ".exitm" | ".purgem") || (self.macros.contains_key(&word) && !rest.starts_with('='))
+    }
+
+    fn emit(&mut self, line: u32, s: String) -> Result<(), String> {
+        if self.out.len() >= MACRO_LINES {
+            return Err("the macros expand to too many lines".into());
+        }
+        self.out.push((line, s));
+        Ok(())
+    }
+
+    /// The lines of a block from `lines[i]` on, up to its end (not included), and where the
+    /// end is.  `macro`: up to the matching `.endm`, nested `.macro` counted; otherwise up to
+    /// the first `.endr`, with no block inside.
+    fn block(lines: &[(u32, String)], mut i: usize, macro_: bool) -> Result<(Vec<String>, usize), String> {
+        let (mut body, mut depth) = (Vec::new(), 0);
+        while i < lines.len() {
+            let (line, full) = &lines[i];
+            let word = block_word(full).map_err(|e| format!("line {line}: `{}`: {e}", full.trim()))?;
+            match (macro_, word.as_deref()) {
+                (true, Some(".macro")) => depth += 1,
+                (true, Some(".endm")) if depth == 0 => return Ok((body, i)),
+                (true, Some(".endm")) => depth -= 1,
+                (false, Some(".endr")) => return Ok((body, i)),
+                (false, Some(w)) => {
+                    return Err(format!(
+                        "line {line}: `{}`: `{w}` inside `.rept` or `.irp` is not supported",
+                        full.trim()
+                    ));
+                }
+                _ => {}
+            }
+            body.push(full.clone());
+            i += 1;
+        }
+        Err(format!("`{}` missing", if macro_ { ".endm" } else { ".endr" }))
+    }
+
+    /// Expand `lines`.  `line` (when given) is the line all of them count as (that of the
+    /// invocation they come from); `in_macro` says whether `.exitm` may end them.
+    fn run(&mut self, lines: &[(u32, String)], depth: usize, in_macro: bool) -> Result<(), String> {
+        if depth > MACRO_DEPTH {
+            return Err("macros nest too deeply".into());
+        }
+        let mut i = 0;
+        while i < lines.len() {
+            let (line, full) = (lines[i].0, &lines[i].1);
+            i += 1;
+            let fail = |s: &str, why: String| format!("line {line}: `{}`: {why}", s.trim());
+            if let Some(word) = block_word(full).map_err(|e| fail(full, e))? {
+                let (_, _, rest) = first_word(full);
+                match word.as_str() {
+                    ".macro" => {
+                        let (name, formals) = macro_header(rest).map_err(|e| fail(full, e))?;
+                        let (body, end) = Self::block(lines, i, true).map_err(|e| fail(full, e))?;
+                        i = end + 1;
+                        if self.macros.contains_key(&name) {
+                            return Err(fail(full, format!("macro `{name}` is already defined")));
+                        }
+                        self.macros.insert(name, Macro { formals, body });
+                    }
+                    ".rept" | ".irp" => {
+                        let (body, end) = Self::block(lines, i, false).map_err(|e| fail(full, e))?;
+                        i = end + 1;
+                        let mut copies = Vec::new();
+                        if word == ".rept" {
+                            let n = rept_count(rest).ok_or_else(|| fail(full, "count".into()))?;
+                            if (n as usize).saturating_mul(body.len()) > MACRO_LINES {
+                                return Err(fail(full, "too many lines".into()));
+                            }
+                            for _ in 0..if body.is_empty() { 0 } else { n } {
+                                copies.extend(body.iter().map(|b| (line, b.clone())));
+                            }
+                        } else {
+                            let t = scrubbed(rest, b",").map_err(|e| fail(full, e))?;
+                            let (name, j) = token(&t, skip_white(&t, 0));
+                            if name.is_empty() {
+                                return Err(fail(full, "parameter name expected".into()));
+                            }
+                            let f = [Formal {
+                                name,
+                                req: false,
+                                vararg: false,
+                                def: String::new(),
+                            }];
+                            let mut j = skip_comma(&t, j);
+                            let mut values = Vec::new();
+                            if j >= t.len() {
+                                values.push(String::new());
+                            }
+                            while j < t.len() {
+                                let (v, k) = any_string(&t, j);
+                                values.push(v);
+                                j = skip_comma(&t, k);
+                            }
+                            for v in values {
+                                for b in &body {
+                                    let s = substitute(b, &f, std::slice::from_ref(&v), None);
+                                    copies.push((line, s.map_err(|e| fail(full, e))?));
+                                }
+                            }
+                        }
+                        self.run(&copies, depth + 1, false)?;
+                    }
+                    w => {
+                        return Err(fail(
+                            full,
+                            format!("`{w}` without its opening directive is not supported"),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if full.trim_start().starts_with('#') {
+                self.emit(line, full.clone())?;
+                continue;
+            }
+            let stmts: Vec<&str> = full.split(';').collect();
+            if !stmts.iter().any(|s| self.special(s)) {
+                self.emit(line, full.clone())?;
+                continue;
+            }
+            for stmt in stmts {
+                if !self.special(stmt) {
+                    self.emit(line, stmt.to_string())?;
+                    continue;
+                }
+                let (labels, s) = split_labels(stmt);
+                if !labels.is_empty() {
+                    self.emit(line, labels.to_string())?;
+                }
+                let (_, word, rest) = first_word(s);
+                match word.as_str() {
+                    ".exitm" if !rest.is_empty() => return Err(fail(stmt, "operands".into())),
+                    ".exitm" if in_macro => return Ok(()),
+                    ".exitm" => return Err(fail(stmt, "`.exitm` outside a macro".into())),
+                    ".purgem" => {
+                        if self.macros.remove(&rest.to_ascii_lowercase()).is_none() {
+                            return Err(fail(stmt, format!("macro `{rest}` is not defined")));
+                        }
+                    }
+                    _ => {
+                        let m = self.macros[&word].clone();
+                        let actual = bind(&m.formals, rest).map_err(|e| fail(stmt, e))?;
+                        let number = self.count;
+                        self.count += 1;
+                        let mut copies = Vec::with_capacity(m.body.len());
+                        for b in &m.body {
+                            let s = substitute(b, &m.formals, &actual, Some(number)).map_err(|e| fail(stmt, e))?;
+                            copies.push((line, s));
+                        }
+                        self.run(&copies, depth + 1, true)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The text with its macros, `.rept` and `.irp` expanded: statements, each with the line of
+/// the text it comes from (for an expansion, that of the invocation).
+fn expand(text: &str) -> Result<Vec<(u32, String)>, String> {
+    let lines: Vec<(u32, String)> = (text.lines().enumerate())
+        .map(|(n, l)| (n as u32 + 1, l.to_string()))
+        .collect();
+    let mut e = Expander::default();
+    e.run(&lines, 0, false)?;
+    Ok(e.out)
+}
+
 /// Parse assembly text.  An error names the line and the statement.
 pub fn parse(text: &str) -> Result<Source, String> {
     let text = strip_comments(text);
@@ -885,8 +1419,7 @@ pub fn parse(text: &str) -> Result<Source, String> {
         locals: HashMap::new(),
     };
     let mut out = Source::default();
-    for (n, full) in text.lines().enumerate() {
-        let line = n as u32 + 1;
+    for (line, full) in expand(&text)? {
         // (A `#` line is the C preprocessor's: a line marker, or a directive that was not run.)
         if full.trim_start().starts_with('#') {
             let rest = full.trim_start()[1..].trim_start();
@@ -1033,10 +1566,19 @@ pub fn parse(text: &str) -> Result<Source, String> {
                         push(Item::Section)
                     }
                     "thumb_func" => {}
+                    // `.thumb_set name, value` gives a symbol a value (as `.set`) and makes it
+                    // a Thumb function: it emits nothing, and a reference to the name is to the
+                    // symbol of the image.
+                    "thumb_set" => {
+                        let a = operands(rest);
+                        if a.len() != 2 || p.symbol(a[0]).is_none() {
+                            return Err(fail("operands".into()));
+                        }
+                    }
                     "global" | "globl" => out.funcs.extend(operands(rest).iter().map(|x| x.to_string())),
                     "type" => {
                         if let Some((name, kind)) = rest.split_once(',')
-                            && kind.contains("function")
+                            && (kind.contains("function") || kind.trim() == "STT_FUNC")
                         {
                             out.funcs.push(name.trim().to_string());
                         }
@@ -1577,5 +2119,108 @@ mod tests {
         assert!(matches!(&s.lines[2].item, Item::Insn(_, Some(Val::Sym(n, 0))) if n == "1\u{1}2"));
         assert!(matches!(&s.lines[5].item, Item::Data(4, Val::Sym(n, 4)) if n == "sym"));
         assert!(matches!(&s.lines[6].item, Item::Data(1, Val::Imm(3))));
+    }
+
+    /// The items of a source, to compare a text with macros with the text written out.
+    fn items(text: &str) -> Vec<String> {
+        let s = parse(text).unwrap_or_else(|e| panic!("{e}"));
+        s.lines.iter().map(|l| format!("{:?}", l.item)).collect()
+    }
+
+    #[test]
+    fn macros() {
+        // A vector table as Trezor writes it.
+        let table = "  .macro add_handler symbol_name:req\n    .word \\symbol_name\n    .weak \\symbol_name\n    \
+                     .thumb_set \\symbol_name, default_handler\n  .endm\n\
+                     vector_table:\n  .word _stack_section_end // linker\n  add_handler reset_handler\n    \
+                     ADD_HANDLER\tNMI_Handler\n";
+        let s = parse(table).unwrap();
+        assert_eq!(
+            items(table),
+            items(
+                "vector_table:\n .word _stack_section_end\n .word reset_handler\n .weak reset_handler\n \
+                 .thumb_set reset_handler, default_handler\n .word NMI_Handler\n"
+            )
+        );
+        // (An expanded statement counts as the line of its invocation.)
+        assert_eq!(s.lines.iter().map(|l| l.line).collect::<Vec<_>>(), [6, 7, 8, 9]);
+
+        // Defaults, keywords, varargs, `\()`, `\@`, blanks between arguments.
+        let m = ".macro m a, b=7, c:vararg\n .word \\a, \\b, \\@\n .byte 1, \\c\n .endm\n\
+                 m 1\n M 2 3 4, 5,6\n m b=9, a=4\n m 5,,\n\
+                 .macro w x\n .word \\x\\()0, \\x\\(1)\n .endm\n w 1\n";
+        assert_eq!(
+            items(m),
+            items(
+                ".word 1, 7, 0\n .byte 1,\n .word 2, 3, 1\n .byte 1, 4, 5,6\n .word 4, 9, 2\n .byte 1,\n\
+                 .word 5, 7, 3\n .byte 1,\n .word 10, 11\n"
+            )
+        );
+
+        // `.exitm`; an invocation inside a body; a macro defined by a macro; `.purgem`; labels
+        // before an invocation.
+        let nested = ".macro inner r\n adds \\r, #1\n .exitm\n adds \\r, #2\n .endm\n\
+                      .macro outer r, s\n inner \\r\n .macro made\n movs \\s, #3\n .endm\n movs \\s, \\r\n .endm\n\
+                      f: outer r0, r1\n lbl: made; nop\n .purgem made\n .purgem inner\n";
+        assert_eq!(
+            items(nested),
+            items("f:\n adds r0, #1\n movs r1, r0\n lbl:\n movs r1, #3\n nop\n")
+        );
+        assert!(parse(&format!("{nested} inner r0\n")).is_err());
+
+        // `.rept` and `.irp`, inside macros too.
+        let rep = ".rept 3\n nop\n .endr\n .irp r, r1, r2 r3\n push {\\r}\n .endr\n\
+                   .macro z n\n .rept \\n\n .word \\@\n .endr\n .endm\n z 2\n z 0\n";
+        assert_eq!(
+            items(rep),
+            items("nop\n nop\n nop\n push {r1}\n push {r2}\n push {r3}\n .word 0\n .word 0\n")
+        );
+
+        // `name = value` is an assignment even where a macro has that name.
+        assert_eq!(items(".macro x\n nop\n .endm\n x = 3\n .byte x\n"), items(".byte 3\n"));
+    }
+
+    #[test]
+    fn macro_errors() {
+        let req = ".macro m a:req, b\n .word \\a\n .endm\n";
+        assert!(parse(&format!("{req} m 1\n")).is_ok());
+        for bad in [
+            // a required argument missing
+            format!("{req} m\n"),
+            format!("{req} m , 2\n"),
+            format!("{req} m b=2\n"),
+            // too many arguments; an unknown or repeated keyword; positional after keyword
+            format!("{req} m 1, 2, 3\n"),
+            format!("{req} m c=1\n"),
+            format!("{req} m a=1, a=2\n"),
+            format!("{req} m a=1, 2\n"),
+            // what the scrubber of GNU `as` would join, quotes and brackets
+            format!("{req} m 4 -1\n"),
+            format!("{req} m (1, 2)\n"),
+            format!("{req} m \"x\"\n"),
+            // blocks not closed, not opened, not alone on their line
+            ".macro m\n nop\n".into(),
+            ".endm\n".into(),
+            ".endr\n".into(),
+            ".rept 2\n nop\n".into(),
+            ".macro m; nop\n .endm\n".into(),
+            "l: .macro m\n .endm\n".into(),
+            ".macro m\n nop; .endm\n".into(),
+            // nesting without end, a macro defined twice, a directive's name
+            ".macro r\n r\n .endm\n r\n".into(),
+            ".macro m\n .endm\n .macro M\n .endm\n".into(),
+            ".macro .word\n .endm\n".into(),
+            // `.exitm` outside a macro; `.purgem` of nothing; `\\@` outside a macro
+            ".exitm\n".into(),
+            ".purgem m\n".into(),
+            ".irp r, 1\n .word \\@\n .endr\n".into(),
+            // what is not supported
+            ".irpc c, 123\n .byte \\c\n .endr\n".into(),
+            ".rept N\n nop\n .endr\n".into(),
+            ".rept 2\n .rept 2\n nop\n .endr\n .endr\n".into(),
+            ".macro m x:frob\n .endm\n".into(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
     }
 }

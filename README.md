@@ -1968,14 +1968,20 @@ routine as an external function, as before.
 Supported: labels, numeric local labels, `.equ`/`.set`, the data directives
 (`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii .asciz
 .string`), `.align .balign .p2align`, `.pool .ltorg`, the directives that
-emit nothing, and the instructions of the Thumb decoder: data processing with
+emit nothing (`.thumb_set` among them), GNU macros (`.macro name params` /
+`.endm` with `p:req`, `p:vararg` and `p=default` parameters, positional and
+keyword arguments, `\p`, `\()` and `\@` in the body, `.exitm`, `.purgem`,
+invocations inside macros), `.rept n` and `.irp p, values` up to `.endr`,
+and the instructions of the Thumb decoder: data processing with
 immediate, register and shifted-register operands, `movw movt mul mla mls udiv
 sdiv`, loads and stores in every addressing mode, `push pop ldm stm`,
 branches, `cbz cbnz`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
 the system instructions of the table below. In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
-without `s` is the flag-setting one. Not supported: macros, conditional
-assembly, expressions beyond symbol ± constant, ARM state, floating point.
+without `s` is the flag-setting one. Not supported: `.irpc`, `.altmacro`,
+macro arguments whose meaning depends on GNU's blank and quote stripping (an
+error, not a guess), conditional assembly, expressions beyond symbol ±
+constant, ARM state, floating point.
 
 **Assembly statements inside a C function** are compared as a block in two
 cases. A statement that never falls through (it ends in `b`, `bx` or
