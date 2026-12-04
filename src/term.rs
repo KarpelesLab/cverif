@@ -1643,6 +1643,14 @@ impl Terms {
                 // Flipping the top bit is adding it.
                 return self.add_const(a, c);
             }
+            // A truth value extended and flipped is the negation extended (`r ^ 1` for `!b`).
+            if c == 1
+                && let Node::ZExt(x) = *self.node(a)
+                && self.width(x) == 1
+            {
+                let n = self.not(x);
+                return self.zext(n, w);
+            }
             return self.intern(Node::Xor(a, b), w);
         }
         if self.is_complement(a, b) {

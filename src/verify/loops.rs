@@ -926,6 +926,12 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
                 _ => return None,
             })
         }
+        EK::LogNot(x) if !p.is_float(x.ty) && p.is_scalar(x.ty) && p.is_scalar(e.ty) => {
+            let v = value_of(ctx, job, sc, mem, x)?;
+            let zero = ctx.tm.konst(ctx.tm.width(v), 0);
+            let z = ctx.tm.eq(v, zero);
+            Some(ctx.tm.zext(z, p.bits(e.ty)))
+        }
         EK::PtrAdd(a, i, size) => {
             let (x, y) = (value_of(ctx, job, sc, mem, a)?, value_of(ctx, job, sc, mem, i)?);
             if ctx.tm.width(x) != 32 {
@@ -952,6 +958,9 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
                 simple(p, a) && simple(p, b)
             }
             EK::PtrAdd(a, b, _) => simple(p, a) && simple(p, b),
+            // (`!flag` passed on, as a tail call that turns into a loop does with a negated
+            // parameter: the machine code keeps the negation in a register)
+            EK::LogNot(x) => simple(p, x),
             _ => false,
         }
     }
@@ -992,7 +1001,7 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
                 out.push(a);
             }
             EK::Load(x) if !matches!(x.kind, EK::Local(_)) => out.push(e.clone()),
-            EK::Bin(..) | EK::PtrAdd(..) => out.push(e.clone()),
+            EK::Bin(..) | EK::PtrAdd(..) | EK::LogNot(_) => out.push(e.clone()),
             EK::Cast(x) if !matches!(x.kind, EK::Const(_)) && p.is_scalar(e.ty) && p.bits(e.ty) != p.bits(x.ty) => {
                 out.push(e.clone())
             }
@@ -2228,6 +2237,7 @@ fn build_cut(
         }
     }
     let mut asks = 0;
+    let mut pinned_asks = 0;
     for (i, l) in m_locs.iter_mut().enumerate() {
         let w = l.width();
         let steady = mv2.as_ref().is_none_or(|v| v[i] == mv1[i]);
@@ -2305,6 +2315,39 @@ fn build_cut(
                 }
             }
         }
+        // A frame cell that holds a constant at every arrival seen, which a variable (or an
+        // expression) of the source has on the path explored only because the path's
+        // conditions pin it: a flag the compiler spilled where the path had tested it, and
+        // that other paths into the loop store another value of.
+        if steady && matches!(l.place, Place::Mem { .. }) && ctx.tm.as_const(mv1[i]).is_some() && pinned_asks < 16 {
+            let vals: Vec<(bool, usize, T)> = (cv1.iter().enumerate().map(|(j, &c)| (true, j, c)))
+                .chain(ev1.iter().enumerate().filter_map(|(k, e)| e.map(|e| (false, k, e))))
+                .collect();
+            for (loc, j, c) in vals {
+                if ctx.tm.as_const(c).is_some()
+                    || ctx.tm.width(c) > w
+                    || ctx.mentions_uninit(c)
+                    || pinned_asks >= 16
+                    || cv2.as_ref().is_some_and(|c2| loc && c2[j] != c)
+                {
+                    continue;
+                }
+                let view = if ctx.tm.width(c) == w { View::Same } else { View::Zext };
+                let Some(t) = apply_view(ctx, c, view, w) else {
+                    continue;
+                };
+                // (not the constant in the model of the path explored: not pinned to it)
+                if let Some(env) = &ex.env
+                    && Some(ctx.tm.eval(t, env, &mut HashMap::new())) != ctx.tm.as_const(mv1[i])
+                {
+                    continue;
+                }
+                pinned_asks += 1;
+                if same_on_path(ctx, ex, t, mv1[i]) {
+                    l.cands.push(if loc { Cand::Rel(j, view) } else { Cand::Val(j, view) });
+                }
+            }
+        }
         // A scaled copy of a source variable that does not move: an index kept as a byte
         // offset across a call.
         if w == 32 && steady {
@@ -2320,6 +2363,50 @@ fn build_cut(
                     }
                 }
             }
+        }
+        // A scaled source variable plus another variable or the value of an expression, and
+        // a constant, none of which moves: the end of an array kept as a pointer (`&a[n]`)
+        // where `a` and `n` are not the same on every entry to the loop (a loop inside an
+        // outer one, or inside a loop made of tail calls).
+        if w == 32
+            && steady
+            && !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)))
+            && let Node::Sum(ts, _) = ctx.tm.node(mv1[i]).clone()
+            && ts.len() >= 2
+        {
+            let mut more = Vec::new();
+            for &(t, a) in &ts {
+                if ![2u64, 4, 8].contains(&a) {
+                    continue;
+                }
+                let Some(j) = (0..cv1.len()).find(|&j| cv1[j] == t && cv2.as_ref().is_none_or(|c2| c2[j] == t)) else {
+                    continue;
+                };
+                let scaled = ctx.tm.scale(t, a);
+                let b = ctx.tm.sub(mv1[i], scaled);
+                for (k, &ck) in cv1.iter().enumerate() {
+                    if k != j
+                        && ctx.tm.width(ck) == 32
+                        && ctx.tm.as_const(ck).is_none()
+                        && cv2.as_ref().is_none_or(|c2| c2[k] == ck)
+                        && let Some(d) = ctx.tm.const_diff(b, ck)
+                    {
+                        more.push(Cand::Lin2(j, View::Same, a, Base::Loc(k), d));
+                    }
+                }
+                for (k, &ek) in ev1.iter().enumerate() {
+                    if let Some(ek) = ek
+                        && ctx.tm.width(ek) == 32
+                        && ctx.tm.as_const(ek).is_none()
+                        && ev2.as_ref().is_none_or(|e| e[k] == Some(ek))
+                        && let Some(d) = ctx.tm.const_diff(b, ek)
+                    {
+                        more.push(Cand::Lin2(j, View::Same, a, Base::Expr(k), d));
+                    }
+                }
+            }
+            more.truncate(4);
+            l.cands.extend(more);
         }
         // Equal to the value of an expression of the source at every arrival seen.
         if matches!(l.place, Place::Reg(_)) || w == 32 {
@@ -2498,6 +2585,24 @@ fn build_cut(
             if a >= 2 && ctx.tm.width(cv1[j]) == 32 && !scaled.contains(&(j, a)) {
                 scaled.push((j, a));
             }
+        }
+    }
+    // The same for a pointer kept as `base + a * index` and one kept as `base + a * bound`
+    // (the end of an array), with the same base and scale: the binary compares the two
+    // pointers where the source compares index and bound, the same test only if neither
+    // wraps round when scaled.
+    let lin2: Vec<(usize, u64, Base)> = (m_locs.iter())
+        .flat_map(|l| l.cands.iter())
+        .filter_map(|c| match *c {
+            Cand::Lin2(j, View::Same, a, base, _) if (2..=8).contains(&a) && ctx.tm.width(cv1[j]) == 32 => {
+                Some((j, a, base))
+            }
+            _ => None,
+        })
+        .collect();
+    for &(j, a, base) in &lin2 {
+        if lin2.iter().any(|&(k, b, base2)| k != j && b == a && base2 == base) && !scaled.contains(&(j, a)) {
+            scaled.push((j, a));
         }
     }
     for (j, a) in scaled {
@@ -3833,8 +3938,23 @@ impl Lazy {
             return false;
         }
         let saved = std::mem::take(&mut ctx.decisions);
-        ctx.decisions = saved[..at].to_vec();
-        let ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, block);
+        // The prefix runs the source to its second arrival at the first candidate block, and
+        // where the binary cannot be stopped after the same events there (the block follows a
+        // call the binary's loop head comes before, as at the head of a loop made of tail
+        // calls, whose test calls a function), to its second arrival at the head.
+        let mut ex = None;
+        let stops = if l.head == block {
+            vec![block]
+        } else {
+            vec![block, l.head]
+        };
+        for stop in stops {
+            ctx.decisions = saved[..at].to_vec();
+            ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop);
+            if ex.is_some() {
+                break;
+            }
+        }
         ctx.decisions = saved;
         let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
         let Some(ex) = ex else {
@@ -3871,6 +3991,7 @@ impl Lazy {
         };
         if debug {
             eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
+            show_cut(ctx, &cut);
         }
         self.blocks.push(block);
         self.cuts.push(cut);

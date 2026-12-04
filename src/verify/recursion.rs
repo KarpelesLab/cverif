@@ -1,6 +1,7 @@
 //! Self-recursive tail calls, as the compiler turns them into a loop.
 //!
-//! A function whose recursive calls are tail calls (`return f(x, y);`), or tail calls combined
+//! A function whose recursive calls are tail calls (`return f(x, y);`, or in a `void` function
+//! `f(x, y);` followed by nothing but the return), or tail calls combined
 //! with an associative and commutative operation on an unsigned value (`return n * f(n - 1);`,
 //! which compilers rewrite with an accumulator), computes the same as the function with each
 //! such call replaced by a jump back to the start with the new parameter values.  The rewritten
@@ -19,7 +20,7 @@
 //!   modulo 2^n and for the bitwise operations; signed arithmetic, where regrouping could move
 //!   an overflow, is not rewritten.
 
-use crate::c::ast::{BinOp, Block, Body, EK, Expr, Local, Op, OpKind, Program, Term, TypeId};
+use crate::c::ast::{BinOp, Block, Body, EK, Expr, Local, Op, OpKind, Program, Term, Type, TypeId};
 
 fn mk(kind: EK, ty: TypeId, like: &Expr) -> Expr {
     Expr {
@@ -173,14 +174,44 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
     if all_exprs().any(takes_local_address) {
         return None;
     }
-    // Tail calls: (block, accumulated operation and its other operand, arguments).
-    type Tail<'x> = (usize, Option<(BinOp, &'x Expr)>, &'x [Expr]);
+    // Tail calls: (block, accumulated operation and its other operand, arguments, the call,
+    // its coverage point, whether it is a statement whose op ends the block).
+    type Tail<'x> = (usize, Option<(BinOp, &'x Expr)>, &'x [Expr], &'x Expr, u32, bool);
     let mut tails: Vec<Tail> = Vec::new();
     let mut acc_op: Option<BinOp> = None;
+    let void = matches!(prog.ty(prog.unqual(ret)), Type::Void);
+    // A block that returns from a `void` function: `return;`, the end of the body, or a jump
+    // to an empty block that does.
+    let returns_void = |mut b: usize| {
+        for _ in 0..body.blocks.len() {
+            match &body.blocks[b].term {
+                Term::Ret(None) => return true,
+                Term::Jump(t) if body.blocks[*t].ops.is_empty() => b = *t,
+                _ => return false,
+            }
+        }
+        false
+    };
     for (i, b) in body.blocks.iter().enumerate() {
+        // `f(...); return;` in a `void` function: the call's value (none) is discarded and
+        // nothing is done after it but the return, as with `return f(...);`.
+        if void
+            && returns_void(i)
+            && let Some(op) = b.ops.last()
+            && let OpKind::Eval(e) = &op.kind
+        {
+            let call = match &e.kind {
+                EK::Cast(x) => x,
+                _ => e,
+            };
+            if let Some(args) = self_call(call, fid) {
+                tails.push((i, None, args, call, op.cov, true));
+            }
+            continue;
+        }
         let Term::Ret(Some(e)) = &b.term else { continue };
         if let Some(args) = self_call(e, fid) {
-            tails.push((i, None, args));
+            tails.push((i, None, args, e, b.term_cov, false));
             continue;
         }
         let EK::Bin(op, x, y) = &e.kind else { continue };
@@ -202,7 +233,7 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
             continue;
         }
         acc_op = Some(*op);
-        tails.push((i, Some((*op, other)), args));
+        tails.push((i, Some((*op, other)), args, e, b.term_cov, false));
     }
     if tails.is_empty() || tails.iter().any(|t| t.2.len() != f.nparams) {
         return None;
@@ -224,8 +255,7 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
     if acc_op.is_some() && (0..body.blocks.len()).any(|b| reach[b] && matches!(body.blocks[b].term, Term::Ret(None))) {
         return None;
     }
-    let cov = body.blocks[tails[0].0].term_cov;
-    if cov == crate::c::lower::NO_COV {
+    if tails.iter().any(|t| t.4 == crate::c::lower::NO_COV) {
         return None;
     }
     let mut locals: Vec<Local> = f.locals.clone();
@@ -247,13 +277,10 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
         });
         locals.len() as u32 - 1
     });
-    let like = match &body.blocks[tails[0].0].term {
-        Term::Ret(Some(e)) => e.clone(),
-        _ => unreachable!("a tail call returns a value"),
-    };
+    let like = tails[0].3.clone();
     let var = |i: u32| mk(EK::Local(i), locals[i as usize].ty, &like);
     let load = |i: u32| mk(EK::Load(Box::new(var(i))), locals[i as usize].ty, &like);
-    let assign = |i: u32, v: Expr| Op {
+    let assign = |i: u32, v: Expr, cov: u32| Op {
         kind: OpKind::Eval(mk(
             EK::Assign(Box::new(var(i)), Box::new(v)),
             locals[i as usize].ty,
@@ -292,7 +319,7 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
             BinOp::And => crate::term::mask(bits),
             _ => 0,
         };
-        entry_ops.push(assign(a, mk(EK::Const(identity), ret, &like)));
+        entry_ops.push(assign(a, mk(EK::Const(identity), ret, &like), tails[0].4));
     }
     let old_entry = std::mem::replace(
         &mut blocks[0],
@@ -305,8 +332,12 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
     );
     blocks.push(old_entry);
     let at = |i: usize| if i == 0 { start } else { i };
-    for &(i, with, args) in &tails {
+    for &(i, with, args, _, cov, stmt) in &tails {
         let b = &mut blocks[at(i)];
+        if stmt {
+            // (the call statement itself becomes the assignments and the jump)
+            b.ops.pop();
+        }
         for (k, a) in args.iter().enumerate() {
             let ty = params[k];
             let v = if a.ty == ty {
@@ -314,14 +345,14 @@ pub(crate) fn tail_calls_as_loop(prog: &Program, fid: u32) -> Option<Program> {
             } else {
                 mk(EK::Cast(Box::new(a.clone())), ty, a)
             };
-            b.ops.push(assign(temps[k], v));
+            b.ops.push(assign(temps[k], v, cov));
         }
         if let (Some((op, other)), Some(a)) = (with, acc) {
             let v = mk(EK::Bin(op, Box::new(load(a)), Box::new(other.clone())), ret, other);
-            b.ops.push(assign(a, v));
+            b.ops.push(assign(a, v, cov));
         }
         for (k, &t) in temps.iter().enumerate() {
-            b.ops.push(assign(k as u32, load(t)));
+            b.ops.push(assign(k as u32, load(t), cov));
         }
         b.term = Term::Jump(start);
     }
