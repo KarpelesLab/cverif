@@ -805,3 +805,54 @@ fn atomics() {
         );
     }
 }
+
+/// trezor-crypto's SHA-256 compression function (rounds in loops, -O3, the stack protector)
+/// and SHA-512's double-word arithmetic are proved within the test budget, without the
+/// solver deciding a whole hash: the C side's rotations meet `ror` after any number of rounds,
+/// the extracts of the state are not walked once per path through the rounds, and 64-bit
+/// additions done in halves meet the source's.  A wrong rotation, a wrong schedule word late
+/// in the rounds and a wrong 64-bit sum are differences.
+#[test]
+fn sha2_rounds() {
+    let src = corpus("sha2.c");
+    // (Trezor One's core and level.  Other cores and levels schedule the rounds so that the
+    // state at return is still left to the solver: not proved yet.)
+    for cc in [&GCC_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        // (trezor-crypto's sha2.c is built at -O3.  At -Os the rounds stay a loop whose
+        // state at return the solver is left to decide: not proved yet.)
+        for opt in ["-O3", "-O2"] {
+            let flags = [opt, "-fstack-protector-all", "-DMUTANT=0"];
+            let r = check(&build(cc, &src, &flags), &src);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in [
+                (1, "sha256_Transform"),
+                (2, "sha256_Transform"),
+                (3, "sha512_t1"),
+                (4, "sha512_t1"),
+            ] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
