@@ -1074,7 +1074,7 @@ fn may_point_private_besides(ctx: &Ctx, t: T, allowed: &[T]) -> bool {
         {
             continue;
         }
-        stack.extend(crate::bv::Prover::children_of(ctx.tm.node(x)));
+        crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
     }
     false
 }
@@ -3183,7 +3183,7 @@ fn low_bits_tested(ctx: &Ctx, pc: &[T]) -> HashSet<T> {
             }
             _ => {}
         }
-        stack.extend(crate::bv::Prover::children_of(node));
+        crate::bv::Prover::push_children(node, &mut stack);
     }
     out
 }

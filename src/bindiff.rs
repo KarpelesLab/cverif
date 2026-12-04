@@ -792,7 +792,7 @@ impl Layout {
                     return true;
                 }
             }
-            stack.extend(crate::bv::Prover::children_of(n));
+            crate::bv::Prover::push_children(n, &mut stack);
         }
         false
     }

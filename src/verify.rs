@@ -1702,7 +1702,7 @@ fn bind_dangling(
             // (Where a read of never-written memory reads is no value computed from the address.)
             let n = ctx.tm.node(x);
             if !matches!(n, crate::term::Node::Load(m, _) if *m >= crate::sym::UNINIT_EPOCH) {
-                stack.extend(crate::bv::Prover::children_of(n));
+                crate::bv::Prover::push_children(n, &mut stack);
             }
         }
         let Some(base) = found else { return Ok(()) };
@@ -2294,7 +2294,7 @@ fn slot_candidates(ctx: &mut Ctx, job: &Job, b: T) -> Vec<i64> {
         }
         let n = ctx.tm.node(x);
         if !matches!(n, crate::term::Node::Load(..)) {
-            stack.extend(crate::bv::Prover::children_of(n));
+            crate::bv::Prover::push_children(n, &mut stack);
         }
     }
     out
@@ -3233,7 +3233,7 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
         if matches!(ctx.tm.node(t), crate::term::Node::Load(..)) || ctx.mentions_private(t) {
             return Err(not_a_value());
         }
-        stack.extend(crate::bv::Prover::children_of(ctx.tm.node(t)));
+        crate::bv::Prover::push_children(ctx.tm.node(t), &mut stack);
     }
     Ok(r0)
 }

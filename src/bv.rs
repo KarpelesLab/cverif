@@ -80,6 +80,8 @@ pub struct Prover {
     circ: FxHashMap<T, Circuit>,
     /// The circuits being recorded, innermost last.
     rec: Vec<(Vec<u32>, Vec<T>)>,
+    /// Empty buffers for the next record (see `blast`).
+    rec_spare: (Vec<u32>, Vec<T>),
     syms: Vec<(u32, Vec<Lit>)>,
     /// By memory snapshot; ordered, so that refinements are added in the same order on every run.
     loads: BTreeMap<u32, Vec<LoadByte>>,
@@ -248,6 +250,7 @@ impl Prover {
             sum_cache: FxHashMap::default(),
             circ: FxHashMap::default(),
             rec: Vec::new(),
+            rec_spare: Default::default(),
             syms: Vec::new(),
             loads: BTreeMap::new(),
             load_index: FxHashMap::default(),
@@ -718,21 +721,37 @@ impl Prover {
 
     /// The terms whose circuits that of `t` is made from.
     fn deps(tm: &Terms, t: T) -> Vec<T> {
+        let mut out = Vec::new();
+        Self::push_deps(tm, t, &mut out);
+        out
+    }
+
+    /// Append `deps(tm, t)` to `out`.
+    fn push_deps(tm: &Terms, t: T, out: &mut Vec<T>) {
         if let Node::Eq(a, b) | Node::Ult(a, b) | Node::Slt(a, b) = *tm.node(t)
             && tm.as_const(b).is_some()
             && let Node::Sum(ts, _) = tm.node(a)
         {
-            return ts.iter().map(|x| x.0).collect();
+            out.extend(ts.iter().map(|x| x.0));
+            return;
         }
-        Self::children_of(tm.node(t))
+        Self::push_children(tm.node(t), out)
     }
 
     // ----- term translation -------------------------------------------------
 
     pub fn children_of(n: &Node) -> Vec<T> {
+        let mut out = Vec::new();
+        Self::push_children(n, &mut out);
+        out
+    }
+
+    /// Append the operands of `n` to `out`, in the order of [`Prover::children_of`] (without
+    /// allocating a vector of them).
+    pub(crate) fn push_children(n: &Node, out: &mut Vec<T>) {
         match n {
-            Node::Const(_) | Node::Sym(_) => vec![],
-            Node::Sum(ts, _) => ts.iter().map(|x| x.0).collect(),
+            Node::Const(_) | Node::Sym(_) => {}
+            Node::Sum(ts, _) => out.extend(ts.iter().map(|x| x.0)),
             Node::Mul(a, b)
             | Node::UDiv(a, b)
             | Node::SDiv(a, b)
@@ -745,47 +764,51 @@ impl Prover {
             | Node::Eq(a, b)
             | Node::Ult(a, b)
             | Node::Slt(a, b)
-            | Node::Concat(a, b) => vec![*a, *b],
+            | Node::Concat(a, b) => out.extend([*a, *b]),
             Node::Fp(op, a, b) => {
+                out.push(*a);
                 if op.is_binary() {
-                    vec![*a, *b]
-                } else {
-                    vec![*a]
+                    out.push(*b);
                 }
             }
-            Node::Ite(c, a, b) | Node::Fma(c, a, b) => vec![*c, *a, *b],
+            Node::Ite(c, a, b) | Node::Fma(c, a, b) => out.extend([*c, *a, *b]),
             Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Load(_, a) | Node::Clz(a) => {
-                vec![*a]
+                out.push(*a)
             }
         }
     }
 
     pub fn blast(&mut self, tm: &mut Terms, root: T) -> Vec<Lit> {
         let mut stack = vec![root];
+        let mut missing = Vec::new();
         while let Some(&t) = stack.last() {
             if self.bits.contains_key(&t) {
                 stack.pop();
                 continue;
             }
-            let missing: Vec<T> = Self::deps(tm, t)
-                .into_iter()
-                .filter(|k| !self.bits.contains_key(k))
-                .collect();
+            Self::push_deps(tm, t, &mut missing);
+            missing.retain(|k| !self.bits.contains_key(k));
             if !missing.is_empty() {
-                stack.extend(missing);
+                stack.append(&mut missing);
                 continue;
             }
             if self.sat.num_vars() as usize > CIRCUIT_CAP || self.sat.num_clauses() > 2 * CIRCUIT_CAP {
                 self.overflow = true;
             }
-            self.rec.push(Default::default());
+            // (The record is made in buffers kept from one term to the next, and copied out
+            // at its exact size: it grows a variable at a time.)
+            let (vars, terms) = std::mem::take(&mut self.rec_spare);
+            self.rec.push((vars, terms));
             let b = if self.overflow {
                 (0..tm.width(t)).map(|_| self.fresh()).collect()
             } else {
                 self.blast_node(tm, t)
             };
-            let (vars, terms) = self.rec.pop().expect("pushed");
-            self.circ.insert(t, (vars.into(), terms.into()));
+            let (mut vars, mut terms) = self.rec.pop().expect("pushed");
+            self.circ.insert(t, (vars.as_slice().into(), terms.as_slice().into()));
+            vars.clear();
+            terms.clear();
+            self.rec_spare = (vars, terms);
             assert!(
                 b.len() == tm.width(t) as usize,
                 "ill-formed term: {} has {} bits but is encoded in {}",
@@ -1640,7 +1663,7 @@ impl Prover {
                 vars.extend_from_slice(vs);
                 stack.extend_from_slice(ts);
             }
-            stack.extend(Self::children_of(tm.node(t)));
+            Self::push_children(tm.node(t), &mut stack);
         }
         if vars.len() * 4 > total * 3 {
             return None;
@@ -1681,7 +1704,7 @@ impl Prover {
                     }
                 }
             }
-            stack.extend(Self::children_of(tm.node(t)));
+            Self::push_children(tm.node(t), &mut stack);
         }
         true
     }
@@ -1773,7 +1796,7 @@ impl Prover {
                 Node::Load(..) => 16 * w,
                 _ => w,
             };
-            stack.extend(Self::children_of(tm.node(t)));
+            Self::push_children(tm.node(t), &mut stack);
             if seen.len() > 200_000 {
                 *cone = usize::MAX;
                 return None;

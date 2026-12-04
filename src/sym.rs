@@ -534,7 +534,7 @@ impl Ctx {
             {
                 return true;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
     }
@@ -1107,7 +1107,7 @@ impl Ctx {
             if matches!(node, crate::term::Node::Load(..)) {
                 n += 1;
             }
-            stack.extend(Prover::children_of(node));
+            Prover::push_children(node, &mut stack);
         }
         n
     }
@@ -1331,7 +1331,7 @@ impl Ctx {
                 // (What a load yields does not depend on how its address is written.)
                 continue;
             }
-            stack.extend(Prover::children_of(n));
+            Prover::push_children(n, &mut stack);
         }
         None
     }
@@ -1454,7 +1454,7 @@ impl Ctx {
                 Node::Fp(..) | Node::Fma(..) => return true,
                 _ => {}
             }
-            stack.extend(crate::bv::Prover::children_of(node));
+            crate::bv::Prover::push_children(node, &mut stack);
         }
         false
     }
@@ -1624,7 +1624,7 @@ impl Ctx {
             {
                 return true;
             }
-            stack.extend(Prover::children_of(n));
+            Prover::push_children(n, &mut stack);
         }
         false
     }
@@ -1786,7 +1786,7 @@ impl Ctx {
             if matches!(n, Node::Load(m, ..) if *m == UNINIT_EPOCH) {
                 continue;
             }
-            stack.extend(Prover::children_of(n));
+            Prover::push_children(n, &mut stack);
         }
         false
     }
@@ -2226,7 +2226,7 @@ impl Ctx {
             {
                 return true;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
     }
@@ -2245,7 +2245,7 @@ impl Ctx {
             if self.unspecified.contains(&x) {
                 return true;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
     }
@@ -2261,7 +2261,7 @@ impl Ctx {
             if !seen.insert(y) {
                 continue;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+            crate::bv::Prover::push_children(self.tm.node(y), &mut stack);
         }
         false
     }
@@ -2278,7 +2278,7 @@ impl Ctx {
             if matches!(self.tm.node(y), crate::term::Node::Load(..)) || self.births.contains_key(&y) {
                 return false;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(y)));
+            crate::bv::Prover::push_children(self.tm.node(y), &mut stack);
         }
         true
     }
@@ -2294,7 +2294,7 @@ impl Ctx {
             if self.private_bases.contains(&x) && !self.bound.contains(&x) {
                 return true;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
     }
@@ -2316,7 +2316,7 @@ impl Ctx {
             if matches!(n, crate::term::Node::Load(m, _) if *m >= UNINIT_EPOCH) {
                 continue;
             }
-            stack.extend(crate::bv::Prover::children_of(n));
+            crate::bv::Prover::push_children(n, &mut stack);
         }
         false
     }
@@ -2341,7 +2341,7 @@ impl Ctx {
             if matches!(n, Node::Load(..)) {
                 continue;
             }
-            stack.extend(Prover::children_of(n));
+            Prover::push_children(n, &mut stack);
         }
         out
     }
@@ -2357,7 +2357,7 @@ impl Ctx {
             if self.private_bases.contains(&x) {
                 return true;
             }
-            stack.extend(crate::bv::Prover::children_of(self.tm.node(x)));
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
     }
