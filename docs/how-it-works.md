@@ -9,6 +9,19 @@ the two sides usually arrive at the *same* term. What normalisation cannot
 settle goes to a built-in prover: terms are bit-blasted into an incremental
 CDCL SAT solver.
 
+Some normal forms are there because the solver alone cannot decide them on large
+terms. A 64-bit value is kept in the 32-bit words a Cortex-M holds it in: a 64-bit
+sum keeps each summand as its two words, and the carries of an `adds`/`adc` chain
+are the high word of the sum of the low words whichever way the compiler associated
+the additions, so double-word arithmetic meets the source's without the solver
+deciding an adder. Rotations written with shifts meet the rotate instruction after
+any number of rounds of a hash, chains of exclusive ors are put in one order, and a
+field of a very deep term is kept as a field rather than copied at that width (each
+rotation of SHA-256's state would otherwise copy all the earlier rounds).
+`sha256_Transform` (64 rounds) is proved in about 10 000 work units this way; SHA-512's
+transform is not yet (from the second round on the two sides still differ in form, and
+the solver is left the whole state).
+
 For each path through the C function, the machine code is executed under that
 path's condition; where the machine code branches on something the condition
 does not determine, both directions are explored. At the end of every path —
