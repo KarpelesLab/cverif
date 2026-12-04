@@ -1809,6 +1809,22 @@ impl Prover {
         self.sat.deadline = deadline;
     }
 
+    /// Start again with a solver that holds no circuit yet, configured as this one (checked,
+    /// certified), its effort so far and the certification record carried over.  Every
+    /// question asked of a solver pays for propagating through the circuits of all the terms
+    /// asked about before; after a stage of work whose questions are done with, the next
+    /// stage's are as cheap as if it came first.  The answers are those of any solver.
+    pub fn renew(&mut self) {
+        let mut fresh = Prover::build(self.checked, self.checker.is_some());
+        fresh.rom = std::mem::take(&mut self.rom);
+        fresh.budget = self.budget;
+        fresh.no_candidates = self.no_candidates;
+        fresh.cert = std::mem::take(&mut self.cert);
+        fresh.absorb(self);
+        fresh.set_limits(self.prop_limit, self.sat.deadline);
+        *self = fresh;
+    }
+
     /// Count the effort another prover spent (one used for a while in this one's place) as
     /// this one's: the work measured by `counters` goes on from where it was plus that.
     pub fn absorb(&mut self, other: &Prover) {

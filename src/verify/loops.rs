@@ -5458,6 +5458,11 @@ fn prove_loops(
             let more = ctx.work() + whole.0.saturating_sub(work0) / 2;
             ctx.set_budget(whole.0.max(more), whole.1, whole.2);
             ctx.prover.forget_unknown();
+            if !tried.is_empty() {
+                // (with a solver that holds none of the circuits of the attempts before:
+                // this stage's questions do not pay for theirs)
+                ctx.prover.renew();
+            }
         }
         let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
             let mut all = cuts.clone();
