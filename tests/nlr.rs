@@ -221,46 +221,64 @@ fn internal_function_given_narrow_values() {
 /// each jump back, and a volatile local read after the jump changes inside the loop.  Never
 /// rejected; `counted_loop` (a volatile counter kept across the jump back) is proved by
 /// induction everywhere, `plain` at `-Os`; no binary with one change is proved.
-#[test]
-fn protected_loops() {
+/// (One test per configuration, so that they run in parallel.)
+fn protected_loops(config: &[&str]) {
     let src = corpus("vmloop.c");
-    for config in CONFIGS {
-        if !have(config[0]) {
-            continue;
-        }
-        let r = check(&build(&src, config, 0), &src);
-        for f in ["interp", "plain", "counted_loop"] {
-            assert!(
-                matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
-                "{config:?}: {f}\n{}",
-                describe(&r)
-            );
-        }
-        assert_eq!(
-            *status(&r, "counted_loop"),
-            Status::Proved,
-            "{config:?}\n{}",
+    if !have(config[0]) {
+        return;
+    }
+    let r = check(&build(&src, config, 0), &src);
+    for f in ["interp", "plain", "counted_loop"] {
+        assert!(
+            matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+            "{config:?}: {f}\n{}",
             describe(&r)
         );
-        if config.contains(&"-Os") {
-            assert_eq!(*status(&r, "plain"), Status::Proved, "{config:?}\n{}", describe(&r));
-        }
-        for (mutant, f) in [
-            (1, "interp"),
-            (2, "interp"),
-            (3, "interp"),
-            (4, "interp"),
-            (5, "interp"),
-            (6, "interp"),
-            (7, "plain"),
-            (8, "counted_loop"),
-        ] {
-            let r = check(&build(&src, config, mutant), &src);
-            assert!(
-                !matches!(status(&r, f), Status::Proved),
-                "{config:?} mutant {mutant}: {f}\n{}",
-                describe(&r)
-            );
-        }
     }
+    assert_eq!(
+        *status(&r, "counted_loop"),
+        Status::Proved,
+        "{config:?}\n{}",
+        describe(&r)
+    );
+    if config.contains(&"-Os") {
+        assert_eq!(*status(&r, "plain"), Status::Proved, "{config:?}\n{}", describe(&r));
+    }
+    for (mutant, f) in [
+        (1, "interp"),
+        (2, "interp"),
+        (3, "interp"),
+        (4, "interp"),
+        (5, "interp"),
+        (6, "interp"),
+        (7, "plain"),
+        (8, "counted_loop"),
+    ] {
+        let r = check(&build(&src, config, mutant), &src);
+        assert!(
+            !matches!(status(&r, f), Status::Proved),
+            "{config:?} mutant {mutant}: {f}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+#[test]
+fn protected_loops_gcc_m3_os() {
+    protected_loops(CONFIGS[0]);
+}
+
+#[test]
+fn protected_loops_gcc_m0plus_o2() {
+    protected_loops(CONFIGS[1]);
+}
+
+#[test]
+fn protected_loops_clang_m0plus_os() {
+    protected_loops(CONFIGS[2]);
+}
+
+#[test]
+fn protected_loops_clang_m3_o2() {
+    protected_loops(CONFIGS[3]);
 }
