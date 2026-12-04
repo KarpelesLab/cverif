@@ -153,6 +153,8 @@ const TYPE_KEYWORDS: &[&str] = &[
 pub const VA_LIST: &str = "__va_list";
 
 const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
+    // `DECLASSIFY` of `cverif.h` (see `crate::ct`): the value of its operand.
+    ("__cverif_declassify", ULLONG, &[ULLONG]),
     ("__builtin_bswap16", USHORT, &[USHORT]),
     ("__builtin_bswap32", UINT, &[UINT]),
     ("__builtin_bswap64", ULLONG, &[ULLONG]),

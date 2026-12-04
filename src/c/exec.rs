@@ -2506,6 +2506,9 @@ pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     pub mem: Mem,
     pub events: Vec<Event>,
+    /// Values the path declassifies (`__cverif_declassify`, the `DECLASSIFY` of `cverif.h`),
+    /// each with the path condition where it does (see `ct::Checker::declassify`).
+    pub declassified: Vec<(T, Vec<T>)>,
     /// Calls that may return twice, made from an activation that has since ended: (index of
     /// the event, number of events made when the activation ended).  A second return after
     /// that is undefined (C11 7.13.2.1p2).
@@ -3059,6 +3062,7 @@ impl<'a> CExec<'a> {
             env,
             mem: Mem::default(),
             events: Vec::new(),
+            declassified: Vec::new(),
             rt_ended: Vec::new(),
             fell_off: false,
             rt_open: Vec::new(),
@@ -5342,6 +5346,7 @@ impl<'a> CExec<'a> {
         // such as an `abs` of the program's own on bytes, is not the library function: its
         // calls are calls.  The `__builtin_` ones have the types the compiler gives them.)
         let as_library = f.name.starts_with("__builtin_")
+            || f.name.starts_with("__cverif_")
             || f.name.starts_with("fabs")
             || matches!(&*f.name, "llabs" | "imaxabs" | "ffsll")
             || (vals.iter().all(|v| ctx.tm.width(v.0) == 32) && (ret_ty == VOID || p.bits(ret_ty) == 32));
@@ -5351,6 +5356,11 @@ impl<'a> CExec<'a> {
             &*f.name
         } {
             "__builtin_unreachable" => return Err(Stop::Undefined),
+            // The value itself; that it may be revealed concerns only constant-time checking.
+            "__cverif_declassify" if vals.len() == 1 => {
+                self.declassified.push((vals[0].0, ctx.pc.clone()));
+                return Ok(vals[0].0);
+            }
             // Memory barriers: the `dmb ish` compilers emit for them, ordered with memory.
             "__sync_synchronize" => {
                 self.fence(ctx);

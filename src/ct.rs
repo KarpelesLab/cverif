@@ -373,6 +373,8 @@ impl Spec {
             unsupported: None,
             steps: false,
             predicated: false,
+            declassified: Vec::new(),
+            released: Vec::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -509,6 +511,11 @@ pub struct Checker {
     /// An instruction of an IT block was executed as a select (which the equivalence proof of
     /// some code cannot follow).
     pub predicated: bool,
+    /// What the source declassifies on this path: (value, the source's path condition where it
+    /// does), as the first copy computes them (see [`Checker::declassify`]).
+    declassified: Vec<(T, Vec<T>)>,
+    /// The hypotheses they give for the second copy.
+    released: Vec<T>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -543,6 +550,53 @@ impl Checker {
                 let s = self.shadow_of(ctx, p);
                 self.pre.push(s);
             }
+        }
+        self.release(ctx);
+    }
+
+    /// The source declassifies values on this path (`DECLASSIFY(e)` of `cverif.h`): `items`
+    /// holds each value with the source's path condition at the point where it is released.
+    /// Replaces what an earlier path declassified.
+    ///
+    /// Soundness.  `DECLASSIFY(e)` states that the value of `e` there may be revealed: the
+    /// claim becomes that two runs with the same public inputs and the same released values
+    /// take the same time.  The obligations are checked for the pairs of runs that satisfy,
+    /// for each release on the path, `A' -> e = e'`, where `e` is the released value of the
+    /// first copy, `A` the source's path condition when it was released, and `'` the second
+    /// copy.  When `A'` holds the second copy follows the source's path to the same release
+    /// (every branch the source took before it is in `A`, since a call, which a release is,
+    /// is never inside an arm the source executes as a select), so `e'` is what it releases
+    /// there and the hypothesis is the claim's own.  When `A'` does not hold, nothing is
+    /// assumed about the pair: more pairs are checked than the claim requires, never fewer.
+    /// Extra conjuncts of `A` (preconditions, a loop step's starting state) only make `A'`
+    /// hold for fewer pairs, which again constrains fewer pairs.  The release is not tied to a
+    /// moment: machine code that depends on the value before the source releases it is
+    /// accepted, as the run reveals it anyway.
+    pub fn declassify(&mut self, ctx: &mut Ctx, items: &[(T, Vec<T>)]) {
+        if items.is_empty() && self.declassified.is_empty() {
+            return;
+        }
+        self.declassified = items.to_vec();
+        self.release(ctx);
+    }
+
+    /// The hypotheses of the values declassified on this path, for the current secrets.
+    fn release(&mut self, ctx: &mut Ctx) {
+        self.released.clear();
+        for (e, at) in self.declassified.clone() {
+            if !self.mentions(ctx, e) {
+                continue;
+            }
+            let e2 = self.shadow_of(ctx, e);
+            let same = ctx.tm.eq(e, e2);
+            let mut reached = ctx.tm.tru();
+            for &c in &at {
+                let c2 = self.shadow_of(ctx, c);
+                reached = ctx.tm.and(reached, c2);
+            }
+            let nreached = ctx.tm.not(reached);
+            let h = ctx.tm.or(nreached, same);
+            self.released.push(h);
         }
     }
 
@@ -763,6 +817,7 @@ impl Checker {
         let goal = ctx.tm.eq(t, s);
         let n = ctx.pc.len();
         ctx.pc.extend(self.pre.iter().copied());
+        ctx.pc.extend(self.released.iter().copied());
         let r = ctx.check(goal);
         ctx.pc.truncate(n);
         r.map_err(|e| e.map(|env| (env, s)))

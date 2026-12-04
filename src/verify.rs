@@ -3200,6 +3200,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
     };
     job.revisited.set(cx.revisited);
+    if let Some(ct) = &job.ct {
+        ct.borrow_mut().declassify(ctx, &cx.declassified);
+    }
     let (mut ret, mut halted, mut c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),

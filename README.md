@@ -1043,6 +1043,32 @@ cverif fw.elf src/ --constant-time mix:k            # the value of parameter k
 cverif fw.elf src/ --constant-time mix:0            # parameters by position, from 0
 ```
 
+Some code reveals a value computed from its secrets on purpose: the verdict of a MAC check, or
+BoringSSL's point addition, which computes in constant time whether the case is a doubling and
+then branches on that (`constant_time_declassify_w`).  `DECLASSIFY(e)` (an expression, `(e)` for
+a compiler) states that the value of `e` there may be revealed:
+
+```c
+CT int mac_check(const uint8_t *SECRET a, const uint8_t *SECRET b)
+{
+    uint32_t d = 0;
+    for (int i = 0; i < 16; i++)
+        d |= a[i] ^ b[i];
+    return DECLASSIFY(d) == 0 ? 0 : -1;    /* whether they differ, not where */
+}
+```
+
+The machine code may then depend on that value, and on nothing more of the secrets: a branch on
+the declassified condition is accepted, but not one on a part of it (a compiler that tests
+`a & b & c` with three branches reveals which part failed), nor a loop that stops at the first
+difference.  The claim becomes: two runs with the same public inputs that release the same
+values take the same time.  The release is not tied to a moment (code that depends on the value
+before the source releases it is accepted); a value released only on some paths of the source is
+taken to be the same in the two runs only when both reach the release along the same path of the
+source, so after a branch of the source on a secret the release may not suffice and the
+function be reported.  A function whose callees declassify does not get their releases (they are
+verified on their own).
+
 The timing model is that of the core the binary is for: the core clang records in the build
 attributes, or `--cpu` (and `--fpu`).  GCC records only the architecture; an ARMv7E-M build
 without `--cpu` is checked under the rules of the Cortex-M4 and the M7 together, the stricter
@@ -1243,6 +1269,15 @@ compilers turn constant-time C into secret-dependent code in these builds:
 | `cand_abs` (`(x ^ m) - m`, `m = x >> 31`) | clang, M3/M4/M7, `-Os -Oz` | `it pl; bxpl lr` (a conditional return) or `bpl` |
 | `cand_mask_lt`, `cand_select_nz`, `cand_min_lt`, `cand_max_s`, `cand_eq_mask`, `cand_lookup_eq` (masks from `<`, `!= 0`, `==`) | M0: GCC `-O1` and up (`cand_max_s` also at `-O0`; never `cand_eq_mask`; `cand_lookup_eq` not at `-O3`), clang at every level | a branch on the comparison (ARMv6-M has no IT blocks) |
 | `cand_ternary` (`c ? a : b`) | `-O0` everywhere; M0 at every level | a branch (not constant-time C to begin with) |
+
+`tests/ct_paper.rs` does the same for the examples of Schneider et al., "Breaking Bad: How
+Compilers Break Constant-Time Implementations" (ASIA CCS 2025): HACL\*'s `cmovznz`, Botan's
+GHASH and 128-bit carry, BearSSL's scalar check, conditional copy and `MUX`, BoringSSL's
+declassified point-addition test, and a division a secret makes useless.  clang (18 to 22) makes
+the masked selects loads from an address chosen by the secret on the M3/M4/M7 (`it ne; movne;
+ldr`), the skipped division `it eq; udiveq`, and the declassified conjunction three branches;
+on the M0 both compilers branch on 64-bit carries.  The test also runs the paper's machine code,
+transliterated to Thumb-2, against the C.  See `docs/review-breaking-bad.md`.
 
 The hard-float builds leak where the soft-float builds of the same core do.  On the M3, M4 and
 M7 every other idiom of the corpus (masks from comparisons and from `!= 0`,

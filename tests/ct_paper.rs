@@ -1,0 +1,382 @@
+//! The examples of Schneider et al., "Breaking Bad: How Compilers Break Constant-Time
+//! Implementations" (ASIA CCS 2025), on Cortex-M (see `docs/review-breaking-bad.md`).
+//!
+//! * `handwritten`: the machine code the paper reports compilers making of constant-time C
+//!   (`tests/corpus/ct_paper.s`, transliterated to Thumb-2).  Each is equivalent to its source
+//!   and leaks a secret: a load from an address chosen by a secret, a branch over a carry or an
+//!   xor, a division skipped by a secret, a conjunction of masks tested by several branches.
+//!   Every one must be a CT-VIOLATION (not a mismatch: the code is correct), and the two
+//!   implementations that are constant time must be proved so.  With `DECLASSIFY`, one branch
+//!   on the declassified condition is accepted; branches on parts of it, or an early exit from
+//!   the comparison whose verdict only is declassified, are not.
+//! * `compiled_*`: `tests/corpus/ct_paper.c` built with GCC and clang for the Cortex-M0 and M3
+//!   at every level.  Every function is proved constant time or is a violation, never anything
+//!   else; for the compiler releases measured (GCC 16, LLVM clang 22) the violations are
+//!   exactly those listed in `COMPILER_LEAKS`.
+//!
+//! The tests skip a compiler that is not installed.
+
+use cverif::image::Image;
+use cverif::verify::{FuncReport, Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn corpus(name: &str) -> PathBuf {
+    root().join("tests/corpus").join(name)
+}
+
+fn include() -> PathBuf {
+    root().join("include")
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct_paper");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn verify_obj(obj: &Path, cpu: &str, only: &[&str]) -> Report {
+    let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    image.profile = image.profile.declared(Some(cpu), None).expect("a known core");
+    let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let mut copts = cverif::c::Options::for_image(&image);
+            copts.include_dirs.push(include());
+            let prog = cverif::c::parse_files(&[corpus("ct_paper.c")], &copts).expect("parse C");
+            let mut opts = Options::default();
+            opts.jobs = 2;
+            opts.work_limit = 200_000;
+            opts.time_limit = Duration::from_secs(600);
+            opts.only = only;
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a FuncReport {
+    r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} was not verified"))
+}
+
+fn claim(f: &FuncReport) -> &str {
+    f.constant_time.as_ref().map_or("none", |c| c.claim)
+}
+
+fn ct_proved(f: &FuncReport) -> bool {
+    f.status == Status::Proved && claim(f) == "proved"
+}
+
+fn violation(f: &FuncReport) -> bool {
+    matches!(f.status, Status::CtViolation(_))
+}
+
+fn show(f: &FuncReport) -> String {
+    format!("{} {} [{}]: {}", f.status.label(), f.name, claim(f), f.status.detail())
+}
+
+/// (function, what the violation must say).
+const HANDWRITTEN_LEAKS: &[(&str, &str)] = &[
+    // Listing 2b: `cmp; it ne; movne r1, r2; ldr r0, [r1]`.
+    ("bb_cmovznz1", "the address of a 4-byte load depends on secrets"),
+    // Listing 3b: `beq` over the xor of the reduction constant.
+    ("bb_cond_xor", "the condition of the branch"),
+    // Listing 4: `bcc` over the addition of the carry.
+    ("bb_donna128_add_hi", "the condition of the branch"),
+    // Section 7: `bne` over the division.
+    ("bb_skip_div", "the condition of the branch"),
+    // Listing 6: the array to copy chosen by `it ne; movne`.
+    ("bb_ccopy_mask4", "load depends on secrets"),
+    // Listing 7: the conjunction of masks tested by three branches.
+    ("bb_is_nontriv_double", "the condition of the branch"),
+    // The same with the condition declassified: still a branch on a part of it.
+    ("dc_point_add2", "the condition of the branch"),
+    // An early exit from a comparison whose verdict only is declassified.
+    ("dc_verify_early", "the condition of the branch"),
+];
+
+/// Constant time: a predicated move (one cycle executed or not), and one branch on the
+/// declassified condition.
+const HANDWRITTEN_CT: &[&str] = &["bb_mux", "dc_point_add"];
+
+#[test]
+fn handwritten() {
+    let obj = tmp("ct_paper_s.o");
+    if let Err(e) = run(Command::new("arm-none-eabi-gcc")
+        .args(["-c", "-mthumb", "-mcpu=cortex-m3"])
+        .arg(corpus("ct_paper.s"))
+        .arg("-o")
+        .arg(&obj))
+    {
+        eprintln!(
+            "skipping: {}",
+            e.lines().next().unwrap_or("arm-none-eabi-gcc not installed")
+        );
+        return;
+    }
+    let names: Vec<&str> = (HANDWRITTEN_LEAKS.iter().map(|l| l.0))
+        .chain(HANDWRITTEN_CT.iter().copied())
+        .collect();
+    let r = verify_obj(&obj, "cortex-m3", &names);
+    let mut bad = Vec::new();
+    for &(name, why) in HANDWRITTEN_LEAKS {
+        let f = func(&r, name);
+        if !(violation(f) && f.status.detail().contains(why)) {
+            bad.push(format!("  expected a violation ({why}): {}", show(f)));
+        }
+    }
+    for &name in HANDWRITTEN_CT {
+        let f = func(&r, name);
+        if !ct_proved(f) {
+            bad.push(format!("  expected proved constant time: {}", show(f)));
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+// ----- compiled builds --------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Cc {
+    name: &'static str,
+    bin: &'static str,
+    target: &'static [&'static str],
+    levels: &'static [&'static str],
+}
+
+const GCC: Cc = Cc {
+    name: "gcc",
+    bin: "arm-none-eabi-gcc",
+    target: &[],
+    levels: &["-O0", "-O1", "-O2", "-O3", "-Os"],
+};
+
+const CLANG: Cc = Cc {
+    name: "clang",
+    bin: "clang",
+    target: &["--target=arm-none-eabi"],
+    levels: &["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"],
+};
+
+impl Cc {
+    fn compile(&self, cpu: &str, level: &str) -> Result<PathBuf, String> {
+        let obj = tmp(&format!("ct_paper-{}-{cpu}{level}.o", self.name));
+        run(Command::new(self.bin)
+            .args(self.target)
+            .args(["-mthumb", &format!("-mcpu={cpu}"), "-mfloat-abi=soft", level, "-g"])
+            .args(["-ffreestanding", "-Wall", "-Wextra", "-Werror", "-c", "-I"])
+            .arg(include())
+            .arg(corpus("ct_paper.c"))
+            .arg("-o")
+            .arg(&obj))?;
+        Ok(obj)
+    }
+
+    /// The major version, when it is one of the releases `COMPILER_LEAKS` was measured with.
+    fn measured(&self) -> bool {
+        let Ok(out) = Command::new(self.bin).arg("--version").output() else {
+            return false;
+        };
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        match self.name {
+            "gcc" => first.contains(") 16."),
+            _ => first.starts_with("clang version 22.") || first.contains(" clang version 22."),
+        }
+    }
+}
+
+/// Where GCC 16.2 and LLVM clang 22.1 turn the constant-time C of the corpus into machine code
+/// that is not: (compiler, core, levels, functions).  See the review for the machine code.
+///
+/// `bb_mul_comba2` is not the compiler's doing: a 32x32->64 multiplication is `UMULL` on the M3
+/// (early termination) and `__aeabi_lmul` on the M0 (a library routine, taken to be variable
+/// time), whatever the level.
+const COMPILER_LEAKS: &[(&str, &str, &[&str], &[&str])] = &[
+    // ARMv6-M: GCC compares 64-bit values with branches (Botan's carry, Listing 4) and makes
+    // BearSSL's MUX a branch; at -Os it multiplies by the 0/1 condition (`__aeabi_lmul`).
+    (
+        "gcc",
+        "cortex-m0",
+        &["-O0"],
+        &["bb_donna128_add", "bb_donna128_add_hi", "bb_mul_comba2"],
+    ),
+    (
+        "gcc",
+        "cortex-m0",
+        &["-O1", "-O2", "-O3"],
+        &["bb_donna128_add", "bb_donna128_add_hi", "bb_mul_comba2", "bb_mux"],
+    ),
+    (
+        "gcc",
+        "cortex-m0",
+        &["-Os"],
+        &[
+            "bb_ccopy_mask64",
+            "bb_donna128_add",
+            "bb_donna128_add_hi",
+            "bb_mul_comba2",
+            "bb_mux",
+        ],
+    ),
+    // GCC -Os computes `mask & y[i]` of a 64-bit mask from a 0/1 value as a product: `UMULL`.
+    ("gcc", "cortex-m3", &["-O0", "-O1", "-O2", "-O3"], &["bb_mul_comba2"]),
+    ("gcc", "cortex-m3", &["-Os"], &["bb_ccopy_mask64", "bb_mul_comba2"]),
+    (
+        "clang",
+        "cortex-m0",
+        &["-O0"],
+        &[
+            "bb_donna128_add",
+            "bb_donna128_add_hi",
+            "bb_ghash_precompute",
+            "bb_mul_comba2",
+        ],
+    ),
+    // ARMv6-M: every mask clang recognises becomes a branch.
+    (
+        "clang",
+        "cortex-m0",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &[
+            "bb_ccopy_mask",
+            "bb_ccopy_mask4",
+            "bb_ccopy_mask64",
+            "bb_check_scalar",
+            "bb_cmovznz1",
+            "bb_cmovznz4",
+            "bb_cmovznz4_64",
+            "bb_cond_xor",
+            "bb_ct_sel",
+            "bb_ct_sel_s",
+            "bb_donna128_add",
+            "bb_ghash_precompute",
+            "bb_hex_char",
+            "bb_mul_comba2",
+            "bb_mux",
+            "bb_skip_div",
+            "dc_point_add",
+            "dc_point_add2",
+        ],
+    ),
+    ("clang", "cortex-m3", &["-O0"], &["bb_mul_comba2"]),
+    // ARMv7-M: the masked selects of HACL* and BearSSL become the address to load
+    // (`it ne; movne; ldr`, Listings 2 and 6), the skipped division `it eq; udiveq`, and the
+    // declassified conjunction of BoringSSL three branches (Listing 7).
+    (
+        "clang",
+        "cortex-m3",
+        &["-O1", "-O2", "-O3", "-Os", "-Oz"],
+        &[
+            "bb_ccopy_mask",
+            "bb_ccopy_mask4",
+            "bb_ccopy_mask64",
+            "bb_cmovznz1",
+            "bb_cmovznz4",
+            "bb_cmovznz4_64",
+            "bb_mul_comba2",
+            "bb_skip_div",
+            "dc_point_add",
+            "dc_point_add2",
+        ],
+    ),
+];
+
+fn expected_leaks(cc: &str, cpu: &str, level: &str) -> Vec<&'static str> {
+    COMPILER_LEAKS
+        .iter()
+        .filter(|l| l.0 == cc && l.1 == cpu && l.2.contains(&level))
+        .flat_map(|l| l.3.iter().copied())
+        .collect()
+}
+
+fn compiled(cc: Cc, cpu: &str) {
+    if let Err(e) = cc.compile(cpu, "-Os") {
+        eprintln!("skipping {}: {}", cc.name, e.lines().next().unwrap_or("not installed"));
+        return;
+    }
+    let measured = cc.measured();
+    let mut bad = Vec::new();
+    for &level in cc.levels {
+        let obj = cc.compile(cpu, level).unwrap();
+        let r = verify_obj(&obj, cpu, &[]);
+        let leaks = expected_leaks(cc.name, cpu, level);
+        let mut found = Vec::new();
+        for f in r.funcs.iter().filter(|f| f.constant_time.is_some()) {
+            let n = f.name.as_str();
+            if violation(f) {
+                found.push(n);
+            }
+            // Never a mismatch, never undecided: the corpus is correct C, compiled.
+            let decided = violation(f) || ct_proved(f);
+            let ok = match n {
+                // A branch on a secret in the source.
+                "dc_point_add_nd" => violation(f),
+                _ if measured => decided && (violation(f) == leaks.contains(&n)),
+                _ => decided,
+            };
+            if !ok {
+                bad.push(format!("  {} {cpu} {level}: {}", cc.name, show(f)));
+            }
+        }
+        eprintln!(
+            "ct_paper.c {} {cpu} {level}: not constant time: {}",
+            cc.name,
+            found.join(" ")
+        );
+        for want in [
+            "bb_cmovznz4",
+            "bb_ccopy_mask",
+            "bb_check_scalar",
+            "dc_point_add",
+            "dc_verify",
+        ] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {} {cpu} {level}: {want} was not verified", cc.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected constant-time results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn compiled_gcc_cortex_m0() {
+    compiled(GCC, "cortex-m0");
+}
+
+#[test]
+fn compiled_gcc_cortex_m3() {
+    compiled(GCC, "cortex-m3");
+}
+
+#[test]
+fn compiled_clang_cortex_m0() {
+    compiled(CLANG, "cortex-m0");
+}
+
+#[test]
+fn compiled_clang_cortex_m3() {
+    compiled(CLANG, "cortex-m3");
+}
