@@ -38,6 +38,14 @@ struct LoadByte {
     val: Vec<Lit>,
 }
 
+/// Solvers with fewer variables decide every query on all of them (see `focus_vars`).
+const FOCUS_MIN_VARS: usize = 2_000;
+
+fn no_focus() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("CVERIF_NO_FOCUS").is_some())
+}
+
 fn no_ranges() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var_os("CVERIF_NO_RANGES").is_some())
@@ -49,6 +57,11 @@ fn no_ranges() -> bool {
 /// work limit only counts terms and propagations.
 const CIRCUIT_CAP: usize = 3_000_000;
 
+/// The circuit of a sum (see `Prover::sum_base`): its bits, and the variables made for it.
+type SumCircuit = (Vec<Lit>, Box<[u32]>);
+/// The variables of a term's circuit, and the terms translated with it (see `Prover::circ`).
+type Circuit = (Box<[u32]>, Box<[T]>);
+
 pub struct Prover {
     /// The circuit outgrew `CIRCUIT_CAP`: what was built after that point is unconstrained, so
     /// every answer from now on is `Unknown`.
@@ -59,7 +72,14 @@ pub struct Prover {
     and_cache: FxHashMap<(Lit, Lit), Lit>,
     xor_cache: FxHashMap<(Lit, Lit), Lit>,
     /// Circuits of sums without their constant, by term list in canonical sign (see `sum_base`).
-    sum_cache: FxHashMap<Box<[(T, u64)]>, Vec<Lit>>,
+    sum_cache: FxHashMap<Box<[(T, u64)]>, SumCircuit>,
+    /// The circuit of each term translated (see `focus_vars`): the solver variables its
+    /// translation made or reused, and the terms it translated on the way (the addresses of
+    /// the bytes of a load).  Its own clauses are on these variables and the bits of its
+    /// operands.  Variables made outside any translation (lemmas) are pinned in the solver.
+    circ: FxHashMap<T, Circuit>,
+    /// The circuits being recorded, innermost last.
+    rec: Vec<(Vec<u32>, Vec<T>)>,
     syms: Vec<(u32, Vec<Lit>)>,
     /// By memory snapshot; ordered, so that refinements are added in the same order on every run.
     loads: BTreeMap<u32, Vec<LoadByte>>,
@@ -217,6 +237,7 @@ impl Prover {
         let v = sat.new_var();
         let tt = Lit::new(v, false);
         sat.add_clause(&[tt]);
+        sat.pin(v);
         Prover {
             overflow: false,
             sat,
@@ -225,6 +246,8 @@ impl Prover {
             and_cache: FxHashMap::default(),
             xor_cache: FxHashMap::default(),
             sum_cache: FxHashMap::default(),
+            circ: FxHashMap::default(),
+            rec: Vec::new(),
             syms: Vec::new(),
             loads: BTreeMap::new(),
             load_index: FxHashMap::default(),
@@ -263,7 +286,17 @@ impl Prover {
     // ----- gates ----------------------------------------------------------
 
     fn fresh(&mut self) -> Lit {
-        Lit::new(self.sat.new_var(), false)
+        let v = self.sat.new_var();
+        self.touch(v);
+        Lit::new(v, false)
+    }
+
+    /// The circuit being translated uses variable `v` (see `circ`).
+    fn touch(&mut self, v: u32) {
+        match self.rec.last_mut() {
+            Some(r) => r.0.push(v),
+            None => self.sat.pin(v),
+        }
     }
 
     fn konst(&self, b: bool) -> Lit {
@@ -283,6 +316,7 @@ impl Prover {
         }
         let key = if a < b { (a, b) } else { (b, a) };
         if let Some(&o) = self.and_cache.get(&key) {
+            self.touch(o.var());
             return o;
         }
         let o = self.fresh();
@@ -321,7 +355,10 @@ impl Prover {
         let (pa, pb) = (Lit::new(a.var(), false), Lit::new(b.var(), false));
         let key = if pa < pb { (pa, pb) } else { (pb, pa) };
         let o = match self.xor_cache.get(&key) {
-            Some(&o) => o,
+            Some(&o) => {
+                self.touch(o.var());
+                o
+            }
             None => {
                 let o = self.fresh();
                 self.sat.add_clause(&[!o, pa, pb]);
@@ -574,9 +611,14 @@ impl Prover {
         } else {
             ts.iter().map(|&(t, c)| (t, c & m)).collect()
         };
-        if let Some(b) = self.sum_cache.get(&key) {
-            return (b.clone(), neg);
+        if let Some((b, vars)) = self.sum_cache.get(&key) {
+            let (b, vars) = (b.clone(), vars.clone());
+            for v in vars {
+                self.touch(v);
+            }
+            return (b, neg);
         }
+        let start = self.rec.last().map_or(0, |r| r.0.len());
         let mut acc = vec![!self.tt; w];
         for &(x, c) in key.iter() {
             let xb = self.bits[&x].clone();
@@ -587,7 +629,8 @@ impl Prover {
                 acc = self.add(&acc, &p);
             }
         }
-        self.sum_cache.insert(key, acc.clone());
+        let vars = self.rec.last().map_or(Box::default(), |r| r.0[start..].into());
+        self.sum_cache.insert(key, (acc.clone(), vars));
         (acc, neg)
     }
 
@@ -735,11 +778,14 @@ impl Prover {
             if self.sat.num_vars() as usize > CIRCUIT_CAP || self.sat.num_clauses() > 2 * CIRCUIT_CAP {
                 self.overflow = true;
             }
+            self.rec.push(Default::default());
             let b = if self.overflow {
                 (0..tm.width(t)).map(|_| self.fresh()).collect()
             } else {
                 self.blast_node(tm, t)
             };
+            let (vars, terms) = self.rec.pop().expect("pushed");
+            self.circ.insert(t, (vars.into(), terms.into()));
             assert!(
                 b.len() == tm.width(t) as usize,
                 "ill-formed term: {} has {} bits but is encoded in {}",
@@ -750,12 +796,22 @@ impl Prover {
             self.bits.insert(t, b);
             stack.pop();
         }
+        if let Some(r) = self.rec.last_mut() {
+            r.1.push(root);
+        }
         self.bits[&root].clone()
     }
 
     fn load_byte(&mut self, tm: &mut Terms, mem: u32, addr: T) -> Vec<Lit> {
         if let Some(&i) = self.load_index.get(&(mem, addr)) {
-            return self.loads[&mem][i].val.clone();
+            let val = self.loads[&mem][i].val.clone();
+            for l in &val {
+                self.touch(l.var());
+            }
+            if let Some(r) = self.rec.last_mut() {
+                r.1.push(addr);
+            }
+            return val;
         }
         let addr_bits = self.blast(tm, addr);
         let val: Vec<Lit> = (0..8).map(|_| self.fresh()).collect();
@@ -1009,6 +1065,16 @@ impl Prover {
         };
         let mut lemmas = Vec::new();
         for (i, f) in self.fps.iter().enumerate() {
+            if !f
+                .a
+                .iter()
+                .chain(&f.b)
+                .chain(&f.c)
+                .chain(&f.val)
+                .all(|l| self.sat.model_has(l.var()))
+            {
+                continue;
+            }
             let (a, b, c) = (val(&self.sat, &f.a), val(&self.sat, &f.b), val(&self.sat, &f.c));
             let want = if f.op == FpOp::Fma {
                 crate::fp::apply3(f.val.len() as u8, a, b, c)
@@ -1223,13 +1289,20 @@ impl Prover {
             }
             v
         };
+        // (A model of a focused solve leaves the variables of other queries open: their
+        // symbols and bytes are left out.)
+        let has = |bits: &[Lit]| bits.iter().all(|l| self.sat.model_has(l.var()));
         let mut env = Env::default();
         for (id, bits) in &self.syms {
-            env.syms.insert(*id, val(bits));
+            if has(bits) {
+                env.syms.insert(*id, val(bits));
+            }
         }
         for (mem, list) in &self.loads {
             for b in list {
-                env.mem.insert((*mem, val(&b.addr_bits)), val(&b.val) as u8);
+                if has(&b.addr_bits) && has(&b.val) {
+                    env.mem.insert((*mem, val(&b.addr_bits)), val(&b.val) as u8);
+                }
             }
         }
         let _ = tm;
@@ -1260,6 +1333,9 @@ impl Prover {
                 continue;
             }
             for b in list {
+                if !b.addr_bits.iter().chain(&b.val).all(|l| self.sat.model_has(l.var())) {
+                    continue;
+                }
                 let a = val(&self.sat, &b.addr_bits);
                 if let Some(actual) = self.rom_byte(a)
                     && val(&self.sat, &b.val) as u8 != actual
@@ -1295,6 +1371,7 @@ impl Prover {
             .loads
             .values()
             .flatten()
+            .filter(|b| b.addr_bits.iter().all(|l| self.sat.model_has(l.var())))
             .map(|b| (b.addr, val(&self.sat, &b.addr_bits)))
             .collect();
         let mut syms: Vec<(u32, u8)> = self.syms.iter().map(|(id, bits)| (*id, bits.len() as u8)).collect();
@@ -1459,9 +1536,25 @@ impl Prover {
         }
         let mut rounds = 0;
         let mut fp_rounds = 0;
+        // Solve on the circuits of the query's own terms (see `focus_vars`) when they are a
+        // small part of the solver: the inputs are shared with the circuits blasted for
+        // earlier queries, and propagating into all of those made a satisfiable query cost
+        // as many propagations as the solver has variables.  A proof found that way is a
+        // proof (`Solver::solve_focused`); a model is partial, and a counterexample only
+        // once evaluation confirms it (see `genuine`), otherwise the query is decided again
+        // on every clause.
+        let mut focus = if self.scratch || no_focus() {
+            None
+        } else {
+            self.focus_vars(tm, &key, goal)
+        };
         let v = loop {
             self.sat_calls += 1;
-            match self.sat.solve(&lits, self.budget) {
+            let r = match &focus {
+                Some(vars) => self.sat.solve_focused(&lits, self.budget, vars),
+                None => self.sat.solve(&lits, self.budget),
+            };
+            match r {
                 SatResult::Unsat if self.checker.is_some() => {
                     break if self.certify(&lits) {
                         Verdict::Proved
@@ -1478,11 +1571,19 @@ impl Prover {
                     let fp = self.refine_fp();
                     if rom + fp == 0 {
                         let env = self.model(tm);
+                        if focus.is_some() && !self.genuine(tm, &key, goal, &env) {
+                            if trace {
+                                eprintln!("focus: model not genuine");
+                            }
+                            focus = None;
+                            continue;
+                        }
                         self.remember(env.clone());
                         break Verdict::Refuted(Box::new(env));
                     }
                     if fp > 0
                         && let Some(env) = self.fp_search(tm, &key, goal)
+                        && (focus.is_none() || self.genuine(tm, &key, goal, &env))
                     {
                         break Verdict::Refuted(Box::new(env));
                     }
@@ -1517,6 +1618,72 @@ impl Prover {
         }
         self.cache.insert((key, goal), v.clone());
         v
+    }
+
+    /// The solver variables of the query's cone: those of the circuit of every term it is
+    /// made of (see `circ`).  None when they are most of the solver's (deciding on every
+    /// variable then costs about the same), or the solver is small.
+    fn focus_vars(&self, tm: &Terms, key: &[T], goal: T) -> Option<Vec<u32>> {
+        let total = self.sat.num_vars() as usize;
+        if total < FOCUS_MIN_VARS {
+            return None;
+        }
+        let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
+        let mut stack: Vec<T> = key.to_vec();
+        stack.push(goal);
+        let mut vars = Vec::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Some((vs, ts)) = self.circ.get(&t) {
+                vars.extend_from_slice(vs);
+                stack.extend_from_slice(ts);
+            }
+            stack.extend(Self::children_of(tm.node(t)));
+        }
+        if vars.len() * 4 > total * 3 {
+            return None;
+        }
+        Some(vars)
+    }
+
+    /// Is `env` (a model of a focused solve, see `focus_vars`) a counterexample to the query:
+    /// do the assumptions hold under it and the goal not, with every byte its loads read from
+    /// read-only memory what the image holds there?  Evaluation is exact, and memory is a
+    /// function of (snapshot, address) in an `Env` by construction (as in `try_candidates`).
+    fn genuine(&self, tm: &Terms, key: &[T], goal: T, env: &Env) -> bool {
+        let mut memo = FxHashMap::default();
+        if !key.iter().all(|&a| tm.eval_in(a, env, &mut memo) & 1 == 1) || tm.eval_in(goal, env, &mut memo) & 1 != 0 {
+            return false;
+        }
+        if self.rom.is_empty() {
+            return true;
+        }
+        let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
+        let mut stack: Vec<T> = key.to_vec();
+        stack.push(goal);
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Node::Load(m, a) = *tm.node(t)
+                && m < crate::sym::UNINIT_EPOCH
+            {
+                let base = tm.eval_in(a, env, &mut memo);
+                let amask = mask(tm.width(a));
+                for i in 0..(tm.width(t) / 8) as u64 {
+                    let addr = base.wrapping_add(i) & amask;
+                    if let Some(actual) = self.rom_byte(addr)
+                        && env.mem.get(&(m, addr)) != Some(&actual)
+                    {
+                        return false;
+                    }
+                }
+            }
+            stack.extend(Self::children_of(tm.node(t)));
+        }
+        true
     }
 
     /// Check the solver's proof that the clauses added so far and `assumptions` are

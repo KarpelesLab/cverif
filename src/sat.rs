@@ -190,6 +190,10 @@ fn lit_val(assigns: &[u8], l: Lit) -> u8 {
     assigns[(l.0 >> 1) as usize] ^ (l.0 & 1) as u8
 }
 
+/// Bits of `Solver::allow`.
+const PINNED: u8 = 1;
+const FOCUS: u8 = 2;
+
 /// Max-heap of variables ordered by activity.
 #[derive(Default)]
 struct VarHeap {
@@ -327,6 +331,14 @@ pub struct Solver {
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
     model: Vec<bool>,
+    /// Variables the last `Sat` model left unassigned (see `solve_focused`).
+    model_open: Vec<bool>,
+    /// Per variable: bit 0, it is always open to propagation in a focused solve (`pin`); bit
+    /// 1, it is a variable of the current `solve_focused` (open to propagation; decided on).
+    allow: Vec<u8>,
+    /// During `solve_focused`: its variables, in their own order of activity.  Empty otherwise.
+    focus: VarHeap,
+    focused: bool,
     // Statistics.
     conflicts: u64,
     decisions: u64,
@@ -377,6 +389,10 @@ impl Solver {
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
             model: Vec::new(),
+            model_open: Vec::new(),
+            allow: Vec::new(),
+            focus: VarHeap::default(),
+            focused: false,
             conflicts: 0,
             decisions: 0,
             propagations: 0,
@@ -413,6 +429,8 @@ impl Solver {
         self.watches.push(WatchList::default());
         self.heap.pos.push(u32::MAX);
         self.heap.insert(v, &self.activity);
+        self.focus.pos.push(u32::MAX);
+        self.allow.push(0);
         v
     }
 
@@ -436,6 +454,12 @@ impl Solver {
     /// variables report false). Valid until the next `solve()`.
     pub fn model_value(&self, var: u32) -> bool {
         self.model.get(var as usize).copied().unwrap_or(false)
+    }
+
+    /// After `Sat`: does the model give the variable a value?  Only a model of
+    /// `solve_focused` leaves variables open.
+    pub fn model_has(&self, var: u32) -> bool {
+        !self.model_open.get(var as usize).copied().unwrap_or(true)
     }
 
     fn ensure_var(&mut self, var: u32) {
@@ -588,6 +612,12 @@ impl Solver {
         }
     }
 
+    /// In a focused solve, a literal of a variable outside its clauses (see `solve_focused`).
+    #[inline]
+    fn closed(&self, l: Lit) -> bool {
+        self.focused && self.allow[l.var() as usize] == 0
+    }
+
     /// Unit propagation. Returns the conflicting clause or `NO_REF`.
     fn propagate(&mut self) -> u32 {
         if self.proof.is_some() {
@@ -610,12 +640,19 @@ impl Solver {
             qhead,
             propagations,
             moved,
+            focused,
+            allow,
             ..
         } = self;
+        let focused = *focused;
         macro_rules! enqueue {
             ($l:expr, $from:expr) => {{
                 let l: Lit = $l;
                 let v = l.var() as usize;
+                if focused && allow[v] == 0 {
+                    // Outside a focused solve's clauses: not propagated (see `solve_focused`).
+                    continue;
+                }
                 debug_assert!(assigns[v] >= V_UNDEF);
                 assigns[v] = l.is_neg() as u8;
                 level[v] = dl;
@@ -737,6 +774,9 @@ impl Solver {
                         confl = w.cref & !BIN;
                         break;
                     }
+                    if self.closed(w.blocker) {
+                        continue;
+                    }
                     self.enqueue(w.blocker, w.cref & !BIN);
                     continue;
                 }
@@ -779,6 +819,9 @@ impl Solver {
                     confl = w.cref;
                     break;
                 }
+                if self.closed(first) {
+                    continue;
+                }
                 self.enqueue(first, w.cref);
             }
             if confl != NO_REF {
@@ -807,6 +850,9 @@ impl Solver {
             self.assigns[v as usize] = V_UNDEF;
             self.phase_neg[v as usize] = l.is_neg();
             self.heap.insert(v, &self.activity);
+            if self.focused && self.allow[v as usize] & FOCUS != 0 {
+                self.focus.insert(v, &self.activity);
+            }
         }
         self.trail.truncate(lim);
         self.trail_lim.truncate(level as usize);
@@ -822,6 +868,9 @@ impl Solver {
             self.var_inc *= 1e-100;
         }
         self.heap.increased(v as u32, &self.activity);
+        if self.focused {
+            self.focus.increased(v as u32, &self.activity);
+        }
     }
 
     fn bump_clause(&mut self, c: usize) {
@@ -1101,7 +1150,8 @@ impl Solver {
     }
 
     fn pick_branch(&mut self) -> Option<Lit> {
-        while let Some(v) = self.heap.pop(&self.activity) {
+        let heap = if self.focused { &mut self.focus } else { &mut self.heap };
+        while let Some(v) = heap.pop(&self.activity) {
             if self.assigns[v as usize] >= V_UNDEF {
                 return Some(Lit::new(v, self.phase_neg[v as usize]));
             }
@@ -1194,6 +1244,8 @@ impl Solver {
                             None => {
                                 self.model.clear();
                                 self.model.extend(self.assigns.iter().map(|&a| a == V_TRUE));
+                                self.model_open.clear();
+                                self.model_open.extend(self.assigns.iter().map(|&a| a >= V_UNDEF));
                                 return Some(SatResult::Sat);
                             }
                         }
@@ -1428,6 +1480,51 @@ impl Solver {
                 return r;
             }
         }
+    }
+    /// The variable takes part in every focused solve (see `solve_focused`): for the
+    /// variables of clauses added for no query in particular.
+    pub fn pin(&mut self, var: u32) {
+        self.ensure_var(var);
+        self.allow[var as usize] |= PINNED;
+    }
+
+    /// Like `solve`, on the clauses whose variables are all among `vars` and the pinned ones
+    /// (see `pin`), with decisions only on `vars`: a clause with another variable is never
+    /// used to propagate, and since no other variable is ever assigned, none is ever false.
+    /// (Its watches stay where they are, or move to its open literal; one that was unit is
+    /// found false at the latest when its last literal is assigned in a later solve.)
+    ///
+    /// An `Unsat` answer means what it means for `solve`: it is derived from clauses of the
+    /// solver and clauses learnt from them.  A `Sat` answer only gives a model of the clauses
+    /// used: it assigns `vars` and what propagation forced from them, and leaves the rest
+    /// open (`model_has`); the caller must check it (the prover evaluates its query under it)
+    /// and solve again with `solve` if it is not one.  With self-checking on, `solve`.
+    pub fn solve_focused(&mut self, assumptions: &[Lit], max_conflicts: u64, vars: &[u32]) -> SatResult {
+        if self.log.is_some() {
+            return self.solve(assumptions, max_conflicts);
+        }
+        if let Some(max) = assumptions.iter().max() {
+            self.ensure_var(max.var());
+        }
+        if let Some(&max) = vars.iter().max() {
+            self.ensure_var(max);
+        }
+        for &v in vars {
+            if self.allow[v as usize] & FOCUS == 0 {
+                self.allow[v as usize] |= FOCUS;
+                if self.assigns[v as usize] >= V_UNDEF {
+                    self.focus.insert(v, &self.activity);
+                }
+            }
+        }
+        self.focused = true;
+        let r = self.solve(assumptions, max_conflicts);
+        self.focused = false;
+        while self.focus.pop(&self.activity).is_some() {}
+        for &v in vars {
+            self.allow[v as usize] &= !FOCUS;
+        }
+        r
     }
 }
 
@@ -1811,6 +1908,65 @@ mod tests {
         }
         // Make sure the generator really straddles the phase transition.
         assert!(sat > 500 && unsat > 500, "sat {sat} unsat {unsat}");
+    }
+
+    /// Focused solves (`solve_focused`) interleaved with ordinary ones on one solver: an
+    /// `Unsat` answer of a focused solve holds for the clauses (brute force), its `Sat` model
+    /// satisfies every clause it assigns entirely and assigns every clause of
+    /// focused variables, and the ordinary solves after it stay right (the clauses a focused
+    /// solve left unit are found false at the latest when their last literal is assigned).
+    #[test]
+    fn random_focused() {
+        let mut rng = Rng(0x0f0c_05ed_1234_5678);
+        for iter in 0..600 {
+            let nvars = 6 + rng.below(9) as u32; // 6..=14
+            let mut s = Solver::new();
+            for _ in 0..nvars {
+                s.new_var();
+            }
+            if iter % 3 == 1 {
+                s.reduce_first = 2;
+                s.reduce_inc = 1;
+                s.next_reduce = 2;
+            }
+            let mut clauses: Vec<Vec<Lit>> = Vec::new();
+            for step in 0..10 {
+                let batch = 1 + rng.below(nvars as u64) as usize;
+                for _ in 0..batch {
+                    let c = random_clause(&mut rng, nvars, iter % 2 == 0);
+                    s.add_clause(&c);
+                    clauses.push(c);
+                }
+                if rng.below(5) == 0 {
+                    s.pin(rng.below(nvars as u64) as u32);
+                }
+                let what = format!("iter {iter} step {step}");
+                let vars: Vec<u32> = (0..nvars).filter(|_| rng.below(3) != 0).collect();
+                let assumptions: Vec<Lit> = (0..rng.below(3))
+                    .filter_map(|_| {
+                        let l = rng.lit(nvars);
+                        vars.contains(&l.var()).then_some(l)
+                    })
+                    .collect();
+                match s.solve_focused(&assumptions, NO_LIMIT, &vars) {
+                    SatResult::Unsat => assert!(!brute_force(nvars, &clauses, &assumptions), "{what}"),
+                    SatResult::Sat => {
+                        let t = |l: Lit| s.model_value(l.var()) != l.is_neg();
+                        assert!(assumptions.iter().all(|&a| t(a)), "{what}");
+                        for c in &clauses {
+                            let open = c.iter().any(|l| !s.model_has(l.var()));
+                            let inside = c.iter().all(|l| vars.contains(&l.var()));
+                            if !open || inside {
+                                assert!(!open && c.iter().any(|&l| t(l)), "{what}: clause {c:?}");
+                            }
+                        }
+                    }
+                    SatResult::Unknown => panic!("no budget"),
+                }
+                let assumptions: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
+                check(&mut s, nvars, &clauses, &assumptions, &what);
+            }
+        }
     }
 
     #[test]
