@@ -33,7 +33,7 @@
 
 use crate::fxhash::FxHashMap;
 use crate::term::{Node, T, Terms, mask};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A linear term: `sum(c * t) + k` modulo 2^w, atoms sorted, coefficients non-zero.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -408,34 +408,34 @@ const STATES: usize = 4;
 /// Read assumptions, cached per term, and the states of the last few assumption lists.
 #[derive(Default)]
 pub struct Cache {
-    read: FxHashMap<T, Option<Rc<Conj>>>,
-    states: Vec<(Vec<T>, Rc<State>)>,
+    read: FxHashMap<T, Option<Arc<Conj>>>,
+    states: Vec<(Vec<T>, Arc<State>)>,
 }
 
 impl Cache {
-    fn get(&mut self, tm: &Terms, t: T) -> Option<Rc<Conj>> {
+    fn get(&mut self, tm: &Terms, t: T) -> Option<Arc<Conj>> {
         self.read
             .entry(t)
-            .or_insert_with(|| read(tm, t, false, 0, false).filter(|c| !c.is_empty()).map(Rc::new))
+            .or_insert_with(|| read(tm, t, false, 0, false).filter(|c| !c.is_empty()).map(Arc::new))
             .clone()
     }
 
-    fn state(&mut self, tm: &Terms, assumptions: &[T]) -> Rc<State> {
+    fn state(&mut self, tm: &Terms, assumptions: &[T]) -> Arc<State> {
         if let Some(i) = self.states.iter().position(|s| s.0 == assumptions) {
             let s = self.states.remove(i);
             let st = s.1.clone();
             self.states.insert(0, s);
             return st;
         }
-        let facts: Vec<Rc<Conj>> = assumptions.iter().filter_map(|&a| self.get(tm, a)).collect();
-        let st = Rc::new(build(&facts));
+        let facts: Vec<Arc<Conj>> = assumptions.iter().filter_map(|&a| self.get(tm, a)).collect();
+        let st = Arc::new(build(&facts));
         self.states.insert(0, (assumptions.to_vec(), st.clone()));
         self.states.truncate(STATES);
         st
     }
 }
 
-fn build(facts: &[Rc<Conj>]) -> State {
+fn build(facts: &[Arc<Conj>]) -> State {
     // Equations first: each eliminates one atom.
     let mut subst: Subst = FxHashMap::default();
     let mut rest: Vec<&Con> = Vec::new();

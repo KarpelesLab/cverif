@@ -25,3 +25,16 @@ pub mod thumb;
 pub mod timing;
 pub mod verify;
 pub(crate) mod workprof;
+
+// The main types can be moved to and shared between threads: losing that is a breaking change
+// for users of the library, so it is a compile error here rather than a surprise at release.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<sym::Ctx>();
+    send_sync::<bv::Prover>();
+    send_sync::<term::Terms>();
+    send_sync::<image::Image>();
+    send_sync::<verify::Report>();
+    send_sync::<verify::Options>();
+    send_sync::<c::ast::Program>();
+};
