@@ -635,9 +635,54 @@ impl Terms {
     }
 
     /// If `a - b` is a constant, return it (masked to the width).
+    ///
+    /// Mostly decided on the linear forms of the operands, without building `a - b`: the
+    /// difference of the forms is the polynomial `a - b`, a constant if its terms cancel.
+    /// Where they do not, `mk_sum` only turns such a sum into something else (a constant
+    /// among others) by its rules on extensions, extractions and concatenations: with no
+    /// such term left, the difference is not a constant; otherwise it is built and looked at.
     pub fn const_diff(&mut self, a: T, b: T) -> Option<u64> {
         if a == b {
             return Some(0);
+        }
+        let w = self.width(a);
+        let m = mask(w);
+        let flat = |tm: &Terms, t: T| -> (Vec<(T, u64)>, u64) {
+            match *tm.node(t) {
+                // In a sum, `~x` is `-x - 1` (see `mk_sum`).
+                Node::Not(x) if w > 1 => {
+                    let (ts, k) = tm.linear(x);
+                    (
+                        ts.into_iter().map(|(y, c)| (y, c.wrapping_neg())).collect(),
+                        k.wrapping_add(1).wrapping_neg(),
+                    )
+                }
+                _ => tm.linear(t),
+            }
+        };
+        let (mut ts, ka) = flat(self, a);
+        let (tb, kb) = flat(self, b);
+        ts.extend(tb.into_iter().map(|(t, c)| (t, c.wrapping_neg())));
+        ts.sort_unstable_by_key(|x| x.0);
+        let mut out: Vec<(T, u64)> = Vec::with_capacity(ts.len());
+        for (t, c) in ts {
+            match out.last_mut() {
+                Some(last) if last.0 == t => last.1 = last.1.wrapping_add(c) & m,
+                _ => out.push((t, c & m)),
+            }
+        }
+        out.retain(|x| x.1 != 0);
+        if out.is_empty() {
+            return Some(ka.wrapping_sub(kb) & m);
+        }
+        let rules = out.iter().any(|&(t, _)| {
+            matches!(
+                self.node(t),
+                Node::ZExt(_) | Node::SExt(_) | Node::Extract(..) | Node::Concat(..) | Node::Not(_)
+            )
+        });
+        if !rules {
+            return None;
         }
         let d = self.sub(a, b);
         self.as_const(d)
@@ -3233,5 +3278,56 @@ impl Env {
         x ^= x >> 29;
         // (Small values too: they are what tests against constants pick out.)
         if x & 3 == 0 { x >> 60 } else { x }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `const_diff` agrees with building the difference, on sums of plain atoms, extensions,
+    /// extractions, concatenations and complements.
+    #[test]
+    fn const_diff_as_built() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut found = 0;
+        for _ in 0..4000 {
+            let mut tm = Terms::new();
+            let x = tm.sym("x", 32);
+            let y = tm.sym("y", 32);
+            let h = tm.sym("h", 16);
+            let atoms = {
+                let zh = tm.zext(h, 32);
+                let lo = tm.extract(x, 0, 16);
+                let zl = tm.zext(lo, 32);
+                let hi = tm.extract(x, 16, 16);
+                let c = tm.concat(hi, h);
+                let nx = tm.not(y);
+                [x, y, zh, zl, c, nx]
+            };
+            let mut pick = |tm: &mut Terms| {
+                let mut t = tm.konst(32, next() % 64);
+                for _ in 0..(next() % 4) {
+                    let a = atoms[(next() % atoms.len() as u64) as usize];
+                    let k = tm.konst(32, [1, 0xffff_ffff, 2, 0x10000][(next() % 4) as usize]);
+                    let m = tm.mul(a, k);
+                    t = tm.add(t, m);
+                }
+                t
+            };
+            let a = pick(&mut tm);
+            let b = pick(&mut tm);
+            let fast = tm.const_diff(a, b);
+            let d = tm.sub(a, b);
+            assert_eq!(fast, tm.as_const(d), "{} - {}", tm.show(a), tm.show(b));
+            found += fast.is_some() as u32;
+        }
+        assert!(found > 100);
     }
 }
