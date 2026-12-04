@@ -2167,6 +2167,12 @@ times in `scripts/test-times.tsv` (refreshed from the `test-times-*` artifacts
 of a CI run). A nightly workflow runs the sweeps at full size
 (`CVERIF_SWEEP=full`) and the MicroPython tests of `tests/upy.rs`.
 
+Locally, `python3 scripts/ci_shard.py --jobs 4` runs the whole suite as one
+share, four tests at a time, longest first across all test binaries. It
+finishes well before `cargo test --release -- --test-threads=4`, which runs the
+binaries one after another and waits for the longest test of each, and each
+test process holds only its own test in memory.
+
 The crate has no dependencies. The end-to-end tests compile the corpus in
 `tests/corpus` at every optimisation level, require every function to be
 proved, and require deliberately altered builds to be rejected. They cover:
