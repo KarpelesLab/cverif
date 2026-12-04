@@ -97,7 +97,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p staging/bin
-          cp README.md LICENSE staging/
+          cp -r README.md LICENSE docs staging/
           td="target/${{ matrix.target }}/release"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cp "$td/cverif.exe" staging/bin/
@@ -165,7 +165,7 @@ jobs:
           lipo -create -output staging/bin/cverif \
             target/x86_64-apple-darwin/release/cverif \
             target/aarch64-apple-darwin/release/cverif
-          cp README.md LICENSE staging/
+          cp -r README.md LICENSE docs staging/
           file staging/bin/cverif
 
       - name: Pack archive
