@@ -119,16 +119,48 @@ impl Set {
         Set { w: self.w, iv: out }
     }
 
+    /// (The complement of the intersection of the complements, built at once: the
+    /// intervals of both in order, those that overlap or touch made one.)
     fn union(&self, o: &Set) -> Set {
-        self.complement().intersect(&o.complement()).complement()
+        let mut out: Vec<(u128, u128)> = Vec::with_capacity(self.iv.len() + o.iv.len());
+        let (mut i, mut j) = (0, 0);
+        while i < self.iv.len() || j < o.iv.len() {
+            let next = if j == o.iv.len() || (i < self.iv.len() && self.iv[i].0 <= o.iv[j].0) {
+                i += 1;
+                self.iv[i - 1]
+            } else {
+                j += 1;
+                o.iv[j - 1]
+            };
+            match out.last_mut() {
+                Some(last) if last.1 >= next.0 => last.1 = last.1.max(next.1),
+                _ => out.push(next),
+            }
+        }
+        Set { w: self.w, iv: out }
     }
 
     fn is_empty(&self) -> bool {
         self.iv.is_empty()
     }
 
+    /// (Whether the intersection with the complement of `o` is empty, without building
+    /// either: every interval is covered by those of `o`, end to end.)
     fn subset(&self, o: &Set) -> bool {
-        self.intersect(&o.complement()).is_empty()
+        let mut j = 0;
+        for &(a, b) in &self.iv {
+            let mut at = a;
+            while at < b {
+                while j < o.iv.len() && o.iv[j].1 <= at {
+                    j += 1;
+                }
+                if j == o.iv.len() || o.iv[j].0 > at {
+                    return false;
+                }
+                at = o.iv[j].1;
+            }
+        }
+        true
     }
 
     /// `{ x + d }` for x in the set.
@@ -661,6 +693,31 @@ mod tests {
     }
 
     /// Every "proved" is checked against all assignments of the atoms (width 4, three atoms).
+    /// Union and inclusion as merges of the intervals: the same sets and answers as by way
+    /// of complements and intersections.
+    #[test]
+    fn union_and_subset_as_by_complements() {
+        let mut r = Rng(7);
+        let w = 4u8;
+        let set = |r: &mut Rng| {
+            let mut s = Set::empty(w);
+            for _ in 0..r.below(4) {
+                let piece = Set::range(w, r.below(16), r.below(17) as u128);
+                s = s.complement().intersect(&piece.complement()).complement();
+            }
+            s
+        };
+        for _ in 0..20_000 {
+            let (a, b) = (set(&mut r), set(&mut r));
+            assert_eq!(
+                a.union(&b),
+                a.complement().intersect(&b.complement()).complement(),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(a.subset(&b), a.intersect(&b.complement()).is_empty(), "{a:?} {b:?}");
+        }
+    }
+
     #[test]
     fn exhaustive_against_evaluation() {
         let w = 4u8;
