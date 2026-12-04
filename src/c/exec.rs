@@ -6382,6 +6382,12 @@ impl<'a> CExec<'a> {
         for v in stored {
             self.note_escape(ctx, v);
         }
+        // A call of `memcpy`, `memmove` or `memset` writes only its destination range (see
+        // `copy_range`): every other byte of the objects it can reach keeps its value.
+        let range = match self.pending_range {
+            Some((dst, n)) if !noreturn => self.copy_range(ctx, dst, n),
+            _ => None,
+        };
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.escaped.len() {
@@ -6477,6 +6483,26 @@ impl<'a> CExec<'a> {
                     ctx.mem_havoc(&mut self.mem, e.base, d.size, id, e.base);
                     continue;
                 }
+                if let Some((dbase, lo, hi)) = range {
+                    // Bytes outside [lo, hi) of the destination's object, and every byte of
+                    // the other objects, keep the value they had (the same value on both
+                    // sides: the binary's was found equal to it at the call, see
+                    // `Escaped::kept`).  Bytes the program left indeterminate stay unknown.
+                    for j in 0..e.pre.len() {
+                        let (off, n, v) = e.pre[j];
+                        let outside = e.base != dbase || off + n as u32 <= lo || off >= hi;
+                        match v {
+                            Some(v) if outside => e.post.push((off, n, v)),
+                            _ => {
+                                let v = ctx.event_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                                let a = ctx.tm.add_const(e.base, off as u64);
+                                ctx.mem_write(&mut self.mem, a, n, v);
+                                e.post.push((off, n, v));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut off = 0;
                 while off < e.size {
                     let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
@@ -6489,6 +6515,85 @@ impl<'a> CExec<'a> {
             }
         }
         out
+    }
+
+    /// The bytes a call of `memcpy`, `memmove` or `memset` with destination `dst` and length
+    /// `n` may write, when `dst` points into a local of known size: (the local's base, lo,
+    /// hi), the call writing nothing outside bytes [lo, hi) of it nor in any other object.
+    ///
+    /// Sound because these functions write exactly the bytes [dst, dst + n) (C11 7.24.2.1,
+    /// 7.24.2.2, 7.24.6.1: "copies n characters ... into the object pointed to by s1", "copies
+    /// the value of c ... into each of the first n characters of the object pointed to by s"),
+    /// and a call whose range does not lie inside the object `dst` points into has undefined
+    /// behaviour (C11 7.24.1p1: "if an array is accessed beyond the end of an object, the
+    /// behavior is undefined"; the object taken here is the whole local, the most lenient
+    /// reading): `0 <= offset <= size && n <= size - offset` joins the conditions under which
+    /// the program has defined behaviour on this path, so on every path the comparison covers,
+    /// [dst, dst + n) is inside the local, does not wrap around, and misses the bytes below
+    /// the least offset and from the greatest end the path condition allows.  Those bounds are
+    /// facts proved on the path (`implied`), never guesses: a length the path does not bound
+    /// below the size leaves `hi` at the end of the object, so the bytes after `dst` are then
+    /// unknown after the call, as before.  (Only for an object whose size is a constant; the
+    /// caller makes sure the function is the C library's and the program hosted.)
+    fn copy_range(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Option<(T, u32, u32)> {
+        let (base, off) = ctx.private_split(dst)?;
+        if self.dyn_objs.contains_key(&base) || ctx.tm.width(off) != 32 || ctx.tm.width(n) != 32 {
+            return None;
+        }
+        let size = self.objs.get(&base)?.0;
+        let size_k = ctx.tm.konst(32, size as u64);
+        // The call's range is inside the object: what the program's defined behaviour requires.
+        let within = ctx.tm.ule(off, size_k);
+        let room = ctx.tm.sub(size_k, off);
+        let fits = ctx.tm.ule(n, room);
+        let ok = ctx.tm.and(within, fits);
+        if ctx.tm.as_const(ok) == Some(0) {
+            return None;
+        }
+        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            ctx.ub.push(ok);
+        }
+        // The least offset the path allows: the greatest `lo` with `lo <= off` proved.
+        let lo = match ctx.tm.as_const(off) {
+            Some(o) => (o as u32).min(size),
+            None => {
+                let (mut a, mut b) = (0u32, size);
+                while a < b {
+                    let mid = a + (b - a).div_ceil(2);
+                    let k = ctx.tm.konst(32, mid as u64);
+                    let g = ctx.tm.ule(k, off);
+                    if ctx.tm.as_const(g) != Some(0) && ctx.implied(g) {
+                        a = mid;
+                    } else {
+                        b = mid - 1;
+                    }
+                }
+                a
+            }
+        };
+        // The greatest end the path allows: the least `hi` with `off <= hi && n <= hi - off`
+        // proved (true of `size` by the condition above).
+        let end = |ctx: &mut Ctx, h: u32| {
+            let k = ctx.tm.konst(32, h as u64);
+            let a = ctx.tm.ule(off, k);
+            let d = ctx.tm.sub(k, off);
+            let b = ctx.tm.ule(n, d);
+            ctx.tm.and(a, b)
+        };
+        if let (Some(o), Some(n)) = (ctx.tm.as_const(off), ctx.tm.as_const(n)) {
+            return Some((base, lo, o.saturating_add(n).min(size as u64) as u32));
+        }
+        let (mut a, mut b) = (lo, size);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            let g = end(ctx, mid);
+            if ctx.tm.as_const(g) != Some(0) && ctx.implied(g) {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        Some((base, lo, a))
     }
 
     /// Execute function `fid` with the given argument values.  Returns its value (None for void

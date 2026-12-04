@@ -2778,7 +2778,11 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
         let Some(&(bb, _, _)) = esc.map.get(&obj.base) else {
             continue;
         };
-        for &(off, size, v) in &obj.post {
+        for p @ &(off, size, v) in &obj.post {
+            if obj.kept(p) {
+                // (Not written by the call: the binary's own contents, equal to the source's.)
+                continue;
+            }
             let a = ctx.tm.add_const(bb, off as u64);
             ctx.mem_write(&mut m.mem, a, size, v);
         }

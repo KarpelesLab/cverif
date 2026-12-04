@@ -856,3 +856,42 @@ fn sha2_rounds() {
         }
     }
 }
+
+/// trezor-crypto's sha256_Raw (Init, Update and Final inlined, -O3, the stack protector):
+/// the left-over bytes are copied into the context's buffer by a `memcpy`, after which the
+/// compiler keeps the bit count it knows, which lies outside the copied range.  A copy or
+/// fill writes only its destination range: bytes of the object before it, and after the
+/// greatest end the path allows, keep their values on both sides.  A word inside the copied
+/// range kept from before the copy, and a copy whose length may reach the kept value, are
+/// differences.
+#[test]
+fn copy_into_part_of_a_local() {
+    let src = corpus("sha2raw.c");
+    for cc in [&GCC_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O3", "-O2"] {
+            let flags = [opt, "-fstack-protector-all", "-DMUTANT=0"];
+            let r = check(&build(cc, &src, &flags), &src);
+            for name in ["below", "reaching"] {
+                assert_eq!(func(&r, name).status, Status::Proved, "{opt}\n{}", describe(&r));
+            }
+            assert!(
+                !matches!(func(&r, "sha256_Raw").status, Status::Mismatch(_)),
+                "{opt}\n{}",
+                describe(&r)
+            );
+            for (n, victim) in [(1, "sha256_Raw"), (2, "reaching"), (3, "reaching")] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, "-fstack-protector-all", &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{opt} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

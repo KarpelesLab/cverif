@@ -132,7 +132,8 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     }
     let mut havoc = Vec::new();
     for obj in &ev.escaped {
-        results.extend(obj.post.iter().map(|p| p.2));
+        // (Bytes the call did not write are what they were.)
+        results.extend(obj.post.iter().filter(|p| !obj.kept(p)).map(|p| p.2));
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
     if body.is_some() && !spec.is_dirty(name) {

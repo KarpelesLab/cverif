@@ -274,7 +274,14 @@ unsigned comparison): the length `strlen` returns is taken to be below that.
 where the destination is a local of the function, world memory keeps its
 contents across a call to one of them (the local becomes the same unknown
 bytes on both sides, like any local a call is given), so a value the binary
-loaded from it before the call may be used after it.
+loaded from it before the call may be used after it. Only the bytes the call
+can write become unknown: a call whose range does not lie inside the local has
+undefined behaviour (C11 7.24.1), so the bytes before the destination, the
+bytes from the greatest end the path allows (`if (len < 64) memcpy(ctx->buffer,
+data, len)` leaves what follows `buffer` alone), and the other locals the
+callee could reach keep their values on both sides. trezor-crypto's
+`sha256_Raw` keeps the bit count it knows across the `memcpy` of the
+left-over bytes into the buffer that follows it.
 
 ### Stack protector
 

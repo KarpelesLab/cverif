@@ -2811,6 +2811,15 @@ pub struct Escaped {
     pub post: Vec<(u32, u8, T)>,
 }
 
+impl Escaped {
+    /// An entry of `post` that is the value the bytes had at the call (a call of `memcpy`,
+    /// `memmove` or `memset` that does not write them, see `CExec::copy_range`): the binary,
+    /// whose contents there were found equal to it, keeps its own.
+    pub(crate) fn kept(&self, post: &(u32, u8, T)) -> bool {
+        self.pre.contains(&(post.0, post.1, Some(post.2)))
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DynEscaped {
