@@ -211,7 +211,16 @@ impl<'a> Cache<'a> {
         base.debug(&(
             &env.replaceable,
             &image.meta.weak_funcs,
-            std::env::var("CVERIF_CHECK_VACUOUS").ok(),
+            // (The environment variables that change how the solver searches, and so possibly
+            // what it settles within a work limit: a result is reused only under the same.)
+            [
+                "CVERIF_CHECK_VACUOUS",
+                "CVERIF_NO_FOCUS",
+                "CVERIF_NO_RANGES",
+                "CVERIF_NO_CANDIDATES",
+                "CVERIF_CHECK_SAT",
+            ]
+            .map(std::env::var_os),
         ));
 
         let mut whole = Digest::new();
