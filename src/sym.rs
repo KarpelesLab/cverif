@@ -93,6 +93,10 @@ pub struct Mem {
     pub exposed: Vec<Exposed>,
 }
 
+/// Times `read_log` asks whether two accesses are apart before it takes them as overlapping
+/// without asking.
+const DIS_ASKS: u8 = 2;
+
 /// Reason of the stop of a path that would make more than `Limits::max_depth` decisions.
 const DEPTH_LIMIT: &str = "branch depth limit";
 
@@ -411,6 +415,9 @@ pub struct Ctx {
     /// Store addresses a split pinned to a constant on some path: (the equality, the
     /// constant).  Used only on a path whose condition holds the equality (see `pinned`).
     pins: FxHashMap<T, Vec<(T, T)>>,
+    /// How often the path condition was found to let two accesses overlap (by the term saying
+    /// they do not, see `read_log`), for this function.
+    dis_refuted: FxHashMap<T, u8>,
 }
 
 impl Ctx {
@@ -485,6 +492,7 @@ impl Ctx {
                 *ON.get_or_init(|| std::env::var_os("CVERIF_NO_ALIAS_SPLIT").is_none())
             },
             pins: FxHashMap::default(),
+            dis_refuted: FxHashMap::default(),
         }
     }
 
@@ -2291,9 +2299,17 @@ impl Ctx {
                             return e.val;
                         }
                     }
+                    // (Not asked again of a pair of accesses the path condition has twice
+                    // been found to let overlap: the same reads meet the same stores on path
+                    // after path, and the answer was the same at most of them.  Skipping the
+                    // question only keeps the choice below, which is right whether or not the
+                    // two overlap: what the read yields is the same either way.)
                     let dis = self.disjoint(addr, size, e);
-                    if self.implied(dis) {
-                        continue;
+                    if self.dis_refuted.get(&dis).copied().unwrap_or(0) < DIS_ASKS {
+                        if self.implied(dis) {
+                            continue;
+                        }
+                        *self.dis_refuted.entry(dis).or_default() += 1;
                     }
                     // Accesses of the same power-of-two size whose addresses differ by a
                     // multiple of it (both aligned, typically) either coincide or are disjoint:
