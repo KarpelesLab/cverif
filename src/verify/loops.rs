@@ -52,6 +52,10 @@
 //! The source side decides a `switch` of more than four ordered cases by halving, so an arm is
 //! a path of depth log2(cases), not of depth cases.
 //!
+//! A loop that no path explored beforehand goes round (one inside an arm of a dispatch loop)
+//! gets its cut point while the attempt runs, when a path of the base case or of a step goes
+//! round it (`Lazy`); the stage that cuts at path prefixes leaves inner loops to that.
+//!
 //! A loop that calls a function that may return twice (a bytecode interpreter inside its
 //! exception region) is proved like any other, with what the second return needs: see
 //! `verify::RtPath`.
@@ -72,8 +76,9 @@
 //! the calls followed are those whose value is converted, tested against a constant, returned
 //! or stored in a local (`c::exec::resumable`), and a resumed operation that does not take the
 //! value fails the attempt.  The facts guessed include the callers' comparisons, evaluated
-//! among their own locals.  A function with loops of its own is tried with those alone first
-//! (what it was before callees' loops were cut), then with its callees' loops as well, the
+//! among their own locals.  A function with loops of its own is tried with cut points chosen
+//! beforehand in those alone first (its callees' loops get theirs only as the attempt goes
+//! round them, see `Lazy`), then with its callees' loops as well, the
 //! cut points of all of them together before any alone (one of two nested loops cannot be
 //! proved without a cut point in the other).  Discovery's trials of a source function at
 //! addresses that may be another function's cut only the function's own loops
@@ -1384,8 +1389,29 @@ fn prefix_plan(
     debug: bool,
 ) -> Option<Vec<Cut>> {
     let mut cuts: Vec<Cut> = Vec::new();
+    if debug {
+        for (li, l) in loops.iter().enumerate() {
+            let outer = loops
+                .iter()
+                .filter(|o| o.head != l.head && o.inside.contains(&l.head))
+                .count();
+            let inner = loops
+                .iter()
+                .filter(|o| o.head != l.head && l.inside.contains(&o.head))
+                .count();
+            eprintln!("loop {li}: head {:x}, inside {outer}, around {inner}", l.head);
+        }
+    }
     for li in 0..loops.len() {
         ctx.check_deadline().ok()?;
+        // An innermost loop inside another gets its cut point when a path of the attempt goes
+        // round it (see `Lazy`), and looking for a prefix that does is costly where there are
+        // many (an interpreter's loops decoding the operands of its opcodes).
+        let l = &loops[li];
+        let nested = |a: &CLoop, b: &CLoop| a.head != b.head && b.inside.contains(&a.head);
+        if lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l)) {
+            continue;
+        }
         let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range) else {
             if debug {
                 eprintln!("no path prefix goes round loop {li}");
@@ -2783,6 +2809,12 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
 /// Most cut points an attempt may have, those added to it included (see `Lazy`).
 const LAZY_MAX: usize = 96;
 
+/// May an attempt add cut points (see `Lazy`)?  Not in a trial of discovery, which only needs
+/// to tell functions apart, nor where constant time is checked.
+fn lazy_ok(job: &Job, chains: &Chains) -> bool {
+    job.ct.is_none() && chains.range != (0, 0) && !super::trying()
+}
+
 /// The loops of the source in which no cut point lies, with their blocks named as cut blocks
 /// are (see `Chains`): those of the function and of the functions followed into on the call
 /// stacks of `chains`.
@@ -3073,10 +3105,8 @@ fn attempt_in(
     for _round in 0..60 {
         let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
         let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
-        // Loops without a cut point, where one may be added (see `Lazy`).  (Not in a trial of
-        // discovery, which only needs to tell functions apart.)
-        let watch = if eager || job.ct.is_some() || chains.range == (0, 0) || cuts.len() >= LAZY_MAX || super::trying()
-        {
+        // Loops without a cut point, where one may be added (see `Lazy`).
+        let watch = if eager || !lazy_ok(job, chains) || cuts.len() >= LAZY_MAX {
             Vec::new()
         } else {
             uncut_loops(job, chains, cuts)
@@ -3823,12 +3853,11 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     }
     // The function's own loops alone first, as they are most of the time all there is to it;
     // with those of its callees if that fails.
-    let mut alone = Chains::new(job.fid);
-    alone.range = range;
-    let first = prove_loops(ctx, job, pre, range, own.clone(), &alone, &mut deferred);
+    // (with the call stacks of its callees' loops, where cut points may be added: see `Lazy`)
+    let first = prove_loops(ctx, job, pre, range, own.clone(), &chains, &mut deferred);
     let Err(f) = first else { return first };
     if inlined.is_empty() || ctx.check_deadline().is_err() {
-        return retry_finishing(ctx, job, pre, &alone, deferred).ok_or(f);
+        return retry_finishing(ctx, job, pre, &chains, deferred).ok_or(f);
     }
     let mut all = own;
     all.extend(inlined);
@@ -3838,7 +3867,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
         Err(g) if g.rank > f.rank => g,
         Err(_) => f,
     };
-    if let Some(proof) = retry_finishing(ctx, job, pre, &alone, deferred) {
+    if let Some(proof) = retry_finishing(ctx, job, pre, &chains, deferred) {
         return Ok(proof);
     }
     retry_finishing(ctx, job, pre, &chains, deferred_all).ok_or(r)

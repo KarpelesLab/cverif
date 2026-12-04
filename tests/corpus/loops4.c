@@ -127,3 +127,30 @@ void d_pairs(const unsigned char *ip) {
 #endif
     }
 }
+
+/* The length of a word, a loop of a function the binary has inline. */
+static unsigned word_len(const char *s) {
+    unsigned n = 0;
+    while (s[n] != ' ' && s[n] != 0)
+        ++n;
+    return n;
+}
+
+/* Words longer than three letters, counted by a loop of the function that has the loop of
+   its callee inside.  8: a word of four letters is not counted. */
+unsigned d_words(const char *s) {
+    unsigned count = 0;
+    while (*s != 0) {
+        unsigned n = word_len(s);
+#if MUTANT == 8
+        if (n > 4)
+#else
+        if (n > 3)
+#endif
+            ++count;
+        s += n;
+        if (*s == ' ')
+            ++s;
+    }
+    return count;
+}

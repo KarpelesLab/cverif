@@ -55,6 +55,7 @@ const MUTANTS: &[(u32, &str)] = &[
     (5, "d_pairs"),
     (6, "d_pairs"),
     (7, "d_pairs"),
+    (8, "d_words"),
 ];
 
 fn src() -> PathBuf {
@@ -136,7 +137,7 @@ fn inner_loops_get_cut_points() {
         let Some(obj) = c.compile(0) else { return Vec::new() };
         let r = check(&obj, None);
         let mut bad = Vec::new();
-        if r.funcs.len() != 3 {
+        if r.funcs.len() != 4 {
             bad.push(format!("{}: {} functions verified", c.name, r.funcs.len()));
         }
         for f in &r.funcs {
