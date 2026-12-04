@@ -1,9 +1,11 @@
-//! Function bodies that are proved only with more than one simple cut point, or with
-//! double-word arithmetic done in halves (`tests/corpus/bodies.c`): a `void` function's tail
-//! calls to itself, which the compiler turns into a loop around the function's own loops,
-//! and comparisons of double words made with SUBS and SBCS.  Built by gcc and clang for the
-//! firmware targets: proved, and every mutant rejected (or at least not proved, where it
-//! differs only past what the bounded exploration reaches).
+//! Function bodies that are proved only with more than one simple cut point, with
+//! double-word arithmetic done in halves, or with calls through pointers that are not
+//! split into recursion (`tests/corpus/bodies.c`): a `void`
+//! function's tail calls to itself, which the compiler turns into a loop around the
+//! function's own loops, comparisons of double words made with SUBS and SBCS, and a call
+//! through a pointer, in a function the binary has inline, that may be recursion.  Built by
+//! gcc and clang for the firmware targets: proved, and every mutant rejected (or at least
+//! not proved, where it differs only past what the bounded exploration reaches).
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -54,7 +56,7 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
 const BEYOND_BOUNDS: &[u32] = &[];
 
 /// Functions of the file.
-const FUNCTIONS: usize = 4;
+const FUNCTIONS: usize = 7;
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
 const MUTANTS: &[(u32, &str)] = &[
@@ -64,6 +66,8 @@ const MUTANTS: &[(u32, &str)] = &[
     (4, "b_lt"),
     (5, "b_ge"),
     (6, "b_neg_div"),
+    (7, "b_call_n"),
+    (8, "b_call_1"),
 ];
 
 fn src() -> PathBuf {

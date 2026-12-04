@@ -1,8 +1,8 @@
 /* Function bodies that cverif proves only with more than a plain path-by-path comparison
  * (tests/bodies.rs): tail calls of a `void` function that the compiler turns into a loop
- * around the function's own loops, and double-word comparisons and negations done in
- * halves.  Built with -DMUTANT=n, the function named in the test differs from the source as
- * built with MUTANT=0. */
+ * around the function's own loops, double-word comparisons and negations done in halves,
+ * and calls through pointers that may be recursion.  Built with -DMUTANT=n, the function
+ * named in the test differs from the source as built with MUTANT=0. */
 #include <limits.h>
 #include <stdbool.h>
 
@@ -89,3 +89,36 @@ long long b_neg_div(long long x) {
 #endif
 }
 
+/* A call through a pointer in a function the binary has inline: the pointer may be the
+ * address of that very function (recursion), which the binary calls like any other. */
+struct btype {
+    int flags;
+    int (*call)(void *self, int n, int k);
+};
+const struct btype *b_type_of(void *o);
+void b_raise(int code);
+
+int b_call_n(void *fun, int n, int k) {
+    const struct btype *t = b_type_of(fun);
+    if (t->call != 0) {
+#if MUTANT == 7
+        return t->call(fun, k, n);
+#else
+        return t->call(fun, n, k);
+#endif
+    }
+    b_raise(t->flags);
+    return 0;
+}
+
+int b_call_0(void *fun) {
+    return b_call_n(fun, 0, 0);
+}
+
+int b_call_1(void *fun, int k) {
+#if MUTANT == 8
+    return b_call_n(fun, 1, k + 1);
+#else
+    return b_call_n(fun, 1, k);
+#endif
+}

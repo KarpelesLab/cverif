@@ -5223,13 +5223,18 @@ impl<'a> CExec<'a> {
                     // The binary may test the pointer against a function it has a copy of
                     // inline (speculative devirtualisation): the source makes the same
                     // distinction for the callees it follows.
+                    // (Not a function whose activation is running: a call back into it
+                    // through a pointer is recursion, which a binary does not inline, and
+                    // following it would split again at every level.  Such a call is the
+                    // event of a call through a pointer, as for every other target.)
                     let env = self.env;
                     let mut known = None;
+                    let active: Vec<u32> = self.frames.iter().map(|f| f.func).collect();
                     for (id, _) in env
                         .callable
                         .iter()
                         .enumerate()
-                        .filter(|&(id, &c)| c && !self.opaque[id])
+                        .filter(|&(id, &c)| c && !self.opaque[id] && !active.contains(&(id as u32)))
                     {
                         let Some(addr) = env.func_addr[id] else { continue };
                         if ft.is_none_or(|ft| !p.funcs_may_be_compatible(ft, &p.funcs[id].ty, 0)) {
