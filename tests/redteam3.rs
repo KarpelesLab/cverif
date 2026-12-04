@@ -110,18 +110,20 @@ fn check_full(
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let copts = cverif::c::Options {
-                defines: defs,
-                ..cverif::c::Options::for_image(&image)
+            let copts = {
+                let mut built = cverif::c::Options::for_image(&image);
+                built.defines = defs;
+                built
             };
             let prog = cverif::c::parse_files(&src, &copts).expect("parse C");
-            let opts = Options {
-                work_limit: 30_000,
-                jobs: 2,
-                modular,
-                aliasing,
-                cache,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.jobs = 2;
+                built.modular = modular;
+                built.aliasing = aliasing;
+                built.cache = cache;
+                built
             };
             verify(&prog, &image, &opts)
         })

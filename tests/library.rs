@@ -77,10 +77,11 @@ fn check_with(elf: &Path, source: &str, defines: &[&str]) -> Report {
         .defines
         .extend(defines.iter().map(|d| (d.to_string(), "1".to_string())));
     let prog = cverif::c::parse_files(&[corpus(source)], &copts).expect("parse C");
-    let opts = Options {
-        jobs: 2,
-        work_limit: 30_000,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built
     };
     verify(&prog, &image, &opts)
 }

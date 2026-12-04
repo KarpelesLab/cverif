@@ -909,24 +909,21 @@ fn run_exec(
     mode: Mode,
     reads: &HashMap<u32, u8>,
 ) -> Result<ExecRun, String> {
-    let image = Image {
-        segments: vec![Segment {
+    let image = {
+        let mut built = Image::default();
+        built.segments = vec![Segment {
             name: ".text".into(),
             addr: lay.field,
             data: lay.field_image(code),
             writable: false,
             exec: true,
             load_addr: None,
-        }],
-        ..Default::default()
+        }];
+        built
     };
     let mut ctx = Ctx::new(Limits::default());
     ctx.set_budget(u64::MAX, 2_000_000, Some(Instant::now() + Duration::from_secs(2)));
-    let mut env = Env {
-        syms: HashMap::new(),
-        mem: HashMap::new(),
-        seed: 0,
-    };
+    let mut env = Env::default();
     for (&a, &b) in reads {
         env.mem.insert((0, a as u64), b);
         env.mem.insert((UNINIT_EPOCH, a as u64), b);

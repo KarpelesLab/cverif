@@ -191,10 +191,11 @@ fn helper_verify_then_fail() {
     if built {
         let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
         let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).unwrap();
-        let opts = cverif::verify::Options {
-            jobs: 1,
-            work_limit: 2_000,
-            ..Default::default()
+        let opts = {
+            let mut built = cverif::verify::Options::default();
+            built.jobs = 1;
+            built.work_limit = 2_000;
+            built
         };
         let r = cverif::verify::verify(&prog, &image, &opts);
         assert!(!r.funcs.is_empty());

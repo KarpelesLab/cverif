@@ -62,15 +62,17 @@ fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             // The enum ABI comes from the binary's build attributes, as in the CLI.
-            let copts = cverif::c::Options {
-                short_enums: image.short_enums,
-                ..copts
+            let copts = {
+                let mut built = copts;
+                built.short_enums = image.short_enums;
+                built
             };
             let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
             };
             verify(&prog, &image, &opts)
         })
@@ -141,14 +143,16 @@ fn enum_abi_follows_the_binary() {
     assert_eq!(img(&int).short_enums, Some(false));
     // Reading the source with the wrong ABI must be noticed, not silently accepted.
     let image = img(&int);
-    let wrong = cverif::c::Options {
-        short_enums: Some(true),
-        ..Default::default()
+    let wrong = {
+        let mut built = cverif::c::Options::default();
+        built.short_enums = Some(true);
+        built
     };
     let prog = cverif::c::parse_files(std::slice::from_ref(&src), &wrong).unwrap();
-    let opts = Options {
-        only: vec!["en_sizes".into()],
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.only = vec!["en_sizes".into()];
+        built
     };
     let r = verify(&prog, &image, &opts);
     assert!(r.has_mismatch(), "{}", describe(&r));
@@ -175,12 +179,13 @@ fn preprocessor_agrees_with_compilers() {
         let Some(obj) = compile(cc, &src, "pp", &flags) else {
             return;
         };
-        let copts = cverif::c::Options {
-            include_dirs: vec![a.clone(), b.clone()],
-            defines: vec![("FE_DROP".into(), "1".into()), ("FE_KEEP".into(), "5".into())],
-            undefines: vec!["FE_DROP".into()],
-            forced_includes: vec![forced.clone()],
-            ..Default::default()
+        let copts = {
+            let mut built = cverif::c::Options::default();
+            built.include_dirs = vec![a.clone(), b.clone()];
+            built.defines = vec![("FE_DROP".into(), "1".into()), ("FE_KEEP".into(), "5".into())];
+            built.undefines = vec!["FE_DROP".into()];
+            built.forced_includes = vec![forced.clone()];
+            built
         };
         let r = check(&obj, std::slice::from_ref(&src), copts);
         all_proved(&r, &format!("fe_preproc.c {}", cc[0]));

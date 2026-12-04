@@ -138,11 +138,12 @@ fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report
 }
 
 fn options() -> Options {
-    Options {
-        jobs: 2,
-        work_limit: 200_000,
-        time_limit: Duration::from_secs(600),
-        ..Default::default()
+    {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 200_000;
+        built.time_limit = Duration::from_secs(600);
+        built
     }
 }
 
@@ -662,9 +663,10 @@ fn annotations_parse() {
          int h(int x) { return x; }\n",
     )
     .unwrap();
-    let copts = cverif::c::Options {
-        include_dirs: vec![include()],
-        ..Default::default()
+    let copts = {
+        let mut built = cverif::c::Options::default();
+        built.include_dirs = vec![include()];
+        built
     };
     let p = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse");
     let ct: Vec<&str> = p.constant_time.iter().map(|s| &**s).collect();
@@ -674,10 +676,11 @@ fn annotations_parse() {
     assert!(p.secret_globals.iter().any(|g| &**g == "key"));
     assert!(!p.secret_globals.iter().any(|g| &**g == "nonce"));
     // Without __CVERIF__ the macros are empty: nothing is marked.
-    let copts = cverif::c::Options {
-        include_dirs: vec![include()],
-        undefines: vec!["__CVERIF__".into()],
-        ..Default::default()
+    let copts = {
+        let mut built = cverif::c::Options::default();
+        built.include_dirs = vec![include()];
+        built.undefines = vec!["__CVERIF__".into()];
+        built
     };
     let p = cverif::c::parse_files(&[src], &copts).expect("parse");
     assert!(p.constant_time.is_empty() && p.secret_params.is_empty() && p.secret_globals.is_empty());

@@ -87,11 +87,12 @@ fn check(obj: &Path, joins: bool) -> Report {
     let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
-    let opts = Options {
-        jobs: 2,
-        work_limit: 30_000,
-        joins,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built.joins = joins;
+        built
     };
     verify(&prog, &image, &opts)
 }

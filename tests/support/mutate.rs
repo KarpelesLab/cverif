@@ -252,14 +252,15 @@ pub enum Verdict {
 }
 
 pub fn options(func: &str) -> Options {
-    Options {
-        only: vec![func.to_string()],
-        time_limit: Duration::from_secs(20),
-        work_limit: 30_000,
-        max_terms: 2_000_000,
-        jobs: 1,
-        check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
-        ..Default::default()
+    {
+        let mut built = Options::default();
+        built.only = vec![func.to_string()];
+        built.time_limit = Duration::from_secs(20);
+        built.work_limit = 30_000;
+        built.max_terms = 2_000_000;
+        built.jobs = 1;
+        built.check_solver = std::env::var_os("CVERIF_CHECK_SAT").is_some();
+        built
     }
 }
 
@@ -1056,9 +1057,10 @@ impl Summary {
 fn parse(src: &Path, include: &[PathBuf], elf: &[u8]) -> Program {
     // (the ABI variant, such as the size of enumerated types, is the one the binary records)
     let image = Image::from_elf(elf).expect("load ELF");
-    let mut opts = cverif::c::Options {
-        include_dirs: include.to_vec(),
-        ..cverif::c::Options::for_image(&image)
+    let mut opts = {
+        let mut built = cverif::c::Options::for_image(&image);
+        built.include_dirs = include.to_vec();
+        built
     };
     // Macros for sources that need their build's configuration: `CVERIF_MUTATE_DEFINES`
     // holds `NAME` or `NAME=VALUE` items separated by spaces.
@@ -1094,13 +1096,14 @@ pub fn campaign(elf: &[u8], src: &Path, include: &[PathBuf], stride: usize, jobs
             .spawn(move || {
                 let prog = parse(&src, &include, &elf);
                 let image = Image::from_elf(&elf).expect("load ELF");
-                let opts = Options {
-                    time_limit: Duration::from_secs(20),
-                    work_limit: 30_000,
-                    max_terms: 2_000_000,
-                    jobs: 1,
-                    check_solver: std::env::var_os("CVERIF_CHECK_SAT").is_some(),
-                    ..Default::default()
+                let opts = {
+                    let mut built = Options::default();
+                    built.time_limit = Duration::from_secs(20);
+                    built.work_limit = 30_000;
+                    built.max_terms = 2_000_000;
+                    built.jobs = 1;
+                    built.check_solver = std::env::var_os("CVERIF_CHECK_SAT").is_some();
+                    built
                 };
                 let r = verify(&prog, &image, &opts);
                 let funcs: Vec<String> = r

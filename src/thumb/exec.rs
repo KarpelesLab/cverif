@@ -274,6 +274,7 @@ pub struct StackAcc {
 
 /// The machine state when control reached a cut address.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct MachSnap {
     pub pc: u32,
     pub regs: [T; 16],

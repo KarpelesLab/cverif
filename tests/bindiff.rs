@@ -200,11 +200,12 @@ fn load(path: &Path) -> Image {
 /// Verification is capped: two worker threads and a deterministic work budget.
 fn options(assume: Assumptions) -> Options {
     Options {
-        verify: cverif::verify::Options {
-            jobs: 2,
-            work_limit: 30_000,
-            time_limit: Duration::from_secs(900),
-            ..Default::default()
+        verify: {
+            let mut built = cverif::verify::Options::default();
+            built.jobs = 2;
+            built.work_limit = 30_000;
+            built.time_limit = Duration::from_secs(900);
+            built
         },
         assume,
         explain: false,
@@ -219,10 +220,11 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
             let opts = options(assume);
             let progs = src.map(|files| {
                 let parse = |image: &Image| {
-                    let copts = cverif::c::Options {
-                        include_dirs: vec![corpus("include")],
-                        short_enums: image.short_enums,
-                        ..Default::default()
+                    let copts = {
+                        let mut built = cverif::c::Options::default();
+                        built.include_dirs = vec![corpus("include")];
+                        built.short_enums = image.short_enums;
+                        built
                     };
                     cverif::c::parse_files(&files, &copts).expect("parse C")
                 };
@@ -385,10 +387,11 @@ fn source_free_rates() {
                 assert!(equivalent(&c) * 2 >= paired(&c), "{what}\n{}", describe(&c));
             }
             // With the registers that may be dead assumed dead.
-            let lenient = Assumptions {
-                ext_arity: true,
-                void_r0: true,
-                ..Default::default()
+            let lenient = {
+                let mut built = Assumptions::default();
+                built.ext_arity = true;
+                built.void_r0 = true;
+                built
             };
             let c = run_images(load(&oa), load(&ob), None, lenient);
             eprintln!("{}", row(&format!("{what} +assume"), &c));
@@ -630,9 +633,10 @@ fn expect_mutants_found_with(tc: Tc, file: &str, level: &str, mutants: &[(u32, &
     let (mut hard, mut weak, mut data, mut other) = (0, 0, 0, 0);
     for &(n, func) in mutants {
         // A changed high word of a 64-bit result is a difference: nothing is assumed about r1.
-        let strict = Assumptions {
-            ret32: false,
-            ..Default::default()
+        let strict = {
+            let mut built = Assumptions::default();
+            built.ret32 = false;
+            built
         };
         let mutant = tc.build(&src, level, &[&format!("-DMUTANT={n}")]);
         let c = run_images(load(&base), load(&mutant), None, strict);
@@ -1043,11 +1047,12 @@ fn two_sources() {
         .stack_size(32 << 20)
         .spawn(move || {
             let parse = |image: &Image, defs: &[&str]| {
-                let copts = cverif::c::Options {
-                    include_dirs: vec![corpus("include")],
-                    defines: defs.iter().map(|d| (d.to_string(), "1".to_string())).collect(),
-                    short_enums: image.short_enums,
-                    ..Default::default()
+                let copts = {
+                    let mut built = cverif::c::Options::default();
+                    built.include_dirs = vec![corpus("include")];
+                    built.defines = defs.iter().map(|d| (d.to_string(), "1".to_string())).collect();
+                    built.short_enums = image.short_enums;
+                    built
                 };
                 cverif::c::parse_files(&[causes_src()], &copts).expect("parse C")
             };
@@ -1136,10 +1141,11 @@ fn two_source_review() {
             .stack_size(32 << 20)
             .spawn(move || {
                 let parse = |image: &Image, file: &Path| {
-                    let copts = cverif::c::Options {
-                        include_dirs: vec![corpus("include")],
-                        short_enums: image.short_enums,
-                        ..Default::default()
+                    let copts = {
+                        let mut built = cverif::c::Options::default();
+                        built.include_dirs = vec![corpus("include")];
+                        built.short_enums = image.short_enums;
+                        built
                     };
                     cverif::c::parse_files(&[file.to_path_buf()], &copts).expect("parse C")
                 };
@@ -1436,9 +1442,10 @@ fn signalling_nan_assumption_with_source() {
     let exact = run_images(load(&a), load(&b), Some(vec![src.clone()]), Assumptions::default());
     let f = exact.func("clamp0").expect("paired");
     assert!(matches!(f.verdict, Verdict::Different(_)), "{:?}", f.verdict);
-    let relaxed = Assumptions {
-        no_snan: true,
-        ..Default::default()
+    let relaxed = {
+        let mut built = Assumptions::default();
+        built.no_snan = true;
+        built
     };
     let c = run_images(load(&a), load(&b), Some(vec![src]), relaxed);
     assert!(!c.differs() && !c.may_differ(), "{}", describe(&c));

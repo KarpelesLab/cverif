@@ -67,11 +67,12 @@ fn fingerprint(r: &Report) -> Vec<String> {
 }
 
 fn budgeted(jobs: usize) -> Options {
-    Options {
-        jobs,
-        work_limit: 20_000,
-        time_limit: Duration::from_secs(600),
-        ..Default::default()
+    {
+        let mut built = Options::default();
+        built.jobs = jobs;
+        built.work_limit = 20_000;
+        built.time_limit = Duration::from_secs(600);
+        built
     }
 }
 
@@ -125,9 +126,10 @@ fn global_deadline_stops_everything() {
         return;
     }
     let image = compile("deadline", "arith.c", "-O2");
-    let opts = Options {
-        deadline: Some(Instant::now()),
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.deadline = Some(Instant::now());
+        built
     };
     let r = run("arith.c", &image, &opts);
     assert!(!r.funcs.is_empty());
@@ -152,10 +154,11 @@ fn term_cap_is_a_bound_not_a_failure() {
     }
     // (At -O2 the callee and its loop are inlined: the loop is followed, not proved.)
     let image = compile("cap", "inner_loop.c", "-O2");
-    let opts = Options {
-        max_terms: 120,
-        modular: false,
-        ..budgeted(0)
+    let opts = {
+        let mut built = budgeted(0);
+        built.max_terms = 120;
+        built.modular = false;
+        built
     };
     let r = run("inner_loop.c", &image, &opts);
     assert!(
@@ -183,14 +186,11 @@ fn checked_solver_agrees() {
     for (file, level) in [("arith.c", "-O2"), ("mutants.c", "-O1"), ("memory.c", "-Os")] {
         let image = compile("checked", file, level);
         let plain = run(file, &image, &budgeted(0));
-        let checked = run(
-            file,
-            &image,
-            &Options {
-                check_solver: true,
-                ..budgeted(0)
-            },
-        );
+        let checked = run(file, &image, &{
+            let mut built = budgeted(0);
+            built.check_solver = true;
+            built
+        });
         let status = |r: &Report| {
             r.funcs
                 .iter()

@@ -88,9 +88,10 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let copts = cverif::c::Options {
-                include_dirs: vec![corpus("include")],
-                ..Default::default()
+            let copts = {
+                let mut built = cverif::c::Options::default();
+                built.include_dirs = vec![corpus("include")];
+                built
             };
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             // The default budget: an escaped array read at a computed index takes a few seconds.

@@ -108,10 +108,11 @@ impl Toolchain {
 fn check(obj: &Path, src: &Path) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
-    let opts = Options {
-        work_limit: 30_000,
-        jobs: 2,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.jobs = 2;
+        built
     };
     verify(&prog, &image, &opts)
 }

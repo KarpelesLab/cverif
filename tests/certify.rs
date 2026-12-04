@@ -52,12 +52,13 @@ fn certified(image: Image, src: &Path) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                jobs: 4,
-                certify: true,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built.jobs = 4;
+                built.certify = true;
+                built
             };
             verify(&prog, &image, &opts)
         })
@@ -140,12 +141,13 @@ fn compare_certified() {
         .stack_size(32 << 20)
         .spawn(move || {
             let opts = cverif::bindiff::Options {
-                verify: Options {
-                    jobs: 4,
-                    work_limit: 30_000,
-                    time_limit: Duration::from_secs(900),
-                    certify: true,
-                    ..Default::default()
+                verify: {
+                    let mut built = Options::default();
+                    built.jobs = 4;
+                    built.work_limit = 30_000;
+                    built.time_limit = Duration::from_secs(900);
+                    built.certify = true;
+                    built
                 },
                 ..Default::default()
             };

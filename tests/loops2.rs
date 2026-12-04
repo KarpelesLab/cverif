@@ -116,11 +116,12 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
-    let opts = Options {
-        work_limit,
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = work_limit;
         // The tests already run one configuration per thread.
-        jobs: 1,
-        ..Default::default()
+        built.jobs = 1;
+        built
     };
     verify(&prog, &image, &opts)
 }
@@ -129,11 +130,12 @@ fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
 fn check_only(obj: &Path, src: &Path, name: &str) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
-    let opts = Options {
-        work_limit: 30_000,
-        jobs: 1,
-        only: vec![name.to_string()],
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.jobs = 1;
+        built.only = vec![name.to_string()];
+        built
     };
     verify(&prog, &image, &opts)
 }

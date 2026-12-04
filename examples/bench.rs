@@ -123,11 +123,12 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let tmp: PathBuf = std::env::temp_dir().join(format!("cverif-bench-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let opts = Options {
-        jobs,
-        work_limit,
-        time_limit: std::time::Duration::from_secs(time_limit),
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = jobs;
+        built.work_limit = work_limit;
+        built.time_limit = std::time::Duration::from_secs(time_limit);
+        built
     };
     let progs: Vec<_> = FILES
         .iter()

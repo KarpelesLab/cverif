@@ -149,9 +149,10 @@ fn check_image(image: Image, src: PathBuf) -> Report {
         .stack_size(256 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let opts = Options {
-                work_limit: 30_000,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built
             };
             verify(&prog, &image, &opts)
         })
@@ -1257,21 +1258,19 @@ fn pathological_mutant_stays_within_memory() {
     let r = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let opts = cverif::c::Options {
-                include_dirs: vec![corpus("include")],
-                ..Default::default()
+            let opts = {
+                let mut built = cverif::c::Options::default();
+                built.include_dirs = vec![corpus("include")];
+                built
             };
             let prog = cverif::c::parse_files(&[corpus("rw_crc.c")], &opts).expect("parse C");
             let image = Image::from_elf(&elf).unwrap();
-            verify(
-                &prog,
-                &image,
-                &Options {
-                    only: vec!["crc32_4".into()],
-                    jobs: 1,
-                    ..Default::default()
-                },
-            )
+            verify(&prog, &image, &{
+                let mut built = Options::default();
+                built.only = vec!["crc32_4".into()];
+                built.jobs = 1;
+                built
+            })
         })
         .unwrap()
         .join()
@@ -1298,15 +1297,12 @@ fn store_into_the_callers_frame_from_a_loop_step() {
             let image = Image::from_elf(&elf).unwrap();
             let prog =
                 cverif::c::parse_files(&[corpus("loops.c")], &cverif::c::Options::for_image(&image)).expect("parse C");
-            verify(
-                &prog,
-                &image,
-                &Options {
-                    only: vec!["l_crc8".into()],
-                    jobs: 1,
-                    ..Default::default()
-                },
-            )
+            verify(&prog, &image, &{
+                let mut built = Options::default();
+                built.only = vec!["l_crc8".into()];
+                built.jobs = 1;
+                built
+            })
         })
         .unwrap()
         .join()
@@ -2281,14 +2277,11 @@ fn coverage_arithmetic() {
         .stack_size(256 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[corpus("redteam/base.c")], &Default::default()).unwrap();
-            verify(
-                &prog,
-                &image,
-                &Options {
-                    only: vec!["add".into()],
-                    ..Default::default()
-                },
-            )
+            verify(&prog, &image, &{
+                let mut built = Options::default();
+                built.only = vec!["add".into()];
+                built
+            })
         })
         .unwrap()
         .join()

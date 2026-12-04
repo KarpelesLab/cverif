@@ -179,12 +179,13 @@ fn run_cverif(src: &Path, obj: &Path, only: Option<&str>) -> Run {
                 Ok(p) => p,
                 Err(e) => return Run::Parse(e),
             };
-            let opts = Options {
-                jobs: 1,
-                work_limit: work_limit(),
-                time_limit: Duration::from_secs(120),
-                only: only.into_iter().collect(),
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.jobs = 1;
+                built.work_limit = work_limit();
+                built.time_limit = Duration::from_secs(120);
+                built.only = only.into_iter().collect();
+                built
             };
             Run::Report(Box::new(verify(&prog, &image, &opts)))
         })
@@ -284,6 +285,7 @@ fn check_build(seed: u64, src: &Path, b: Build, tally: &Mutex<Tally>) {
                         Status::Unsupported(d) => fails.push(fail(&f.name, "UNSUPPORTED", d.clone())),
                         // Nothing asks for constant time here.
                         Status::CtViolation(d) => fails.push(fail(&f.name, "CT-VIOLATION", d.clone())),
+                        other => fails.push(fail(&f.name, other.label(), other.detail().to_string())),
                     }
                 }
                 for d in &r.data_issues {

@@ -36,6 +36,7 @@ pub struct Segment {
 }
 
 #[derive(Clone, Default, Debug)]
+#[non_exhaustive]
 pub struct Image {
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,

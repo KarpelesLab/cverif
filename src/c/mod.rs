@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// Front-end options.
 #[derive(Default, Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, String)>,

@@ -649,12 +649,13 @@ fn run(obj: &Path, src: &Path, only: &[&str], dump: usize) -> (Report, Image, cv
         .spawn(move || {
             let image = load(&obj);
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let opts = Options {
-                jobs: 2,
-                work_limit: 30_000,
-                only,
-                dump,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.jobs = 2;
+                built.work_limit = 30_000;
+                built.only = only;
+                built.dump = dump;
+                built
             };
             let r = verify(&prog, &image, &opts);
             (r, image, prog)
@@ -945,11 +946,12 @@ fn bounded_results_name_the_limit() {
         .spawn(move || {
             let image = load(&obj2);
             let prog = cverif::c::parse_files(&[src2], &Default::default()).expect("parse C");
-            let mut opts = Options {
-                jobs: 2,
-                work_limit: 30_000,
-                only: vec!["m_backdoor".into()],
-                ..Default::default()
+            let mut opts = {
+                let mut built = Options::default();
+                built.jobs = 2;
+                built.work_limit = 30_000;
+                built.only = vec!["m_backdoor".into()];
+                built
             };
             opts.limits.max_paths = 1;
             (verify(&prog, &image, &opts), image)

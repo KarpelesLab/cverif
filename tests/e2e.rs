@@ -67,10 +67,11 @@ fn check(image: Image, src: &Path) -> Report {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
             // A work budget, not a time limit: the outcome must not depend on how fast or how
             // loaded the machine is.  The largest proof in the corpus needs about a third of it.
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
             };
             verify(&prog, &image, &opts)
         })

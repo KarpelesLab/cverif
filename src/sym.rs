@@ -26,6 +26,7 @@ pub enum Stop {
 pub type R<V> = Result<V, Stop>;
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Write {
     pub addr: T,
     /// Size in bytes.
@@ -61,6 +62,7 @@ pub const DYN_GUARD: u32 = 0x7fff_ffff;
 /// A private object whose address is known to the outside world (it was passed to an external
 /// function): pointers obtained after `since` may point into it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Exposed {
     pub base: T,
     pub size: u32,
@@ -1837,6 +1839,7 @@ pub fn arg_words(args: &[(u32, bool)], first_reg: u8) -> Vec<Vec<WordLoc>> {
 
 /// An externally observable call made by the C side, to be matched by the binary.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Event {
     pub name: String,
     /// Argument values and whether each is signed (for extension to register width).

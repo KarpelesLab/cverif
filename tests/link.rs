@@ -206,9 +206,10 @@ fn check(image: Image) -> Report {
         .spawn(move || {
             let files = cverif::c::collect_sources(&fw()).expect("sources");
             let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
-            let mut opts = Options {
-                time_limit: Duration::from_secs(2),
-                ..Default::default()
+            let mut opts = {
+                let mut built = Options::default();
+                built.time_limit = Duration::from_secs(2);
+                built
             };
             opts.limits.max_paths = 300;
             verify(&prog, &image, &opts)

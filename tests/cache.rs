@@ -42,26 +42,28 @@ fn build(dir: &Path, tag: &str, defs: &[&str]) -> Image {
 }
 
 fn check(image: &Image, defs: &[&str], opts: &Options) -> Report {
-    let copts = cverif::c::Options {
-        defines: defs
+    let copts = {
+        let mut built = cverif::c::Options::for_image(image);
+        built.defines = defs
             .iter()
             .map(|d| match d.split_once('=') {
                 Some((k, v)) => (k.to_string(), v.to_string()),
                 None => (d.to_string(), "1".to_string()),
             })
-            .collect(),
-        ..cverif::c::Options::for_image(image)
+            .collect();
+        built
     };
     let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
     verify(&prog, image, opts)
 }
 
 fn options(cache: &Path) -> Options {
-    Options {
-        jobs: 2,
-        work_limit: 30_000,
-        cache: Some(cache.to_path_buf()),
-        ..Default::default()
+    {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built.cache = Some(cache.to_path_buf());
+        built
     }
 }
 
@@ -118,14 +120,11 @@ fn unchanged_rerun_is_served_from_the_cache() {
     assert_eq!(cached(&second), ALL);
     assert_eq!(content(&first), content(&second));
     // Without the option nothing is read.
-    let plain = check(
-        &image,
-        &[],
-        &Options {
-            cache: None,
-            ..opts.clone()
-        },
-    );
+    let plain = check(&image, &[], &{
+        let mut built = opts.clone();
+        built.cache = None;
+        built
+    });
     assert!(cached(&plain).is_empty());
     assert_eq!(content(&first), content(&plain));
 }
@@ -227,35 +226,36 @@ fn a_changed_option_invalidates_everything() {
     let image = build(&d, "a", &[]);
     check(&image, &[], &opts);
     for other in [
-        Options {
-            work_limit: 29_000,
-            ..opts.clone()
+        {
+            let mut built = opts.clone();
+            built.work_limit = 29_000;
+            built
         },
-        Options {
-            modular: false,
-            ..opts.clone()
+        {
+            let mut built = opts.clone();
+            built.modular = false;
+            built
         },
-        Options {
-            aliasing: cverif::c::exec::Aliasing::Standard,
-            ..opts.clone()
+        {
+            let mut built = opts.clone();
+            built.aliasing = cverif::c::exec::Aliasing::Standard;
+            built
         },
-        Options {
-            mmio: Vec::new(),
-            ..opts.clone()
+        {
+            let mut built = opts.clone();
+            built.mmio = Vec::new();
+            built
         },
     ] {
         assert!(cached(&check(&image, &[], &other)).is_empty());
     }
     // The number of threads and the selection of functions do not bear on a result.
-    let r = check(
-        &image,
-        &[],
-        &Options {
-            jobs: 1,
-            only: vec!["alone".into()],
-            ..opts.clone()
-        },
-    );
+    let r = check(&image, &[], &{
+        let mut built = opts.clone();
+        built.jobs = 1;
+        built.only = vec!["alone".into()];
+        built
+    });
     assert_eq!(cached(&r), ["alone"]);
 }
 

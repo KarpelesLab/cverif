@@ -186,10 +186,11 @@ fn check(obj: &Path, src: &Path) -> Report {
             // clang moves a load through one structure type past a store through another
             // (rw_proto.c `hdr_parse`): the default holds the source to strict aliasing as
             // compilers implement it, and says which results needed that.
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
             };
             verify(&prog, &image, &opts)
         })

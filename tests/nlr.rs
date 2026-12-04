@@ -57,10 +57,11 @@ fn build(src: &Path, config: &[&str], mutant: u32) -> Image {
 
 fn check(image: &Image, src: &Path) -> Report {
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(image)).expect("parse C");
-    let opts = Options {
-        work_limit: 30_000,
-        jobs: 2,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.jobs = 2;
+        built
     };
     verify(&prog, image, &opts)
 }

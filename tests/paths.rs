@@ -93,13 +93,14 @@ fn check(obj: &Path, merge: bool) -> Report {
     let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
-    let opts = Options {
-        jobs: 2,
-        work_limit: 30_000,
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
         // (Merging by itself: by default it is only tried where path by path runs out.)
-        merge,
-        merge_only: merge,
-        ..Default::default()
+        built.merge = merge;
+        built.merge_only = merge;
+        built
     };
     verify(&prog, &image, &opts)
 }

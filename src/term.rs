@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 pub type T = u32;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Node {
     Const(u64),
     Sym(u32),
@@ -2990,6 +2991,7 @@ impl Terms {
 
 /// A concrete assignment: symbol values and initial memory bytes.
 #[derive(Default, Clone, Debug)]
+#[non_exhaustive]
 pub struct Env {
     pub syms: HashMap<u32, u64>,
     /// (memory snapshot, address) -> byte

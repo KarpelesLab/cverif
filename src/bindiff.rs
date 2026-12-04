@@ -42,6 +42,7 @@ use std::time::Instant;
 
 /// What the comparison takes for granted where machine code alone does not say.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Assumptions {
     /// The stack pointer is 8-byte aligned at function entry (AAPCS public interface).
     pub sp_aligned: bool,
@@ -267,6 +268,7 @@ impl FuncDiff {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Comparison {
     pub funcs: Vec<FuncDiff>,
     /// Data objects both images define, and those whose initial contents differ.

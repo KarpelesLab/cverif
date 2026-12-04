@@ -129,11 +129,12 @@ fn check(built: &Built, modular: bool, defs: &[&str]) -> Report {
         copts.defines.push((d.to_string(), "1".to_string()));
     }
     let prog = cverif::c::parse_files(&[corpus("app.c")], &copts).expect("parse C");
-    let opts = Options {
-        jobs: 2,
-        work_limit: 30_000,
-        modular,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built.modular = modular;
+        built
     };
     verify(&prog, &image, &opts)
 }
@@ -394,10 +395,11 @@ fn compiler_clones() {
                 let image = cverif::inputs::load(&std::fs::read(&tmp).unwrap(), 0, &[], &[], None).unwrap();
                 let copts = cverif::c::Options::for_image(&image);
                 let prog = cverif::c::parse_files(&[corpus("clones.c")], &copts).expect("parse C");
-                let opts = Options {
-                    jobs: 2,
-                    work_limit: 30_000,
-                    ..Default::default()
+                let opts = {
+                    let mut built = Options::default();
+                    built.jobs = 2;
+                    built.work_limit = 30_000;
+                    built
                 };
                 let r = verify(&prog, &image, &opts);
                 let what = format!("{} {level} mutant {mutant}", tc.name);
@@ -484,10 +486,11 @@ fn a_copy_per_translation_unit() {
             for (i, image) in images.iter().enumerate() {
                 let copts = cverif::c::Options::for_image(image);
                 let prog = cverif::c::parse_files(&[corpus("tu1.c"), corpus("tu2.c")], &copts).expect("parse C");
-                let opts = Options {
-                    jobs: 2,
-                    work_limit: 30_000,
-                    ..Default::default()
+                let opts = {
+                    let mut built = Options::default();
+                    built.jobs = 2;
+                    built.work_limit = 30_000;
+                    built
                 };
                 let r = verify(&prog, image, &opts);
                 let what = format!("{} {level} image {i}", tc.name);

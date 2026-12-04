@@ -88,10 +88,11 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
             // A work budget, not a time limit, so that the outcome does not depend on the machine.
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
             };
             verify(&prog, &image, &opts)
         })

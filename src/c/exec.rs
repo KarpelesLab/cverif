@@ -2679,6 +2679,7 @@ const POINT_SHIFT: u32 = usize::BITS / 2;
 
 /// The C-side state when control reached a cut block.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CutSnap {
     pub block: usize,
     /// The block executed before the one this point is in (None at the start of a segment).
@@ -2901,6 +2902,7 @@ fn region_obstacle(body: &Body, b: usize) -> &'static str {
 
 /// One access to a volatile object: an observable effect the binary must reproduce.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VolAccess {
     pub write: bool,
     pub addr: T,

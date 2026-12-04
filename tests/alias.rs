@@ -79,11 +79,12 @@ fn check(obj: &Path, modular: bool) -> Report {
     let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[corpus("app.c"), corpus("def.c")], &copts).expect("parse C");
-    let opts = Options {
-        jobs: 2,
-        work_limit: 30_000,
-        modular,
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built.modular = modular;
+        built
     };
     verify(&prog, &image, &opts)
 }
@@ -228,11 +229,12 @@ fn folded_identical_functions() {
             }
             let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
             for modular in [true, false] {
-                let opts = Options {
-                    jobs: 2,
-                    work_limit: 30_000,
-                    modular,
-                    ..Default::default()
+                let opts = {
+                    let mut built = Options::default();
+                    built.jobs = 2;
+                    built.work_limit = 30_000;
+                    built.modular = modular;
+                    built
                 };
                 let r = verify(&prog, &image, &opts);
                 let wrong = match mutant {
@@ -304,11 +306,12 @@ fn division_routine_with_two_names() {
             let copts = cverif::c::Options::for_image(&image);
             let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
             for modular in [true, false] {
-                let opts = Options {
-                    jobs: 2,
-                    work_limit: 30_000,
-                    modular,
-                    ..Default::default()
+                let opts = {
+                    let mut built = Options::default();
+                    built.jobs = 2;
+                    built.work_limit = 30_000;
+                    built.modular = modular;
+                    built
                 };
                 let r = verify(&prog, &image, &opts);
                 let wrong = ["", "qr", "sr"][mutant as usize];

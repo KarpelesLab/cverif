@@ -75,11 +75,12 @@ fn check(obj: &Path, src: &Path) -> Report {
         .spawn(move || {
             let copts = cverif::c::Options::default().with_target(&image);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
-            let opts = Options {
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                jobs: 2,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built.jobs = 2;
+                built
             };
             verify(&prog, &image, &opts)
         })

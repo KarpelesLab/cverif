@@ -235,10 +235,11 @@ fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let opts = Options {
-                time_limit: Duration::from_secs(10),
-                no_snan,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.time_limit = Duration::from_secs(10);
+                built.no_snan = no_snan;
+                built
             };
             verify(&prog, &image, &opts)
         })

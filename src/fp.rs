@@ -40,6 +40,7 @@ use crate::term::{Node, T, Terms, mask};
 
 /// The operations kept as function applications in terms.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum FpOp {
     Add,
     Mul,

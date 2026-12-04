@@ -135,11 +135,12 @@ fn check_with(obj: &Path, src: &Path, strict_stack: bool) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
-            let mut opts = Options {
-                jobs: 2,
-                work_limit: 30_000,
-                time_limit: Duration::from_secs(900),
-                ..Default::default()
+            let mut opts = {
+                let mut built = Options::default();
+                built.jobs = 2;
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
             };
             opts.limits.strict_stack = strict_stack;
             verify(&prog, &image, &opts)

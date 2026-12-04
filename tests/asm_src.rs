@@ -58,11 +58,12 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
 
 fn check(image: &Image, c_sources: &[PathBuf], asm: &[(&str, &str)]) -> Report {
     let prog = cverif::c::parse_files(c_sources, &cverif::c::Options::for_image(image)).expect("parse C");
-    let opts = Options {
-        work_limit: 30_000,
-        jobs: 2,
-        asm_sources: asm.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect(),
-        ..Default::default()
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.jobs = 2;
+        built.asm_sources = asm.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+        built
     };
     verify(&prog, image, &opts)
 }

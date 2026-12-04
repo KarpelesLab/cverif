@@ -168,10 +168,11 @@ fn check(obj: &Path, sources: &[&str], opts: Options) -> Report {
 }
 
 fn budget() -> Options {
-    Options {
-        work_limit: 30_000,
-        time_limit: Duration::from_secs(900),
-        ..Default::default()
+    {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.time_limit = Duration::from_secs(900);
+        built
     }
 }
 
@@ -217,9 +218,10 @@ fn calls_through_constant_tables() {
             let r = check(&tc.compile("slots.c", level), &["slots.c"], budget());
             all_proved(&r, &format!("slots.c {} {level}", tc.name), &[]);
             // The same when every callee is followed instead of compared as a call.
-            let inline = Options {
-                modular: false,
-                ..budget()
+            let inline = {
+                let mut built = budget();
+                built.modular = false;
+                built
             };
             let r = check(&tc.compile("slots.c", level), &["slots.c"], inline);
             assert!(!r.has_mismatch(), "slots.c {} {level}\n{}", tc.name, describe(&r));
@@ -332,7 +334,11 @@ fn strict_aliasing_as_compilers_implement_it() {
         (6, "signed_unsigned"),
         (7, "indexed_by_call"),
     ];
-    let mode = |aliasing| Options { aliasing, ..budget() };
+    let mode = |aliasing| {
+        let mut built = budget();
+        built.aliasing = aliasing;
+        built
+    };
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for level in LEVELS {
             let ctx = format!("aliasing.c {} {level}", tc.name);
@@ -427,7 +433,11 @@ fn internal_functions_fitted_to_their_callers() {
         for level in LEVELS {
             for modular in [true, false] {
                 let ctx = format!("specialise.c {} {level} modular={modular}", tc.name);
-                let opts = || Options { modular, ..budget() };
+                let opts = || {
+                    let mut built = budget();
+                    built.modular = modular;
+                    built
+                };
                 let r = check(&tc.compile("specialise.c", level), &["specialise.c"], opts());
                 // Two loops over a string, one of them in a callee that is followed.
                 all_proved(&r, &ctx, &["first_of", "nth_word"]);
@@ -500,7 +510,11 @@ fn callees_whose_code_is_not_relied_upon() {
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for level in ["-Os", "-O2"] {
             for modular in [true, false] {
-                let opts = || Options { modular, ..budget() };
+                let opts = || {
+                    let mut built = budget();
+                    built.modular = modular;
+                    built
+                };
                 for (file, srcs) in [
                     ("absent_lib.c", &["absent_lib.c", "absent_app.c"][..]),
                     ("weak_callee.c", &["weak_callee.c"][..]),
@@ -536,7 +550,11 @@ fn own_memcpy_is_the_library_function_to_its_callers() {
             let level = if tc.cc == GCC && level == "-Oz" { "-O1" } else { level };
             for modular in [true, false] {
                 let ctx = format!("libmem.c {} {level} modular={modular}", tc.name);
-                let opts = || Options { modular, ..budget() };
+                let opts = || {
+                    let mut built = budget();
+                    built.modular = modular;
+                    built
+                };
                 let r = check(&tc.compile("libmem.c", level), &["libmem.c"], opts());
                 // The definitions themselves are loops.
                 all_proved(&r, &ctx, &["memcpy", "memset"]);
@@ -573,7 +591,11 @@ fn calls_compared_as_calls_catch_differences() {
     ];
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for modular in [true, false] {
-            let opts = || Options { modular, ..budget() };
+            let opts = || {
+                let mut built = budget();
+                built.modular = modular;
+                built
+            };
             let ctx = format!("calls.c {} modular={modular}", tc.name);
             let r = check(&tc.compile("calls.c", "-Os"), &["calls.c"], opts());
             all_proved(&r, &ctx, &[]);
@@ -591,9 +613,10 @@ fn calls_compared_as_calls_catch_differences() {
                     describe(&r)
                 );
                 // Out of budget the answer may be anything but a proof.
-                let tiny = Options {
-                    work_limit: 1,
-                    ..opts()
+                let tiny = {
+                    let mut built = opts();
+                    built.work_limit = 1;
+                    built
                 };
                 let r = check(&obj, &["calls.c"], tiny);
                 assert_ne!(*status(&r, name), Status::Proved, "{ctx}: mutant {n} with no budget");
@@ -631,7 +654,11 @@ fn borrowed_and_kept_pointers() {
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for level in LEVELS {
             for modular in [true, false] {
-                let opts = || Options { modular, ..budget() };
+                let opts = || {
+                    let mut built = budget();
+                    built.modular = modular;
+                    built
+                };
                 let ctx = format!("borrow.c {} {level} modular={modular}", tc.name);
                 let r = check(&tc.compile("borrow.c", level), &["borrow.c"], opts());
                 assert!(!r.has_mismatch(), "{ctx}\n{}", describe(&r));
@@ -669,7 +696,11 @@ fn compatible_types_across_units() {
                 return;
             }
             for modular in [true, false] {
-                let r = check(&linked, &["compat_a.c", "compat_b.c"], Options { modular, ..budget() });
+                let r = check(&linked, &["compat_a.c", "compat_b.c"], {
+                    let mut built = budget();
+                    built.modular = modular;
+                    built
+                });
                 let ctx = format!("compat {} mutant={mutant} modular={modular}\n{}", tc.name, describe(&r));
                 if mutant {
                     assert!(matches!(status(&r, "dispatch"), Status::Mismatch(_)), "{ctx}");
@@ -855,14 +886,19 @@ fn micropython_minimal() {
     let r = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let copts = cverif::c::Options {
-                include_dirs,
-                defines,
-                ..cverif::c::Options::for_image(&image)
+            let copts = {
+                let mut built = cverif::c::Options::for_image(&image);
+                built.include_dirs = include_dirs;
+                built.defines = defines;
+                built
             };
             let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
             assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
-            let opts = Options { jobs: 4, ..budget() };
+            let opts = {
+                let mut built = budget();
+                built.jobs = 4;
+                built
+            };
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -966,16 +1002,18 @@ fn micropython_stripped() {
             let mut dopts = cverif::discover::Options::default();
             let mut image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
             image.profile = profile;
-            let copts = cverif::c::Options {
-                include_dirs,
-                defines,
-                ..cverif::c::Options::for_image(&image)
+            let copts = {
+                let mut built = cverif::c::Options::for_image(&image);
+                built.include_dirs = include_dirs;
+                built.defines = defines;
+                built
             };
             let (prog, _) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
-            let opts = Options {
-                jobs: 4,
-                work_limit: 30_000,
-                ..Default::default()
+            let opts = {
+                let mut built = Options::default();
+                built.jobs = 4;
+                built.work_limit = 30_000;
+                built
             };
             let (mut found, mut preset) = cverif::discover::discover_with_source(&image, &prog, &dopts, &opts);
             let (r, _) = cverif::discover::settle(&prog, &mut found, &mut preset, &opts);

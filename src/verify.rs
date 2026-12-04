@@ -20,6 +20,7 @@ mod recursion;
 use ct_hooks::{ct_event, ct_helper};
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub limits: Limits,
     /// (Set by the verifier.)  The function is compared with a clone that is not handed
@@ -133,6 +134,7 @@ impl Default for Options {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Status {
     /// Every path of the function was explored and proved equivalent.
     Proved,
@@ -174,6 +176,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FuncReport {
     pub name: String,
     pub addr: u32,
@@ -239,6 +242,7 @@ pub struct AsmLint {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Report {
     pub funcs: Vec<FuncReport>,
     /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.

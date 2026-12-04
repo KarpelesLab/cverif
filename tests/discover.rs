@@ -211,10 +211,11 @@ fn fw(tc: Toolchain, level: &str, tag: &str) -> Option<Build> {
 }
 
 fn vopts() -> Options {
-    let mut o = Options {
-        jobs: 2,
-        work_limit: 30_000,
-        ..Default::default()
+    let mut o = {
+        let mut built = Options::default();
+        built.jobs = 2;
+        built.work_limit = 30_000;
+        built
     };
     o.limits.max_paths = 300;
     o

@@ -97,16 +97,17 @@ fn image_for(code: &[u8]) -> Image {
     }
     let o = (AT - CODE) as usize;
     data[o..o + code.len()].copy_from_slice(code);
-    Image {
-        segments: vec![Segment {
+    {
+        let mut built = Image::default();
+        built.segments = vec![Segment {
             name: ".text".into(),
             addr: CODE,
             data,
             writable: false,
             exec: true,
             load_addr: None,
-        }],
-        ..Default::default()
+        }];
+        built
     }
 }
 
@@ -186,11 +187,7 @@ fn sym_id(ctx: &Ctx, t: T) -> u32 {
 /// Symbolic run evaluated on the state.  `Err` means the executor declined the case.
 fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>) -> Result<Outcome, String> {
     let mut ctx = Ctx::new(Limits::default());
-    let mut env = Env {
-        syms: HashMap::new(),
-        mem: HashMap::new(),
-        seed: 0,
-    };
+    let mut env = Env::default();
     for (&a, &b) in reads {
         env.mem.insert((0, a as u64), b);
         env.mem.insert((UNINIT_EPOCH, a as u64), b);

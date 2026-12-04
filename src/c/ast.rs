@@ -16,11 +16,13 @@ pub struct FuncType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Type {
     Void,
     Bool,
     /// `long` marks `long` / `unsigned long`, which are distinct from `int` / `unsigned int`
     /// although they have the same size (see `Program::distinct_long`).
+    #[non_exhaustive]
     Int {
         size: u8,
         signed: bool,
@@ -60,6 +62,7 @@ pub struct Field {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Record {
     pub name: Option<Rc<str>>,
     pub is_union: bool,
@@ -208,6 +211,7 @@ pub struct Expr {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum EK {
     Const(u64),
     FConst(f64),

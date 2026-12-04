@@ -168,6 +168,7 @@ pub enum Addr {
 
 /// System instructions of the M profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SysOp {
     /// CPSIE (`enable`) / CPSID on PRIMASK (`i`) and FAULTMASK (`f`).
     Cps {
@@ -182,8 +183,11 @@ pub enum SysOp {
     /// Barriers, with their option field.  The M profile defines only `sy` (15) and executes
     /// the reserved options as `sy` (ARMv7-M and ARMv8-M ARM, DMB/DSB/ISB), so the option
     /// does not change the event; compilers emit `dmb ish` for a full fence.
+    #[non_exhaustive]
     Dsb(u8),
+    #[non_exhaustive]
     Dmb(u8),
+    #[non_exhaustive]
     Isb(u8),
     /// rd = special register `sysm`.
     Mrs {
@@ -237,6 +241,7 @@ impl SysOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Op {
     /// Generic data processing. rd=None for compare forms (CMP=Sub, CMN=Add, TST=And, TEQ=Eor, always s=true).
     /// rn=None for Mov/Mvn. Includes ADD/SUB with sp or 12-bit plain immediates (ADDW/SUBW), MOVW (Mov, Imm, s=false),
