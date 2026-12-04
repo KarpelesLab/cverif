@@ -343,6 +343,25 @@ pub enum Op {
         addr: Addr,
     },
     /// LDRD/STRD. addr is never Offset::Reg. LDRD literal uses Addr::Lit.
+    /// LDREX, LDREXB, LDREXH: a load that also marks the address for a later store-exclusive
+    /// (the word form has an offset `imm` in bytes).
+    LoadExcl {
+        rt: Reg,
+        rn: Reg,
+        imm: u16,
+        size: u8,
+    },
+    /// STREX, STREXB, STREXH: the store, if the mark of the last load-exclusive is still set;
+    /// rd = 0 if it stored, 1 if not.
+    StoreExcl {
+        rd: Reg,
+        rt: Reg,
+        rn: Reg,
+        imm: u16,
+        size: u8,
+    },
+    /// CLREX: clear the mark.
+    ClearExcl,
     LoadDual {
         rt: Reg,
         rt2: Reg,
@@ -1212,8 +1231,10 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                 }
             } else if hw1 & 0xfff0 == 0xf7f0 && hw2 & 0xf000 == 0xa000 {
                 Some(Op::Udf)
+            } else if hw1 == 0xf3bf && hw2 == 0x8f2f {
+                Some(Op::ClearExcl)
             } else if hw1 == 0xf3bf && hw2 & 0xff00 == 0x8f00 {
-                // Barriers (any option, see `SysOp::Dsb`); CLREX is not modelled.
+                // Barriers (any option, see `SysOp::Dsb`).
                 let option = (hw2 & 15) as u8;
                 match (hw2 >> 4) & 15 {
                     4 => Some(Op::Sys(SysOp::Dsb(option))),
@@ -1238,7 +1259,7 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                     }),
                 )
             } else {
-                None // other hints, CLREX
+                None // other hints
             }
         }
         (false, true) => Some(Op::B {
@@ -1301,7 +1322,35 @@ fn decode32_dual(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                 half: hw2 & 0x10 != 0,
             });
         }
-        return None;
+        let rt = ((hw2 >> 12) & 15) as Reg;
+        // LDREX / STREX (a word, with an offset of words), LDREXB/H / STREXB/H.
+        let (size, imm, rd) = if !u {
+            (4, ((hw2 & 0xff) << 2) as u16, ((hw2 >> 8) & 15) as Reg)
+        } else {
+            let size = match (hw2 >> 4) & 15 {
+                4 => 1,
+                5 => 2,
+                _ => return None,
+            };
+            if hw2 & 0x0f00 != 0x0f00 {
+                return None;
+            }
+            (size, 0, (hw2 & 15) as Reg)
+        };
+        if rn == 15 || rt == 13 || rt == 15 {
+            return None;
+        }
+        if load {
+            // (the unused register field is all ones)
+            if (!u && rd != 15) || (u && hw2 & 15 != 15) {
+                return None;
+            }
+            return Some(Op::LoadExcl { rt, rn, imm, size });
+        }
+        if rd == 13 || rd == 15 || rd == rn || rd == rt {
+            return None;
+        }
+        return Some(Op::StoreExcl { rd, rt, rn, imm, size });
     }
     let rt = ((hw2 >> 12) & 15) as Reg;
     let rt2 = ((hw2 >> 8) & 15) as Reg;
@@ -1748,6 +1797,21 @@ impl fmt::Display for Op {
                 write!(f, "{name} {}, {addr}", R(rt))
             }
             Op::LoadDual { rt, rt2, addr } => write!(f, "ldrd {}, {}, {addr}", R(rt), R(rt2)),
+            Op::LoadExcl { rt, rn, imm, size } => {
+                let sfx = ["", "b", "h", "", ""][size as usize];
+                match imm {
+                    0 => write!(f, "ldrex{sfx} {}, [{}]", R(rt), R(rn)),
+                    _ => write!(f, "ldrex{sfx} {}, [{}, #{imm}]", R(rt), R(rn)),
+                }
+            }
+            Op::StoreExcl { rd, rt, rn, imm, size } => {
+                let sfx = ["", "b", "h", "", ""][size as usize];
+                match imm {
+                    0 => write!(f, "strex{sfx} {}, {}, [{}]", R(rd), R(rt), R(rn)),
+                    _ => write!(f, "strex{sfx} {}, {}, [{}, #{imm}]", R(rd), R(rt), R(rn)),
+                }
+            }
+            Op::ClearExcl => write!(f, "clrex"),
             Op::StoreDual { rt, rt2, addr } => write!(f, "strd {}, {}, {addr}", R(rt), R(rt2)),
             Op::LoadMulti {
                 rn,
@@ -2362,7 +2426,78 @@ mod tests {
         assert_eq!(d(&[0xf3bf, 0x8f4f], 0, false).op, Op::Sys(SysOp::Dsb(15)));
         assert_eq!(d(&[0xf3bf, 0x8f5b], 0, false).op, Op::Sys(SysOp::Dmb(11))); // dmb ish
         assert_eq!(d(&[0xf3bf, 0x8f6f], 0, false).op, Op::Sys(SysOp::Isb(15)));
-        assert_eq!(d(&[0xf3bf, 0x8f2f], 0, false).op, Op::Unsupported(0xf3bf_8f2f)); // clrex
+        assert_eq!(d(&[0xf3bf, 0x8f2f], 0, false).op, Op::ClearExcl); // clrex
+        // ldrex r0, [r3]; ldrex r1, [r2, #8]; strex r2, r1, [r3]; ldrexb r1, [r3];
+        // strexb r0, r2, [r3]; ldrexh r4, [r5]; strexh ip, r1, [r2]
+        let ex = |hw: [u16; 2]| d(&hw, 0, false).op;
+        assert_eq!(
+            ex([0xe853, 0x0f00]),
+            Op::LoadExcl {
+                rt: 0,
+                rn: 3,
+                imm: 0,
+                size: 4
+            }
+        );
+        assert_eq!(
+            ex([0xe852, 0x1f02]),
+            Op::LoadExcl {
+                rt: 1,
+                rn: 2,
+                imm: 8,
+                size: 4
+            }
+        );
+        assert_eq!(
+            ex([0xe843, 0x1200]),
+            Op::StoreExcl {
+                rd: 2,
+                rt: 1,
+                rn: 3,
+                imm: 0,
+                size: 4
+            }
+        );
+        assert_eq!(
+            ex([0xe8d3, 0x1f4f]),
+            Op::LoadExcl {
+                rt: 1,
+                rn: 3,
+                imm: 0,
+                size: 1
+            }
+        );
+        assert_eq!(
+            ex([0xe8c3, 0x2f40]),
+            Op::StoreExcl {
+                rd: 0,
+                rt: 2,
+                rn: 3,
+                imm: 0,
+                size: 1
+            }
+        );
+        assert_eq!(
+            ex([0xe8d5, 0x4f5f]),
+            Op::LoadExcl {
+                rt: 4,
+                rn: 5,
+                imm: 0,
+                size: 2
+            }
+        );
+        assert_eq!(
+            ex([0xe8c2, 0x1f5c]),
+            Op::StoreExcl {
+                rd: 12,
+                rt: 1,
+                rn: 2,
+                imm: 0,
+                size: 2
+            }
+        );
+        // (tbb [r0, r1] is still a table branch)
+        assert!(matches!(ex([0xe8d0, 0xf001]), Op::TableBranch { .. }));
         assert_eq!(
             d(&[0xf3ef, 0x8010], 0, false).op,
             Op::Sys(SysOp::Mrs { rd: 0, sysm: 16 })

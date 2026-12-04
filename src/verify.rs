@@ -2953,6 +2953,247 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     true
 }
 
+/// Where the binary keeps the locals an event lets the outside world reach (see `run_seg`).
+type ExposedFn<'a> = dyn Fn(&Escapes, &Event) -> Vec<Exposed> + 'a;
+
+/// What a routine of the atomic library (libatomic, libgcc's `__sync_*`) does, by name:
+/// the operation, the size of the object, and the memory order it is given (None: in the
+/// argument registers, after the object and the operands; `__sync_*` routines are full
+/// barriers, `__sync_lock_test_and_set` an acquire one).
+fn atomic_routine(name: &str) -> Option<(AtomicOp, u8, Option<u64>)> {
+    if name == "__atomic_test_and_set" {
+        return Some((AtomicOp::TestAndSet, 1, None));
+    }
+    let (stem, size) = name.rsplit_once('_')?;
+    let size: u8 = match size {
+        "1" => 1,
+        "2" => 2,
+        "4" => 4,
+        _ => return None,
+    };
+    let bin = |o: &str| -> Option<BinOp> {
+        Some(match o {
+            "add" => BinOp::Add,
+            "sub" => BinOp::Sub,
+            "and" => BinOp::And,
+            "or" => BinOp::Or,
+            "xor" => BinOp::Xor,
+            "nand" => BinOp::Nand,
+            _ => return None,
+        })
+    };
+    if let Some(rest) = stem.strip_prefix("__atomic_") {
+        let op = match rest {
+            "load" => AtomicOp::Load,
+            "store" => AtomicOp::Store,
+            "exchange" => AtomicOp::Exchange,
+            "compare_exchange" => AtomicOp::Cmpxchg,
+            _ => match rest.strip_prefix("fetch_") {
+                Some(o) => AtomicOp::Rmw(bin(o)?, false),
+                None => AtomicOp::Rmw(bin(rest.strip_suffix("_fetch")?)?, true),
+            },
+        };
+        return Some((op, size, None));
+    }
+    let rest = stem.strip_prefix("__sync_")?;
+    let op = match rest {
+        "lock_test_and_set" => return Some((AtomicOp::Exchange, size, Some(2))),
+        "val_compare_and_swap" => AtomicOp::Cas(true),
+        "bool_compare_and_swap" => AtomicOp::Cas(false),
+        _ => match rest.strip_prefix("fetch_and_") {
+            Some(o) => AtomicOp::Rmw(bin(o)?, false),
+            None => AtomicOp::Rmw(bin(rest.strip_suffix("_and_fetch")?)?, true),
+        },
+    };
+    Some((op, size, Some(5)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Nand,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicOp {
+    Load,
+    Store,
+    Exchange,
+    TestAndSet,
+    /// The operation, and whether the new value is returned (else the old).
+    Rmw(BinOp, bool),
+    /// `__sync` compare-and-swap: the old value is returned (else whether it swapped).
+    Cas(bool),
+    /// `__atomic_compare_exchange_N`.
+    Cmpxchg,
+}
+
+/// The binary calls a routine of the atomic library where the source makes the atomic
+/// operation itself (see `c::parse::atomic_text`: GCC and clang call these on cores without
+/// exclusive accesses): the call is that operation, with the barriers its memory order
+/// gives.  Each barrier the routine gives is matched with the source's barrier at that point
+/// if it has one (a routine given a weaker order than the source's leaves the source's
+/// barrier unmatched: a difference); the read and the write are the binary's accesses to the
+/// object, compared with the source's like any.  The result rests on the routine of the
+/// image doing what its name says (`the library's atomic routines`).
+fn model_atomic_call(
+    ctx: &mut Ctx,
+    job: &Job,
+    (cx, esc, exposed): (&CExec, &mut Escapes, &ExposedFn),
+    m: &mut Machine,
+    name: &str,
+    k: &mut usize,
+    count: &mut usize,
+) -> R<bool> {
+    let Some((op, size, fixed)) = atomic_routine(name) else {
+        if name.starts_with("__atomic_compare_exchange") || name.starts_with("__atomic_") && name.ends_with("_8") {
+            return Err(Stop::Unsupported(format!(
+                "binary calls the atomic library's {name}, which is not modelled"
+            )));
+        }
+        return Ok(false);
+    };
+    // (Not the program's own routine of that name: its code is what it does.)
+    if job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()) {
+        return Ok(false);
+    }
+    let r = m.regs;
+    let mo_reg = match op {
+        AtomicOp::Load | AtomicOp::TestAndSet => 1,
+        AtomicOp::Cmpxchg => 3,
+        _ => 2,
+    };
+    let mo = match fixed {
+        Some(mo) => mo,
+        None => ctx.unique_value(r[mo_reg]).unwrap_or(5),
+    };
+    let release = matches!(mo, 3..=5);
+    let acquire = matches!(mo, 1 | 2 | 4 | 5);
+    // The source's barrier at this point, if the routine gives one and the source has one.
+    let mut fence = |ctx: &mut Ctx, m: &mut Machine, k: &mut usize, flexible: bool| -> R<()> {
+        let due = cx.volatile.iter().filter(|a| a.event <= *k).count();
+        let Some(ev) = cx.events.get(*k).filter(|ev| {
+            ev.asm == Some(true) && (ev.name == "asm:dmb" || (flexible && ev.name == crate::c::exec::FLEXIBLE_FENCE))
+        }) else {
+            return Ok(());
+        };
+        if m.vol_pos != due {
+            return Ok(());
+        }
+        match_memory(ctx, job, cx, esc, m, ev, *k)?;
+        m.mem.world.clear();
+        m.mem.epoch = ev.epoch + 1;
+        m.mem.exposed = exposed(esc, ev);
+        after_escaped(ctx, esc, m, ev);
+        *k += 1;
+        Ok(())
+    };
+    let p = r[0];
+    let w = |ctx: &mut Ctx, v: T| ctx.tm.resize(v, size * 8, false);
+    let ret = match op {
+        AtomicOp::Load => {
+            let v = m.rd_mem(ctx, job.image, p, size)?;
+            if acquire {
+                fence(ctx, m, k, false)?;
+            }
+            v
+        }
+        AtomicOp::Store => {
+            if release {
+                fence(ctx, m, k, false)?;
+            }
+            let v = w(ctx, r[1]);
+            m.wr_mem(ctx, p, size, v);
+            if mo == 5 {
+                fence(ctx, m, k, false)?;
+            }
+            ctx.tm.konst(32, 0)
+        }
+        AtomicOp::Exchange | AtomicOp::TestAndSet | AtomicOp::Rmw(..) => {
+            if release {
+                fence(ctx, m, k, false)?;
+            }
+            let old = m.rd_mem(ctx, job.image, p, size)?;
+            let v = match op {
+                AtomicOp::TestAndSet => ctx.tm.konst(8, 1),
+                _ => w(ctx, r[1]),
+            };
+            let new = match op {
+                AtomicOp::Rmw(b, _) => match b {
+                    BinOp::Add => ctx.tm.add(old, v),
+                    BinOp::Sub => ctx.tm.sub(old, v),
+                    BinOp::And => ctx.tm.and(old, v),
+                    BinOp::Or => ctx.tm.or(old, v),
+                    BinOp::Xor => ctx.tm.xor(old, v),
+                    BinOp::Nand => {
+                        let a = ctx.tm.and(old, v);
+                        ctx.tm.not(a)
+                    }
+                },
+                _ => v,
+            };
+            m.wr_mem(ctx, p, size, new);
+            if acquire {
+                fence(ctx, m, k, false)?;
+            }
+            if matches!(op, AtomicOp::Rmw(_, true)) { new } else { old }
+        }
+        // (object, expected value's address, desired value, order, order on failure)
+        AtomicOp::Cmpxchg => {
+            let des = w(ctx, r[2]);
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let f = ctx.mem_read(&m.mem, r[13], 4, &mut init);
+            let fail_acquire = matches!(ctx.unique_value(f).unwrap_or(5), 1 | 2 | 4 | 5);
+            let want = m.rd_mem(ctx, job.image, r[1], size)?;
+            let old = m.rd_mem(ctx, job.image, p, size)?;
+            let same = ctx.tm.eq(old, want);
+            if ctx.branch(same)? {
+                if release {
+                    fence(ctx, m, k, true)?;
+                }
+                m.wr_mem(ctx, p, size, des);
+                if acquire {
+                    fence(ctx, m, k, false)?;
+                }
+                ctx.tm.konst(32, 1)
+            } else {
+                if fail_acquire {
+                    fence(ctx, m, k, false)?;
+                }
+                m.wr_mem(ctx, r[1], size, old);
+                ctx.tm.konst(32, 0)
+            }
+        }
+        AtomicOp::Cas(val) => {
+            let (want, des) = (w(ctx, r[1]), w(ctx, r[2]));
+            let old = m.rd_mem(ctx, job.image, p, size)?;
+            let same = ctx.tm.eq(old, want);
+            if ctx.branch(same)? {
+                fence(ctx, m, k, true)?;
+                m.wr_mem(ctx, p, size, des);
+            }
+            fence(ctx, m, k, false)?;
+            if val {
+                old
+            } else {
+                let one = ctx.tm.konst(32, 1);
+                let zero = ctx.tm.konst(32, 0);
+                ctx.tm.ite(same, one, zero)
+            }
+        }
+    };
+    ctx.library_values
+        .insert("atomic routines: the operation their name says");
+    let ret = ctx.tm.resize(ret, 32, false);
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(ret), None);
+    Ok(true)
+}
+
 /// A call of a pure library function the binary made and the source matched.
 struct PureSeen {
     name: String,
@@ -3895,15 +4136,37 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         match exit {
             Exit::Asm { name, arg, out } => {
+                // A barrier is matched with the source's next event if that is one and the
+                // binary has made the volatile accesses the source makes before it (before
+                // the write of a compare-and-exchange, also where it has yet to make the
+                // read: see `c::exec::FLEXIBLE_FENCE`).  Any other barrier is one the source
+                // does not ask for: it changes nothing a single thread sees, and is passed
+                // over.
+                let mut early_read = false;
+                if name == "dmb" {
+                    let due = cx.volatile.iter().filter(|a| a.event <= k).count();
+                    let read_last = due > 0 && cx.volatile.get(due - 1).is_some_and(|a| !a.write);
+                    let fits = match cx.events.get(k).filter(|ev| ev.asm.is_some()) {
+                        Some(ev) if ev.name == "asm:dmb" => m.vol_pos == due,
+                        Some(ev) if ev.name == crate::c::exec::FLEXIBLE_FENCE => {
+                            early_read = m.vol_pos + 1 == due && read_last;
+                            m.vol_pos == due || early_read
+                        }
+                        _ => false,
+                    };
+                    if !fits {
+                        continue;
+                    }
+                }
                 m.note_read(0xffff);
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");
                 // (an `svc` event also names the registers its handler is given and returns)
-                let Some(ev) = cx
-                    .events
-                    .get(k)
-                    .filter(|ev| ev.asm.is_some() && svc_regs(&ev.name).0 == full)
-                else {
+                let Some(ev) = cx.events.get(k).filter(|ev| {
+                    ev.asm.is_some()
+                        && (svc_regs(&ev.name).0 == full
+                            || (name == "dmb" && ev.name == crate::c::exec::FLEXIBLE_FENCE))
+                }) else {
                     return Err(Stop::Mismatch(
                         match cx.events.get(k) {
                             Some(ev) => format!("binary executes `{name}` where the source is {}", doing(ev)),
@@ -3912,7 +4175,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         None,
                     ));
                 };
-                check_volatile(ctx, &cx, &m, k)?;
+                if !early_read {
+                    check_volatile(ctx, &cx, &m, k)?;
+                }
                 let (_, svc_in, svc_out) = svc_regs(&ev.name);
                 let arg = match arg {
                     None if !svc_in.is_empty() => {
@@ -4064,6 +4329,19 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 // on the code the image has under that name.
                 if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
                     job.lib_used.borrow_mut().insert(name.clone());
+                }
+                if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && model_atomic_call(
+                        ctx,
+                        job,
+                        (&cx, &mut esc, &exposed_in_binary),
+                        &mut m,
+                        &name,
+                        &mut k,
+                        &mut helper_calls,
+                    )?
+                {
+                    continue;
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && pure_repeat(ctx, job, &mut m, &name, (k, &cx.events), &pure_seen, &mut helper_calls)
@@ -6363,6 +6641,11 @@ fn verify_attempt(
         out.report
             .assumes
             .push("stack-protector: nothing changes __stack_chk_guard while the function runs".into());
+    }
+    if ctx.exclusive_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report
+            .assumes
+            .push("no exception between a load-exclusive and its store-exclusive".into());
     }
     if ctx.hang_dropped {
         out.report

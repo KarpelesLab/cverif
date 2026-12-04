@@ -251,6 +251,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `the library's strlen: the same length for the same unchanged string` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove` and `memset`](how-it-works.md#a-programs-own-memcpy-memmove-and-memset) |
 | `(assuming stack-protector: ...)` | [Stack protector](how-it-works.md#stack-protector) |
+| `(assuming no exception between a load-exclusive and its store-exclusive)`, `the library's atomic routines: ...` | [Atomic built-ins](how-it-works.md#atomic-built-ins) |
 | `(assuming nothing reads what the source stores before a loop that never ends)` | [Endless loops](how-it-works.md#endless-loops-and-functions-that-do-not-return) |
 | `(assuming the 2 addresses named foo are one function)` | [One name at several addresses](how-it-works.md#one-name-at-several-addresses) |
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |

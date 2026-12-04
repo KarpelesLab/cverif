@@ -728,3 +728,80 @@ fn pure_library_calls() {
         }
     }
 }
+
+/// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
+/// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
+/// memory order than the source's (a barrier missing), and code edited to drop a barrier,
+/// store the wrong value or move a plain store past the barrier that publishes it, are
+/// differences.
+#[test]
+fn atomics() {
+    let src = corpus("atomic.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in [
+                (1, "ld"),
+                (2, "st"),
+                (3, "xch"),
+                (4, "addf"),
+                (5, "cas"),
+                (6, "publish"),
+            ] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    // Edited code: the barrier after a sequentially consistent store dropped, `fetch_add`
+    // storing the difference, the plain store moved past the release barrier, and the
+    // store-exclusive's result not tested (no loop: still the same single-threaded run, so
+    // not a difference; the store exclusive to another object is not modelled).
+    let mutants: [(&str, Edit); 3] = [
+        ("st", Box::new(|t: &str| replace_nth(t, "\tdmb\tish\n", "", 1))),
+        ("fadd", Box::new(|t: &str| replace_nth(t, "\tadd\t", "\tsub\t", 0))),
+        (
+            "publish",
+            Box::new(|t: &str| {
+                // `dmb; str x` with the plain store of `data` put after the barrier.
+                let at = t.find("\tstr\t").expect("a store");
+                let line_end = at + t[at..].find('\n').unwrap() + 1;
+                let store = &t[at..line_end];
+                let rest = format!("{}{}", &t[..at], &t[line_end..]);
+                replace_nth(&rest, "\tdmb\tish\n", &format!("\tdmb\tish\n{store}"), 0)
+            }),
+        ),
+    ];
+    for (victim, edit) in &mutants {
+        let r = check(
+            &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, victim, edit)),
+            &src,
+        );
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "edited {victim}\n{}",
+            describe(&r)
+        );
+    }
+}

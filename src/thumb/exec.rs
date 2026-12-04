@@ -164,6 +164,9 @@ pub struct Machine {
     pub first_back: Option<u32>,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
+    /// The address and size a load-exclusive marked for a store-exclusive (the local
+    /// exclusive monitor), until a store-exclusive, CLREX or call clears it.
+    monitor: Option<(T, u8)>,
     /// Accesses to the function's stack since tracing was switched on.
     pub trace: Option<Vec<StackAcc>>,
     /// Address of the code the pending `Exit::Call` calls; None through a pointer to unknown code.
@@ -447,6 +450,7 @@ impl Machine {
             watch_back: None,
             first_back: None,
             sp_store: false,
+            monitor: None,
             trace: None,
             call_addr: None,
             join: None,
@@ -599,6 +603,7 @@ impl Machine {
         self.flags = Flags::Nzcv(n, z, c, v);
         self.clobber_fp(ctx, k);
         self.forget_below_sp(ctx);
+        self.monitor = None;
     }
 
     /// A callee (or an interrupt) may overwrite the stack below the stack pointer: what the
@@ -1510,7 +1515,7 @@ impl Machine {
         (addr, io)
     }
 
-    fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> R<T> {
+    pub(crate) fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> R<T> {
         self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
             format!("the address of a {size}-byte load depends on secrets")
         });
@@ -1550,7 +1555,7 @@ impl Machine {
         Ok(load(ctx, image, &self.mem, &mut self.data_covered, addr, size))
     }
 
-    fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
+    pub(crate) fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
         self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
             format!("the address of a {size}-byte store depends on secrets")
         });
@@ -1771,6 +1776,54 @@ impl Machine {
                 if let Some((r, nv)) = wb {
                     self.put(r, nv);
                 }
+                Flow::Next
+            }
+            Op::LoadExcl { rt, rn, imm, size } => {
+                let base = self.reg(ctx, rn);
+                let a = ctx.tm.add_const(base, imm as u64);
+                // (An exclusive access always faults where it is not aligned.)
+                if self.misaligned(ctx, a, size) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
+                let v = self.rd_mem(ctx, image, a, size)?;
+                self.monitor = Some((a, size));
+                let v = ctx.tm.resize(v, 32, false);
+                self.set(rt, v)
+            }
+            // The store succeeds where it follows a load-exclusive of the same address and size
+            // with no CLREX or call in between, and fails (storing nothing) where nothing is
+            // marked.  An exception taken between the two clears the mark (ARMv7-M A3.4.4) and
+            // makes the store fail, and the compilers' code then goes round its loop again: the
+            // run where none is taken is the one compared, and a result that relies on it says
+            // so (`Ctx::exclusive_kept`).  The store-exclusive to another address than the one
+            // marked is IMPLEMENTATION DEFINED: not modelled.
+            Op::StoreExcl { rd, rt, rn, imm, size } => {
+                let base = self.reg(ctx, rn);
+                let a = ctx.tm.add_const(base, imm as u64);
+                if self.misaligned(ctx, a, size) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
+                let status = match self.monitor.take() {
+                    None => 1,
+                    Some((m, ms)) if ms == size && ctx.tm.const_diff(a, m) == Some(0) => {
+                        let v = self.reg(ctx, rt);
+                        let v = ctx.tm.trunc(v, size * 8);
+                        self.wr_mem(ctx, a, size, v);
+                        ctx.exclusive_kept = true;
+                        0
+                    }
+                    Some(_) => {
+                        return Err(Stop::Unsupported(format!(
+                            "store-exclusive at {:#x} to another place than the load-exclusive before it",
+                            self.pc
+                        )));
+                    }
+                };
+                let v = ctx.tm.konst(32, status);
+                self.set(rd, v)
+            }
+            Op::ClearExcl => {
+                self.monitor = None;
                 Flow::Next
             }
             Op::LoadDual { rt, rt2, addr } => {
@@ -2408,6 +2461,12 @@ impl Machine {
     /// such an address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1; ARMv6-M and ARMv8-M
     /// likewise), so executing one is a trap, not an access.  Only constant addresses and
     /// constant offsets from the (8-byte aligned) entry stack pointer are decided here.
+    /// `addr` is known not to be a multiple of `size`.
+    fn misaligned(&self, ctx: &mut Ctx, addr: T, size: u8) -> bool {
+        let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
+        v.is_some_and(|v| v & (size as u64 - 1) != 0)
+    }
+
     fn misaligned_word(&self, ctx: &mut Ctx, addr: T) -> bool {
         let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
         v.is_some_and(|v| v & 3 != 0)
@@ -2555,6 +2614,7 @@ impl Machine {
             && b.back_targets.len() == base.back_targets.len()
             && a.nev == b.nev
             && a.sp_store == b.sp_store
+            && a.monitor == b.monitor
             && a.indirect.is_none()
             && b.indirect.is_none()
             && a.call_addr == b.call_addr

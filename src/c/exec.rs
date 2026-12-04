@@ -2578,6 +2578,11 @@ pub const PURE_LIBRARY: &[(&str, &str)] = &[
     ("toupper", "toupper: the same result for the same character"),
 ];
 
+/// The barrier before the write of a compare-and-exchange (made only where it exchanges): the
+/// binary may make it there (clang) or before the read of the object (GCC, which then makes
+/// it whatever the comparison finds), see `verify`.
+pub const FLEXIBLE_FENCE: &str = "asm:dmb~";
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
@@ -5587,6 +5592,28 @@ impl<'a> CExec<'a> {
                 return Ok(void);
             }
             "__atomic_signal_fence" => return Ok(void),
+            // The barriers of an atomic built-in (see `c::parse::atomic_text`): those GCC and
+            // clang both put where the memory order asks for one (a non-constant order is
+            // taken as sequentially consistent, as GCC does).
+            "__cverif_fence" if vals.len() == 2 => {
+                let mo = ctx.tm.as_const(vals[1].0).unwrap_or(5);
+                let kind = ctx.tm.as_const(vals[0].0).unwrap_or(0);
+                let wanted = match kind {
+                    // release, acq_rel, seq_cst
+                    0 | 3 => matches!(mo, 3..=5),
+                    // consume, acquire, acq_rel, seq_cst
+                    1 => matches!(mo, 1 | 2 | 4 | 5),
+                    _ => mo == 5,
+                };
+                if wanted {
+                    if kind == 3 {
+                        self.sys_event(ctx, FLEXIBLE_FENCE.into(), Vec::new(), false, true);
+                    } else {
+                        self.fence(ctx);
+                    }
+                }
+                return Ok(void);
+            }
             "__builtin_trap" => {
                 self.event(ctx, "<trap>", Vec::new(), None, true);
                 return Err(Stop::Halt);

@@ -310,6 +310,37 @@ members is never given a value (GCC zeroes it under `pattern`, clang fills it). 
 variable with `__attribute__((uninitialized))`, and one whose declaration a jump
 passes (at the top of a `switch` body), is not filled, as with the compilers.
 
+### Atomic built-ins
+
+GCC's `__atomic_*` and `__sync_*` built-ins, clang's `__c11_atomic_*` and the
+`<stdatomic.h>` operations built on them (`atomic_flag_test_and_set`,
+`atomic_load_explicit`, `atomic_fetch_add`, ...) are read for what they do as
+a single thread sees it: a load, a store, or a read-modify-write is a read and
+a write of the object, compared like accesses to a volatile object (compilers
+neither merge, drop nor move atomic accesses), and the memory order asks for
+barriers: a release (or stronger) order one before the access, an acquire (or
+stronger) one after it, a sequentially consistent store one after it too, and
+a compare-and-exchange the release one where it exchanges (clang puts it
+there, GCC before the read). The barriers are events ordered with memory, like
+`__sync_synchronize`: a plain store before a release must be done at the
+barrier, a plain load after an acquire must come after it. The binary may have
+more barriers than the order asks for (GCC puts one before a sequentially
+consistent load), never fewer: a missing one, a weaker order, a wrong value
+written or a plain store moved past the barrier are differences.
+
+On ARMv7-M the compilers expand the read-modify-write into a
+`ldrex`/`strex` loop. A `strex` succeeds where it follows a `ldrex` of the
+same place with no `clrex` or call in between, as it does when no exception is
+taken between the two; an exception would make it fail and the code go round
+its loop again, which is not followed. A result that relies on it says
+`(assuming no exception between a load-exclusive and its store-exclusive)`.
+On ARMv6-M (no exclusive accesses) the compilers call the atomic library
+(`__atomic_exchange_1`, `__atomic_fetch_add_4`, `__atomic_test_and_set`,
+`__sync_fetch_and_add_4`, ...; clang for loads and stores too): such a call is
+the operation its name says, with the barriers of the order it is given, and
+the result says `the library's atomic routines: the operation their name
+says`. 8-byte atomics are not modelled.
+
 ### Orders of evaluation the language leaves open
 
 The operands of a binary

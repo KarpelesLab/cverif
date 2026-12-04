@@ -273,6 +273,9 @@ pub struct Ctx {
     pub stack_guard: Option<u32>,
     /// A read of the guard after a call was given its value at entry.
     pub guard_kept: bool,
+    /// A store-exclusive of the binary was taken to succeed: no exception came between it
+    /// and its load-exclusive (see `thumb::exec`).
+    pub exclusive_kept: bool,
     /// The binary stores to the guard itself.
     pub guard_stored: bool,
     /// A call to a function the program defines was given the C library's meaning for its
@@ -449,6 +452,7 @@ impl Ctx {
             hang_dropped: false,
             stack_guard: None,
             guard_kept: false,
+            exclusive_kept: false,
             guard_stored: false,
             model_sat: None,
             dead_garbage: false,

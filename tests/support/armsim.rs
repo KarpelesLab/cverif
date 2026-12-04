@@ -105,6 +105,8 @@ pub struct Cpu {
     pub c: bool,
     pub v: bool,
     pub it: u8,
+    /// The local exclusive monitor: the address and size the last LDREX marked.
+    pub excl: Option<(u32, u32)>,
 }
 
 fn add_with_carry(x: u32, y: u32, cin: bool) -> (u32, bool, bool) {
@@ -203,6 +205,7 @@ impl Cpu {
             c: false,
             v: false,
             it: 0,
+            excl: None,
         }
     }
 
@@ -1083,7 +1086,48 @@ impl Cpu {
                 self.pc = at.wrapping_add(4).wrapping_add(2 * half);
                 return Ok(());
             }
-            return Err(Stop::Unsupported(enc));
+            // LDREX / STREX (word, offset in words), LDREXB/H / STREXB/H.
+            let t = (hw2 >> 12) & 15;
+            let (size, imm, d) = if !u {
+                (4, (hw2 & 0xff) * 4, (hw2 >> 8) & 15)
+            } else {
+                let size = match (hw2 >> 4) & 15 {
+                    4 => 1,
+                    5 => 2,
+                    _ => return Err(Stop::Unsupported(enc)),
+                };
+                if hw2 & 0x0f00 != 0x0f00 {
+                    return Err(Stop::Unsupported(enc));
+                }
+                (size, 0, hw2 & 15)
+            };
+            if n == 15 || t == 13 || t == 15 {
+                return Err(Stop::Unpredictable(enc));
+            }
+            let addr = self.r[n as usize].wrapping_add(imm);
+            if load {
+                if d != 15 {
+                    return Err(Stop::Unpredictable(enc));
+                }
+                if addr % size != 0 {
+                    return Err(Stop::Unaligned(enc));
+                }
+                self.r[t as usize] = bus.read(addr, size);
+                self.excl = Some((addr, size));
+                return Ok(());
+            }
+            if d == 13 || d == 15 || d == n || d == t {
+                return Err(Stop::Unpredictable(enc));
+            }
+            if addr % size != 0 {
+                return Err(Stop::Unaligned(enc));
+            }
+            let ok = self.excl.take() == Some((addr, size));
+            if ok {
+                bus.write(addr, size, self.r[t as usize]);
+            }
+            self.r[d as usize] = u32::from(!ok);
+            return Ok(());
         }
         let (t, t2) = ((hw2 >> 12) & 15, (hw2 >> 8) & 15);
         let imm = (hw2 & 0xff) * 4;

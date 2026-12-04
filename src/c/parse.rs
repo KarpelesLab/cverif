@@ -227,8 +227,142 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__sync_synchronize", VOID, &[]),
     ("__atomic_thread_fence", VOID, &[INT]),
     ("__atomic_signal_fence", VOID, &[INT]),
+    ("__cverif_fence", VOID, &[INT, INT]),
     ("__builtin_trap", VOID, &[]),
 ];
+
+/// What an atomic built-in does, as C text: the number of arguments and the text, in which
+/// `__cv_argN` stands for argument N (put in parentheses).
+///
+/// The view is the single-threaded one: a read-modify-write is the read and the write of the
+/// object, which are accesses to it as a volatile object (the compilers neither merge, drop
+/// nor move atomic accesses, and a load-exclusive / store-exclusive pair is one read and one
+/// write), and the barriers the memory order asks for are `__cverif_fence(kind, order)` (see
+/// `c::exec`): kind 0 before the access for the release side, 1 after it for the acquire
+/// side, 2 after a sequentially consistent store, 3 before the write of a compare-and-exchange,
+/// which a compiler may put before the read instead.  A barrier GCC or clang puts where the order does not
+/// require one (GCC's before a sequentially consistent load) is not asked for: the binary may
+/// have more barriers than the source asks for, never fewer.
+fn atomic_text(name: &str) -> Option<(usize, String)> {
+    const P: &str = "typeof_unqual(*(__cv_arg0)) *__cv_p = (void *)(__cv_arg0);";
+    const T: &str = "typeof_unqual(*__cv_p)";
+    const OBJ: &str = "(*(volatile typeof_unqual(*__cv_p) *)__cv_p)";
+    let op = |o: &str| -> Option<&'static str> {
+        Some(match o {
+            "add" => "+",
+            "sub" => "-",
+            "and" => "&",
+            "or" => "|",
+            "xor" => "^",
+            "nand" => "nand",
+            _ => return None,
+        })
+    };
+    // `old OP v`, computed without overflow, in the type of the object (a pointer as an
+    // address: GCC does not scale the operand).
+    let apply = |o: &str| -> String {
+        let (a, b) = ("(unsigned long long)__cv_o", "(unsigned long long)__cv_v");
+        let e = if o == "nand" {
+            format!("~({a} & {b})")
+        } else {
+            format!("{a} {o} {b}")
+        };
+        format!("({T})({e})")
+    };
+    let rmw = |o: &str, mo: &str, new: bool| -> String {
+        format!(
+            "({{ {P} {T} __cv_v = (__cv_arg1); __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {T} __cv_n = {}; {OBJ} = __cv_n; __cverif_fence(1, {mo}); {}; }})",
+            apply(o),
+            if new { "__cv_n" } else { "__cv_o" }
+        )
+    };
+    let load = |ret: Option<&str>, mo: &str| -> String {
+        match ret {
+            None => format!("({{ {P} {T} __cv_v = {OBJ}; __cverif_fence(1, {mo}); __cv_v; }})"),
+            Some(r) => format!("({{ {P} {T} *__cv_r = ({r}); *__cv_r = {OBJ}; __cverif_fence(1, {mo}); (void)0; }})"),
+        }
+    };
+    let store = |v: &str, mo: &str| -> String {
+        format!(
+            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); {OBJ} = __cv_v; __cverif_fence(2, {mo}); (void)0; }})"
+        )
+    };
+    let exchange = |v: &str, ret: Option<&str>, mo: &str| -> String {
+        let tail = match ret {
+            None => "__cv_o".to_string(),
+            Some(r) => format!("*({r}) = __cv_o, (void)0"),
+        };
+        format!(
+            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {OBJ} = __cv_v; __cverif_fence(1, {mo}); {tail}; }})"
+        )
+    };
+    // The expected value is read before the object (GCC and clang both do).  The release
+    // barrier is asked for where the exchange is made (clang makes it there, GCC before
+    // the read: see `FLEXIBLE_FENCE`), the acquire one after the comparison for the order of
+    // its outcome, and the expected value is written back after that.
+    let cmpxchg = |e: &str, d: &str, extra: &str, s: &str, f: &str| -> String {
+        format!(
+            "({{ {P} {T} *__cv_e = ({e}); {T} __cv_d = {d}; {extra} {T} __cv_ev = *__cv_e; {T} __cv_o = {OBJ}; _Bool __cv_ok = __cv_o == __cv_ev; (void)(__cv_ok ? (void)(__cverif_fence(3, {s}), {OBJ} = __cv_d) : (void)0); (void)(__cv_ok ? __cverif_fence(1, {s}) : __cverif_fence(1, {f})); (void)(__cv_ok ? (void)0 : (void)(*__cv_e = __cv_o)); __cv_ok; }})"
+        )
+    };
+    let sync_cas = |val: bool| -> String {
+        format!(
+            "({{ {P} {T} __cv_ev = (__cv_arg1); {T} __cv_d = (__cv_arg2); {T} __cv_o = {OBJ}; (void)(__cv_o == __cv_ev ? (void)(__cverif_fence(3, 5), {OBJ} = __cv_d) : (void)0); __cverif_fence(1, 5); {}; }})",
+            if val { "__cv_o" } else { "(_Bool)(__cv_o == __cv_ev)" }
+        )
+    };
+    if let Some(rest) = name.strip_prefix("__c11_atomic_") {
+        return Some(match rest {
+            "init" => (2, "({ *(__cv_arg0) = (__cv_arg1); (void)0; })".to_string()),
+            "load" => (2, load(None, "__cv_arg1")),
+            "store" => (3, store("(__cv_arg1)", "__cv_arg2")),
+            "exchange" => (3, exchange("(__cv_arg1)", None, "__cv_arg2")),
+            "compare_exchange_strong" | "compare_exchange_weak" => {
+                (5, cmpxchg("__cv_arg1", "(__cv_arg2)", "", "__cv_arg3", "__cv_arg4"))
+            }
+            _ => {
+                let o = op(rest.strip_prefix("fetch_")?)?;
+                (3, rmw(o, "__cv_arg2", false))
+            }
+        });
+    }
+    if let Some(rest) = name.strip_prefix("__atomic_") {
+        return Some(match rest {
+            "load_n" => (2, load(None, "__cv_arg1")),
+            "load" => (3, load(Some("__cv_arg1"), "__cv_arg2")),
+            "store_n" => (3, store("(__cv_arg1)", "__cv_arg2")),
+            "store" => (3, store("*(__cv_arg1)", "__cv_arg2")),
+            "exchange_n" => (3, exchange("(__cv_arg1)", None, "__cv_arg2")),
+            "exchange" => (4, exchange("*(__cv_arg1)", Some("__cv_arg2"), "__cv_arg3")),
+            "compare_exchange_n" => (6, cmpxchg("__cv_arg1", "(__cv_arg2)", "(void)(__cv_arg3);", "__cv_arg4", "__cv_arg5")),
+            "compare_exchange" => (6, cmpxchg("__cv_arg1", "*(__cv_arg2)", "(void)(__cv_arg3);", "__cv_arg4", "__cv_arg5")),
+            "test_and_set" => (
+                2,
+                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); _Bool __cv_o = *__cv_p; *__cv_p = 1; __cverif_fence(1, __cv_arg1); __cv_o; })".to_string(),
+            ),
+            "clear" => (
+                2,
+                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); *__cv_p = 0; __cverif_fence(2, __cv_arg1); (void)0; })".to_string(),
+            ),
+            _ => match rest.strip_prefix("fetch_") {
+                Some(o) => (3, rmw(op(o)?, "__cv_arg2", false)),
+                None => (3, rmw(op(rest.strip_suffix("_fetch")?)?, "__cv_arg2", true)),
+            },
+        });
+    }
+    let rest = name.strip_prefix("__sync_")?;
+    Some(match rest {
+        "val_compare_and_swap" => (3, sync_cas(true)),
+        "bool_compare_and_swap" => (3, sync_cas(false)),
+        // An acquire barrier, and a release one.
+        "lock_test_and_set" => (2, exchange("(__cv_arg1)", None, "2")),
+        "lock_release" => (1, store("0", "3")),
+        _ => match rest.strip_prefix("fetch_and_") {
+            Some(o) => (2, rmw(op(o)?, "5", false)),
+            None => (2, rmw(op(rest.strip_suffix("_and_fetch")?)?, "5", true)),
+        },
+    })
+}
 
 /// The plain function behind `__builtin___NAME_chk` and the positions of the arguments the
 /// fortified variant adds (a flag and the size of the destination object).
@@ -3901,6 +4035,67 @@ impl<'a> Parser<'a> {
                         self.toks.drain(ends[drop.start - 1]..ends[drop.end - 1]);
                         self.pos -= 1;
                         self.toks[self.pos].tok = Tok::Ident(plain.into());
+                        return self.primary();
+                    }
+                    // GCC's `__atomic_*` and `__sync_*` built-ins and clang's `__c11_atomic_*`:
+                    // the C text of what each does (see `atomic_text`), in place of the call.
+                    n if self.is("(") && self.lookup(n).is_none() && atomic_text(n).is_some() => {
+                        let Some((nargs, text)) = atomic_text(n) else {
+                            unreachable!()
+                        };
+                        // Token positions of the commas between the arguments, then of the `)`.
+                        let (mut depth, mut i, mut ends) = (0usize, self.pos, Vec::new());
+                        loop {
+                            match &self.toks[i].tok {
+                                Tok::Punct("(" | "[" | "{") => depth += 1,
+                                Tok::Punct(")" | "]" | "}") => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        ends.push(i);
+                                        break;
+                                    }
+                                }
+                                Tok::Punct(",") if depth == 1 => ends.push(i),
+                                Tok::Eof => return err(loc, "unterminated call"),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        if ends.len() != nargs {
+                            return err(loc, format!("{n}: {nargs} arguments expected"));
+                        }
+                        let mut args: Vec<Vec<Token>> = Vec::new();
+                        let mut from = self.pos + 1;
+                        for &e in &ends {
+                            args.push(self.toks[from..e].to_vec());
+                            from = e + 1;
+                        }
+                        let mut out = Vec::new();
+                        for mut t in crate::c::lex::tokenize(&text, loc.file)? {
+                            if matches!(t.tok, Tok::Eof) {
+                                continue;
+                            }
+                            if let Tok::Ident(id) = &t.tok
+                                && let Some(k) = id.strip_prefix("__cv_arg").and_then(|k| k.parse::<usize>().ok())
+                            {
+                                let mut open = t.clone();
+                                open.tok = Tok::Punct("(");
+                                open.loc = loc;
+                                out.push(open);
+                                out.extend(args[k].iter().cloned());
+                                let mut close = t;
+                                close.tok = Tok::Punct(")");
+                                close.loc = loc;
+                                out.push(close);
+                                continue;
+                            }
+                            t.loc = loc;
+                            out.push(t);
+                        }
+                        // (The name and its argument list, replaced by the text.)
+                        let end = ends[nargs - 1];
+                        self.pos -= 1;
+                        self.toks.splice(self.pos..=end, out);
                         return self.primary();
                     }
                     "__builtin_constant_p" => {

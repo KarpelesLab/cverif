@@ -394,6 +394,8 @@ fn written(op: &Op) -> u16 {
         Op::MulLong { rdlo, rdhi, .. } => r(*rdlo) | r(*rdhi),
         Op::Load { rt, addr, .. } => r(*rt) | base(addr),
         Op::LoadDual { rt, rt2, addr } => r(*rt) | r(*rt2) | base(addr),
+        Op::LoadExcl { rt, .. } => r(*rt),
+        Op::StoreExcl { rd, .. } => r(*rd),
         Op::Store { addr, .. } | Op::StoreDual { addr, .. } => base(addr),
         Op::LoadMulti { rn, regs, .. } => *regs | r(*rn),
         Op::StoreMulti { rn, .. } => r(*rn),

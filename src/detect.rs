@@ -536,6 +536,8 @@ fn reg_use(op: &Op) -> (u16, u16) {
         Op::Store { rt, addr, .. } => (addr_reads(&addr) | b(rt), 0),
         Op::LoadDual { rt, rt2, addr } => (addr_reads(&addr), b(rt) | b(rt2)),
         Op::StoreDual { rt, rt2, addr } => (addr_reads(&addr) | b(rt) | b(rt2), 0),
+        Op::LoadExcl { rt, rn, .. } => (b(rn), b(rt)),
+        Op::StoreExcl { rd, rt, rn, .. } => (b(rn) | b(rt), b(rd)),
         Op::LoadMulti { rn, regs, .. } => (b(rn), regs),
         Op::StoreMulti { rn, regs, .. } => (b(rn) | regs, 0),
         Op::Bx { rm } | Op::Blx { rm } => (b(rm), 0),
