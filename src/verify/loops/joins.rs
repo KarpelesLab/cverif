@@ -1560,6 +1560,9 @@ struct SegResult {
     cov: Vec<u32>,
     bytes: Vec<(u32, u8)>,
     failed: Option<Stop>,
+    /// The failure was a path on which the two sides did not arrive at the same cut point
+    /// (see `attempt_dirty`): the source's point and the binary's address.
+    miss: Option<(Option<usize>, Option<u32>)>,
 }
 
 /// Prove every segment, weakening the relations until each holds at every arrival.  Unlike
@@ -1578,6 +1581,8 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Pr
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     // Segments whose failure has cost a cut point already: (source point, address).
     let mut blamed: Vec<(usize, u32)> = Vec::new();
+    // The pairs (source point, address) the two sides arrived at instead of arriving together.
+    let mut missed: Vec<(usize, u32)> = Vec::new();
     loop {
         let fresh = cuts.clone();
         let mut step = false;
@@ -1594,16 +1599,35 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Pr
         if let Some(f) = from {
             blamed.push(f);
         }
+        // Of the source's cut point and the binary's, the one implicated in more misses (the
+        // source's on a tie): an address paired wrongly is reached by the binary wherever the
+        // source is at one of several other points, and dropping those points one after the
+        // other would leave it to the last.  (A miss of the source's point counts only while
+        // its partner stands: once that address is gone, it says nothing of the point.)
+        let by_block = (miss.0).and_then(|b| fresh.iter().position(|c| c.c_block == b));
+        let by_pc = (miss.1).and_then(|pc| fresh.iter().position(|c| c.m_pc == pc));
+        if let (Some(b), Some(pc)) = miss
+            && by_block.is_some()
+            && by_pc.is_some()
+        {
+            missed.push((b, pc));
+        }
+        let n_block = (missed.iter())
+            .filter(|m| Some(m.0) == miss.0 && fresh.iter().any(|c| c.m_pc == m.1))
+            .count();
+        let n_pc = missed.iter().filter(|m| Some(m.1) == miss.1).count();
         let culprit = match from {
+            _ if n_pc > n_block && n_pc >= 2 => by_pc,
             Some(f) if again => fresh.iter().position(|c| (c.c_block, c.m_pc) == f),
-            _ => (miss.0)
-                .and_then(|b| fresh.iter().position(|c| c.c_block == b))
-                .or_else(|| miss.1.and_then(|pc| fresh.iter().position(|c| c.m_pc == pc))),
+            _ => by_block.or(by_pc),
         };
         match culprit {
             Some(j) if fresh.len() > 1 && ctx.check_deadline().is_ok() => {
                 if debug {
-                    eprintln!("join cut {:#x} dropped: {e:?}", fresh[j].m_pc);
+                    eprintln!(
+                        "join cut {:#x} dropped (misses: source {n_block}, binary {n_pc}, again {again}): {e:?}",
+                        fresh[j].m_pc
+                    );
                 }
                 let b = fresh[j].c_block;
                 // (The relations as weakened so far: a candidate refuted at an arrival is only
@@ -1715,6 +1739,18 @@ fn attempt_dirty(
                                     point_parts(b)
                                 );
                             }
+                            // (From a cut point, the start state may be one a candidate not
+                            // refuted yet allows: as a mismatch, it counts once the relations
+                            // are settled, see below.)
+                            if start.is_some() {
+                                res.failed
+                                    .get_or_insert(fail("the two sides arrive at different loops"));
+                                res.miss.get_or_insert((Some(b), Some(pc)));
+                                if !ctx.next_path() {
+                                    break;
+                                }
+                                continue;
+                            }
                             *miss = (Some(b), Some(pc));
                             return Err(fail("the two sides arrive at different loops"));
                         };
@@ -1731,6 +1767,13 @@ fn attempt_dirty(
                     res.bytes.extend(end.res.data);
                 }
                 Err(Stop::Undefined) => {}
+                Err(e @ Stop::Unsupported(_)) if job.cut_miss.get() != (None, None) && start.is_some() => {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("join segment from {start:?}: {e:?} at {:?}", job.cut_miss.get());
+                    }
+                    res.failed.get_or_insert(e);
+                    res.miss.get_or_insert(job.cut_miss.get());
+                }
                 Err(e @ Stop::Unsupported(_)) if job.cut_miss.get() != (None, None) => {
                     *miss = job.cut_miss.get();
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -1761,6 +1804,12 @@ fn attempt_dirty(
                 Err(e) => return Err(e),
             }
             if res.paths > MAX_SEGMENT_PATHS {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!(
+                        "join segment from {:?}: more than {MAX_SEGMENT_PATHS} paths",
+                        start.map(|j| (point_parts(cuts[j].c_block), cuts[j].m_pc))
+                    );
+                }
                 return Err(Stop::Truncated("too many paths through a loop body".into()));
             }
             if !ctx.next_path() {
@@ -1853,8 +1902,12 @@ fn attempt_dirty(
             // (The segment from this cut point fails from its relation: without the cut,
             // the paths through it are those of the segment before.)
             if s > 0 {
-                *miss = (Some(cuts[s - 1].c_block), None);
-                *from = None;
+                (*miss, *from) = match r.miss {
+                    // (A path of the segment on which the two sides went different ways, with
+                    // the relations as weak as they get: the pairing is wrong.)
+                    Some(m) => (m, Some((cuts[s - 1].c_block, cuts[s - 1].m_pc))),
+                    None => ((Some(cuts[s - 1].c_block), None), None),
+                };
             }
             return Err(e);
         }
