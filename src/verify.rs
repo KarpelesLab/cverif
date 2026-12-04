@@ -453,6 +453,8 @@ struct Job<'a> {
     modular: bool,
     /// The solver's answers are certified (`Options::certify`).
     certify: bool,
+    /// Functions may be cut where their paths join (`Options::joins`, without merging).
+    joins: bool,
     /// The opaque function (if any) behind each event of the source on the current path,
     /// and how many events the binary has matched: says which callee to follow instead
     /// when the comparison fails.
@@ -5699,6 +5701,7 @@ fn verify_attempt(
         opaque,
         modular,
         certify: opts.certify,
+        joins: opts.joins && !opts.merge,
         trace: Default::default(),
         stray: Default::default(),
         targets: Default::default(),

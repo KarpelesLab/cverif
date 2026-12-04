@@ -356,6 +356,12 @@ struct Chains {
     /// more.  A path prefix for one of those loops is the start of such a path
     /// (`explore_prefix`), found again without a search.
     looping: std::cell::RefCell<Vec<Looping>>,
+    /// Cut points at the joins inside the function's own loops, with their relations, once
+    /// an attempt has needed them (see `attempt`); empty if none could be set up.
+    joined: std::cell::RefCell<Option<Vec<Cut>>>,
+    /// Attempts whose step had too many paths: the cut points each started with, and those it
+    /// ended with (see `attempt`).  Tried again with cut points at inner joins last.
+    crowded: std::cell::RefCell<Vec<(Vec<Cut>, Vec<Cut>)>>,
 }
 
 /// A path that went round loops (see `Chains::looping`).
@@ -376,6 +382,8 @@ impl Chains {
             }])],
             range: (0, 0),
             looping: Default::default(),
+            joined: Default::default(),
+            crowded: Default::default(),
         }
     }
 
@@ -4330,6 +4338,11 @@ fn explore_from(
 }
 
 /// Try to prove the function with the given cut points.  Err: the attempt failed.
+///
+/// A loop whose body has too many paths for one segment (a format string's loop: flags,
+/// width and precision parsed, then a `switch` over the conversion, each arm with branches of
+/// its own) is noted (`Chains::crowded`), to be tried again with cut points at the joins
+/// inside the body as well once every other attempt has failed (`retry_inner`).
 fn attempt(
     ctx: &mut Ctx,
     job: &Job,
@@ -4339,8 +4352,100 @@ fn attempt(
     depth: usize,
 ) -> Result<Proof, Failure> {
     let mut step = false;
+    let fresh = cuts.clone();
     let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
+    if let Err(Stop::Truncated(w)) = &r
+        && (w.contains("branch depth") || w.contains("too many paths"))
+        && chains.crowded.borrow().len() < 2
+    {
+        chains.crowded.borrow_mut().push((fresh, cuts.clone()));
+    }
     r.map_err(|e| Failure::of(&e, step, cuts))
+}
+
+/// The attempts noted in `Chains::crowded` again, with cut points at the joins inside the
+/// function's own loops as well (`inner`): the step from a loop head then ends at the first
+/// of those it arrives at, and the cost of going round is the sum of the stretches between
+/// them instead of their product.
+fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<Proof, Failure> {
+    let saved = (ctx.limits, ctx.seg);
+    let list = std::mem::take(&mut *chains.crowded.borrow_mut());
+    let mut worst = Failure::new("unsupported-shape", "no attempt was made", 0);
+    for (fresh, cuts) in list {
+        let Some(mut more) = inner(ctx, job, chains, pre, &fresh, &cuts) else {
+            continue;
+        };
+        let mut step = false;
+        match attempt_in(ctx, job, chains, pre, &mut more, 16, &mut step) {
+            Ok(proof) => {
+                ctx.limits = saved.0;
+                ctx.seg = saved.1;
+                ctx.decisions.clear();
+                return Ok(proof);
+            }
+            Err(e) => {
+                let f = Failure::of(&e, step, &more);
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("loop proof with cut points at inner joins failed: {f:?}");
+                }
+                if f.rank >= worst.rank {
+                    worst = f;
+                }
+            }
+        }
+    }
+    ctx.limits = saved.0;
+    ctx.seg = saved.1;
+    ctx.decisions.clear();
+    Err(worst)
+}
+
+/// The cut points of an attempt (`fresh`, as it started, and `cuts`, as it ended, with the
+/// cut points it added) together with cut points at the joins inside the function's own
+/// loops that none of them is at (`joins::join_cuts`), or None if there are none to add.
+///
+/// This is the induction of the module comment with more cut points, nothing else: a cut
+/// point at a join is a pair (statement, address) like a loop head, its relation is guessed
+/// from paths sampled from the entry (by `joins`, as for a function cut at its joins), and
+/// it is checked like every other one in the base case and in every step that arrives at it,
+/// with a step of its own explored from it.  The function is proved only in a round in which
+/// every path of the base case and of every step, from every cut point, arrived or left
+/// correctly with nothing refuted.  A cut point that is not where execution passes, or whose
+/// relation cannot be made to hold, costs the proof, never soundness; and a difference is
+/// never reported from here (only a whole path from the entry reports one).
+fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cuts: &[Cut]) -> Option<Vec<Cut>> {
+    if !job.joins || !lazy_ok(job, chains) || ctx.check_deadline().is_err() {
+        return None;
+    }
+    if chains.joined.borrow().is_none() {
+        let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
+        let blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
+        let found = joins::join_cuts(ctx, job, pre, chains.range, Some((&blocks, &[])));
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            match &found {
+                Ok(c) => eprintln!("inner joins: {} cut points", c.len()),
+                Err(e) => eprintln!("inner joins: {e:?}"),
+            }
+        }
+        *chains.joined.borrow_mut() = Some(found.unwrap_or_default());
+    }
+    let joined = chains.joined.borrow();
+    // (the cut points the attempt added as it went, after those it started with)
+    let mut out: Vec<Cut> = fresh.to_vec();
+    for (o, c) in out.iter_mut().zip(cuts) {
+        o.retired = c.retired;
+    }
+    out.extend(cuts.iter().skip(fresh.len()).cloned());
+    let before = out.len();
+    for c in joined.as_ref()?.iter() {
+        if out.iter().any(|o| o.c_block == c.c_block || o.m_pc == c.m_pc) {
+            continue;
+        }
+        let mut c = c.clone();
+        c.id = out.len();
+        out.push(c);
+    }
+    (out.len() > before && out.len() <= LAZY_MAX).then_some(out)
 }
 
 fn attempt_in(
@@ -5158,31 +5263,50 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
+    let r = prove_all(ctx, job, pre, range, &chains, own, inlined);
+    match r {
+        Err(f) if !chains.crowded.borrow().is_empty() && ctx.check_deadline().is_ok() => {
+            retry_inner(ctx, job, pre, &chains).map_err(|g| if g.rank > f.rank { g } else { f })
+        }
+        r => r,
+    }
+}
+
+/// `prove` with the loops found.
+fn prove_all(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    range: (u32, u32),
+    chains: &Chains,
+    own: Vec<CLoop>,
+    inlined: Vec<CLoop>,
+) -> Result<Proof, Failure> {
     let mut deferred = Vec::new();
     if own.is_empty() {
-        let r = prove_loops(ctx, job, pre, range, inlined, &chains, &mut deferred);
-        return r.or_else(|f| retry_finishing(ctx, job, pre, &chains, deferred).ok_or(f));
+        let r = prove_loops(ctx, job, pre, range, inlined, chains, &mut deferred);
+        return r.or_else(|f| retry_finishing(ctx, job, pre, chains, deferred).ok_or(f));
     }
     // The function's own loops alone first, as they are most of the time all there is to it;
     // with those of its callees if that fails.
     // (with the call stacks of its callees' loops, where cut points may be added: see `Lazy`)
-    let first = prove_loops(ctx, job, pre, range, own.clone(), &chains, &mut deferred);
+    let first = prove_loops(ctx, job, pre, range, own.clone(), chains, &mut deferred);
     let Err(f) = first else { return first };
     if inlined.is_empty() || ctx.check_deadline().is_err() {
-        return retry_finishing(ctx, job, pre, &chains, deferred).ok_or(f);
+        return retry_finishing(ctx, job, pre, chains, deferred).ok_or(f);
     }
     let mut all = own;
     all.extend(inlined);
     let mut deferred_all = Vec::new();
-    let r = match prove_loops(ctx, job, pre, range, all, &chains, &mut deferred_all) {
+    let r = match prove_loops(ctx, job, pre, range, all, chains, &mut deferred_all) {
         Ok(proof) => return Ok(proof),
         Err(g) if g.rank > f.rank => g,
         Err(_) => f,
     };
-    if let Some(proof) = retry_finishing(ctx, job, pre, &chains, deferred) {
+    if let Some(proof) = retry_finishing(ctx, job, pre, chains, deferred) {
         return Ok(proof);
     }
-    retry_finishing(ctx, job, pre, &chains, deferred_all).ok_or(r)
+    retry_finishing(ctx, job, pre, chains, deferred_all).ok_or(r)
 }
 
 /// The attempts that failed because the binary left the function where the source went round

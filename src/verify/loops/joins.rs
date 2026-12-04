@@ -1393,6 +1393,30 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
 
 /// Try to prove the function with cut points at joins.  Err: no proof.
 pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
+    let saved = (ctx.limits, ctx.seg);
+    let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts));
+    ctx.limits = saved.0;
+    ctx.seg = saved.1;
+    ctx.decisions.clear();
+    result
+}
+
+/// Blocks of the function's own body and the cut points (source point, address) already
+/// taken there (see `join_cuts`).
+pub(super) type Inside<'a> = (&'a HashSet<usize>, &'a [(usize, u32)]);
+
+/// The cut points at the joins of the function, with their relations guessed from paths
+/// sampled from the entry (see the module comment).  With `inside`, for an induction whose
+/// step from a loop head has too many paths (see `loops::attempt`): only the points inside
+/// one of those blocks of the function's own body, at which the cut points `taken` (source
+/// point, address) are not, and every loop need not have one.
+pub(super) fn join_cuts(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    range: (u32, u32),
+    inside: Option<Inside>,
+) -> Result<Vec<Cut>, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let body = (job.prog.funcs[job.fid as usize].body.as_ref())
         .ok_or_else(|| Failure::new("no-join", "the function has no body", 0))?;
@@ -1434,6 +1458,11 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
             ));
         }
         let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts);
+        if let Some((blocks, taken)) = inside {
+            chosen.retain(|&(s, a, _)| {
+                blocks.contains(&point_parts(s).0) && !taken.iter().any(|&(t, pc)| t == s || pc == a)
+            });
+        }
         if let Ok(only) = std::env::var("CVERIF_DEBUG_JOIN_ONLY") {
             chosen.retain(|c| {
                 only.split(',')
@@ -1470,8 +1499,8 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
             ));
         }
         // Every loop needs a cut point inside it, or the segments through it are unbounded.
-        if let Some(l) = loops
-            .iter()
+        if let Some(l) = (loops.iter())
+            .filter(|_| inside.is_none())
             .find(|l| !chosen.iter().any(|c| l.inside.contains(&point_parts(c.0).0)))
         {
             if debug {
@@ -1545,7 +1574,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
                 3,
             ));
         }
-        attempt(ctx, job, pre, cuts)
+        Ok(cuts)
     })();
     ctx.limits = saved.0;
     ctx.seg = saved.1;

@@ -507,8 +507,14 @@ two are reached on the same sampled paths after the same calls, and the
 binary keeps every variable the source still needs there); where the compiler
 duplicated the code after a join, one statement pairs with several addresses,
 each reached from its own way into the join. A wrong guess shows as a
-segment in which the two sides stop at different cut points: that pair is
-dropped and the attempt starts again. A segment that cannot be related, or
+segment in which the two sides stop at different cut points (once no
+candidate of the relation it started from is refuted any more): that pair is
+dropped and the attempt starts again, the binary's address rather than the
+source's statement when the address was in more such misses. The same cut
+points serve a proof by induction whose step from a loop head has too many
+paths (a format string's loop: flags, width and precision, then a `switch`
+over the conversion): once every other attempt has failed, it is tried again
+with the joins inside the loop body as cut points too. A segment that cannot be related, or
 fails from its relation, leaves the function `BOUNDED`; a difference is only
 ever reported from a whole path explored from the entry. `--no-joins` turns
 this off.
