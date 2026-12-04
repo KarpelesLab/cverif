@@ -376,6 +376,16 @@ impl Terms {
         }
         if out.len() >= 2 {
             // 2^j * P[o+j..] + zext(P[o..o+j])  ==  P[o..]
+            //
+            // and, for a lower piece that does not start at bit 0 (a value put together a
+            // byte at a time, `b0 | b1 << 8 | b2 << 16 | b3 << 24`), with 0 < q < j:
+            //
+            // 2^j * P[o+j-q..] + 2^q * zext(P[o..o+j-q])  ==  2^q * zext(P[o..o+w-q])
+            //
+            // Exact: the two pieces occupy the disjoint bit ranges [q, j) and [j, w) of the
+            // result, so no carry passes between them, and together they are the bits of P from
+            // o on, placed from bit q up.  (The high part counts only for its w - j low bits,
+            // whether it is a full-width extract or one of w - j bits zero-extended.)
             for i in 0..out.len() {
                 let c = out[i].1;
                 if c < 2 || !c.is_power_of_two() {
@@ -391,26 +401,47 @@ impl Terms {
                     },
                     _ => continue,
                 };
-                if off < j {
-                    continue;
+                if off >= j && (off - j) as u32 + w as u32 <= self.width(p) as u32 {
+                    let lowpart = self.extract(p, off - j, j);
+                    let lowpart = self.zext(lowpart, w);
+                    if let Some(n) = out.iter().position(|t| t.0 == lowpart && t.1 == 1) {
+                        let merged = self.extract(p, off - j, w);
+                        let mut rest: Vec<(T, u64)> = out
+                            .iter()
+                            .enumerate()
+                            .filter(|(m, _)| *m != i && *m != n)
+                            .map(|(_, t)| *t)
+                            .collect();
+                        rest.push((merged, 1));
+                        return self.mk_sum(w, rest, k);
+                    }
                 }
-                let lowpart = self.extract(p, off - j, j);
-                let lowpart = self.zext(lowpart, w);
-                let Some(n) = out.iter().position(|t| t.0 == lowpart && t.1 == 1) else {
-                    continue;
-                };
-                if (off - j) as u32 + w as u32 > self.width(p) as u32 {
-                    continue;
+                // A lower piece placed from bit q > 0.
+                for n in 0..out.len() {
+                    let (u, cu) = out[n];
+                    if n == i || cu < 2 || !cu.is_power_of_two() || cu >= c {
+                        continue;
+                    }
+                    let q = cu.trailing_zeros() as u8;
+                    let Node::ZExt(e) = *self.node(u) else { continue };
+                    if self.width(e) != j - q || off < j - q {
+                        continue;
+                    }
+                    let lo = off - (j - q);
+                    if lo as u32 + (w - q) as u32 > self.width(p) as u32 || self.extract(p, lo, j - q) != e {
+                        continue;
+                    }
+                    let merged = self.extract(p, lo, w - q);
+                    let merged = self.zext(merged, w);
+                    let mut rest: Vec<(T, u64)> = out
+                        .iter()
+                        .enumerate()
+                        .filter(|(m, _)| *m != i && *m != n)
+                        .map(|(_, t)| *t)
+                        .collect();
+                    rest.push((merged, cu));
+                    return self.mk_sum(w, rest, k);
                 }
-                let merged = self.extract(p, off - j, w);
-                let mut rest: Vec<(T, u64)> = out
-                    .iter()
-                    .enumerate()
-                    .filter(|(m, _)| *m != i && *m != n)
-                    .map(|(_, t)| *t)
-                    .collect();
-                rest.push((merged, 1));
-                return self.mk_sum(w, rest, k);
             }
         }
         // 2^j * t + zext(u), u of j bits  ==  t[w-j-1:0] :: u
@@ -1562,7 +1593,26 @@ impl Terms {
                     let low = (!self.known_zero(x, depth + 1) & mask(w)).trailing_zeros();
                     tz = tz.min(c.trailing_zeros() + low);
                 }
-                mask(tz.min(64) as u8) & !k
+                let low = mask(tz.min(64) as u8) & !k;
+                // Bit fields: summands `2^j * x` (and the constant) whose possibly non-zero bits
+                // are disjoint add without a carry, so the sum is their union and every bit
+                // none of them can set is zero (a value put together a byte at a time).
+                let mut seen = k & mask(w);
+                let mut disjoint = true;
+                for &(x, c) in ts.iter() {
+                    if !c.is_power_of_two() {
+                        disjoint = false;
+                        break;
+                    }
+                    let j = c.trailing_zeros();
+                    let nz = ((!self.known_zero(x, depth + 1) & mask(w)) << j) & mask(w);
+                    if nz & seen != 0 {
+                        disjoint = false;
+                        break;
+                    }
+                    seen |= nz;
+                }
+                if disjoint { low | (!seen & mask(w)) } else { low }
             }
             _ => 0,
         };
@@ -2081,6 +2131,17 @@ impl Terms {
             }
             (Node::Extract(x, l1), _) if l1 >= wl && w <= 64 && self.extract(x, l1 - wl, wl) == lo => {
                 return self.extract(x, l1 - wl, w);
+            }
+            // zext(X[l1..l1+n]) :: X[l1-wl..l1]  ==  zext(X[l1-wl..l1+n]): the same bits, in
+            // the same places, the zeros above them included.
+            (Node::ZExt(e), _) if w <= 64 => {
+                if let Node::Extract(x, l1) = *self.node(e) {
+                    let n = self.width(e);
+                    if l1 >= wl && self.extract(x, l1 - wl, wl) == lo {
+                        let m = self.extract(x, l1 - wl, wl + n);
+                        return self.zext(m, w);
+                    }
+                }
             }
             (Node::Load(m1, a1), Node::Load(m0, a0))
                 if m1 == m0

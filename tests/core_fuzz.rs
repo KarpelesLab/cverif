@@ -3264,3 +3264,61 @@ fn constant_divided_by_a_value_of_either_sign() {
         assert!(!matches!(p.prove(&mut tm, &[], same), Verdict::Proved));
     }
 }
+
+// ----- byte-wise reassembly ---------------------------------------------------------
+
+/// A value put together from pieces of another one (`b0 | b1 << 8 | b2 << 16 | b3 << 24`, in any
+/// order, with `|` or `+`, from bytes or halves, possibly shifted as a whole or with pieces
+/// missing): the normaliser agrees with the reference, and the whole value put together again
+/// is the very term it was taken from.
+#[test]
+fn byte_reassembly() {
+    let mut r = Rng::new(seed(41));
+    let mut tm = Terms::new();
+    let mut sy = Syms::new();
+    for i in 0..iters(3_000) {
+        if i % 200 == 0 {
+            tm = Terms::new();
+            sy = Syms::new();
+        }
+        let src = match r.below(3) {
+            0 => Sym(32, 0),
+            1 => AddConst(bx(Sym(32, 0)), r.below(64).wrapping_sub(32)),
+            _ => Bin(B::Add, bx(Sym(32, 0)), bx(Sym(32, 1))),
+        };
+        let unit: u8 = if r.below(100) < 70 { 8 } else { 16 };
+        let mut pieces: Vec<u8> = (0..32 / unit).map(|k| k * unit).collect();
+        let full = r.below(100) < 60;
+        if !full {
+            let n = r.below(pieces.len() as u64) as usize;
+            pieces.remove(n);
+        }
+        // Shuffle.
+        for k in (1..pieces.len()).rev() {
+            let j = r.below(k as u64 + 1) as usize;
+            pieces.swap(k, j);
+        }
+        let shift = if full || r.below(100) < 50 { 0 } else { unit as u32 };
+        let op = if r.below(100) < 50 { B::Or } else { B::Add };
+        let mut e: Option<E> = None;
+        for &lo in &pieces {
+            let p = Ext(false, bx(Extract(bx(src.clone()), lo, unit)), 32);
+            let p = if lo as u32 + shift == 0 {
+                p
+            } else {
+                ShC(0, bx(p), lo as u32 + shift)
+            };
+            e = Some(match e {
+                None => p,
+                Some(acc) => bin(op, acc, p),
+            });
+        }
+        let e = e.unwrap();
+        assert_sound(&e, &mut tm, &mut sy, &envs(i, 12), "byte reassembly");
+        if full && shift == 0 {
+            let whole = build(&e, &mut tm, &mut sy);
+            let orig = build(&src, &mut tm, &mut sy);
+            assert_eq!(whole, orig, "not normalised: {e:?} is {}", tm.show(whole));
+        }
+    }
+}
