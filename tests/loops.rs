@@ -165,8 +165,11 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
 }
 
 fn configurations() -> Vec<(Toolchain, &'static str)> {
-    TOOLCHAINS
-        .iter()
+    configurations_of(TOOLCHAINS)
+}
+
+fn configurations_of(tcs: &[Toolchain]) -> Vec<(Toolchain, &'static str)> {
+    tcs.iter()
         .filter(|t| t.available())
         .flat_map(|&t| ALL_LEVELS.iter().map(move |&l| (t, l)))
         .collect()
@@ -260,9 +263,13 @@ const DEEP_MUTANTS: &[(u32, &str)] = &[
 ];
 
 fn run_mutants(mutants: &[(u32, &str)], judge: impl Fn(&Status) -> bool + Sync, what: &str) {
+    run_mutants_with(TOOLCHAINS, mutants, judge, what);
+}
+
+fn run_mutants_with(tcs: &[Toolchain], mutants: &[(u32, &str)], judge: impl Fn(&Status) -> bool + Sync, what: &str) {
     let src = corpus("mutants_l.c");
     let mut items = Vec::new();
-    for (tc, level) in configurations() {
+    for (tc, level) in configurations_of(tcs) {
         for &(n, func) in mutants {
             items.push((tc, level, n, func));
         }
@@ -306,9 +313,29 @@ fn unmodified_loop_mutant_source_is_accepted() {
     run_mutants(&[(0, "ml_gcd")], acceptable, "proved or bounded");
 }
 
+/// Every mutant is a mismatch.  (One test per toolchain, so that they run in parallel.)
+fn loop_mutants_are_rejected(tc: Toolchain) {
+    run_mutants_with(&[tc], MUTANTS, |s| matches!(s, Status::Mismatch(_)), "a mismatch");
+}
+
 #[test]
-fn loop_mutants_are_rejected() {
-    run_mutants(MUTANTS, |s| matches!(s, Status::Mismatch(_)), "a mismatch");
+fn loop_mutants_are_rejected_gcc_m3() {
+    loop_mutants_are_rejected(GCC_M3);
+}
+
+#[test]
+fn loop_mutants_are_rejected_gcc_m0() {
+    loop_mutants_are_rejected(GCC_M0);
+}
+
+#[test]
+fn loop_mutants_are_rejected_clang_m0plus_ropi() {
+    loop_mutants_are_rejected(CLANG_M0PLUS_ROPI);
+}
+
+#[test]
+fn loop_mutants_are_rejected_clang_m3_rwpi() {
+    loop_mutants_are_rejected(CLANG_M3_RWPI);
 }
 
 /// The acid test of the induction: a difference that no explored path reaches must leave the
