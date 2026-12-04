@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -395,9 +395,9 @@ fn parse_depfile(text: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
 }
 
 #[cfg(unix)]
-fn success() -> ExitStatus {
+fn success() -> std::process::ExitStatus {
     use std::os::unix::process::ExitStatusExt;
-    ExitStatus::from_raw(0)
+    std::process::ExitStatus::from_raw(0)
 }
 
 /// Write `data` to `path` through a temporary file in the same directory.
