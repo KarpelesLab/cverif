@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/KarpelesLab/cverif/compare/v0.1.2...v0.1.3) - 2026-12-04
+
+### Documentation
+
+- the README is a short introduction and the reference moves to docs/ pages
+
+### Fixed
+
+- *(detect)* constants in a linked image's ELF headers or zero fill are no longer addresses of read-only memory
+- *(detect)* a single-register `pop {pc}` (`ldr.w pc, [sp], #4`) is a return, not a jump through a table
+- *(test)* detect's build matrix and flag toggles run again on the corpus their weights were tuned on
+- *(test)* the library test's wrong division routine links again, so it is checked instead of skipped without a word
+- *(inputs)* `__FILE__` is the name the build gave the compiler: a compilation database's file, else the compile unit's DW_AT_name, headers of its tree named from its root, and -ffile-prefix-map / -fmacro-prefix-map applied as GCC does
+- *(asm)* `.` in assembly sources is the location counter, so `b .`, `bne . + 4`, `ldr rX, =.` and `.word . - start` are what GNU as makes of them, not references to a symbol named `.`
+- *(c)* GNU attributes are read wherever GCC takes them, and an asm label names the symbol of a function or object; cache format 38
+
+### Performance
+
+- *(sym)* a goal that what the conditions say outright makes true is proved without the solver: settled bits and choices, values equated with constants, and a symbol or load equated with another term are put in, into load addresses too
+- *(sat)* a query is solved on the circuits of its own terms: propagation stays out of the circuits blasted for earlier queries, and a model is a counterexample once evaluation confirms it
+
+### Testing
+
+- a compile that fails with a toolchain that builds for the configuration panics with its diagnostics instead of skipping the test
+
 ## [0.1.2](https://github.com/KarpelesLab/cverif/compare/v0.1.1...v0.1.2) - 2026-12-04
 
 ### Added
