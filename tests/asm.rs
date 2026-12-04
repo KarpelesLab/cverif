@@ -7,6 +7,9 @@
 //!
 //! The tests skip themselves when the compiler they need is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -55,9 +58,8 @@ fn compile(cc: &str, src: &Path, cpu: &str, level: &str, extra: &[&str]) -> Path
         .args(extra)
         .arg(src)
         .arg("-o")
-        .arg(&partial)
-        .output()
-        .expect("run the compiler");
+        .arg(&partial);
+    let out = cc_cache::output(out).expect("run the compiler");
     assert!(
         out.status.success(),
         "{cc} failed: {}",

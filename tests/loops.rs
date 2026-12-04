@@ -6,6 +6,9 @@
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -76,16 +79,17 @@ impl Toolchain {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
         let obj = tmp(&format!("{stem}-{}{level}{tag}.o", self.name));
-        let out = Command::new(self.cc)
-            .args(self.flags)
-            .args(["-ffreestanding", "-c", level, "-I"])
-            .arg(corpus("include"))
-            .args(extra)
-            .arg(src)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = cc_cache::output(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-ffreestanding", "-c", level, "-I"])
+                .arg(corpus("include"))
+                .args(extra)
+                .arg(src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(obj)
         } else {
@@ -448,12 +452,7 @@ fn gcc13_unrolled_loops_with_a_backward_remainder_entry() {
         let asm = tmp(&format!("gcc13-unroll-{level}-{tag}.s"));
         let obj = asm.with_extension("o");
         std::fs::write(&asm, text).unwrap();
-        let out = Command::new(GCC)
-            .args(["-c", "-o"])
-            .arg(&obj)
-            .arg(&asm)
-            .output()
-            .unwrap();
+        let out = cc_cache::output(Command::new(GCC).args(["-c", "-o"]).arg(&obj).arg(&asm)).unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let r = check_obj(&obj, &src);
         let ctx = format!("loops_gcc13 -{level} {tag}");

@@ -8,6 +8,9 @@
 //!
 //! The tests skip themselves when the cross tools are not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::inputs;
 use cverif::thumb::arch::{Arch, Profile};
@@ -112,7 +115,7 @@ const CLANG_M3_RWPI_RELOCS: Toolchain = Toolchain {
 };
 
 fn run(cmd: &mut Command) {
-    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    let out = cc_cache::output(cmd).unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
     assert!(
         out.status.success(),
         "{cmd:?} failed: {}",

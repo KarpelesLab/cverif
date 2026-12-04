@@ -2,6 +2,9 @@
 //! library) are verified against what their names promise, and the results that rest on
 //! them say what became of that; linker stubs are calls to their targets.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +17,7 @@ fn corpus(f: &str) -> PathBuf {
 }
 
 fn run(cmd: &mut Command) -> bool {
-    cmd.output().is_ok_and(|o| o.status.success())
+    cc_cache::output(cmd).is_ok_and(|o| o.status.success())
 }
 
 /// Compile `units` (file, extra flags) and link them with `link.ld` and libgcc into an

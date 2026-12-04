@@ -5,6 +5,9 @@
 //! The assertions look at structure and keywords, not at exact text, so that they hold for
 //! any compiler version.  Tests that need the cross compiler skip themselves without it.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::explain::binary::{self, Budget};
 use cverif::explain::{Dag, Explanation, Names, Printer, Style};
 use cverif::image::Image;
@@ -619,14 +622,15 @@ fn compile(src: &Path, level: &str, extra: &[&str]) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let part = dir.join(format!("{stem}{level}{tag}.{}.{seq}.part", std::process::id()));
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
-        .args(extra)
-        .arg(src)
-        .arg("-o")
-        .arg(&part)
-        .output()
-        .expect("run gcc");
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&part),
+    )
+    .expect("run gcc");
     assert!(
         out.status.success(),
         "gcc failed: {}",

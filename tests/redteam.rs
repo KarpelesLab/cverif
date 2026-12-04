@@ -13,6 +13,9 @@
 
 mod support;
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{ByteState, Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -125,14 +128,15 @@ fn assemble_for(tag: &str, text: &str, cpu: &[&str]) -> Vec<u8> {
     let (src, to) = (scratch(&tmp(&format!("{tag}.S"))), tmp(&format!("{tag}.o")));
     let obj = scratch(&to);
     std::fs::write(&src, text).unwrap();
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-c"])
-        .args(cpu)
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-c"])
+            .args(cpu)
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
     assert!(
         out.status.success(),
         "{tag}: assembler failed: {}",
@@ -2294,17 +2298,18 @@ fn coverage_arithmetic() {
 
 fn compile(cc: &str, flags: &[&str], file: &str, tag: &str) -> Vec<u8> {
     let obj = scratch(&tmp(&format!("{}-{tag}.o", file.trim_end_matches(".c"))));
-    let out = Command::new(cc)
-        .args(flags)
-        .arg("-ffreestanding")
-        .arg("-I")
-        .arg(corpus("include"))
-        .arg("-c")
-        .arg(corpus(file))
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new(cc)
+            .args(flags)
+            .arg("-ffreestanding")
+            .arg("-I")
+            .arg(corpus("include"))
+            .arg("-c")
+            .arg(corpus(file))
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
     assert!(
         out.status.success(),
         "{cc} failed: {}",

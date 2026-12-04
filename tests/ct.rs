@@ -11,6 +11,9 @@
 //! The tests skip a compiler that is not installed or cannot build for the target.  GCC needs
 //! a `CPATH` with the corpus include directory when it has no C library of its own.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{FuncReport, Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -76,18 +79,19 @@ impl Cc {
             (true, "cortex-m7") => &["-mfloat-abi=hard", "-mfpu=fpv5-d16"],
             (true, _) => &["-mfloat-abi=hard", "-mfpu=fpv4-sp-d16"],
         };
-        let out = Command::new(self.bin)
-            .args(self.target)
-            .args(["-mthumb", &format!("-mcpu={core}"), level, "-g", "-ffreestanding"])
-            .args(float)
-            .args(["-Wall", "-Wextra", "-Werror", "-c"])
-            .arg("-I")
-            .arg(include())
-            .arg(src)
-            .arg("-o")
-            .arg(&part)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = cc_cache::output(
+            Command::new(self.bin)
+                .args(self.target)
+                .args(["-mthumb", &format!("-mcpu={core}"), level, "-g", "-ffreestanding"])
+                .args(float)
+                .args(["-Wall", "-Wextra", "-Werror", "-c"])
+                .arg("-I")
+                .arg(include())
+                .arg(src)
+                .arg("-o")
+                .arg(&part),
+        )
+        .map_err(|e| e.to_string())?;
         if !out.status.success() {
             let _ = std::fs::remove_file(&part);
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());

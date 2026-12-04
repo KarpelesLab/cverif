@@ -6,6 +6,9 @@
 //!
 //! The tests skip themselves when the cross compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -41,14 +44,15 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
         stem.with_extension("o"),
     );
     std::fs::write(&src, text).unwrap();
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-ffreestanding", "-Os", "-c"])
-        .args(flags)
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-ffreestanding", "-Os", "-c"])
+            .args(flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
     let _ = std::fs::remove_file(&src);

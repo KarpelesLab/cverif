@@ -4,6 +4,9 @@
 //! and the `$t`/`$d` mapping symbols) to measure against.  Skipped when a toolchain is missing.
 //! Run with `--nocapture` for the precision/recall tables.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::discover::{self, Analysis, Discovery, Kind, Provenance};
 use cverif::image::Image;
 use cverif::inputs;
@@ -82,7 +85,7 @@ fn corpus() -> PathBuf {
 }
 
 fn run(cmd: &mut Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
+    let out = cc_cache::output(cmd).map_err(|e| format!("{cmd:?}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{cmd:?}: {}", String::from_utf8_lossy(&out.stderr)));
     }

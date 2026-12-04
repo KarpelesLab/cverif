@@ -6,6 +6,9 @@
 //! binary built from something else (`bin.c`).  The tests skip themselves when the cross
 //! compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -28,7 +31,7 @@ fn scratch(path: &Path) -> PathBuf {
 }
 
 fn run(cmd: &mut Command) {
-    let out = cmd.output().unwrap();
+    let out = cc_cache::output(cmd).unwrap();
     assert!(
         out.status.success(),
         "{cmd:?} failed: {}",

@@ -1,6 +1,9 @@
 //! A defect of the verifier (a panic while working on one function) is reported for that
 //! function and does not stop the run or pass for a result.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -10,13 +13,14 @@ fn panic_in_one_function_is_an_inconclusive_result() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("internal_error");
     std::fs::create_dir_all(&dir).unwrap();
     let obj = dir.join(format!("arith-{}.o", std::process::id()));
-    let built = Command::new("arm-none-eabi-gcc")
-        .args(["-mcpu=cortex-m0plus", "-mthumb", "-Os", "-ffreestanding", "-c"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let built = cc_cache::output(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m0plus", "-mthumb", "-Os", "-ffreestanding", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .is_ok_and(|o| o.status.success());
     if !built {
         eprintln!("skipping: no arm-none-eabi-gcc");
         return;
@@ -78,13 +82,14 @@ fn panic_in_one_comparison_is_an_inconclusive_result() {
     let mut objs = Vec::new();
     for (cpu, level) in [("cortex-m0plus", "-Os"), ("cortex-m3", "-O1")] {
         let obj = dir.join(format!("arith-cmp-{}{level}.o", std::process::id()));
-        let built = Command::new("arm-none-eabi-gcc")
-            .args([&format!("-mcpu={cpu}"), "-mthumb", level, "-ffreestanding", "-c"])
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let built = cc_cache::output(
+            Command::new("arm-none-eabi-gcc")
+                .args([&format!("-mcpu={cpu}"), "-mthumb", level, "-ffreestanding", "-c"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .is_ok_and(|o| o.status.success());
         if !built {
             eprintln!("skipping: no arm-none-eabi-gcc");
             return;
@@ -181,13 +186,14 @@ fn helper_verify_then_fail() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("internal_error");
     std::fs::create_dir_all(&dir).unwrap();
     let obj = dir.join(format!("arith-hook-{}.o", std::process::id()));
-    let built = Command::new("arm-none-eabi-gcc")
-        .args(["-mcpu=cortex-m0plus", "-mthumb", "-Os", "-ffreestanding", "-c"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let built = cc_cache::output(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m0plus", "-mthumb", "-Os", "-ffreestanding", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .is_ok_and(|o| o.status.success());
     if built {
         let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
         let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).unwrap();

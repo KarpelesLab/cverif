@@ -6,6 +6,9 @@
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -76,16 +79,17 @@ impl Toolchain {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let part = obj.with_extension(format!("{}-{n}.part.o", std::process::id()));
-        let out = Command::new(self.cc)
-            .args(self.flags)
-            .args(["-ffreestanding", "-c", level, "-I"])
-            .arg(corpus("include"))
-            .args(extra)
-            .arg(src)
-            .arg("-o")
-            .arg(&part)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = cc_cache::output(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-ffreestanding", "-c", level, "-I"])
+                .arg(corpus("include"))
+                .args(extra)
+                .arg(src)
+                .arg("-o")
+                .arg(&part),
+        )
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
             std::fs::rename(&part, &obj).map_err(|e| e.to_string())?;
             Ok(obj)

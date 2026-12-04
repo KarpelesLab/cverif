@@ -2,6 +2,9 @@
 //! work budgets give machine-independent results, and the shortcuts taken before calling
 //! the SAT solver never change an answer.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::bv::{Prover, Verdict};
 use cverif::image::Image;
 use cverif::term::Terms;
@@ -27,13 +30,14 @@ fn compile(test: &str, file: &str, level: &str) -> Image {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("perf");
     std::fs::create_dir_all(&dir).unwrap();
     let obj = dir.join(format!("{test}-{file}{level}.o"));
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
-        .arg(corpus(file))
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .expect("run gcc");
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
+            .arg(corpus(file))
+            .arg("-o")
+            .arg(&obj),
+    )
+    .expect("run gcc");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF")
 }

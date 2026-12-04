@@ -10,6 +10,9 @@
 //!
 //! Needs `arm-none-eabi-gcc` and `arm-none-eabi-ld`; clang is used when it has the targets.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Status, verify};
 use std::collections::BTreeMap;
@@ -202,14 +205,15 @@ fn build(dir: &Path, cfg: &Config, opt: &str, srcs: &[PathBuf]) -> Option<Image>
     let mut objs = Vec::new();
     for (i, s) in srcs.iter().enumerate() {
         let o = dir.join(format!("{tag}-{i}.o"));
-        let out = Command::new(cfg.cc)
-            .args(cfg.flags)
-            .args([opt, "-std=gnu11", "-w", "-c"])
-            .arg(s)
-            .arg("-o")
-            .arg(&o)
-            .output()
-            .ok()?;
+        let out = cc_cache::output(
+            Command::new(cfg.cc)
+                .args(cfg.flags)
+                .args([opt, "-std=gnu11", "-w", "-c"])
+                .arg(s)
+                .arg("-o")
+                .arg(&o),
+        )
+        .ok()?;
         if !out.status.success() {
             eprintln!(
                 "{}: {}",

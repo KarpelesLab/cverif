@@ -10,6 +10,9 @@
 //! verified against `app.c` (one function `foo`) as a raw image whose symbol table names
 //! both addresses `foo`: no compiler has to be coaxed into duplicating anything.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,7 +56,7 @@ fn corpus(f: &str) -> PathBuf {
 }
 
 fn run(cmd: &mut Command) -> Option<Vec<u8>> {
-    let o = cmd.output().ok()?;
+    let o = cc_cache::output(cmd).ok()?;
     o.status.success().then_some(o.stdout)
 }
 

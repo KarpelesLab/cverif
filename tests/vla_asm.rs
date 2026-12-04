@@ -5,6 +5,9 @@
 //!
 //! The tests skip themselves when a compiler is not installed or cannot build for the target.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -84,15 +87,16 @@ impl Toolchain {
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        let out = Command::new(self.cc)
-            .args(self.flags)
-            .args(["-ffreestanding", "-c", level])
-            .args(extra)
-            .arg(src)
-            .arg("-o")
-            .arg(&part)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = cc_cache::output(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-ffreestanding", "-c", level])
+                .args(extra)
+                .arg(src)
+                .arg("-o")
+                .arg(&part),
+        )
+        .map_err(|e| e.to_string())?;
         if !out.status.success() {
             let _ = std::fs::remove_file(&part);
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());

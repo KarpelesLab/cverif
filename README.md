@@ -2235,6 +2235,10 @@ Tests skip themselves when the compiler they need is not installed. A cross
 compiler without C library headers (an `arm-none-eabi-gcc` without newlib)
 needs the minimal ones in `tests/corpus/include` on its include path:
 `CPATH=$PWD/tests/corpus/include cargo test --release`.
+The tests keep the objects they compile in `target/tmp/cc-cache`
+(`tests/support/cc_cache.rs`), keyed on the compiler, its arguments, its sources
+and every header it read, and shared by all test binaries across runs;
+`cargo clean` empties it and `CVERIF_TEST_CC_CACHE=0` turns it off.
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof

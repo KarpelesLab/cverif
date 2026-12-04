@@ -1,6 +1,9 @@
 //! The proof cache (`--cache`): a result is reused exactly when nothing it can depend on
 //! has changed.  A wrong hit would be a false proof.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -29,14 +32,15 @@ fn dir(test: &str) -> PathBuf {
 /// Compile the corpus with the given macro definitions.
 fn build(dir: &Path, tag: &str, defs: &[&str]) -> Image {
     let obj = dir.join(format!("{tag}.o"));
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-Os", "-c"])
-        .args(defs.iter().map(|d| format!("-D{d}")))
-        .arg(source())
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .expect("run gcc");
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-Os", "-c"])
+            .args(defs.iter().map(|d| format!("-D{d}")))
+            .arg(source())
+            .arg("-o")
+            .arg(&obj),
+    )
+    .expect("run gcc");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF")
 }

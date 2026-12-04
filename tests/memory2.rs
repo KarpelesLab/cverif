@@ -4,6 +4,9 @@
 //!
 //! The tests skip themselves when a compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -125,16 +128,17 @@ impl Toolchain {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
         let obj = tmp(&format!("{stem}-{}{level}{tag}.o", self.name));
-        let out = Command::new(self.cc)
-            .args(self.flags)
-            .args(["-ffreestanding", "-c", level, "-I"])
-            .arg(corpus("include"))
-            .args(extra)
-            .arg(src)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = cc_cache::output(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-ffreestanding", "-c", level, "-I"])
+                .arg(corpus("include"))
+                .args(extra)
+                .arg(src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(obj)
         } else {

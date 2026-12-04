@@ -3,6 +3,9 @@
 //!
 //! Skipped when the cross toolchain is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::inputs;
 use cverif::verify::{Options, Report, Status, verify};
@@ -33,7 +36,7 @@ fn fw() -> PathBuf {
 }
 
 fn run(cmd: &mut Command) -> String {
-    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    let out = cc_cache::output(cmd).unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
     assert!(
         out.status.success(),
         "{cmd:?}: {}",

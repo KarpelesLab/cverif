@@ -3,6 +3,9 @@
 //!
 //! Needs `arm-none-eabi-gcc`; skipped without it.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -34,14 +37,15 @@ fn build(src: &Path, flags: &[&str]) -> Image {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    let out = Command::new(GCC)
-        .args(["-mthumb", "-ffreestanding", "-c"])
-        .args(flags)
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", "-ffreestanding", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
     let _ = std::fs::remove_file(&obj);

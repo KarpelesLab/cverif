@@ -7,6 +7,9 @@
 //!
 //! Set `THUMB_DECODE_VERBOSE=1` to print statistics (use `--nocapture`).
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::thumb::decode::{Cond, Op, decode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -523,7 +526,7 @@ fn check_listing(tag: &str, text: &str, stats: &mut Stats) {
 }
 
 fn run(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("failed to spawn toolchain");
+    let out = cc_cache::output(cmd).expect("failed to spawn toolchain");
     assert!(
         out.status.success(),
         "{cmd:?} failed:\n{}",

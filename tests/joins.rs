@@ -4,6 +4,9 @@
 //! shapes, verified for the firmware profiles with the cuts and without; mutants that differ
 //! on one combination of conditionals only must not be proved.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,15 +70,16 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let ok = Command::new(tc.cc)
-        .args(tc.flags)
-        .args(["-ffreestanding", "-c", level])
-        .arg(format!("-DMUTANT={mutant}"))
-        .arg(source())
-        .arg("-o")
-        .arg(&part)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let ok = cc_cache::output(
+        Command::new(tc.cc)
+            .args(tc.flags)
+            .args(["-ffreestanding", "-c", level])
+            .arg(format!("-DMUTANT={mutant}"))
+            .arg(source())
+            .arg("-o")
+            .arg(&part),
+    )
+    .is_ok_and(|o| o.status.success());
     if !ok {
         return None;
     }

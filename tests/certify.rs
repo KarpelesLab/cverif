@@ -4,6 +4,9 @@
 //!
 //! The tests skip themselves when the cross compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -29,13 +32,14 @@ fn compile(src: &Path, cpu: &str, level: &str) -> Image {
     let stem = src.file_stem().unwrap().to_string_lossy();
     // A unique name, written atomically: tests run in parallel.
     let obj = dir.join(format!("{stem}-{cpu}{level}-{}.o", std::process::id()));
-    let out = Command::new(GCC)
-        .args(["-mthumb", &format!("-mcpu={cpu}"), "-ffreestanding", "-c", level])
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .expect("run gcc");
+    let out = cc_cache::output(
+        Command::new(GCC)
+            .args(["-mthumb", &format!("-mcpu={cpu}"), "-ffreestanding", "-c", level])
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .expect("run gcc");
     assert!(
         out.status.success(),
         "gcc failed: {}",

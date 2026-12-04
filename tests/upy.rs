@@ -13,6 +13,9 @@
 //! CVERIF_MICROPYTHON=/path/to/micropython cargo test --release --test upy -- --ignored
 //! ```
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -89,7 +92,7 @@ fn build(cmd: &mut Command, out: &Path) -> Result<(), String> {
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let part = out.with_extension(format!("{}-{n}.part", std::process::id()));
-    let o = cmd.arg("-o").arg(&part).output().map_err(|e| e.to_string())?;
+    let o = cc_cache::output(cmd.arg("-o").arg(&part)).map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).into_owned());
     }

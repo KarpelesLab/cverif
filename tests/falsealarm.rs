@@ -4,6 +4,9 @@
 //!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv6-M); skipped without.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::c::exec::Aliasing;
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -14,14 +17,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 fn have(cc: &Cc) -> bool {
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/falsealarm/order.c");
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fa-probe-{}-{}.o", cc.name, std::process::id()));
-    let ok = Command::new(cc.name)
-        .args(cc.flags)
-        .args(["-w", "-c"])
-        .arg(&probe)
-        .arg("-o")
-        .arg(&out)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let ok = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-w", "-c"])
+            .arg(&probe)
+            .arg("-o")
+            .arg(&out),
+    )
+    .is_ok_and(|o| o.status.success());
     let _ = std::fs::remove_file(&out);
     ok
 }
@@ -65,15 +69,16 @@ fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    let out = Command::new(cc.name)
-        .args(cc.flags)
-        .args(["-std=gnu11", "-w", "-c"])
-        .args(flags)
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-std=gnu11", "-w", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
     let _ = std::fs::remove_file(&obj);

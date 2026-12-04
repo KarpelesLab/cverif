@@ -4,6 +4,9 @@
 //!
 //! The tests skip themselves when a compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -30,14 +33,15 @@ fn compile(cc: &[&str], src: &Path, tag: &str, extra: &[&str]) -> Option<PathBuf
         src.file_stem().unwrap().to_string_lossy(),
         cc[0]
     ));
-    let out = Command::new(cc[0])
-        .args(&cc[1..])
-        .args(["-ffreestanding", "-w", "-c"])
-        .args(extra)
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .output();
+    let out = cc_cache::output(
+        Command::new(cc[0])
+            .args(&cc[1..])
+            .args(["-ffreestanding", "-w", "-c"])
+            .args(extra)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    );
     match out {
         Err(_) => {
             eprintln!("skipping: {} not installed", cc[0]);

@@ -22,6 +22,9 @@
 //!
 //! `cargo test --test detect -- --nocapture` prints the confusion matrix.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::detect::{Compiler, FlagReport, OptLevel, Verdict, detect, features};
 use cverif::image::Image;
 use std::path::PathBuf;
@@ -160,14 +163,15 @@ fn compile(name: &str, src: &str, flag: &str, extra: &[&str]) -> Image {
     let c = dir.join(format!("{name}.c"));
     std::fs::write(&c, src).unwrap();
     let o = dir.join(format!("{name}{flag}{}.o", extra.join("")));
-    let out = Command::new("arm-none-eabi-gcc")
-        .args(["-mthumb", "-mcpu=cortex-m3", "-std=gnu11", "-c", flag])
-        .args(extra)
-        .arg(&c)
-        .arg("-o")
-        .arg(&o)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mthumb", "-mcpu=cortex-m3", "-std=gnu11", "-c", flag])
+            .args(extra)
+            .arg(&c)
+            .arg("-o")
+            .arg(&o),
+    )
+    .unwrap();
     assert!(
         out.status.success(),
         "gcc failed: {}",
@@ -432,7 +436,7 @@ fn config(name: &str) -> &'static Config {
 }
 
 fn run_ok(cmd: &mut Command) -> bool {
-    cmd.output().is_ok_and(|o| o.status.success())
+    cc_cache::output(cmd).is_ok_and(|o| o.status.success())
 }
 
 fn have_binutils() -> bool {

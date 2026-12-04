@@ -6,6 +6,9 @@
 //!
 //! Skips itself when `arm-none-eabi-as` is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::thumb::assembler::{Stmt, Syntax, Target, encode, parse};
 use cverif::thumb::decode::decode;
 use std::path::Path;
@@ -33,12 +36,7 @@ fn gas(text: &str, cpu: &str, syntax: &str, tag: &str) -> Option<Vec<u8>> {
     let o = d.join(format!("{tag}.o"));
     let b = d.join(format!("{tag}.bin"));
     std::fs::write(&s, format!("\t.syntax {syntax}\n\t.thumb\n{text}\n")).unwrap();
-    let out = Command::new(AS)
-        .args([&format!("-mcpu={cpu}"), "-o"])
-        .arg(&o)
-        .arg(&s)
-        .output()
-        .unwrap();
+    let out = cc_cache::output(Command::new(AS).args([&format!("-mcpu={cpu}"), "-o"]).arg(&o).arg(&s)).unwrap();
     if !out.status.success() {
         return None;
     }

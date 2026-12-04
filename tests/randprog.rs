@@ -24,6 +24,9 @@
 #[path = "support/randprog.rs"]
 mod randprog;
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::collections::BTreeMap;
@@ -141,7 +144,7 @@ fn compile(t: Target, level: &str, src: &Path, obj: &Path, strict: bool) -> Resu
     }
     // Build under a unique name and rename: parallel workers never see a partial object.
     let part = obj.with_extension(format!("{}.part", std::process::id()));
-    let out = cmd.arg(src).arg("-o").arg(&part).output().map_err(|e| e.to_string())?;
+    let out = cc_cache::output(cmd.arg(src).arg("-o").arg(&part)).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }

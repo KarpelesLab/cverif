@@ -1,6 +1,9 @@
 //! Function symbols that share an address (`__attribute__((alias))`, linker aliases) are one
 //! piece of code: a call is compared by the code it reaches, not by the name at the call site.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,7 +38,7 @@ fn corpus(f: &str) -> PathBuf {
 }
 
 fn run(cmd: &mut Command) -> bool {
-    cmd.output().is_ok_and(|o| o.status.success())
+    cc_cache::output(cmd).is_ok_and(|o| o.status.success())
 }
 
 /// app.c, def.c and lib.c compiled and joined into one relocatable object (built under a

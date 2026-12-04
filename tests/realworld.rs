@@ -16,6 +16,9 @@
 //!
 //! The tests skip themselves when a compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -160,14 +163,15 @@ fn try_compile(tc: Toolchain, src: &Path, level: &str) -> Result<PathBuf, String
         src.file_stem().unwrap().to_string_lossy(),
         tc.name
     ));
-    let out = Command::new(tc.cc)
-        .args(tc.flags)
-        .args(["-ffreestanding", "-w", "-c", level])
-        .arg(src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = cc_cache::output(
+        Command::new(tc.cc)
+            .args(tc.flags)
+            .args(["-ffreestanding", "-w", "-c", level])
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(obj)
     } else {
