@@ -1138,6 +1138,95 @@ fn data_blobs_are_not_code() {
     }
 }
 
+/// (v) A jump through a register formed from the pc: inside a routine, its targets are code of
+/// that routine; to other functions, a tail call that leaves them functions of their own.
+/// compiler-rt's ARMv6-M `__aeabi_uidiv` (written out in `discover_bx/udivsi3.S`, the same
+/// bytes) jumps with `bx r2` into 32 unrolled blocks that nothing else reaches; `back` and
+/// `fwd` (`discover_bx/dispatch.S`) jump with `bx r2` to one of two functions, before the
+/// jumping function or after it and called directly as well.
+#[test]
+fn computed_jumps_are_followed_inside_a_routine_only() {
+    let dir = corpus().join("discover_bx");
+    let sources: Vec<PathBuf> = ["app.c", "udivsi3.S", "dispatch.S"]
+        .iter()
+        .map(|s| dir.join(s))
+        .collect();
+    for tc in [GCC_M0, CLANG_M0] {
+        let Some(b) = build(tc, "-Os", "bx", &sources, Some(&corpus().join("lib/start.ld"))) else {
+            continue;
+        };
+        let name = tc.name;
+        let at = |n: &str| addr_of(&b.nm, n);
+        let o = analyse(&b.bin, &[], &[], false);
+        let func = |a: u32| {
+            (o.d.funcs.iter())
+                .find(|f| f.addr == a)
+                .unwrap_or_else(|| panic!("{name}: no function at {a:#x}: {:?}", o.d.funcs))
+        };
+        let kind_at = |a: u32| o.d.ranges.iter().find(|r| r.start <= a && a < r.end).map(|r| r.kind);
+
+        // The whole routine is one function, every instruction of it code.
+        let udiv = at("__aeabi_uidiv");
+        let f = func(udiv);
+        assert_eq!(f.provenance, Provenance::Discovered, "{name}");
+        assert_eq!(f.size, 418, "{name}: extent of __aeabi_uidiv");
+        assert!(f.notes.is_empty(), "{name}: {:?}", f.notes);
+        for a in udiv..udiv + 418 {
+            let kind = kind_at(a);
+            // (Alignment fill, the two nops before the table, is never executed.)
+            if b.code.get(&a) == Some(&true) {
+                assert!(
+                    matches!(kind, Some(Kind::Code | Kind::Padding)),
+                    "{name}: instruction at {a:#x} of __aeabi_uidiv is {kind:?}"
+                );
+            }
+            assert_ne!(kind, Some(Kind::Unknown), "{name}: {a:#x} inside __aeabi_uidiv");
+        }
+        assert!(
+            o.d.funcs
+                .iter()
+                .all(|g| g.addr == udiv || g.addr + g.size <= udiv || g.addr >= udiv + 418),
+            "{name}: a function inside __aeabi_uidiv"
+        );
+
+        // The tail calls stay tail calls.  (The constants of dispatch.S are distances in this
+        // layout.)
+        let (inc, dec, back, fwd, twice, neg) = (
+            at("op_inc"),
+            at("op_dec"),
+            at("back"),
+            at("fwd"),
+            at("op_twice"),
+            at("op_neg"),
+        );
+        assert_eq!(
+            (dec - inc, fwd - inc, neg - twice),
+            (4, 20, 4),
+            "{name}: layout of dispatch.S"
+        );
+        for (n, a, size) in [
+            ("back", back, 12),
+            ("fwd", fwd, 12),
+            ("op_twice", twice, 4),
+            ("op_neg", neg, 4),
+        ] {
+            let f = func(a);
+            assert_eq!(f.provenance, Provenance::Discovered, "{name}: {n}");
+            assert_eq!(f.size, size, "{name}: extent of {n}");
+        }
+        // What only back() reaches is not taken for code of any certain function.
+        for g in o.d.funcs.iter().filter(|g| g.provenance != Provenance::Speculative) {
+            assert!(
+                g.code.iter().all(|&(lo, hi)| hi <= inc || lo >= dec + 4),
+                "{name}: {} takes in op_inc / op_dec",
+                g.name
+            );
+        }
+        let s = score(&b, &o);
+        sound(name, &b, &o, &s);
+    }
+}
+
 /// The machine-readable form: one object, balanced, with the parts a consumer needs.
 #[test]
 fn discovery_json() {

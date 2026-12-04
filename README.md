@@ -670,11 +670,13 @@ Following control flow means decoding with the strict decoder (an
 UNPREDICTABLE encoding ends a path and is reported), following calls, tail
 calls and conditional branches, resolving computed jumps (`tbb`/`tbh`, clang's
 `add pc` tables, tables of absolute addresses, libgcc's
-`__gnu_thumb1_case_*` helpers, which are recognised by what they do, and the
-symbolic executor for whatever is left), treating literal pools as data and an
-odd in-image word in a pool as the address of a function that is taken, and
-finding functions that do not return by the absence of any path to a return,
-not from a list of names.
+`__gnu_thumb1_case_*` helpers, which are recognised by what they do, jumps
+through a register whose possible values, formed from the pc, all lie inside
+the function, as compiler-rt's ARMv6-M `__udivsi3` jumps into its unrolled
+blocks, and the symbolic executor for whatever is left), treating literal
+pools as data and an odd in-image word in a pool as the address of a function
+that is taken, and finding functions that do not return by the absence of any
+path to a return, not from a list of names.
 
 A table that was given is audited against this: functions without a symbol
 (`missing`), sizes that disagree with the extent of the code (`wrong-size`),
@@ -718,7 +720,10 @@ Limits of discovery:
   certain code.
 - Code reached only through a computed jump that neither the table patterns
   nor the symbolic executor resolve is not found; the jump is reported as
-  unresolved.
+  unresolved. A jump through a register to code that nothing else reaches,
+  after the jumping function and with at least two possible targets, is taken
+  to be inside that function: a tail call to one of several functions that
+  are called from nowhere else looks the same, and is taken in the same way.
 - The helper recognition is by test vectors and is not a proof; helpers stay
   unverified code in the coverage, as library code does with a link map.
 - RAM contents are not known for a raw image: an object in `.data` is located

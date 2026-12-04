@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 
 mod anchor;
 pub mod matcher;
+mod values;
 
 /// How a function (or a symbol) came to be in the recovered table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -318,6 +319,38 @@ struct Body {
     /// Calls to switch helpers: the table that follows was decoded.
     indirect_calls: usize,
     pushes_lr: bool,
+    /// Every instruction, and whether it is conditional (inside an IT block).
+    ops: Vec<(u32, Op, bool)>,
+    /// Control transfers inside the function: (instruction, next instruction).
+    edges: Vec<(u32, u32)>,
+    /// Jumps through a computed register that are not returns.
+    computed: Vec<Computed>,
+}
+
+/// A jump through a register (`bx rX`, `mov pc, rX`, `add pc, rX`) that is not a return
+/// through lr and that no table pattern explains.
+#[derive(Clone, Debug)]
+struct Computed {
+    site: u32,
+    rm: u8,
+    /// `add pc, rX`: the target is this plus the register.
+    base: Option<u32>,
+    /// What the jump is taken for if its targets are not found: one with unknown targets
+    /// (true), or a return (the register was just set, as by `pop {r3}; bx r3`).
+    unknown: bool,
+    state: Resolution,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Resolution {
+    Pending,
+    /// The targets, followed as code of the function.
+    Followed(BTreeSet<u32>),
+    /// Not resolved: taken as before (see [`Computed::unknown`]).
+    GivenUp,
+    /// Followed, but paths found since bring values that are not targets: a jump with
+    /// unknown targets as well.
+    Incomplete,
 }
 
 struct Scan<'a> {
@@ -414,7 +447,6 @@ impl<'a> Scan<'a> {
     /// Follow control flow from `entry`.  `strict`: stop at the first thing a compiler would
     /// not emit (used to validate guesses).
     fn explore(&self, entry: u32, strict: bool) -> Body {
-        let img = self.img;
         let limit = self.limit(entry);
         let mut b = Body::default();
         let mut work: Vec<u32> = vec![entry];
@@ -425,6 +457,57 @@ impl<'a> Scan<'a> {
                     .push((a, n, "table read on a path found by symbolic execution".into()));
             }
         }
+        // The body before following the targets of a computed jump, to go back to if they do
+        // not hold up as code.
+        let mut before: Option<(Body, usize)> = None;
+        let mut rounds = 0;
+        loop {
+            self.blocks(&mut b, &mut work, entry, limit, strict);
+            // Targets that ran into something that is not code: they were not targets.
+            if let Some((old, i)) = before.take()
+                && b.bad.is_some()
+                && old.bad.is_none()
+            {
+                b = old;
+                let c = &mut b.computed[i];
+                if matches!(c.state, Resolution::Followed(_)) {
+                    c.state = Resolution::Incomplete;
+                    b.unresolved.push(c.site);
+                    b.returns = true;
+                } else {
+                    c.state = Resolution::GivenUp;
+                }
+            }
+            rounds += 1;
+            if rounds > 16 || !self.follow_computed(&mut b, entry, limit, &mut before, &mut work) {
+                break;
+            }
+        }
+        for c in &mut b.computed {
+            match &c.state {
+                Resolution::Followed(_) if rounds <= 16 => {}
+                Resolution::Incomplete => {}
+                Resolution::Followed(_) => {
+                    // Not checked against the code found last.
+                    c.state = Resolution::Incomplete;
+                    b.unresolved.push(c.site);
+                    b.returns = true;
+                }
+                _ => {
+                    c.state = Resolution::GivenUp;
+                    if c.unknown {
+                        b.unresolved.push(c.site);
+                    }
+                    b.returns = true;
+                }
+            }
+        }
+        b
+    }
+
+    /// Decode the blocks queued on `work`, and those they lead to, into `b`.
+    fn blocks(&self, b: &mut Body, work: &mut Vec<u32>, entry: u32, limit: u32, strict: bool) {
+        let img = self.img;
         let inside = |t: u32| t >= entry && t < limit;
         while let Some(start) = work.pop() {
             let mut pc = start;
@@ -477,6 +560,8 @@ impl<'a> Scan<'a> {
                 }
                 b.insns.insert(pc, len);
                 let cond = it & 0xf != 0;
+                b.ops.push((pc, op, cond));
+                let queued = work.len();
                 let next = pc + len as u32;
                 let val = |regs: &[Option<u32>; 16], r: u8| if r == 15 { Some(pc + 4) } else { regs[r as usize] };
                 let mut set: Option<(u8, u32, bool)> = None; // (register, value, may be an address)
@@ -485,6 +570,7 @@ impl<'a> Scan<'a> {
                     Op::It { cond: c, mask } => {
                         it = ((c as u8) << 4) | (mask & 0xf);
                         recent.push((pc, op));
+                        b.edges.push((pc, next));
                         pc = next;
                         continue;
                     }
@@ -496,9 +582,14 @@ impl<'a> Scan<'a> {
                     } => {
                         if rm == 14 {
                             b.returns = true;
-                        } else if !self.absolute_table(&mut b, pc, rm, &recent, &regs, entry, limit, &mut work) {
-                            b.unresolved.push(pc);
-                            b.returns = true;
+                        } else if !self.absolute_table(b, pc, rm, &recent, &regs, entry, limit, work) {
+                            b.computed.push(Computed {
+                                site: pc,
+                                rm,
+                                base: None,
+                                unknown: true,
+                                state: Resolution::Pending,
+                            });
                         }
                         stop = true;
                     }
@@ -518,11 +609,14 @@ impl<'a> Scan<'a> {
                                 _ => None,
                             })
                             .unwrap_or((1, false));
-                        if size.0 > 2
-                            || !self.offset_table(&mut b, pc, next, pc + 4, size, None, entry, limit, &mut work)
-                        {
-                            b.unresolved.push(pc);
-                            b.returns = true;
+                        if size.0 > 2 || !self.offset_table(b, pc, next, pc + 4, size, None, entry, limit, work) {
+                            b.computed.push(Computed {
+                                site: pc,
+                                rm,
+                                base: Some(pc + 4),
+                                unknown: true,
+                                state: Resolution::Pending,
+                            });
                         }
                         stop = true;
                     }
@@ -608,7 +702,7 @@ impl<'a> Scan<'a> {
                                 } if rn != 13 && rn != 15 => regs[rn as usize],
                                 _ => None,
                             };
-                            let resolved = table.is_some_and(|t| self.table_at(&mut b, pc, t, entry, limit, &mut work));
+                            let resolved = table.is_some_and(|t| self.table_at(b, pc, t, entry, limit, work));
                             if !pop && !resolved {
                                 b.unresolved.push(pc);
                             }
@@ -671,17 +765,7 @@ impl<'a> Scan<'a> {
                             b.calls.push((pc, target));
                             if let Some(h) = self.helpers.get(&target) {
                                 let base = next;
-                                if !self.offset_table(
-                                    &mut b,
-                                    pc,
-                                    base,
-                                    base,
-                                    (h.size, h.signed),
-                                    None,
-                                    entry,
-                                    limit,
-                                    &mut work,
-                                ) {
+                                if !self.offset_table(b, pc, base, base, (h.size, h.signed), None, entry, limit, work) {
                                     b.unresolved.push(pc);
                                 }
                                 stop = true;
@@ -699,11 +783,22 @@ impl<'a> Scan<'a> {
                         });
                         if frame_gone {
                             b.indirect_calls += 1;
-                        } else if rm != 14 && !recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0) {
-                            // A jump through a register this block did not just load: unknown target.
-                            b.unresolved.push(pc);
+                            b.returns = true;
+                        } else if rm == 14 {
+                            b.returns = true;
+                        } else {
+                            // A jump through a register this block did not just set has an
+                            // unknown target; one it did is taken for a return (`pop {r3};
+                            // bx r3`) unless its values are found below.
+                            let just_set = recent.iter().rev().take(3).any(|(_, o)| written(o) & (1 << rm) != 0);
+                            b.computed.push(Computed {
+                                site: pc,
+                                rm,
+                                base: None,
+                                unknown: !just_set,
+                                state: Resolution::Pending,
+                            });
                         }
-                        b.returns = true;
                         stop = true;
                     }
                     Op::Blx { .. } => b.indirect_calls += 1,
@@ -719,8 +814,7 @@ impl<'a> Scan<'a> {
                             _ => None,
                         });
                         let size = (if half { 2 } else { 1 }, false);
-                        if rn != 15 || !self.offset_table(&mut b, pc, next, next, size, bound, entry, limit, &mut work)
-                        {
+                        if rn != 15 || !self.offset_table(b, pc, next, next, size, bound, entry, limit, work) {
                             b.unresolved.push(pc);
                             b.returns = true;
                         }
@@ -728,6 +822,9 @@ impl<'a> Scan<'a> {
                     }
                     Op::Udf | Op::Bkpt(_) => stop = true,
                     _ => {}
+                }
+                for &t in &work[queued..] {
+                    b.edges.push((pc, t));
                 }
                 let w = written(&op);
                 for (r, slot) in regs.iter_mut().enumerate() {
@@ -760,10 +857,127 @@ impl<'a> Scan<'a> {
                     }
                     break;
                 }
+                b.edges.push((pc, next));
                 pc = next;
             }
         }
-        b
+    }
+
+    /// The next computed jump of `b` whose targets can be found: queue them on `work` (and
+    /// keep the body as it is in `before`, to go back to if they do not hold up as code).
+    /// False when there is none.
+    ///
+    /// The targets are the values of the register at the jump (see [`values`]), taken only
+    /// when they cannot be anything else than places inside this function: at least two of
+    /// them (a single one is as much a tail call through a constant pointer), formed from
+    /// the pc (an address in the code, not a constant loaded from memory, which a pointer to
+    /// another function would be), each a Thumb address for `bx`, inside the range the
+    /// function may extend over, not the entry of another function, and not inside an
+    /// instruction or a pool already found.  A jump with any target outside, or into another
+    /// function, stays what it was (a tail call or a return through a register, or a jump
+    /// with unknown targets).  A jump followed before is checked again with the code found
+    /// since: values that paths through it add are followed as well, and if they are not
+    /// acceptable, the jump has targets that are unknown.
+    fn follow_computed(
+        &self,
+        b: &mut Body,
+        entry: u32,
+        limit: u32,
+        before: &mut Option<(Body, usize)>,
+        work: &mut Vec<u32>,
+    ) -> bool {
+        let open = |c: &Computed| matches!(c.state, Resolution::Pending | Resolution::Followed(_));
+        if !b.computed.iter().any(open) {
+            return false;
+        }
+        // Without an instruction that reads the pc no value is an address in the code: `bx`
+        // and `mov pc` need not be analysed (the common case of a pointer loaded from memory).
+        let reads_pc = b.ops.iter().any(|(_, op, _)| match op {
+            Op::Adr { .. } => true,
+            Op::Dp { rn, src, .. } => rn == &Some(15) || matches!(src, Operand::Reg { rm: 15, .. }),
+            _ => false,
+        });
+        if !reads_pc && b.computed.iter().all(|c| c.base.is_none()) {
+            for c in &mut b.computed {
+                if c.state == Resolution::Pending {
+                    c.state = Resolution::GivenUp;
+                }
+            }
+            return false;
+        }
+        let mut roots = vec![entry];
+        roots.extend(self.extra.range((entry, 0)..=(entry, u32::MAX)).map(|x| x.1));
+        let ops: BTreeMap<u32, (Op, bool)> = b.ops.iter().map(|(a, op, c)| (*a, (*op, *c))).collect();
+        let Some(state) = values::values(&ops, &b.edges, &roots, written) else {
+            for c in &mut b.computed {
+                match c.state {
+                    Resolution::Pending => c.state = Resolution::GivenUp,
+                    Resolution::Followed(_) => {
+                        c.state = Resolution::Incomplete;
+                        b.unresolved.push(c.site);
+                        b.returns = true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        };
+        for i in 0..b.computed.len() {
+            let c = &b.computed[i];
+            if !open(c) {
+                continue;
+            }
+            let targets = state.get(&c.site).and_then(|regs| match &regs[c.rm as usize] {
+                values::Vals::Set(vals, pc) if vals.len() >= 2 && (*pc || c.base.is_some()) => {
+                    let thumb = c.base.is_none() && matches!(ops.get(&c.site), Some((Op::Bx { .. }, _)));
+                    let mut ts = BTreeSet::new();
+                    for &v in vals {
+                        if thumb && v & 1 == 0 {
+                            return None;
+                        }
+                        let t = c.base.map_or(v, |base| base.wrapping_add(v)) & !1;
+                        let inside_insn = b.insns.range(..t).next_back().is_some_and(|(a, n)| a + *n as u32 > t);
+                        let in_pool = b.pools.iter().any(|p| t >= p.0 && t < p.0 + p.1);
+                        if t < entry
+                            || t >= limit
+                            || (t != entry && self.entries.contains_key(&t))
+                            || !in_code_space(self.img, t)
+                            || inside_insn
+                            || in_pool
+                        {
+                            return None;
+                        }
+                        ts.insert(t);
+                    }
+                    Some(ts)
+                }
+                _ => None,
+            });
+            let site = c.site;
+            match (&c.state, targets) {
+                (Resolution::Pending, None) => b.computed[i].state = Resolution::GivenUp,
+                (Resolution::Followed(old), Some(ts)) if ts.is_subset(old) => {}
+                (Resolution::Followed(_), None) => {
+                    // A path found since brings values that are not targets.
+                    b.computed[i].state = Resolution::Incomplete;
+                    b.unresolved.push(site);
+                    b.returns = true;
+                }
+                (_, Some(ts)) => {
+                    *before = Some((b.clone(), i));
+                    for &t in &ts {
+                        b.edges.push((site, t));
+                        if !b.insns.contains_key(&t) {
+                            work.push(t);
+                        }
+                    }
+                    b.computed[i].state = Resolution::Followed(ts);
+                    return true;
+                }
+                (Resolution::GivenUp | Resolution::Incomplete, _) => {}
+            }
+        }
+        false
     }
 
     /// An inline table of scaled offsets at `table`: entry `e` jumps to `base + 2 * e`.
