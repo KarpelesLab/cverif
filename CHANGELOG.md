@@ -7,6 +7,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/KarpelesLab/cverif/compare/v0.0.7...v0.0.8) - 2026-12-04
+
+### Added
+
+- constant-time verification of marked functions
+- --assume no-snan, signalling-NaN inputs outside the contract
+- *(thumb)* execute for the core the binary runs on
+- *(compare)* prove loops by induction machine code against machine code
+- *(loops)* prove unrolled loops with a remainder, callees with loops and recursion
+- *(term)* chunked double-word remainders; fuzz tests for the new rules
+- *(term)* nested quotients, quotient comparisons, byte reads as offset tests
+- *(term)* normal forms for wide products, carries, factored reciprocals, rotations and SHA-2 bit functions
+- asm lint, fence builtins, README; system events in tests
+- inline assembly in C sources
+- *(thumb)* assembler for inline asm text
+- certify UNSAT answers with an independent proof checker (--certify)
+- *(compare)* floating-point registers in machine-code comparison
+- decode and execute FPv4/FPv5 floating-point instructions, AAPCS-VFP
+- *(c)* volatile bit-fields and variadic definitions per the AAPCS
+- *(term)* use the 8-byte alignment of the entry stack pointer when normalising
+
+### Fixed
+
+- an address in the initialiser of an object nothing reads does not escape
+- a static only ever shifted right keeps the sign of its other values
+- a static written only by name holds what its stores and initial value allow
+- bit-field accesses take part in the type-based aliasing rules
+- escape analysis through local pointers, structure access paths, one-byte flags
+- decode UXTB16, SXTB16, UXTAB16, SXTAB16, PKHBT and PKHTB (Cortex-M4 DSP)
+- bound an unsigned remainder in the normal form x - d*(x/d)
+- a garbage result of a static function no caller reads is not unsupported
+- give folded constants storage of their own, and unlocate what cannot be placed
+- do not bind an object to a symbol smaller than itself
+- an access through a pointer respects the declared type of named objects
+- int and long are distinct types for the aliasing rules
+- use the alignment of the entry stack pointer in compare mode too
+- model static objects and functions the compiler removed, and pointer provenance
+- locate objects defined in another translation unit
+- a static function called only directly is verified through its callers
+- decode SMMUL, SMMLA and SMMLS (Cortex-M4 DSP)
+- *(fp)* compare floating-point values modulo NaN where they are observed
+- *(compare)* carry the FP registers in the loop relation
+- *(loops)* bound how far the source runs past its loop head
+- *(thumb)* unaligned SP writes, writeback memory hints, misaligned LDM/LDRD
+
+### Other
+
+- Every public type that may grow is #[non_exhaustive], not only those that already did
+- Public structs and enums that grow are #[non_exhaustive], so adding a field or a variant is no longer a breaking change
+- A synchronised base case goes by a counter of the source before an accumulator, so GCC 13's -funroll-loops code for l_countdown and l_sum_bytes, which enters its remainder through a backward jump, is proved
+- Cache format 22: the bound on a scaled remainder changes verdicts
+- A multiple of an unsigned remainder, s*x - s*d*(x/d), is bounded by s*(d-1), so clang 20's OR of a scaled remainder index into an aligned frame is an addition
+- The joins test asks for the loop proved only where the build that proves it can be made, not on runners with clang only
+- The constant-time expectations know that GCC before 16 builds the comparison masks of cand_mask_lt and cand_select_nz without a branch on ARMv6-M
+- The corpus <stdint.h> builds its types from GCC's predefined macros where the toolchain has no <stdint-gcc.h>, as Ubuntu's gcc-arm-none-eabi has not
+- A pairing of one source iteration per machine iteration lets the source run on to its next loop head only in a last retry, after every other pairing, so that a wrong one does not take the budget of the others
+- Cache format 21: the loop prover's restored pairings, the exclusive-or rule and the aliasing and specialised-caller changes change verdicts
+- The stripped MicroPython test names the core of its raw image, as the build attributes of the ELF say
+- sin_q15 and split_time_of_day are budget gaps again in the real-world test, as they are with clang 22 before and after the merge
+- The mid-size discovery test names the core of its raw image, as the other raw-image tests do
+- An internal function whose caller is itself specialised to its own callers is followed from their callers, not reported as a difference
+- A member access through a pointer of unknown origin keeps it from lying partly in a named structure only under the compilers' aliasing reading, and int and long count as distinct types in the aliasing tiers test
+- The constant-time test expects clang 22's branch-free absolute value to be proved constant time
+- Two exclusive-or sums of the same terms, grouped differently, are equal by the term rules instead of by a solver that may give up on parity
+- Unrolled loops with a remainder, synchronised base cases and constant-time obligations across loop heads are proved by induction again, as before the merge dropped them from the loop prover
+- Discovery's trials of a function at another function's address cut only the function's own loops, so a start-up routine followed into main is not proved as main
+- The MicroPython floor is 567 proved functions, and the loop module passes its call stacks without needless borrows
+- In the step, arriving at a pair of loop heads that is no cut point is a failure of that path like any other, reported only once no guess is left to refute
+- Loops of callees inside a function's own loops are cut too, and a callee cut a path prefix paired wrongly does not spoil the others
+- Loops inside followed callees are cut there, and a loop head the binary copied has a cut point per copy
+- The MicroPython floor is 565 proved
+- A proof cut at joins is not claimed where a segment went through a call that may return twice
+- A sample cut short where the binary wanders off records no readers of a second return
+- The QEMU comparison builds its assignment with the seed field
+- The MicroPython floor is 563 proved
+- A join cut address is never one where the binary still tests flags set before it
+- Loops are cut at their heads among the joins, and a sample stops where the source stopped
+- Clippy-clean pairing of join cut points
+- Join cut points are paired from path prefixes, with the binary's copy chosen by the way the source came
+- A function whose paths run out of budget is proved segment by segment, cut where its paths join
+- Cache format 18: the returns-twice loop proofs and the local statics changes each changed verdicts
+- A volatile local kept across the second return in a frame slot that holds it at every call is proved
+- The MicroPython floor counts one more proved function
+- The facts that keep the stack out of read-only memory join the path condition only where a read may reach a local
+- Only the callees a function's verification follows can make its calls return twice; the probe runs only for a function that makes such a call itself
+- The stack is assumed not to lie in read-only memory of the image, so a table of constants read at a computed index is not a local
+- The alignment of a local kept at a constant offset in the frame is settled without the solver
+- Loops that call a function that may return twice are proved by induction, with volatile locals modelled at the second return
+- The test times include the tests master gained
+- Cache format 17
+- A negated or complemented constant argument counts among the values a static function's callers pass
+- A local static reached with a register offset is told apart from its namesakes too
+- CI runs the test suite in six shares side by side, balanced by measured times, and the full sweeps and MicroPython nightly
+- A local static that shares its name and size with others is the object its function's code is seen to use, when no other one is that object
+- Linker stub and register-keeping analyses stop at the first undetermined branch instead of following a small function's loop without a budget
+- the FPU clobber at a call walks the registers it sets
+- Cache format 16
+- Whether a block is at a fixed address is asked only for a long one
+- A function of the source that only jumps to another one is not a linker stub
+- Start-up code: a loop over a linked section and a memset/memcpy call are the same stores
+- Library routines without source get verdicts of their own; linker stubs are calls to their targets
+- the reference simulator executes SMMLS, the byte-pair extensions and PKH
+- README describes the refined memory-model assumptions
+- initialise local unions through a 4-byte member; register the third campaign's reductions
+- regression for an OR with a constant in a frame address
+- register the reductions of the second campaign; volatile objects of at most 32 bits
+- random programs use string-initialised arrays; register int_long_alias.c
+- random-program differential testing
+- constant-time code: annotations, what is proved, timing model, compiler leaks
+- *(ct)* constant-time corpus with GCC and clang for Cortex-M0/M3/M4/M7
+- *(qemu)* give the executor each board's core; compare FP on M4/M33
+- a freestanding <stdint.h> for toolchains without a C library
+- *(qemu)* system instructions are events, FP instructions without an enabled FPU are known differences
+- differential testing of the Thumb executor against QEMU
+- certified corpus subset and fuzzing of the proof checker
+- take master's form of the needless_range_loop fixes
+- decoder module covers the floating-point extension
+- clippy in the QEMU test
+- floating-point semantics against QEMU's Cortex-M7
+- hard-float support in the README; dump shows s0 results
+- floating-point loops proved by induction, loop mutant
+- hard-float corpora, mutants and VFP decoder round-trips
+- satisfy clippy needless_range_loop
+
 ## [0.0.7](https://github.com/KarpelesLab/cverif/compare/v0.0.6...v0.0.7) - 2026-12-03
 
 ### Other
