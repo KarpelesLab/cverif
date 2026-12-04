@@ -948,3 +948,29 @@ fn arrays_initialised_from_wide_strings() {
         describe(&r)
     );
 }
+
+/// `assert` is a no-op where `NDEBUG` is defined when `<assert.h>` is included (C11 7.2), with
+/// cverif's own header as with the C library's: a build with `-DNDEBUG` (Trezor's) has no
+/// assertion calls, and its functions are proved; read without `NDEBUG`, the source's
+/// assertion call is still a difference.
+#[test]
+fn assertions_under_ndebug() {
+    let src = write(
+        "fw_ndebug.c",
+        "#include <assert.h>\n\
+         int pick(int c, int a, int b) { assert(c == 0 || c == 1); return c ? a : b; }\n",
+    );
+    let Some(obj) = compile(GCC, &src, "n", &["-O2", "-DNDEBUG"]) else {
+        return;
+    };
+    let mut copts = cverif::c::Options::default();
+    copts.defines = vec![("NDEBUG".into(), "1".into())];
+    let r = check(&obj, std::slice::from_ref(&src), copts);
+    all_proved(&r, "fw_ndebug.c with NDEBUG");
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    assert!(
+        matches!(status(&r, "pick"), Status::Mismatch(_)),
+        "an assertion the binary does not make was accepted\n{}",
+        describe(&r)
+    );
+}

@@ -605,7 +605,9 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ),
     (
         "assert.h",
-        "void __assert_fail(const char *, const char *, int);\n#define assert(x) ((x) ? (void)0 : __assert_fail(#x, __FILE__, __LINE__))\n",
+        "#undef assert\n#ifdef NDEBUG\n#define assert(x) ((void)0)\n#else\n\
+         void __assert_fail(const char *, const char *, int);\n#define assert(x) ((x) ? (void)0 : __assert_fail(#x, __FILE__, __LINE__))\n\
+         #endif\n",
     ),
     ("inttypes.h", "#include <stdint.h>\n"),
     (
