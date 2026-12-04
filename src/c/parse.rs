@@ -14,7 +14,9 @@ enum Sym {
     Local(u32),
     Global(u32),
     Func(u32),
-    EnumConst(i64),
+    /// An enumeration constant and its type: `int`, or the fixed underlying type of its
+    /// enumeration (`enum : T { ... }`, C23 and a GNU extension).
+    EnumConst(i64, TypeId),
     /// A variable-length array: the hidden local holding its address, and its type.
     Vla(u32, TypeId),
 }
@@ -248,6 +250,14 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
 pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
+    // A preprocessing token that is no C token and survived preprocessing: the compiler
+    // rejects the unit, so no binary was built from it as read here.
+    if let Some(t) = toks.iter().find(|t| matches!(t.tok, Tok::Other(_))) {
+        return Err(CError {
+            loc: t.loc,
+            msg: format!("stray '{}' in program", t.text()),
+        });
+    }
     let mut p = Parser {
         prog,
         toks,
@@ -618,6 +628,11 @@ impl<'a> Parser<'a> {
                 self.static_assert()?;
                 continue;
             }
+            // An empty declaration (`;;`, a macro ending in `;` used as `M(x);`): GCC accepts
+            // it with a pedantic warning, and it declares nothing.
+            if self.eat(";") {
+                continue;
+            }
             self.aligned = 0;
             let (base, _) = self.declspec()?;
             if self.eat(";") {
@@ -778,9 +793,33 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // A fixed underlying type (`enum E : uint8_t { ... }`, C23 and a GNU extension in
+        // earlier modes): the enumeration is that type, and so are its constants.  (`enum E :
+        // 3` is a bit-field of type `enum E`: a type name follows the colon only here.)
+        let mut fixed: Option<TypeId> = None;
+        if self.is(":") && self.is_typename_at(1) {
+            self.pos += 1;
+            let t = self.type_name()?;
+            let t = self.prog.unqual(t);
+            if !matches!(self.prog.ty(t), Type::Int { .. } | Type::Bool) {
+                return err(
+                    self.loc(),
+                    "the underlying type of an enumeration must be an integer type",
+                );
+            }
+            fixed = Some(t);
+        }
         if !self.eat("{") {
+            if let (Some(n), Some(t)) = (&name, fixed) {
+                self.tags.last_mut().unwrap().insert(n.clone(), t);
+                return Ok(t);
+            }
             // Reference to a previously defined enum (or an incomplete one, assumed int-sized).
             return Ok(name.and_then(|n| self.lookup_tag(&n)).unwrap_or(INT));
+        }
+        if let (Some(n), Some(t)) = (&name, fixed) {
+            // Complete from its opening brace on (its constants may use `sizeof(enum E)`).
+            self.tags.last_mut().unwrap().insert(n.clone(), t);
         }
         let mut next: i64 = 0;
         let (mut lo, mut hi) = (0i64, 0i64);
@@ -790,7 +829,7 @@ impl<'a> Parser<'a> {
             if self.eat("=") {
                 next = self.const_expr()? as i64;
             }
-            self.declare(ename, Sym::EnumConst(next));
+            self.declare(ename, Sym::EnumConst(next, fixed.unwrap_or(INT)));
             lo = lo.min(next);
             hi = hi.max(next);
             next = next.wrapping_add(1);
@@ -800,7 +839,9 @@ impl<'a> Parser<'a> {
             }
         }
         packed |= self.attrs()?;
-        let ty = if self.prog.int_enums && !packed {
+        let ty = if let Some(t) = fixed {
+            t
+        } else if self.prog.int_enums && !packed {
             // -fno-short-enums: unsigned int unless a value is negative.
             if lo >= 0 { UINT } else { INT }
         } else if lo >= 0 {
@@ -3678,7 +3719,11 @@ impl<'a> Parser<'a> {
                             loc,
                         }
                     }
-                    Sym::EnumConst(v) => self.konst(v as u64 & 0xffff_ffff, INT, loc),
+                    Sym::EnumConst(v, ty) => {
+                        let bits = self.prog.size_of(ty).unwrap_or(4) * 8;
+                        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                        self.konst(v as u64 & mask, ty, loc)
+                    }
                     Sym::Typedef(_) => return err(loc, format!("unexpected type name {name}")),
                 })
             }

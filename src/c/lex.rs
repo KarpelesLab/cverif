@@ -35,6 +35,11 @@ pub enum Tok {
     WStr(Rc<[u8]>, u8),
     Char(u32),
     Punct(&'static str),
+    /// A preprocessing token that is no C token: a stray character (`@`, `` ` ``, `\\`, a
+    /// character outside the basic set) or a lone quote that ends no literal.  It may sit in a
+    /// skipped conditional group or a macro that is never expanded, as GCC accepts; one that
+    /// reaches the parser is an error there.
+    Other(Rc<str>),
     Eof,
 }
 
@@ -87,6 +92,7 @@ impl Token {
             Tok::WStr(..) => "L\"...\"".into(),
             Tok::Char(c) => format!("{c}"),
             Tok::Punct(p) => p.to_string(),
+            Tok::Other(s) => s.to_string(),
             Tok::Eof => String::new(),
         }
     }
@@ -235,6 +241,35 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             i += 1;
             let mut bytes = Vec::new();
             let mut chars: Vec<u32> = Vec::new();
+            // A quote that ends no literal on its line (`don't` in a skipped group) is a
+            // preprocessing token of its own, the rest of the line, as GCC reads it.
+            let unterminated = {
+                let mut k = i;
+                loop {
+                    if k >= b.len() || b[k] == b'\n' {
+                        break true;
+                    }
+                    if b[k] == q {
+                        break false;
+                    }
+                    k += if b[k] == b'\\' { 2 } else { 1 };
+                }
+            };
+            if unterminated {
+                let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |e| i + e);
+                let text = src[start..end].trim_end();
+                i = end;
+                out.push(Token {
+                    tok: Tok::Other(text.into()),
+                    loc,
+                    bol,
+                    space,
+                    hide: None,
+                });
+                bol = false;
+                space = false;
+                continue;
+            }
             loop {
                 if i >= b.len() || b[i] == b'\n' {
                     return err(loc, "unterminated literal");
@@ -294,7 +329,10 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             i += p.len();
             Tok::Punct(p)
         } else {
-            return err(loc, format!("stray character {:?}", c as char));
+            // Any other character is a preprocessing token by itself (C11 6.4p1).
+            let ch = src[i..].chars().next().unwrap_or('?');
+            i += ch.len_utf8().max(1);
+            Tok::Other(ch.to_string().into())
         };
         out.push(Token {
             tok,
@@ -326,6 +364,10 @@ pub struct Preprocessor {
     once: Vec<PathBuf>,
     depth: u32,
     counter: u32,
+    /// The main source file, for `__BASE_FILE__`.
+    base_file: Option<String>,
+    /// `__FILE_NAME__` is predefined (GCC 12 and later, clang 9 and later).
+    file_name_macro: bool,
 }
 
 struct Cond {
@@ -463,6 +505,8 @@ impl Preprocessor {
             once: Vec::new(),
             depth: 0,
             counter: 0,
+            base_file: None,
+            file_name_macro: true,
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -478,6 +522,13 @@ impl Preprocessor {
         Ok(pp)
     }
 
+    /// Whether `__FILE_NAME__` is predefined, as by the compilers that have it (GCC 12 and
+    /// later, clang 9 and later; the default): code that tests `#ifdef __FILE_NAME__` takes
+    /// the branch the compiler took.
+    pub fn set_file_name_macro(&mut self, on: bool) {
+        self.file_name_macro = on;
+    }
+
     pub fn file_name(&self, loc: Loc) -> String {
         self.files
             .get(loc.file as usize)
@@ -487,6 +538,7 @@ impl Preprocessor {
 
     /// Preprocess a source file into a token list terminated by `Tok::Eof`.
     pub fn preprocess_file(&mut self, path: &Path, forced: &[PathBuf]) -> Res<Vec<Token>> {
+        self.base_file = Some(path.display().to_string());
         let mut out = Vec::new();
         for f in forced {
             let toks = self.load(f, Loc::default())?;
@@ -508,6 +560,7 @@ impl Preprocessor {
     /// Like [`Preprocessor::preprocess_file`], for text that is not in a file (`name` is what
     /// messages call it).
     pub fn preprocess_text(&mut self, name: &Path, src: &str) -> Res<Vec<Token>> {
+        self.base_file = Some(name.display().to_string());
         let toks = self.load_text(name.to_path_buf(), src)?;
         let mut out = self.run(toks.into(), true, Some(name.to_path_buf()))?;
         let loc = out.last().map(|t| t.loc).unwrap_or_default();
@@ -637,10 +690,27 @@ impl Preprocessor {
                     }
                     continue;
                 }
-                if &**name == "__FILE__" {
-                    let f = self.file_name(t.loc);
+                // The file names: of the file the token is in (as `#line` names it), its last
+                // component, and of the main source file.
+                let file = match &**name {
+                    "__FILE__" => Some(self.file_name(t.loc)),
+                    "__FILE_NAME__" if self.file_name_macro && !self.macros.contains_key(name) => {
+                        let f = self.file_name(t.loc);
+                        Some(f.rsplit(['/', '\\']).next().unwrap_or(&f).to_string())
+                    }
+                    "__BASE_FILE__" if !self.macros.contains_key(name) => self.base_file.clone(),
+                    _ => None,
+                };
+                if let Some(f) = file {
                     out.push(Token {
                         tok: Tok::Str(f.as_bytes().into()),
+                        ..t
+                    });
+                    continue;
+                }
+                if &**name == "__INCLUDE_LEVEL__" && !self.macros.contains_key(name) {
+                    out.push(Token {
+                        tok: Tok::Num(self.depth.to_string().into()),
                         ..t
                     });
                     continue;
@@ -1063,8 +1133,15 @@ impl Preprocessor {
         self.macros.contains_key(id)
             || matches!(
                 id,
-                "__has_include" | "__has_include_next" | "__COUNTER__" | "__FILE__" | "__LINE__"
+                "__has_include"
+                    | "__has_include_next"
+                    | "__COUNTER__"
+                    | "__FILE__"
+                    | "__LINE__"
+                    | "__BASE_FILE__"
+                    | "__INCLUDE_LEVEL__"
             )
+            || (id == "__FILE_NAME__" && self.file_name_macro)
     }
 
     fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<bool> {

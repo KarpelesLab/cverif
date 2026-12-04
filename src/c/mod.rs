@@ -82,6 +82,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     prog.int_enums = opts.short_enums == Some(false);
     let mut externs = parse::Externs::default();
     let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
+    pp.set_file_name_macro(opts.target.has_file_name_macro());
     let toks = pp
         .preprocess_text(Path::new(name), src)
         .map_err(|e| fmt_err(&pp.files, &e))?;
@@ -112,6 +113,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let preprocess = |index: usize| -> Pre {
         let mut pp =
             lex::Preprocessor::new(opts.include_dirs.clone(), &target, &defs).map_err(|e| (None, fmt_err(&[], &e)))?;
+        pp.set_file_name_macro(opts.target.has_file_name_macro());
         let toks = pp
             .preprocess_file(&paths[index], &opts.forced_includes)
             .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;

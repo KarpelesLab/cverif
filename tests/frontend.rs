@@ -329,3 +329,132 @@ fn translation_units_are_independent() {
     }
     assert!(!r.has_mismatch(), "{}", describe(&r));
 }
+
+// ----- what vendor firmware needed (Trezor One and Trezor core) -----------------------------
+
+/// Write `text` to a fresh file under the test directory.
+fn write(name: &str, text: &str) -> PathBuf {
+    let p = tmp(name);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} missing\n{}", describe(r)))
+        .status
+}
+
+/// An empty declaration inside a structure (`;;`, a macro ending in `;` used as `M(x);`),
+/// as in Trezor One's `config.h`: GCC accepts it, and so the layout must be GCC's.
+#[test]
+fn empty_declarations_in_structures() {
+    let src = write(
+        "fw_empty_decl.c",
+        "#define BYTES(name, n) unsigned char name[n];\n\
+         struct cfg { int a;; BYTES(key, 3); BYTES(pin, 5); ; short tail; };\n;\n\
+         int cfg_size(void) { return (int)sizeof(struct cfg) * 100 + (int)__builtin_offsetof(struct cfg, tail); }\n\
+         int cfg_pin(struct cfg *c) { return c->pin[4] + c->tail; }\n",
+    );
+    let Some(obj) = compile(GCC, &src, "e", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_empty_decl.c");
+}
+
+/// A character that is no C token (`@`) or a lone quote in a skipped conditional group, as
+/// in CMSIS's `cmsis_compiler.h` (`#define __PACKED @packed` for another compiler): skipped
+/// groups are only scanned for directives.  One that is not skipped is still an error.
+#[test]
+fn stray_characters_in_skipped_groups() {
+    let src = write(
+        "fw_stray.c",
+        "#if defined(__CSMC__)\n#define __PACKED @packed\n#define __ASM _asm\n#else\n#define __PACKED __attribute__((packed))\n#endif\n\
+         #if 0\nThis isn't C: `quotes' and \\ and @ and $ are fine here.\n#endif\n\
+         #define UNUSED_MACRO @far\n\
+         struct __PACKED p { char c; int i; };\n\
+         int psize(void) { return sizeof(struct p); }\n",
+    );
+    let Some(obj) = compile(GCC, &src, "s", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_stray.c");
+    let bad = write("fw_stray_bad.c", "int f(void) { return 1 @ 2; }\n");
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&bad), &Default::default()) else {
+        panic!("a stray '@' in the program was accepted");
+    };
+    assert!(e.contains("fw_stray_bad.c:1") && e.contains("stray '@'"), "{e}");
+}
+
+/// An enumeration with a fixed underlying type (C23, a GNU extension before), as in Trezor
+/// core's `error_handling.h`: the enumeration and its constants have that type.
+#[test]
+fn enumerations_with_a_fixed_underlying_type() {
+    let src = write(
+        "fw_enum_fixed.c",
+        "#include <stdint.h>\n\
+         typedef enum : int32_t { E_OK = 0, E_FAIL = -1, E_BIG = 0x7fffffff } err_t;\n\
+         enum small : uint8_t { S_A = 200, S_B };\n\
+         enum wide : uint32_t { W_TOP = 0xffffffffu };\n\
+         enum huge : unsigned long long { H = 0x100000000ULL };\n\
+         enum opaque : uint16_t;\n\
+         struct bits { enum small s : 8; enum opaque o; };\n\
+         int sizes(void) { return sizeof(err_t) * 1000 + sizeof(enum small) * 100 + sizeof(struct bits) * 10 + sizeof(enum opaque); }\n\
+         int is_fail(err_t e) { return e == E_FAIL; }\n\
+         int below_top(int x) { return x < W_TOP; }\n\
+         unsigned long long huge(void) { return H + S_B; }\n\
+         enum small next(enum small s) { return (enum small)(s + 1); }\n",
+    );
+    let Some(obj) = compile(GCC, &src, "f", &["-O1", "-std=gnu11"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_enum_fixed.c");
+}
+
+/// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
+/// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
+/// binary built from other names is a mismatch: the strings are compared.
+#[test]
+fn file_name_macros() {
+    write(
+        "fw_names/inc/fw_names.h",
+        "static inline const char *hdr_file_name(void) { return __FILE_NAME__; }\n\
+         static inline const char *hdr_base(void) { return __BASE_FILE__; }\n\
+         static inline int hdr_level(void) { return __INCLUDE_LEVEL__; }\n",
+    );
+    let text = "#include \"inc/fw_names.h\"\n\
+         const char *main_name(void) { return __FILE_NAME__; }\n\
+         const char *from_header(void) { return hdr_file_name(); }\n\
+         const char *base(void) { return hdr_base(); }\n\
+         int levels(void) { return hdr_level() * 10 + __INCLUDE_LEVEL__; }\n\
+         #ifdef __FILE_NAME__\nint have_file_name(void) { return 1; }\n#endif\n";
+    let src = write("fw_names/fw_names.c", text);
+    let Some(obj) = compile(GCC, &src, "n", &["-O1", "-fno-inline"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_names.c");
+    // The names in the binary are other names: noticed.
+    let other = write(
+        "fw_names/fw_names_other.c",
+        "const char *main_name(void) { return \"fw_other.c\"; }\nint levels(void) { return 11; }\n",
+    );
+    let Some(obj) = compile(GCC, &other, "n", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    assert!(
+        matches!(status(&r, "main_name"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    assert!(matches!(status(&r, "levels"), Status::Mismatch(_)), "{}", describe(&r));
+}

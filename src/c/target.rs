@@ -392,6 +392,16 @@ impl Target {
         t
     }
 
+    /// Whether the compiler predefines `__FILE_NAME__`: GCC from 12, clang from 9 (and an
+    /// unidentified compiler, read as a recent one).
+    pub fn has_file_name_macro(&self) -> bool {
+        match self.compiler {
+            Compiler::Gcc(a, ..) => a >= 12,
+            Compiler::Clang(a, ..) => a >= 9,
+            Compiler::Unknown => true,
+        }
+    }
+
     /// The predefined macros of this target, as preprocessor text.
     pub fn predefines(&self) -> String {
         use std::fmt::Write;
