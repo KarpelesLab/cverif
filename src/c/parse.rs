@@ -1608,6 +1608,47 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(self.prog.intern(Type::Array(elem, Some(n))));
                 }
+                // Wide string literal (`u"..."`, `U"..."`, `L"..."`) initialising an array of its
+                // code units (C11 6.7.9p15): optionally braced, adjacent literals concatenated.
+                let wide_at = |p: &Self, i: usize| match p.peek_at(i).tok {
+                    Tok::WStr(_, u) => Some(u as u32),
+                    _ => None,
+                };
+                let braced_w = self.is("{") && wide_at(self, 1) == Some(esize);
+                if braced_w || wide_at(self, 0) == Some(esize) {
+                    if braced_w {
+                        self.pos += 1;
+                    }
+                    let mut units = Vec::new();
+                    while let Tok::WStr(b, u) = &self.tok().tok {
+                        if *u as u32 != esize {
+                            return err(loc, "concatenation of different kinds of wide string");
+                        }
+                        units.extend(
+                            b.chunks(esize as usize)
+                                .map(|c| c.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64)),
+                        );
+                        self.pos += 1;
+                    }
+                    if braced_w {
+                        self.eat(",");
+                        self.expect("}")?;
+                    }
+                    let n = len.unwrap_or(units.len() as u32 + 1);
+                    for (i, &v) in units.iter().enumerate().take(n as usize) {
+                        if v != 0 {
+                            items.push((
+                                off + i as u32 * esize,
+                                Expr {
+                                    kind: EK::Const(v),
+                                    ty: elem,
+                                    loc,
+                                },
+                            ));
+                        }
+                    }
+                    return Ok(self.prog.intern(Type::Array(elem, Some(n))));
+                }
                 let braces = self.eat("{");
                 if !braces && top {
                     return err(loc, "array initializer must be brace-enclosed");

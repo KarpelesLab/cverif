@@ -901,3 +901,50 @@ fn file_names_as_the_build_gave_them() {
         "compilation database with -fmacro-prefix-map",
     );
 }
+
+/// Arrays initialised from wide string literals (`u"..."`, `U"..."`, `L"..."`), as in USB
+/// descriptors (Trezor's `legacy/winusb.c`): designated, braced, concatenated, sized by the
+/// literal.  The data is compared with the image, and a binary holding another string differs.
+#[test]
+fn arrays_initialised_from_wide_strings() {
+    let text = |name: &str| {
+        format!(
+            "#include <stdint.h>\n\
+             #define NAME u\"{name}\"\n\
+             #define DATA u\"{{0263b512-88cb-4136-9613-5c8e109d8ef5}}\\x00\"\n\
+             struct feat {{\n  uint32_t dwLength;\n  uint16_t wNameLength;\n  uint16_t name[sizeof(NAME) / 2];\n\
+               uint32_t dwPropertyDataLength;\n  uint16_t propertyData[sizeof(DATA) / 2];\n}} __attribute__((packed));\n\
+             struct props {{ uint32_t n; struct feat features[1]; }} __attribute__((packed));\n\
+             static const struct props desc = {{ .n = 1, .features = {{ {{\n\
+               .dwLength = sizeof(struct feat), .wNameLength = sizeof(NAME), .name = NAME,\n\
+               .dwPropertyDataLength = sizeof(DATA), .propertyData = DATA, }}, }} }};\n\
+             static const uint16_t braced[] = {{ u\"ab\" u\"cd\" }};\n\
+             static const uint32_t wide32[8] = U\"\\u00e9t\\u00e9\";\n\
+             static const uint16_t pair[] = u\"x\\U0001F600\";\n\
+             static const char utf8[] = \"\\u00e9\";\n\
+             const void *get(int i) {{ return i == 0 ? (const void *)&desc : i == 1 ? (const void *)braced : i == 2 ? (const void *)pair : i == 3 ? (const void *)utf8 : (const void *)wide32; }}\n\
+             unsigned sizes(void) {{ return sizeof(desc) * 100000 + sizeof(braced) * 1000 + sizeof(wide32) * 100 + sizeof(pair) * 10 + sizeof(utf8); }}\n"
+        )
+    };
+    let src = write("winusb_like.c", &text("DeviceInterfaceGUIDs"));
+    let Some(obj) = compile(GCC, &src, "w", &["-Os"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "winusb_like.c");
+    if let Some(obj) = compile(CLANG, &src, "w", &["-Os"]) {
+        let r = check(&obj, std::slice::from_ref(&src), Default::default());
+        all_proved(&r, "winusb_like.c (clang)");
+    }
+    // The same layout holding another name of the same length: the data differs.
+    let other = write("winusb_like_other.c", &text("DeviceInterfaceGUIDx"));
+    let Some(obj) = compile(GCC, &other, "w", &["-Os"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    assert!(
+        !r.data_issues.is_empty(),
+        "a different wide string was not noticed\n{}",
+        describe(&r)
+    );
+}

@@ -278,23 +278,63 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     i += 1;
                     break;
                 }
-                let v = if b[i] == b'\\' {
+                // (value, whether it is a code point rather than a code unit: a universal
+                // character name or a non-ASCII source character)
+                let (v, point) = if b[i] == b'\\' {
                     i += 1;
                     if i >= b.len() {
                         return err(loc, "unterminated literal");
                     }
-                    read_escape(b, &mut i)
-                } else if unit > 1 && b[i] >= 0x80 {
+                    if let Some(n) = match b[i] {
+                        b'u' => Some(4),
+                        b'U' => Some(8),
+                        _ => None,
+                    } {
+                        // A universal character name: exactly 4 or 8 hex digits (C11 6.4.3).
+                        let digits = b.get(i + 1..i + 1 + n).filter(|d| d.iter().all(u8::is_ascii_hexdigit));
+                        let Some(d) = digits else {
+                            return err(loc, "incomplete universal character name");
+                        };
+                        i += 1 + n;
+                        (
+                            u32::from_str_radix(std::str::from_utf8(d).unwrap_or("0"), 16).unwrap_or(0),
+                            true,
+                        )
+                    } else {
+                        (read_escape(b, &mut i), false)
+                    }
+                } else if b[i] >= 0x80 {
                     // A wide literal holds code points, not the bytes of their UTF-8 form.
                     let ch = src[i..].chars().next().unwrap_or('?');
                     i += ch.len_utf8();
-                    ch as u32
+                    (ch as u32, true)
                 } else {
                     i += 1;
-                    b[i - 1] as u32
+                    (b[i - 1] as u32, false)
                 };
-                chars.push(v);
-                bytes.push(v as u8);
+                if !point {
+                    chars.push(v);
+                    bytes.push(v as u8);
+                } else if unit == 1 {
+                    // In a narrow literal a code point is its UTF-8 bytes (GCC's execution
+                    // character set).
+                    let mut buf = [0u8; 4];
+                    let utf8 = char::from_u32(v).map_or(&b"?"[..], |c| c.encode_utf8(&mut buf).as_bytes());
+                    for &x in utf8 {
+                        chars.push(x as u32);
+                        bytes.push(x);
+                    }
+                } else if unit == 2 && v > 0xffff {
+                    // UTF-16: a surrogate pair.
+                    let w = v - 0x10000;
+                    for u in [0xd800 | (w >> 10), 0xdc00 | (w & 0x3ff)] {
+                        chars.push(u);
+                        bytes.push(u as u8);
+                    }
+                } else {
+                    chars.push(v);
+                    bytes.push(v as u8);
+                }
             }
             if q == b'"' && unit == 1 {
                 Tok::Str(bytes.into())
