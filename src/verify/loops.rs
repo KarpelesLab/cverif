@@ -638,10 +638,31 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             _ => {}
         }
     }
+    // Signed variables divided or shifted in a comparison (`i < n / 2`): the binary may
+    // compute the quotient as a shift, which is the same only for a value that is not
+    // negative, and it knows that on the way into the loop.
+    fn halved<'e>(p: &Program, e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        use crate::c::ast::BinOp::*;
+        match &e.kind {
+            EK::LogNot(x) | EK::Cast(x) => halved(p, x, out),
+            EK::LogAnd(a, b) | EK::LogOr(a, b) | EK::Bin(Eq | Ne | Lt | Le, a, b) => {
+                halved(p, a, out);
+                halved(p, b, out);
+            }
+            EK::Bin(Div | Shr, x, k)
+                if matches!(k.kind, EK::Const(_)) && leaf(p, x) && p.is_signed(x.ty) && !p.is_float(x.ty) =>
+            {
+                out.push(x)
+            }
+            _ => {}
+        }
+    }
     let mut found = Vec::new();
+    let mut signed = Vec::new();
     for b in &body.blocks {
         if let Term::Br(e, ..) = &b.term {
             atoms(p, e, &mut found);
+            halved(p, e, &mut signed);
         }
     }
     let mut seen = HashSet::new();
@@ -679,6 +700,21 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
         }
     }
     out.extend(constant_ranges(p, fid, body));
+    for x in signed {
+        if seen.insert(format!("sign {:?}", x.kind)) && out.len() < 56 {
+            let zero = Expr {
+                kind: EK::Const(0),
+                ty: x.ty,
+                loc: x.loc,
+            };
+            let neg = Expr {
+                kind: EK::Bin(BinOp::Lt, Box::new(x.clone()), Box::new(zero)),
+                ty: crate::c::ast::INT,
+                loc: x.loc,
+            };
+            out.push((neg, false));
+        }
+    }
     for e in found {
         if seen.insert(format!("{:?}", e.kind)) && out.len() < 56 {
             out.push((e.clone(), true));
@@ -1131,6 +1167,9 @@ struct Explored {
     /// What held on the explored path (path condition and assumptions), to compare the values
     /// seen along it.
     known: Vec<T>,
+    /// How many of `known`, from the start, are the path condition (the rest are the
+    /// assumptions the source's operations make, such as the alignment of what it reads).
+    pc_len: usize,
     /// Where the binary kept the locals external code could reach on that path.
     bound: Vec<(T, i64, u32)>,
     /// Equalities between values of that path already put to the prover.
@@ -1279,6 +1318,7 @@ fn explore(
         )
     })?;
     let mut known = ctx.pc.clone();
+    let pc_len = known.len();
     known.extend_from_slice(&ctx.ub);
     let f = ctx.tm.fals();
     let env = match ctx.check(f) {
@@ -1291,6 +1331,7 @@ fn explore(
         env,
         back,
         known,
+        pc_len,
         bound: end.bound,
         asked: Default::default(),
     })
@@ -1368,6 +1409,7 @@ fn explore_prefix(
     };
     let end = run_seg(ctx, job, &ctl).ok()?;
     let mut known = ctx.pc.clone();
+    let pc_len = known.len();
     known.extend_from_slice(&ctx.ub);
     Some(Explored {
         c: end.cx.cut_snaps,
@@ -1375,6 +1417,7 @@ fn explore_prefix(
         env: None,
         back,
         known,
+        pc_len,
         bound: end.bound,
         asked: Default::default(),
     })
@@ -1962,6 +2005,7 @@ fn build_cut(
             vfacts.push(f);
         }
     }
+    vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
             .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
@@ -2221,6 +2265,182 @@ fn guess_vfacts(
         }
     }
     out.truncate(64);
+    out
+}
+
+/// The low bits of registers whose low two or three bits are the same constant at every
+/// arrival of the explored path (a pointer the code tested to be aligned, a tagged value
+/// whose tag it tested): a rotated loop tests them before its head where the source tests
+/// them after its own (`for (;;) { if (!is_obj(o)) return; ...; o = next; }`), so the step
+/// needs to know them at its start.  Like every fact, a guess the base case and the step
+/// check (see `VFact`).  `mv2` is the second arrival, if the path made one.
+fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T], mv2: Option<&[T]>) -> Vec<VFact> {
+    let mut out = Vec::new();
+    if ctx.check_deadline().is_err() {
+        return out;
+    }
+    // (from the branches the path took, not from what the source's operations assume:
+    // every pointer the source reads through is aligned, and a fact for each would cost
+    // every step without telling it anything)
+    let pc = &ex.known[..ex.pc_len];
+    let tested = low_bits_tested(ctx, pc);
+    let regs: Vec<(usize, Vec<T>)> = (m_locs.iter().enumerate())
+        .filter_map(|(i, l)| {
+            let Place::Reg(r @ 0..=12) = l.place else { return None };
+            let vals: Vec<T> = std::iter::once(mv1[i]).chain(mv2.map(|v| v[i])).collect();
+            // (registers that keep a value from one arrival to the next, a callee-saved one
+            // the caller's, have it as an invariant)
+            let keep = mv2.is_some_and(|v| v[i] == mv1[i]) || (mv1[i] == job.regs[r as usize] && (4..=11).contains(&r));
+            let tagged = vals
+                .iter()
+                .all(|&v| ctx.tm.as_const(v).is_none() && tested.contains(&v));
+            (tagged && !keep).then_some((i, vals))
+        })
+        .take(4)
+        .collect();
+    if regs.is_empty() {
+        return out;
+    }
+    let masks = tag_masks(job.prog, job.fid);
+    let Some(widest) = masks.iter().copied().max() else {
+        return out;
+    };
+    // One state of the path says what the tag would be; the prover says whether the path
+    // allows no other.
+    let never = ctx.tm.fals();
+    let model = match ex.env.as_deref() {
+        Some(env) => env.clone(),
+        None => match ctx.prover.prove(&mut ctx.tm, pc, never) {
+            crate::bv::Verdict::Refuted(env) => *env,
+            _ => return out,
+        },
+    };
+    let mut memo = HashMap::new();
+    for (i, vals) in regs {
+        let tags: Vec<u64> = vals
+            .iter()
+            .map(|&v| ctx.tm.eval(v, &model, &mut memo) & widest)
+            .collect();
+        let mut found = None;
+        // (narrowest first: a value whose lowest bit is not fixed has no tag)
+        for mask in [1u64, 3, 7] {
+            if !masks.iter().any(|&m| m & mask == mask) {
+                continue;
+            }
+            let c = tags[0] & mask;
+            if tags.iter().any(|t| t & mask != c) {
+                break;
+            }
+            let holds = vals.iter().all(|&v| {
+                let m = ctx.tm.konst(32, mask);
+                let x = ctx.tm.and(v, m);
+                let k = ctx.tm.konst(32, c);
+                let e = ctx.tm.eq(x, k);
+                ctx.check_deadline().is_ok()
+                    && matches!(ctx.prover.prove(&mut ctx.tm, pc, e), crate::bv::Verdict::Proved)
+            });
+            if !holds {
+                break;
+            }
+            found = Some((mask, c));
+        }
+        if let Some((mask, c)) = found {
+            out.push(VFact::Low(VRef::M(i), mask, c));
+        }
+    }
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        eprintln!("tags: {out:?}");
+    }
+    out
+}
+
+/// The values whose lowest one to three bits the path condition looks at on their own (a
+/// test of a tag or of an alignment: `x & 3`, `x << 30`, bits 1..0 of `x`).  No other value
+/// can have its low bits fixed by the branches taken, short of arithmetic among several.
+fn low_bits_tested(ctx: &Ctx, pc: &[T]) -> HashSet<T> {
+    let mut out = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<T> = pc.to_vec();
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) || seen.len() > 20_000 {
+            continue;
+        }
+        let node = ctx.tm.node(x);
+        match node {
+            Node::Extract(t, 0) if ctx.tm.width(x) <= 3 => {
+                out.insert(*t);
+            }
+            Node::And(a, b) => {
+                for (t, k) in [(a, b), (b, a)] {
+                    if ctx.tm.as_const(*k).is_some_and(|m| (1..=7).contains(&m)) {
+                        out.insert(*t);
+                    }
+                }
+            }
+            Node::Shl(t, k) if ctx.tm.as_const(*k).is_some_and(|k| k + 3 >= ctx.tm.width(x) as u64) => {
+                out.insert(*t);
+            }
+            Node::Sum(terms, _) => {
+                for &(t, c) in terms.iter() {
+                    if c.trailing_zeros() + 3 >= ctx.tm.width(x) as u32 {
+                        out.insert(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend(crate::bv::Prover::children_of(node));
+    }
+    out
+}
+
+/// The masks of the low bits (1, 3 or 7) the function, or a function it calls or one those
+/// call, tests a value against: the tags it may know of a value at a loop head.
+fn tag_masks(p: &Program, fid: u32) -> Vec<u64> {
+    fn walk(e: &Expr, out: &mut Vec<u64>) {
+        if let EK::Bin(BinOp::And, a, b) = &e.kind {
+            for mut x in [&**a, &**b] {
+                while let EK::Cast(y) = &x.kind {
+                    x = y;
+                }
+                if let EK::Const(m @ (1 | 3 | 7)) = x.kind
+                    && !out.contains(&m)
+                {
+                    out.push(m);
+                }
+            }
+        }
+        for c in e.children() {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = vec![fid];
+    let mut todo = vec![(fid, 0)];
+    while let Some((f, depth)) = todo.pop() {
+        let Some(body) = p.funcs[f as usize].body.as_ref() else {
+            continue;
+        };
+        for b in &body.blocks {
+            for op in &b.ops {
+                match &op.kind {
+                    crate::c::ast::OpKind::Eval(e) => walk(e, &mut out),
+                    crate::c::ast::OpKind::Init { items, .. } => items.iter().for_each(|i| walk(&i.1, &mut out)),
+                }
+            }
+            if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
+                walk(e, &mut out);
+            }
+        }
+        if depth < 2 {
+            for g in super::direct_callees(p, f) {
+                if !seen.contains(&g) && seen.len() < 64 {
+                    seen.push(g);
+                    todo.push((g, depth + 1));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -3088,6 +3308,7 @@ fn explore_from(
         end.cut?;
         if replay {
             let mut known = ctx.pc.clone();
+            let pc_len = known.len();
             known.extend_from_slice(&ctx.ub);
             return Some(Explored {
                 c: end.cx.cut_snaps,
@@ -3095,6 +3316,7 @@ fn explore_from(
                 env: None,
                 back,
                 known,
+                pc_len,
                 bound: end.bound,
                 asked: Default::default(),
             });

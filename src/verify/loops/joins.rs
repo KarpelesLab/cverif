@@ -613,6 +613,7 @@ impl Sampling<'_> {
         match r {
             Ok(end) if self.seen.insert(taken.clone()) => {
                 let mut known = ctx.pc.clone();
+                let pc_len = known.len();
                 known.extend_from_slice(&ctx.ub);
                 // (The input the sample went by, if it satisfies all that holds on the path.)
                 let mut memo = HashMap::new();
@@ -654,6 +655,7 @@ impl Sampling<'_> {
                             env: None,
                             back: Vec::new(),
                             known,
+                            pc_len,
                             bound: end.bound,
                             asked: Default::default(),
                         },
@@ -1490,6 +1492,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
                 env: None,
                 back: Vec::new(),
                 known: ex.known.clone(),
+                pc_len: ex.pc_len,
                 bound: ex.bound.clone(),
                 asked: Default::default(),
             };

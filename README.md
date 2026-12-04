@@ -1999,7 +1999,10 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   of guesses, each of which the base case and the step must prove: a machine
   location equals a source variable or expression, or is a linear function of
   one or two of them (an array walked by a pointer, an index kept as the
-  distance between two pointers, an end pointer, a count running down).
+  distance between two pointers, an end pointer, a count running down), or a
+  fact the binary relies on: the tag a rotated loop tested before its head
+  where the source tests it after (`x & 3 == 0` of a pointer it follows), a
+  signed bound that is not negative where the binary halves it by a shift.
   A local the loop's callees can see (a buffer handed to an iterator, an
   out-parameter filled on every iteration) is carried across the loop head
   as the same memory on both sides, at the place of the frame where the
