@@ -362,6 +362,12 @@ struct Chains {
     /// Attempts whose step had too many paths: the cut points each started with, and those it
     /// ended with (see `attempt`).  Tried again with cut points at inner joins last.
     crowded: std::cell::RefCell<Vec<(Vec<Cut>, Vec<Cut>)>>,
+    /// Cut points an attempt could have added at loops without one in place of those it
+    /// added (another pairing of the same loop: see `Lazy::add`), each with the segment whose
+    /// path it was guessed from (0 for the base case, `j + 1` for the step from cut point
+    /// `j`).  Tried, one at a time, with the cut points the attempt started with when it
+    /// fails (see `attempt`).
+    alternates: std::cell::RefCell<Vec<(u32, Cut)>>,
 }
 
 /// A path that went round loops (see `Chains::looping`).
@@ -384,6 +390,7 @@ impl Chains {
             looping: Default::default(),
             joined: Default::default(),
             crowded: Default::default(),
+            alternates: Default::default(),
         }
     }
 
@@ -4365,11 +4372,29 @@ impl Lazy {
             eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
             show_cut(ctx, &cut);
         }
+        // The pairing the first arrivals favour may be the wrong one (the source's loop test
+        // at the head where the binary tests at the bottom of the body and jumps back to its
+        // start, so that the source arrives at the head once more than the binary arrives at
+        // the address): the first block in the order of the candidates is kept, to be tried
+        // if the attempt fails (see `Chains::alternates`).
+        if let Some((_, alt)) = best_pair(&ex, &l.cands, 1, true, &taken)
+            && (alt.block, alt.pc) != (b, pc)
+            && chains.alternates.borrow().len() < ALTERNATES
+            && let Some(c) = build_cut(ctx, job, chains, &ex, id, alt, &[])
+        {
+            if debug {
+                eprintln!("  alternative cut point at ({:x}, {:#x})", alt.block, alt.pc);
+            }
+            chains.alternates.borrow_mut().push((ctx.seg, c));
+        }
         self.blocks.push(block);
         self.cuts.push(cut);
         true
     }
 }
+
+/// Alternative cut points noted in one attempt (see `Chains::alternates`).
+const ALTERNATES: usize = 2;
 
 /// Does the binary go from `from` straight to `to`, a few instructions further on, without a
 /// branch, a call or anything else that could leave that line?
@@ -4480,15 +4505,55 @@ fn attempt(
     let mut step = false;
     let fresh = cuts.clone();
     ctx.prof_enter(|| "attempt".into());
+    chains.alternates.borrow_mut().clear();
     let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
         && (w.contains("branch depth") || w.contains("too many paths"))
         && chains.crowded.borrow().len() < 2
     {
-        chains.crowded.borrow_mut().push((fresh, cuts.clone()));
+        chains.crowded.borrow_mut().push((fresh.clone(), cuts.clone()));
     }
-    r.map_err(|e| Failure::of(&e, step, cuts))
+    let f = match r {
+        Ok(proof) => return Ok(proof),
+        Err(e) => Failure::of(&e, step, cuts),
+    };
+    // Once more for each other pairing of a loop the attempt added a cut point at, with that
+    // pairing among the cut points from the start.  This is the same induction with other
+    // cut points, nothing else: the cut point is checked in the base case and in every step
+    // that arrives at it, and a step is run from it, like every other.  Its relation was
+    // guessed from a path of the base case or of a step from one of the cut points the
+    // attempt started with, whose numbers are the same here (so the unknowns of that step it
+    // may mention are not ones it makes itself, see `Lazy`); it gets the next number.
+    let alternates = std::mem::take(&mut *chains.alternates.borrow_mut());
+    let mut worst = f;
+    for (seg, mut alt) in alternates {
+        if seg as usize > fresh.len() || ctx.check_deadline().is_err() {
+            continue;
+        }
+        let mut more = fresh.clone();
+        alt.id = more.len();
+        more.push(alt);
+        let mut step = false;
+        let r = attempt_in(ctx, job, chains, pre, &mut more, depth, &mut step);
+        chains.alternates.borrow_mut().clear();
+        match r {
+            Ok(proof) => {
+                *cuts = more;
+                return Ok(proof);
+            }
+            Err(e) => {
+                let g = Failure::of(&e, step, &more);
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("loop proof with an alternative cut point failed: {g:?}");
+                }
+                if g.rank > worst.rank {
+                    worst = g;
+                }
+            }
+        }
+    }
+    Err(worst)
 }
 
 /// The attempts noted in `Chains::crowded` again, with cut points at the joins inside the
