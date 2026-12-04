@@ -223,10 +223,13 @@ fn dispatch_loops_are_proved_or_bounded() {
     });
 }
 
-#[test]
-fn dispatch_mutants_are_never_proved() {
+/// No mutant is proved.  (One test per toolchain, so that they run in parallel.)
+fn dispatch_mutants_are_never_proved(tc: Toolchain) {
+    if !tc.available() {
+        return;
+    }
     let mut items = Vec::new();
-    for (tc, level) in configurations() {
+    for &level in LEVELS {
         for &(n, name) in MUTANTS {
             items.push((tc, level, n, name));
         }
@@ -246,4 +249,19 @@ fn dispatch_mutants_are_never_proved() {
         }
         bad
     });
+}
+
+#[test]
+fn dispatch_mutants_are_never_proved_gcc_m3() {
+    dispatch_mutants_are_never_proved(GCC_M3);
+}
+
+#[test]
+fn dispatch_mutants_are_never_proved_gcc_m0() {
+    dispatch_mutants_are_never_proved(GCC_M0);
+}
+
+#[test]
+fn dispatch_mutants_are_never_proved_clang_m0plus_ropi() {
+    dispatch_mutants_are_never_proved(CLANG_M0PLUS_ROPI);
 }
