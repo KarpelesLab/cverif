@@ -384,3 +384,117 @@ fn routines_made_by_macros() {
         }
     }
 }
+
+/// `.` is the location counter: the address of the instruction or datum it is written in.
+/// `b .` (OneKey's `shutdown_privileged`, a default handler that hangs), `bl .`, `bne . + 4`,
+/// `.word . - start` (a difference of places of the routine) and `ldr rX, =.` are what GNU as
+/// makes of them; a binary that goes, calls or holds anything else is a mismatch.
+#[test]
+fn the_location_counter() {
+    if !have_gcc() {
+        return;
+    }
+    let text = r".syntax unified
+.thumb
+.text
+  .global shutdown_privileged
+  .type shutdown_privileged, %function
+  .thumb_func
+shutdown_privileged:
+  cpsid f
+  movs r0, #0
+  ldr r1, =0x20000000
+  str r0, [r1]
+  b .
+  .size shutdown_privileged, . - shutdown_privileged
+
+  .global Default_Handler
+  .type Default_Handler, %function
+  .thumb_func
+Default_Handler:
+  b .
+
+  .global hops
+  .type hops, %function
+  .thumb_func
+hops:
+  cmp r0, #0
+  beq .
+  bne . + 4
+  nop
+1: subs r0, #1
+  bne 1b
+  bl .
+  b 2f
+  nop
+2: bx lr
+
+  .global table
+  .type table, %function
+  .thumb_func
+table:
+  ldr r0, 3f
+  ldr r1, =.
+  bx lr
+  .align 2
+3: .word . - table, . - 3b + 8
+  .short . - table
+  .byte 0, . - table
+  .align 2
+";
+    let names = ["shutdown_privileged", "Default_Handler", "hops", "table"];
+    let image = build(text, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("dot.s", text)]);
+    for f in names {
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+    }
+    assert_eq!(r.bin.0, r.bin.1, "every byte is accounted for\n{}", describe(&r));
+    for (from, to, f) in [
+        (
+            "str r0, [r1]\n  b .",
+            "str r0, [r1]\n  b shutdown_privileged",
+            "shutdown_privileged",
+        ),
+        (
+            "str r0, [r1]\n  b .",
+            "str r0, [r1]\n  b . + 2\n  nop",
+            "shutdown_privileged",
+        ),
+        (
+            "Default_Handler:\n  b .",
+            "Default_Handler:\n  b hops",
+            "Default_Handler",
+        ),
+        ("beq .", "beq . + 2", "hops"),
+        ("bne . + 4", "bne . + 2", "hops"),
+        ("bl .", "bl hops", "hops"),
+        ("ldr r1, =.", "ldr r1, =. + 1", "table"),
+        ("ldr r1, =.", "ldr r1, =table", "table"),
+        (
+            ".word . - table, . - 3b + 8",
+            ".word . - table + 2, . - 3b + 8",
+            "table",
+        ),
+        (".word . - table, . - 3b + 8", ".word . - table, . - 3b + 4", "table"),
+        (".short . - table", ".short . - table - 1", "table"),
+        (".byte 0, . - table", ".byte 0, . - table + 1", "table"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "`{from}`");
+        let image = build(&text.replacen(from, to, 1), "s", &["-mcpu=cortex-m3"]);
+        let r = check(&image, &no_c(), &[("dot.s", text)]);
+        assert!(
+            matches!(status(&r, f), Status::Mismatch(_)),
+            "`{from}` -> `{to}`: {f}\n{}",
+            describe(&r)
+        );
+    }
+    // A difference with a symbol of another routine is not compared.
+    let other = text.replacen(".short . - table", ".short . - hops", 1);
+    let image = build(&other, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("dot.s", &other)]);
+    assert!(
+        matches!(status(&r, "table"), Status::Unsupported(_)),
+        "{}",
+        describe(&r)
+    );
+}

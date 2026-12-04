@@ -13,7 +13,9 @@
 //! No assembler runs: nothing is encoded, the binary is only decoded.  An instruction or
 //! directive the front end does not know makes the routine unsupported, never equal.
 //!
-//! Supported: labels (also numeric local ones, `1:` / `1b` / `1f`); `.equ` / `.set` / `=`;
+//! Supported: labels (also numeric local ones, `1:` / `1b` / `1f`); `.`, the location counter
+//! (the place of the instruction or datum it is written in: `b .`, `.word . - start`, the
+//! difference of two labels of the routine being a constant); `.equ` / `.set` / `=`;
 //! `.word` / `.long` / `.4byte` / `.short` / `.hword` / `.2byte` / `.byte` / `.space` / `.skip` /
 //! `.ascii` / `.asciz` / `.string`; `.align` / `.balign` / `.p2align`; `.pool` / `.ltorg`;
 //! `.syntax`, `.thumb`, `.thumb_func`, `.thumb_set`, `.global`, `.type`, `.size`, `.section`,
@@ -41,6 +43,9 @@ pub enum Val {
     Imm(u32),
     /// Symbol plus addend.
     Sym(String, i32),
+    /// The difference of two labels of the routine, plus addend (`. - start`): a constant
+    /// once the routine is laid out.
+    Diff(String, String, i32),
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +259,15 @@ struct Parser {
     equs: HashMap<String, u32>,
     /// How many times each numeric local label has been defined so far.
     locals: HashMap<String, u32>,
+    /// The label `.` (the location counter) stands for in the statement being read: one
+    /// made up for the place the statement's item starts at, put there if it is used.
+    here: Option<String>,
+    here_used: std::cell::Cell<bool>,
+    heres: u32,
 }
+
+/// The prefix of the labels made up for `.`: no name of the source can start so.
+const HERE: &str = ".\u{1}";
 
 impl Parser {
     fn number(&self, s: &str) -> Option<u32> {
@@ -277,9 +290,23 @@ impl Parser {
         Some(if neg { v.wrapping_neg() } else { v })
     }
 
-    /// The name a symbol reference stands for (numeric local labels resolved).
+    /// A new label for `.`, for the item about to be read.
+    fn fresh_here(&mut self) -> String {
+        self.heres += 1;
+        let name = format!("{HERE}{}", self.heres);
+        self.here = Some(name.clone());
+        self.here_used.set(false);
+        name
+    }
+
+    /// The name a symbol reference stands for (numeric local labels resolved, `.` the
+    /// location counter).
     fn symbol(&self, s: &str) -> Option<String> {
         let s = s.trim();
+        if s == "." {
+            self.here_used.set(true);
+            return self.here.clone();
+        }
         if s.len() >= 2 && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()) {
             let n = &s[..s.len() - 1];
             let k = self.locals.get(n).copied().unwrap_or(0);
@@ -296,7 +323,8 @@ impl Parser {
         ok.then(|| s.to_string())
     }
 
-    /// `number`, `symbol`, `symbol + number`, `symbol - number`, sums of numbers.
+    /// `number`, `symbol`, `symbol + number`, `symbol - number`, sums of numbers, and one
+    /// symbol less another (`. - start`).
     fn value(&self, s: &str) -> Result<Val, String> {
         let s = s.trim();
         let s = s.strip_prefix('#').unwrap_or(s).trim();
@@ -314,26 +342,30 @@ impl Parser {
             }
         }
         terms.push((neg, s[start..].trim()));
-        let (mut sym, mut k) = (None, 0u32);
+        let (mut sym, mut less, mut k) = (None, None, 0u32);
         for (neg, t) in terms {
             if let Some(v) = self.number(t) {
                 k = if neg { k.wrapping_sub(v) } else { k.wrapping_add(v) };
             } else if let (Some(name), false, true) = (self.symbol(t), neg, sym.is_none()) {
                 sym = Some(name);
+            } else if let (Some(name), true, true) = (self.symbol(t), neg, less.is_none()) {
+                less = Some(name);
             } else {
                 return Err(format!("expression `{s}`"));
             }
         }
-        Ok(match sym {
-            Some(name) => Val::Sym(name, k as i32),
-            None => Val::Imm(k),
+        Ok(match (sym, less) {
+            (Some(name), None) => Val::Sym(name, k as i32),
+            (Some(name), Some(other)) => Val::Diff(name, other, k as i32),
+            (None, None) => Val::Imm(k),
+            (None, Some(_)) => return Err(format!("expression `{s}`")),
         })
     }
 
     fn imm(&self, s: &str) -> Result<u32, String> {
         match self.value(s)? {
             Val::Imm(v) => Ok(v),
-            Val::Sym(..) => Err(format!("`{s}` is not a constant")),
+            Val::Sym(..) | Val::Diff(..) => Err(format!("`{s}` is not a constant")),
         }
     }
 }
@@ -1417,6 +1449,9 @@ pub fn parse(text: &str) -> Result<Source, String> {
     let mut p = Parser {
         equs: HashMap::new(),
         locals: HashMap::new(),
+        here: None,
+        here_used: std::cell::Cell::new(false),
+        heres: 0,
     };
     let mut out = Source::default();
     for (line, full) in expand(&text)? {
@@ -1460,6 +1495,8 @@ pub fn parse(text: &str) -> Result<Source, String> {
             if s.is_empty() {
                 continue;
             }
+            // (`.` outside an instruction or data: not the place of anything read here.)
+            p.here = None;
             let fail = |why: String| format!("line {line}: `{s}`: {why}");
             let (word, rest) = match s.find(char::is_whitespace) {
                 Some(i) => (&s[..i], s[i..].trim()),
@@ -1498,7 +1535,13 @@ pub fn parse(text: &str) -> Result<Source, String> {
                             _ => 4,
                         };
                         for x in operands(rest) {
-                            push(Item::Data(size, p.value(x).map_err(&fail)?));
+                            // (`.` is the place of each datum: `.word ., .` are two addresses.)
+                            let here = p.fresh_here();
+                            let v = p.value(x).map_err(&fail)?;
+                            if p.here_used.get() {
+                                push(Item::Label(here));
+                            }
+                            push(Item::Data(size, v));
                         }
                     }
                     "space" | "skip" | "zero" => {
@@ -1595,11 +1638,17 @@ pub fn parse(text: &str) -> Result<Source, String> {
                 }
                 continue;
             }
-            // Symbols keep their case; register names may be written in capitals.
+            // Symbols keep their case; register names may be written in capitals.  `.` is
+            // the place of the instruction (`b .`).
+            let here = p.fresh_here();
             let item = p
                 .insn(&lower, rest)
-                .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e));
-            push(item.map_err(&fail)?);
+                .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e))
+                .map_err(&fail)?;
+            if p.here_used.get() {
+                push(Item::Label(here));
+            }
+            push(item);
         }
     }
     Ok(out)
@@ -1792,6 +1841,9 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
     // (what the source says, the address in the binary, the statement, a code address?)
     let mut targets: Vec<(&Val, u32, &Line, bool)> = Vec::new();
     let mut literals: Vec<(&Val, u32, &Line)> = Vec::new();
+    // Data of 1, 2 or 4 bytes that is a difference of labels, known once all are placed:
+    // (the value, its address, its size, the statement).
+    let mut diffs: Vec<(&Val, u32, u8, &Line)> = Vec::new();
     let mut it_left = 0u8;
     let at = |l: &Line| format!("line {}: `{}`", l.line, l.text);
     let read = |a: u32, n: u32| -> Result<&[u8], Fail> {
@@ -1862,6 +1914,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                         }
                     }
                     Val::Sym(..) if *size == 4 => literals.push((val, pc, l)),
+                    Val::Diff(..) => diffs.push((val, pc, *size, l)),
                     Val::Sym(..) => return Err(Fail::Unsupported(format!("{}: a symbol in less than a word", at(l)))),
                 }
                 m.ranges.push((pc, pc + *size as u32));
@@ -2002,8 +2055,21 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
     let resolve = |v: &Val, l: &Line| -> Result<Vec<u32>, Fail> {
         match v {
             Val::Imm(k) => Ok(vec![*k]),
+            Val::Diff(a, b, add) => {
+                // Two places of this routine: their distance, exactly (GNU as subtracts
+                // addresses; neither has a Thumb bit).  Anything else is not compared.
+                match (labels.get(a.as_str()), labels.get(b.as_str())) {
+                    (Some(&x), Some(&y)) => Ok(vec![x.wrapping_sub(y).wrapping_add(*add as u32)]),
+                    _ => Err(Fail::Unsupported(format!(
+                        "{}: a difference of symbols that are not both labels of the routine",
+                        at(l)
+                    ))),
+                }
+            }
             Val::Sym(name, add) => {
                 let mut c: Vec<u32> = match labels.get(name.as_str()) {
+                    // (`.`: the address of the statement itself, which has no Thumb bit)
+                    Some(&a) if name.starts_with(HERE) => vec![a],
                     // (a label of this routine: with or without the Thumb bit, as its type says)
                     Some(&a) => vec![a, a | 1],
                     None => symbol_values(image, name),
@@ -2055,6 +2121,18 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             )));
         }
         m.ranges.push((a, a + 4));
+    }
+    for (v, a, size, l) in diffs {
+        let b = read(a, size as u32)?;
+        let have = b.iter().rev().fold(0u32, |v, &x| v << 8 | x as u32);
+        let mask = if size == 4 { u32::MAX } else { (1 << (8 * size)) - 1 };
+        let want = resolve(v, l)?[0] & mask;
+        if have != want {
+            return Err(Fail::Differs(format!(
+                "{}: the binary has {have:#x} at {a:#x}, the source's value is {want:#x}",
+                at(l)
+            )));
+        }
     }
     Ok(m)
 }

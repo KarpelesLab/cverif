@@ -1996,7 +1996,9 @@ difference is a `MISMATCH` at the address; an instruction or directive the
 front end does not know is `UNSUPPORTED`, never equal. Callers treat the
 routine as an external function, as before.
 
-Supported: labels, numeric local labels, `.equ`/`.set`, the data directives
+Supported: labels, numeric local labels, `.` (the location counter: `b .`,
+`bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
+`.equ`/`.set`, the data directives
 (`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii .asciz
 .string`), `.align .balign .p2align`, `.pool .ltorg`, the directives that
 emit nothing (`.thumb_set` among them), GNU macros (`.macro name params` /
