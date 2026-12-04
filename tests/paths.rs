@@ -19,43 +19,46 @@ struct Tc {
     flags: &'static [&'static str],
 }
 
-const TCS: &[Tc] = &[
-    Tc {
-        name: "gcc-m0plus",
-        cc: "arm-none-eabi-gcc",
-        flags: &[
-            "-fomit-frame-pointer",
-            "-mcpu=cortex-m0plus",
-            "-mthumb",
-            "-mno-unaligned-access",
-            "-fno-jump-tables",
-        ],
-    },
-    Tc {
-        name: "gcc-m3",
-        cc: "arm-none-eabi-gcc",
-        flags: &["-mcpu=cortex-m3", "-mthumb"],
-    },
-    Tc {
-        name: "gcc-m4",
-        cc: "arm-none-eabi-gcc",
-        flags: &["-mcpu=cortex-m4", "-mthumb"],
-    },
-    Tc {
-        name: "clang-m0plus-ropi",
-        cc: "clang",
-        flags: &[
-            "--target=armv6m-none-eabi",
-            "-fomit-frame-pointer",
-            "-momit-leaf-frame-pointer",
-            "-mcpu=cortex-m0plus",
-            "-mthumb",
-            "-mno-unaligned-access",
-            "-fropi",
-            "-fno-jump-tables",
-        ],
-    },
-];
+const GCC_M0PLUS: Tc = Tc {
+    name: "gcc-m0plus",
+    cc: "arm-none-eabi-gcc",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+
+const GCC_M3: Tc = Tc {
+    name: "gcc-m3",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mcpu=cortex-m3", "-mthumb"],
+};
+
+const GCC_M4: Tc = Tc {
+    name: "gcc-m4",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mcpu=cortex-m4", "-mthumb"],
+};
+
+const CLANG_M0PLUS_ROPI: Tc = Tc {
+    name: "clang-m0plus-ropi",
+    cc: "clang",
+    flags: &[
+        "--target=armv6m-none-eabi",
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mno-unaligned-access",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+
+const TCS: &[Tc] = &[GCC_M0PLUS, GCC_M3, GCC_M4, CLANG_M0PLUS_ROPI];
 
 const LEVELS: &[&str] = &["-Os", "-O2"];
 
@@ -194,9 +197,9 @@ fn merged_regions_are_proved() {
 }
 
 /// A binary that differs from the source on one combination of arms, or only where an arm
-/// guarded against undefined behaviour is taken, is not proved.
-#[test]
-fn merging_does_not_hide_differences() {
+/// guarded against undefined behaviour is taken, is not proved.  (One test per toolchain, so
+/// that they run in parallel.)
+fn merging_does_not_hide_differences(tc: &Tc) {
     let changed = [
         (1, "flag_cost"),
         (2, "slice_len"),
@@ -212,33 +215,51 @@ fn merging_does_not_hide_differences() {
         (12, "sized_copy"),
         (13, "sized_fill"),
     ];
-    for tc in TCS {
-        for level in LEVELS {
-            for (mutant, name) in changed {
-                let Some(obj) = build(tc, level, mutant) else {
-                    eprintln!("skipping: {} {level} cannot build", tc.name);
-                    continue;
-                };
-                let r = check(&obj, true);
-                for f in &r.funcs {
-                    if f.name == name {
-                        assert!(
-                            matches!(f.status, Status::Mismatch(_)),
-                            "{} {level} mutant {mutant}: {name} is {:?}",
-                            tc.name,
-                            f.status
-                        );
-                    } else {
-                        assert!(
-                            matches!(f.status, Status::Proved),
-                            "{} {level} mutant {mutant}: {} is {:?}",
-                            tc.name,
-                            f.name,
-                            f.status
-                        );
-                    }
+    for level in LEVELS {
+        for (mutant, name) in changed {
+            let Some(obj) = build(tc, level, mutant) else {
+                eprintln!("skipping: {} {level} cannot build", tc.name);
+                continue;
+            };
+            let r = check(&obj, true);
+            for f in &r.funcs {
+                if f.name == name {
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{} {level} mutant {mutant}: {name} is {:?}",
+                        tc.name,
+                        f.status
+                    );
+                } else {
+                    assert!(
+                        matches!(f.status, Status::Proved),
+                        "{} {level} mutant {mutant}: {} is {:?}",
+                        tc.name,
+                        f.name,
+                        f.status
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn merging_does_not_hide_differences_gcc_m0plus() {
+    merging_does_not_hide_differences(&GCC_M0PLUS);
+}
+
+#[test]
+fn merging_does_not_hide_differences_gcc_m3() {
+    merging_does_not_hide_differences(&GCC_M3);
+}
+
+#[test]
+fn merging_does_not_hide_differences_gcc_m4() {
+    merging_does_not_hide_differences(&GCC_M4);
+}
+
+#[test]
+fn merging_does_not_hide_differences_clang_m0plus_ropi() {
+    merging_does_not_hide_differences(&CLANG_M0PLUS_ROPI);
 }
