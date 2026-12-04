@@ -91,6 +91,10 @@ pub struct Options {
     pub ct: crate::ct::Options,
     /// What the program and the command line mark, located in the image (set by `verify_with`).
     pub ct_spec: Option<std::sync::Arc<crate::ct::Spec>>,
+    /// (Set by the verifier.)  The library contracts (see `library_contracts`) are being
+    /// settled while the function is verified: the assumption about the program's library
+    /// functions is left to `settle_library`, once their outcome is known.
+    defer_library: bool,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -129,6 +133,7 @@ impl Default for Options {
             no_snan: false,
             ct: Default::default(),
             ct_spec: None,
+            defer_library: false,
         }
     }
 }
@@ -227,6 +232,10 @@ pub struct FuncReport {
     pub no_snan: bool,
     /// For a function marked constant time: what was established about its timing.
     pub constant_time: Option<crate::ct::Outcome>,
+    /// Calls were compared as the library's for these functions the program defines, while
+    /// whether those are the library's was still being settled (see `Options::defer_library`):
+    /// the place in `assumes` where that assumption goes, and the functions.
+    pub(crate) library_pending: Option<(usize, Vec<u32>)>,
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -4505,6 +4514,7 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             hazards: Vec::new(),
             assembly: true,
             library: None,
+            library_pending: None,
             note: None,
             no_snan: false,
             constant_time: None,
@@ -4957,6 +4967,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     hazards: Vec::new(),
                     assembly: false,
                     library: None,
+                    library_pending: None,
                     note: None,
                     no_snan: false,
                     constant_time: None,
@@ -5328,6 +5339,7 @@ fn verify_attempt(
             hazards: Vec::new(),
             assembly: false,
             library: None,
+            library_pending: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -6149,15 +6161,13 @@ fn verify_attempt(
     }
     // The program defines the function itself and its calls were compared as the library's:
     // an assumption unless the definition was proved to be the library function.
-    let proved = |f: &u32| env.library_proved.get(*f as usize).copied().unwrap_or(false);
-    if let Some((_, how)) = (env.library_differs.iter()).find(|d| ctx.library_used.contains(&d.0)) {
-        out.report.assumes.push(format!(
-            "the library's meaning for a function the program defines, though {how}"
-        ));
-    } else if ctx.library_used.iter().any(|f| !proved(f)) {
-        out.report
-            .assumes
-            .push("the library's meaning for a function the program defines".into());
+    if opts.defer_library {
+        if !ctx.library_used.is_empty() {
+            let used = ctx.library_used.iter().copied().collect();
+            out.report.library_pending = Some((out.report.assumes.len(), used));
+        }
+    } else if let Some(what) = library_assumption(env, &ctx.library_used) {
+        out.report.assumes.push(what);
     }
     if !ctx.abi_calls.is_empty() {
         let names: Vec<&str> = ctx.abi_calls.iter().map(|n| n.as_str()).collect();
@@ -6646,21 +6656,71 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 4] = [
 /// function; anything else leaves the assumption standing.  (No difference is claimed for
 /// `memcpy`, which may do as it likes with overlapping blocks.)
 fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
-    env.library_proved = vec![false; prog.funcs.len()];
-    let fids: Vec<u32> = (0..prog.funcs.len() as u32)
+    let fids = library_fids(prog, env);
+    let outcomes = library_outcomes(prog, &fids, env.aliasing, opts, true);
+    record_library(prog, env, &fids, outcomes);
+}
+
+/// The functions `library_contracts` checks.
+fn library_fids(prog: &Program, env: &CEnv) -> Vec<u32> {
+    (0..prog.funcs.len() as u32)
         .filter(|&f| env.library.get(f as usize).copied().unwrap_or(false))
-        .collect();
+        .collect()
+}
+
+/// The outcome of `library_contract` for each of `fids`.  `permits`: the threads count
+/// against the process-wide limit (see `Permit`).
+fn library_outcomes(
+    prog: &Program,
+    fids: &[u32],
+    aliasing: crate::c::exec::Aliasing,
+    opts: &Options,
+    permits: bool,
+) -> Vec<(bool, Vec<String>)> {
     // Each function is compared with the references in a fresh environment of its own,
     // so the functions are independent of each other: they are checked side by side and the
     // outcomes recorded in the order of the functions, as one after the other would.
-    let aliasing = env.aliasing;
-    let outcomes = run_jobs(&fids, opts.jobs, |fid| library_contract(prog, fid, aliasing, opts));
+    run_jobs_with(fids, opts.jobs, permits, |fid| {
+        library_contract(prog, fid, aliasing, opts)
+    })
+}
+
+/// Record the outcomes of `library_contracts` in the environment.
+fn record_library(prog: &Program, env: &mut CEnv, fids: &[u32], outcomes: Vec<(bool, Vec<String>)>) {
+    env.library_proved = vec![false; prog.funcs.len()];
     for (&fid, (proved, differs)) in fids.iter().zip(outcomes) {
         if proved {
             env.library_proved[fid as usize] = true;
         } else {
             env.library_differs.extend(differs.into_iter().map(|why| (fid, why)));
         }
+    }
+}
+
+/// What a result whose calls to the program's functions `used` were compared as the library's
+/// assumes about them, given the outcome of the library contracts in `env`: nothing if every
+/// one was proved to be the library's function.
+fn library_assumption<'a>(env: &CEnv, used: impl IntoIterator<Item = &'a u32> + Copy) -> Option<String> {
+    let proved = |f: &u32| env.library_proved.get(*f as usize).copied().unwrap_or(false);
+    if let Some((_, how)) = (env.library_differs.iter()).find(|d| used.into_iter().any(|f| *f == d.0)) {
+        Some(format!(
+            "the library's meaning for a function the program defines, though {how}"
+        ))
+    } else if used.into_iter().any(|f| !proved(f)) {
+        Some("the library's meaning for a function the program defines".into())
+    } else {
+        None
+    }
+}
+
+/// The assumption a result verified under `Options::defer_library` makes about the program's
+/// library functions, now that the library contracts are settled in `env`: put where
+/// `verify_attempt` would have put it.
+fn settle_library(r: &mut FuncReport, env: &CEnv) {
+    if let Some((at, used)) = r.library_pending.take()
+        && let Some(what) = library_assumption(env, &used)
+    {
+        r.assumes.insert(at, what);
     }
 }
 
@@ -7060,6 +7120,11 @@ impl Drop for Permit {
 /// in the order of the items.  Each call is independent: it builds its own term store and
 /// solver and only reads the shared program and image.
 pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+    run_jobs_with(items, jobs, true, work)
+}
+
+/// [`run_jobs`], with each call holding a `Permit` while it runs if `permits` is set.
+fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -7080,7 +7145,7 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&item) = items.get(i) else { break };
-                            let permit = Permit::acquire(cap);
+                            let permit = permits.then(|| Permit::acquire(cap));
                             let r = work(item);
                             drop(permit);
                             results.lock().unwrap()[i] = Some(r);
@@ -7279,7 +7344,17 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     env.library = (events.iter().enumerate())
         .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
         .collect();
-    library_contracts(prog, &mut env, opts);
+    // The library contracts only bear on the assumptions results state (see
+    // `settle_library`), not on how a function is verified: without a cache, whose keys
+    // cover their outcome, they are checked while the functions are (on threads of their own,
+    // so that they are not queued behind the functions), and each result is completed once
+    // they are settled.  (Not with a single thread, which is asked for one thing at a time.)
+    let library = library_fids(prog, &env);
+    let library_aliasing = env.aliasing;
+    let defer_library = opts.cache.is_none() && opts.jobs != 1 && !library.is_empty();
+    if !defer_library {
+        library_contracts(prog, &mut env, opts);
+    }
     crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
@@ -7365,7 +7440,6 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             env.clones.remove(&fid);
         }
     }
-    let env = env;
     // Functions given secrets by constant-time functions are checked as constant time for
     // them where their code is here (see `ct_hooks::ct_auto`).
     let with_bodies;
@@ -7388,7 +7462,6 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             crate::c::exec::Aliasing::Standard => "standard",
             crate::c::exec::Aliasing::Off => "off",
         },
-        library_differs: env.library_differs.iter().map(|d| d.1.clone()).collect(),
         ..Default::default()
     };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
@@ -7418,6 +7491,10 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         _ => None,
     };
     crate::timing::mark("cache keys");
+    let fopts = Options {
+        defer_library,
+        ..opts.clone()
+    };
     let one = |fid: u32| {
         // (A routine written in assembly: compared with its text, which costs nothing.)
         if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
@@ -7453,9 +7530,9 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             };
         }
         let o = if env.clones.contains_key(&fid) {
-            verify_clone(prog, image, &env, fid, opts)
+            verify_clone(prog, image, &env, fid, &fopts)
         } else {
-            verify_function(prog, image, &env, fid, opts)
+            verify_function(prog, image, &env, fid, &fopts)
         };
         // A difference or an undecided proof comes with an explanation that is not stored:
         // those are established afresh every time.
@@ -7477,7 +7554,21 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
         o
     };
-    let mut outs = run_jobs(&todo, opts.jobs, one);
+    let (mut outs, contracts) = std::thread::scope(|s| {
+        let contracts =
+            defer_library.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
+        let outs = run_jobs(&todo, opts.jobs, one);
+        let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        (outs, contracts)
+    });
+    if let Some(outcomes) = contracts {
+        record_library(prog, &mut env, &library, outcomes);
+        for o in &mut outs {
+            settle_library(&mut o.report, &env);
+        }
+    }
+    let env = env;
+    report.library_differs = env.library_differs.iter().map(|d| d.1.clone()).collect();
     private_conventions(prog, image, &env, opts, &todo, &mut outs);
     // A function verified for what its callers pass (or without its result) is only as good
     // as the proofs that the binary's callers pass what the source passes: it rests on them.

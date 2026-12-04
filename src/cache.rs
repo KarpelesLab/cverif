@@ -558,6 +558,7 @@ fn parse(text: &str) -> Option<Entry> {
         hazards: Vec::new(),
         assembly: false,
         library: None,
+        library_pending: None,
         note: None,
         no_snan: false,
         constant_time: None,
