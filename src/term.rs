@@ -2722,6 +2722,17 @@ impl Terms {
     /// `t` with every choice on `cond` (an if-then-else whose condition is `cond` or its
     /// negation) replaced by the side taken when `cond` has the given value.
     pub fn resolve(&mut self, t: T, cond: T, value: bool, memo: &mut HashMap<T, T>) -> T {
+        self.resolve_in(t, cond, value, memo)
+    }
+
+    /// [`Terms::resolve`] with a memo of any hasher.
+    pub(crate) fn resolve_in<S: std::hash::BuildHasher>(
+        &mut self,
+        t: T,
+        cond: T,
+        value: bool,
+        memo: &mut HashMap<T, T, S>,
+    ) -> T {
         if t == cond {
             return self.boolean(value);
         }
@@ -2730,7 +2741,7 @@ impl Terms {
         }
         let w = self.width(t);
         let node = self.node(t).clone();
-        let mut go = |tm: &mut Terms, x: T| tm.resolve(x, cond, value, memo);
+        let mut go = |tm: &mut Terms, x: T| tm.resolve_in(x, cond, value, memo);
         let r = match node {
             Node::Const(_) | Node::Sym(_) | Node::Fp(..) | Node::Fma(..) => t,
             Node::Sum(ts, k) => {
@@ -2939,13 +2950,39 @@ impl Terms {
         self.subst_in(t, map, memo, false)
     }
 
+    /// [`Terms::subst`] with maps of any hasher.
+    pub(crate) fn subst_with<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+        &mut self,
+        t: T,
+        map: &HashMap<T, T, S1>,
+        memo: &mut HashMap<T, T, S2>,
+    ) -> T {
+        self.subst_in(t, map, memo, false)
+    }
+
+    /// [`Terms::subst_deep`] with maps of any hasher.
+    pub(crate) fn subst_deep_with<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+        &mut self,
+        t: T,
+        map: &HashMap<T, T, S1>,
+        memo: &mut HashMap<T, T, S2>,
+    ) -> T {
+        self.subst_in(t, map, memo, true)
+    }
+
     /// [`Terms::subst`] into the addresses of loads as well: a load at an address replaced
     /// by an equal one reads the same bytes of the same memory.
     pub fn subst_deep(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
         self.subst_in(t, map, memo, true)
     }
 
-    fn subst_in(&mut self, t: T, map: &HashMap<T, T>, memo: &mut HashMap<T, T>, loads: bool) -> T {
+    fn subst_in<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+        &mut self,
+        t: T,
+        map: &HashMap<T, T, S1>,
+        memo: &mut HashMap<T, T, S2>,
+        loads: bool,
+    ) -> T {
         let mut stack = vec![(t, false)];
         while let Some((x, ready)) = stack.pop() {
             if memo.contains_key(&x) {

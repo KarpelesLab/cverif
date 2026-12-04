@@ -368,7 +368,7 @@ pub struct Ctx {
     pub merge_conds: HashSet<T>,
     /// What `Terms::resolve` found for the condition being joined on: (condition, where it
     /// holds, where it does not).
-    join_memo: (T, HashMap<T, T>, HashMap<T, T>),
+    join_memo: (T, FxHashMap<T, T>, FxHashMap<T, T>),
     pub pos: usize,
     pub steps: u64,
     /// Entries of the memory logs looked at by the stores and loads of every path so far: a
@@ -455,7 +455,7 @@ impl Ctx {
             src_joins: HashMap::new(),
             bin_joins: HashMap::new(),
             merge_conds: HashSet::new(),
-            join_memo: (T::MAX, HashMap::new(), HashMap::new()),
+            join_memo: (T::MAX, FxHashMap::default(), FxHashMap::default()),
             pos: 0,
             steps: 0,
             log_scans: 0,
@@ -519,7 +519,7 @@ impl Ctx {
     /// Could the value `t` have been computed from something that only became available in
     /// world snapshot `since` or later (so that it may be the address of an object exposed then)?
     pub fn young(&self, t: T, since: u32) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -942,8 +942,8 @@ impl Ctx {
         if self.pc.is_empty() {
             return goal;
         }
-        let mut facts: HashMap<T, T> = HashMap::new();
-        let mut wide: HashMap<T, T> = HashMap::new();
+        let mut facts: FxHashMap<T, T> = FxHashMap::default();
+        let mut wide: FxHashMap<T, T> = FxHashMap::default();
         for i in 0..self.pc.len() {
             let h = self.pc[i];
             if self.tm.width(h) != 1 || self.tm.as_const(h).is_some() {
@@ -966,7 +966,7 @@ impl Ctx {
         if facts.is_empty() {
             return goal;
         }
-        let bits = self.tm.subst(goal, &facts, &mut HashMap::new());
+        let bits = self.tm.subst_with(goal, &facts, &mut FxHashMap::default());
         if wide.is_empty() || self.tm.is_true(bits) {
             return bits;
         }
@@ -975,7 +975,7 @@ impl Ctx {
         // it met while the path was explored: the same question about fresh ones cost
         // twice the work on functions with long paths.
         facts.extend(wide);
-        let all = self.tm.subst(goal, &facts, &mut HashMap::new());
+        let all = self.tm.subst_with(goal, &facts, &mut FxHashMap::default());
         if self.tm.is_true(all) || self.loads(all) < self.loads(bits) {
             all
         } else {
@@ -1002,7 +1002,7 @@ impl Ctx {
     /// left to be simplified through its parts); a term is newer than everything it is made
     /// of, so `y` does not contain `x`.  The replacements are applied at most a few times.
     fn under_equalities(&mut self, goal: T) -> bool {
-        let mut map: HashMap<T, T> = HashMap::new();
+        let mut map: FxHashMap<T, T> = FxHashMap::default();
         let mut stack: Vec<(T, bool)> = self
             .pc
             .iter()
@@ -1076,7 +1076,7 @@ impl Ctx {
         }
         let mut g = goal;
         for _ in 0..4 {
-            let n = self.tm.subst_deep(g, &map, &mut HashMap::new());
+            let n = self.tm.subst_deep_with(g, &map, &mut FxHashMap::default());
             if n == g {
                 break;
             }
@@ -1252,7 +1252,7 @@ impl Ctx {
         }
         while let Some(c) = self.merged_choice(t) {
             let d = self.branch(c)?;
-            let r = self.tm.resolve(t, c, d, &mut HashMap::new());
+            let r = self.tm.resolve_in(t, c, d, &mut FxHashMap::default());
             if r == t {
                 // (A choice where `resolve` does not look: left as it is.)
                 break;
@@ -1294,14 +1294,14 @@ impl Ctx {
                 Node::Not(a) => (a, false),
                 _ => (c, true),
             };
-            goal = self.tm.resolve(goal, c, v, &mut HashMap::new());
+            goal = self.tm.resolve_in(goal, c, v, &mut FxHashMap::default());
         }
         goal
     }
 
     /// The condition of a merged region that a choice inside `t` is made on.
     fn merged_choice(&self, t: T) -> Option<T> {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) || seen.len() > 4096 {
@@ -1435,7 +1435,7 @@ impl Ctx {
     /// Whether a term multiplies or divides values that are not constants (a question about it
     /// costs the prover a multiplier circuit), or is too large to tell.
     fn arithmetic(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -1612,7 +1612,7 @@ impl Ctx {
 
     /// Does the term depend on what a call left in a register it may clobber?
     pub fn mentions_garbage(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) || seen.len() > 2000 {
@@ -1763,10 +1763,10 @@ impl Ctx {
         // Inside each side the condition is decided: earlier choices on it go, so that
         // the two executors arrive at the same term for the same value.
         if self.join_memo.0 != cond {
-            self.join_memo = (cond, HashMap::new(), HashMap::new());
+            self.join_memo = (cond, FxHashMap::default(), FxHashMap::default());
         }
-        let a = self.tm.resolve(a, cond, true, &mut self.join_memo.1);
-        let b = self.tm.resolve(b, cond, false, &mut self.join_memo.2);
+        let a = self.tm.resolve_in(a, cond, true, &mut self.join_memo.1);
+        let b = self.tm.resolve_in(b, cond, false, &mut self.join_memo.2);
         Some(self.tm.ite(cond, a, b))
     }
 
@@ -2215,7 +2215,7 @@ impl Ctx {
 
     /// Does `t` depend on the contents of never-written private memory (an indeterminate value)?
     pub fn mentions_uninit(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -2236,7 +2236,7 @@ impl Ctx {
         if self.unspecified.is_empty() {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -2252,7 +2252,7 @@ impl Ctx {
 
     /// Is `x` a subterm of `t`?
     pub fn mentions(&self, t: T, x: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(y) = stack.pop() {
             if y == x {
@@ -2269,7 +2269,7 @@ impl Ctx {
     /// Is `t` computed only from the function's inputs: no value read from memory, returned by
     /// a call or otherwise created while the path ran?
     pub fn pristine(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(y) = stack.pop() {
             if !seen.insert(y) {
@@ -2285,7 +2285,7 @@ impl Ctx {
 
     /// Does `t` mention the address of a private object whose place in the binary is unknown?
     pub fn mentions_unbound_private(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -2327,7 +2327,7 @@ impl Ctx {
     /// was loaded from, and is not looked into.
     pub fn address_bases(&self, t: T) -> Vec<T> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
@@ -2348,7 +2348,7 @@ impl Ctx {
 
     /// Does `t` mention the address of a private object?
     pub fn mentions_private(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
