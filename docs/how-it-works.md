@@ -389,10 +389,14 @@ binary replaced by a closed form is proved by showing that the binary's
 value satisfies the recurrence (each recursive call is given the value the
 binary's code computes on its arguments) — as far as the prover can show it:
 linear forms are proved, products such as clang's `n * (n - 1) / 2` are
-beyond it. Vectorised loops (gcc `-O3` sums bytes a word at a time), loops
-replaced by a closed form or a library call, callees whose callers rely on
-registers the callee happens not to clobber (gcc's `-fipa-ra`), and mutual
-recursion are explored to a bound and
+beyond it. A caller may rely on the registers a callee of its translation
+unit happens not to clobber (gcc's `-fipa-ra` keeps a pointer in `r0` across
+such a call): after a call, a caller-saved register keeps its value when every
+path of the code the call reaches (in the image, a routine that is not weak,
+without calls, loops or more than a few dozen paths) returns with it unchanged;
+otherwise the callee is followed on both sides. Vectorised loops (gcc `-O3`
+sums bytes a word at a time), loops replaced by a closed form or a library
+call, and mutual recursion are explored to a bound and
 reported `BOUNDED`; the text after the limit says what stopped the proof by
 induction (`induction exposed-local`, `step-failed`, `budget`,
 `no-source-loop`, ..., with the detail of the attempt that got furthest). A

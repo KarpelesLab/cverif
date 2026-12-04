@@ -492,7 +492,8 @@ struct Job<'a> {
     rt_cands: std::rc::Rc<[(u32, u8)]>,
     /// Where the binary keeps those it models; None until decided (see `rt_probe`).
     rt_map: std::cell::RefCell<Option<RtMap>>,
-    /// Routines written in assembly: the caller-saved registers each provably leaves alone.
+    /// Routines of the program the binary calls, by address: the caller-saved registers each
+    /// provably leaves alone (`code_keeps`).
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
     /// Recursive calls have the value the binary's code computes (see `CExec::machine_model`).
     self_model: bool,
@@ -799,26 +800,38 @@ fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: Stri
     }
 }
 
-/// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
-/// found them, as a bit mask.
+/// The caller-saved registers that the routine at `addr` leaves as it found them, as a bit
+/// mask: those that every path of its code from its entry to its return leaves unchanged.
 ///
-/// A compiler that sees the routine in the same translation unit knows from the clobber lists
-/// of its assembly statements which registers survive a call to it, and its callers rely on
-/// that (gcc's `-fipa-ra`).  The registers counted here are those the routine's actual code
-/// leaves unchanged on its one path from entry to return; a routine that branches on its
-/// inputs, calls out or cannot be followed keeps nothing.
+/// A compiler that sees the routine (in the same translation unit, or the clobber lists of an
+/// assembly routine's statements) knows which registers survive a call to it, and its callers
+/// rely on that (gcc's `-fipa-ra`).  What is counted here is a property of the code the call
+/// reaches in the image, whatever the source says the routine does: every path of that code
+/// is run, and a register is kept only if it holds the value it had at the entry wherever the
+/// code returns with the stack pointer as it was.  The routine's code is its symbol's extent;
+/// a routine that calls out or jumps out of it, has more paths than a few dozen, a loop, or
+/// code that cannot be followed keeps nothing.  This is sound because the call executes
+/// exactly that code (the address is the one the binary branches to, in the image every
+/// proof is about, and a weak routine, which the link may replace, is never analysed), and
+/// the paths run
+/// include every one the code can take: a path no input takes only removes registers.
 ///
 /// With `certify`, the solver's answers on the way are checked like those of a proof: a
 /// rejected one is no answer, and the routine then keeps nothing.
-fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
-    // (one path without decisions: the run stops at the first branch that needs one)
+fn code_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
+    const MAX_PATHS: usize = 32;
+    let Some(end) = image.func_at(addr).map(|s| addr.wrapping_add(s.size.max(2))) else {
+        return 0;
+    };
     let mut ctx = Ctx::new(Limits {
-        max_depth: 0,
+        max_depth: 12,
+        max_steps: 2_000,
         ..Limits::default()
     });
     if certify {
         ctx.prover = crate::bv::Prover::configured(false, true);
     }
+    ctx.set_budget(20_000, ctx.max_terms, None);
     let mut regs = [0 as T; 16];
     for (i, r) in regs.iter_mut().enumerate().take(13) {
         *r = ctx.named_sym(&format!("r{i}"), 32);
@@ -826,16 +839,37 @@ fn asm_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
     regs[13] = ctx.private_base("SP0");
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
-    let mut m = Machine::new(&mut ctx, addr, regs);
-    m.set_profile(image);
-    let classify = |_: u32| Callee::External("?".into());
-    match m.run(&mut ctx, image, regs[14], &classify) {
-        Ok(Exit::Return) if ctx.decisions.is_empty() && m.regs[13] == regs[13] => [0usize, 1, 2, 3, 12]
-            .into_iter()
-            .filter(|&i| m.regs[i] == regs[i])
-            .fold(0, |mask, i| mask | 1 << i),
-        _ => 0,
+    let mut keep: u16 = [0usize, 1, 2, 3, 12].into_iter().fold(0, |mask, i| mask | 1 << i);
+    for _ in 0..MAX_PATHS {
+        ctx.restart(&[]);
+        let mut m = Machine::new(&mut ctx, addr, regs);
+        m.set_profile(image);
+        // (a branch inside the routine is followed, anything else stops the path)
+        let classify = |a: u32| {
+            if a >= addr && a < end {
+                Callee::Internal
+            } else {
+                Callee::External("?".into())
+            }
+        };
+        match m.run(&mut ctx, image, regs[14], &classify) {
+            Ok(Exit::Return) if m.regs[13] == regs[13] => {
+                for i in [0usize, 1, 2, 3, 12] {
+                    if m.regs[i] != regs[i] {
+                        keep &= !(1 << i);
+                    }
+                }
+            }
+            _ => return 0,
+        }
+        if ctx.prover.cert.failure.is_some() {
+            return 0;
+        }
+        if keep == 0 || !ctx.next_path() {
+            return keep;
+        }
     }
+    0
 }
 
 /// Calls that may return a second time (`setjmp`, MicroPython's `nlr_push`).
@@ -4148,18 +4182,16 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                 };
                 after_call(ctx, job, &esc, &mut m, ev, k - 1)?;
-                // A routine written in assembly in this program: its callers may rely on the
-                // registers its code does not touch.
-                // (The code analysed is the code this call reaches: two routines may share a name.)
-                let keeps = match (
-                    p.funcs.iter().find(|f| f.opaque && *f.name == *base_name(&name)),
-                    called,
-                ) {
-                    (Some(_), Some(addr)) if !job.image.meta.weak_funcs.contains(&name) => *job
+                // A routine of this program (written in assembly, or in C in the same
+                // translation unit): its callers may rely on the registers its code does not
+                // touch.  (The code analysed is the code this call reaches: two routines may
+                // share a name.  A weak one may be replaced by another at link time.)
+                let keeps = match (p.funcs.iter().any(|f| *f.name == *base_name(&name)), called) {
+                    (true, Some(addr)) if !job.image.meta.weak_funcs.contains(&name) => *job
                         .asm_keeps
                         .borrow_mut()
                         .entry(addr)
-                        .or_insert_with(|| asm_keeps(job.image, addr, job.certify)),
+                        .or_insert_with(|| code_keeps(job.image, addr, job.certify)),
                     _ => 0,
                 };
                 let before = m.regs;
