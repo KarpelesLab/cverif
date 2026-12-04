@@ -488,6 +488,48 @@ impl Cut {
             || !self.ct_fail_m.is_empty()
             || self.ct_fail_world
     }
+
+    /// What the arrivals of the current round refuted so far (see `restore_refutations`).
+    fn refutations(&self) -> Refutations {
+        Refutations {
+            c: self.fail_c.clone(),
+            m: self.fail_m.clone(),
+            facts: self.fail_facts.clone(),
+            vfacts: self.fail_vfacts.clone(),
+            pred: self.fail_pred,
+            world: self.fail_world,
+            ct_c: self.ct_fail_c.clone(),
+            ct_m: self.ct_fail_m.clone(),
+            ct_world: self.ct_fail_world,
+        }
+    }
+
+    /// Forget what was refuted since `refutations` returned `r`.  (Only ever less is refuted:
+    /// the relation stays at least as weak as the arrivals kept say.)
+    fn restore_refutations(&mut self, r: Refutations) {
+        self.fail_c = r.c;
+        self.fail_m = r.m;
+        self.fail_facts = r.facts;
+        self.fail_vfacts = r.vfacts;
+        self.fail_pred = r.pred;
+        self.fail_world = r.world;
+        self.ct_fail_c = r.ct_c;
+        self.ct_fail_m = r.ct_m;
+        self.ct_fail_world = r.ct_world;
+    }
+}
+
+/// The refutations of a round recorded in a `Cut`.
+struct Refutations {
+    c: BTreeSet<(usize, usize)>,
+    m: BTreeSet<(usize, usize)>,
+    facts: BTreeSet<usize>,
+    vfacts: BTreeSet<usize>,
+    pred: bool,
+    world: bool,
+    ct_c: BTreeSet<usize>,
+    ct_m: BTreeSet<usize>,
+    ct_world: bool,
 }
 
 fn fail(what: &str) -> Stop {
@@ -4764,10 +4806,26 @@ fn attempt_in(
                                 }
                                 None => return Err(fail("the two sides arrive at different loops")),
                                 Some(j) => {
-                                    if !end.rt_readers.is_empty() {
-                                        rt_arrivals.push((j, std::mem::take(&mut end.rt_readers)));
+                                    let readers = std::mem::take(&mut end.rt_readers);
+                                    let before = cuts[j].refutations();
+                                    let r = arrive(ctx, job, &mut cuts[j], &mut end);
+                                    // A difference at the arrival on a path where the order of
+                                    // evaluation the language leaves open could be told apart
+                                    // (`f()->x = a[i]`, with the call able to write `a[i]` as
+                                    // far as anyone knows): the path's subtree again in the
+                                    // other order, as for a difference inside the segment (see
+                                    // `Ctx::flip_order`).  Either order is the source's
+                                    // behaviour; every path of the subtree still has to
+                                    // arrive or leave correctly in the order chosen.  What the
+                                    // arrival refuted in the order dropped is forgotten.
+                                    if matches!(r, Err(Stop::Mismatch(..))) && ctx.flip_order() {
+                                        cuts[j].restore_refutations(before);
+                                        continue;
                                     }
-                                    match arrive(ctx, job, &mut cuts[j], &mut end) {
+                                    if !readers.is_empty() {
+                                        rt_arrivals.push((j, readers));
+                                    }
+                                    match r {
                                         Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
                                             pending.get_or_insert(e);
                                         }
@@ -5164,6 +5222,11 @@ fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
 /// reached about as often on the explored path, best first.
 fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, stage: usize) -> Vec<Pair> {
     let mut pairs: Vec<(usize, Pair)> = Vec::new();
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        let c: Vec<(usize, u32)> = ex.c.iter().map(|s| (s.block, s.nev)).collect();
+        let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
+        eprintln!("loop cands {:x?}: source {c:x?} binary {m:x?}", l.cands);
+    }
     for (order, &block) in l.cands.iter().enumerate() {
         let nc = ex.c.iter().filter(|s| s.block == block).count();
         if nc == 0 {
@@ -5340,10 +5403,18 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!(
-            "loops: {} of its own, {} inside callees, call stacks {:?}",
+            "loops: {} of its own, {} inside callees, call stacks {:?} ({:?})",
             own.len(),
             inlined.len(),
-            chains.sites
+            chains.sites,
+            chains
+                .frames
+                .iter()
+                .map(|f| f
+                    .iter()
+                    .map(|x| &*job.prog.funcs[x.fid as usize].name)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
         );
     }
     if own.is_empty() && inlined.is_empty() {
