@@ -7168,6 +7168,32 @@ fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl 
         .collect()
 }
 
+/// [`run_jobs`], starting the items in decreasing order of `size` (an estimate of the work
+/// each takes; ties in their order): a long one started last would keep the others waiting
+/// for it.  The results are in the order of the items, as with `run_jobs`.
+fn run_largest_first<R: Send>(
+    items: &[u32],
+    jobs: usize,
+    size: impl Fn(u32) -> u32,
+    work: impl Fn(u32) -> R + Sync,
+) -> Vec<R> {
+    let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(size(items[i as usize])));
+    let outs = run_jobs(&order, jobs, |i| work(items[i as usize]));
+    let mut slots: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    for (i, o) in order.into_iter().zip(outs) {
+        slots[i as usize] = Some(o);
+    }
+    slots.into_iter().map(|o| o.expect("every item was run")).collect()
+}
+
+/// Size in bytes of the code the function `fid` is bound to (0 if none).
+fn code_size(image: &Image, env: &CEnv, fid: u32) -> u32 {
+    (env.func_addr[fid as usize])
+        .and_then(|a| image.func_at(a))
+        .map_or(0, |s| s.size)
+}
+
 /// Where source functions and objects are in the image, decided outside the symbol table
 /// (by discovery): (index in `Program::funcs` / `Program::globals`, address).
 #[derive(Clone, Debug, Default)]
@@ -7557,7 +7583,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let (mut outs, contracts) = std::thread::scope(|s| {
         let contracts =
             defer_library.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
-        let outs = run_jobs(&todo, opts.jobs, one);
+        let outs = run_largest_first(&todo, opts.jobs, |fid| code_size(image, &env, fid), one);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts)
     });
