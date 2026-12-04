@@ -1353,8 +1353,12 @@ impl Ctx {
         if self.private_bases.contains(&addr) {
             return Some(addr);
         }
-        let (ts, _) = self.tm.linear(addr);
-        ts.iter().map(|x| x.0).find(|t| self.private_bases.contains(t))
+        // (The terms of `linear(addr)`, without building them: a term that is not a sum is
+        // its only term, just looked up.)
+        match self.tm.node(addr) {
+            Node::Sum(ts, _) => ts.iter().map(|x| x.0).find(|t| self.private_bases.contains(t)),
+            _ => None,
+        }
     }
 
     #[track_caller]
@@ -1397,9 +1401,20 @@ impl Ctx {
         };
         // Drop older writes that this one fully covers.
         let tm = &mut self.tm;
+        // (`const_diff(e.addr, addr)` for every entry, with `-addr` built once, when first
+        // needed: the same terms, in the same order.)
+        let mut neg_addr = None;
+        let mut const_diff = |tm: &mut crate::term::Terms, a: T| {
+            if a == addr {
+                return Some(0);
+            }
+            let nb = *neg_addr.get_or_insert_with(|| tm.neg(addr));
+            let d = tm.add(a, nb);
+            tm.as_const(d)
+        };
         log.retain(|e| {
             e.havoc.is_some()
-                || match tm.const_diff(e.addr, addr) {
+                || match const_diff(tm, e.addr) {
                     Some(d) => {
                         let d = d as u32 as i32 as i64;
                         !(d >= 0 && d + e.size as i64 <= size as i64)

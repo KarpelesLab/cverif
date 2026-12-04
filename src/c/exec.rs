@@ -1891,7 +1891,7 @@ impl<'a> CEnv<'a> {
         if ctx.region(addr).is_some() {
             return ctx.tm.load(UNINIT_EPOCH, addr, size);
         }
-        let (_, k) = ctx.tm.linear(addr);
+        let k = ctx.tm.offset(addr);
         if self.in_rom(k as u32) {
             if let Some(a) = ctx.unique_value(addr)
                 && let Some(v) = self.rom_read(a as u32, size)

@@ -272,6 +272,29 @@ impl Terms {
         }
     }
 
+    /// The constant of [`Terms::linear`].
+    pub fn offset(&self, t: T) -> u64 {
+        match self.node(t) {
+            Node::Const(v) | Node::Sum(_, v) => *v,
+            _ => 0,
+        }
+    }
+
+    /// [`Terms::linear`], the terms appended to `out`; returns the constant.
+    fn linear_into(&self, t: T, out: &mut Vec<(T, u64)>) -> u64 {
+        match self.node(t) {
+            Node::Const(v) => *v,
+            Node::Sum(ts, k) => {
+                out.extend_from_slice(ts);
+                *k
+            }
+            _ => {
+                out.push((t, 1));
+                0
+            }
+        }
+    }
+
     #[track_caller]
     pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
@@ -304,13 +327,19 @@ impl Terms {
             terms = flat;
         }
         terms.sort_unstable_by_key(|x| x.0);
-        let mut out: Vec<(T, u64)> = Vec::with_capacity(terms.len());
-        for (t, c) in terms {
-            match out.last_mut() {
-                Some(last) if last.0 == t => last.1 = last.1.wrapping_add(c) & m,
-                _ => out.push((t, c & m)),
+        // Like terms combined, in place.
+        let mut out = terms;
+        let mut j = 0;
+        for i in 0..out.len() {
+            let (t, c) = out[i];
+            if j > 0 && out[j - 1].0 == t {
+                out[j - 1].1 = out[j - 1].1.wrapping_add(c) & m;
+            } else {
+                out[j] = (t, c & m);
+                j += 1;
             }
         }
+        out.truncate(j);
         out.retain(|x| x.1 != 0);
         let k = k & m;
         if out.is_empty() {
@@ -568,9 +597,15 @@ impl Terms {
     pub fn add(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("add", w, b);
-        let (mut ta, ka) = self.linear(a);
-        let (tb, kb) = self.linear(b);
-        ta.extend(tb);
+        // (`linear` of both operands into one vector: what `mk_sum` is given is the same.)
+        let n = |t: T| match self.node(t) {
+            Node::Const(_) => 0,
+            Node::Sum(ts, _) => ts.len(),
+            _ => 1,
+        };
+        let mut ta = Vec::with_capacity(n(a) + n(b));
+        let ka = self.linear_into(a, &mut ta);
+        let kb = self.linear_into(b, &mut ta);
         self.mk_sum(w, ta, ka.wrapping_add(kb))
     }
 
