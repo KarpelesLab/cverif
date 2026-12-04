@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod borrow;
 pub mod callers;
+pub mod ccdb;
 pub mod exec;
 pub mod lex;
 pub mod lower;
@@ -26,6 +27,44 @@ pub struct Options {
     pub short_enums: Option<bool>,
     /// The compiler and architecture whose predefined macros the preprocessor provides.
     pub target: target::Target,
+    /// `-std=` given to cverif, as a `__STDC_VERSION__` value: for every unit, in place of
+    /// what the image records (a unit's own options in `per_file` still come first).
+    pub std: Option<u32>,
+    /// `-ffreestanding` (`Some(false)`) or `-fhosted` given to cverif, likewise.
+    pub hosted: Option<bool>,
+    /// The compile units the image's debug information describes, with their producers:
+    /// a source file whose unit is found there is read with that unit's options (its
+    /// `-std=`, `-O`, `-ffreestanding`) rather than the image-wide ones.
+    pub units: Vec<crate::lines::CompUnit>,
+    /// Options of single source files (from a compilation database), by path: these come
+    /// before the ones above, which apply to every file.
+    pub per_file: Vec<(PathBuf, UnitOptions)>,
+}
+
+/// How one translation unit was compiled: what its command line says to the preprocessor.
+#[derive(Default, Clone, Debug)]
+#[non_exhaustive]
+pub struct UnitOptions {
+    /// The compiler's working directory: relative names are taken from it.
+    pub directory: Option<PathBuf>,
+    /// The source file as the compiler was given it (what `__FILE__` says).
+    pub file: Option<PathBuf>,
+    /// `-I`, then `-isystem`, then `-idirafter` directories, as given.
+    pub include_dirs: Vec<PathBuf>,
+    /// `-iquote` directories.
+    pub quote_dirs: Vec<PathBuf>,
+    /// `-D` and `-U` in command-line order; `None` undefines.
+    pub defines: Vec<(String, Option<String>)>,
+    /// `-include` files.
+    pub forced_includes: Vec<PathBuf>,
+    /// `-imacros` files.
+    pub macro_includes: Vec<PathBuf>,
+    /// `-std=`: `Some(None)` for a standard without `__STDC_VERSION__` (C89/C90).
+    pub std: Option<Option<u32>>,
+    /// `-std=c..` or `-ansi` rather than `-std=gnu..`.
+    pub strict_ansi: Option<bool>,
+    /// `-ffreestanding` / `-fhosted`.
+    pub hosted: Option<bool>,
 }
 
 impl Options {
@@ -35,6 +74,7 @@ impl Options {
         Options {
             short_enums: image.short_enums,
             target: target::Target::for_image(image),
+            units: image.units.clone(),
             ..Default::default()
         }
     }
@@ -45,6 +85,7 @@ impl Options {
     pub fn with_target(&self, image: &crate::image::Image) -> Options {
         let mut o = self.clone();
         o.target = target::Target::for_image(image);
+        o.units = image.units.clone();
         if o.short_enums.is_none() {
             o.short_enums = image.short_enums;
         }
@@ -99,23 +140,75 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
+    prog.hosted = opts.hosted;
     let mut externs = parse::Externs::default();
-    let target = opts.target.predefines();
-    let defs: Vec<(String, Option<String>)> = opts
+    let global_defs: Vec<(String, Option<String>)> = opts
         .defines
         .iter()
         .map(|(k, v)| (k.clone(), Some(v.clone())))
         .chain(opts.undefines.iter().map(|k| (k.clone(), None)))
         .collect();
+    let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
     type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>), (Option<usize>, String)>;
     let preprocess = |index: usize| -> Pre {
-        let mut pp =
-            lex::Preprocessor::new(opts.include_dirs.clone(), &target, &defs).map_err(|e| (None, fmt_err(&[], &e)))?;
-        pp.set_file_name_macro(opts.target.has_file_name_macro());
+        let path = &paths[index];
+        let unit = (opts.per_file.iter())
+            .find(|(p, _)| p == path)
+            .map_or(&none, |(_, u)| u);
+        // The predefined macros of the unit's target: what the image says as a whole, what
+        // the unit's own compile unit records, what cverif was told, what the unit's own
+        // command line says; later ones win.
+        let mut target = opts.target.clone();
+        if let Some(producer) = target::unit_producer(&opts.units, path) {
+            target = target.for_unit(producer);
+        }
+        if opts.std.is_some() {
+            target.stdc_version = opts.std;
+        }
+        if opts.hosted.is_some() {
+            target.hosted = opts.hosted;
+        }
+        let mut defs: Vec<(String, Option<String>)> = Vec::new();
+        match unit.std {
+            Some(Some(v)) => target.stdc_version = Some(v),
+            Some(None) => defs.push(("__STDC_VERSION__".into(), None)),
+            None => {}
+        }
+        if let Some(s) = unit.strict_ansi {
+            target.strict_ansi = s;
+        }
+        if unit.hosted.is_some() {
+            target.hosted = unit.hosted;
+        }
+        defs.extend(unit.defines.iter().cloned());
+        // (cverif's own -D and -U override everything.)
+        defs.extend(global_defs.iter().cloned());
+        // Names relative to the unit's working directory stay relative (they are what
+        // `__FILE__` says); cverif's own are relative to the current directory.
+        let here = |p: &PathBuf| match (&unit.directory, std::env::current_dir()) {
+            (Some(_), Ok(cwd)) if p.is_relative() => cwd.join(p),
+            _ => p.clone(),
+        };
+        let dirs: Vec<PathBuf> = (unit.include_dirs.iter().cloned())
+            .chain(opts.include_dirs.iter().map(here))
+            .collect();
+        let forced: Vec<PathBuf> = (unit.forced_includes.iter().cloned())
+            .chain(opts.forced_includes.iter().map(here))
+            .collect();
+        // (Bad options of cverif's own are no unit's fault.)
+        let at = (!std::ptr::eq(unit, &none)).then_some(index);
+        let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
+        pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_quote_dirs(unit.quote_dirs.clone());
+        if let Some(d) = &unit.directory {
+            pp.set_work_dir(d.clone());
+        }
+        pp.macro_files(&unit.macro_includes)
+            .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
         let toks = pp
-            .preprocess_file(&paths[index], &opts.forced_includes)
+            .preprocess_file(unit.file.as_ref().unwrap_or(path), &forced)
             .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
         Ok((toks, pp.files.clone()))
     };

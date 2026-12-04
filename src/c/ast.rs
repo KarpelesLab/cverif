@@ -646,6 +646,10 @@ pub struct Program {
     pub secret_params: HashMap<Rc<str>, std::collections::BTreeSet<usize>>,
     /// Objects declared `__attribute__((cverif_secret))`: their contents are secret.
     pub secret_globals: std::collections::HashSet<Rc<str>>,
+    /// The program was declared freestanding (`Some(false)`) or hosted by the user
+    /// (`-ffreestanding`, `-fhosted`), in place of what the image records: library functions
+    /// keep their standard meaning only in a hosted program.
+    pub hosted: Option<bool>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,

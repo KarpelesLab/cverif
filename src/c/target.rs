@@ -33,6 +33,8 @@ pub struct Target {
     pub stdc_version: Option<u32>,
     /// A hosted implementation (no `-ffreestanding` recorded).
     pub hosted: Option<bool>,
+    /// `-std=c..` or `-ansi` recorded (not `-std=gnu..`): `__STRICT_ANSI__`.
+    pub strict_ansi: bool,
     pub hard_float: bool,
 }
 
@@ -334,42 +336,10 @@ impl Target {
                 t.compiler = compiler_of(text);
             }
         }
-        let flags: Vec<&str> = image
-            .producer
-            .iter()
-            .chain(&image.meta.producers)
-            .filter(|p| p.contains(" -"))
-            .flat_map(|p| p.split_whitespace())
+        let producers: Vec<&str> = (image.producer.iter().chain(&image.meta.producers))
+            .map(String::as_str)
             .collect();
-        for f in &flags {
-            match *f {
-                "-O0" => t.optimize = Some(false),
-                "-Os" | "-Oz" => (t.optimize, t.optimize_size) = (Some(true), true),
-                "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => (t.optimize, t.optimize_size) = (Some(true), false),
-                _ => {}
-            }
-            if let Some(std) = f.strip_prefix("-std=") {
-                t.stdc_version = stdc_version(std.trim_start_matches("gnu").trim_start_matches('c'));
-            }
-        }
-        // Freestanding only if every unit that records its flags was built that way: one
-        // producer string is not known to be the one of the unit being read.
-        let mut recorded = (image.producer.iter().chain(&image.meta.producers)).filter(|p| p.contains(" -"));
-        if !flags.is_empty() {
-            t.hosted = Some(!recorded.all(|p| {
-                p.split_whitespace()
-                    .any(|f| f == "-ffreestanding" || f == "-fno-builtin")
-            }));
-        }
-        // GCC names the language in the producer string even without -std: "GNU C99 ...".
-        if t.stdc_version.is_none() {
-            t.stdc_version = image
-                .producer
-                .iter()
-                .chain(&image.meta.producers)
-                .find_map(|p| p.strip_prefix("GNU C"))
-                .and_then(|r| stdc_version(r.split(' ').next().unwrap_or("")));
-        }
+        t.apply_records(&producers);
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
         // A core the user named (`--cpu`) replaces what the attributes say.
@@ -389,6 +359,61 @@ impl Target {
             );
         }
         t.thumb1 = matches!(t.arch.as_deref(), Some("v6-M" | "v6S-M" | "v8-M.baseline"));
+        t
+    }
+
+    /// What producer strings say about the options of the build: optimisation, `-std=` (or
+    /// the language GCC names), `-ffreestanding`.  With several producers (several units),
+    /// the last optimisation and standard recorded win, and the build is freestanding only
+    /// if every unit that records its flags was built that way.
+    fn apply_records(&mut self, producers: &[&str]) {
+        let flags: Vec<&str> = (producers.iter())
+            .filter(|p| p.contains(" -"))
+            .flat_map(|p| p.split_whitespace())
+            .collect();
+        let mut std = None;
+        for f in &flags {
+            match *f {
+                "-O0" => self.optimize = Some(false),
+                "-Os" | "-Oz" => (self.optimize, self.optimize_size) = (Some(true), true),
+                "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => {
+                    (self.optimize, self.optimize_size) = (Some(true), false)
+                }
+                _ => {}
+            }
+            if let Some(s) = f.strip_prefix("-std=") {
+                std = stdc_version(s.trim_start_matches("gnu").trim_start_matches('c'));
+                self.strict_ansi = s.starts_with('c') || s.starts_with("iso");
+            } else if *f == "-ansi" {
+                self.strict_ansi = true;
+            }
+        }
+        // (One producer string is not known to be the one of the unit being read.)
+        let mut recorded = producers.iter().filter(|p| p.contains(" -"));
+        if !flags.is_empty() {
+            self.hosted = Some(!recorded.all(|p| {
+                p.split_whitespace()
+                    .any(|f| f == "-ffreestanding" || f == "-fno-builtin")
+            }));
+        }
+        // GCC names the language in the producer string even without -std: "GNU C99 ...".
+        let std = std.or_else(|| {
+            (producers.iter())
+                .find_map(|p| p.strip_prefix("GNU C"))
+                .and_then(|r| stdc_version(r.split(' ').next().unwrap_or("")))
+        });
+        if std.is_some() {
+            self.stdc_version = std;
+        }
+    }
+
+    /// This (image-wide) target for one translation unit whose own compile unit records
+    /// `producer`: the options of that unit (its `-std=`, `-O`, `-ffreestanding`) replace
+    /// what the image as a whole says.  Units of one image are often built with different
+    /// options (a vendor library with `-std=c99`, the rest with `-std=gnu11`).
+    pub fn for_unit(&self, producer: &str) -> Target {
+        let mut t = self.clone();
+        t.apply_records(&[producer]);
         t
     }
 
@@ -454,8 +479,11 @@ impl Target {
         if let Some(v) = self.stdc_version {
             def("__STDC_VERSION__", &format_args!("{v}L"));
         }
-        if let Some(h) = self.hosted {
-            def("__STDC_HOSTED__", &(h as u32));
+        // A compiler is hosted unless told `-ffreestanding`: also when nothing is recorded
+        // (a raw image), as the verifier then assumes too.
+        def("__STDC_HOSTED__", &((self.hosted != Some(false)) as u32));
+        if self.strict_ansi {
+            def("__STRICT_ANSI__", &1);
         }
         if self.hard_float {
             def("__ARM_PCS_VFP", &1);
@@ -506,5 +534,75 @@ fn stdc_version(std: &str) -> Option<u32> {
         "17" | "18" => 201710,
         "23" | "2x" => 202311,
         _ => return None,
+    })
+}
+
+/// The producer recorded for the compile unit of the source file `path`, when debug
+/// information names a unit for it: the unit's file (made absolute with its directory) is
+/// the path, or failing that one of the two ends the other (a unit built as `src/x.c` from
+/// some directory, the source given here as `/checkout/src/x.c`).  None when no unit
+/// matches, or when units that match record different producers.
+pub fn unit_producer<'a>(units: &'a [crate::lines::CompUnit], path: &std::path::Path) -> Option<&'a str> {
+    fn parts(p: &str) -> Vec<&str> {
+        let mut v: Vec<&str> = Vec::new();
+        for c in p.split(['/', '\\']) {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    v.pop();
+                }
+                _ => v.push(c),
+            }
+        }
+        v
+    }
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let full = full.to_string_lossy().into_owned();
+    let mine = parts(&full);
+    let ends = |a: &[&str], b: &[&str]| !a.is_empty() && b.ends_with(a);
+    let pick = |exact: bool| -> Option<Option<&'a str>> {
+        let mut found: Option<&'a str> = None;
+        for u in units.iter().filter(|u| !u.producer.is_empty()) {
+            let theirs_full = if u.name.starts_with('/') || u.comp_dir.is_empty() {
+                u.name.clone()
+            } else {
+                format!("{}/{}", u.comp_dir, u.name)
+            };
+            let (theirs_full, theirs) = (parts(&theirs_full), parts(&u.name));
+            let hit = if exact {
+                theirs_full == mine
+            } else {
+                ends(&theirs, &mine) || ends(&mine, &theirs_full)
+            };
+            if hit {
+                match found {
+                    Some(p) if p != u.producer => return Some(None),
+                    _ => found = Some(&u.producer),
+                }
+            }
+        }
+        found.map(Some)
+    };
+    pick(true).or_else(|| pick(false)).flatten()
+}
+
+/// The `__STDC_VERSION__` of a `-std=` value: `Some(None)` for a standard that does not
+/// define it (C89 / C90), None for a name that is no C standard.
+pub fn std_value(std: &str) -> Option<Option<u32>> {
+    Some(match std {
+        "c89" | "c90" | "gnu89" | "gnu90" | "iso9899:1990" => None,
+        "iso9899:199409" => Some(199409),
+        "iso9899:1999" | "iso9899:199x" => Some(199901),
+        "iso9899:2011" => Some(201112),
+        "iso9899:2017" | "iso9899:2018" => Some(201710),
+        "iso9899:2024" => Some(202311),
+        _ => {
+            let v = std.strip_prefix("gnu").or_else(|| std.strip_prefix('c'))?;
+            Some(stdc_version(v)?)
+        }
     })
 }

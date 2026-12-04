@@ -291,3 +291,210 @@ impl Lines {
         self.rows.is_empty()
     }
 }
+
+/// What the compile-unit entry of `.debug_info` says about one translation unit: the source
+/// file as the compiler was given it, its directory, and the compiler and its options
+/// (`DW_AT_producer`: GCC records `-std=`, `-O`, `-ffreestanding` there per unit).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompUnit {
+    pub name: String,
+    pub comp_dir: String,
+    pub producer: String,
+}
+
+/// The sections a compile-unit entry refers to, relocations applied.
+#[non_exhaustive]
+pub struct UnitSections<'a> {
+    pub info: &'a [u8],
+    pub abbrev: &'a [u8],
+    pub str: &'a [u8],
+    pub line_str: &'a [u8],
+    pub str_offsets: &'a [u8],
+}
+
+impl<'a> UnitSections<'a> {
+    pub fn new(info: &'a [u8], abbrev: &'a [u8], str: &'a [u8], line_str: &'a [u8], str_offsets: &'a [u8]) -> Self {
+        UnitSections {
+            info,
+            abbrev,
+            str,
+            line_str,
+            str_offsets,
+        }
+    }
+}
+
+/// The compile units of `.debug_info` (DWARF 2 to 5): the attributes of each unit's first
+/// entry that name it and its producer.  A unit that cannot be read is left out; nothing
+/// that is proved depends on these (they decide how a source file is preprocessed, as the
+/// compiler of that unit was told to).
+pub fn compile_units(s: &UnitSections) -> Vec<CompUnit> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= s.info.len() {
+        let mut r = Reader { d: s.info, p };
+        let Some(len) = r.u32() else { break };
+        if len == 0xffff_ffff || len == 0 {
+            break;
+        }
+        let end = (r.p + len as usize).min(s.info.len());
+        if let Some(u) = compile_unit(
+            &mut Reader {
+                d: &s.info[..end],
+                p: r.p,
+            },
+            s,
+        ) {
+            out.push(u);
+        }
+        p = end;
+    }
+    out
+}
+
+fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
+    let version = r.u16()?;
+    let (abbrev_off, addr_size) = match version {
+        2..=4 => {
+            let a = r.u32()? as usize;
+            (a, r.u8()?)
+        }
+        5 => {
+            let unit_type = r.u8()?;
+            if unit_type != 1 && unit_type != 3 {
+                return None; // DW_UT_compile and DW_UT_partial only
+            }
+            let size = r.u8()?;
+            (r.u32()? as usize, size)
+        }
+        _ => return None,
+    };
+    let code = r.uleb()?;
+    // Find the abbreviation of the first entry.
+    let mut a = Reader {
+        d: s.abbrev,
+        p: abbrev_off,
+    };
+    let specs: Vec<(u64, u64, i64)> = loop {
+        let c = a.uleb()?;
+        if c == 0 {
+            return None;
+        }
+        let _tag = a.uleb()?;
+        a.u8()?;
+        let mut specs = Vec::new();
+        loop {
+            let (at, form) = (a.uleb()?, a.uleb()?);
+            if at == 0 && form == 0 {
+                break;
+            }
+            let imp = if form == 0x21 { a.sleb()? } else { 0 };
+            specs.push((at, form, imp));
+        }
+        if c == code {
+            break specs;
+        }
+    };
+    enum V {
+        Str(String),
+        Strx(u64),
+        Num(u64),
+    }
+    let mut vals: Vec<(u64, V)> = Vec::new();
+    for (at, mut form, _) in specs {
+        if form == 0x16 {
+            form = r.uleb()?; // DW_FORM_indirect
+        }
+        let v = match form {
+            0x08 => V::Str(r.cstr()?),
+            0x0e => V::Str(cstr_at(s.str, r.u32()? as usize)?),
+            0x1f => V::Str(cstr_at(s.line_str, r.u32()? as usize)?),
+            0x1a => V::Strx(r.uleb()?),
+            0x25 => V::Strx(u64::from(r.u8()?)),
+            0x26 => V::Strx(u64::from(r.u16()?)),
+            0x27 => {
+                let lo = u64::from(r.u16()?);
+                V::Strx(lo | u64::from(r.u8()?) << 16)
+            }
+            0x28 => V::Strx(u64::from(r.u32()?)),
+            0x01 => {
+                r.skip(addr_size as usize)?;
+                V::Num(0)
+            }
+            0x0b | 0x11 | 0x0c | 0x29 => V::Num(u64::from(r.u8()?)),
+            0x05 | 0x12 | 0x2a => V::Num(u64::from(r.u16()?)),
+            0x2b => {
+                r.skip(3)?;
+                V::Num(0)
+            }
+            0x06 | 0x13 | 0x17 | 0x1c | 0x1d | 0x2c => V::Num(u64::from(r.u32()?)),
+            0x10 => {
+                if version == 2 {
+                    r.skip(addr_size as usize)?;
+                    V::Num(0)
+                } else {
+                    V::Num(u64::from(r.u32()?))
+                }
+            }
+            0x07 | 0x14 | 0x20 | 0x24 => {
+                r.skip(8)?;
+                V::Num(0)
+            }
+            0x1e => {
+                r.skip(16)?;
+                V::Num(0)
+            }
+            0x0d => V::Num(r.sleb()? as u64),
+            0x0f | 0x15 | 0x1b | 0x22 | 0x23 => V::Num(r.uleb()?),
+            0x19 | 0x21 => V::Num(0),
+            0x0a => {
+                let n = r.u8()? as usize;
+                r.skip(n)?;
+                V::Num(0)
+            }
+            0x03 => {
+                let n = r.u16()? as usize;
+                r.skip(n)?;
+                V::Num(0)
+            }
+            0x04 => {
+                let n = r.u32()? as usize;
+                r.skip(n)?;
+                V::Num(0)
+            }
+            0x09 | 0x18 => {
+                let n = r.uleb()? as usize;
+                r.skip(n)?;
+                V::Num(0)
+            }
+            _ => return None,
+        };
+        vals.push((at, v));
+    }
+    // DW_AT_str_offsets_base: where the unit's string offsets start (after the 8-byte header
+    // of the first contribution when the attribute is absent).
+    let base = vals
+        .iter()
+        .find_map(|(at, v)| match v {
+            V::Num(n) if *at == 0x72 => Some(*n as usize),
+            _ => None,
+        })
+        .unwrap_or(8);
+    let text = |at: u64| -> Option<String> {
+        vals.iter().find(|(a, _)| *a == at).and_then(|(_, v)| match v {
+            V::Str(t) => Some(t.clone()),
+            V::Strx(i) => {
+                let o = base.checked_add(*i as usize * 4)?;
+                let off = Reader { d: s.str_offsets, p: o }.u32()?;
+                cstr_at(s.str, off as usize)
+            }
+            V::Num(_) => None,
+        })
+    };
+    Some(CompUnit {
+        name: text(0x03)?,
+        comp_dir: text(0x1b).unwrap_or_default(),
+        producer: text(0x25).unwrap_or_default(),
+    })
+}

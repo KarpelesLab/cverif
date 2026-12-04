@@ -368,6 +368,13 @@ pub struct Preprocessor {
     base_file: Option<String>,
     /// `__FILE_NAME__` is predefined (GCC 12 and later, clang 9 and later).
     file_name_macro: bool,
+    /// The directory relative file names are taken from (the compiler's working directory
+    /// in a compilation database); file names keep the form the compiler saw, for
+    /// `__FILE__` and the messages.  None: the current directory.
+    work_dir: Option<PathBuf>,
+    /// Directories searched for `#include "..."` only (`-iquote`), after the including
+    /// file's own directory and before the others.
+    quote_dirs: Vec<PathBuf>,
 }
 
 struct Cond {
@@ -470,7 +477,7 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
 ];
 
 const PREDEFINED: &str = "\
-#define __STDC__ 1\n#define __STDC_VERSION__ 201710L\n#define __STDC_HOSTED__ 0\n#define __arm__ 1\n#define __thumb__ 1\n\
+#define __STDC__ 1\n#define __STDC_VERSION__ 201710L\n#define __STDC_HOSTED__ 1\n#define __arm__ 1\n#define __thumb__ 1\n\
 #define __thumb2__ 1\n#define __ARM_EABI__ 1\n#define __ARMEL__ 1\n#define __CHAR_UNSIGNED__ 1\n#define __ORDER_LITTLE_ENDIAN__ 1234\n\
 #define __ORDER_BIG_ENDIAN__ 4321\n#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__\n#define __SIZEOF_INT__ 4\n#define __SIZEOF_LONG__ 4\n\
 #define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_POINTER__ 4\n#define __SIZEOF_SIZE_T__ 4\n#define __CHAR_BIT__ 8\n\
@@ -507,6 +514,8 @@ impl Preprocessor {
             counter: 0,
             base_file: None,
             file_name_macro: true,
+            work_dir: None,
+            quote_dirs: Vec::new(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -527,6 +536,33 @@ impl Preprocessor {
     /// the branch the compiler took.
     pub fn set_file_name_macro(&mut self, on: bool) {
         self.file_name_macro = on;
+    }
+
+    /// Take relative file names (the source, `-I` directories, `#include`d files) from `dir`.
+    pub fn set_work_dir(&mut self, dir: PathBuf) {
+        self.work_dir = Some(dir);
+    }
+
+    /// Search `dirs` for quoted includes only (`-iquote`).
+    pub fn set_quote_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.quote_dirs = dirs;
+    }
+
+    /// Where the file named `p` is.
+    fn real(&self, p: &Path) -> PathBuf {
+        match &self.work_dir {
+            Some(d) if p.is_relative() => d.join(p),
+            _ => p.to_path_buf(),
+        }
+    }
+
+    /// Run the files of `-imacros`: their macros are kept, their text is not.
+    pub fn macro_files(&mut self, files: &[PathBuf]) -> Res<()> {
+        for f in files {
+            let toks = self.load(f, Loc::default())?;
+            self.sub_run(toks, Some(f.clone()), Loc::default())?;
+        }
+        Ok(())
     }
 
     pub fn file_name(&self, loc: Loc) -> String {
@@ -575,7 +611,7 @@ impl Preprocessor {
     }
 
     fn load(&mut self, path: &Path, loc: Loc) -> Res<Vec<Token>> {
-        let src = match std::fs::read(path) {
+        let src = match std::fs::read(self.real(path)) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => return err(loc, format!("cannot read {}: {e}", path.display())),
         };
@@ -599,11 +635,21 @@ impl Preprocessor {
         {
             cands.push(dir.join(name));
         }
+        if Path::new(name).is_absolute() {
+            return vec![PathBuf::from(name)];
+        }
+        // (`#include_next` goes on after the directory the current file was found in, among
+        // the quote directories too for a quoted include.)
+        let dirs: Vec<&PathBuf> = if angled {
+            self.include_dirs.iter().collect()
+        } else {
+            self.quote_dirs.iter().chain(&self.include_dirs).collect()
+        };
         let skip = match (next, dir) {
-            (true, Some(dir)) => self.include_dirs.iter().position(|d| d == dir).map_or(0, |i| i + 1),
+            (true, Some(dir)) => dirs.iter().position(|d| *d == dir).map_or(0, |i| i + 1),
             _ => 0,
         };
-        for d in self.include_dirs.iter().skip(skip) {
+        for d in dirs.into_iter().skip(skip) {
             cands.push(d.join(name));
         }
         cands
@@ -612,13 +658,13 @@ impl Preprocessor {
     fn has_include(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> bool {
         self.include_candidates(name, angled, next, cur)
             .iter()
-            .any(|c| c.is_file())
+            .any(|c| self.real(c).is_file())
             || BUILTIN_HEADERS.iter().any(|(n, _)| *n == name)
     }
 
     fn include(&mut self, name: &str, angled: bool, next: bool, cur: Option<&Path>, loc: Loc) -> Res<Vec<Token>> {
         for c in self.include_candidates(name, angled, next, cur) {
-            if c.is_file() {
+            if self.real(&c).is_file() {
                 if self.once.contains(&c) {
                     return Ok(Vec::new());
                 }

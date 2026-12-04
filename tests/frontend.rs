@@ -458,3 +458,203 @@ fn file_name_macros() {
     );
     assert!(matches!(status(&r, "levels"), Status::Mismatch(_)), "{}", describe(&r));
 }
+
+/// `__STDC_HOSTED__` is 1 unless the build was freestanding: GCC's own default, also when the
+/// image records nothing about its build (no debug information, a raw image), and 0 where
+/// the records say `-ffreestanding`.
+#[test]
+fn hosted_unless_recorded_freestanding() {
+    let src = write(
+        "fw_hosted.c",
+        "#if __STDC_HOSTED__\nint hosted(void) { return 1; }\n#else\nint hosted(void) { return 0; }\n#endif\n",
+    );
+    let build = |tag: &str, flags: &[&str]| -> Option<PathBuf> {
+        let obj = tmp(&format!("fw_hosted-{tag}.o"));
+        let out = cc_cache::output(
+            Command::new(GCC[0])
+                .args(&GCC[1..])
+                .args(["-O1", "-c"])
+                .args(flags)
+                .arg(&src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .ok()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(obj)
+    };
+    for (tag, flags) in [
+        ("plain", &[][..]),
+        ("free-g", &["-g", "-ffreestanding"][..]),
+        ("hosted-g", &["-g"][..]),
+    ] {
+        let Some(obj) = build(tag, flags) else {
+            return;
+        };
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let copts = cverif::c::Options::for_image(&image);
+        let r = check(&obj, std::slice::from_ref(&src), copts);
+        all_proved(&r, &format!("fw_hosted.c {tag}"));
+    }
+    // A freestanding build that records nothing: the user says so.
+    let Some(obj) = build("free", &["-ffreestanding"]) else {
+        return;
+    };
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+    let mut copts = cverif::c::Options::for_image(&image);
+    let r = check(&obj, std::slice::from_ref(&src), copts.clone());
+    assert!(r.has_mismatch(), "read as hosted, built freestanding\n{}", describe(&r));
+    copts.hosted = Some(false);
+    let r = check(&obj, std::slice::from_ref(&src), copts);
+    all_proved(&r, "fw_hosted.c free with -ffreestanding");
+}
+
+/// Units of one image built with different standards (libopencm3 with `-std=c99`, the rest
+/// with `-std=gnu11`): each is read with the standard its own compile unit records, found by
+/// its name in the debug information.  `-D` still overrides.
+#[test]
+fn standard_per_translation_unit() {
+    let a = write(
+        "fw_std/a99.c",
+        "long std_a(void) { return __STDC_VERSION__; }\n\
+         #ifdef __STRICT_ANSI__\nint strict_a(void) { return 1; }\n#else\nint strict_a(void) { return 0; }\n#endif\n",
+    );
+    let b = write(
+        "fw_std/b11.c",
+        "#include <stddef.h>\nlong std_b(void) { return __STDC_VERSION__ + (long)_Alignof(max_align_t); }\n\
+         #ifdef __STRICT_ANSI__\nint strict_b(void) { return 1; }\n#else\nint strict_b(void) { return 0; }\n#endif\n",
+    );
+    let (Some(oa), Some(ob)) = (
+        compile(GCC, &a, "std", &["-O1", "-g", "-std=c99"]),
+        compile(GCC, &b, "std", &["-O1", "-g", "-std=gnu11"]),
+    ) else {
+        return;
+    };
+    let both = tmp("fw_std/both.o");
+    let out = Command::new(GCC[0])
+        .args(["-r", "-nostdlib", "-o"])
+        .arg(&both)
+        .arg(&oa)
+        .arg(&ob)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&both).unwrap()).unwrap();
+    assert!(
+        image
+            .units
+            .iter()
+            .any(|u| u.name.ends_with("a99.c") && u.producer.contains("-std=c99")),
+        "{:?}",
+        image.units
+    );
+    let copts = cverif::c::Options::for_image(&image);
+    let r = check(&both, &[a.clone(), b.clone()], copts.clone());
+    all_proved(&r, "fw_std");
+    // -D overrides the records, for every unit.
+    let mut over = copts;
+    over.defines = vec![("__STDC_VERSION__".into(), "201112L".into())];
+    let r = check(&both, &[a.clone(), b.clone()], over);
+    assert!(matches!(status(&r, "std_a"), Status::Mismatch(_)), "{}", describe(&r));
+    assert_eq!(*status(&r, "std_b"), Status::Proved, "{}", describe(&r));
+}
+
+/// A compilation database: every unit is read with its own include directories, macros and
+/// standard, relative to its own directory (`__FILE__` is the name the compiler was given),
+/// and one run sees all of them, a call from one unit to another included.
+#[test]
+fn compilation_database() {
+    let root = tmp("fw_ccdb");
+    let _ = std::fs::remove_dir_all(&root);
+    write("fw_ccdb/inc1/cfg.h", "#define LEVEL 1\n");
+    write("fw_ccdb/inc2/cfg.h", "#define LEVEL 2\n");
+    write("fw_ccdb/quote/q.h", "#define QUOTED 7\n");
+    write("fw_ccdb/pre.h", "#define PRE 40\n");
+    write(
+        "fw_ccdb/src/a.c",
+        "#include <cfg.h>\n#include \"q.h\"\n\
+         int level_a(void) { return LEVEL * 100 + EXTRA + QUOTED + PRE; }\n\
+         const char *name_a(void) { return __FILE__; }\n\
+         long std_a(void) { return __STDC_VERSION__; }\n",
+    );
+    write(
+        "fw_ccdb/build/b.c",
+        "#include <cfg.h>\nint level_a(void);\n\
+         #ifdef GONE\n#error -U is applied\n#endif\n\
+         int level_b(void) { return LEVEL * 100 + level_a() + sizeof(TEXT); }\n\
+         long std_b(void) { return __STDC_VERSION__; }\n",
+    );
+    let a_args = [
+        "-Iinc1",
+        "-iquote",
+        "quote",
+        "-DEXTRA=3",
+        "-include",
+        "pre.h",
+        "-std=c99",
+    ];
+    let b_args = ["-I", "../inc2", "-DGONE", "-UGONE", "-DTEXT=\"a b\"", "-std=gnu11"];
+    // Built as the database says, each from its own directory.
+    let obj = |dir: &str, file: &str, args: &[&str]| -> Option<PathBuf> {
+        let o = root.join(format!("{file}.o"));
+        let out = Command::new(GCC[0])
+            .current_dir(root.join(dir))
+            .args(&GCC[1..])
+            .args(["-O1", "-fno-inline", "-c"])
+            .args(args)
+            .arg(file)
+            .arg("-o")
+            .arg(&o)
+            .output()
+            .ok()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(o)
+    };
+    let (Some(oa), Some(ob)) = (obj(".", "src/a.c", &a_args), obj("build", "b.c", &b_args)) else {
+        return;
+    };
+    let both = root.join("both.o");
+    let out = Command::new(GCC[0])
+        .args(["-r", "-nostdlib", "-o"])
+        .arg(&both)
+        .arg(&oa)
+        .arg(&ob)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let quote = |args: &[&str]| args.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(", ");
+    let db = format!(
+        "[\n {{ \"directory\": {dir:?}, \"arguments\": [\"arm-none-eabi-gcc\", \"-O1\", \"-c\", {a}, \"-o\", \"a.o\", \"src/a.c\"], \"file\": \"src/a.c\" }},\n \
+         {{ \"directory\": \"build\", \"command\": \"arm-none-eabi-gcc -O1 -c -I ../inc2 -DGONE -UGONE '-DTEXT=\\\"a b\\\"' -std=gnu11 b.c -o b.o\", \"file\": \"b.c\" }}\n]\n",
+        dir = root.display().to_string(),
+        a = quote(&a_args),
+    );
+    let db_path = write("fw_ccdb/compile_commands.json", &db);
+    let entries = cverif::c::ccdb::parse(&db, &root).expect("database");
+    assert_eq!(entries.len(), 2);
+    let mut copts = cverif::c::Options::default();
+    let mut files = Vec::new();
+    for e in entries {
+        files.push(e.path.clone());
+        copts.per_file.push((e.path, e.unit));
+    }
+    let r = check(&both, &files, copts);
+    all_proved(&r, "compile_commands.json");
+    // The same from the command line, the database as the only source.
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg("--work-limit")
+        .arg("30000")
+        .arg(&both)
+        .arg("--compile-commands")
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    for f in ["level_a", "level_b", "name_a", "std_a", "std_b"] {
+        assert!(
+            text.lines().any(|l| l.contains("PROVED") && l.contains(f)),
+            "{f} not proved:\n{text}"
+        );
+    }
+}

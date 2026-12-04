@@ -84,6 +84,9 @@ pub struct Image {
     pub profile: crate::thumb::arch::Profile,
     /// Source lines of the instructions, from DWARF debug information (for reports only).
     pub lines: crate::lines::Lines,
+    /// The compile units debug information describes: each source file with the options
+    /// its compiler recorded (for reading each source as its own unit was built).
+    pub units: Vec<crate::lines::CompUnit>,
     /// Relocations of a relocatable object against undefined symbols, as they were before
     /// cverif applied them (see `with_extern_objects`).
     pub undef_relocs: UndefRelocs,
@@ -108,13 +111,14 @@ struct UndefReloc {
     orig: [u8; 4],
 }
 
-/// The line tables of `.debug_line`, with the relocations of a relocatable object applied.
-fn debug_lines(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool) -> crate::lines::Lines {
+/// The contents of a debug section, with the relocations of a relocatable object applied
+/// (empty when there is none).
+fn debug_section(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool, name: &str) -> Vec<u8> {
     let find = |n: &str| secs.iter().position(|s| s.name == n && s.ty != SHT_NOBITS);
-    let Some(li) = find(".debug_line") else {
-        return Default::default();
+    let Some(li) = find(name) else {
+        return Vec::new();
     };
-    let raw = |i: usize| &bytes[secs[i].offset..secs[i].offset + secs[i].size];
+    let raw = |i: usize| bytes.get(secs[i].offset..secs[i].offset + secs[i].size).unwrap_or(&[]);
     let mut d = raw(li).to_vec();
     if relocatable {
         for s in secs.iter().filter(|s| s.ty == SHT_REL && s.info as usize == li) {
@@ -133,12 +137,44 @@ fn debug_lines(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bo
             }
         }
     }
-    let empty: &[u8] = &[];
+    d
+}
+
+/// The line tables of `.debug_line`, with the relocations of a relocatable object applied.
+fn debug_lines(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool) -> crate::lines::Lines {
+    let d = debug_section(bytes, secs, sym_addr, relocatable, ".debug_line");
+    if d.is_empty() {
+        return Default::default();
+    }
+    let str = debug_section(bytes, secs, sym_addr, relocatable, ".debug_str");
+    let line_str = debug_section(bytes, secs, sym_addr, relocatable, ".debug_line_str");
     let strings = crate::lines::Strings {
-        str: find(".debug_str").map_or(empty, raw),
-        line_str: find(".debug_line_str").map_or(empty, raw),
+        str: &str,
+        line_str: &line_str,
     };
     crate::lines::Lines::parse(&d, &strings)
+}
+
+/// The compile units of `.debug_info`, relocations applied.
+fn debug_units(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool) -> Vec<crate::lines::CompUnit> {
+    let sec = |n: &str| debug_section(bytes, secs, sym_addr, relocatable, n);
+    let info = sec(".debug_info");
+    if info.is_empty() {
+        return Vec::new();
+    }
+    let (abbrev, str, line_str, str_offsets) = (
+        sec(".debug_abbrev"),
+        sec(".debug_str"),
+        sec(".debug_line_str"),
+        sec(".debug_str_offsets"),
+    );
+    crate::lines::compile_units(&crate::lines::UnitSections::new(
+        &info,
+        &abbrev,
+        &str,
+        &line_str,
+        &str_offsets,
+    ))
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -668,6 +704,7 @@ impl Image {
             }
         }
         img.lines = debug_lines(bytes, &secs, &sym_addr, relocatable);
+        img.units = debug_units(bytes, &secs, &sym_addr, relocatable);
         img.meta = ElfMeta::parse(bytes);
         img.finish();
         Ok(img)

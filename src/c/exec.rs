@@ -1641,7 +1641,7 @@ impl<'a> CEnv<'a> {
             veneers: HashMap::new(),
             library_proved: Vec::new(),
             library_differs: Vec::new(),
-            hosted: crate::c::target::Target::for_image(image).hosted != Some(false),
+            hosted: prog.hosted.or(crate::c::target::Target::for_image(image).hosted) != Some(false),
             aliasing: Aliasing::default(),
             asm_target: asm::asm_target(image),
             profile: image.profile,

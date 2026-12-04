@@ -92,8 +92,8 @@ which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
 String literals are compared by content: a pointer to a literal is correct if
 it points to read-only bytes equal to the literal, wherever the linker put
 or merged them.
-`<SOURCE>` is any number of C files or directories. `-I` and `-D` work as they
-do for a compiler. `-v` lists the source lines and binary functions that no
+`<SOURCE>` is any number of C files or directories. `-I`, `-D`, `-U` and
+`-include` work as they do for a compiler. `-v` lists the source lines and binary functions that no
 proof covers. For linked or raw code built with `-frwpi`, give the data base address the
 firmware loads into r9 with `--static-base <hex>` (relocatable objects need
 nothing). `--mmio <start>-<end>` (hex, repeatable) names the address ranges of
@@ -103,6 +103,40 @@ source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
 floating-point section; off by default, and printed on the `assumptions:` line and in the
 JSON `assumptions` member when on).
 `cverif --help` shows the remaining options.
+
+**Per-file options: `--compile-commands`.** A build whose files are compiled
+with different flags is described by its compilation database
+(`compile_commands.json`, as CMake, Meson or Bear write it):
+`cverif BINARY --compile-commands compile_commands.json` takes every C file it
+lists as a source (and `.s`/`.S` files as assembly sources) and reads each one
+with its own command line: `-I`, `-isystem`, `-iquote`, `-idirafter`, `-D` and
+`-U` (in order), `-include`, `-imacros`, `-std=`, `-ansi`, `-ffreestanding` and
+`@file` response files, relative names taken from the entry's directory (so
+`__FILE__` is the name the compiler was given). All of them are verified in one
+run, so a call from one unit to another is a call to code with a source. The
+options given to cverif itself apply to every file and come after the
+file's own: `-I` directories are searched last (the toolchain's include
+directories go there), and `-D`/`-U` override. The database may be combined
+with sources on the command line, which are read with cverif's options only.
+
+**The standard and the predefined macros of each unit.** The compiler's
+predefined macros are derived from what the image records about its build (see
+the MicroPython section below). GCC's debug information also records, per
+compile unit, the options of that unit (`DW_AT_producer`: `GNU C99 ... -std=c99
+-O2`): a source file whose compile unit is found there by its name is read with
+that unit's `-std` (`__STDC_VERSION__`, `__STRICT_ANSI__`), optimisation
+(`__OPTIMIZE__`) and `-ffreestanding`, so a library built `-std=c99` and the rest
+built `-std=gnu11` are each read as they were compiled. A file whose unit is not
+found (or several units of that name record different options) is read with the
+image-wide values. `__STDC_HOSTED__` is 1 unless the records say
+`-ffreestanding`, as GCC's default; an image that records nothing (no debug
+information, a raw image) is read as hosted. `-std=<std>`, `-ffreestanding` and
+`-fhosted` given to cverif replace what the image records, for every file (a
+compilation database's own `-std=` still comes first); `-D` overrides everything.
+`__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
+`__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
+compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
+undefined (a function that uses them is `UNSUPPORTED`).
 
 A raw image whose only description is a symbol table (no link map) does not
 say where its code ends, so nothing in it is taken to be data on trust: every

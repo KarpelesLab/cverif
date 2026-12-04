@@ -135,6 +135,18 @@ OPTIONS:
     --list-unsupported     Summarise why functions are unsupported, grouped by reason
     -U <NAME>              Undefine a preprocessor macro
     -include <FILE>        Process a file before each source file
+    -std=<STD>             Read the sources as this C standard (c99, gnu11, ...), whatever
+                           the image records (default: what each unit's debug information
+                           records, else the image's, else C17)
+    -ffreestanding, -fhosted
+                           Read the sources as a freestanding / hosted compilation
+                           (__STDC_HOSTED__; default: what the image records, else hosted)
+    --compile-commands <FILE>
+                           A compilation database (compile_commands.json): each C file listed
+                           is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
+                           -U, -include, -imacros, -std and -ffreestanding of its own command
+                           line (then the options above, which apply to every file and come
+                           after them); .S and .s files listed are assembly sources
     --explain-flags        Show the evidence behind every detected compiler flag
     --compare              Compare two binaries with each other: is the new machine code
                            observably equivalent to the old?  With sources, both are first
@@ -186,6 +198,7 @@ struct Args {
     discover: bool,
     dopts: cverif::discover::Options,
     emit_symbols: Option<PathBuf>,
+    compile_commands: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -257,6 +270,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         discover: false,
         dopts: Default::default(),
         emit_symbols: None,
+        compile_commands: Vec::new(),
     };
     let num = |s: Option<String>, what: &str| -> Result<u64, String> {
         s.and_then(|v| v.parse().ok())
@@ -429,6 +443,20 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .forced_includes
                 .push(it.next().ok_or("-include needs a file")?.into()),
+            "--compile-commands" => a
+                .compile_commands
+                .push(it.next().ok_or("--compile-commands needs a file")?.into()),
+            "-ffreestanding" => a.copts.hosted = Some(false),
+            "-fhosted" => a.copts.hosted = Some(true),
+            s if s.starts_with("-std=") => {
+                a.copts.std = match cverif::c::target::std_value(&s[5..]) {
+                    Some(Some(v)) => Some(v),
+                    Some(None) => {
+                        return Err(format!("{s}: C89/C90 is read with -U__STDC_VERSION__ instead"));
+                    }
+                    None => return Err(format!("unknown standard {s}")),
+                }
+            }
             s if s.starts_with("-I") => a.copts.include_dirs.push(s[2..].into()),
             s if s.starts_with("-U") => a.copts.undefines.push(s[2..].into()),
             s if s.starts_with("-D") => a.copts.defines.push(split_define(&s[2..])),
@@ -447,11 +475,14 @@ fn parse_args() -> Result<Option<Args>, String> {
         return Err("--assume / --no-assume: only no-snan applies outside --compare".into());
     }
     a.opts.no_snan = a.assume.no_snan;
+    if a.compare && !a.compile_commands.is_empty() {
+        return Err("--compile-commands is not supported with --compare".into());
+    }
     if a.compare {
         if pos.len() < 2 {
             return Err("--compare expects two binaries".into());
         }
-    } else if pos.len() < 2 {
+    } else if pos.len() < 2 && !(pos.len() == 1 && !a.compile_commands.is_empty()) {
         return Err("expected a binary and at least one source file or directory".into());
     }
     a.binary = pos.remove(0);
@@ -597,7 +628,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             cverif::explain::binary::dump_binary(&image, spec, style, &budget)?
         );
     }
-    if a.sources.is_empty() {
+    if a.sources.is_empty() && a.compile_commands.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
     if a.dump_all || !a.dump.is_empty() {
@@ -619,6 +650,27 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         a.opts.asm_sources.push((f.display().to_string(), text));
     }
     files.retain(|f| !is_asm(f));
+    // The files of the compilation databases, each with the options of its command line.
+    for db in &a.compile_commands {
+        let text = std::fs::read_to_string(db).map_err(|e| format!("{}: {e}", db.display()))?;
+        let dir = db.parent().map_or_else(PathBuf::new, |d| d.to_path_buf());
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        let entries = cverif::c::ccdb::parse(&text, &dir).map_err(|e| format!("{}: {e}", db.display()))?;
+        for e in entries {
+            if is_asm(&e.path) {
+                let text = std::fs::read_to_string(&e.path).map_err(|x| format!("{}: {x}", e.path.display()))?;
+                a.opts.asm_sources.push((e.path.display().to_string(), text));
+            } else if e.path.extension().is_some_and(|x| x == "c") {
+                // (A file compiled twice, with different options, is read as its first entry.)
+                if !files.contains(&e.path) {
+                    files.push(e.path.clone());
+                    a.copts.per_file.push((e.path, e.unit));
+                }
+            } else {
+                eprintln!("cverif: warning: {}: not C or assembly, left out", e.path.display());
+            }
+        }
+    }
     if files.is_empty() {
         return Err("no C source files found".into());
     }
