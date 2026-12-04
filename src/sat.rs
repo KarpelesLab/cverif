@@ -1066,6 +1066,7 @@ impl Solver {
         if self.trail.len() == self.simp_trail || self.propagations < self.simp_next_props {
             return;
         }
+        let mut deleted = false;
         for which in 0..2 {
             let mut list = std::mem::take(if which == 0 {
                 &mut self.clauses
@@ -1080,6 +1081,7 @@ impl Solver {
                     .any(|&l| lit_val(&self.assigns, Lit(l)) == V_TRUE);
                 if sat {
                     self.mark_deleted(cr);
+                    deleted = true;
                 }
                 !sat
             });
@@ -1089,7 +1091,11 @@ impl Solver {
                 &mut self.learnts
             }) = list;
         }
-        self.sweep();
+        // (With nothing deleted, no watcher refers to a deleted clause and the arena has no
+        // more waste than the last sweep left: the walk over every watch list is skipped.)
+        if deleted || self.always_gc {
+            self.sweep();
+        }
         self.simp_trail = self.trail.len();
         self.simp_next_props = self.propagations + (self.arena.len() / 4) as u64;
     }
