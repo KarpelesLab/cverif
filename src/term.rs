@@ -9,6 +9,7 @@
 //! All rewrites performed here must be sound for every input: the normaliser is
 //! part of the trusted core.
 
+use crate::fxhash::FxHashMap;
 use std::collections::{BTreeMap, HashMap};
 
 /// Term id.
@@ -57,17 +58,75 @@ pub enum Node {
 
 pub struct Terms {
     nodes: Vec<(Node, u8)>,
-    map: HashMap<(Node, u8), T>,
+    /// The hash-consing table: open addressing over `nodes`, so that a node is stored once.
+    map: Interner,
     syms: Vec<String>,
     /// Terms known to be a remainder: `t == x mod d` (signed if the flag is set), for a
     /// constant `d` that is not a power of two.  Used to turn tests of the remainder into
     /// the multiply-and-compare form compilers emit.
-    rem_facts: HashMap<T, (T, u64, bool)>,
+    rem_facts: FxHashMap<T, (T, u64, bool)>,
     in_rem_test: bool,
     /// Extracts already pushed through an if-then-else: shared branches are walked once.
-    ite_extracts: HashMap<(T, u8, u8), T>,
+    ite_extracts: FxHashMap<(T, u8, u8), T>,
     /// Inputs known to be multiples of `2^n` (the entry stack pointer under the AAPCS).
-    aligned_syms: HashMap<u32, u8>,
+    aligned_syms: FxHashMap<u32, u8>,
+}
+
+/// Open-addressing hash set of term ids, each slot with the hash of its term: the terms
+/// themselves stay in `Terms::nodes` only (a map from node to id would hold every node twice).
+#[derive(Default)]
+struct Interner {
+    /// (hash, id + 1); id 0 marks an empty slot.  Linear probing, at most half full.
+    slots: Vec<(u32, u32)>,
+    len: usize,
+}
+
+impl Interner {
+    /// The id whose term `same` recognises, or the empty slot where it belongs.
+    #[inline]
+    fn find(&self, h: u64, same: impl Fn(T) -> bool) -> Result<T, usize> {
+        if self.slots.is_empty() {
+            return Err(usize::MAX);
+        }
+        let m = self.slots.len() - 1;
+        let mut i = h as usize & m;
+        loop {
+            let (sh, id) = self.slots[i];
+            if id == 0 {
+                return Err(i);
+            }
+            if sh == h as u32 && same(id - 1) {
+                return Ok(id - 1);
+            }
+            i = (i + 1) & m;
+        }
+    }
+
+    /// Record `t` (hash `h`) in `slot`, as returned by a failed `find`.
+    fn insert(&mut self, slot: usize, h: u64, t: T) {
+        if slot == usize::MAX || (self.len + 1) * 2 > self.slots.len() {
+            // Grow, then the slot is wherever the probe ends in the larger table.
+            let old = std::mem::take(&mut self.slots);
+            let n = (old.len() * 2).max(1024);
+            self.slots = vec![(0, 0); n];
+            for (sh, id) in old.into_iter().filter(|e| e.1 != 0) {
+                self.place(sh, id);
+            }
+            self.place(h as u32, t + 1);
+        } else {
+            self.slots[slot] = (h as u32, t + 1);
+        }
+        self.len += 1;
+    }
+
+    fn place(&mut self, sh: u32, id: u32) {
+        let m = self.slots.len() - 1;
+        let mut i = sh as usize & m;
+        while self.slots[i].1 != 0 {
+            i = (i + 1) & m;
+        }
+        self.slots[i] = (sh, id);
+    }
 }
 
 pub fn mask(w: u8) -> u64 {
@@ -92,12 +151,12 @@ impl Terms {
     pub fn new() -> Terms {
         Terms {
             nodes: Vec::new(),
-            map: HashMap::new(),
+            map: Interner::default(),
             syms: Vec::new(),
-            rem_facts: HashMap::new(),
+            rem_facts: FxHashMap::default(),
             in_rem_test: false,
-            ite_extracts: HashMap::new(),
-            aligned_syms: HashMap::new(),
+            ite_extracts: FxHashMap::default(),
+            aligned_syms: FxHashMap::default(),
         }
     }
 
@@ -139,13 +198,19 @@ impl Terms {
     #[track_caller]
     fn intern(&mut self, n: Node, w: u8) -> T {
         assert!((1..=64).contains(&w), "ill-formed term: a value of {w} bits");
-        if let Some(&t) = self.map.get(&(n.clone(), w)) {
-            return t;
+        let h = crate::fxhash::hash(&(&n, w));
+        match self.map.find(h, |t| {
+            let e = &self.nodes[t as usize];
+            e.1 == w && e.0 == n
+        }) {
+            Ok(t) => t,
+            Err(slot) => {
+                let t = self.nodes.len() as T;
+                self.nodes.push((n, w));
+                self.map.insert(slot, h, t);
+                t
+            }
         }
-        let t = self.nodes.len() as T;
-        self.nodes.push((n.clone(), w));
-        self.map.insert((n, w), t);
-        t
     }
 
     // ----- leaves -------------------------------------------------------
@@ -2757,65 +2822,73 @@ impl Terms {
 
     /// Evaluate a term under a concrete assignment.
     pub fn eval(&self, t: T, env: &Env, memo: &mut HashMap<T, u64>) -> u64 {
+        self.eval_in(t, env, memo)
+    }
+
+    /// [`Terms::eval`] with a memo table of any hasher.
+    pub(crate) fn eval_in<S: std::hash::BuildHasher>(&self, t: T, env: &Env, memo: &mut HashMap<T, u64, S>) -> u64 {
         if let Some(&v) = memo.get(&t) {
             return v;
         }
         let w = self.width(t);
         let m = mask(w);
-        let v = match self.node(t).clone() {
+        let v = match *self.node(t) {
             Node::Const(v) => v,
             Node::Sym(id) => env.syms.get(&id).copied().unwrap_or_else(|| env.filler(id as u64, 0)),
-            Node::Sum(ts, k) => {
+            Node::Sum(ref ts, k) => {
                 let mut acc = k;
                 for &(x, c) in ts.iter() {
-                    acc = acc.wrapping_add(self.eval(x, env, memo).wrapping_mul(c));
+                    acc = acc.wrapping_add(self.eval_in(x, env, memo).wrapping_mul(c));
                 }
                 acc
             }
-            Node::Mul(a, b) => self.eval(a, env, memo).wrapping_mul(self.eval(b, env, memo)),
+            Node::Mul(a, b) => self.eval_in(a, env, memo).wrapping_mul(self.eval_in(b, env, memo)),
             Node::UDiv(a, b) => {
-                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
                 a.checked_div(b).unwrap_or(0)
             }
             Node::SDiv(a, b) => {
-                let (a, b) = (sext64(self.eval(a, env, memo), w), sext64(self.eval(b, env, memo), w));
+                let (a, b) = (
+                    sext64(self.eval_in(a, env, memo), w),
+                    sext64(self.eval_in(b, env, memo), w),
+                );
                 if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
             }
-            Node::And(a, b) => self.eval(a, env, memo) & self.eval(b, env, memo),
-            Node::Or(a, b) => self.eval(a, env, memo) | self.eval(b, env, memo),
-            Node::Xor(a, b) => self.eval(a, env, memo) ^ self.eval(b, env, memo),
-            Node::Not(a) => !self.eval(a, env, memo),
+            Node::And(a, b) => self.eval_in(a, env, memo) & self.eval_in(b, env, memo),
+            Node::Or(a, b) => self.eval_in(a, env, memo) | self.eval_in(b, env, memo),
+            Node::Xor(a, b) => self.eval_in(a, env, memo) ^ self.eval_in(b, env, memo),
+            Node::Not(a) => !self.eval_in(a, env, memo),
             Node::Shl(a, b) => {
-                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
                 if b >= w as u64 { 0 } else { a << b }
             }
             Node::LShr(a, b) => {
-                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
                 if b >= w as u64 { 0 } else { a >> b }
             }
             Node::AShr(a, b) => {
-                let (a, b) = (sext64(self.eval(a, env, memo), w), self.eval(b, env, memo));
+                let (a, b) = (sext64(self.eval_in(a, env, memo), w), self.eval_in(b, env, memo));
                 (a >> b.min(w as u64 - 1)) as u64
             }
-            Node::Eq(a, b) => (self.eval(a, env, memo) == self.eval(b, env, memo)) as u64,
-            Node::Ult(a, b) => (self.eval(a, env, memo) < self.eval(b, env, memo)) as u64,
+            Node::Eq(a, b) => (self.eval_in(a, env, memo) == self.eval_in(b, env, memo)) as u64,
+            Node::Ult(a, b) => (self.eval_in(a, env, memo) < self.eval_in(b, env, memo)) as u64,
             Node::Slt(a, b) => {
                 let wa = self.width(a);
-                (sext64(self.eval(a, env, memo), wa) < sext64(self.eval(b, env, memo), wa)) as u64
+                (sext64(self.eval_in(a, env, memo), wa) < sext64(self.eval_in(b, env, memo), wa)) as u64
             }
             Node::Ite(c, a, b) => {
-                if self.eval(c, env, memo) == 1 {
-                    self.eval(a, env, memo)
+                if self.eval_in(c, env, memo) == 1 {
+                    self.eval_in(a, env, memo)
                 } else {
-                    self.eval(b, env, memo)
+                    self.eval_in(b, env, memo)
                 }
             }
-            Node::Extract(a, lo) => self.eval(a, env, memo) >> lo,
-            Node::ZExt(a) => self.eval(a, env, memo),
-            Node::SExt(a) => sext64(self.eval(a, env, memo), self.width(a)) as u64,
-            Node::Concat(h, l) => (self.eval(h, env, memo) << self.width(l)) | self.eval(l, env, memo),
+            Node::Extract(a, lo) => self.eval_in(a, env, memo) >> lo,
+            Node::ZExt(a) => self.eval_in(a, env, memo),
+            Node::SExt(a) => sext64(self.eval_in(a, env, memo), self.width(a)) as u64,
+            Node::Concat(h, l) => (self.eval_in(h, env, memo) << self.width(l)) | self.eval_in(l, env, memo),
             Node::Load(mem, a) => {
-                let a = self.eval(a, env, memo);
+                let a = self.eval_in(a, env, memo);
                 let mut v = 0u64;
                 for i in (0..(w / 8) as u64).rev() {
                     let addr = a.wrapping_add(i) & mask(self.width_of_addr(t));
@@ -2829,7 +2902,7 @@ impl Terms {
                 v
             }
             Node::Clz(a) => {
-                let v = self.eval(a, env, memo);
+                let v = self.eval_in(a, env, memo);
                 if v == 0 {
                     w as u64
                 } else {
@@ -2838,14 +2911,14 @@ impl Terms {
             }
             Node::Fp(op, a, b) => {
                 let wa = self.width(a);
-                let (a, b) = (self.eval(a, env, memo), self.eval(b, env, memo));
+                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
                 crate::fp::apply(op, w, wa, a, b)
             }
             Node::Fma(a, b, c) => {
                 let (a, b, c) = (
-                    self.eval(a, env, memo),
-                    self.eval(b, env, memo),
-                    self.eval(c, env, memo),
+                    self.eval_in(a, env, memo),
+                    self.eval_in(b, env, memo),
+                    self.eval_in(c, env, memo),
                 );
                 crate::fp::apply3(w, a, b, c)
             }

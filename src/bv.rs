@@ -2,9 +2,10 @@
 //! decides validity of boolean terms under assumptions.
 
 use crate::fp::FpOp;
+use crate::fxhash::FxHashMap;
 use crate::sat::{Lit, SatResult, Solver};
 use crate::term::{Env, Node, T, Terms, mask};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug)]
 pub enum Verdict {
@@ -49,17 +50,18 @@ pub struct Prover {
     overflow: bool,
     sat: Solver,
     tt: Lit,
-    bits: HashMap<T, Vec<Lit>>,
-    and_cache: HashMap<(Lit, Lit), Lit>,
-    xor_cache: HashMap<(Lit, Lit), Lit>,
+    bits: FxHashMap<T, Vec<Lit>>,
+    and_cache: FxHashMap<(Lit, Lit), Lit>,
+    xor_cache: FxHashMap<(Lit, Lit), Lit>,
     /// Circuits of sums without their constant, by term list in canonical sign (see `sum_base`).
-    sum_cache: HashMap<Box<[(T, u64)]>, Vec<Lit>>,
+    sum_cache: FxHashMap<Box<[(T, u64)]>, Vec<Lit>>,
     syms: Vec<(u32, Vec<Lit>)>,
-    loads: HashMap<u32, Vec<LoadByte>>,
-    load_index: HashMap<(u32, T), usize>,
+    /// By memory snapshot; ordered, so that refinements are added in the same order on every run.
+    loads: BTreeMap<u32, Vec<LoadByte>>,
+    load_index: FxHashMap<(u32, T), usize>,
     fps: Vec<FpApp>,
     rng: u64,
-    cache: HashMap<(Vec<T>, T), Verdict>,
+    cache: FxHashMap<(Vec<T>, T), Verdict>,
     /// Read-only memory of the image: (address, bytes).  Loads from these addresses are
     /// constrained to the actual contents by counterexample-guided refinement.
     pub rom: Vec<(u32, Vec<u8>)>,
@@ -135,7 +137,7 @@ impl CertStats {
 /// An assignment to try against new queries, with the values it gives to terms seen so far.
 struct Candidate {
     env: Env,
-    memo: HashMap<T, u64>,
+    memo: FxHashMap<T, u64>,
     /// Fixed assignments invent values for symbols on demand; models default to zero.
     seed: Option<u32>,
 }
@@ -210,23 +212,23 @@ impl Prover {
             overflow: false,
             sat,
             tt,
-            bits: HashMap::new(),
-            and_cache: HashMap::new(),
-            xor_cache: HashMap::new(),
-            sum_cache: HashMap::new(),
+            bits: FxHashMap::default(),
+            and_cache: FxHashMap::default(),
+            xor_cache: FxHashMap::default(),
+            sum_cache: FxHashMap::default(),
             syms: Vec::new(),
-            loads: HashMap::new(),
-            load_index: HashMap::new(),
+            loads: BTreeMap::new(),
+            load_index: FxHashMap::default(),
             fps: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
             rom: Vec::new(),
             budget: 100_000,
             queries: 0,
             cands: (0..SEEDS)
                 .map(|k| Candidate {
                     env: Env::default(),
-                    memo: HashMap::new(),
+                    memo: FxHashMap::default(),
                     seed: Some(k),
                 })
                 .collect(),
@@ -1536,10 +1538,10 @@ impl Prover {
     }
 
     fn remember(&mut self, env: Env) {
-        self.remember_with(env, HashMap::new());
+        self.remember_with(env, FxHashMap::default());
     }
 
-    fn remember_with(&mut self, env: Env, memo: HashMap<T, u64>) {
+    fn remember_with(&mut self, env: Env, memo: FxHashMap<T, u64>) {
         let models = self.cands.iter().filter(|c| c.seed.is_none()).count();
         if models >= MAX_MODELS {
             // Drop the least recently useful model (they are kept most-recent-first).
@@ -1555,7 +1557,7 @@ impl Prover {
     /// bytes read from read-only memory are forced to the image's contents.
     fn try_candidates(&mut self, tm: &Terms, assumptions: &[T], goal: T, cone: &mut usize) -> Option<Env> {
         // Symbols and loads in the cone of the query.
-        let mut seen: std::collections::HashSet<T> = std::collections::HashSet::new();
+        let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
         let mut stack: Vec<T> = assumptions.to_vec();
         stack.push(goal);
         let mut syms: Vec<(u32, u8)> = Vec::new();
@@ -1613,7 +1615,7 @@ impl Prover {
                         if m >= crate::sym::UNINIT_EPOCH {
                             continue;
                         }
-                        let base = tm.eval(a, &c.env, &mut c.memo);
+                        let base = tm.eval_in(a, &c.env, &mut c.memo);
                         let amask = crate::term::mask(tm.width(a));
                         for i in 0..(tm.width(t) / 8) as u64 {
                             let addr = base.wrapping_add(i) & amask;
@@ -1637,11 +1639,11 @@ impl Prover {
                 }
             }
             for &a in assumptions {
-                if tm.eval(a, &c.env, &mut c.memo) & 1 == 0 {
+                if tm.eval_in(a, &c.env, &mut c.memo) & 1 == 0 {
                     continue 'cands;
                 }
             }
-            if tm.eval(goal, &c.env, &mut c.memo) & 1 == 0 {
+            if tm.eval_in(goal, &c.env, &mut c.memo) & 1 == 0 {
                 found = Some((ci, c.env.clone()));
                 break;
             }
@@ -1659,13 +1661,13 @@ impl Prover {
                 for &(id, w) in &syms {
                     env.syms.insert(id, seed_value(seed, id, w));
                 }
-                let mut memo = HashMap::new();
+                let mut memo = FxHashMap::default();
                 if !loads.is_empty() {
                     let mut stable = false;
                     for _ in 0..4 {
                         let mut changed = false;
                         for &(t, m, a) in &loads {
-                            let base = tm.eval(a, &env, &mut memo);
+                            let base = tm.eval_in(a, &env, &mut memo);
                             let amask = crate::term::mask(tm.width(a));
                             // Memory other than read-only data gets pseudo-random values, like
                             // the symbols (a structure passed by pointer is as much an input as
@@ -1703,11 +1705,11 @@ impl Prover {
                     }
                 }
                 for &a in assumptions {
-                    if tm.eval(a, &env, &mut memo) & 1 == 0 {
+                    if tm.eval_in(a, &env, &mut memo) & 1 == 0 {
                         continue 'probes;
                     }
                 }
-                if tm.eval(goal, &env, &mut memo) & 1 == 0 {
+                if tm.eval_in(goal, &env, &mut memo) & 1 == 0 {
                     self.rom = rom;
                     // Keep it: later queries on this path are likely to accept it too.  The
                     // symbols it does not mention read as zero from now on, consistently.

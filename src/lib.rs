@@ -10,6 +10,7 @@ pub mod detect;
 pub mod discover;
 pub mod explain;
 pub mod fp;
+pub(crate) mod fxhash;
 pub mod hardfp;
 pub mod image;
 pub mod inputs;
