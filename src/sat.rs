@@ -99,6 +99,92 @@ struct Watcher {
     blocker: Lit,
 }
 
+/// Watchers a watch list holds without a heap allocation of its own.
+const INLINE_WATCHERS: usize = 4;
+
+/// The watchers of one literal, in the order they were added.  Most literals are watched by a
+/// few clauses only: those lists live inside the list itself, so that the millions of them a
+/// large circuit has cost no allocation each (to build, and to free with the solver).
+#[derive(Clone)]
+enum WatchList {
+    Inline(u8, [Watcher; INLINE_WATCHERS]),
+    Heap(Vec<Watcher>),
+}
+
+impl Default for WatchList {
+    fn default() -> WatchList {
+        WatchList::Inline(
+            0,
+            [Watcher {
+                cref: 0,
+                blocker: Lit(0),
+            }; INLINE_WATCHERS],
+        )
+    }
+}
+
+impl std::ops::Deref for WatchList {
+    type Target = [Watcher];
+    #[inline]
+    fn deref(&self) -> &[Watcher] {
+        match self {
+            WatchList::Inline(n, a) => &a[..*n as usize],
+            WatchList::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for WatchList {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Watcher] {
+        match self {
+            WatchList::Inline(n, a) => &mut a[..*n as usize],
+            WatchList::Heap(v) => v,
+        }
+    }
+}
+
+impl WatchList {
+    #[inline]
+    fn push(&mut self, w: Watcher) {
+        match self {
+            WatchList::Inline(n, a) if (*n as usize) < INLINE_WATCHERS => {
+                a[*n as usize] = w;
+                *n += 1;
+            }
+            WatchList::Inline(_, a) => {
+                let mut v = Vec::with_capacity(2 * INLINE_WATCHERS);
+                v.extend_from_slice(a);
+                v.push(w);
+                *self = WatchList::Heap(v);
+            }
+            WatchList::Heap(v) => v.push(w),
+        }
+    }
+
+    /// Keep the first `len` watchers.
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        match self {
+            WatchList::Inline(n, _) => *n = (*n).min(len as u8),
+            WatchList::Heap(v) => v.truncate(len),
+        }
+    }
+
+    /// Keep the watchers `keep` accepts, in their order.
+    fn retain(&mut self, mut keep: impl FnMut(&Watcher) -> bool) {
+        let mut j = 0;
+        for i in 0..self.len() {
+            let w = self[i];
+            if keep(&w) {
+                self[j] = w;
+                j += 1;
+            }
+        }
+        self.truncate(j);
+    }
+}
+
 #[inline]
 fn lit_val(assigns: &[u8], l: Lit) -> u8 {
     assigns[(l.0 >> 1) as usize] ^ (l.0 & 1) as u8
@@ -217,7 +303,7 @@ pub struct Solver {
     learnts: Vec<u32>,
     /// `watches[l]` lists the clauses to visit when literal `l` becomes true
     /// (i.e. the clauses watching `!l`).
-    watches: Vec<Vec<Watcher>>,
+    watches: Vec<WatchList>,
     assigns: Vec<u8>,
     level: Vec<u32>,
     reason: Vec<u32>,
@@ -319,8 +405,8 @@ impl Solver {
         self.activity.push(0.0);
         self.seen.push(0);
         self.unit_id.push(0);
-        self.watches.push(Vec::new());
-        self.watches.push(Vec::new());
+        self.watches.push(WatchList::default());
+        self.watches.push(WatchList::default());
         self.heap.pos.push(u32::MAX);
         self.heap.insert(v, &self.activity);
         v
