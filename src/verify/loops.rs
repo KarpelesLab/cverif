@@ -473,10 +473,17 @@ fn fail(what: &str) -> Stop {
     cut_error(what)
 }
 
+/// The blocks a block's terminator may go to.  A branch on an integer constant goes one way
+/// only (the source's execution never forks there), so the `do { ... } while (0)` of a macro
+/// is not a loop: no path goes round it, and looking for one that does would be in vain.
 fn successors(t: &Term) -> Vec<usize> {
     match t {
         Term::Jump(t) => vec![*t],
-        Term::Br(_, t, f) => vec![*t, *f],
+        Term::Br(c, t, f) => match crate::c::lower::const_truth(c) {
+            Some(true) => vec![*t],
+            Some(false) => vec![*f],
+            None => vec![*t, *f],
+        },
         Term::Switch(_, cases, d) => cases.iter().map(|c| c.2).chain([*d]).collect(),
         Term::Ret(_) | Term::Unreachable => Vec::new(),
     }

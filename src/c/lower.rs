@@ -79,7 +79,7 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
 }
 
 /// The truth value of a controlling expression that is an integer constant.
-fn const_truth(e: &Expr) -> Option<bool> {
+pub(crate) fn const_truth(e: &Expr) -> Option<bool> {
     match &e.kind {
         EK::Const(v) => Some(*v != 0),
         EK::LogNot(a) => const_truth(a).map(|v| !v),
