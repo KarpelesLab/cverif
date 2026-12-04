@@ -3664,7 +3664,13 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, 
             tried_induction = true;
             let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline, ctx.limits);
             let now = Instant::now();
-            let half_time = saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d });
+            // (Half of the time left only where work is not limited: with a work limit, the
+            // deadline stays the safety net it is, and the outcome does not depend on how
+            // busy the machine is.)
+            let half_time = match saved.0 {
+                u64::MAX => saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d }),
+                _ => saved.2,
+            };
             let used = ctx.work();
             let half_work = match saved.0 {
                 u64::MAX => u64::MAX,

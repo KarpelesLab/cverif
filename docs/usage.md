@@ -181,7 +181,12 @@ the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
-nets on top. `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
+nets on top: they are the only decisions that depend on the clock, so the statuses,
+paths and work of a run are the same whatever `-j` and however busy the machine,
+unless one of them is reached (the detail then says `time limit`). Discovery
+(`--discover`) also stops trying further candidates once `--timeout` has passed.
+(The symbolic summaries of machine code, those of unproved code with `-v` and
+`--dump-binary`, have a short time budget of their own; they affect no status.) `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
 path, default 40) bound the exploration of each function. `--only <function>` (repeatable)
 verifies only the functions named.
 

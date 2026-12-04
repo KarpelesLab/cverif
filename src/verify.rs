@@ -5974,10 +5974,16 @@ fn verify_attempt(
         let last = round + 1 == schedule.len();
         if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= 3 || last) {
             tried_induction = true;
-            // The attempt gets half of what is left of the budget, in work and in time.
+            // The attempt gets half of what is left of the budget in work.
             let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
             let now = Instant::now();
-            let half_time = saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d });
+            // (Half of the time left only where work is not limited: with a work limit, the
+            // deadline stays the safety net it is, and the outcome does not depend on how
+            // busy the machine is.)
+            let half_time = match saved.0 {
+                u64::MAX => saved.2.map(|d| if d > now { now + (d - now) / 2 } else { d }),
+                _ => saved.2,
+            };
             let used = ctx.work();
             let half_work = match saved.0 {
                 u64::MAX => u64::MAX,
@@ -6560,6 +6566,15 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
 /// Work units spent on a library routine that was not asked for by name (see `library_routines`).
 const LIBRARY_WORK: u64 = 4_000;
 
+/// Work units of a short trial: of a candidate address (`resolve_ambiguous`), of a clone under
+/// an interface (`bind_clones`), and twice that for a program's library function against a
+/// reference routine (`library_contract`).  These trials are bounded in work units only, like
+/// any verification (the wall-clock `time_limit` stays a safety net): a bound in time would
+/// make their outcome, and with it the verdicts of the functions that rest on it, depend on
+/// how busy the machine is.  (About what the five seconds of wall-clock time they had before
+/// gave, at the median rate of some 20 units per millisecond measured on MicroPython.)
+const TRIAL_WORK: u64 = 100_000;
+
 /// Does the image have code under the name of a library routine, with no source for it in
 /// the program?  (An object file that only refers to the routine has no code to speak of.)
 fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
@@ -6638,11 +6653,6 @@ fn library_routines(
                 opts.work_limit
             } else {
                 opts.work_limit.min(LIBRARY_WORK)
-            },
-            time_limit: if named {
-                opts.time_limit
-            } else {
-                opts.time_limit.min(Duration::from_secs(20))
             },
             ..opts.clone()
         };
@@ -6808,7 +6818,9 @@ fn library_contract(
             cache: None,
             jobs: 1,
             dump: 0,
-            time_limit: opts.time_limit.min(Duration::from_secs(10)),
+            // (Bounded in work, not in time, so that the outcome does not depend on the
+            // machine's load: see `TRIAL_WORK`.)
+            work_limit: opts.work_limit.min(2 * TRIAL_WORK),
             ..opts.clone()
         };
         let r = verify_function(prog, &reference, &renv, fid, &o).report;
@@ -6962,7 +6974,7 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     }
     let trial = Options {
         only: Vec::new(),
-        time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        work_limit: opts.work_limit.min(TRIAL_WORK),
         ..opts.clone()
     };
     // Per function: the candidates the short trial finds to be the function, and those it
@@ -7488,7 +7500,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     // code its callers follow, with no verdict of its own.
     let trial = Options {
         only: Vec::new(),
-        time_limit: opts.time_limit.min(Duration::from_secs(5)),
+        work_limit: opts.work_limit.min(TRIAL_WORK),
         ..opts.clone()
     };
     let mut bound: Vec<u32> = env.clones.keys().copied().collect();
