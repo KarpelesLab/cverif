@@ -167,7 +167,8 @@ fn claim(f: &FuncReport) -> &str {
 }
 
 /// Where the compilers turn constant-time C into machine code that is not: (compiler, core,
-/// optimisation levels, functions).  Found with GCC 16.2 and Apple clang 21; each is a branch
+/// optimisation levels, functions).  Found with GCC 16.2 and Apple clang 21 (see
+/// `INTRODUCED_IN_GCC` and `FIXED_IN_CLANG` for other releases); each is a branch
 /// on a secret, or (clang, 64-bit comparison) a load from a stack address chosen by a secret.
 const COMPILER_LEAKS: &[(&str, &str, &[&str], &[&str])] = &[
     // The conditional operator is a branch at -O0 everywhere (not constant-time C anyway).
@@ -274,6 +275,27 @@ const EQUIVALENCE_BOUNDED: &[(&str, &[&str], &str)] = &[("gcc", &["-O3"], "ct_cs
 /// (`cmp r0, #0; it mi; negmi r0, r0`), with no branch and no conditional return.
 const FIXED_IN_CLANG: &[(&str, u32)] = &[("cand_abs", 22)];
 
+/// Leaks of `COMPILER_LEAKS` that earlier releases of GCC do not make: (function, first major
+/// version with it).  Up to GCC 15, ARMv6-M builds the comparison masks without a branch (`cmp;
+/// sbcs` for `a < b`, `subs; sbcs` for `c != 0`); GCC 16 sees through the mask to a select and
+/// branches on the comparison (`cmp r0, r1; bcs`), at -O1 and above.  (Checked on GCC 13.2,
+/// 13.4, 14.4, 15.3, 16.1 and 16.2.)
+const INTRODUCED_IN_GCC: &[(&str, u32)] = &[("cand_mask_lt", 16), ("cand_select_nz", 16)];
+
+/// The major version of arm-none-eabi-gcc (`-dumpversion`: `16.2.1`, or `13` for some builds).
+fn gcc_major() -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let out = Command::new(GCC.bin).arg("-dumpversion").output().ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .split('.')
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
 /// The major version of LLVM's clang (`clang version 22.1.8`); None for another clang (Apple's
 /// numbers its releases differently) or none.
 fn clang_major() -> Option<u32> {
@@ -294,10 +316,14 @@ fn clang_major() -> Option<u32> {
 fn compiler_leaks(cc: &str, cpu: &str, level: &str) -> Vec<&'static str> {
     let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
     let fixed = |f: &str| {
-        cc == "clang"
+        (cc == "clang"
             && FIXED_IN_CLANG
                 .iter()
-                .any(|&(g, v)| g == f && clang_major().is_some_and(|m| m >= v))
+                .any(|&(g, v)| g == f && clang_major().is_some_and(|m| m >= v)))
+            || (cc == "gcc"
+                && INTRODUCED_IN_GCC
+                    .iter()
+                    .any(|&(g, v)| g == f && gcc_major().is_some_and(|m| m < v)))
     };
     COMPILER_LEAKS
         .iter()
