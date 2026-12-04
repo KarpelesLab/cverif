@@ -8,6 +8,7 @@ pub mod exec;
 pub mod lex;
 pub mod lower;
 pub mod parse;
+pub mod results;
 pub mod target;
 
 use std::path::{Path, PathBuf};

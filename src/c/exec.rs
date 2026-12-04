@@ -82,6 +82,9 @@ pub struct CEnv<'a> {
     /// For each function and parameter: a pointer the function only borrows (see
     /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
     pub borrowed: Vec<Vec<bool>>,
+    /// For each function: it never returns zero (see `results::nonzero_results`; filled in
+    /// by the verifier, empty means none).
+    pub nonzero_result: Vec<bool>,
     /// Functions whose code in this binary callers may not rely on: an object file defines
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
@@ -1650,6 +1653,7 @@ impl<'a> CEnv<'a> {
             alias_of: Vec::new(),
             canon: HashMap::new(),
             borrowed: Vec::new(),
+            nonzero_result: Vec::new(),
             replaceable: Vec::new(),
             follow_code: false,
             veneers: HashMap::new(),
@@ -5823,6 +5827,20 @@ impl<'a> CExec<'a> {
         }
         let had = r.is_some();
         let r = self.event_result(ctx, ret_ty, r)?;
+        if had
+            && opaque
+            && !library
+            && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            && self.env.nonzero_result.get(fid as usize).copied().unwrap_or(false)
+            && p.is_scalar(ret_ty)
+            && !p.is_float(ret_ty)
+        {
+            // The callee's own source never returns zero; the caller's compiler may have
+            // relied on that (a caller compared as a call relies on its callees being their
+            // sources in any case).
+            let nz = ctx.tm.nonzero(r);
+            ctx.assume(nz)?;
+        }
         if had && p.unqual(ret_ty) == BOOL {
             // A `_Bool` comes back as 0 or 1 (AAPCS 7.1.1), which the caller's code relies on
             // the way it relies on a narrow integer coming back extended.

@@ -187,6 +187,8 @@ impl<'a> Cache<'a> {
             },
             &env.ambiguous,
         ));
+        // Callees whose source never returns zero (see `results::nonzero_results`).
+        base.debug(&env.nonzero_result);
         // Linker stubs: a call to one is a call to its target.
         base.debug(&{
             let mut v: Vec<_> = env.veneers.iter().collect();

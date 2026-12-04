@@ -167,6 +167,22 @@ it starts with its contents indeterminate. Leaving the block another way
 (`break`, `continue`, `goto`) leaves it reachable until control falls out of
 that statement again or the function returns, which only compares more.
 
+### Callees that never return zero
+
+A compiler that sees a callee may work out that it never returns zero and
+drop the caller's test of the result: GCC and clang turn `while (n--)` after
+`n = size_of(kind)` into a loop that runs once before testing `n` when
+`size_of` raises an error instead of returning zero. When such a call is
+compared as a call, the result is assumed nonzero where the callee's own
+source shows it: every `return` gives a nonzero constant, or a local (scalar,
+whose address is never taken) that a nonzero constant was assigned to or that
+a branch found nonzero on every way to the `return`, a call to a function that
+does not return ending a way. Nothing is assumed of a callee the linker may
+replace, of one that calls `setjmp` or another function that returns twice,
+or of a library function taken for its standard meaning. Like every call
+compared as a call, the caller's proof then rests on the callee being its
+source (`modulo` in the report).
+
 ### Internal functions fitted to their callers
 
 A `static` function whose

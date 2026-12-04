@@ -738,6 +738,65 @@ fn dead_locals_free_their_storage() {
     }
 }
 
+/// A callee whose source never returns zero: a caller's compiler that sees it drops the test
+/// of the result, and so does the comparison of the call.  A callee that may return zero
+/// gives nothing of the kind.
+#[test]
+fn results_never_zero() {
+    let src = corpus("results.c");
+    let prog = cverif::c::parse_files(&[src], &Default::default()).unwrap();
+    let nz = cverif::c::results::nonzero_results(&prog, &[], &[], &[]);
+    let of = |name: &str| nz[prog.funcs.iter().position(|f| &*f.name == name).unwrap()];
+    for name in ["size_of", "nz_const", "nz_both_sides", "nz_loop_kept"] {
+        assert!(of(name), "{name}");
+    }
+    for name in [
+        "size_or_zero",
+        "nz_param",
+        "nz_retested",
+        "nz_one_side",
+        "nz_addressed",
+        "nz_loop",
+        "nz_narrowed",
+        "nz_twice",
+        "copy_back",
+    ] {
+        assert!(!of(name), "{name}");
+    }
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("results.c {} {level}", tc.name);
+            let r = check(&tc.compile("results.c", level), &["results.c"], budget());
+            for name in ["size_of", "size_or_zero", "copy_back", "copy_back_zero"] {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // The binary's caller relies on a callee that never returns zero; the source's
+            // callee may.
+            let r = check(
+                &tc.compile_with("results.c", level, "MUTANT=1"),
+                &["results.c"],
+                budget(),
+            );
+            assert_ne!(
+                *status(&r, "copy_back_zero"),
+                Status::Proved,
+                "{ctx}: mutant 1\n{}",
+                describe(&r)
+            );
+            let r = check(
+                &tc.compile_with("results.c", level, "MUTANT=2"),
+                &["results.c"],
+                budget(),
+            );
+            assert!(
+                matches!(status(&r, "copy_back"), Status::Mismatch(_)),
+                "{ctx}: mutant 2\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// A function of another translation unit is a possible target of a call through a
 /// pointer even though that unit has a type of its own for the structure in its signature.
 #[test]

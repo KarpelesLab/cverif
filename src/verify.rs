@@ -7317,6 +7317,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     }
     if opts.modular {
         env.borrowed = crate::c::borrow::borrowed_params_except(prog, &env.replaceable);
+        env.nonzero_result = crate::c::results::nonzero_results(
+            prog,
+            &env.replaceable,
+            crate::c::exec::NORETURN,
+            crate::c::exec::RETURNS_TWICE,
+        );
     }
     crate::timing::mark("callable");
     if opts.modular {
