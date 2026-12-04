@@ -26,7 +26,7 @@ pub enum Stop {
 
 pub type R<V> = Result<V, Stop>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Write {
     pub addr: T,
