@@ -1290,6 +1290,18 @@ struct Explored {
     asked: std::cell::RefCell<HashMap<(T, T), bool>>,
 }
 
+/// Where the blind search of `explore` stopped: the index of its depth, the decisions of the
+/// path to run next, the paths run at that depth, whether one was cut short by the depth, and
+/// whether there is nothing more to search.
+#[derive(Default)]
+struct BlindAt {
+    depth: usize,
+    path: Vec<bool>,
+    n: usize,
+    deeper: bool,
+    over: bool,
+}
+
 /// One complete path of the function on which the loops iterate, with the state of both sides
 /// at every arrival at a candidate cut point.
 #[allow(clippy::too_many_arguments)]
@@ -1387,19 +1399,27 @@ fn explore_paths(
         false
     };
     // The blind search, at most `cap` work (when that runs out: what it found so far).  Ok
-    // with whether a path that is all that is wanted was found.
+    // with whether a path that is all that is wanted was found.  It goes on where it stopped
+    // the time before (`at`: the depth, the path and the paths run at that depth), the path
+    // its allowance ran out on run again: a search in parts runs the paths one search would.
     let whole = ctx.work_limit;
-    let blind = |ctx: &mut Ctx, consider: &mut dyn FnMut(&mut Ctx, &SegEnd, Option<u64>) -> bool, cap: u64| {
+    let mut at = BlindAt::default();
+    let blind = |ctx: &mut Ctx,
+                 consider: &mut dyn FnMut(&mut Ctx, &SegEnd, Option<u64>) -> bool,
+                 cap: u64,
+                 at: &mut BlindAt| {
+        if at.over {
+            return Ok(false);
+        }
         if whole != u64::MAX {
             ctx.set_budget(whole.min(ctx.work().saturating_add(cap)), ctx.max_terms, ctx.deadline);
         }
         let mut out = Ok(false);
-        'search: for &depth in depths {
+        'search: while let Some(&depth) = depths.get(at.depth) {
             ctx.limits.max_depth = depth;
-            ctx.decisions.clear();
-            // Some path was cut short by the depth: a deeper search can find more.
-            let mut deeper = false;
-            for _ in 0..48 {
+            ctx.decisions = std::mem::take(&mut at.path);
+            while at.n < 48 {
+                let path = ctx.decisions.clone();
                 ctx.restart(pre);
                 let ctl = SegCtl {
                     chains: &chains.sites,
@@ -1411,6 +1431,7 @@ fn explore_paths(
                     Ok(end) => {
                         if consider(ctx, &end, None) {
                             out = Ok(true);
+                            at.over = true;
                             break 'search;
                         }
                     }
@@ -1418,28 +1439,41 @@ fn explore_paths(
                         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                             eprintln!("explore: {why}");
                         }
-                        // (only this search's allowance gone: what it found is used)
+                        // (only this search's allowance gone: what it found is used, and the
+                        // search goes on from this path the next time)
                         if why != "work limit" || ctx.work() > whole {
                             out = Err(why);
+                            at.over = true;
                         }
+                        at.path = path;
                         break 'search;
                     }
                     Err(e) => {
-                        deeper |= matches!(&e, Stop::Truncated(_));
+                        at.deeper |= matches!(&e, Stop::Truncated(_));
                         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                             eprintln!("explore path: {e:?}");
                         }
                     }
                 }
+                at.n += 1;
                 if !ctx.next_path() {
                     // Every path within this depth was seen: a deeper search finds more where
                     // some were cut short, and a long path may still need more.
-                    if deeper || long {
+                    if at.deeper || long {
                         break;
                     }
+                    at.over = true;
                     break 'search;
                 }
             }
+            // (on to the next depth, from its first path)
+            at.depth += 1;
+            at.n = 0;
+            at.deeper = false;
+            at.path.clear();
+        }
+        if at.depth >= depths.len() {
+            at.over = true;
         }
         if ctx.work_limit != whole {
             ctx.set_budget(whole, ctx.max_terms, ctx.deadline);
@@ -1451,14 +1485,23 @@ fn explore_paths(
     // The blind search first, with half of what is left: where the path wanted is near the
     // entry it finds the one that has always been found.  Then paths steered round the loops
     // (`search::steered`): a handful of paths where the blind search may run hundreds.  Then,
-    // if neither found a path round a loop, the blind search again with all that is left.
+    // if neither found a path round a loop, the blind search goes on with all that is left
+    // (from the path it stopped at: one it has run is not run again).
     let left = |ctx: &Ctx| whole.saturating_sub(ctx.work());
     let half = left(ctx) / 2;
-    let done = blind(ctx, &mut consider, half).map_err(budget)?;
+    let w0 = ctx.work();
+    ctx.prof_enter(|| "blind".into());
+    let done = blind(ctx, &mut consider, half, &mut at).map_err(budget);
+    ctx.prof_exit();
+    let done = done?;
+    let w1 = ctx.work();
+    let from_blind = any.get();
     if !done {
+        ctx.prof_enter(|| "steered".into());
         let steered = search::steered(ctx, job, chains, pre, &watch, loops, long, &mut |ctx, end, seed| {
             consider(ctx, end, Some(seed))
         });
+        ctx.prof_exit();
         if let Err(why) = steered {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                 eprintln!("explore: {why} (steered)");
@@ -1467,12 +1510,35 @@ fn explore_paths(
         }
         if !any.get() {
             let all = left(ctx);
-            blind(ctx, &mut consider, all).map_err(budget)?;
+            ctx.prof_enter(|| "blind2".into());
+            let r = blind(ctx, &mut consider, all, &mut at).map_err(budget);
+            ctx.prof_exit();
+            r?;
         }
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("explore: best {best:x?}");
     }
+    crate::workprof::note(|| {
+        format!(
+            "x{}:b{}{}+s{}={}{}",
+            u8::from(long),
+            w1 - w0,
+            if done {
+                "!"
+            } else if from_blind {
+                "~"
+            } else {
+                ""
+            },
+            ctx.work() - w1,
+            match &best {
+                None => "none".to_string(),
+                Some(b) => format!("{}{}", if b.4.is_some() { "S" } else { "B" }, b.0),
+            },
+            if half > 0 { format!("/h{half}") } else { String::new() }
+        )
+    });
     let Some((_, decisions, back, mut targets, seed)) = best else {
         return Err(Failure::new(
             "no-looping-path",
@@ -1897,7 +1963,10 @@ fn prefix_plan(
             }
             continue;
         }
-        let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range, &[]) else {
+        ctx.prof_enter(|| "prefix".into());
+        let ex = explore_prefix(ctx, job, chains, pre, loops, li, range, &[]);
+        ctx.prof_exit();
+        let Some(ex) = ex else {
             if debug {
                 eprintln!("no path prefix goes round loop {li}");
             }
@@ -2299,6 +2368,21 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
 /// arrivals of the source at its block are then paired in order with the arrivals of the
 /// binary at any of them, and those at `plan.pc` are what the facts are guessed from.
 fn build_cut(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    ex: &Explored,
+    id: usize,
+    plan: Pair,
+    group: &[u32],
+) -> Option<Cut> {
+    ctx.prof_enter(|| "build-cut".into());
+    let r = build_cut_in(ctx, job, chains, ex, id, plan, group);
+    ctx.prof_exit();
+    r
+}
+
+fn build_cut_in(
     ctx: &mut Ctx,
     job: &Job,
     chains: &Chains,
@@ -4353,7 +4437,9 @@ fn attempt(
 ) -> Result<Proof, Failure> {
     let mut step = false;
     let fresh = cuts.clone();
+    ctx.prof_enter(|| "attempt".into());
     let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
+    ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
         && (w.contains("branch depth") || w.contains("too many paths"))
         && chains.crowded.borrow().len() < 2
@@ -5414,7 +5500,10 @@ fn prove_loops(
             if spent {
                 break;
             }
-            let ex = match explore(ctx, job, chains, pre, &loops, range, depths, &[], stage == 1) {
+            ctx.prof_enter(|| format!("explore{stage}"));
+            let ex = explore(ctx, job, chains, pre, &loops, range, depths, &[], stage == 1);
+            ctx.prof_exit();
+            let ex = match ex {
                 Ok(ex) => ex,
                 Err(f) => {
                     note(f, &mut worst);
@@ -5567,6 +5656,14 @@ fn prove_loops(
                         r = attempt(ctx, job, chains, pre, &mut cuts, 16);
                     }
                 }
+                crate::workprof::note(|| {
+                    let at: Vec<String> = plan.iter().map(|p| format!("{:x}", p.pc & 0xffff)).collect();
+                    let how = match &r {
+                        Ok(_) => "ok".to_string(),
+                        Err(e) => e.code.to_string(),
+                    };
+                    format!("a[{}]{how}@{}", at.join(","), ctx.work())
+                });
                 match r {
                     Ok(proof) => return Some(proof),
                     Err(e) => {
@@ -5585,7 +5682,12 @@ fn prove_loops(
         // explored passed only one (the compiler made a copy of the loop for each way into
         // it): a path through another, and both together.
         if let Some((ex0, pairs0)) = kept.take().filter(|_| !spent)
-            && let Ok(ex1) = explore(ctx, job, chains, pre, &loops, range, &[3, 5, 8], &ex0.back, false)
+            && let Ok(ex1) = {
+                ctx.prof_enter(|| "explore-copy".into());
+                let r = explore(ctx, job, chains, pre, &loops, range, &[3, 5, 8], &ex0.back, false);
+                ctx.prof_exit();
+                r
+            }
         {
             let mut tries = 0;
             for (li, l) in loops.iter().enumerate() {
@@ -5640,6 +5742,8 @@ fn prove_loops(
                 ctx.prover.renew();
             }
         }
+        crate::workprof::note(|| format!("P@{}", ctx.work()));
+        ctx.prof_enter(|| "prefix-stage".into());
         let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
             let mut all = cuts.clone();
             let r = attempt(ctx, job, chains, pre, &mut all, 16);
@@ -5671,6 +5775,15 @@ fn prove_loops(
                 }
             }
             r
+        });
+        ctx.prof_exit();
+        crate::workprof::note(|| {
+            let how = match &r {
+                None => "none".to_string(),
+                Some(Ok(_)) => "ok".to_string(),
+                Some(Err(e)) => e.code.to_string(),
+            };
+            format!("P{how}@{}", ctx.work())
         });
         ctx.set_budget(whole.0, whole.1, whole.2);
         match r? {

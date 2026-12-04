@@ -245,3 +245,19 @@ pub fn dag(tm: &crate::term::Terms, root: crate::term::T) -> String {
     }
     s
 }
+
+thread_local! {
+    static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A note on how a stage went (printed with the function's `workphases` line).
+pub fn note(s: impl FnOnce() -> String) {
+    if enabled() {
+        NOTES.with(|n| n.borrow_mut().push(s()));
+    }
+}
+
+/// The notes since the last call.
+pub fn take_notes() -> Vec<String> {
+    NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}

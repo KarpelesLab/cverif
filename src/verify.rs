@@ -6217,8 +6217,14 @@ fn verify_attempt(
         let marks: Vec<String> = marks.iter().map(|(k, w)| format!("{k}@{w}")).collect();
         let status = format!("{:?}", out.report.status);
         let status = status.split(['(', ' ']).next().unwrap_or("");
+        let notes = crate::workprof::take_notes();
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", notes.join(" "))
+        };
         eprintln!(
-            "workphases {}: {status}{by} {} end@{}",
+            "workphases {}: {status}{by} {} end@{}{notes}",
             sym.name,
             marks.join(" "),
             ctx.work()

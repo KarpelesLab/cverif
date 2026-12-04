@@ -131,6 +131,17 @@ phase is the difference to the next mark. A line per attempt is what tells wheth
 function left bounded ran out in the induction, in the deeper rounds after it, or in the
 cut at joins (each of which has an allowance of its own: see `verify_attempt`).
 
+Inside the induction, the scopes `explore0`/`explore1` (the short and the long whole path
+round the loops, each with its `blind` and `steered` search and a `blind2` that goes on with
+what is left), `explore-copy`, `build-cut`, `attempt` and `prefix-stage` (with its `prefix`
+searches) split the table further, and the `workphases` line ends, after ` | `, with notes on
+how they went: `x0:b4217!+s0=B3/h7285` (short path: the blind search used 4217, `!` found a
+path that is all that is wanted, `~` one that goes round a loop; the steered search used 0;
+the path kept came from the blind (`B`) or the steered (`S`) search, with its score, or
+`none`; `h` the blind search's allowance), `a[48d2]events@8900` per plan attempted (the cut
+addresses, low 16 bits; the failure code or `ok`; the work when it ended) and
+`P@15507 Pevents@22899` for the stage that cuts at path prefixes.
+
 ## The cache format
 
 `src/cache.rs` holds a `FORMAT` number that is part of every cache key and of every stored
