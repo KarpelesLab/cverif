@@ -2912,7 +2912,10 @@ fn bitwise_normal_forms() {
     for k in [2u32, 3, 6, 13] {
         let s = Sum(32, vec![(Sym(32, 0), 5), (Sym(32, 1), 8), (Sym(32, 2), 64)], 3);
         let rot1 = bin(B::Or, ShC(1, bx(s.clone()), k), ShC(0, bx(s.clone()), 32 - k));
-        let rot2 = Concat(bx(Extract(bx(s.clone()), 0, k as u8)), bx(Extract(bx(s), k as u8, 32 - k as u8)));
+        let rot2 = Concat(
+            bx(Extract(bx(s.clone()), 0, k as u8)),
+            bx(Extract(bx(s), k as u8, 32 - k as u8)),
+        );
         assert_eq!(
             build(&rot1, &mut tm, &mut sy),
             build(&rot2, &mut tm, &mut sy),
@@ -3343,4 +3346,89 @@ fn byte_reassembly() {
             assert_eq!(whole, orig, "not normalised: {e:?} is {}", tm.show(whole));
         }
     }
+}
+
+/// A double word as the source has it (one 64-bit value) and as a 32-bit machine computes it
+/// in halves (high word, low word): additions with `adds` / `adc`, bitwise operations word by
+/// word, rotations with shifts of both words.
+fn double_word(r: &mut Rng, depth: u32) -> (E, E, E) {
+    let pair = |hi: E, lo: E| (Concat(bx(hi.clone()), bx(lo.clone())), hi, lo);
+    if depth == 0 || r.below(4) == 0 {
+        return match r.below(4) {
+            0 | 1 => {
+                let i = 2 * r.below(3) as u8;
+                pair(Sym(32, i + 1), Sym(32, i))
+            }
+            2 => {
+                let a = AddConst(bx(Sym(32, 6)), 8 * r.below(3));
+                let src = Load(0, bx(a.clone()), 8);
+                let (h, l) = (Load(0, bx(AddConst(bx(a.clone()), 4)), 4), Load(0, bx(a), 4));
+                (src, h, l)
+            }
+            _ => {
+                let x = Sym(32, r.below(6) as u8);
+                (zx(x.clone(), 64), Const(32, 0), x)
+            }
+        };
+    }
+    let (s1, h1, l1) = double_word(r, depth - 1);
+    match r.below(7) {
+        0..=2 => {
+            let (s2, h2, l2) = double_word(r, depth - 1);
+            let wide = Sum(33, vec![(zx(l1.clone(), 33), 1), (zx(l2.clone(), 33), 1)], 0);
+            let lo = Extract(bx(wide.clone()), 0, 32);
+            let carry = zx(Extract(bx(wide), 32, 1), 32);
+            let hi = match r.below(3) {
+                0 => add(add(h1, h2), carry),
+                1 => add(h1, add(carry, h2)),
+                _ => add(add(carry, h1), h2),
+            };
+            let src = if r.below(2) == 0 { add(s1, s2) } else { add(s2, s1) };
+            (src, hi, lo)
+        }
+        3 | 4 => {
+            let (s2, h2, l2) = double_word(r, depth - 1);
+            let op = r.pick(&[B::Xor, B::And, B::Or, B::Xor]);
+            (bin(op, s1, s2), bin(op, h1, h2), bin(op, l1, l2))
+        }
+        5 => (Un(U::Not, bx(s1)), Un(U::Not, bx(h1)), Un(U::Not, bx(l1))),
+        _ => {
+            let n = 1 + r.below(63) as u32;
+            let src = bin(B::Or, ShC(1, bx(s1.clone()), n), ShC(0, bx(s1), 64 - n));
+            let (h, l, m) = if n >= 32 { (l1, h1, n - 32) } else { (h1, l1, n) };
+            if m == 0 {
+                return (src, h, l);
+            }
+            let half = |a: &E, b: &E| bin(B::Or, ShC(1, bx(a.clone()), m), ShC(0, bx(b.clone()), 32 - m));
+            (src, half(&h, &l), half(&l, &h))
+        }
+    }
+}
+
+/// The rules that keep 64-bit sums in 32-bit words (`split_words`, `carry_chain`, the fields
+/// of sums and 8-byte loads by words, the double word made of its words, the complement's
+/// high word, zero extension of sums of disjoint parts, chains of exclusive ors): every
+/// value equals the reference's, and the source's 64-bit computation and the machine's in
+/// halves mostly build the same term.
+#[test]
+fn double_words_in_halves() {
+    let mut r = Rng::new(seed(47));
+    let (mut met, mut tried) = (0u32, 0u32);
+    for i in 0..iters(1500) {
+        let depth = 1 + r.below(3) as u32;
+        let (src, hi, lo) = double_word(&mut r, depth);
+        let mach = Concat(bx(hi), bx(lo));
+        let env = envs(i, 24);
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        assert_sound(&src, &mut tm, &mut sy, &env, "double word, source");
+        assert_sound(&mach, &mut tm, &mut sy, &env, "double word, halves");
+        let (a, b) = (build(&src, &mut tm, &mut sy), build(&mach, &mut tm, &mut sy));
+        tried += 1;
+        met += (a == b) as u32;
+    }
+    assert!(
+        met * 4 > tried * 3,
+        "the source and the halves met in {met} of {tried} cases"
+    );
 }

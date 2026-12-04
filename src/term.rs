@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, HashMap};
 /// Term id.
 pub type T = u32;
 
+/// Longest chain of exclusive ors that `Terms::xor` puts in order.
+const XOR_CHAIN: usize = 32;
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
 pub enum Node {
@@ -358,6 +361,14 @@ impl Terms {
         if out.len() == 1 && out[0].1 == 1 && k == 0 {
             return out[0].0;
         }
+        if w == 64
+            && let Some(r) = self.split_words(&out, k)
+        {
+            return r;
+        }
+        if let Some(r) = self.carry_chain(w, &out, k) {
+            return r;
+        }
         if let Some(r) = self.sum_zext_rules(w, &out, k) {
             return r;
         }
@@ -498,6 +509,37 @@ impl Terms {
                 return self.concat(h, l);
             }
         }
+        // More generally, with every other coefficient and the constant multiples of 2^j:
+        //   sum(2^j * c_i * t_i) + 2^j * k' + zext(u)  ==  (sum(c_i * t_i[..w-j]) + k') :: u
+        // Exact: the other terms have j zero bits at the bottom, so nothing carries out of u,
+        // and above it they add modulo 2^(w-j).  (The high word of a double word rotated in
+        // halves, `x.lo << n | x.hi >> (32 - n)` summed, meets the source's concatenation.)
+        if w <= 64 && out.len() > 2 {
+            let zs: Vec<usize> = (0..out.len())
+                .filter(|&i| out[i].1 == 1 && matches!(self.node(out[i].0), Node::ZExt(_)))
+                .collect();
+            for &i in &zs {
+                let Node::ZExt(l) = *self.node(out[i].0) else { continue };
+                let j = self.width(l);
+                // (Not where other parts are extended too: a value put together piece by
+                // piece is left to the rules above, which merge the pieces.)
+                if j >= w
+                    || k & mask(j) != 0
+                    || (out.iter().enumerate())
+                        .any(|(n, &(t, c))| n != i && (c & mask(j) != 0 || matches!(self.node(t), Node::ZExt(_))))
+                {
+                    continue;
+                }
+                let hw = w - j;
+                let hts: Vec<(T, u64)> = (out.iter().enumerate())
+                    .filter(|&(n, _)| n != i)
+                    .map(|(_, &(t, c))| (t, c >> j))
+                    .collect();
+                let hts: Vec<(T, u64)> = hts.into_iter().map(|(t, c)| (self.extract(t, 0, hw), c)).collect();
+                let h = self.mk_sum(hw, hts, k >> j);
+                return self.concat(h, l);
+            }
+        }
         let t = self.intern(Node::Sum(out.clone().into_boxed_slice(), k), w);
         if out.len() == 2
             && k == 0
@@ -506,6 +548,190 @@ impl Terms {
             return r;
         }
         t
+    }
+
+    /// A 64-bit sum of more than one term (or of a scaled or offset one) is kept with each
+    /// summand split into its two 32-bit words, `t == 2^32 * zext(t[32..]) + zext(t[..32])`
+    /// (exact: the two words occupy disjoint bits), the zero- and sign-extended ones and those
+    /// whose high word is a plain extract aside.
+    /// That is the form of a double-word addition done by a 32-bit machine in halves
+    /// (`adds` / `adc`, see `carry_chain`), whatever the summands are (pairs of registers,
+    /// 8-byte loads, products, bitwise functions of either): both sides then meet in it.
+    fn split_words(&mut self, out: &[(T, u64)], k: u64) -> Option<T> {
+        let mut changed = false;
+        let mut ts = Vec::with_capacity(2 * out.len());
+        for &(t, c) in out {
+            if !matches!(self.node(t), Node::ZExt(_) | Node::SExt(_) | Node::Const(_)) {
+                let hi = self.extract(t, 32, 32);
+                // (A value whose high word is no simpler than the value itself, a product or
+                // a symbol, stays whole: the words of such a value are put back together
+                // where both occur, see `mk_sum`.)
+                if *self.node(hi) == Node::Extract(t, 32) {
+                    ts.push((t, c));
+                    continue;
+                }
+                let lo = self.extract(t, 0, 32);
+                let (zh, zl) = (self.zext(hi, 64), self.zext(lo, 64));
+                let word = |s: &Self, z: T| z != t && matches!(s.node(z), Node::ZExt(_) | Node::Const(_));
+                if word(self, zh) && word(self, zl) {
+                    ts.push((zh, c.wrapping_shl(32)));
+                    ts.push((zl, c));
+                    changed = true;
+                    continue;
+                }
+            }
+            ts.push((t, c));
+        }
+        changed.then(|| self.mk_sum(64, ts, k))
+    }
+
+    /// The carries of a chain of additions done in halves, in the high half: with `S_k` the
+    /// (w+1)-bit sums `sum(c_ki * zext(v_ki)) + k_k` of w-bit values that cannot wrap and
+    /// `C_k = S_k[w]` their carries (and, for the carries of the chain already put
+    /// together, terms `C_k = Q_k[w..2w]` of 2w-bit sums Q_k, which stand for `Q_k` and
+    /// `- zext(Q_k[..w])` below, as `2^w * Q_k[w..] == Q_k - zext(Q_k[..w])` for any Q_k),
+    ///
+    ///   R + sum(C_k)  ==  R + P[w..2w]   (mod 2^w)
+    ///
+    /// where P is the 2w-bit sum `sum_k (sum(c_ki * zext(v_ki)) + k_k - zext(S_k[..w]))`
+    /// plus `zext(L)`, provided that sum reduces to `P - zext(L)` for a single w-bit L with
+    /// `P[..w] == L` (the low half the chain leaves: each low half but the last is an
+    /// operand of the next addition, and cancels).
+    ///
+    /// Proof: no S_k wraps, so `zext(S_k) == 2^w * C_k + zext(S_k[..w])` exactly, hence
+    /// `2^w * sum(C_k) == P - zext(L) (mod 2^2w)`; and `P[..w] == L` gives
+    /// `P - zext(L) == 2^w * P[w..]`.  So `2^w * sum(C_k) == 2^w * P[w..] (mod 2^2w)`, that
+    /// is `sum(C_k) == P[w..] (mod 2^w)`.
+    ///
+    /// The high half of a double-word sum is then `P[w..]` plus the high words, as the
+    /// source's 64-bit sum gives it (see `split_words`), whichever way the compiler chained
+    /// the additions.
+    fn carry_chain(&mut self, w: u8, out: &[(T, u64)], k: u64) -> Option<T> {
+        if !(2..=32).contains(&w) {
+            return None;
+        }
+        let ww = 2 * w;
+        let mut carries = Vec::new();
+        let mut d: Vec<(T, u64)> = Vec::new();
+        let mut dk = 0u64;
+        let mut bits = 0;
+        for (i, &(t, c)) in out.iter().enumerate() {
+            // The high half of a 2w-bit sum (the carries of additions already put together):
+            // 2^w * P[w..] == P - zext(P[..w]) (mod 2^2w) for every P.
+            if let Node::Extract(p, w2) = *self.node(t)
+                && w2 == w
+                && self.width(p) == ww
+                && matches!(self.node(p), Node::Sum(..))
+                && c == 1
+            {
+                carries.push(i);
+                d.push((p, 1));
+                let low = self.extract(p, 0, w);
+                d.push((self.zext(low, ww), mask(ww)));
+                continue;
+            }
+            let Node::ZExt(b) = *self.node(t) else { continue };
+            if self.width(b) != 1 {
+                continue;
+            }
+            let Node::Extract(s, pos) = *self.node(b) else { continue };
+            if pos != w || self.width(s) != w + 1 {
+                continue;
+            }
+            let Node::Sum(sts, sk) = self.node(s).clone() else {
+                continue;
+            };
+            if c != 1 {
+                return None;
+            }
+            let mut terms = Vec::with_capacity(sts.len() + 1);
+            let mut inner = Vec::with_capacity(sts.len());
+            for &(u, cu) in sts.iter() {
+                let Node::ZExt(v) = *self.node(u) else {
+                    break;
+                };
+                inner.push((v, cu));
+                terms.push((self.zext(v, ww), cu));
+            }
+            if inner.len() != sts.len() || self.sum_bound(&inner, sk) > mask(w + 1) as u128 {
+                continue;
+            }
+            carries.push(i);
+            bits += 1;
+            d.extend(terms);
+            dk = dk.wrapping_add(sk);
+            let low = self.extract(s, 0, w);
+            d.push((self.zext(low, ww), mask(ww)));
+        }
+        // (Only with a carry bit to take out: a high half alone is already in this form.)
+        if bits == 0 {
+            return None;
+        }
+        let dsum = self.mk_sum(ww, d, dk);
+        let (dts, dkk) = self.linear(dsum);
+        let mut last = None;
+        for (j, &(t, c)) in dts.iter().enumerate() {
+            if c == mask(ww)
+                && let Node::ZExt(l) = *self.node(t)
+                && self.width(l) == w
+            {
+                if last.is_some() {
+                    return None;
+                }
+                last = Some((j, l));
+            }
+        }
+        let (j, l) = last?;
+        let pts: Vec<(T, u64)> = dts
+            .iter()
+            .enumerate()
+            .filter(|&(n, _)| n != j)
+            .map(|(_, &x)| x)
+            .collect();
+        let p = self.mk_sum(ww, pts, dkk);
+        if self.extract(p, 0, w) != l {
+            return None;
+        }
+        let hi = self.extract(p, w, w);
+        let mut rest: Vec<(T, u64)> = out
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| !carries.contains(n))
+            .map(|(_, &x)| x)
+            .collect();
+        rest.push((hi, 1));
+        Some(self.mk_sum(w, rest, k))
+    }
+
+    /// An upper bound on `sum(c_i * v_i) + k` taken over the integers (unsigned operands).
+    /// Two operands of coefficient 1 with no bit in common (see `zext`) add to at most the
+    /// largest value of their width.
+    fn sum_bound(&mut self, ts: &[(T, u64)], k: u64) -> u128 {
+        let mut total = k as u128;
+        let mut paired = vec![false; ts.len()];
+        for i in 0..ts.len() {
+            if paired[i] {
+                continue;
+            }
+            let (x, cx) = ts[i];
+            let mut b = cx as u128 * self.ubound(x, 0) as u128;
+            if cx == 1 {
+                for j in i + 1..ts.len() {
+                    let (y, cy) = ts[j];
+                    if paired[j] || cy != 1 || self.width(y) != self.width(x) {
+                        continue;
+                    }
+                    let m = mask(self.width(x));
+                    if (self.known_zero(x, 0) | self.known_zero(y, 0)) & m == m || self.masked_by_complements(x, y) {
+                        paired[j] = true;
+                        b = m as u128;
+                        break;
+                    }
+                }
+            }
+            total = total.saturating_add(b);
+        }
+        total
     }
 
     /// Two rules that keep double-word arithmetic done in halves linear.  `n` is the width
@@ -556,6 +782,37 @@ impl Terms {
             ts.push((self.zext(x, w), c1));
             ts.push((self.zext(y, w), c1.wrapping_neg()));
             return Some(self.mk_sum(w, ts, k));
+        }
+        // c * zext(x[..m]) == c * x when c is a multiple of 2^(w - m) and x has w bits (the
+        // bits of x above m are multiplied out modulo 2^w); likewise for a sum of such
+        // truncations, since sum(c_i * x_i[..m]) == sum(c_i * x_i) (mod 2^m).
+        for (i, &(t, c)) in out.iter().enumerate() {
+            let Node::ZExt(e) = *self.node(t) else { continue };
+            let m = self.width(e);
+            if c.trailing_zeros() < (w - m) as u32 {
+                continue;
+            }
+            let whole = |s: &Self, u: T| match *s.node(u) {
+                Node::Extract(x, 0) if s.width(x) == w => Some(x),
+                _ => None,
+            };
+            let inner: Option<(Vec<(T, u64)>, u64)> = match self.node(e).clone() {
+                Node::Sum(ets, ek) => ets
+                    .iter()
+                    .map(|&(u, cu)| whole(self, u).map(|x| (x, cu)))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|v| (v, ek)),
+                _ => whole(self, e).map(|x| (vec![(x, 1)], 0)),
+            };
+            let Some((xs, ek)) = inner else { continue };
+            let mut ts: Vec<(T, u64)> = out
+                .iter()
+                .enumerate()
+                .filter(|(q, _)| *q != i)
+                .map(|(_, o)| *o)
+                .collect();
+            ts.extend(xs.into_iter().map(|(x, cx)| (x, cx.wrapping_mul(c))));
+            return Some(self.mk_sum(w, ts, k.wrapping_add(ek.wrapping_mul(c))));
         }
         // c * (h :: l) == c * zext(l) when c is a multiple of 2^width(h).
         for (i, &(t, c)) in out.iter().enumerate() {
@@ -1532,6 +1789,12 @@ impl Terms {
             Node::Not(x) => *x,
             // ~x == -x - 1: keep arithmetic in the linear normal form.
             Node::Sum(..) if w > 1 => self.mk_sum(w, vec![(a, u64::MAX)], u64::MAX),
+            // A double word word by word (see `by_words`).
+            _ if w == 64 && self.word_pair(a) => {
+                let (h, l) = (self.extract(a, 32, 32), self.extract(a, 0, 32));
+                let (h, l) = (self.not(h), self.not(l));
+                self.concat(h, l)
+            }
             _ => self.intern(Node::Not(a), w),
         }
     }
@@ -1540,6 +1803,9 @@ impl Terms {
     pub fn and(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("and", w, b);
+        if w == 64 && (self.word_pair(a) || self.word_pair(b)) {
+            return self.by_words(a, b, Self::and);
+        }
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1600,6 +1866,9 @@ impl Terms {
     pub fn or(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("or", w, b);
+        if w == 64 && (self.word_pair(a) || self.word_pair(b)) {
+            return self.by_words(a, b, Self::or);
+        }
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return a;
@@ -1632,6 +1901,28 @@ impl Terms {
         }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         self.intern(Node::Or(a, b), w)
+    }
+
+    /// A bitwise operation on double words of which one is held as two words, word by word:
+    /// `op(a, b) == op(a[32..], b[32..]) :: op(a[..32], b[..32])` (exact: each bit of the
+    /// result is the operation on the same bit of the operands).  That is how a 32-bit machine
+    /// computes it, and the words of sums and loads have normal forms of their own (see
+    /// `extract_of_words`, `split_words`).
+    /// A double word held as two words: a concatenation at bit 32 or an 8-byte load.
+    fn word_pair(&self, t: T) -> bool {
+        match *self.node(t) {
+            Node::Concat(_, l) => self.width(l) == 32,
+            Node::Load(..) => self.width(t) == 64,
+            _ => false,
+        }
+    }
+
+    fn by_words(&mut self, a: T, b: T, op: fn(&mut Self, T, T) -> T) -> T {
+        let (ah, al) = (self.extract(a, 32, 32), self.extract(a, 0, 32));
+        let (bh, bl) = (self.extract(b, 32, 32), self.extract(b, 0, 32));
+        let h = op(self, ah, bh);
+        let l = op(self, al, bl);
+        self.concat(h, l)
     }
 
     /// A rotation written with shifts, `(x >> n) | (x << (w - n))`, as the concatenation a
@@ -1725,6 +2016,55 @@ impl Terms {
     pub fn xor(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         self.same_width("xor", w, b);
+        if w == 64 && (self.word_pair(a) || self.word_pair(b)) {
+            return self.by_words(a, b, Self::xor);
+        }
+        // A chain of exclusive ors is rebuilt from its operands in one order (by id, a pair
+        // that occurs twice cancelled): xor is associative and commutative, so the value is
+        // the same, and the chains two compilations associate differently (the three
+        // rotations of a SHA-2 sigma, in halves) meet.
+        if matches!(self.node(a), Node::Xor(..)) || matches!(self.node(b), Node::Xor(..)) {
+            let mut leaves = Vec::new();
+            self.xor_leaves(a, &mut leaves);
+            self.xor_leaves(b, &mut leaves);
+            if leaves.len() <= XOR_CHAIN {
+                leaves.sort_unstable();
+                let mut kept: Vec<T> = Vec::with_capacity(leaves.len());
+                for t in leaves {
+                    if kept.last() == Some(&t) {
+                        kept.pop();
+                    } else {
+                        kept.push(t);
+                    }
+                }
+                let Some((&first, rest)) = kept.split_first() else {
+                    return self.konst(w, 0);
+                };
+                return rest.iter().fold(first, |acc, &t| self.xor_pair(acc, t));
+            }
+        }
+        self.xor_pair(a, b)
+    }
+
+    /// The operands of a chain of exclusive ors (`t` itself if it is not one).
+    fn xor_leaves(&self, t: T, out: &mut Vec<T>) {
+        if out.len() > XOR_CHAIN {
+            out.push(t);
+            return;
+        }
+        match *self.node(t) {
+            Node::Xor(x, y) => {
+                self.xor_leaves(x, out);
+                self.xor_leaves(y, out);
+            }
+            _ => out.push(t),
+        }
+    }
+
+    /// [`Terms::xor`] of two operands, the chain rule aside.
+    #[track_caller]
+    fn xor_pair(&mut self, a: T, b: T) -> T {
+        let w = self.width(a);
         let (a, b) = if self.as_const(a).is_some() { (b, a) } else { (a, b) };
         if a == b {
             return self.konst(w, 0);
@@ -2025,11 +2365,61 @@ impl Terms {
         r
     }
 
+    /// Bits `[lo, lo + w)` of a 64-bit sum, through its 32-bit words (other than the low
+    /// word's bits from 0 and the fields from bit 32, which the rules of `extract_node`
+    /// take): a field of the low word is that of the sum truncated to 32 bits (it depends
+    /// only on the summands' low words), a field above bit 32 is that of the high word, and a
+    /// field across bit 32 is the concatenation of its two pieces, kept as such so that a
+    /// later field of it, or the double word it is part of, splits along the same boundary.
+    /// Exact.  This is the form a machine that holds the sum in two registers gives the same
+    /// bits in.
+    fn extract_of_words(&mut self, a: T, lo: u8, w: u8) -> T {
+        if lo as u32 + w as u32 <= 32 {
+            let low = self.extract(a, 0, 32);
+            return self.extract(low, lo, w);
+        }
+        if lo > 32 {
+            let word = self.extract(a, 32, 32);
+            // (Where the high word is no simpler than the field, the field is kept.)
+            if *self.node(word) == Node::Extract(a, 32) {
+                return self.intern(Node::Extract(a, lo), w);
+            }
+            return self.extract(word, lo - 32, w);
+        }
+        let hi = self.extract(a, 32, lo + w - 32);
+        let low = self.extract(a, lo, 32 - lo);
+        if let Some(c) = self.as_const(hi)
+            && let Some(l) = self.as_const(low)
+        {
+            return self.konst(w, (c << (32 - lo)) | l);
+        }
+        self.intern(Node::Concat(hi, low), w)
+    }
+
     /// [`Terms::extract`] of a term `a` of more than `w` bits, without the memo.
     fn extract_node(&mut self, a: T, lo: u8, w: u8) -> T {
         let wa = self.width(a);
         if let Some(r) = self.magic_extract(a, lo, w) {
             return r;
+        }
+        if wa == 64 && !(lo == 0 && w <= 32) && lo != 32 && matches!(self.node(a), Node::Sum(..)) {
+            return self.extract_of_words(a, lo, w);
+        }
+        // The high word of the complement of a sum, `2^32 - 1 - P` (what is left of `~e`
+        // once the high words of e are taken out):  2^32 - 1 - P == ~P + 2^32 (mod 2^64), and
+        // adding 2^32 adds one to the high word of ~P, so the high word is
+        // ~P[32..] + 1 == -P[32..]  (mod 2^32), for every P.  (The machine complements the
+        // high word of P, which is P[32..], the same way.)
+        if wa == 64
+            && lo == 32
+            && w == 32
+            && let Node::Sum(ts, 0xffff_ffff) = self.node(a).clone()
+            && ts.iter().all(|&(_, c)| c >> 63 == 1)
+        {
+            let p: Vec<(T, u64)> = ts.iter().map(|&(t, c)| (t, c.wrapping_neg())).collect();
+            let p = self.mk_sum(64, p, 0);
+            let h = self.extract(p, 32, 32);
+            return self.neg(h);
         }
         match self.node(a).clone() {
             Node::Const(v) => self.konst(w, v >> lo),
@@ -2072,6 +2462,24 @@ impl Terms {
             Node::Load(m, addr) if lo.is_multiple_of(8) && w.is_multiple_of(8) => {
                 let a2 = self.add_const(addr, (lo / 8) as u64);
                 self.load(m, a2, w / 8)
+            }
+            // A field of an 8-byte load: through its 32-bit words, which are loads of their
+            // own (little-endian: the word at addr + 4 is bits [32, 64)), as a machine with
+            // 32-bit registers reads it.
+            Node::Load(m, addr) if wa == 64 => {
+                let a4 = self.add_const(addr, 4);
+                if lo >= 32 {
+                    let hw = self.load(m, a4, 4);
+                    self.extract(hw, lo - 32, w)
+                } else if lo + w <= 32 {
+                    let lw = self.load(m, addr, 4);
+                    self.extract(lw, lo, w)
+                } else {
+                    let (hw, lw) = (self.load(m, a4, 4), self.load(m, addr, 4));
+                    let h = self.extract(hw, 0, lo + w - 32);
+                    let l = self.extract(lw, lo, 32 - lo);
+                    self.concat(h, l)
+                }
             }
             Node::And(x, y) => {
                 let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
@@ -2170,6 +2578,18 @@ impl Terms {
                         let (zy, zq) = (self.zext(y, w), self.zext(q, w));
                         return self.mk_sum(w, vec![(zy, 1), (zq, d.wrapping_neg())], 0);
                     }
+                }
+                // Two summands with no bit in common (the SHA-2 choice function, which the
+                // normaliser writes as a sum) add without a carry, so the sum does not wrap:
+                // extend them instead.
+                let (x, y) = (ts[0], ts[1]);
+                if x.1 == 1
+                    && y.1 == 1
+                    && ((self.known_zero(x.0, 0) | self.known_zero(y.0, 0)) & mask(wa) == mask(wa)
+                        || self.masked_by_complements(x.0, y.0))
+                {
+                    let (zx, zy) = (self.zext(x.0, w), self.zext(y.0, w));
+                    return self.mk_sum(w, vec![(zx, 1), (zy, 1)], 0);
                 }
                 self.intern(Node::ZExt(a), w)
             }
@@ -2270,6 +2690,48 @@ impl Terms {
                 return self.load(m0, a0, w / 8);
             }
             _ => {}
+        }
+        // A 64-bit value made of pieces that are not its 32-bit words (a rotation of a
+        // double word) is made of its words, as a machine that holds it in two registers
+        // builds it: (h :: l) == (h :: l)[32..] :: (h :: l)[..32], each word taken from the
+        // pieces it spans.
+        if w == 64 && wl != 32 {
+            let (hw, lw) = if wl < 32 {
+                let top = self.extract(hi, 32 - wl, 32);
+                let bottom = self.extract(hi, 0, 32 - wl);
+                (top, self.concat(bottom, lo))
+            } else {
+                let top = self.extract(lo, 32, wl - 32);
+                (self.concat(hi, top), self.extract(lo, 0, 32))
+            };
+            return self.concat(hw, lw);
+        }
+        // Words that are sums of parts with no bit in common (the SHA-2 choice function in
+        // halves): the double word is the sum of the parts' words, as `split_words` keeps a
+        // 64-bit sum of the same parts.  Exact: hi :: lo == 2^32 * zext(hi) + zext(lo), and
+        // `zext` extends such a sum part by part (see there).  (Only where the low word comes
+        // apart: a single low word with high words above it is the concatenation, see
+        // `mk_sum`.)
+        // Two complemented words (each `-X - 1` of a sum X with no negative term): the
+        // complement of the double word, ~(h :: l) == ~h :: ~l, kept as `-(X_h :: X_l) - 1`,
+        // as the source's `~` of a 64-bit sum is.
+        if w == 64 && wl == 32 {
+            let complemented = |s: &Self, t: T| match s.node(t) {
+                Node::Sum(ts, 0xffff_ffff) => ts.iter().all(|&(_, c)| c >> 31 == 1),
+                _ => false,
+            };
+            if complemented(self, hi) && complemented(self, lo) {
+                let (h, l) = (self.not(hi), self.not(lo));
+                let c = self.concat(h, l);
+                return self.mk_sum(64, vec![(c, u64::MAX)], u64::MAX);
+            }
+        }
+        if w == 64 && wl == 32 {
+            let zl = self.zext(lo, 64);
+            if !matches!(self.node(zl), Node::ZExt(_) | Node::Const(_)) {
+                let zh = self.zext(hi, 64);
+                return self.mk_sum(64, vec![(zh, 1 << 32), (zl, 1)], 0);
+            }
         }
         if w <= 64
             && let Some(r) = self.concat_carry(hi, lo)

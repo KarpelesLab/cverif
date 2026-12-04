@@ -2318,18 +2318,27 @@ impl Ctx {
                     // others from the older entries, read once for the whole access.
                     let (ev, esize) = (e.val, e.size as i64);
                     let rest = self.read_log(log, i, addr, size, init);
+                    // (Taken a run of bytes at a time, from the store or from the older
+                    // entries: the pieces are words where the accesses are, which is what
+                    // the normal forms of terms built in words meet.)
                     let mut acc: Option<T> = None;
-                    for k in 0..size {
-                        let at = d + k as i64;
-                        let b = if (0..esize).contains(&at) {
-                            self.tm.extract(ev, 8 * at as u8, 8)
+                    let mut k = 0u8;
+                    while k < size {
+                        let inside = |k: u8| (0..esize).contains(&(d + k as i64));
+                        let mut n = 1;
+                        while k + n < size && inside(k + n) == inside(k) {
+                            n += 1;
+                        }
+                        let b = if inside(k) {
+                            self.tm.extract(ev, 8 * (d + k as i64) as u8, 8 * n)
                         } else {
-                            self.tm.extract(rest, 8 * k, 8)
+                            self.tm.extract(rest, 8 * k, 8 * n)
                         };
                         acc = Some(match acc {
                             None => b,
                             Some(lo) => self.tm.concat(b, lo),
                         });
+                        k += n;
                     }
                     return acc.expect("a partial overlap is more than one byte");
                 }
