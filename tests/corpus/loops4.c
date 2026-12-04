@@ -2,6 +2,8 @@
    interpreter decoding the operands of some opcodes with a loop of its own, as MicroPython's
    bytecode interpreter does), which the induction cuts while it runs.  Each MUTANT changes
    one function of the binary. */
+#include <stddef.h>
+
 int work(int);
 void emit(unsigned);
 

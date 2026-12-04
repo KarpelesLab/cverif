@@ -44,7 +44,13 @@ const CONFIGS: &[Config] = &[
 
 /// `(function, config)`: not proved there (gcc -O2 makes two copies of the head of
 /// `d_sum`'s loop, entered on different paths).
-const MAY_BE_BOUNDED: &[(&str, &str)] = &[("d_sum", "gcc-m0-O2"), ("d_sum", "gcc-m4-O2")];
+// e_pad on clang: clang keeps a flag instead of the pad size, so the relation would need an
+// if-then-else candidate (proved on every gcc build).
+const MAY_BE_BOUNDED: &[(&str, &str)] = &[
+    ("d_sum", "gcc-m0-O2"),
+    ("d_sum", "gcc-m4-O2"),
+    ("e_pad", "clang-m0plus-Os"),
+];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
 const MUTANTS: &[(u32, &str)] = &[
@@ -137,7 +143,7 @@ fn inner_loops_get_cut_points() {
         let Some(obj) = c.compile(0) else { return Vec::new() };
         let r = check(&obj, None);
         let mut bad = Vec::new();
-        if r.funcs.len() != 4 {
+        if r.funcs.len() != 5 {
             bad.push(format!("{}: {} functions verified", c.name, r.funcs.len()));
         }
         for f in &r.funcs {
