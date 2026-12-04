@@ -1533,7 +1533,21 @@ limits") with cut points that need not be loop heads:
 The relation is guessed from paths sampled through the function and checked,
 never assumed: a candidate that some arrival does not prove is dropped, and
 the segments that started from a state the dropped candidate constrained are
-explored again. Which statement pairs with which address is a guess too (the
+explored again. A few sampled paths are random; then each join that fewer than
+two paths reach, and each way into a join that no path came by yet, is gone to
+on purpose: at every conditional branch the source takes the side from which
+the join is nearer in its control-flow graph (inside `&&` and `||` too), and
+the binary's branches follow from the path condition, since they test the same
+values. A path that does not get there (the way is ruled out by what the path
+did before, such as a format string that ends where a digit was wanted) is
+tried again from its last branch where either side led there, taken the other
+way, with the decisions before it replayed. A sampled path decides its
+branches by an input that takes it where it can and asks a solver of its own
+only for the other side, so that sampling a large function does not cost what
+its proof does. A count the binary keeps as the distance between two pointers
+(`end - p` for a loop the source counts down) is related to it together with
+the guess that the count times the element size does not wrap round, checked
+like the rest. Which statement pairs with which address is a guess too (the
 two are reached on the same sampled paths after the same calls, and the
 binary keeps every variable the source still needs there); where the compiler
 duplicated the code after a join, one statement pairs with several addresses,

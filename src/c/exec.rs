@@ -2657,6 +2657,11 @@ pub struct CExec<'a> {
     revisit_seen: Vec<usize>,
     /// (block, branch decisions made before that second arrival)
     pub revisited: Option<(usize, usize)>,
+    /// A directed sample: the cut points the path is steered to (see `Steer`).
+    pub steer: Option<Steer>,
+    /// The truth value a directed sample wants the condition being evaluated to have: what the
+    /// operands of `&&`, `||` and `!` in it are steered by.
+    want: Option<bool>,
     /// The conditional branch that led directly into the current block: (block, taken).
     pub last_br: Option<(usize, bool)>,
     /// `asm` statements executed on this path.
@@ -2685,6 +2690,83 @@ pub fn point_parts(at: usize) -> (usize, usize) {
 }
 
 const POINT_SHIFT: u32 = usize::BITS / 2;
+
+/// Where a directed sample of the function goes (`verify::loops::joins`): to each of `goals`
+/// in turn, a cut point of the outermost function with the distance of every block of its
+/// body to the point's block (`u32::MAX`: the point cannot be reached from it), then on by
+/// `after` until the first arrival at a cut point after one more event, where the source
+/// stops.  At a conditional branch of the outermost function the side nearer the goal is
+/// preferred (see `Ctx::steer`).  It only chooses among the paths; a sample proves nothing.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Steer {
+    /// (point, distances, whether the goal is only to enter the point's block: a block that
+    /// need not be a cut point, such as one way into a join)
+    pub goals: Vec<(usize, std::rc::Rc<Vec<u32>>, bool)>,
+    pub after: std::rc::Rc<Vec<u32>>,
+    /// Goals reached so far.
+    pub next: usize,
+    /// Events done when the last goal was reached.
+    pub done: Option<u32>,
+    /// The source stopped there.
+    pub stopped: bool,
+    /// Positions in `Ctx::decisions` of the decisions made on the way to a goal where the
+    /// other way could have led there as well: where to try again from when a path does not
+    /// get there; with the block whose branch it was.
+    pub open: Vec<(usize, usize)>,
+}
+
+impl Steer {
+    pub fn new(goals: Vec<(usize, std::rc::Rc<Vec<u32>>, bool)>, after: std::rc::Rc<Vec<u32>>) -> Steer {
+        Steer {
+            goals,
+            after,
+            next: 0,
+            done: None,
+            stopped: false,
+            open: Vec::new(),
+        }
+    }
+
+    /// The distances the path goes by now.
+    fn map(&self) -> &[u32] {
+        match self.goals.get(self.next) {
+            Some(g) => &g.1,
+            None => &self.after,
+        }
+    }
+
+    /// The goal reached by entering block `b`, if the next goal is to enter it.
+    fn enter(&mut self, b: usize) {
+        if self.goals.get(self.next).is_some_and(|g| g.2 && g.0 == b) {
+            self.next += 1;
+        }
+    }
+
+    /// Whether a goal is still to be reached and both blocks `t` and `f` lead to it.
+    fn both_lead(&self, t: usize, f: usize) -> bool {
+        let m = self.map();
+        self.next < self.goals.len() && [t, f].iter().all(|&b| m.get(b).is_some_and(|&d| d != u32::MAX))
+    }
+
+    /// Note the decision at position `p0`, at a branch in block `b`, as open if one was made
+    /// (`ctx.pos` moved on).
+    fn note_open(&mut self, open: bool, p0: usize, pos: usize, b: usize) {
+        if open && pos > p0 {
+            self.open.push((p0, b));
+        }
+    }
+
+    /// The preferred way at a branch between blocks `t` (taken) and `f`.
+    fn prefer(&self, t: usize, f: usize) -> Option<bool> {
+        let m = self.map();
+        let (dt, df) = (
+            m.get(t).copied().unwrap_or(u32::MAX),
+            m.get(f).copied().unwrap_or(u32::MAX),
+        );
+        (dt != df).then_some(dt < df)
+    }
+}
 
 /// The C-side state when control reached a cut block.
 #[derive(Clone, Debug)]
@@ -3039,6 +3121,8 @@ impl<'a> CExec<'a> {
             revisit_watch: Vec::new(),
             revisit_seen: Vec::new(),
             revisited: None,
+            steer: None,
+            want: None,
             last_br: None,
             asm_runs: 0,
             machine_model: None,
@@ -4268,6 +4352,7 @@ impl<'a> CExec<'a> {
     }
 
     pub fn eval(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
+        let want = self.want.take();
         if !self.pre.is_empty()
             && let Some(i) = self.pre.iter().position(|x| std::ptr::eq(x.0, e))
         {
@@ -4369,6 +4454,7 @@ impl<'a> CExec<'a> {
                 Ok(ctx.tm.not(v))
             }
             EK::LogNot(x) => {
+                self.want = want.map(|w| !w);
                 let v = self.eval(ctx, x)?;
                 let nz = self.truth(ctx, v, x.ty);
                 let z = ctx.tm.not(nz);
@@ -4450,6 +4536,12 @@ impl<'a> CExec<'a> {
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
+                // (Wanted true, an `&&` wants both operands true; wanted false, an `||` wants
+                // both false.  Otherwise either operand will do: the left one is left to the
+                // sample's random decisions, and the right one, if evaluated, is wanted.)
+                let both = want == Some(is_and);
+                let left = want.filter(|_| both);
+                self.want = left;
                 let va = self.eval(ctx, a)?;
                 self.seq_points += 1;
                 let nz = self.truth(ctx, va, a.ty);
@@ -4472,9 +4564,19 @@ impl<'a> CExec<'a> {
                 if !ctx.merge && mergeable(b) {
                     ctx.fork_why = Some(MERGEABLE);
                 }
-                if ctx.branch(nz)? != is_and {
+                ctx.steer = left;
+                let p0 = ctx.pos;
+                let go_on = ctx.branch(nz)?;
+                if let Some(st) = &mut self.steer {
+                    // (either operand would do: the decision is open)
+                    let open = want.is_some() && !both && st.next < st.goals.len();
+                    let b = self.at.last().map_or(0, |a| a.0);
+                    st.note_open(open, p0, ctx.pos, b);
+                }
+                if go_on != is_and {
                     return Ok(ctx.tm.konst(32, !is_and as u64));
                 }
+                self.want = want;
                 let vb = self.eval(ctx, b)?;
                 let nz = self.truth(ctx, vb, b.ty);
                 Ok(self.bool_to_int(ctx, nz))
@@ -6649,6 +6751,21 @@ impl<'a> CExec<'a> {
             last_br,
             nev: self.events.len() as u32,
         });
+        if let Some(st) = &mut self.steer
+            && depth == 1
+        {
+            let nev = self.events.len() as u32;
+            if st.goals.get(st.next).is_some_and(|g| !g.2 && g.0 == at) {
+                st.next += 1;
+                if st.next == st.goals.len() {
+                    st.done = Some(nev);
+                }
+            } else if st.done.is_some_and(|d| nev > d) {
+                st.stopped = true;
+                self.last_br = last_br;
+                return Ok(Some(BodyEnd::Cut(at)));
+            }
+        }
         let arrivals = match self.cut_only {
             Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
             None => self.cut_snaps.len(),
@@ -6679,6 +6796,11 @@ impl<'a> CExec<'a> {
             }
             if self.frames.len() == 1 && last.is_some() {
                 self.came_from = last;
+            }
+            if self.frames.len() == 1
+                && let Some(st) = &mut self.steer
+            {
+                st.enter(b);
             }
             last = Some(b);
             if endless(body, b) {
@@ -6759,6 +6881,11 @@ impl<'a> CExec<'a> {
             match &blk.term {
                 Term::Jump(t) => b = *t,
                 Term::Br(c, t, f) => {
+                    if self.frames.len() == 1
+                        && let Some(st) = &self.steer
+                    {
+                        self.want = st.prefer(*t, *f);
+                    }
                     let v = self.eval(ctx, c)?;
                     self.resumed()?;
                     let nz = self.truth(ctx, v, c.ty);
@@ -6812,7 +6939,18 @@ impl<'a> CExec<'a> {
                     } else if ctx.profile {
                         ctx.fork_why = Some("tried");
                     }
+                    let mut open = false;
+                    if self.frames.len() == 1
+                        && let Some(st) = &self.steer
+                    {
+                        ctx.steer = st.prefer(*t, *f);
+                        open = st.both_lead(*t, *f);
+                    }
+                    let p0 = ctx.pos;
                     let taken = ctx.branch(nz)?;
+                    if let Some(st) = &mut self.steer {
+                        st.note_open(open, p0, ctx.pos, b);
+                    }
                     if !self.cut_blocks.is_empty() {
                         self.last_br = Some((b, taken));
                         self.last_br_depth = self.frames.len();
@@ -6836,11 +6974,27 @@ impl<'a> CExec<'a> {
                         && sorted.iter().all(|c| c.0 <= c.1)
                         && sorted.windows(2).all(|p| p[0].1 < p[1].0);
                     let mut rest: &[(u64, u64, usize)] = if ordered { &sorted } else { cases };
+                    // (A directed sample goes for the case nearest its goal, or the default.)
+                    let want: Option<usize> = match &self.steer {
+                        Some(st) if self.frames.len() == 1 => {
+                            let m = st.map();
+                            let d = |b: usize| m.get(b).copied().unwrap_or(u32::MAX);
+                            let best = cases.iter().map(|c| c.2).chain([*default]).min_by_key(|&b| d(b));
+                            best.filter(|&b| d(b) != u32::MAX)
+                        }
+                        _ => None,
+                    };
+                    let in_case = |r: &[(u64, u64, usize)]| want.map(|w| r.iter().any(|c| c.2 == w));
                     while ordered && rest.len() > 2 {
                         let mid = rest.len() / 2;
                         let k = ctx.tm.konst(w, rest[mid].0);
                         let below = ctx.tm.ult(v, k);
                         ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        ctx.steer = match (in_case(&rest[..mid]), in_case(&rest[mid..])) {
+                            (Some(true), Some(false)) => Some(true),
+                            (Some(false), Some(true)) => Some(false),
+                            _ => None,
+                        };
                         rest = if ctx.branch(below)? { &rest[..mid] } else { &rest[mid..] };
                     }
                     for (lo, hi, blk) in rest {
@@ -6854,6 +7008,7 @@ impl<'a> CExec<'a> {
                             ctx.tm.ule(d, span)
                         };
                         ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        ctx.steer = want.map(|w| w == *blk);
                         if ctx.branch(c)? {
                             target = *blk;
                             break;

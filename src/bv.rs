@@ -1749,6 +1749,16 @@ impl Prover {
         self.sat.deadline = deadline;
     }
 
+    /// Count the effort another prover spent (one used for a while in this one's place) as
+    /// this one's: the work measured by `counters` goes on from where it was plus that.
+    pub fn absorb(&mut self, other: &Prover) {
+        let (q, s, c, p) = other.counters();
+        self.queries += q;
+        self.sat_calls += s;
+        self.extra_conflicts += c;
+        self.extra_props += p;
+    }
+
     /// (queries, SAT calls, conflicts, propagations) so far.
     pub fn counters(&self) -> (u64, u64, u64, u64) {
         let (c, _, p) = self.sat.stats();

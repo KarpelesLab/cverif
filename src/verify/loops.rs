@@ -274,6 +274,10 @@ enum VFact {
     DiffLow(VRef, VRef, u64, u64),
     /// `b - a >= d`, unsigned: at least one more round of an unrolled loop to go.
     Gap(VRef, VRef, u64),
+    /// `a <= k`, unsigned: a count the binary keeps scaled (`end - p` for `n` elements of `k`
+    /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
+    /// scaled, so that the scaled value is zero exactly where the count is.
+    AtMost(VRef, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1710,6 +1714,18 @@ fn build_cut(
         }
         if steady {
             l.cands.push(Cand::Inv(mv1[i]));
+        } else if let Some(m2) = &mv2 {
+            // (A constant at one arrival and, at the other, a term the path pins to it: a
+            // register that holds the character a test found to be zero.)
+            for (k, t) in [(mv1[i], m2[i]), (m2[i], mv1[i])] {
+                if ctx.tm.as_const(k).is_some() && asks < 64 {
+                    asks += 1;
+                    if same_on_path(ctx, ex, t, k) {
+                        l.cands.push(Cand::Inv(k));
+                        break;
+                    }
+                }
+            }
         }
         // Equal to a source variable at every arrival seen.
         for (j, &c) in cv1.iter().enumerate() {
@@ -1916,12 +1932,36 @@ fn build_cut(
     } else {
         pred_exprs.clear();
     }
-    let vfacts = match (&cv2, &mv2, &ex.env) {
+    let mut vfacts = match (&cv2, &mv2, &ex.env) {
         (Some(cv2), Some(mv2), Some(env)) if plan.ratio > 1 || plan.sync => {
             guess_vfacts(ctx, job, &c_locs, &m_locs, (&cv1, cv2), (&mv1, mv2), env)
         }
         _ => Vec::new(),
     };
+    // A source variable the binary keeps scaled by `a` (a count kept as the distance between
+    // two pointers) is related to it only while `a` times it does not wrap round: without
+    // that bound the scaled value is zero for counts other than zero, and the two sides part
+    // at the test that ends the loop.  The bound is a guess like the rest, true at the first
+    // arrival where the count starts from a size, and kept by a count that only goes down.
+    let mut scaled: Vec<(usize, u64)> = Vec::new();
+    for l in m_locs.iter().chain(c_locs.iter()) {
+        for c in &l.cands {
+            let (j, a) = match *c {
+                Cand::Two(j, a, ..) => (j, a),
+                _ => continue,
+            };
+            let a = (a as u32 as i32).unsigned_abs() as u64;
+            if a >= 2 && ctx.tm.width(cv1[j]) == 32 && !scaled.contains(&(j, a)) {
+                scaled.push((j, a));
+            }
+        }
+    }
+    for (j, a) in scaled {
+        let f = VFact::AtMost(VRef::C(j), 0xffff_ffff / a);
+        if !vfacts.contains(&f) {
+            vfacts.push(f);
+        }
+    }
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
             .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
@@ -2080,6 +2120,10 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let x = ctx.tm.sub(val(b), val(a));
             let k = ctx.tm.konst(32, d);
             ctx.tm.ule(k, x)
+        }
+        VFact::AtMost(a, k) => {
+            let k = ctx.tm.konst(32, k);
+            ctx.tm.ule(val(a), k)
         }
         VFact::DiffLow(a, b, mask, c) => {
             let d = ctx.tm.sub(val(b), val(a));
@@ -3207,6 +3251,7 @@ fn attempt_in(
                     prefix: None,
                     probe: false,
                     sample: false,
+                    steer: None,
                 };
                 let mut r = run_seg(ctx, job, &ctl);
                 // A path that went round a loop without a cut point until it ran out of depth:

@@ -3100,6 +3100,8 @@ struct SegCtl<'s> {
     /// a cut point, and the machine code where it would do more than the source did (an event
     /// beyond the source's, or a return).  Nothing is proved by such a path either.
     sample: bool,
+    /// A sample directed to cut points of the source (`c::exec::Steer`).
+    steer: Option<crate::c::exec::Steer>,
 }
 
 /// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
@@ -3170,6 +3172,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     cx.cut_only = ctl.prefix;
     cx.revisit_watch = ctl.revisit.to_vec();
+    cx.steer = ctl.steer.clone();
     let rt_map: RtMap = job.rt_map.borrow().clone().unwrap_or_default();
     if job.rt_fn {
         cx.rt_cands = job.rt_cands.clone();
@@ -4456,8 +4459,10 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     kept
 }
 
-/// The proof cut at joins gets this fraction of a function's work budget on top of it.
-const JOIN_SHARE: u64 = 2;
+/// The proof cut at joins gets this fraction of a function's work budget on top of it (the
+/// whole of it: a function large enough to need the cuts pays for sampling paths to each of
+/// its joins before the segments).
+const JOIN_SHARE: u64 = 1;
 
 /// The exploration with merged regions gets this fraction of a function's work budget.
 const MERGE_SHARE: u64 = 4;
@@ -5595,7 +5600,11 @@ fn verify_attempt(
         ctx.set_budget(ctx.work() + opts.work_limit / JOIN_SHARE, saved.1, saved.2);
         ctx.prover.forget_unknown();
         let rt_before = (job.rt.borrow().len(), job.rt_volatile.borrow().len());
+        // (Where the paths of the function fork is a profile of its exploration path by path,
+        // which decides whether merging is tried: not of the paths sampled to cut it.)
+        let profile = (ctx.forks, ctx.fork_whys.clone());
         let mut proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+        (ctx.forks, ctx.fork_whys) = profile;
         ctx.set_budget(saved.0, saved.1, saved.2);
         ctx.prover.forget_unknown();
         // A segment that went through a call that may return twice saw that call from a state

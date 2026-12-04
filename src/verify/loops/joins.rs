@@ -33,6 +33,15 @@
 //! other cut points, and the binary's registers there hold the source's variables.  A wrong
 //! pair shows as a segment in which the two sides stop at different cut points, and costs the
 //! proof, not soundness.
+//!
+//! The paths sampled are random at first, then directed (`sample`): the source is steered to
+//! each point that too few of them reach, and to each way into a join that none came by.
+//! Steering only chooses which path is run (`Ctx::steer`, `c::exec::Steer`); a sample's
+//! branches are decided by an input that takes it (`Ctx::sample_model`), and its questions
+//! go to a solver of its own.  None of that is part of a proof: a sample is a guess of where
+//! to cut and what to relate, and a path no input takes, or a wrong answer of a solver that
+//! gave up, only makes it a worse guess.  Everything the proof rests on is decided again by
+//! the segments, from the entry state or from a relation, with the function's own solver.
 
 use super::*;
 use crate::c::exec::{point, point_parts};
@@ -40,6 +49,12 @@ use crate::c::exec::{point, point_parts};
 /// Paths sampled to choose the cut points: at least, and at most (as the budget allows).
 const SAMPLES: usize = 12;
 const MAX_SAMPLES: usize = 160;
+
+/// The solver's effort on one question while sampling (conflicts).
+const SAMPLE_CONFLICTS: u64 = 1_000;
+
+/// Directed paths tried for one point.
+const DIRECTED_TRIES: usize = 8;
 
 /// Most paths of one segment.
 const MAX_SEGMENT_PATHS: usize = 400;
@@ -459,32 +474,224 @@ fn pattern(i: usize, len: usize) -> Vec<bool> {
     }
 }
 
-/// Whole paths of the function, with the state of both sides at every arrival at the points
-/// watched.  Like `explore`, they prove nothing; they only show where to cut and what to guess.
-fn sample(
-    ctx: &mut Ctx,
-    job: &Job,
-    pre: &[T],
-    c_watch: &[usize],
-    m_watch: &[u32],
-) -> Vec<(Explored, crate::term::Env)> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<Vec<bool>> = HashSet::new();
-    let mut taken_all: Vec<Vec<bool>> = Vec::new();
-    // At most a third of what is left of the budget.
-    let w0 = ctx.work();
-    let share = ctx.work_limit.saturating_sub(w0) / 3;
-    for i in 0..MAX_SAMPLES {
-        if ctx.check_deadline().is_err() || ctx.work() - w0 > share || out.len() >= SAMPLES * 8 {
-            break;
+/// Distance of every block of a body (its successors `succ`) to the nearest of the blocks `to`,
+/// along its edges (`u32::MAX`: none of them can be reached from it).
+fn distances(succ: &[Vec<usize>], to: &[usize]) -> Vec<u32> {
+    let n = succ.len();
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, ss) in succ.iter().enumerate() {
+        for &x in ss.iter().filter(|&&x| x < n) {
+            pred[x].push(b);
         }
-        ctx.limits.max_depth = 64;
-        // Every other path from one already seen, with one decision the other way: both
-        // sides of the conditionals the paths so far reach.
-        ctx.decisions = match taken_all.len() {
-            n if i >= 2 && i % 2 == 0 && n > 0 => {
+    }
+    let mut d = vec![u32::MAX; n];
+    let mut queue = std::collections::VecDeque::new();
+    for &t in to.iter().filter(|&&t| t < n) {
+        if d[t] == u32::MAX {
+            d[t] = 0;
+            queue.push_back(t);
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        for &x in &pred[b] {
+            if d[x] == u32::MAX {
+                d[x] = d[b] + 1;
+                queue.push_back(x);
+            }
+        }
+    }
+    d
+}
+
+/// Where the sampling of a function stands: the samples, the decisions of each, and how many
+/// samples arrive at each point watched.
+struct Sampling<'w> {
+    c_watch: &'w [usize],
+    m_watch: &'w [u32],
+    out: Vec<Sample>,
+    seen: HashSet<Vec<bool>>,
+    taken_all: Vec<Vec<bool>>,
+    visits: HashMap<usize, usize>,
+    /// (point, block before it) of the arrivals seen.
+    froms: HashSet<(usize, usize)>,
+    runs: u64,
+}
+
+impl Sampling<'_> {
+    /// Run one path with the decisions given (and the steering, from position 0), the source
+    /// stopping at its `stop`-th arrival at a point watched (0: never by count), at most `cap`
+    /// work.  The sample is kept if it is new and some input takes it.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        ctx: &mut Ctx,
+        job: &Job,
+        pre: &[T],
+        decisions: (Vec<bool>, usize),
+        stop: usize,
+        steer: Option<crate::c::exec::Steer>,
+        depth: usize,
+        cap: u64,
+    ) -> Option<Directed> {
+        let i = self.runs;
+        self.runs += 1;
+        let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+        let cap = cap.min(saved.0.saturating_sub(ctx.work()));
+        // A solver of its own: the function's holds the circuits of every term it was asked
+        // about so far, and each question pays for propagating through all of them.  Nothing
+        // a sample asks is part of a proof.  (A branch the solver cannot decide quickly is
+        // taken as it comes: a sample may then follow a path no input takes, which only
+        // makes it useless; one that some input takes keeps the model found at its end.)
+        let mut own = crate::bv::Prover::configured(false, false);
+        own.rom = std::mem::take(&mut ctx.prover.rom);
+        own.budget = SAMPLE_CONFLICTS;
+        let main = std::mem::replace(&mut ctx.prover, own);
+        ctx.set_budget(ctx.work().saturating_add(cap), saved.1, saved.2);
+        let directed = steer.is_some();
+        ctx.steer_from = if directed { decisions.1 } else { usize::MAX };
+        ctx.limits.max_depth = depth;
+        ctx.decisions = decisions.0;
+        ctx.restart(pre);
+        let start = crate::term::Env {
+            seed: 0x5eed_0001 + i,
+            ..Default::default()
+        };
+        ctx.sample_model = Some((Box::new(start), 0));
+        let ctl = SegCtl {
+            c_cuts: self.c_watch,
+            m_cuts: self.m_watch,
+            stop,
+            sample: true,
+            steer,
+            ..Default::default()
+        };
+        let (t0, p0, q0) = (ctx.tm.len(), ctx.prover.counters().3, ctx.prover.counters());
+        let r = run_seg(ctx, job, &ctl);
+        let last_model = ctx.sample_model.take();
+        if std::env::var_os("CVERIF_DEBUG_JOINS").is_some() {
+            eprintln!(
+                "  sample {i}: {} terms, {} propagations, {:?} counters before {:?} after, {} decisions, {:?}",
+                ctx.tm.len() - t0,
+                ctx.prover.counters().3 - p0,
+                q0,
+                ctx.prover.counters(),
+                ctx.pos,
+                r.as_ref().err()
+            );
+        }
+        ctx.steer_from = usize::MAX;
+        ctx.steer = None;
+        let taken = ctx.decisions[..ctx.pos.min(ctx.decisions.len())].to_vec();
+        let mut kept = false;
+        let info = match (&r, ctl.steer.is_some()) {
+            (Ok(end), true) => end.cx.steer.as_ref().map(|st| Directed {
+                reached: st.next == st.goals.len(),
+                taken: taken.clone(),
+                open: st.open.clone(),
+            }),
+            _ => None,
+        };
+        if std::env::var_os("CVERIF_DEBUG_JOINS").is_some()
+            && let Ok(end) = &r
+            && let Some(st) = &end.cx.steer
+        {
+            eprintln!(
+                "  directed {i} to {:?}: reached {} of {}, stopped {}, new {}, {} decisions, arrivals {:?}",
+                st.goals.first().map(|g| point_parts(g.0)),
+                st.next,
+                st.goals.len(),
+                st.stopped,
+                !self.seen.contains(&taken),
+                taken.len(),
+                end.cx
+                    .cut_snaps
+                    .iter()
+                    .map(|x| point_parts(x.block).0)
+                    .collect::<Vec<_>>()
+            );
+        }
+        match r {
+            Ok(end) if self.seen.insert(taken.clone()) => {
+                let mut known = ctx.pc.clone();
+                known.extend_from_slice(&ctx.ub);
+                // (The input the sample went by, if it satisfies all that holds on the path.)
+                let mut memo = HashMap::new();
+                let found = match last_model {
+                    Some((env, _)) if known.iter().all(|&c| ctx.tm.eval(c, &env, &mut memo) == 1) => Some(env),
+                    _ => {
+                        let never = ctx.tm.fals();
+                        match ctx.prover.prove(&mut ctx.tm, &known, never) {
+                            crate::bv::Verdict::Refuted(env) => Some(env),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(env) = found {
+                    let mut model = *env;
+                    model.seed = 0x5eed_0001 + i;
+                    self.taken_all.push(taken);
+                    let stopped = match &end.cx.steer {
+                        Some(st) => st.stopped,
+                        None => stop > 0 && end.cx.cut_snaps.len() >= stop,
+                    };
+                    let (mut c, mut m) = (end.cx.cut_snaps, end.m.cut_snaps);
+                    if stopped {
+                        // A prefix: where either side was after the source's last event, the
+                        // other may not have got to yet.
+                        let last = end.cx.events.len() as u32;
+                        c.retain(|x| x.nev < last);
+                        m.retain(|x| x.nev < last);
+                    }
+                    let points: BTreeSet<usize> = c.iter().map(|x| x.block).collect();
+                    for p in points {
+                        *self.visits.entry(p).or_default() += 1;
+                    }
+                    self.froms.extend(c.iter().filter_map(|x| Some((x.block, x.from?))));
+                    self.out.push((
+                        Explored {
+                            c,
+                            m,
+                            env: None,
+                            back: Vec::new(),
+                            known,
+                            bound: end.bound,
+                            asked: Default::default(),
+                        },
+                        model,
+                    ));
+                    kept = true;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!("join sample {i}{}: {e:?}", if directed { " (directed)" } else { "" });
+                }
+            }
+        }
+        let mut own = std::mem::replace(&mut ctx.prover, main);
+        ctx.prover.rom = std::mem::take(&mut own.rom);
+        ctx.prover.absorb(&own);
+        ctx.set_budget(saved.0, saved.1, saved.2);
+        if !directed {
+            return kept.then(|| Directed {
+                reached: false,
+                taken: Vec::new(),
+                open: Vec::new(),
+            });
+        }
+        info
+    }
+
+    /// A path from the variations of the paths so far: every other one from a path already
+    /// seen with one decision the other way (both sides of the conditionals the paths so far
+    /// reach), the others random.  Prefixes of several lengths, whole paths too: in a large
+    /// function a whole path costs much, and goes round its loops until the depth runs out.
+    fn random(&mut self, ctx: &mut Ctx, job: &Job, pre: &[T], i: usize, cap: u64) -> bool {
+        let decisions = match self.taken_all.len() {
+            n if i >= 2 && i.is_multiple_of(2) && n > 0 => {
                 let r = pattern(i, 64);
-                let base = &taken_all[(i / 2) % n];
+                let base = &self.taken_all[(i / 2) % n];
                 if base.is_empty() {
                     r
                 } else {
@@ -497,61 +704,171 @@ fn sample(
             }
             _ => pattern(i, 64),
         };
-        ctx.restart(pre);
-        // Path prefixes of several lengths, whole paths too: in a large function a whole path
-        // costs much, and goes round its loops until the depth runs out.
         let stop = [8, 16, 0, 32][i % 4];
-        let ctl = SegCtl {
-            c_cuts: c_watch,
-            m_cuts: m_watch,
-            stop,
-            sample: true,
-            ..Default::default()
+        self.run(ctx, job, pre, (decisions, usize::MAX), stop, None, 64, cap)
+            .is_some()
+    }
+}
+
+/// What a directed path did: whether it got to its goals, its decisions, and those that were
+/// open (`c::exec::Steer::open`).
+struct Directed {
+    reached: bool,
+    taken: Vec<bool>,
+    open: Vec<(usize, usize)>,
+}
+
+/// Paths of the function, with the state of both sides at every arrival at the points watched.
+/// Like `explore`, they prove nothing; they only show where to cut and what to guess.
+///
+/// Random paths first (up to a sixth of the budget).  Then each point that fewer than two of
+/// the paths so far arrive at is gone to on purpose, loop heads first: the source is steered
+/// at each of its conditional branches towards the point (`c::exec::Steer`), and once there,
+/// on to its next event; the binary's branches follow from the source's on the path (they test
+/// the same conditions), and those that do not are random.  A loop's head is gone to twice,
+/// which shows how its variables move.  Then each way into a join (a predecessor of its
+/// block) that no path came by.  A path that does not get there (its way is ruled out by what
+/// it did before) is tried again from its last open decision taken the other way, the
+/// decisions before replayed, up to `DIRECTED_TRIES` paths per goal.
+fn sample(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    body: &Body,
+    heads: &HashSet<usize>,
+    c_watch: &[usize],
+    m_watch: &[u32],
+) -> Vec<Sample> {
+    let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+    let mut st = Sampling {
+        c_watch,
+        m_watch,
+        out: Vec::new(),
+        seen: HashSet::new(),
+        taken_all: Vec::new(),
+        visits: HashMap::new(),
+        froms: HashSet::new(),
+        runs: 0,
+    };
+    // At most half of what is left of the budget; one path at most a tenth of that, or a
+    // quarter for a directed one (it goes where the random ones did not get to).
+    let w0 = ctx.work();
+    let share = ctx.work_limit.saturating_sub(w0) / 2;
+    let used = |ctx: &Ctx| ctx.work() - w0;
+    let mut i = 0;
+    while i < MAX_SAMPLES && st.out.len() < SAMPLES * 8 && used(ctx) < share / 3 && ctx.check_deadline().is_ok() {
+        st.random(ctx, job, pre, i, share / 4);
+        i += 1;
+    }
+    let succ: Vec<Vec<usize>> = body.blocks.iter().map(|b| successors(&b.term)).collect();
+    let rets: Vec<usize> = (0..body.blocks.len())
+        .filter(|&b| matches!(body.blocks[b].term, Term::Ret(_)))
+        .collect();
+    let after = std::rc::Rc::new(distances(&succ, &rets));
+    let mut maps: HashMap<usize, std::rc::Rc<Vec<u32>>> = HashMap::new();
+    let mut map_to = |b: usize| -> std::rc::Rc<Vec<u32>> {
+        maps.entry(b)
+            .or_insert_with(|| std::rc::Rc::new(distances(&succ, &[b])))
+            .clone()
+    };
+    // What to go to: (the point, by way of this block first, the goals).  Every loop needs a
+    // cut point, so the points at loops' heads come first; then the others in the order paths
+    // reach them; then each way into a join that no path came by yet (where the compiler
+    // duplicated the code after the join, every way in must be seen to choose the addresses).
+    let order: Vec<usize> = (c_watch.iter().copied())
+        .filter(|&s| heads.contains(&point_parts(s).0))
+        .chain(c_watch.iter().copied().filter(|&s| !heads.contains(&point_parts(s).0)))
+        .collect();
+    type Goals = Vec<(usize, std::rc::Rc<Vec<u32>>, bool)>;
+    let mut jobs: Vec<(usize, Option<usize>, Goals)> = Vec::new();
+    for &s in &order {
+        let b = point_parts(s).0;
+        let map = map_to(b);
+        if map.first().is_none_or(|&d| d == u32::MAX) {
+            continue;
+        }
+        let goals = if heads.contains(&b) {
+            vec![(s, map.clone(), false), (s, map, false)]
+        } else {
+            vec![(s, map, false)]
         };
-        let r = run_seg(ctx, job, &ctl);
-        let taken = ctx.decisions[..ctx.pos.min(ctx.decisions.len())].to_vec();
-        match r {
-            Ok(end) if seen.insert(taken.clone()) => {
-                let mut known = ctx.pc.clone();
-                known.extend_from_slice(&ctx.ub);
-                let never = ctx.tm.fals();
-                let mut model = match ctx.prover.prove(&mut ctx.tm, &known, never) {
-                    crate::bv::Verdict::Refuted(env) => *env,
-                    _ => continue,
-                };
-                model.seed = 0x5eed_0001 + i as u64;
-                taken_all.push(taken);
-                let (mut c, mut m) = (end.cx.cut_snaps, end.m.cut_snaps);
-                if stop > 0 && c.len() >= stop {
-                    // A prefix: where either side was after the source's last event, the
-                    // other may not have got to yet.
-                    let last = end.cx.events.len() as u32;
-                    c.retain(|x| x.nev < last);
-                    m.retain(|x| x.nev < last);
-                }
-                out.push((
-                    Explored {
-                        c,
-                        m,
-                        env: None,
-                        back: Vec::new(),
-                        known,
-                        bound: end.bound,
-                        asked: Default::default(),
-                    },
-                    model,
-                ));
+        jobs.push((s, None, goals));
+    }
+    for &s in &order {
+        let (b, op) = point_parts(s);
+        if op != 0 {
+            continue;
+        }
+        let map = map_to(b);
+        let preds: Vec<usize> = (0..succ.len())
+            .filter(|&p| succ[p].contains(&b) && map_to(p).first().is_some_and(|&d| d != u32::MAX))
+            .collect();
+        if preds.len() < 2 {
+            continue;
+        }
+        for &p in preds.iter().take(4) {
+            jobs.push((s, Some(p), vec![(p, map_to(p), true), (s, map.clone(), false)]));
+        }
+    }
+    let mut directed = 0;
+    for (s, via, goals) in jobs {
+        let done = |st: &Sampling| match via {
+            None => st.visits.get(&s).copied().unwrap_or(0) >= 2,
+            Some(p) => st.froms.contains(&(s, p)),
+        };
+        if done(&st) {
+            continue;
+        }
+        // Depth first over the open decisions: a path that does not get there is tried again
+        // from its last open decision taken the other way, the decisions before it replayed
+        // (the paths share that prefix).
+        let mut tries: Vec<(Vec<bool>, usize)> = vec![(pattern(0x1000 + directed, 256), 0)];
+        // (Each branch is tried the other way once per goal: a path that goes round a loop
+        // once more and then fails the same way is not worth trying again.)
+        let mut flipped: HashSet<(usize, bool)> = HashSet::new();
+        let mut runs = 0;
+        while let Some((decisions, from)) = tries.pop() {
+            if runs >= DIRECTED_TRIES || done(&st) {
+                break;
             }
-            Ok(_) => {}
-            Err(e) => {
-                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
-                    eprintln!("join sample {i}: {e:?}");
+            if used(ctx) >= share || ctx.check_deadline().is_err() {
+                break;
+            }
+            runs += 1;
+            directed += 1;
+            let steer = crate::c::exec::Steer::new(goals.clone(), after.clone());
+            let cap = (share / 4).min(share.saturating_sub(used(ctx)));
+            let Some(d) = st.run(ctx, job, pre, (decisions, from), 0, Some(steer), 256, cap) else {
+                continue;
+            };
+            // Reached: another way there, for a second sample, from its last open decision.
+            let open: Vec<(usize, usize)> = if d.reached {
+                d.open.last().copied().into_iter().collect()
+            } else {
+                d.open.clone()
+            };
+            for (p, b) in open {
+                if p < from || p >= d.taken.len() || !flipped.insert((b, !d.taken[p])) {
+                    continue;
                 }
+                let mut again = d.taken[..p].to_vec();
+                again.push(!d.taken[p]);
+                again.extend(pattern(0x2000 + directed + p, 256));
+                tries.push((again, p + 1));
             }
         }
     }
+    let after_directed = used(ctx);
+    if debug {
+        eprintln!(
+            "join samples: {} kept of {} run ({directed} directed), work {after_directed} to the end of the directed ones, {} in all",
+            st.out.len(),
+            st.runs,
+            used(ctx)
+        );
+    }
     ctx.decisions.clear();
-    out
+    st.out
 }
 
 /// What the pairing needs to know of the source's locals.
@@ -1074,6 +1391,16 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
     if c_pts.is_empty() {
         return Err(Failure::new("no-join", "no point of the source where paths join", 0));
     }
+    if std::env::var_os("CVERIF_DEBUG_JOINS").is_some() {
+        for (i, b) in body.blocks.iter().enumerate() {
+            let line = b.ops.first().map_or(b.term_loc.line, |o| o.loc.line);
+            eprintln!(
+                "  block {i} (line {line}, {} ops) -> {:?}",
+                b.ops.len(),
+                successors(&b.term)
+            );
+        }
+    }
     let m_pts = machine_points(job.image, range);
     let f = &job.prog.funcs[job.fid as usize];
     let plain = plain_locals(job.prog, f, body);
@@ -1087,7 +1414,7 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32,
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
         let w0 = ctx.work();
-        let samples = sample(ctx, job, pre, &c_pts, &m_pts);
+        let samples = sample(ctx, job, pre, body, &info.heads, &c_pts, &m_pts);
         let w1 = ctx.work();
         if samples.is_empty() {
             return Err(Failure::new(
@@ -1268,7 +1595,11 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Pr
                     eprintln!("join cut {:#x} dropped: {e:?}", fresh[j].m_pc);
                 }
                 let b = fresh[j].c_block;
-                cuts = fresh;
+                // (The relations as weakened so far: a candidate refuted at an arrival is only
+                // a fact less, and every segment is explored again from the relations left.)
+                for c in cuts.iter_mut() {
+                    settle(c);
+                }
                 cuts.retain(|c| c.c_block != b);
                 if cuts.is_empty() {
                     return Err(Failure::of(&e, step, &cuts));
@@ -1280,6 +1611,17 @@ fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Pr
             _ => return Err(Failure::of(&e, step, &cuts)),
         }
     }
+}
+
+/// Forget what the last round found refuted or grown without acting on it.
+fn settle(c: &mut Cut) {
+    c.fail_c.clear();
+    c.fail_m.clear();
+    c.fail_facts.clear();
+    c.fail_vfacts.clear();
+    c.fail_pred = false;
+    c.fail_world = false;
+    c.grew = false;
 }
 
 fn attempt_dirty(
@@ -1342,6 +1684,7 @@ fn attempt_dirty(
                 revisit: &[],
                 probe: false,
                 sample: false,
+                steer: None,
             };
             match run_seg(ctx, job, &ctl) {
                 Ok(mut end) => {
@@ -1459,6 +1802,15 @@ fn attempt_dirty(
             if !dead.is_empty() {
                 let mut k = 0;
                 cut.facts.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_vfacts);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.vfacts.retain(|_| {
                     k += 1;
                     !dead.contains(&(k - 1))
                 });

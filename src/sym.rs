@@ -248,6 +248,20 @@ pub struct Ctx {
     pub track_overlaps: bool,
     pub overlaps: Vec<T>,
     pub decisions: Vec<bool>,
+    /// The direction a directed sample of the function wants the branch about to be decided
+    /// to take (see `verify::loops::joins`), set by the source side just before it asks: a
+    /// decision at or after position `steer_from` takes it instead of the one replayed or the
+    /// default, and is recorded as taken.  It chooses which path is run, never what holds on
+    /// it: a direction the path condition rules out is not taken.
+    pub steer: Option<bool>,
+    pub steer_from: usize,
+    /// A sample of a path (see `verify::loops::joins`): an input that takes the path so far
+    /// (a model of the path condition, checked to satisfy its first `.1` conditions).  A
+    /// branch is then decided without the solver where the model already goes the way
+    /// wanted, and the solver is only asked whether the other way can be taken; a branch both
+    /// of whose ways the path condition allows is not told apart from one it decides.  Only
+    /// for sampling: nothing a sample shows is concluded from it.
+    pub sample_model: Option<(Box<Env>, usize)>,
     /// What kind of branch is about to be decided (see `FORK_KINDS`), and how many new
     /// decisions each kind opened: a profile of where the paths of a function come from.
     pub fork_kind: usize,
@@ -341,6 +355,9 @@ impl Ctx {
             track_overlaps: false,
             overlaps: Vec::new(),
             decisions: Vec::new(),
+            steer: None,
+            steer_from: usize::MAX,
+            sample_model: None,
             fork_kind: 0,
             forks: [0; FORK_KINDS.len()],
             profile: false,
@@ -583,6 +600,15 @@ impl Ctx {
         let goal = self.under_path_facts(goal);
         if self.tm.is_true(goal) {
             return Ok(());
+        }
+        // (A sample's input, where it takes the path, satisfies the assumptions and not the
+        // goal, is a counterexample without the solver.)
+        if self.sample_model.is_some() && self.model_value(goal) == Some(false) {
+            let (env, _) = self.sample_model.as_ref().expect("checked by model_value");
+            let mut memo = HashMap::new();
+            if self.ub.iter().all(|&u| self.tm.eval(u, env, &mut memo) == 1) {
+                return Err(Some(env.clone()));
+            }
         }
         // (Not first without the assumptions: most questions are answered "no", and a
         // counterexample that ignores them answers nothing.  Only the compilers' model is
@@ -984,10 +1010,47 @@ impl Ctx {
         out
     }
 
+    /// The value of `cond` for the input of the sample (`sample_model`), once that input is
+    /// known to take the path so far (a model of the path condition is found again when a
+    /// condition added since does not hold for it).  None when not sampling, or when no such
+    /// input is found.
+    fn model_value(&mut self, cond: T) -> Option<bool> {
+        let (model, upto) = self.sample_model.as_mut()?;
+        if *upto > self.pc.len() {
+            *upto = 0;
+        }
+        let mut memo = HashMap::new();
+        let holds = self.pc[*upto..].iter().all(|&c| self.tm.eval(c, model, &mut memo) == 1);
+        if !holds {
+            let never = self.tm.fals();
+            let pc = self.pc.clone();
+            match self.prover.prove(&mut self.tm, &pc, never) {
+                crate::bv::Verdict::Refuted(env) => {
+                    let mut memo = HashMap::new();
+                    // (a model the terms' own evaluation does not agree with is no use)
+                    if !pc.iter().all(|&c| self.tm.eval(c, &env, &mut memo) == 1) {
+                        self.sample_model = None;
+                        return None;
+                    }
+                    self.sample_model = Some((env, pc.len()));
+                }
+                _ => {
+                    self.sample_model = None;
+                    return None;
+                }
+            }
+        } else {
+            *upto = self.pc.len();
+        }
+        let (model, _) = self.sample_model.as_ref()?;
+        Some(self.tm.eval(cond, model, &mut HashMap::new()) == 1)
+    }
+
     /// Decide a branch condition, forking the path if it is not determined.
     pub fn branch(&mut self, cond: T) -> R<bool> {
         let kind = std::mem::take(&mut self.fork_kind);
         let why = self.fork_why.take();
+        let steer = self.steer.take();
         if let Some(c) = self.tm.as_const(cond) {
             return Ok(c == 1);
         }
@@ -1003,6 +1066,42 @@ impl Ctx {
             self.dead_hit = true;
             return Err(Stop::Halt);
         }
+        if self.no_fork == 0
+            && let Some(v) = self.model_value(cond)
+        {
+            let pick = if self.pos < self.decisions.len() {
+                steer
+                    .filter(|_| self.pos >= self.steer_from)
+                    .unwrap_or(self.decisions[self.pos])
+            } else {
+                if self.decisions.len() >= self.limits.max_depth {
+                    return Err(Stop::Truncated("branch depth limit".into()));
+                }
+                steer.filter(|_| self.pos >= self.steer_from).unwrap_or(true)
+            };
+            let d = if pick == v {
+                pick
+            } else {
+                // Can the path go the other way?  A counterexample to its not going there is
+                // an input that does.
+                let other = if pick { n } else { cond };
+                match self.check(other) {
+                    Err(Some(env)) => {
+                        self.sample_model = Some((env, 0));
+                        pick
+                    }
+                    _ => v,
+                }
+            };
+            if self.pos < self.decisions.len() {
+                self.decisions[self.pos] = d;
+            } else {
+                self.decisions.push(d);
+            }
+            self.pos += 1;
+            self.pc.push(if d { cond } else { n });
+            return Ok(d);
+        }
         if self.implied(cond) {
             return Ok(true);
         }
@@ -1013,17 +1112,21 @@ impl Ctx {
             return Err(Stop::Truncated(NO_FORK.into()));
         }
         let d = if self.pos < self.decisions.len() {
+            if let Some(s) = steer.filter(|_| self.pos >= self.steer_from) {
+                self.decisions[self.pos] = s;
+            }
             self.decisions[self.pos]
         } else {
             if self.decisions.len() >= self.limits.max_depth {
                 return Err(Stop::Truncated("branch depth limit".into()));
             }
-            self.decisions.push(true);
+            let d = steer.filter(|_| self.pos >= self.steer_from).unwrap_or(true);
+            self.decisions.push(d);
             self.forks[kind] += 1;
             if let Some(w) = why {
                 *self.fork_whys.entry(w).or_insert(0) += 1;
             }
-            true
+            d
         };
         self.pos += 1;
         self.pc.push(if d { cond } else { n });
