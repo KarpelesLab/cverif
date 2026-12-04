@@ -4065,10 +4065,13 @@ impl<'a> CExec<'a> {
         let base = ctx.private_base(&format!("&str#{s}"));
         self.str_bases.insert(base, s);
         if self.strs_ready.insert(s) {
-            for (i, &b) in self.prog().strings[s as usize].iter().enumerate() {
-                let a = ctx.tm.add_const(base, i as u64);
-                let v = ctx.tm.konst(8, b as u64);
-                ctx.mem_write(&mut self.mem, a, 1, v);
+            // Up to eight bytes per store (little-endian, as the target reads them): the same
+            // contents as byte stores, in an eighth of the entries and terms.
+            for (i, chunk) in self.prog().strings[s as usize].chunks(8).enumerate() {
+                let a = ctx.tm.add_const(base, 8 * i as u64);
+                let bits = chunk.iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+                let v = ctx.tm.konst(8 * chunk.len() as u8, bits);
+                ctx.mem_write(&mut self.mem, a, chunk.len() as u8, v);
             }
         }
         base
