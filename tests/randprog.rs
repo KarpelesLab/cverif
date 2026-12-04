@@ -566,9 +566,9 @@ fn generator_is_deterministic_and_clean() {
 /// build: every function proved, except those listed, which may be inconclusive (a static
 /// function the compiler specialised to its callers is verified through them; `*`: any
 /// function may also stop at a limit) or unsupported because an object could not be located
-/// (one the compiler stored in its own representation).
-#[test]
-fn corpus_regressions() {
+/// (one the compiler stored in its own representation).  (One test per target, so that they
+/// run in parallel.)
+fn corpus_regressions(target: &str) {
     type Case = (&'static str, &'static [&'static str], &'static [&'static str]);
     let cases: &[Case] = &[
         ("static_specialised.c", &["safe_add", "side_effect"], &[]),
@@ -607,7 +607,7 @@ fn corpus_regressions() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/randprog")
             .join(file);
-        for b in all_builds() {
+        for b in all_builds().into_iter().filter(|b| b.target.name == target) {
             if !have(&b.target) {
                 continue;
             }
@@ -645,6 +645,36 @@ fn corpus_regressions() {
         }
     }
     assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn corpus_regressions_gcc_m0() {
+    corpus_regressions("gcc-m0");
+}
+
+#[test]
+fn corpus_regressions_gcc_m3() {
+    corpus_regressions("gcc-m3");
+}
+
+#[test]
+fn corpus_regressions_gcc_m4() {
+    corpus_regressions("gcc-m4");
+}
+
+#[test]
+fn corpus_regressions_clang_m0() {
+    corpus_regressions("clang-m0");
+}
+
+#[test]
+fn corpus_regressions_clang_m3() {
+    corpus_regressions("clang-m3");
+}
+
+#[test]
+fn corpus_regressions_clang_m4() {
+    corpus_regressions("clang-m4");
 }
 
 /// The long campaign: `CVERIF_RANDPROG=<number of seeds>`.
