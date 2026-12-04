@@ -298,3 +298,101 @@ fn stack_protector_guard_written() {
         }
     }
 }
+
+/// Link `units` (compiled with the compiler given, each with its flags) into an executable
+/// for the core of the first.
+fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
+    let mut objs = Vec::new();
+    for (cc, file, flags) in units {
+        let obj = unique("o");
+        let out = cc_cache::output(
+            Command::new(cc.name)
+                .args(cc.flags)
+                .args(["-w", "-c"])
+                .args(*flags)
+                .arg(corpus(file))
+                .arg("-o")
+                .arg(&obj),
+        )
+        .unwrap();
+        assert!(out.status.success(), "{file}: {}", String::from_utf8_lossy(&out.stderr));
+        objs.push(obj);
+    }
+    let elf = unique("elf");
+    let cpu = units[0].0.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([cpu, "-mthumb", "-nostdlib", "-Wl,-Ttext=0x8000", "-Wl,-e,_start"])
+        .args(&objs)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    for o in objs.iter().chain([&elf]) {
+        let _ = std::fs::remove_file(o);
+    }
+    image
+}
+
+/// A call is the call of the symbol at the address called: `memcpy` and `memset` that are
+/// weak wrappers tail-jumping to compiler_builtins' mangled routines (an image linked with
+/// Rust), and `explicit_bzero` jumping to `bzero`, are the functions the source calls, and
+/// the `memset` a compiler calls for `T x[1] = {0}` is that `memset`.  A wrong callee is
+/// still a difference, and a wrapper that goes to the wrong routine is a library function
+/// that differs.
+#[test]
+fn calls_through_tail_call_wrappers() {
+    let src = corpus("thunk_prog.c");
+    for (cc, rt) in [
+        (&GCC_M0, &GCC_M0),
+        (&GCC_M4, &GCC_M4),
+        (&CLANG_M0, &GCC_M0),
+        (&CLANG_M4, &GCC_M4),
+    ] {
+        if !have(cc) || !have(rt) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let build = |m: &str| {
+                let d = format!("-DMUTANT={m}");
+                // (The routines doing the work stand for Rust code: no source, built with GCC
+                // as loops.)
+                let units: [(&Cc, &str, &[&str]); 3] = [
+                    (cc, "thunk_prog.c", &[opt, &d]),
+                    (
+                        rt,
+                        "thunk_rt.c",
+                        &["-Os", "-ffreestanding", "-fno-tree-loop-distribute-patterns"],
+                    ),
+                    (rt, "thunks.S", &[&d]),
+                ];
+                let image = link(&units);
+                let srcs = [src.clone()];
+                let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                let mut opts = Options::default();
+                opts.work_limit = 30_000;
+                opts.jobs = 2;
+                verify(&prog, &image, &opts)
+            };
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = build("0");
+            for f in r.funcs.iter().filter(|f| f.library.is_none()) {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            assert!(
+                r.funcs.iter().all(|f| !matches!(f.status, Status::Mismatch(_))),
+                "{what}\n{}",
+                describe(&r)
+            );
+            for (m, victim) in [("1", "clear"), ("2", "wipe"), ("3", "memset")] {
+                let r = build(m);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

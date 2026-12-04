@@ -1946,6 +1946,18 @@ nothing but `ip` (which the procedure call standard reserves for exactly this) a
 scratch slot below the stack pointer.  Stubs proved to be that are followed through at
 every call, counted (`linker stubs: 3`), and their bytes are proved bytes.
 
+Code of the same shape is also a function of its own when the symbol at its address has
+external linkage: in an image linked with Rust, `memcpy` and `memset` are weak wrappers
+that jump to compiler_builtins' `_RNv...3mem6memcpy` and `...6memset`, and newlib's
+`explicit_bzero` jumps to `bzero`. A call to one is the call of that symbol, the one the
+source names, as well as a call to where it goes; with no call of either name in the source
+at that point, a library function's name is taken (the `memset` a compiler calls for
+`T x[1] = {0}`). The library function is then verified under its name, its code followed
+through the wrapper. A linker's own stubs are local symbols and keep their target's name. A
+call to another function than the source's, through a wrapper or not, is still a
+difference, and a wrapper that goes to a routine doing something else makes the library
+function under its name a `MISMATCH`.
+
 ### Start-up code: a loop in the source, a library call in the binary
 
 The reset handler copies `.data` from flash and clears `.bss`, as two loops over symbols of

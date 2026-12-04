@@ -758,6 +758,36 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
     out
 }
 
+/// The name a call to `called` goes by, where the classifier named it `target` after where
+/// a stub there jumps (see `veneers`).
+///
+/// A stub that is a function of its own, with external linkage (a library's `memcpy` that
+/// tail-jumps to the routine doing the work, `explicit_bzero` jumping to `bzero`), is also
+/// called by its own name: the call is the call of the symbol at the address the binary
+/// calls, the very symbol the source names.  Both names are right: the stub was proved to
+/// reach its target with the arguments, stack and return address untouched, so calling it is
+/// calling the target, and the binary calls the address that carries the stub's name.  The
+/// one the source has at this call is taken (`event`); with no call of either name in the
+/// source, a stub's name that has a meaning of its own (a memory routine the compiler calls
+/// for an aggregate, a library function) is taken, since what the code at the address
+/// does is verified under that name (a library routine is followed through the stub to its
+/// target).  Linker stubs (`__f_veneer`) are local symbols and keep the target's name.
+fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: String) -> String {
+    let Some(at) = called.map(|a| a & !1).filter(|a| job.env.veneers.contains_key(a)) else {
+        return target;
+    };
+    if event.is_some_and(|ev| ev.name == target) {
+        return target;
+    }
+    let mut own = (job.image.symbols.iter())
+        .filter(|s| s.kind == SymKind::Func && s.global && s.addr & !1 == at && s.name != target);
+    let known = |n: &str| crate::library::spec(n).is_some() || n.starts_with("__aeabi_");
+    match event {
+        Some(ev) if own.clone().any(|s| s.name == ev.name) => ev.name.clone(),
+        _ => own.find(|s| known(&s.name)).map_or(target, |s| s.name.clone()),
+    }
+}
+
 /// The caller-saved registers that the routine at `addr`, written in assembly, leaves as it
 /// found them, as a bit mask.
 ///
@@ -3752,6 +3782,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     name
                 };
                 let called = m.call_addr.take();
+                let name = stub_name(job, called, cx.events.get(k), name);
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
