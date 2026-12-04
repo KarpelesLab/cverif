@@ -50,6 +50,10 @@ pub enum Callee {
 enum Flags {
     /// Flags of `a - b` (CMP / SUBS).
     Cmp(T, T),
+    /// Flags of the 64-bit `a - b` made by SUBS on the low words and SBCS on the high words:
+    /// N, C and V are those of the 64-bit subtraction, Z says only that the high word of the
+    /// difference is zero.
+    Cmp64(T, T),
     Nzcv(T, T, T, T),
     /// Flags of a floating-point comparison `a ? b` copied from the FPSCR.
     Fcmp(T, T),
@@ -492,6 +496,7 @@ impl Machine {
     pub fn flags_id(&self) -> [T; 4] {
         match self.flags {
             Flags::Cmp(a, b) => [a, b, T::MAX, T::MAX],
+            Flags::Cmp64(a, b) => [a, b, T::MAX, T::MAX - 2],
             Flags::Fcmp(a, b) => [a, b, T::MAX, T::MAX - 1],
             Flags::Nzcv(n, z, c, v) => [n, z, c, v],
         }
@@ -927,6 +932,21 @@ impl Machine {
                 let v = tm.extract(o, 31, 1);
                 (n, z, c, v)
             }
+            Flags::Cmp64(a, b) => {
+                let tm = &mut ctx.tm;
+                let r = tm.sub(a, b);
+                let n = tm.extract(r, 63, 1);
+                let hi = tm.extract(r, 32, 32);
+                let zero = tm.konst(32, 0);
+                let z = tm.eq(hi, zero);
+                let lt = tm.ult(a, b);
+                let c = tm.not(lt);
+                let x1 = tm.xor(a, b);
+                let x2 = tm.xor(a, r);
+                let o = tm.and(x1, x2);
+                let v = tm.extract(o, 63, 1);
+                (n, z, c, v)
+            }
         }
     }
 
@@ -975,6 +995,24 @@ impl Machine {
                     let t = tm.slt(b, a);
                     return neg(tm, t);
                 }
+                _ => {}
+            }
+        }
+        // (the conditions of a 64-bit comparison that do not read Z, as comparisons of the
+        // double words)
+        if let Flags::Cmp64(a, b) = self.flags {
+            let tm = &mut ctx.tm;
+            match cond {
+                Cond::Cs => {
+                    let t = tm.ult(a, b);
+                    return tm.not(t);
+                }
+                Cond::Cc => return tm.ult(a, b),
+                Cond::Ge => {
+                    let t = tm.slt(a, b);
+                    return tm.not(t);
+                }
+                Cond::Lt => return tm.slt(a, b),
                 _ => {}
             }
         }
@@ -1213,9 +1251,45 @@ impl Machine {
                 }
                 _ => {
                     // Sbc
+                    // (after SUBS on the low words: the flags of the double-word subtraction,
+                    // which the borrow chain computes exactly, see `Flags::Cmp64`)
+                    let low = match self.flags {
+                        Flags::Cmp(xl, yl) if s && ctx.tm.width(xl) == 32 && ctx.tm.width(yl) == 32 => Some((xl, yl)),
+                        _ => None,
+                    };
+                    // (and a double-word negation, `0 - y` made with RSBS and SBC, as the high
+                    // word of the negated double word: 0 - y - borrow, where the borrow of
+                    // `0 - yl` is the one of the double words.  Only a negation: the halves of
+                    // other differences have forms of their own the terms recognise, such as
+                    // the corrections of a division by a constant.  With a `remap` the flags
+                    // hold the operands as they are compared, not as they are computed with.)
+                    let exact = match self.flags {
+                        Flags::Cmp(xl, yl)
+                            if self.remap.is_none()
+                                && ctx.tm.as_const(xl) == Some(0)
+                                && ctx.tm.as_const(x) == Some(0)
+                                && ctx.tm.width(yl) == 32 =>
+                        {
+                            Some((xl, yl))
+                        }
+                        _ => None,
+                    };
                     let c = self.carry(ctx);
                     let ny = ctx.tm.not(y);
-                    self.add_carry(ctx, x, ny, c, s)
+                    let mut res = self.add_carry(ctx, x, ny, c, s);
+                    if let Some((xl, yl)) = exact {
+                        let a = ctx.tm.concat(x, xl);
+                        let b = ctx.tm.concat(y, yl);
+                        let d = ctx.tm.sub(a, b);
+                        res = ctx.tm.extract(d, 32, 32);
+                    }
+                    if let Some((xl, yl)) = low {
+                        let (cx, cy) = self.compared(ctx, x, y);
+                        let a = ctx.tm.concat(cx, xl);
+                        let b = ctx.tm.concat(cy, yl);
+                        self.flags = Flags::Cmp64(a, b);
+                    }
+                    res
                 }
             }
         };
@@ -2443,6 +2517,7 @@ impl Machine {
         }
         let flags = match (a.flags, self.flags) {
             (Flags::Cmp(x1, y1), Flags::Cmp(x2, y2)) if x1 == x2 && y1 == y2 => a.flags,
+            (Flags::Cmp64(x1, y1), Flags::Cmp64(x2, y2)) if x1 == x2 && y1 == y2 => a.flags,
             _ => {
                 let (n1, z1, c1, v1) = a.nzcv(ctx);
                 let (n2, z2, c2, v2) = self.nzcv(ctx);

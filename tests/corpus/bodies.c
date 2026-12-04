@@ -1,7 +1,9 @@
 /* Function bodies that cverif proves only with more than a plain path-by-path comparison
  * (tests/bodies.rs): tail calls of a `void` function that the compiler turns into a loop
- * around the function's own loops.  Built with -DMUTANT=n, the function named in the test
- * differs from the source as built with MUTANT=0. */
+ * around the function's own loops, and double-word comparisons and negations done in
+ * halves.  Built with -DMUTANT=n, the function named in the test differs from the source as
+ * built with MUTANT=0. */
+#include <limits.h>
 #include <stdbool.h>
 
 #ifndef MUTANT
@@ -60,5 +62,30 @@ void b_cond(struct bnode *p, bool jump_if, int label) {
         return;
     }
     b_emit(3 + jump_if, label);
+}
+
+/* Double-word comparisons, made with SUBS on the low words and SBCS on the high words. */
+bool b_lt(long long x, long long y) {
+#if MUTANT == 4
+    return x <= y;
+#else
+    return x < y;
+#endif
+}
+
+bool b_ge(unsigned long long x, unsigned long long y) {
+#if MUTANT == 5
+    return (long long)x >= (long long)y;
+#else
+    return x >= y;
+#endif
+}
+
+long long b_neg_div(long long x) {
+#if MUTANT == 6
+    return x < 0 ? LLONG_MAX / x : 1;
+#else
+    return x < 0 ? LLONG_MIN / x : 1;
+#endif
 }
 

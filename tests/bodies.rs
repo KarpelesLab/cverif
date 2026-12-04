@@ -1,6 +1,7 @@
-//! Function bodies that are proved only with more than one simple cut point
-//! (`tests/corpus/bodies.c`): a `void` function's tail calls to itself, which the compiler
-//! turns into a loop around the function's own loops.  Built by gcc and clang for the
+//! Function bodies that are proved only with more than one simple cut point, or with
+//! double-word arithmetic done in halves (`tests/corpus/bodies.c`): a `void` function's tail
+//! calls to itself, which the compiler turns into a loop around the function's own loops,
+//! and comparisons of double words made with SUBS and SBCS.  Built by gcc and clang for the
 //! firmware targets: proved, and every mutant rejected (or at least not proved, where it
 //! differs only past what the bounded exploration reaches).
 //!
@@ -53,10 +54,17 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
 const BEYOND_BOUNDS: &[u32] = &[];
 
 /// Functions of the file.
-const FUNCTIONS: usize = 1;
+const FUNCTIONS: usize = 4;
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "b_cond"), (2, "b_cond"), (3, "b_cond")];
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "b_cond"),
+    (2, "b_cond"),
+    (3, "b_cond"),
+    (4, "b_lt"),
+    (5, "b_ge"),
+    (6, "b_neg_div"),
+];
 
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/bodies.c")

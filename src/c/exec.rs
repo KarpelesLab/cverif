@@ -5066,7 +5066,24 @@ impl<'a> CExec<'a> {
                 }
                 let tm = &mut ctx.tm;
                 match (op, signed) {
-                    (BinOp::Div, true) => tm.sdiv(a, b),
+                    (BinOp::Div, true) => {
+                        // A constant divided by a value of either sign is the quotient of the
+                        // magnitudes for either sign (see `Terms::sdiv`): where the path
+                        // decides the sign, the quotient for that sign is the value on it.
+                        let q = tm.sdiv(a, b);
+                        if let crate::term::Node::Ite(c, x, y) = *ctx.tm.node(q)
+                            && ctx.tm.as_const(a).is_some()
+                        {
+                            if ctx.implied(c) {
+                                return Ok(x);
+                            }
+                            let nc = ctx.tm.not(c);
+                            if ctx.implied(nc) {
+                                return Ok(y);
+                            }
+                        }
+                        q
+                    }
                     (BinOp::Div, false) => tm.udiv(a, b),
                     (_, true) => tm.srem(a, b),
                     (_, false) => tm.urem(a, b),

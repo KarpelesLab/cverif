@@ -2600,6 +2600,27 @@ impl Terms {
         {
             return self.slt(x, y);
         }
+        // One side known non-negative: the signed order is the unsigned one where the other
+        // is non-negative too, and decided by its sign where it is not.
+        //   a >= 0:  a <s b  ==  !b[w-1] && a <u b
+        //   b >= 0:  a <s b  ==   a[w-1] || a <u b
+        // (Among non-negative values the two orders agree; a negative value is above every
+        // non-negative one as an unsigned number and below it as a signed one.)  A quotient
+        // of a constant compared as a signed number by the source and as an unsigned one by
+        // the binary then shares its comparison.
+        if self.as_const(a).is_none() && self.as_const(b).is_none() {
+            if self.srange(a, 0).0 >= 0 {
+                let sb = self.extract(b, w - 1, 1);
+                let nb = self.not(sb);
+                let lt = self.ult(a, b);
+                return self.and(nb, lt);
+            }
+            if self.srange(b, 0).0 >= 0 {
+                let sa = self.extract(a, w - 1, 1);
+                let lt = self.ult(a, b);
+                return self.or(sa, lt);
+            }
+        }
         self.intern(Node::Slt(a, b), 1)
     }
 
