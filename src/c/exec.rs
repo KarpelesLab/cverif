@@ -875,7 +875,13 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 EK::Local(l) => {
                     self.dirty.insert((self.f, *l));
                 }
-                EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Func(_) | EK::Prev | EK::VlaLive(_) => {}
+                EK::Const(_)
+                | EK::FConst(_)
+                | EK::Str(_)
+                | EK::Func(_)
+                | EK::Prev
+                | EK::VlaLive(_)
+                | EK::ScopeEnd(_) => {}
                 EK::Alloca(n, ..) => self.rv(n),
                 EK::Assign(a, b) => match a.kind {
                     EK::Local(l) => self.hold(l, b),
@@ -1036,7 +1042,8 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
         | EK::Global(_)
         | EK::Func(_)
         | EK::Prev
-        | EK::VlaLive(_) => vec![],
+        | EK::VlaLive(_)
+        | EK::ScopeEnd(_) => vec![],
         EK::Alloca(a, ..) => vec![a],
         EK::Deref(a)
         | EK::Member(a, _)
@@ -1272,7 +1279,14 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
                 out.insert(*g);
             }
             EK::Load(l) => lv(l, out, w),
-            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Func(_) | EK::Prev | EK::VlaLive(_) => {}
+            EK::Const(_)
+            | EK::FConst(_)
+            | EK::Str(_)
+            | EK::Local(_)
+            | EK::Func(_)
+            | EK::Prev
+            | EK::VlaLive(_)
+            | EK::ScopeEnd(_) => {}
             EK::Deref(a)
             | EK::Member(a, _)
             | EK::BitField(a, ..)
@@ -2909,6 +2923,7 @@ fn mergeable(e: &Expr) -> bool {
             | EK::VaArg(_)
             | EK::Alloca(..)
             | EK::VlaLive(_)
+            | EK::ScopeEnd(_)
             | EK::Asm(_)
             | EK::AsmBlock(_)
             | EK::Compound { .. }
@@ -4899,6 +4914,27 @@ impl<'a> CExec<'a> {
             }
             EK::VlaLive(live) => {
                 self.kill_vlas(|x| !live.contains(&x));
+                Ok(ctx.tm.konst(32, 0))
+            }
+            EK::ScopeEnd(dead) => {
+                // The objects' lifetime is over (C11 6.2.4p6: an object without a variable
+                // length lives until execution of its block ends in any way), and a pointer to
+                // one is indeterminate from then on (6.2.4p2): no later call can use one it
+                // was handed, so the objects are no longer among those a callee can reach,
+                // and their storage is free for the binary to give to other locals.  Entering
+                // the block again begins a new lifetime in the same place, whose value is
+                // indeterminate (6.2.4p6) until the block stores one: what the object held is
+                // forgotten.
+                let frame = self.frames.last().expect("an activation");
+                let gone: Vec<T> = dead
+                    .iter()
+                    .filter_map(|&l| frame.locals.get(l as usize).copied())
+                    .collect();
+                self.escaped.retain(|e| !gone.contains(e));
+                self.mem.exposed.retain(|e| !gone.contains(&e.base));
+                for b in &gone {
+                    self.mem.private.remove(b);
+                }
                 Ok(ctx.tm.konst(32, 0))
             }
             EK::AsmBlock(a) => {

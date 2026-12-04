@@ -239,7 +239,14 @@ impl Scan<'_> {
                 self.expr(a);
             }
             EK::Func(f) => self.taken[*f as usize] = true,
-            EK::Const(_) | EK::FConst(_) | EK::Str(_) | EK::Local(_) | EK::Global(_) | EK::Prev | EK::VlaLive(_) => {}
+            EK::Const(_)
+            | EK::FConst(_)
+            | EK::Str(_)
+            | EK::Local(_)
+            | EK::Global(_)
+            | EK::Prev
+            | EK::VlaLive(_)
+            | EK::ScopeEnd(_) => {}
             EK::Addr(a) => {
                 self.lvalue_root(a);
                 self.expr(a);

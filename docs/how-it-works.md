@@ -155,6 +155,18 @@ branch on it) is compared like any other; where it differs, the function is
 reported as unsupported ("computed from the indeterminate contents of a
 local") unless the local's place in the binary is known.
 
+### Locals whose block has ended
+
+A local declared inside a block lives until control leaves the block (C11
+6.2.4p6), and a pointer to it is indeterminate afterwards (6.2.4p2). When
+control falls out of a statement that declares a local and takes its address,
+the local stops being one a callee can reach: a callee it was handed to can no
+longer use it, so a local declared later may share its storage in the binary
+(GCC and clang reuse such slots), and a new round of a loop body that declares
+it starts with its contents indeterminate. Leaving the block another way
+(`break`, `continue`, `goto`) leaves it reachable until control falls out of
+that statement again or the function returns, which only compares more.
+
 ### Internal functions fitted to their callers
 
 A `static` function whose

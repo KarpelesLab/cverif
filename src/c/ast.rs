@@ -285,6 +285,10 @@ pub enum EK {
     /// Control is at a point where only these variable-length array declarations of the
     /// function are in scope: the objects of the others are dead.
     VlaLive(Rc<[u32]>),
+    /// Control has left the scope of these locals (of fixed size, whose address the
+    /// statement that declares them takes): their objects are dead, and a pointer to them
+    /// that external code may still hold is one it can no longer use.
+    ScopeEnd(Rc<[u32]>),
     /// An inline assembly statement (type `void`).
     Asm(Rc<Asm>),
     /// An inline assembly statement compared as a block of instructions (see [`AsmBlock`]),
@@ -332,7 +336,8 @@ impl Expr {
             | EK::Global(_)
             | EK::Func(_)
             | EK::Prev
-            | EK::VlaLive(_) => Vec::new(),
+            | EK::VlaLive(_)
+            | EK::ScopeEnd(_) => Vec::new(),
             EK::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|o| &o.expr).collect(),
             EK::AsmBlock(a) => a.input.iter().collect(),
             EK::Alloca(a, ..)

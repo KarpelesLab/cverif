@@ -1,0 +1,67 @@
+/* A local whose block has ended is dead: a callee that was handed its address can no longer
+ * use it, and the compiler may give its storage to a local declared later (GCC does, in
+ * MicroPython's mp_obj_new_exception_msg_vlist: the one-element argument array of the last
+ * call sits where the buffer for the decompressed message was).  While the block lasts the
+ * object is reachable by every callee that may have kept its address, and no other local the
+ * callee can reach may share its storage. */
+extern void ext_fill(char *buf);
+extern int ext_use(const char *s);
+extern int ext_take(int *p);
+
+/* The buffer is dead at the last call. */
+int s_scoped(int n) {
+    int r = n;
+    if (n > 3) {
+        char buf[32];
+        ext_fill(buf);
+        r = ext_use(buf);
+    }
+#if MUTANT == 2
+    int v = r + 1;
+#else
+    int v = r;
+#endif
+    return ext_take(&v);
+}
+
+/* The buffer lives until the function returns: ext_take may read it through the pointer
+ * ext_fill kept, so `v` must not be put in its place (mutant 1 builds the binary from the
+ * block-scoped form, whose `v` may share the buffer's storage). */
+int s_live(int n) {
+    int r = n;
+#if MUTANT == 1
+    if (n > 3) {
+        char buf[32];
+#else
+    char buf[32];
+    if (n > 3) {
+#endif
+        ext_fill(buf);
+        r = ext_use(buf);
+    }
+    int v = r;
+    return ext_take(&v);
+}
+
+/* A buffer of the loop body is dead at the end of each round, before the call after the
+ * loop, and holds nothing of the round before when the next begins; what a round stores in
+ * it is still compared at the round's calls. */
+int s_rounds(int n) {
+    int r = 0;
+    for (int i = 0; i < n; i++) {
+        char buf[16];
+#if MUTANT == 4
+        buf[0] = (char)(i + 1);
+#else
+        buf[0] = (char)i;
+#endif
+        ext_fill(buf);
+        r += ext_use(buf);
+    }
+#if MUTANT == 3
+    int v = r - 1;
+#else
+    int v = r;
+#endif
+    return ext_take(&v);
+}

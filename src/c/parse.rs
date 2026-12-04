@@ -2131,6 +2131,7 @@ impl<'a> Parser<'a> {
             .is_some_and(|id| !matches!(&**id, "default" | "case"))
             && self.peek_at(1).is_punct(":");
         let (live, total) = (self.vla_live.len(), self.vla_total);
+        let first = self.locals.len() as u32;
         let s = self.stmt_inner()?;
         let marker = |live: &[u32]| Stmt {
             kind: SK::Expr(Expr {
@@ -2155,12 +2156,33 @@ impl<'a> Parser<'a> {
             });
         }
         self.vla_live.truncate(live);
-        if self.vla_total == total {
+        // The locals declared inside the statement whose address it takes are dead once
+        // control falls out of it (however else it leaves, they stay live to cverif: that
+        // only keeps them reachable by callees for longer than they are).
+        let mut dead = Vec::new();
+        addressed_locals_stmt(&s, first, &mut dead);
+        dead.retain(|l| !self.vla_sizes.contains_key(l));
+        if self.vla_total == total && dead.is_empty() {
             return Ok(s);
         }
-        let end = marker(&self.vla_live);
+        let mut v = vec![s];
+        if self.vla_total != total {
+            v.push(marker(&self.vla_live));
+        }
+        if !dead.is_empty() {
+            dead.sort_unstable();
+            dead.dedup();
+            v.push(Stmt {
+                kind: SK::Expr(Expr {
+                    kind: EK::ScopeEnd(dead.into()),
+                    ty: VOID,
+                    loc,
+                }),
+                loc,
+            });
+        }
         Ok(Stmt {
-            kind: SK::Block(vec![s, end]),
+            kind: SK::Block(v),
             loc,
         })
     }
@@ -4056,4 +4078,52 @@ pub fn asm_operand(text: &str, reg: &str) -> String {
         }
     }
     out
+}
+
+/// The locals numbered `from` on whose address `s` takes (also by array decay).
+fn addressed_locals_stmt(s: &Stmt, from: u32, out: &mut Vec<u32>) {
+    let e = |x: &Expr, out: &mut Vec<u32>| addressed_locals(x, from, false, out);
+    match &s.kind {
+        SK::Expr(x) => e(x, out),
+        SK::Init { items, .. } => items.iter().for_each(|i| e(&i.1, out)),
+        SK::Block(v) => v.iter().for_each(|t| addressed_locals_stmt(t, from, out)),
+        SK::If(c, a, b) => {
+            e(c, out);
+            addressed_locals_stmt(a, from, out);
+            if let Some(b) = b {
+                addressed_locals_stmt(b, from, out);
+            }
+        }
+        SK::While(c, b) | SK::DoWhile(b, c) | SK::Switch(c, b) => {
+            e(c, out);
+            addressed_locals_stmt(b, from, out);
+        }
+        SK::For(i, c, n, b) => {
+            if let Some(i) = i {
+                addressed_locals_stmt(i, from, out);
+            }
+            c.iter().chain(n).for_each(|x| e(x, out));
+            addressed_locals_stmt(b, from, out);
+        }
+        SK::Return(Some(x)) => e(x, out),
+        SK::Case(..)
+        | SK::Default
+        | SK::Break
+        | SK::Continue
+        | SK::Return(None)
+        | SK::Goto(_)
+        | SK::Label(_)
+        | SK::Empty => {}
+    }
+}
+
+fn addressed_locals(e: &Expr, from: u32, under_addr: bool, out: &mut Vec<u32>) {
+    match &e.kind {
+        EK::Local(l) if under_addr && *l >= from => out.push(*l),
+        EK::Addr(x) => addressed_locals(x, from, true, out),
+        _ => e
+            .children()
+            .into_iter()
+            .for_each(|c| addressed_locals(c, from, under_addr, out)),
+    }
 }
