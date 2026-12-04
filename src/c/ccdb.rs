@@ -287,6 +287,8 @@ pub fn unit_options(args: &[String], dir: &Path) -> Result<UnitOptions, String> 
             u.hosted = Some(false);
         } else if a == "-fhosted" {
             u.hosted = Some(true);
+        } else if let Some(m) = super::target::prefix_map(&a) {
+            u.prefix_maps.push(m);
         } else if matches!(
             a.as_str(),
             "-o" | "-MF" | "-MT" | "-MQ" | "-x" | "-Xpreprocessor" | "-Xassembler" | "-Xlinker" | "-Xclang" | "-arch"

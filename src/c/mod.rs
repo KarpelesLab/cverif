@@ -39,6 +39,10 @@ pub struct Options {
     /// Options of single source files (from a compilation database), by path: these come
     /// before the ones above, which apply to every file.
     pub per_file: Vec<(PathBuf, UnitOptions)>,
+    /// `-ffile-prefix-map=OLD=NEW` / `-fmacro-prefix-map=OLD=NEW` given to cverif, in order:
+    /// `__FILE__` in a file cverif reads under OLD names it under NEW instead, whatever the
+    /// build recorded.
+    pub prefix_maps: Vec<(String, String)>,
 }
 
 /// How one translation unit was compiled: what its command line says to the preprocessor.
@@ -65,6 +69,8 @@ pub struct UnitOptions {
     pub strict_ansi: Option<bool>,
     /// `-ffreestanding` / `-fhosted`.
     pub hosted: Option<bool>,
+    /// `-ffile-prefix-map=OLD=NEW` / `-fmacro-prefix-map=OLD=NEW`, in order.
+    pub prefix_maps: Vec<(String, String)>,
 }
 
 impl Options {
@@ -161,8 +167,24 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         // the unit's own compile unit records, what cverif was told, what the unit's own
         // command line says; later ones win.
         let mut target = opts.target.clone();
+        // How `__FILE__` names files: as the build named them.  A compilation database
+        // gives the name itself (the file is read under it, from the unit's directory);
+        // otherwise the unit's compile unit does (`DW_AT_name`), and headers under the same
+        // tree are named from its root as the build would.  Prefix maps the build used
+        // apply to those names; cverif's own ones to the names as read, and they win.
+        let mut names = lex::FileNames {
+            own_maps: opts.prefix_maps.clone(),
+            ..Default::default()
+        };
         if let Some(producer) = target::unit_producer(&opts.units, path) {
             target = target.for_unit(producer);
+            names.build_maps = target::producer_prefix_maps(producer);
+        }
+        names.build_maps.extend(unit.prefix_maps.iter().cloned());
+        if unit.file.is_none()
+            && let Some(given) = target::unit_name(&opts.units, path)
+        {
+            names.main = Some((path.clone(), given.to_string()));
         }
         if opts.std.is_some() {
             target.stdc_version = opts.std;
@@ -201,6 +223,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let at = (!std::ptr::eq(unit, &none)).then_some(index);
         let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
         if let Some(d) = &unit.directory {
             pp.set_work_dir(d.clone());

@@ -141,12 +141,19 @@ OPTIONS:
     -ffreestanding, -fhosted
                            Read the sources as a freestanding / hosted compilation
                            (__STDC_HOSTED__; default: what the image records, else hosted)
+    -ffile-prefix-map=<OLD>=<NEW>, -fmacro-prefix-map=<OLD>=<NEW>
+                           __FILE__ in a source file cverif reads under OLD names it under
+                           NEW, as GCC does (the last map that applies wins).  Default: the
+                           name the build gave the compiler (a compilation database's file,
+                           else the file's compile unit in the debug information, with the
+                           prefix maps the build recorded), else the name given to cverif
     --compile-commands <FILE>
                            A compilation database (compile_commands.json): each C file listed
                            is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
-                           -U, -include, -imacros, -std and -ffreestanding of its own command
-                           line (then the options above, which apply to every file and come
-                           after them); .S and .s files listed are assembly sources
+                           -U, -include, -imacros, -std, -ffreestanding and prefix maps of
+                           its own command line (then the options above, which apply to
+                           every file and come after them); .S and .s files listed are
+                           assembly sources
     --explain-flags        Show the evidence behind every detected compiler flag
     --compare              Compare two binaries with each other: is the new machine code
                            observably equivalent to the old?  With sources, both are first
@@ -456,6 +463,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                     }
                     None => return Err(format!("unknown standard {s}")),
                 }
+            }
+            s if s.starts_with("-ffile-prefix-map=") || s.starts_with("-fmacro-prefix-map=") => {
+                let m = cverif::c::target::prefix_map(s).ok_or_else(|| format!("{s}: OLD=NEW expected"))?;
+                a.copts.prefix_maps.push(m);
             }
             s if s.starts_with("-I") => a.copts.include_dirs.push(s[2..].into()),
             s if s.starts_with("-U") => a.copts.undefines.push(s[2..].into()),

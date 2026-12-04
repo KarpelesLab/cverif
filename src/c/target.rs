@@ -543,6 +543,22 @@ fn stdc_version(std: &str) -> Option<u32> {
 /// some directory, the source given here as `/checkout/src/x.c`).  None when no unit
 /// matches, or when units that match record different producers.
 pub fn unit_producer<'a>(units: &'a [crate::lines::CompUnit], path: &std::path::Path) -> Option<&'a str> {
+    unit_value(units, path, |u| &u.producer)
+}
+
+/// The name the compiler was given for the source file `path` (its compile unit's
+/// `DW_AT_name`, found as for [`unit_producer`]): None when no unit matches, or when units
+/// that match were given different names.
+pub fn unit_name<'a>(units: &'a [crate::lines::CompUnit], path: &std::path::Path) -> Option<&'a str> {
+    unit_value(units, path, |u| &u.name)
+}
+
+/// What `value` says of the compile units of `path` (with a producer), if they agree.
+fn unit_value<'a>(
+    units: &'a [crate::lines::CompUnit],
+    path: &std::path::Path,
+    value: impl Fn(&'a crate::lines::CompUnit) -> &'a String,
+) -> Option<&'a str> {
     fn parts(p: &str) -> Vec<&str> {
         let mut v: Vec<&str> = Vec::new();
         for c in p.split(['/', '\\']) {
@@ -580,14 +596,29 @@ pub fn unit_producer<'a>(units: &'a [crate::lines::CompUnit], path: &std::path::
             };
             if hit {
                 match found {
-                    Some(p) if p != u.producer => return Some(None),
-                    _ => found = Some(&u.producer),
+                    Some(p) if p != value(u).as_str() => return Some(None),
+                    _ => found = Some(value(u).as_str()),
                 }
             }
         }
         found.map(Some)
     };
     pick(true).or_else(|| pick(false)).flatten()
+}
+
+/// The (OLD, NEW) of an option that maps the prefixes of the names `__FILE__` gives, as
+/// GCC reads it: `-ffile-prefix-map=OLD=NEW` or `-fmacro-prefix-map=OLD=NEW` (OLD up to the
+/// first `=`).
+pub fn prefix_map(option: &str) -> Option<(String, String)> {
+    let v = (option.strip_prefix("-ffile-prefix-map=")).or_else(|| option.strip_prefix("-fmacro-prefix-map="))?;
+    let (old, new) = v.split_once('=')?;
+    Some((old.to_string(), new.to_string()))
+}
+
+/// The prefix maps a producer string records (`-ffile-prefix-map`, `-fmacro-prefix-map`), in
+/// order.
+pub fn producer_prefix_maps(producer: &str) -> Vec<(String, String)> {
+    producer.split_whitespace().filter_map(prefix_map).collect()
 }
 
 /// The `__STDC_VERSION__` of a `-std=` value: `Some(None)` for a standard that does not

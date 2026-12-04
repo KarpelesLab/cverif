@@ -138,6 +138,21 @@ compilation database's own `-std=` still comes first); `-D` overrides everything
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
 undefined (a function that uses them is `UNSUPPORTED`).
 
+**File names.** `__FILE__` and `__BASE_FILE__` are the names the build gave the
+compiler, not where cverif finds the files: a build run in `core/` that compiles
+`vendor/lib/bn.c` puts that name in its `assert` messages, while cverif may read a
+copy of the tree elsewhere. A compilation database's `file` is that name; otherwise
+the file's compile unit in the debug information (`DW_AT_name`) names the main file,
+and headers in the same tree are named from its root as a build with relative `-I`
+directories names them. `-ffile-prefix-map=OLD=NEW` and `-fmacro-prefix-map=OLD=NEW`
+rewrite names as GCC does (the last map that applies wins): those of a compilation
+database's command lines and of the image's records apply to the names the build
+gave; cverif's own apply to the names cverif reads the files under, else to the
+names the build gave. GCC records neither its prefix maps nor (with
+`-fdebug-prefix-map` alone) the names before the debug information's own rewriting:
+a build that used them needs the same maps given to cverif. Without debug
+information or a database, the names are those given to cverif.
+
 A raw image whose only description is a symbol table (no link map) does not
 say where its code ends, so nothing in it is taken to be data on trust: every
 byte no symbol covers counts as unproved unless something accounts for it — a

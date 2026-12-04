@@ -375,6 +375,112 @@ pub struct Preprocessor {
     /// Directories searched for `#include "..."` only (`-iquote`), after the including
     /// file's own directory and before the others.
     quote_dirs: Vec<PathBuf>,
+    /// How `__FILE__` and `__BASE_FILE__` name files: see [`FileNames`].
+    names: FileNames,
+    /// Files named by `#line` (their names are the directive's, not of a file read).
+    line_named: Vec<u16>,
+}
+
+/// What `__FILE__` says of a file cverif reads: the name the compiler was given, which a
+/// build need not have spelt as cverif finds the file (a build run from `core/` with
+/// `vendor/x.c`, the file read here from a copy of the tree elsewhere).
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct FileNames {
+    /// cverif's own `-ffile-prefix-map` / `-fmacro-prefix-map` (OLD, NEW), in command-line
+    /// order: for the names as cverif reads them (where one applies, that is the name), else
+    /// for the names the compiler was given, after the build's own.
+    pub own_maps: Vec<(String, String)>,
+    /// The build's own prefix maps (from its command line or its records), in command-line
+    /// order, for the names the compiler was given.
+    pub build_maps: Vec<(String, String)>,
+    /// The main file as cverif reads it and as the compiler was given it (its compile
+    /// unit's `DW_AT_name`).
+    pub main: Option<(PathBuf, String)>,
+}
+
+/// GCC's `-fmacro-prefix-map`: the last map whose OLD is a prefix of `name` replaces it
+/// with NEW (a prefix of the string, as GCC compares).
+pub fn remap(maps: &[(String, String)], name: &str) -> Option<String> {
+    let (old, new) = maps.iter().rev().find(|(old, _)| name.starts_with(old.as_str()))?;
+    Some(format!("{new}{}", &name[old.len()..]))
+}
+
+/// The components of `p` made absolute (from `base`) with `.` and `..` resolved.
+fn absolute(p: &Path, base: &Path) -> Vec<String> {
+    let p = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+    let mut v: Vec<String> = Vec::new();
+    for c in p.to_string_lossy().split(['/', '\\']) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                v.pop();
+            }
+            _ => v.push(c.to_string()),
+        }
+    }
+    v
+}
+
+impl FileNames {
+    /// The root of the tree the main file is in, as cverif reads it and as the compiler
+    /// was given it: what is left of each name once their longest common tail (of whole
+    /// components, the file's own name at least) is taken off.  (`/copy/core` and `` for
+    /// `/copy/core/vendor/x.c` built as `vendor/x.c`.)
+    fn root(&self, base: &Path) -> Option<(Vec<String>, String)> {
+        let (read, given) = self.main.as_ref()?;
+        let mine = absolute(read, base);
+        let theirs: Vec<&str> = given
+            .split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        let k = (mine.iter().rev())
+            .zip(theirs.iter().rev())
+            .take_while(|(a, b)| *a == *b && **b != "..")
+            .count();
+        if k == 0 {
+            return None;
+        }
+        let mut root = theirs[..theirs.len() - k].join("/");
+        if given.starts_with('/') {
+            root.insert(0, '/');
+        }
+        Some((mine[..mine.len() - k].to_vec(), root))
+    }
+
+    /// What `__FILE__` says of the file cverif reads as `read` (relative names taken from
+    /// `base`); `named` when the name is a `#line` directive's.
+    pub fn spell(&self, read: &str, named: bool, base: &Path) -> String {
+        if let Some(n) = remap(&self.own_maps, read) {
+            return n;
+        }
+        let given = match &self.main {
+            _ if named => read.to_string(),
+            Some((r, g)) if Path::new(read) == r => g.clone(),
+            // (Read under the name it was given: so are the headers, as far as is known.)
+            Some((r, g)) if Path::new(g) == r => read.to_string(),
+            Some(_) => {
+                // A header under the main file's tree: named from the root as the compiler
+                // was given it, as a build with relative `-I` directories names it.
+                let path = absolute(Path::new(read), base);
+                match self.root(base) {
+                    Some((root, given_root)) if path.len() > root.len() && path.starts_with(&root) => {
+                        let rest = path[root.len()..].join("/");
+                        match given_root.as_str() {
+                            "" => rest,
+                            "/" => format!("/{rest}"),
+                            g => format!("{g}/{rest}"),
+                        }
+                    }
+                    _ => read.to_string(),
+                }
+            }
+            None => read.to_string(),
+        };
+        remap(&self.own_maps, &given)
+            .or_else(|| remap(&self.build_maps, &given))
+            .unwrap_or(given)
+    }
 }
 
 struct Cond {
@@ -516,6 +622,8 @@ impl Preprocessor {
             file_name_macro: true,
             work_dir: None,
             quote_dirs: Vec::new(),
+            names: FileNames::default(),
+            line_named: Vec::new(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -541,6 +649,27 @@ impl Preprocessor {
     /// Take relative file names (the source, `-I` directories, `#include`d files) from `dir`.
     pub fn set_work_dir(&mut self, dir: PathBuf) {
         self.work_dir = Some(dir);
+    }
+
+    /// How `__FILE__` names files (by default as cverif reads them).
+    pub fn set_file_names(&mut self, names: FileNames) {
+        self.names = names;
+    }
+
+    /// What `__FILE__` says in the file `id`.
+    fn spelled(&self, id: u16) -> String {
+        let read = self
+            .files
+            .get(id as usize)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let base = match (&self.work_dir, std::env::current_dir()) {
+            (Some(d), Ok(cwd)) => cwd.join(d),
+            (Some(d), Err(_)) => d.clone(),
+            (None, Ok(cwd)) => cwd,
+            (None, Err(_)) => PathBuf::new(),
+        };
+        self.names.spell(&read, self.line_named.contains(&id), &base)
     }
 
     /// Search `dirs` for quoted includes only (`-iquote`).
@@ -739,12 +868,18 @@ impl Preprocessor {
                 // The file names: of the file the token is in (as `#line` names it), its last
                 // component, and of the main source file.
                 let file = match &**name {
-                    "__FILE__" => Some(self.file_name(t.loc)),
+                    "__FILE__" => Some(self.spelled(t.loc.file)),
                     "__FILE_NAME__" if self.file_name_macro && !self.macros.contains_key(name) => {
                         let f = self.file_name(t.loc);
                         Some(f.rsplit(['/', '\\']).next().unwrap_or(&f).to_string())
                     }
-                    "__BASE_FILE__" if !self.macros.contains_key(name) => self.base_file.clone(),
+                    "__BASE_FILE__" if !self.macros.contains_key(name) => self.base_file.as_ref().map(|b| {
+                        let base = self.files.iter().position(|f| f.display().to_string() == *b);
+                        match base {
+                            Some(i) => self.spelled(i as u16),
+                            None => b.clone(),
+                        }
+                    }),
                     _ => None,
                 };
                 if let Some(f) = file {
@@ -1157,6 +1292,7 @@ impl Preprocessor {
                 let file = match toks.get(1).map(|t| &t.tok) {
                     Some(Tok::Str(s)) => {
                         self.files.push(PathBuf::from(String::from_utf8_lossy(s).into_owned()));
+                        self.line_named.push(self.files.len() as u16 - 1);
                         Some(self.files.len() as u16 - 1)
                     }
                     _ => None,

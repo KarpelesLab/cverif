@@ -798,3 +798,106 @@ fn asm_labels_name_symbols() {
     let r = check(&obj, std::slice::from_ref(&plain), Default::default());
     assert!(matches!(status(&r, "caller"), Status::Mismatch(_)), "{}", describe(&r));
 }
+
+/// `__FILE__` is the name the build gave the compiler, not where cverif reads the file: a
+/// build run in `core/` with `vendor/lib/bn.c` and `-Iinc` (Trezor's SCons build) puts
+/// `vendor/lib/bn.c`, `vendor/lib/bn.h` and `inc/cfg.h` in its messages, and cverif reads a
+/// copy of the tree elsewhere.  The compile unit in the debug information names the main
+/// file, and headers under the same tree are named from its root.  Prefix maps
+/// (`-fmacro-prefix-map`, of the build's command line or cverif's own) rewrite the names
+/// as GCC does; a binary whose names are other names is a mismatch.
+#[test]
+fn file_names_as_the_build_gave_them() {
+    let root = tmp("fw_file");
+    let _ = std::fs::remove_dir_all(&root);
+    let build = root.join("build/core");
+    write(
+        "fw_file/build/core/vendor/lib/bn.h",
+        "void fail(const char *msg, const char *file, int line);\n\
+         #define ensure(x, m) ((x) ? (void)0 : fail(m, __FILE__, __LINE__))\n\
+         static inline void hdr_check(int x) { ensure(x > 1, \"hdr\"); }\n",
+    );
+    write(
+        "fw_file/build/core/inc/cfg.h",
+        "static inline void cfg_check(int x) { ensure(x != 7, \"cfg\"); }\n",
+    );
+    write(
+        "fw_file/build/core/vendor/lib/bn.c",
+        "#include \"bn.h\"\n#include <cfg.h>\n\
+         int bn_add(int a, int b) { ensure(a >= 0, \"neg\"); hdr_check(b); cfg_check(a); return a + b; }\n\
+         const char *base(void) { return __BASE_FILE__; }\n\
+         const char *name(void) { return __FILE_NAME__; }\n",
+    );
+    let cc = |tag: &str, flags: &[&str]| -> Option<PathBuf> {
+        let o = root.join(format!("{tag}.o"));
+        let out = cc_cache::output(
+            Command::new(GCC[0])
+                .current_dir(&build)
+                .args(&GCC[1..])
+                .args(["-O1", "-Iinc", "-c", "vendor/lib/bn.c", "-o"])
+                .arg(&o)
+                .args(flags),
+        )
+        .ok()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(o)
+    };
+    let (Some(plain), Some(nodebug), Some(mapped)) = (
+        cc("plain", &["-g"]),
+        cc("nodebug", &[]),
+        cc("mapped", &["-g", "-fmacro-prefix-map=vendor/=v/"]),
+    ) else {
+        return;
+    };
+    // The copy cverif reads.
+    let copy = root.join("bundle/core");
+    for f in ["vendor/lib/bn.h", "vendor/lib/bn.c", "inc/cfg.h"] {
+        std::fs::create_dir_all(copy.join(f).parent().unwrap()).unwrap();
+        std::fs::copy(build.join(f), copy.join(f)).unwrap();
+    }
+    let src = copy.join("vendor/lib/bn.c");
+    let run = |obj: &Path, maps: &[(&str, &str)], per_file: Option<cverif::c::UnitOptions>| -> Report {
+        let image = Image::from_elf(&std::fs::read(obj).unwrap()).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.include_dirs = vec![copy.join("inc")];
+        copts.prefix_maps = maps.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        if let Some(u) = per_file {
+            copts.per_file.push((src.clone(), u));
+        }
+        check(obj, std::slice::from_ref(&src), copts)
+    };
+    // Named from the debug information.
+    all_proved(&run(&plain, &[], None), "relative build, read from a copy");
+    // No debug information: the names are cverif's, and they are not the binary's ...
+    let r = run(&nodebug, &[], None);
+    assert!(matches!(status(&r, "bn_add"), Status::Mismatch(_)), "{}", describe(&r));
+    assert!(matches!(status(&r, "base"), Status::Mismatch(_)), "{}", describe(&r));
+    assert_eq!(*status(&r, "name"), Status::Proved, "{}", describe(&r));
+    // ... unless cverif is told how the build named them.
+    let copy_root = format!("{}/", copy.display());
+    all_proved(&run(&nodebug, &[(&copy_root, "")], None), "-fmacro-prefix-map=COPY/=");
+    // A build that rewrote its names: other names than the debug information's, ...
+    let r = run(&mapped, &[], None);
+    assert!(matches!(status(&r, "bn_add"), Status::Mismatch(_)), "{}", describe(&r));
+    // ... the same once the map is known: cverif's own, or the build's command line.
+    all_proved(
+        &run(&mapped, &[("vendor/", "v/")], None),
+        "-fmacro-prefix-map=vendor/=v/",
+    );
+    let db = format!(
+        "[{{ \"directory\": {dir:?}, \"arguments\": [\"gcc\", \"-c\", \"-Iinc\", \"-fmacro-prefix-map=vendor/=v/\", \"vendor/lib/bn.c\"], \"file\": \"vendor/lib/bn.c\" }}]",
+        dir = copy.display().to_string()
+    );
+    let entry = cverif::c::ccdb::parse(&db, &copy).expect("database").remove(0);
+    assert_eq!(entry.unit.prefix_maps, [("vendor/".to_string(), "v/".to_string())]);
+    let mut unit = cverif::c::UnitOptions::default();
+    unit.prefix_maps = entry.unit.prefix_maps.clone();
+    all_proved(&run(&mapped, &[], Some(unit)), "the build's -fmacro-prefix-map");
+    // The database itself: the file is read under the name the compiler was given.
+    let mut copts = cverif::c::Options::default();
+    copts.per_file.push((entry.path.clone(), entry.unit));
+    all_proved(
+        &check(&mapped, &[entry.path], copts),
+        "compilation database with -fmacro-prefix-map",
+    );
+}
