@@ -1884,6 +1884,73 @@ fn instructions_the_core_lacks_are_not_proved() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// clang 20 at -Oz addresses `t[x % 3u]` of a halfword array on the 8-byte aligned frame as
+/// `sp | 2 * (x - 3 * (x / 3))`: proved because twice the remainder is at most 4, below the
+/// alignment, so the OR is the sum.  Each twist breaks one premise of that argument (the
+/// remainder, the scale, the alignment of the base) or the computation, and must not be proved.
+#[test]
+fn scaled_remainder_index_on_the_frame() {
+    if !have(GCC) {
+        return;
+    }
+    const SOURCE: &str = "short f(short x, short v, int k)\n\
+        { short t[3] = {0x8a, 0, 0}; t[(unsigned)x % 3u] ^= v; return t[(unsigned)k % 3u]; }";
+    const BODY: &str = "push {r2, r3, r4, r5, r7, lr}
+ movs r3, #0
+ str r3, [sp, #4]
+ movs r3, #138
+ str r3, [sp]
+ movs r3, #3
+ udiv r4, r0, r3
+ add.w r4, r4, r4, lsl #1
+ subs r0, r0, r4
+ mov r4, sp
+ orr.w r0, r4, r0, lsl #1
+ ldrh r5, [r0]
+ eors r1, r5
+ strh r1, [r0]
+ udiv r0, r2, r3
+ add.w r0, r0, r0, lsl #1
+ subs r0, r2, r0
+ orr.w r0, r4, r0, lsl #1
+ ldrsh.w r0, [r0]
+ pop {r2, r3, r4, r5, r7, pc}";
+    let twists: &[(&str, &str, &str)] = &[
+        ("faithful", "", ""),
+        // x - 2 * (x / 3) is not a remainder: unbounded.
+        ("rem-not-rem", "add.w r4, r4, r4, lsl #1", "add.w r4, r4, r4"),
+        // Four times the remainder reaches 8, past the alignment of the base.
+        (
+            "rem-scaled-4",
+            "orr.w r0, r4, r0, lsl #1\n ldrh",
+            "orr.w r0, r4, r0, lsl #2\n ldrh",
+        ),
+        // A base 2 bytes up the frame has its bit 1 set: the OR is no longer the sum.
+        ("base-off-2", "mov r4, sp", "add r4, sp, #2"),
+        // The update itself differs.
+        ("or-not-xor", "eors r1, r5", "orrs r1, r5"),
+        ("other-initial", "movs r3, #138", "movs r3, #139"),
+        ("signed-rem", "udiv r4, r0, r3", "sdiv r4, r0, r3"),
+    ];
+    let mut bad = Vec::new();
+    for (tag, from, to) in twists {
+        let body = if from.is_empty() {
+            BODY.to_string()
+        } else {
+            BODY.replacen(from, to, 1)
+        };
+        assert!(from.is_empty() || body != BODY, "{tag}: the twist does not apply");
+        let (image, src) = on_core(&format!("scaled-rem-{tag}"), M3, SOURCE, &body);
+        let r = check_image(image, src);
+        let status = status_of(&r);
+        eprintln!("{tag}: {status}");
+        if proved(&r, "f") != (*tag == "faithful") {
+            bad.push(format!("{tag}: {status}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// Without build attributes (a raw image) nothing says which core runs the code: Thumb-2 is
 /// UNSUPPORTED until `--cpu` names one.
 #[test]

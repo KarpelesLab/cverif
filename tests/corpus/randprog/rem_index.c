@@ -22,3 +22,11 @@ uint8_t local_rem(uint32_t x) {
     uint8_t t[3] = {1, 2, 3};
     return t[x % 3u];
 }
+
+/* Seed 7 with clang 20 at -Oz: the slot of a halfword array is `sp | 2 * (x - 3 * (x / 3))`,
+ * twice the remainder, which cverif did not bound either. */
+short scaled_rem(short x, short v, int k) {
+    short t[3] = {0x8a, 0, 0};
+    t[(uint32_t)x % 3u] ^= v;
+    return t[(uint32_t)k % 3u];
+}

@@ -745,7 +745,10 @@ impl Terms {
             // An unsigned remainder `x mod d` (recorded by `urem` when it built the term) is
             // below d.
             Node::Sum(..) if matches!(self.rem_facts.get(&t), Some(&(_, _, false))) => self.rem_facts[&t].1 - 1,
-            // The unsigned remainder `x - d * (x / d)`, possibly computed in a narrower type.
+            // The unsigned remainder `x - d * (x / d)`, possibly computed in a narrower type, or
+            // a multiple of it, `s*x - s*d * (x / d)` (an index scaled to the element size).
+            // Exact: modulo 2^w the sum is `s * (x mod d)`, with `x mod d <= d - 1`; when
+            // `s * (d - 1)` is below 2^w the product does not wrap, so the sum is at most that.
             Node::Sum(ref ts, 0) if ts.len() == 2 => {
                 let unext = |t: T| match *self.node(t) {
                     Node::ZExt(a) => a,
@@ -753,15 +756,19 @@ impl Terms {
                 };
                 let rem = [(0, 1), (1, 0)].iter().find_map(|&(i, j)| {
                     let ((x, cx), (q, cq)) = (ts[i], ts[j]);
+                    let s = cx & mask(w);
                     match *self.node(unext(q)) {
-                        Node::UDiv(n, d) if n == unext(x) && cx == 1 => self
-                            .as_const(d)
-                            .filter(|&d| d > 0 && cq & mask(w) == d.wrapping_neg() & mask(w)),
+                        Node::UDiv(n, d) if n == unext(x) && s != 0 => {
+                            let d = self.as_const(d).filter(|&d| d > 0)?;
+                            let top = s as u128 * (d - 1) as u128;
+                            (cq & mask(w) == s.wrapping_mul(d).wrapping_neg() & mask(w) && top <= mask(w) as u128)
+                                .then_some(top as u64)
+                        }
                         _ => None,
                     }
                 });
                 match rem {
-                    Some(d) => d - 1,
+                    Some(top) => top,
                     None => {
                         let mut acc = Some(0u128);
                         for &(x, c) in ts.iter() {
