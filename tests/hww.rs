@@ -657,3 +657,74 @@ fn trivial_auto_var_init_mutants() {
         describe(&r)
     );
 }
+
+/// A pure library function called twice with the same arguments over unchanged memory is
+/// one call in the binary (or two, where the compiler does not know the function); a value
+/// reused across a store, a call or other arguments, and calls made in another order or
+/// after a store, are differences.
+#[test]
+fn pure_library_calls() {
+    let src = corpus("pure.c");
+    let good = [
+        "scrambled",
+        "twice_cmp",
+        "chr",
+        "mc",
+        "stale",
+        "swapped",
+        "across",
+        "late",
+        "local_buf",
+        "order",
+        "keep",
+        "clobbered",
+    ];
+    let mutants = [
+        (1, "stale"),
+        (2, "swapped"),
+        (3, "across"),
+        (4, "late"),
+        (5, "local_buf"),
+        (6, "order"),
+        (7, "clobbered"),
+    ];
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for extra in [&[][..], &["-fno-builtin"][..]] {
+                let flags: Vec<&str> = [opt].iter().chain(extra).copied().collect();
+                let r = check(&build(cc, &src, &flags), &src);
+                for name in good {
+                    assert_eq!(
+                        func(&r, name).status,
+                        Status::Proved,
+                        "{name}: {} {:?} {flags:?}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+                let strlen = "strlen: the same length for the same unchanged string";
+                assert!(
+                    func(&r, "scrambled").assumes.iter().any(|a| a.ends_with(strlen)),
+                    "{}",
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

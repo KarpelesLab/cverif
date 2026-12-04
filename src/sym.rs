@@ -91,6 +91,11 @@ pub struct Mem {
     pub epoch: u32,
     /// Private objects that pointers of unknown origin may point into.
     pub exposed: Vec<Exposed>,
+    /// Stores made so far to world memory (and through pointers of unknown target): two
+    /// points with the same count have the same world memory but for what events changed.
+    pub stores: u64,
+    /// The same per private object (writes and havocs), by region.
+    pub private_stores: HashMap<T, u64>,
 }
 
 /// Times `read_log` asks whether two accesses are apart before it takes them as overlapping
@@ -582,6 +587,7 @@ impl Ctx {
     /// (unknown values, the same for whoever reads the same offset from `canon`).
     pub fn mem_havoc(&mut self, mem: &mut Mem, base: T, size: T, id: u32, canon: T) {
         let Some(r) = self.region(base) else { return };
+        *mem.private_stores.entry(r).or_default() += 1;
         mem.private.entry(r).or_default().push(Write {
             addr: base,
             size: 0,
@@ -1722,6 +1728,10 @@ impl Ctx {
             self.tm.width(val)
         );
         let region = self.region(addr);
+        match region {
+            Some(r) => *mem.private_stores.entry(r).or_default() += 1,
+            None => mem.stores += 1,
+        }
         if region.is_none() {
             // A store through a pointer of unknown target may land in an exposed private object.
             for i in 0..mem.exposed.len() {
@@ -1730,6 +1740,7 @@ impl Ctx {
                     continue;
                 }
                 if let Some(r) = self.region(e.base) {
+                    *mem.private_stores.entry(r).or_default() += 1;
                     mem.private.entry(r).or_default().push(Write {
                         addr,
                         size,
@@ -2873,6 +2884,10 @@ pub struct Event {
     pub returns_twice: bool,
     /// How the hard-float procedure call standard passes the arguments (see [`crate::hardfp`]).
     pub fp: FpSig,
+    /// A call of a library function that writes only a range it is given, in a local
+    /// (`memcpy`, `memmove`, `memset`): world memory is not replaced at the call and the
+    /// snapshot id stays.
+    pub keeps_world: bool,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

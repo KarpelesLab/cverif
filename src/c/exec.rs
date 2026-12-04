@@ -2522,6 +2522,62 @@ fn access_offset(e: &Expr) -> Option<u32> {
     }
 }
 
+/// Functions of the C library that compute a value from their arguments and the memory they
+/// read, and change nothing (what GCC declares them with, `pure` or `const`; clang knows
+/// them as `readonly`), each with what a result that relies on it says it assumes.
+///
+/// A hosted program's compiler calls such a function once where the source calls it twice
+/// with the same arguments over the same memory (`n = strlen(w); ... memcpy(b, w,
+/// strlen(w))` makes one call), and the source is read the same way: a second call is given
+/// the value of the first when the arguments are the same terms, nothing has been stored to
+/// memory since the first returned (by either side's count of stores, `Mem::stores`, which a
+/// join of two arms that stored anything raises), and every event since is such a call.
+/// Sound because the C standard specifies each of these as a function of those inputs
+/// alone (C11 7.24 for the string functions: none of them writes, and only their arguments
+/// and the bytes they read determine the result; 7.4 for the character functions, whose
+/// result also depends on the locale, which only a call can change): two calls between
+/// which none of their inputs can have changed return the same value.  The first call is
+/// still compared as a call; only the program's own definition of one of these names is not
+/// the library's, and its calls are always compared one for one.  (The binary that does call
+/// twice is given the first value for the second call on the same terms: see
+/// `verify::pure_repeat`.)
+pub const PURE_LIBRARY: &[(&str, &str)] = &[
+    ("strlen", "strlen: the same length for the same unchanged string"),
+    ("strnlen", "strnlen: the same length for the same unchanged string"),
+    ("strcmp", "strcmp: the same result for the same unchanged strings"),
+    ("strncmp", "strncmp: the same result for the same unchanged strings"),
+    (
+        "strcasecmp",
+        "strcasecmp: the same result for the same unchanged strings",
+    ),
+    (
+        "strncasecmp",
+        "strncasecmp: the same result for the same unchanged strings",
+    ),
+    ("memcmp", "memcmp: the same result for the same unchanged bytes"),
+    ("bcmp", "bcmp: the same result for the same unchanged bytes"),
+    ("strchr", "strchr: the same result for the same unchanged string"),
+    ("strrchr", "strrchr: the same result for the same unchanged string"),
+    ("memchr", "memchr: the same result for the same unchanged bytes"),
+    ("strstr", "strstr: the same result for the same unchanged strings"),
+    ("strspn", "strspn: the same result for the same unchanged strings"),
+    ("strcspn", "strcspn: the same result for the same unchanged strings"),
+    ("strpbrk", "strpbrk: the same result for the same unchanged strings"),
+    ("isalnum", "isalnum: the same result for the same character"),
+    ("isalpha", "isalpha: the same result for the same character"),
+    ("iscntrl", "iscntrl: the same result for the same character"),
+    ("isdigit", "isdigit: the same result for the same character"),
+    ("isgraph", "isgraph: the same result for the same character"),
+    ("islower", "islower: the same result for the same character"),
+    ("isprint", "isprint: the same result for the same character"),
+    ("ispunct", "ispunct: the same result for the same character"),
+    ("isspace", "isspace: the same result for the same character"),
+    ("isupper", "isupper: the same result for the same character"),
+    ("isxdigit", "isxdigit: the same result for the same character"),
+    ("tolower", "tolower: the same result for the same character"),
+    ("toupper", "toupper: the same result for the same character"),
+];
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
@@ -2575,6 +2631,13 @@ pub struct CExec<'a> {
     /// that is not volatile has an indeterminate value after a second return to that call
     /// or to an earlier one (C11 7.13.2.1p3): its frame cell need not hold its value then.
     rt_dirty: Vec<u32>,
+    /// Calls of the C library's pure functions made on this path (see `PURE_LIBRARY`): the
+    /// index of the event and the counts of stores to memory when it returned (world memory,
+    /// private objects).
+    pure_calls: Vec<(usize, u64, HashMap<T, u64>)>,
+    /// The next event is a call of a library function that writes only this range of a local
+    /// (see `Event::keeps_world`): (destination, length).
+    pending_range: Option<(T, T)>,
     /// Values of the modelled locals when a call is made: (event, [(local, value)]).
     pub rt_snaps: Vec<(usize, Vec<(u32, T)>)>,
     /// At each call that may return twice made by the function under verification:
@@ -3147,6 +3210,8 @@ impl<'a> CExec<'a> {
             rt_seen: false,
             rt_probe: false,
             rt_dirty: Vec::new(),
+            pure_calls: Vec::new(),
+            pending_range: None,
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
             cov: Vec::new(),
@@ -3828,6 +3893,7 @@ impl<'a> CExec<'a> {
     fn volatile_write(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, val: T) -> R<()> {
         let size = self.volatile_size(lv)?;
         let _ = ctx;
+        self.mem.stores += 1;
         self.volatile.push(VolAccess {
             write: true,
             addr,
@@ -4999,6 +5065,7 @@ impl<'a> CExec<'a> {
                         asm: Some(false),
                         returns_twice: false,
                         fp: Default::default(),
+                        keeps_world: false,
                     });
                     ret.map(|r| r.0)
                 };
@@ -5048,6 +5115,7 @@ impl<'a> CExec<'a> {
                 asm: Some(false),
                 returns_twice: false,
                 fp: Default::default(),
+                keeps_world: false,
             });
             ret.map(|r| r.0)
         };
@@ -5795,7 +5863,43 @@ impl<'a> CExec<'a> {
             // compiler may have relied on that.
             self.pending_borrow = b.clone();
         }
-        let r = self.event(ctx, &f.name, vals, ret, noreturn);
+        // A pure function of the C library called again with the same arguments, nothing
+        // stored and nothing else called since: the value of the first call (see
+        // `PURE_LIBRARY`).
+        let pure = (self.env.hosted && f.body.is_none() && as_library && !noreturn)
+            .then(|| PURE_LIBRARY.iter().find(|x| x.0 == &*f.name))
+            .flatten();
+        let again = pure.and_then(|_| self.pure_again(ctx, &f.name, &vals));
+        let r = match again {
+            Some(r) => {
+                ctx.library_values.insert(pure.expect("a pure function").1);
+                Some(r)
+            }
+            None => {
+                // `memcpy`, `memmove` and `memset` write their destination range and
+                // nothing else (C11 7.24.2.1, 7.24.2.2, 7.24.6.1): what a hosted program's
+                // compiler relies on (GCC keeps a value loaded before such a call).
+                // (Only for a destination in a local, which `escapes` makes unknown: world
+                // memory is then not changed at all.  A range of world memory made unknown
+                // would be sound too, but every later read would have to be placed against
+                // it, which costs more than it gains.)
+                if self.env.hosted
+                    && (!opaque || library)
+                    && vals.len() == 3
+                    && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+                    && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
+                    && ctx.region(vals[0].0).is_some()
+                {
+                    self.pending_range = Some((vals[0].0, vals[2].0));
+                }
+                let r = self.event(ctx, &f.name, vals, ret, noreturn);
+                if pure.is_some() {
+                    let counts = (self.mem.stores, self.mem.private_stores.clone());
+                    self.pure_calls.push((self.events.len() - 1, counts.0, counts.1));
+                }
+                r
+            }
+        };
         if noreturn {
             return Err(Stop::Halt);
         }
@@ -5804,6 +5908,18 @@ impl<'a> CExec<'a> {
         {
             let same = ctx.tm.eq(r, dest);
             ctx.assume(same)?;
+        }
+        // A string is an object, and no object is larger than PTRDIFF_MAX bytes (GCC and
+        // clang create none, and both compile on it: `(int)strlen(s) <= 8` is an unsigned
+        // comparison), so its length with the terminator is at most that.
+        if pure.is_some()
+            && matches!(&*f.name, "strlen" | "strnlen")
+            && let Some(r) = r
+            && ctx.tm.width(r) == 32
+        {
+            let most = ctx.tm.konst(32, i32::MAX as u64 - 1);
+            let ok = ctx.tm.ule(r, most);
+            ctx.assume(ok)?;
         }
         if let (Some(n), Some(r)) = (at_least, r)
             && ctx.tm.width(r) == 32
@@ -5878,6 +5994,51 @@ impl<'a> CExec<'a> {
         } else {
             Ok(r)
         }
+    }
+
+    /// The value of an earlier call of the pure library function `name` (see `PURE_LIBRARY`)
+    /// with the arguments `vals`, if nothing it can read has been stored to since it returned
+    /// and every event since is a call of a pure library function too.
+    ///
+    /// What it can read: world memory, and of the private objects (locals) those whose
+    /// address an argument is computed from, and those the outside world can reach (escaped,
+    /// exposed: a pointer to them may be in memory).  No valid pointer to another local can
+    /// be formed from the arguments.
+    fn pure_again(&self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<T> {
+        let &(last, ..) = self.pure_calls.last()?;
+        // (No other event since the latest pure call, nor between the pure calls searched.)
+        if last + 1 != self.events.len() {
+            return None;
+        }
+        let mut read: Vec<T> = self.escaped.clone();
+        read.extend(self.mem.exposed.iter().map(|e| e.base));
+        for v in vals {
+            read.extend(ctx.address_bases(v.0));
+        }
+        let mut regions: Vec<T> = read.into_iter().filter_map(|b| ctx.region(b)).collect();
+        regions.sort_unstable();
+        regions.dedup();
+        let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
+        let mut next = self.events.len();
+        for (j, stores, private) in self.pure_calls.iter().rev() {
+            if j + 1 != next {
+                return None;
+            }
+            next = *j;
+            let ev = &self.events[*j];
+            if *stores == self.mem.stores
+                && regions
+                    .iter()
+                    .all(|r| count(private, r) == count(&self.mem.private_stores, r))
+                && ev.name == name
+                && ev.asm.is_none()
+                && ev.args.len() == vals.len()
+                && ev.args.iter().zip(vals).all(|(a, b)| a.0 == b.0)
+            {
+                return ev.ret.map(|r| r.0);
+            }
+        }
+        None
     }
 
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
@@ -6068,12 +6229,23 @@ impl<'a> CExec<'a> {
             self.rt_snaps.push((k, vals.into_iter().map(|v| (v.0, v.2)).collect()));
         }
         let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
+        if noreturn {
+            self.pending_range = None;
+        }
         let escaped = self.escapes(ctx, &args, k, noreturn);
+        // A library function that writes only a local: world memory is what it was.  (The
+        // local is one of the objects the call can reach, which `escapes` made unknown.)
+        let keeps_world = self.pending_range.take().is_some();
+        let writes = if keeps_world {
+            self.mem.world.clone()
+        } else {
+            std::mem::take(&mut self.mem.world)
+        };
         self.events.push(Event {
             name: name.to_string(),
             args,
             arg_masks: std::mem::take(&mut self.pending_masks),
-            writes: std::mem::take(&mut self.mem.world),
+            writes,
             epoch: self.mem.epoch,
             ret,
             noreturn,
@@ -6082,9 +6254,12 @@ impl<'a> CExec<'a> {
             asm: None,
             returns_twice: false,
             fp: std::mem::take(&mut self.pending_fp),
+            keeps_world,
         });
-        // The callee may have changed any world memory.
-        self.mem.epoch += 1;
+        if !keeps_world {
+            // The callee may have changed any world memory.
+            self.mem.epoch += 1;
+        }
         ret.map(|r| r.0)
     }
 
@@ -6256,7 +6431,9 @@ impl<'a> CExec<'a> {
                     base: e.base,
                     size: e.size,
                     dyn_size: e.dynamic.as_ref().map(|d| d.size),
-                    since: self.mem.epoch + 1,
+                    // (After a call that leaves world memory as it was, pointers read
+                    // from it may be read again: from the snapshot it is in on.)
+                    since: self.mem.epoch + u32::from(self.pending_range.is_none()),
                     alias: None,
                 });
             }

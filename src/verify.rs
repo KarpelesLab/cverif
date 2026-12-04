@@ -2953,6 +2953,76 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     true
 }
 
+/// A call of a pure library function the binary made and the source matched.
+struct PureSeen {
+    name: String,
+    /// The argument registers at the call.
+    args: Vec<T>,
+    /// The value it returned (the source's symbol).
+    ret: T,
+    /// The source event the binary was at after it.
+    next: usize,
+    /// Library routines modelled so far.
+    helpers: usize,
+    /// The machine's counts of stores to memory when it returned.
+    stores: u64,
+    private: HashMap<T, u64>,
+}
+
+/// One of the C library's pure functions (`c::exec::PURE_LIBRARY`), in a hosted program that
+/// does not define it.
+fn pure_library(job: &Job, name: &str) -> bool {
+    job.env.hosted
+        && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == name)
+        && !job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some())
+}
+
+/// The binary calls a pure library function again with the same arguments where the source,
+/// having read the second call as the value of the first (see `c::exec::PURE_LIBRARY`), makes
+/// no call: the call is that value.  Only where the binary has stored nothing at all since
+/// the first call returned (to any memory, its own frame included), modelled no other routine
+/// and the source made no other call in between: the same argument registers over the same
+/// memory, which the library function only reads, give the same result.
+fn pure_repeat(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &mut Machine,
+    name: &str,
+    (k, events): (usize, &[Event]),
+    seen: &[PureSeen],
+    count: &mut usize,
+) -> bool {
+    if !pure_library(job, name) {
+        return false;
+    }
+    // (The source's events since are calls of pure library functions too, which change
+    // nothing.)
+    let only_pure = |from: usize| {
+        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_library(job, &e.name)))
+    };
+    let Some(s) = seen.iter().rev().find(|s| {
+        s.name == name
+            && s.next <= k
+            && only_pure(s.next)
+            && s.helpers == *count
+            && s.stores == m.mem.stores
+            && s.private == m.mem.private_stores
+            && s.args.iter().enumerate().all(|(i, &a)| m.regs[i] == a)
+    }) else {
+        return false;
+    };
+    let what = (crate::c::exec::PURE_LIBRARY.iter())
+        .find(|x| x.0 == name)
+        .map(|x| x.1)
+        .expect("a pure function");
+    ctx.library_values.insert(what);
+    let r = s.ret;
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(r), None);
+    // (Not a routine that changes the record: the next repeat compares with the same call.)
+    true
+}
+
 /// The binary calls a library function whose value the source side computed itself (see
 /// `c::exec::library_value`): the call is that value.
 fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
@@ -3703,6 +3773,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
     let mut k = 0usize;
     let mut helper_calls = 0usize;
+    // Calls of the C library's pure functions the binary made, as matched with the source's
+    // (see `pure_repeat`).
+    let mut pure_seen: Vec<PureSeen> = Vec::new();
     let mut esc = Escapes::default();
     if let Some(init) = ctl.init {
         // The segment starts with these locals already visible to external code, at the
@@ -3993,6 +4066,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     job.lib_used.borrow_mut().insert(name.clone());
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && pure_repeat(ctx, job, &mut m, &name, (k, &cx.events), &pure_seen, &mut helper_calls)
+                {
+                    continue;
+                }
+                if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
@@ -4154,8 +4232,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if let Some(ct) = &job.ct {
                     ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name);
                 }
-                m.mem.world.clear();
-                m.mem.epoch = ev.epoch + 1;
+                if ev.keeps_world {
+                    // (World memory as it was, on both sides.)
+                    m.mem.epoch = ev.epoch;
+                } else {
+                    m.mem.world.clear();
+                    m.mem.epoch = ev.epoch + 1;
+                }
                 m.mem.exposed = exposed_in_binary(&esc, ev);
                 k += 1;
                 if ev.noreturn {
@@ -4197,7 +4280,23 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     _ => 0,
                 };
                 let before = m.regs;
+                let args: Vec<T> = m.regs[..ev.args.len().min(4)].to_vec();
                 m.finish_call(ctx, k - 1, lo, hi);
+                if let Some(r) = lo
+                    && ev.args.len() <= 4
+                    && hi.is_none()
+                    && pure_library(job, &name)
+                {
+                    pure_seen.push(PureSeen {
+                        name: name.clone(),
+                        args,
+                        ret: r,
+                        next: k,
+                        helpers: helper_calls,
+                        stores: m.mem.stores,
+                        private: m.mem.private_stores.clone(),
+                    });
+                }
                 for i in [0usize, 1, 2, 3, 12] {
                     let result = (i == 0 && lo.is_some()) || (i == 1 && hi.is_some());
                     if keeps >> i & 1 == 1 && !result {

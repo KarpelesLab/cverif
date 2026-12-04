@@ -248,6 +248,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(for flags in 0..3: all callers)` — fitted to its callers | [Internal functions fitted to their callers](how-it-works.md#internal-functions-fitted-to-their-callers) |
 | `(assuming strict-aliasing)` | [Strict aliasing](how-it-works.md#strict-aliasing) |
 | `the library's isdigit` (and other functions a hosted compiler computes) | [Library functions a hosted compiler computes itself](how-it-works.md#library-functions-a-hosted-compiler-computes-itself) |
+| `the library's strlen: the same length for the same unchanged string` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove` and `memset`](how-it-works.md#a-programs-own-memcpy-memmove-and-memset) |
 | `(assuming stack-protector: ...)` | [Stack protector](how-it-works.md#stack-protector) |
 | `(assuming nothing reads what the source stores before a loop that never ends)` | [Endless loops](how-it-works.md#endless-loops-and-functions-that-do-not-return) |

@@ -235,6 +235,34 @@ among the assumptions). An expansion that computes something else (`x - '0' <
 9`, the wrong byte, a `memchr` over less than the whole string) is a
 `MISMATCH`.
 
+### Pure library functions called again
+
+A hosted program's compiler knows that `strlen`, `strcmp`, `strncmp`,
+`memcmp`, `strchr`, `strrchr`, `memchr`, `strstr`, `strspn`, `strcspn`,
+`strpbrk`, `strnlen` and the `<ctype.h>` functions only compute a value from
+their arguments and the memory they read: where the source calls one twice
+with the same arguments and nothing it reads can have changed in between
+(`n = strlen(w); if (n <= 8) memcpy(b, w, strlen(w));`), the binary makes one
+call. The source is read the same way: the second call is given the value of
+the first when its arguments are the same values, nothing has been stored
+since to world memory or to a local the call can reach (one an argument
+points into, or one handed to outside code), and every call since is such a
+call too. A binary that calls again anyway is given the first value on the
+same terms (nothing stored at all since). The first call is compared as a call
+as always; the result then says `the library's strlen: the same length for
+the same unchanged string` among what it rests on. Nothing of the kind is done
+for a function the program defines itself, nor where a store or another call
+lies between: a value reused there, or calls made in another order, are
+differences. A string is an object, and GCC and clang create no object larger
+than `PTRDIFF_MAX` bytes and compile on it (`(int)strlen(s) <= 8` becomes an
+unsigned comparison): the length `strlen` returns is taken to be below that.
+
+`memcpy`, `memmove` and `memset` write their destination and nothing else:
+where the destination is a local of the function, world memory keeps its
+contents across a call to one of them (the local becomes the same unknown
+bytes on both sides, like any local a call is given), so a value the binary
+loaded from it before the call may be used after it.
+
 ### Stack protector
 
 Code built with `-fstack-protector`, `-strong` or `-all` (GCC or
