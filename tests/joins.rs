@@ -18,38 +18,40 @@ struct Tc {
     flags: &'static [&'static str],
 }
 
-const TCS: &[Tc] = &[
-    Tc {
-        name: "gcc-m0plus",
-        cc: "arm-none-eabi-gcc",
-        flags: &[
-            "-fomit-frame-pointer",
-            "-mcpu=cortex-m0plus",
-            "-mthumb",
-            "-mno-unaligned-access",
-            "-fno-jump-tables",
-        ],
-    },
-    Tc {
-        name: "gcc-m4",
-        cc: "arm-none-eabi-gcc",
-        flags: &["-mcpu=cortex-m4", "-mthumb"],
-    },
-    Tc {
-        name: "clang-m0plus-ropi",
-        cc: "clang",
-        flags: &[
-            "--target=armv6m-none-eabi",
-            "-fomit-frame-pointer",
-            "-momit-leaf-frame-pointer",
-            "-mcpu=cortex-m0plus",
-            "-mthumb",
-            "-mno-unaligned-access",
-            "-fropi",
-            "-fno-jump-tables",
-        ],
-    },
-];
+const GCC_M0PLUS: Tc = Tc {
+    name: "gcc-m0plus",
+    cc: "arm-none-eabi-gcc",
+    flags: &[
+        "-fomit-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mno-unaligned-access",
+        "-fno-jump-tables",
+    ],
+};
+
+const GCC_M4: Tc = Tc {
+    name: "gcc-m4",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mcpu=cortex-m4", "-mthumb"],
+};
+
+const CLANG_M0PLUS_ROPI: Tc = Tc {
+    name: "clang-m0plus-ropi",
+    cc: "clang",
+    flags: &[
+        "--target=armv6m-none-eabi",
+        "-fomit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mcpu=cortex-m0plus",
+        "-mthumb",
+        "-mno-unaligned-access",
+        "-fropi",
+        "-fno-jump-tables",
+    ],
+};
+
+const TCS: &[Tc] = &[GCC_M0PLUS, GCC_M4, CLANG_M0PLUS_ROPI];
 
 const LEVELS: &[&str] = &["-Os", "-O2"];
 
@@ -205,9 +207,8 @@ fn joined_paths_are_proved() {
 
 /// A binary that differs from the source on one combination of conditionals is not proved:
 /// the segment the difference is in fails, and the difference itself is reported only where
-/// the exploration path by path reaches it.
-#[test]
-fn cuts_do_not_hide_differences() {
+/// the exploration path by path reaches it.  (One test per build, so that they run in parallel.)
+fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
     let changed = [
         (1, "steps"),
         (2, "em_label"),
@@ -218,34 +219,60 @@ fn cuts_do_not_hide_differences() {
         (7, "fill"),
         (8, "fill"),
     ];
-    for tc in TCS {
-        for level in LEVELS {
-            for (mutant, name) in changed {
-                let Some(obj) = build(tc, level, mutant) else {
-                    eprintln!("skipping: {} {level} cannot build", tc.name);
-                    continue;
-                };
-                let r = check(&obj, true);
-                for f in &r.funcs {
-                    if f.name == name {
-                        eprintln!("{} {level} mutant {mutant}: {name} is {:?}", tc.name, f.status);
-                        assert!(
-                            matches!(f.status, Status::Mismatch(_) | Status::Bounded(_)),
-                            "{} {level} mutant {mutant}: {name} is {:?}",
-                            tc.name,
-                            f.status
-                        );
-                    } else if EVERYWHERE.contains(&f.name.as_str()) {
-                        assert!(
-                            matches!(f.status, Status::Proved),
-                            "{} {level} mutant {mutant}: {} is {:?}",
-                            tc.name,
-                            f.name,
-                            f.status
-                        );
-                    }
-                }
+    for (mutant, name) in changed {
+        let Some(obj) = build(tc, level, mutant) else {
+            eprintln!("skipping: {} {level} cannot build", tc.name);
+            continue;
+        };
+        let r = check(&obj, true);
+        for f in &r.funcs {
+            if f.name == name {
+                eprintln!("{} {level} mutant {mutant}: {name} is {:?}", tc.name, f.status);
+                assert!(
+                    matches!(f.status, Status::Mismatch(_) | Status::Bounded(_)),
+                    "{} {level} mutant {mutant}: {name} is {:?}",
+                    tc.name,
+                    f.status
+                );
+            } else if EVERYWHERE.contains(&f.name.as_str()) {
+                assert!(
+                    matches!(f.status, Status::Proved),
+                    "{} {level} mutant {mutant}: {} is {:?}",
+                    tc.name,
+                    f.name,
+                    f.status
+                );
             }
         }
     }
+}
+
+#[test]
+fn cuts_do_not_hide_differences_gcc_m0plus_os() {
+    cuts_do_not_hide_differences(&GCC_M0PLUS, "-Os");
+}
+
+#[test]
+fn cuts_do_not_hide_differences_gcc_m0plus_o2() {
+    cuts_do_not_hide_differences(&GCC_M0PLUS, "-O2");
+}
+
+#[test]
+fn cuts_do_not_hide_differences_gcc_m4_os() {
+    cuts_do_not_hide_differences(&GCC_M4, "-Os");
+}
+
+#[test]
+fn cuts_do_not_hide_differences_gcc_m4_o2() {
+    cuts_do_not_hide_differences(&GCC_M4, "-O2");
+}
+
+#[test]
+fn cuts_do_not_hide_differences_clang_m0plus_ropi_os() {
+    cuts_do_not_hide_differences(&CLANG_M0PLUS_ROPI, "-Os");
+}
+
+#[test]
+fn cuts_do_not_hide_differences_clang_m0plus_ropi_o2() {
+    cuts_do_not_hide_differences(&CLANG_M0PLUS_ROPI, "-O2");
 }
