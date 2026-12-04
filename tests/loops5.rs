@@ -45,11 +45,21 @@ const CONFIGS: &[Config] = &[
     },
 ];
 
-/// The functions of the corpus, all expected proved.
-const FUNCTIONS: &[&str] = &["rehash"];
+/// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
+const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan"];
+
+/// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
+/// the test of `accept` for an empty string taken out of the inner loop: no pairing of the
+/// loop heads holds).
+const MAY_BE_BOUNDED: &[(&str, &str)] = &[
+    ("span", "gcc-m0-O2"),
+    ("span", "gcc-m4-O2"),
+    ("cspan", "gcc-m0-O2"),
+    ("cspan", "gcc-m4-O2"),
+];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "rehash"), (2, "rehash"), (3, "rehash")];
+const MUTANTS: &[(u32, &str)] = &[(1, "rehash"), (2, "rehash"), (3, "rehash"), (4, "span"), (5, "cspan")];
 
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/loops5.c")
@@ -132,7 +142,12 @@ fn loops_are_proved() {
             }
         }
         for f in &r.funcs {
-            if !matches!(f.status, Status::Proved) {
+            let ok = match &f.status {
+                Status::Proved => true,
+                Status::Bounded(_) => MAY_BE_BOUNDED.contains(&(f.name.as_str(), c.name)),
+                _ => false,
+            };
+            if !ok {
                 bad.push(format!(
                     "{}: {} is {} {}",
                     c.name,

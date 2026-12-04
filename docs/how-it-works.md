@@ -361,7 +361,8 @@ A loop of a function the source is followed into (the binary has the callee
 inline) is cut inside the callee: the cut point names the calls that lead
 there, the relation covers the callers' locals too, and a step that leaves
 the callee goes on in the caller with the operation of the call (a call
-whose value is stored in a local, tested or returned). A loop head the
+whose value is stored in a local, tested or returned, or the right operand
+of `&&` or `||`, whose left operand is then taken as it was). A loop head the
 compiler copied (one copy per way into the loop, a test duplicated by jump
 threading) has a cut point per copy, the relation at the source's loop head
 being the one of whichever copy the binary is at.

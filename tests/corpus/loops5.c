@@ -67,3 +67,37 @@ void rehash(map_t *map) {
     }
     release(old_table, sizeof(elem_t) * old_alloc);
 }
+
+/* strchr, strspn and strcspn of MicroPython's libc: clang has `find_char` inline in the two
+   others, so their loops nest, and a step from the inner loop resumes the condition
+   `*s && find_char(...) != NULL` at the call, with `*s` evaluated before it. */
+char *find_char(const char *s, int c) {
+    while (*s != '\0' && *s != (char)c) {
+        s++;
+    }
+    return (*s == c) ? (char *)s : 0;
+}
+
+size_t span(const char *s, const char *accept) {
+    const char *ss = s;
+#if MUTANT == 4
+    while (*s && find_char(accept, *s + 1) != NULL) {
+#else
+    while (*s && find_char(accept, *s) != NULL) {
+#endif
+        ++s;
+    }
+    return s - ss;
+}
+
+size_t cspan(const char *s, const char *reject) {
+    const char *ss = s;
+#if MUTANT == 5
+    while (*s || find_char(reject, *s) == NULL) {
+#else
+    while (*s && find_char(reject, *s) == NULL) {
+#endif
+        ++s;
+    }
+    return s - ss;
+}

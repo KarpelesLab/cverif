@@ -2859,11 +2859,23 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
         if std::ptr::eq(e, call) {
             return true;
         }
-        let konst = |x: &Expr| matches!(x.kind, EK::Const(_));
+        // (a null pointer constant, `(void *)0` converted to the other operand's type, is a
+        // constant too)
+        fn konst(x: &Expr) -> bool {
+            match &x.kind {
+                EK::Const(_) => true,
+                EK::Cast(y) => konst(y),
+                _ => false,
+            }
+        }
         match &e.kind {
             EK::Cast(x) | EK::LogNot(x) | EK::Neg(x) | EK::BitNot(x) => within(p, x, call),
             EK::Bin(_, a, b) if konst(b) => within(p, a, call),
             EK::Bin(_, a, b) if konst(a) => within(p, b, call),
+            // The right operand of `&&` or `||`: the left one was evaluated, and decided that the
+            // right one is, before the call was made; a resumed operation takes it as it was
+            // (see `resumed_operand`).
+            EK::LogAnd(_, b) | EK::LogOr(_, b) => within(p, b, call),
             EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, r, call),
             _ => false,
         }
@@ -4617,6 +4629,15 @@ impl<'a> CExec<'a> {
                     ctx.assume(same)?;
                 }
                 Ok(r)
+            }
+            EK::LogAnd(a, b) | EK::LogOr(a, b) if self.resumed_operand(b) => {
+                // The operation of a resumed activation, whose call is in the right operand
+                // (see `resumable`): the left one was evaluated before the call was made, and
+                // decided that the right one is, so the value is the right one's.  (Evaluated
+                // again, it could read what the callee changed since.)
+                let vb = self.eval(ctx, b)?;
+                let nz = self.truth(ctx, vb, b.ty);
+                Ok(self.bool_to_int(ctx, nz))
             }
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
@@ -6456,6 +6477,18 @@ impl<'a> CExec<'a> {
         let r = self.eval(ctx, e);
         self.frames.extend(inner);
         r
+    }
+
+    /// Is the call whose value the operation a resumed activation starts with takes (see
+    /// `resume_at`), not taken yet, inside `e`?
+    fn resumed_operand(&self, e: &Expr) -> bool {
+        fn contains(e: &Expr, call: *const Expr) -> bool {
+            std::ptr::eq(e, call) || subexprs(e).into_iter().any(|x| contains(x, call))
+        }
+        match self.resume_call {
+            Some(call) if self.pre.iter().any(|x| std::ptr::eq(x.0, call)) => contains(e, call),
+            _ => false,
+        }
     }
 
     /// After the operation a resumed activation starts with: it must have taken the call's

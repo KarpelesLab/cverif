@@ -88,7 +88,10 @@
 //! the source's behaviour only if nothing else of the operation was done before the call, so
 //! the calls followed are those whose value is converted, tested against a constant, returned
 //! or stored in a local (`c::exec::resumable`), and a resumed operation that does not take the
-//! value fails the attempt.  The facts guessed include the callers' comparisons, evaluated
+//! value fails the attempt.  A call may also be in the right operand of `&&` or `||` (`*s &&
+//! strchr(set, *s)`): the left one was evaluated before the call and decided that the right
+//! one is, so the resumed operation takes the right one's value without evaluating the left
+//! one again.  The facts guessed include the callers' comparisons, evaluated
 //! among their own locals.  A function with loops of its own is tried with cut points chosen
 //! beforehand in those alone first (its callees' loops get theirs only as the attempt goes
 //! round them, see `Lazy`), then with its callees' loops as well, the
@@ -5189,6 +5192,13 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
             for call in 0..crate::c::exec::site_calls(blk, op).len() {
                 let site = Site { block: b, op, call };
                 let Some((_, g)) = crate::c::exec::resumable(p, fid, &site) else {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!(
+                            "callee loops: the call at {site:?} of {} cannot be resumed: {:?}",
+                            p.funcs[fid as usize].name,
+                            crate::c::exec::op_exprs(&body.blocks[b], op)
+                        );
+                    }
                     continue;
                 };
                 let g = (job.env.alias_of.get(g as usize).copied().flatten()).unwrap_or(g);
