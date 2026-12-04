@@ -109,11 +109,16 @@ const FUNCS: &[&str] = &["steps", "em_label", "classify", "fmt_loop"];
 /// cut point (not yet for every compiler).
 const EVERYWHERE: &[&str] = &["steps", "em_label", "classify"];
 
+/// The build where the loop is proved with the cuts only (the other builds leave it bounded):
+/// where it is built (a runner with clang only does not have it), it must be.
+const LOOP_PROVED: (&str, &str) = ("gcc-m0plus", "-Os");
+
 /// Every shape is proved with the cuts; without them the budget runs out on some.
 #[test]
 fn joined_paths_are_proved() {
     let mut ran = 0;
     let mut bounded_without = 0;
+    let mut loop_build = false;
     let mut loop_only_with_cuts = 0;
     for tc in TCS {
         for level in LEVELS {
@@ -122,6 +127,7 @@ fn joined_paths_are_proved() {
                 continue;
             };
             ran += 1;
+            loop_build |= (tc.name, *level) == LOOP_PROVED;
             let with = check(&obj, true);
             let without = check(&obj, false);
             eprintln!("{} {level}:", tc.name);
@@ -162,7 +168,7 @@ fn joined_paths_are_proved() {
         return;
     }
     assert!(bounded_without >= ran, "the shapes are within the budget path by path");
-    assert!(loop_only_with_cuts > 0, "the loop is proved nowhere");
+    assert!(!loop_build || loop_only_with_cuts > 0, "the loop is proved nowhere");
 }
 
 /// A binary that differs from the source on one combination of conditionals is not proved:
