@@ -182,7 +182,12 @@ fn acceptable(s: &Status) -> bool {
 }
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "e_is_subclass"), (2, "e_reverse"), (3, "e_pad")];
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "e_is_subclass"),
+    (2, "e_reverse"),
+    (3, "e_pad"),
+    (4, "e_mul_overflow"),
+];
 
 /// Every function is proved in every configuration but these (toolchain, level, function).
 const NOT_PROVED: &[(&str, &str, &str)] = &[

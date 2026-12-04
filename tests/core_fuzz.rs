@@ -3207,3 +3207,60 @@ fn sums_against_constants() {
     }
     assert!(proved > 50 && refuted > 50, "{proved} proved, {refuted} refuted");
 }
+
+/// A constant divided by a value of either sign (`INT_MIN / x`, `INT_MAX / x`): the constructor
+/// splits it on the divisor's sign into unsigned quotients of the magnitudes.  Checked
+/// exhaustively at 8 bits against the ARM convention (x / 0 == 0, INT_MIN / -1 == INT_MIN),
+/// and the forms code without a signed divide computes are proved equal at 32 bits where the
+/// path knows the sign.
+#[test]
+fn constant_divided_by_a_value_of_either_sign() {
+    let mut tm = Terms::new();
+    let b = tm.sym("b", 8);
+    let Node::Sym(id) = *tm.node(b) else { unreachable!() };
+    for k in 0..256u64 {
+        let kt = tm.konst(8, k);
+        let q = tm.sdiv(kt, b);
+        for v in 0..256u64 {
+            let (x, y) = (k as u8 as i8 as i32, v as u8 as i8 as i32);
+            let want = if y == 0 { 0 } else { x.wrapping_div(y) as u8 as u64 };
+            let want = if x == -128 && y == -1 { 0x80 } else { want };
+            let mut env = Env::default();
+            env.syms.insert(id, v);
+            assert_eq!(tm.eval(q, &env, &mut HashMap::new()) & 0xff, want, "{x} / {y}");
+        }
+    }
+    let x = tm.sym("x", 32);
+    let zero = tm.konst(32, 0);
+    let pos = tm.slt(zero, x);
+    let neg = tm.slt(x, zero);
+    let (min, max, two31) = (
+        tm.konst(32, 0x8000_0000),
+        tm.konst(32, 0x7fff_ffff),
+        tm.konst(32, 0x8000_0000),
+    );
+    let cases = [
+        // INT_MAX / x == INT_MAX /u x for x > 0
+        (pos, max, tm.udiv(max, x)),
+        // INT_MIN / x == -(0x80000000 /u x) for x > 0
+        (pos, min, {
+            let q = tm.udiv(two31, x);
+            tm.neg(q)
+        }),
+        // INT_MAX / x == -(INT_MAX /u -x) for x < 0
+        (neg, max, {
+            let nx = tm.neg(x);
+            let q = tm.udiv(max, nx);
+            tm.neg(q)
+        }),
+    ];
+    for (known, k, code) in cases {
+        let q = tm.sdiv(k, x);
+        let same = tm.eq(q, code);
+        let mut p = Prover::new();
+        assert!(matches!(p.prove(&mut tm, &[known], same), Verdict::Proved));
+        // (and not without what the path knows)
+        let mut p = Prover::new();
+        assert!(!matches!(p.prove(&mut tm, &[], same), Verdict::Proved));
+    }
+}

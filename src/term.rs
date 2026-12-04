@@ -999,6 +999,29 @@ impl Terms {
                 }
             }
         }
+        // A constant divided by a value of either sign, as code without a signed divide
+        // computes it (`INT_MIN / x` as `-(0x80000000 / x)` for a positive x): the quotient of
+        // the magnitudes, negated where the signs differ,
+        //     k / b == (b < 0 ? -(|k| / -b) : |k| / b) * sign(k)
+        // with every quotient unsigned.  It holds modulo 2^w for every b: -b is |b| also for
+        // b = INT_MIN (2^(w-1) unsigned), |k| is -k also for k = INT_MIN, x / 0 is 0 on both
+        // sides, and INT_MIN / -1 is |INT_MIN| / 1 = INT_MIN as the ARM convention has it.
+        // Each arm is the division the code makes on the path where it knows the sign.
+        if let Some(k) = self.as_const(a) {
+            let negative = k >> (w - 1) & 1 == 1;
+            let mag = self.konst(w, if negative { k.wrapping_neg() & mask(w) } else { k });
+            let zero = self.konst(w, 0);
+            let below = self.slt(b, zero);
+            let nb = self.neg(b);
+            let qn = self.udiv(mag, nb);
+            let qp = self.udiv(mag, b);
+            let (when_neg, when_pos) = if negative {
+                (qn, self.neg(qp))
+            } else {
+                (self.neg(qn), qp)
+            };
+            return self.ite(below, when_neg, when_pos);
+        }
         self.intern(Node::SDiv(a, b), w)
     }
 

@@ -1,4 +1,4 @@
-/* Loops of an interpreter whose machine code the proof by induction needs one more fact for:
+/* Shapes of an interpreter whose machine code the proof needs one more fact or rule for:
  * a rotated loop that tests a tag before its head where the source tests it after, a loop
  * bound halved as a shift.
  *
@@ -123,4 +123,36 @@ int e_pad(const print_t *print, const char *str, size_t len, unsigned flags, cha
         total += len;
     }
     return total;
+}
+
+/* Multiplication overflow checked by division (CERT INT32-C): code without a signed divide
+ * divides the magnitudes and negates, `INT_MIN / x` as `-(0x80000000 / x)` for x > 0. */
+bool e_mul_overflow(int x, int y, int *res) {
+    if (x > 0) {
+        if (y > 0) {
+            if (x > (INT32_MAX / y)) {
+                return true;
+            }
+        } else {
+#if MUTANT == 4
+            if (y < (INT32_MIN / x) + 1) {
+#else
+            if (y < (INT32_MIN / x)) {
+#endif
+                return true;
+            }
+        }
+    } else {
+        if (y > 0) {
+            if (x < (INT32_MIN / y)) {
+                return true;
+            }
+        } else {
+            if (x != 0 && y < (INT32_MAX / x)) {
+                return true;
+            }
+        }
+    }
+    *res = x * y;
+    return false;
 }

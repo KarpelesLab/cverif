@@ -1370,7 +1370,10 @@ Some arithmetic that compilers produce is out of reach for a SAT solver. For
 those the normaliser carries rewrite rules that are theorems checked on each
 use — for example, division by a constant compiled into a multiplication by a
 reciprocal is recognised and turned back into a division only when the exact
-Granlund–Montgomery condition holds.
+Granlund–Montgomery condition holds, and a constant divided by a value of either
+sign (`INT_MIN / x`, which code without a signed divide computes as
+`-(0x80000000 / x)` where it knows x positive) is the unsigned quotient of the
+magnitudes, negated where the signs differ.
 
 Floating point is supported for code built for software floating point (the
 default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
