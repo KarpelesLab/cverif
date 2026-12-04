@@ -895,3 +895,33 @@ fn copy_into_part_of_a_local() {
         }
     }
 }
+
+/// trezor-crypto's bn_is_less (-O3, the stack protector): a comparison computed as a value
+/// per limb, which GCC makes predicated moves, one path each way for each of them, when
+/// merging the predicated instructions joins them all.  A wrong comparison is not proved.
+#[test]
+fn comparisons_as_values() {
+    let src = corpus("bn_less.c");
+    for cc in [&GCC_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O3", "-O2"] {
+            let r = check(&build(cc, &src, &[opt, "-fstack-protector-all", "-DMUTANT=0"]), &src);
+            assert_eq!(func(&r, "bn_is_less").status, Status::Proved, "{opt}\n{}", describe(&r));
+            for n in [1, 2] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, "-fstack-protector-all", &d]), &src);
+                // (Not proved.  A difference is reported only from the exploration path by
+                // path, which runs out of budget before it reaches a path that shows it.)
+                assert_ne!(
+                    func(&r, "bn_is_less").status,
+                    Status::Proved,
+                    "{opt} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

@@ -553,8 +553,11 @@ for the prover than many small ones; some things are also only recognised on a
 path that pins a value down. So every function is first explored path by path
 with its whole budget, and that verdict stands whenever it is one. Only where
 that exploration runs out of budget, and at least two thirds of the paths it
-opened were opened at conditionals of the kinds above, is the function explored
-once more with those merged, with a quarter of the budget on top. That second
+opened were opened at conditionals of the kinds above (an instruction of an IT
+block that does not branch counts as one: GCC computes `x[i] < y[i]` as a
+value with predicated moves, two paths each, where the source has none), is
+the function explored once more with those merged, with a quarter of the
+budget on top. That second
 result counts if it is a proof, or if neither is complete and it covers more; a
 difference is only ever reported from the exploration path by path, whose
 counterexample names one way through the function. (Trying the merged

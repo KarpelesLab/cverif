@@ -223,6 +223,30 @@ fn region_step(image: &Image, a: u32) -> Option<(Vec<u32>, bool)> {
     })
 }
 
+/// An instruction that goes on to the next one: no branch, call, load into the pc or
+/// exception, what `region_step` lets a merged region contain.
+fn plain_op(op: &Op) -> bool {
+    match *op {
+        Op::B { .. }
+        | Op::Cbz { .. }
+        | Op::Bl { .. }
+        | Op::Blx { .. }
+        | Op::TableBranch { .. }
+        | Op::It { .. }
+        | Op::Bkpt(_)
+        | Op::Svc(_)
+        | Op::Udf
+        | Op::Sys(_)
+        | Op::Unsupported(_)
+        | Op::Bx { .. }
+        | Op::Load { rt: 15, .. }
+        | Op::Dp { rd: Some(15), .. } => false,
+        Op::LoadMulti { regs, .. } => regs & 0x8000 == 0,
+        Op::LoadDual { rt, rt2, .. } => rt != 15 && rt2 != 15,
+        _ => true,
+    }
+}
+
 /// The address at which the two sides of a forward conditional branch (continuing at
 /// `next` and at `target`) meet again, if what lies between is a few instructions without
 /// calls or loops; `JOIN_EXIT` when both sides return from the function within that.
@@ -2780,6 +2804,12 @@ impl Machine {
                     continue;
                 }
                 ctx.fork_kind = 9;
+                if !ctx.merge && self.ct.is_none() && plain_op(&insn.op) {
+                    // (For `verify::verify_in_order`: a fork `merge_conditional` may join.
+                    // Predicated moves where the source computes a comparison as a value
+                    // open a path each, 2^n for n of them, when merging joins them all.)
+                    ctx.fork_why = Some(crate::c::exec::MERGEABLE);
+                }
                 if !ctx.branch(c)? {
                     self.pc = next;
                     continue;
