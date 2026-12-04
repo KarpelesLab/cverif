@@ -264,6 +264,15 @@ impl VarHeap {
         }
     }
 
+    /// Remove every variable (as popping them all would, without restoring the order at
+    /// every step).
+    fn clear(&mut self) {
+        for &v in &self.heap {
+            self.pos[v as usize] = u32::MAX;
+        }
+        self.heap.clear();
+    }
+
     fn pop(&mut self, act: &[f64]) -> Option<u32> {
         let top = *self.heap.first()?;
         let last = self.heap.pop().unwrap();
@@ -1520,7 +1529,7 @@ impl Solver {
         self.focused = true;
         let r = self.solve(assumptions, max_conflicts);
         self.focused = false;
-        while self.focus.pop(&self.activity).is_some() {}
+        self.focus.clear();
         for &v in vars {
             self.allow[v as usize] &= !FOCUS;
         }
