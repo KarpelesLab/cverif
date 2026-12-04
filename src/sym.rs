@@ -255,6 +255,14 @@ pub struct Ctx {
     pub model_used: bool,
     /// A plain store the source makes before a loop that never ends is not in the binary.
     pub hang_dropped: bool,
+    /// Address of `__stack_chk_guard` in an image built with a stack protector: the
+    /// binary's reads of it are given the value it had when the function was entered (see
+    /// `thumb::exec::image_init`).
+    pub stack_guard: Option<u32>,
+    /// A read of the guard after a call was given its value at entry.
+    pub guard_kept: bool,
+    /// The binary stores to the guard itself.
+    pub guard_stored: bool,
     /// A call to a function the program defines was given the C library's meaning for its
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
     /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
@@ -417,6 +425,9 @@ impl Ctx {
             order_scope: 0,
             abi_calls: Default::default(),
             hang_dropped: false,
+            stack_guard: None,
+            guard_kept: false,
+            guard_stored: false,
             model_sat: None,
             dead_garbage: false,
             dead_hit: false,

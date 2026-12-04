@@ -1,0 +1,300 @@
+//! False differences met on vendor firmware (hardware wallets): the stack protector, calls
+//! through the C library's tail-call wrappers, `static` functions compiled for what their
+//! callers pass, and pointers kept across stores to peripheral registers.  Each comes with
+//! wrong binaries that must still be rejected.
+//!
+//! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv6-M); skipped without.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Cc {
+    name: &'static str,
+    flags: &'static [&'static str],
+}
+
+const GCC_M0: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m0plus"],
+};
+const GCC_M3: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
+const GCC_M4: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m4"],
+};
+const CLANG_M0: Cc = Cc {
+    name: "clang",
+    flags: &["--target=armv6m-none-eabi", "-mcpu=cortex-m0plus", "-mthumb"],
+};
+const CLANG_M3: Cc = Cc {
+    name: "clang",
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"],
+};
+const CLANG_M4: Cc = Cc {
+    name: "clang",
+    flags: &[
+        "--target=armv7em-none-eabi",
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-mfloat-abi=soft",
+    ],
+};
+
+const ALL: [&Cc; 6] = [&GCC_M0, &GCC_M3, &GCC_M4, &CLANG_M0, &CLANG_M3, &CLANG_M4];
+
+fn tmp_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hww");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn unique(ext: &str) -> PathBuf {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    tmp_dir().join(format!(
+        "{}-{}.{ext}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn have(cc: &Cc) -> bool {
+    let probe = corpus("protector.c");
+    let out = unique("o");
+    let ok = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-w", "-c"])
+            .arg(&probe)
+            .arg("-o")
+            .arg(&out),
+    )
+    .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&out);
+    ok
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/hww")
+        .join(name)
+}
+
+fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
+    let obj = unique("o");
+    let out = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-std=gnu11", "-w", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    image
+}
+
+/// Compile to assembly, let `edit` change the text, and assemble.
+fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> String) -> Image {
+    let asm = unique("s");
+    let out = Command::new(cc.name)
+        .args(cc.flags)
+        .args(["-std=gnu11", "-w", "-S"])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(&asm)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&asm).unwrap();
+    let edited = edit(&text);
+    assert_ne!(text, edited, "the edit changed nothing");
+    std::fs::write(&asm, edited).unwrap();
+    let obj = unique("o");
+    let out = Command::new(cc.name)
+        .args(cc.flags)
+        .arg("-c")
+        .arg(&asm)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    let _ = std::fs::remove_file(&asm);
+    image
+}
+
+/// The text of function `func` in GCC's assembly output changed by `edit`.
+fn in_function(text: &str, func: &str, edit: impl Fn(&str) -> String) -> String {
+    let start = text.find(&format!("\n{func}:\n")).expect("function in the assembly") + 1;
+    let end = start + text[start..].find("\t.size\t").expect("end of function");
+    format!("{}{}{}", &text[..start], edit(&text[start..end]), &text[end..])
+}
+
+/// Replace the `nth` (from 0) occurrence of `from` with `to`.
+fn replace_nth(text: &str, from: &str, to: &str, nth: usize) -> String {
+    let (at, _) = text
+        .match_indices(from)
+        .nth(nth)
+        .unwrap_or_else(|| panic!("no {from:?} #{nth} in\n{text}"));
+    format!("{}{to}{}", &text[..at], &text[at + from.len()..])
+}
+
+fn check(image: &Image, src: &Path) -> Report {
+    let srcs = [src.to_path_buf()];
+    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| format!("  {:?} {}: {} {:?}\n", f.status, f.name, f.status.detail(), f.assumes))
+        .collect()
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
+    r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+const GUARD: &str = "stack-protector: nothing changes __stack_chk_guard while the function runs";
+
+/// Functions built with each kind of stack protector are proved, under the named
+/// assumption when a call lies between the canary's copy and its check.
+#[test]
+fn stack_protector() {
+    let src = corpus("protector.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            for prot in ["-fstack-protector", "-fstack-protector-strong", "-fstack-protector-all"] {
+                let r = check(&build(cc, &src, &[opt, prot]), &src);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {:?} {opt} {prot}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+                // Under -all every function with a call relies on the guard staying put;
+                // a leaf function reads it with no call in between and needs nothing.
+                if prot == "-fstack-protector-all" {
+                    assert!(func(&r, "calls").assumes.iter().any(|a| a == GUARD), "{}", describe(&r));
+                    assert!(func(&r, "leaf").assumes.is_empty(), "{}", describe(&r));
+                }
+                for (n, victim) in [(1, "buffer"), (2, "two_exits")] {
+                    let d = format!("-DMUTANT={n}");
+                    let r = check(&build(cc, &src, &[opt, prot, &d]), &src);
+                    assert!(
+                        matches!(func(&r, victim).status, Status::Mismatch(_)),
+                        "{} {:?} {opt} {prot} mutant {n}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A change to the text of a function.
+type Edit = Box<dyn Fn(&str) -> String>;
+
+/// Wrong protector code is a difference: the canary checked against bytes a callee may write,
+/// the canary kept inside an object the callee is given, another object taken for the guard,
+/// and something else stored as the canary.
+#[test]
+fn stack_protector_mutants() {
+    if !have(&GCC_M0) {
+        return;
+    }
+    let src = corpus("protector.c");
+    let flags = ["-Os", "-fstack-protector-all"];
+    let mutants: [(&str, &str, Edit); 4] = [
+        (
+            "the canary is read back from inside buf",
+            "buffer",
+            Box::new(|f| replace_nth(f, "ldr\tr3, [sp, #20]", "ldr\tr3, [sp, #4]", 0)),
+        ),
+        (
+            "the canary is kept inside buf",
+            "buffer",
+            Box::new(|f| {
+                let f = replace_nth(f, "str\tr3, [sp, #20]", "str\tr3, [sp, #8]", 0);
+                replace_nth(&f, "ldr\tr3, [sp, #20]", "ldr\tr3, [sp, #8]", 0)
+            }),
+        ),
+        (
+            "another object is the guard",
+            "calls",
+            Box::new(|f| replace_nth(f, ".word\t__stack_chk_guard", ".word\tother_guard", 0)),
+        ),
+        (
+            "the argument is stored as the canary",
+            "calls",
+            Box::new(|f| replace_nth(f, "str\tr3, [sp, #4]", "str\tr0, [sp, #4]", 0)),
+        ),
+    ];
+    for (what, victim, edit) in &mutants {
+        let image = build_edited(&GCC_M0, &src, &flags, |t| in_function(t, victim, edit));
+        let r = check(&image, &src);
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "{what}: {victim}\n{}",
+            describe(&r)
+        );
+        for f in r.funcs.iter().filter(|f| f.name != *victim) {
+            assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(&r));
+        }
+    }
+}
+
+/// A protected function that changes the guard itself aborts where the source returns: never
+/// proved.
+#[test]
+fn stack_protector_guard_written() {
+    let src = corpus("protector_writes.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        let r = check(&build(cc, &src, &["-Os", "-fstack-protector-all"]), &src);
+        for f in &r.funcs {
+            assert!(
+                matches!(f.status, Status::Mismatch(_) | Status::Inconclusive(_)),
+                "{} {:?}: {}\n{}",
+                cc.name,
+                cc.flags,
+                f.name,
+                describe(&r)
+            );
+        }
+    }
+}

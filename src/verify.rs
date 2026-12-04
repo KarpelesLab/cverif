@@ -5227,6 +5227,7 @@ fn verify_attempt(
     };
     let mut ctx = Ctx::new(opts.limits);
     ctx.no_snan = opts.no_snan;
+    ctx.stack_guard = stack_guard(image);
     ctx.merge = opts.merge;
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
     ctx.order = opts.order;
@@ -5967,6 +5968,22 @@ fn verify_attempt(
         out.bytes.clear();
     }
     ct_hooks::ct_verdict(&job, &mut out, by_induction);
+    if ctx.guard_kept && ctx.guard_stored && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        // The function stores to the stack protector's guard itself and reads it after a
+        // call: the guard was taken to hold what it held at entry, which the function's own
+        // store may contradict (its protector would then abort).  Claim nothing.
+        let why = "the function stores to __stack_chk_guard, which its stack protector checks".to_string();
+        out.report.status = Status::Inconclusive(why.clone());
+        why_inconclusive = Some(crate::explain::Explanation {
+            outcome: "inconclusive".into(),
+            goal: "other".into(),
+            what: "the stack protector's guard".into(),
+            reason: why,
+            ..Default::default()
+        });
+        out.cov.clear();
+        out.bytes.clear();
+    }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
         out.cov.clear();
@@ -6030,6 +6047,11 @@ fn verify_attempt(
     for what in &ctx.library_values {
         out.report.assumes.push(format!("the library's {what}"));
     }
+    if ctx.guard_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report
+            .assumes
+            .push("stack-protector: nothing changes __stack_chk_guard while the function runs".into());
+    }
     if ctx.hang_dropped {
         out.report
             .assumes
@@ -6082,6 +6104,23 @@ fn verify_attempt(
         ));
     }
     (out, retry)
+}
+
+/// Where the code reads the stack protector's guard, in an image built with one (that calls
+/// `__stack_chk_fail`): the address of the object `__stack_chk_guard`, or in a relocatable
+/// object where it is undefined, the address the loader gave its symbol (with bit 0 set, as
+/// for any undefined symbol of no type).
+fn stack_guard(image: &Image) -> Option<u32> {
+    let protected =
+        image.func("__stack_chk_fail").is_some() || image.externals.values().any(|n| n == "__stack_chk_fail");
+    if !protected {
+        return None;
+    }
+    (image.object("__stack_chk_guard").map(|s| s.addr)).or_else(|| {
+        (image.externals.iter())
+            .find(|(_, n)| *n == "__stack_chk_guard")
+            .map(|(&a, _)| a | 1)
+    })
 }
 
 /// A naked function is verified by identity: its body must consist of `asm` statements only,

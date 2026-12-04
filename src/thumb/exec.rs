@@ -352,6 +352,23 @@ pub fn image_init<'a>(
             }
             return ctx.tm.konst(size * 8, v);
         }
+        // The stack protector's guard, in a function that has stored nothing there since the
+        // last call, holds what it held at entry: the protector's own check (the canary the
+        // prologue copied into the frame against the guard read again at the epilogue) is
+        // only transparent if nothing changes the guard while a protected function runs, and
+        // a correct program does not (it would abort in `__stack_chk_fail`).  That is an
+        // assumption, named in the result when a read after a call relied on it
+        // (`Ctx::guard_kept`).  A store of the function's own to the guard is in the write
+        // log, read before this, until the next call; a proof that saw one is not kept (see
+        // `Ctx::guard_stored` in `verify`).
+        if size == 4
+            && epoch != 0
+            && let Some(g) = ctx.stack_guard
+            && ctx.tm.as_const(addr) == Some(g as u64)
+        {
+            ctx.guard_kept = true;
+            return ctx.tm.load(0, addr, size);
+        }
         ctx.tm.load(epoch, addr, size)
     }
 }
@@ -1555,6 +1572,14 @@ impl Machine {
                 }
             }
             return;
+        }
+        if let Some(g) = ctx.stack_guard
+            && ctx
+                .tm
+                .as_const(addr)
+                .is_some_and(|a| a < g as u64 + 4 && a + size as u64 > g as u64)
+        {
+            ctx.guard_stored = true;
         }
         self.check_stack_write(ctx, addr, size);
         self.trace_stack(ctx, addr, size, true);

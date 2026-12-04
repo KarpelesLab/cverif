@@ -954,6 +954,20 @@ among the assumptions). An expansion that computes something else (`x - '0' <
 9`, the wrong byte, a `memchr` over less than the whole string) is a
 `MISMATCH`.
 
+**Stack protector.** Code built with `-fstack-protector`, `-strong` or `-all` (GCC or
+clang) copies `__stack_chk_guard` into its frame on entry and, before each return, reads
+the guard again and calls `__stack_chk_fail` if it differs from the copy. The copy lies
+outside every object of the source, so a callee given a local cannot change it without
+writing out of bounds (undefined); the guard itself is an ordinary object that a callee
+could change. In an image that calls `__stack_chk_fail`, cverif takes the guard to keep
+the value it had when the function was entered, for both sides, across calls: then the
+check never fails, which is what the protector is for in a correct program. A result that
+relied on it says `(assuming stack-protector: nothing changes __stack_chk_guard while the
+function runs)`. A function that stores to the guard itself is not proved that way
+(`INCONCLUSIVE`, or a `MISMATCH` where its own check fails), and a canary kept or read
+back where a callee may write, another object checked in place of the guard, or
+something else stored as the canary, are differences.
+
 **Orders of evaluation the language leaves open.** The operands of a binary
 operator, the two sides of an assignment, the old value and the right-hand
 side of `a op= b`, and the arguments of a call are evaluated in no order C
