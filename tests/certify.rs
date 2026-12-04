@@ -140,16 +140,17 @@ fn compare_certified() {
     let cmp = std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let opts = cverif::bindiff::Options {
-                verify: {
+            let opts = {
+                let mut built = cverif::bindiff::Options::default();
+                built.verify = {
                     let mut built = Options::default();
                     built.jobs = 4;
                     built.work_limit = 30_000;
                     built.time_limit = Duration::from_secs(900);
                     built.certify = true;
                     built
-                },
-                ..Default::default()
+                };
+                built
             };
             cverif::bindiff::compare(&a, &b, None, &opts)
         })

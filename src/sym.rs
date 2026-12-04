@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Why a path stopped before producing a comparable result.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Stop {
     /// Exploration limit reached; the path (and its subtree) is not verified.
     Truncated(String),
@@ -47,6 +48,7 @@ pub struct Write {
 /// `canon + o` of memory `mem`.  Both sides use the same memory and canonical base for the
 /// same object, so they read the same values without knowing them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Havoc {
     pub size: T,
     pub mem: u32,
@@ -80,6 +82,7 @@ pub struct Exposed {
 /// Memory of one side: a write log for "world" memory (anything reachable by the
 /// caller) and one per private object (stack frame, C locals).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Mem {
     pub world: Vec<Write>,
     pub private: HashMap<T, Vec<Write>>,
@@ -93,6 +96,7 @@ pub struct Mem {
 pub const UNINIT_EPOCH: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Limits {
     /// Maximum number of undetermined branches on one path.
     pub max_depth: usize,
@@ -109,6 +113,7 @@ pub struct Limits {
 /// as any other memory until the next call; with them, an exception taken at that point
 /// pushes its frame over the bytes.  Reported next to the verdict, which it does not change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct Hazard {
     /// The instruction.
     pub pc: u32,
@@ -131,6 +136,7 @@ impl Default for Limits {
 /// What one arm of a merged region covered.  It counts as verified only if the path it is
 /// part of is proved and some input of that path takes the arm (see `Ctx::feasible_arms`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Arm {
     /// Conjunction of the conditions under which the arm is executed.
     pub guard: T,
@@ -149,6 +155,7 @@ pub const NO_FORK: &str = "merge: fork inside an arm";
 
 /// What is known about a branch condition on the current path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Open {
     Known(bool),
     /// Both outcomes have a witness.
@@ -1722,6 +1729,7 @@ pub fn mul64(tm: &mut Terms, a: T, b: T) -> T {
 
 /// Where the AAPCS places an argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArgLoc {
     Reg(u8),
     /// 64-bit value in registers n (low) and n + 1 (high).
@@ -1764,6 +1772,7 @@ pub fn arg_locs(widths: &[u8]) -> Vec<ArgLoc> {
 /// A local object of the C program whose address has been handed to an external function.
 /// From then on every external call may read and modify it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Escaped {
     /// The object's private base address on the C side.
     pub base: T,
@@ -1783,6 +1792,7 @@ pub struct Escaped {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DynEscaped {
     pub size: T,
     pub log: Vec<Write>,
@@ -1792,6 +1802,7 @@ pub struct DynEscaped {
 
 /// Where one 32-bit word of an argument is passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WordLoc {
     Reg(u8),
     /// Offset from the stack pointer at the call.
@@ -1870,6 +1881,7 @@ pub struct Event {
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FpSig {
     /// Per C argument: the number of entries of `Event::args` it occupies and, for a
     /// floating-point value or homogeneous floating-point aggregate, (element bits, count).

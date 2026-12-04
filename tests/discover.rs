@@ -242,14 +242,15 @@ fn analyse_on(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: b
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let mut dopts = discover::Options {
-                no_vectors,
-                ..Default::default()
+            let mut dopts = {
+                let mut built = discover::Options::default();
+                built.no_vectors = no_vectors;
+                built
             };
             let mut image = discover::open(&bin, FLASH, &[], &symtabs, &mut dopts).expect("image");
             image.profile = image.profile.declared(cpu.as_deref(), None).expect("--cpu");
             if sources.is_empty() {
-                let Analysis { discovery, image } = discover::discover(&image, &dopts);
+                let Analysis { discovery, image, .. } = discover::discover(&image, &dopts);
                 return Outcome {
                     d: discovery,
                     image,

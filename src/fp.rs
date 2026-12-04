@@ -1159,6 +1159,7 @@ pub fn vfp_args(attrs: &[u8]) -> bool {
 // ----- run-time library ---------------------------------------------------------------------------
 
 /// What a soft-float run-time routine leaves behind.
+#[non_exhaustive]
 pub enum Outcome {
     /// A value in r0 (32 bits) or r1:r0 (64 bits).
     Value(T),

@@ -804,7 +804,7 @@ fn predefined_macros_follow_the_compiler() {
                 assert_eq!(last("__clang_major__"), Some(major.to_string()));
                 assert_eq!(last("__INT32_TYPE__").as_deref(), Some("int"));
             }
-            Compiler::Unknown => panic!("{}: compiler not recognised", tc.name),
+            _ => panic!("{}: compiler not recognised", tc.name),
         }
         assert!(t.thumb1, "{}: Cortex-M0+ is Thumb-1 only", tc.name);
         assert!(!text.lines().any(|l| l == "#define __thumb2__ 1"));

@@ -409,6 +409,7 @@ fn bin_consts(
 
 /// What matching decides.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Outcome {
     pub matches: Vec<Match>,
     /// Objects located for the source: (name, address, size).

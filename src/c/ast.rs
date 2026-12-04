@@ -7,6 +7,7 @@ use std::sync::Arc as Rc; // shared read-only between verification threads
 pub type TypeId = u32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FuncType {
     pub ret: TypeId,
     pub params: Vec<TypeId>,
@@ -53,6 +54,7 @@ pub const LONG: TypeId = 12;
 pub const ULONG: TypeId = 13;
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Field {
     pub name: Rc<str>,
     pub ty: TypeId,
@@ -76,6 +78,7 @@ pub struct Record {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SymRef {
     Global(u32),
     Func(u32),
@@ -84,6 +87,7 @@ pub enum SymRef {
 
 /// Initial contents of a global: raw bytes plus address relocations.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Init {
     pub bytes: Vec<u8>,
     /// (offset, target, addend): a 32-bit pointer to `target + addend` is stored at `offset`.
@@ -91,6 +95,7 @@ pub struct Init {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Global {
     pub name: Rc<str>,
     pub ty: TypeId,
@@ -107,12 +112,14 @@ pub struct Global {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Local {
     pub name: Rc<str>,
     pub ty: TypeId,
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Func {
     pub name: Rc<str>,
     pub ty: Rc<FuncType>,
@@ -152,6 +159,7 @@ pub struct Func {
 /// * `ldr sp, =symbol` as the first thing a `naked` function does: the stack is switched,
 ///   and the rest of the function is verified for whatever stack it runs on.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AsmBlock {
     /// Name of the event (the statement's text, blanks collapsed, in braces).
     pub name: Rc<str>,
@@ -168,6 +176,7 @@ pub struct AsmBlock {
 /// One instruction of an inline assembly statement that the front end knows the meaning of: an
 /// observable event the binary must reproduce with the same instruction.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AsmInsn {
     /// The instruction without its register operand: `cpsid i`, `wfi`, `bkpt 3`, `mrs primask`,
     /// `msr basepri`.
@@ -186,6 +195,7 @@ pub struct AsmInsn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BinOp {
     Add,
     Sub,
@@ -204,6 +214,7 @@ pub enum BinOp {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Expr {
     pub kind: EK,
     pub ty: TypeId,
@@ -283,6 +294,7 @@ pub enum EK {
 
 /// A GNU inline assembly statement, `asm [volatile] (template [: outputs [: inputs [: clobbers]]])`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Asm {
     /// The template (concatenated string literals).
     pub template: String,
@@ -297,6 +309,7 @@ pub struct Asm {
 
 /// One operand of an extended `asm`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AsmOperand {
     /// `[name]`
     pub name: Option<Rc<str>>,
@@ -499,12 +512,14 @@ impl Program {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Stmt {
     pub kind: SK,
     pub loc: Loc,
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum SK {
     Expr(Expr),
     /// Initialise a local: optionally zero it, then store each (offset, value).
@@ -532,11 +547,13 @@ pub enum SK {
 
 /// Control-flow graph of a function body.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Body {
     pub blocks: Vec<Block>,
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Block {
     pub ops: Vec<Op>,
     pub term: Term,
@@ -546,6 +563,7 @@ pub struct Block {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Op {
     pub kind: OpKind,
     /// Coverage point id, unique within the program.
@@ -554,6 +572,7 @@ pub struct Op {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum OpKind {
     Eval(Expr),
     Init {
@@ -564,6 +583,7 @@ pub enum OpKind {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Term {
     Jump(usize),
     Br(Expr, usize, usize),

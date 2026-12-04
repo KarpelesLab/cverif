@@ -510,10 +510,12 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
             progs.push(cverif::c::parse_files(&files, &copts)?);
         }
     }
-    let opts = cverif::bindiff::Options {
-        verify: a.opts.clone(),
-        assume: a.assume.clone(),
-        explain: a.explain.is_some(),
+    let opts = {
+        let mut built = cverif::bindiff::Options::default();
+        built.verify = a.opts.clone();
+        built.assume = a.assume.clone();
+        built.explain = a.explain.is_some();
+        built
     };
     let src = (!progs.is_empty()).then(|| (&progs[0], &progs[1]));
     let cmp = cverif::bindiff::compare(&images[0], &images[1], src, &opts);
@@ -1249,11 +1251,12 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
             .func_at(b.start)
             .filter(|s| s.addr == b.start && s.addr + s.size <= b.end + 4)
         {
-            let budget = cverif::explain::binary::Budget {
-                max_paths: if a.full { 64 } else { 6 },
-                work_limit: 50_000,
-                time_limit: std::time::Duration::from_secs(5),
-                ..Default::default()
+            let budget = {
+                let mut built = cverif::explain::binary::Budget::default();
+                built.max_paths = if a.full { 64 } else { 6 };
+                built.work_limit = 50_000;
+                built.time_limit = std::time::Duration::from_secs(5);
+                built
             };
             let end = s.addr + s.size.max(2);
             let text = cverif::explain::binary::summary_text(image, &names, s.addr, end, style, &budget);

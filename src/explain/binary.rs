@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 /// One line of a listing.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Line {
     pub addr: u32,
     pub bytes: Vec<u8>,
@@ -161,6 +162,7 @@ pub fn resolve(image: &Image, spec: &str) -> Result<(String, u32, u32), String> 
 
 /// Limits of a stand-alone symbolic execution.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Budget {
     pub max_paths: usize,
     pub limits: Limits,

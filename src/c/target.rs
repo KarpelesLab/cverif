@@ -9,6 +9,7 @@ use crate::image::Image;
 
 /// The compiler family and version (major, minor, patch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Compiler {
     #[default]
     Unknown,
@@ -18,6 +19,7 @@ pub enum Compiler {
 
 /// Target description for the preprocessor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Target {
     pub compiler: Compiler,
     /// ARMv6-M or ARMv8-M Baseline: Thumb-1 only.

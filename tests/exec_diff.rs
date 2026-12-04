@@ -99,13 +99,10 @@ fn image_for(code: &[u8]) -> Image {
     data[o..o + code.len()].copy_from_slice(code);
     {
         let mut built = Image::default();
-        built.segments = vec![Segment {
-            name: ".text".into(),
-            addr: CODE,
-            data,
-            writable: false,
-            exec: true,
-            load_addr: None,
+        built.segments = vec![{
+            let mut seg = Segment::new(".text", CODE, data);
+            seg.exec = true;
+            seg
         }];
         built
     }
@@ -258,6 +255,7 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
         // A branch to itself: the reference would run until its step budget is gone.
         Ok(Exit::Hang) => return Err("endless loop".into()),
+        Ok(_) => return Err("unmodelled exit".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");
             return Err(format!("unsupported: {}", s.split(" 0x").next().unwrap_or("")));

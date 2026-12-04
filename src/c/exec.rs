@@ -148,6 +148,7 @@ impl CEnv<'_> {
 
 /// How much of "an object is only accessed with its own type" the source is held to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum Aliasing {
     /// Nothing: the code was compiled with `-fno-strict-aliasing`.
     Off,
@@ -173,6 +174,7 @@ pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..FROZEN_BASE;
 pub const NO_BINARY_ADDRESS: std::ops::Range<u32> = GHOST_FUNCS.start..0xf800_0000;
 
 /// Which symbol of the image each source function and object is.
+#[non_exhaustive]
 pub struct Binding {
     pub funcs: Vec<Option<u32>>,
     pub globals: Vec<Option<u32>>,
@@ -2217,6 +2219,7 @@ struct Frame {
 /// of operation `op` of block `block` of the calling function, `op` being the number of
 /// operations of the block for a call in its terminator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Site {
     pub block: usize,
     pub op: usize,
@@ -2742,6 +2745,7 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
 }
 
 /// How the execution of a function body ended.
+#[non_exhaustive]
 pub enum BodyEnd {
     Ret(Option<T>),
     /// Stopped on arrival at a cut block; the frame is still live.

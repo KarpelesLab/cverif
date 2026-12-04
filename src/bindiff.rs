@@ -146,6 +146,7 @@ pub const MODEL_ASSUMPTIONS: [&str; 8] = [
 ];
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     pub verify: VerifyOptions,
     pub assume: Assumptions,
@@ -157,6 +158,7 @@ pub struct Options {
 // ----- results ----------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verdict {
     /// Proved observably equivalent for every machine state (under the listed conditions).
     Equivalent,
@@ -180,6 +182,7 @@ pub enum Verdict {
 
 /// How a pair of functions was decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Route {
     /// Both images match the source, and the two sources say the same about the function
     /// and everything its proofs followed.
@@ -194,6 +197,7 @@ pub enum Route {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FuncDiff {
     pub name: String,
     /// (address, size) in the old and in the new image.

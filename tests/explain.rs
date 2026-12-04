@@ -1086,9 +1086,10 @@ fn dump_binary_summarises_machine_code_alone() {
         .stack_size(32 << 20)
         .spawn(move || {
             let f = image2.func("m_cmp").unwrap();
-            let budget = Budget {
-                max_paths: 1,
-                ..Budget::default()
+            let budget = {
+                let mut built = Budget::default();
+                built.max_paths = 1;
+                built
             };
             binary::summarize(&image2, f.addr, f.addr + f.size, &budget)
         })

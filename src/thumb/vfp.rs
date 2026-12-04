@@ -17,6 +17,7 @@ use std::fmt;
 
 /// A floating-point register: `S(0..32)` or `D(0..16)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VReg {
     S(u8),
     D(u8),
@@ -60,6 +61,7 @@ impl fmt::Display for VReg {
 
 /// Three-register arithmetic.  The accumulating forms read their destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Arith {
     Add,
     Sub,
@@ -119,6 +121,7 @@ impl Arith {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Unary {
     Mov,
     Abs,
@@ -160,6 +163,7 @@ impl Round {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VfpOp {
     /// VLDR (immediate offset or literal; never writes back).
     Ldr {

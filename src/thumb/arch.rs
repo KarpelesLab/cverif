@@ -19,6 +19,7 @@ use std::fmt;
 
 /// An M-profile architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Arch {
     /// ARMv6-M: Cortex-M0, M0+, M1.
     V6M,
@@ -51,6 +52,7 @@ impl Arch {
 
 /// The floating-point unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Fpu {
     /// Not known (no build attributes, no `--fpu`).
     Unknown,
@@ -65,6 +67,7 @@ pub enum Fpu {
 /// ARMv7E-M core is a Cortex-M4 or an M7 (they time instructions differently), and GCC records
 /// only the architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Core {
     M0,
     M0Plus,
@@ -122,6 +125,7 @@ impl Core {
 
 /// The instructions a core has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Profile {
     /// `None`: not known.
     pub arch: Option<Arch>,
@@ -142,6 +146,7 @@ impl Default for Profile {
 
 /// What an instruction needs from the core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Need {
     /// Every M-profile core (ARMv6-M).
     V6M,

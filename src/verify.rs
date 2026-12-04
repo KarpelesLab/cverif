@@ -231,6 +231,7 @@ pub struct FuncReport {
 
 /// An `asm` statement whose instructions could all be written in C.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AsmLint {
     pub file: String,
     pub line: u32,
@@ -301,6 +302,7 @@ pub struct Report {
 
 /// One source coverage point and whether a proved path goes through it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SrcPoint {
     pub file: String,
     pub line: u32,
@@ -309,6 +311,7 @@ pub struct SrcPoint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ByteState {
     /// On a proved path (instructions executed, literal-pool and table data read).
     Proved,
@@ -334,6 +337,7 @@ impl ByteState {
 
 /// Addresses `start..end` of the binary, all in the same state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BinRange {
     pub start: u32,
     pub end: u32,
@@ -6633,6 +6637,7 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
 /// Where source functions and objects are in the image, decided outside the symbol table
 /// (by discovery): (index in `Program::funcs` / `Program::globals`, address).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Preset {
     pub funcs: Vec<(u32, u32)>,
     pub globals: Vec<(u32, u32)>,

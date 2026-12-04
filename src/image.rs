@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymKind {
     Func,
     Object,
@@ -11,6 +12,7 @@ pub enum SymKind {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Symbol {
     pub name: String,
     /// Address with the Thumb bit cleared.
@@ -24,6 +26,7 @@ pub struct Symbol {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Segment {
     pub name: String,
     pub addr: u32,
@@ -276,6 +279,20 @@ const SHT_INIT_ARRAY: u32 = 14;
 const SHF_WRITE: u32 = 1;
 const SHF_ALLOC: u32 = 2;
 const SHF_EXEC: u32 = 4;
+
+impl Segment {
+    /// A read-only, non-executable segment loaded where it runs; set the other fields after.
+    pub fn new(name: impl Into<String>, addr: u32, data: Vec<u8>) -> Segment {
+        Segment {
+            name: name.into(),
+            addr,
+            data,
+            writable: false,
+            exec: false,
+            load_addr: None,
+        }
+    }
+}
 
 impl Image {
     pub fn is_elf(bytes: &[u8]) -> bool {
@@ -975,6 +992,7 @@ fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Resu
 
 /// What a relocation refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelocTarget {
     Code,
     ReadOnlyData,
@@ -985,6 +1003,7 @@ pub enum RelocTarget {
 
 /// One relocation of a relocatable object, reduced to what build identification needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RelocInfo {
     /// ARM ELF relocation type (R_ARM_*).
     pub rtype: u32,
@@ -999,6 +1018,7 @@ pub struct RelocInfo {
 /// *claim* recorded by the toolchain or an incidental property of the file; nothing in
 /// the equivalence proof depends on it.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct ElfMeta {
     /// The file is an ELF file (false for raw binaries: all other fields are empty).
     pub present: bool,

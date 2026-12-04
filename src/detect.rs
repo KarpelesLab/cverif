@@ -23,6 +23,7 @@ use crate::thumb::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, decode};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum OptLevel {
     O0,
     O1,
@@ -61,6 +62,7 @@ impl fmt::Display for OptLevel {
 
 /// Structural measurements taken from the code of an image.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Features {
     /// Functions that could be decoded.
     pub funcs: u32,
@@ -1117,6 +1119,7 @@ fn goal_levels(family: Option<Compiler>, goal: &str) -> Option<Vec<OptLevel>> {
 // ----- the report ---------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Compiler {
     Gcc,
     Clang,
@@ -1132,6 +1135,7 @@ impl fmt::Display for Compiler {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verdict {
     Yes,
     No,
@@ -1150,6 +1154,7 @@ impl Verdict {
 
 /// What the binary tells about one compiler flag.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Finding {
     pub flag: &'static str,
     /// Conclusion from the code (and, for relocatable objects, its relocations and section layout).
@@ -1194,6 +1199,7 @@ impl Finding {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct FlagReport {
     /// Compiler identification from .comment, e.g. "GCC: (Gentoo 16.2.1_p20260926 p1) 16.2.1 20260926".
     pub compiler: Option<String>,

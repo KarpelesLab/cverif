@@ -26,6 +26,7 @@ const UNINIT: u32 = 0x8000_0000;
 
 /// An owned term graph: every node refers to nodes before it.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Dag {
     pub nodes: Vec<(Node, u8)>,
     /// Symbol names as the verifier knows them (`r0`, `&table#g3`, `ret0:ext1`, ...).
@@ -453,6 +454,7 @@ impl Names {
 
 /// Limits on what one rendering shows.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Style {
     /// Show everything: no elision.
     pub full: bool,
@@ -591,6 +593,7 @@ impl Shape {
 
 /// A place where the two terms of a [`Diff`] differ.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Hole {
     pub label: String,
     pub source: String,
@@ -603,6 +606,7 @@ pub struct Hole {
 
 /// Two terms as their common skeleton and the places where they differ.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Diff {
     pub skeleton: String,
     pub holes: Vec<Hole>,
@@ -610,6 +614,7 @@ pub struct Diff {
 
 /// A sub-term used in several places, shown once under a name.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Let {
     pub name: String,
     pub text: String,

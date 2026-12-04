@@ -17,6 +17,7 @@ use crate::c::ast::{Program, SymRef};
 use crate::image::Image;
 
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Anchors {
     /// Object of the source -> address.
     pub globals: BTreeMap<u32, u32>,

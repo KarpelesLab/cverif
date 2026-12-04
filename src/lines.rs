@@ -75,6 +75,7 @@ fn cstr_at(d: &[u8], off: usize) -> Option<String> {
 }
 
 /// The strings of `.debug_str` and `.debug_line_str`, for the forms that refer to them.
+#[non_exhaustive]
 pub struct Strings<'a> {
     pub str: &'a [u8],
     pub line_str: &'a [u8],

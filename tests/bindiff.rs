@@ -199,16 +199,18 @@ fn load(path: &Path) -> Image {
 
 /// Verification is capped: two worker threads and a deterministic work budget.
 fn options(assume: Assumptions) -> Options {
-    Options {
-        verify: {
+    {
+        let mut built = Options::default();
+        built.verify = {
             let mut built = cverif::verify::Options::default();
             built.jobs = 2;
             built.work_limit = 30_000;
             built.time_limit = Duration::from_secs(900);
             built
-        },
-        assume,
-        explain: false,
+        };
+        built.assume = assume;
+        built.explain = false;
+        built
     }
 }
 

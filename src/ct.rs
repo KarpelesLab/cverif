@@ -44,6 +44,7 @@ use std::sync::Arc;
 /// whose timing applies is the image's ([`crate::thumb::arch::Profile`]: build attributes, or
 /// `--cpu` / `--fpu`).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     /// `--constant-time FUNC[:p,*q,...]`: the function and its secret parameters, by name or
     /// position: `p` its value, `*q` the memory it points to.
@@ -57,6 +58,7 @@ pub struct Options {
 /// checked); where nothing documents an instruction as taking a fixed time, it is taken to
 /// depend on its operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Timing {
     /// ARMv6-M: Cortex-M0, M0+, M1.
     V6m,
@@ -75,6 +77,7 @@ pub enum Timing {
 /// What kind of floating-point instruction: division and square root, or other arithmetic
 /// (including conversions and comparisons).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FpKind {
     DivSqrt,
     Arith,
@@ -183,6 +186,7 @@ impl Timing {
 
 /// The marks of one parameter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Mark {
     /// The value is secret.
     pub value: bool,
@@ -438,6 +442,7 @@ fn sym_leaves(ctx: &Ctx, t: T) -> Vec<T> {
 
 /// A failed obligation with the two runs that show it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Violation {
     pub reason: String,
     /// The instruction.
@@ -450,6 +455,7 @@ pub struct Violation {
 
 /// How a value is shown in a witness.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum Show {
     Cond,
     Value,
@@ -457,6 +463,7 @@ pub enum Show {
 
 /// Policy for an argument of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Arg {
     /// Must be public and must not point into secret memory.
     Public,
@@ -1181,6 +1188,7 @@ pub fn call_policy(spec: &Spec, name: &str, n: usize) -> (Vec<Arg>, bool) {
 
 /// The outcome of the constant-time check of one function, as reported.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Outcome {
     /// `proved`, `bounded`, `violation`, `inconclusive` or `unsupported`.
     pub claim: &'static str,

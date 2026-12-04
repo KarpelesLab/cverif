@@ -95,6 +95,7 @@ pub struct Prover {
 
 /// What certification of UNSAT answers has done so far (see `Prover::certified`).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct CertStats {
     /// UNSAT answers checked and accepted.
     pub checked: u64,

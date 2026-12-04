@@ -291,6 +291,7 @@ impl Side {
 
 /// One entry of a path condition.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Decision {
     pub cond: u32,
     pub side: Side,
@@ -301,6 +302,7 @@ pub struct Decision {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Input {
     /// Display name (the parameter's name when the symbol is an argument register).
     pub label: String,
@@ -312,6 +314,7 @@ pub struct Input {
 
 /// Why a function is not PROVED: the goal, the path, both terms, the counterexample.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Explanation {
     /// `mismatch`, `inconclusive` or `bounded`.
     pub outcome: String,
@@ -348,6 +351,7 @@ pub struct Explanation {
 
 /// What a path of one side does.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Effect {
     Write {
         addr: u32,
@@ -371,6 +375,7 @@ pub enum Effect {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct SideDump {
     /// Source lines or address ranges the path goes through.
     pub trace: String,
@@ -379,6 +384,7 @@ pub struct SideDump {
 
 /// One explored path: its condition and what each side computes on it.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct PathDump {
     pub dag: Dag,
     pub outcome: String,
@@ -390,6 +396,7 @@ pub struct PathDump {
 
 /// Everything beyond the status that was recorded about one function.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct FuncDetail {
     pub explanation: Option<Explanation>,
     pub paths: Vec<PathDump>,

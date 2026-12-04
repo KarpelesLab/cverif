@@ -29,6 +29,7 @@ pub type Given = Vec<Vec<Option<BTreeSet<u64>>>>;
 
 /// What is known about who calls each function.
 #[derive(Default, Clone, Debug)]
+#[non_exhaustive]
 pub struct Callers {
     pub given: Given,
     /// Where the values are not few enough to list: a bound every call's argument is below,

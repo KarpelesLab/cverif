@@ -25,6 +25,7 @@
 
 /// How much of a routine's behaviour its text pins down.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Kind {
     Exact,
     Sign,
@@ -32,6 +33,7 @@ pub enum Kind {
 
 /// One routine: its names, what it is called in reports, and its C text with `NAME` for the
 /// function's name.
+#[non_exhaustive]
 pub struct Spec {
     pub names: &'static [&'static str],
     pub what: &'static str,

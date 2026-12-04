@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc as Rc; // shared read-only between verification threads
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub struct Loc {
     pub file: u16,
     pub line: u32,
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CError {
     pub loc: Loc,
     pub msg: String,
@@ -23,6 +25,7 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Res<T> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Tok {
     Ident(Rc<str>),
     /// Preprocessing number, converted by the parser.

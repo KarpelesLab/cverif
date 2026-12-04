@@ -911,13 +911,10 @@ fn run_exec(
 ) -> Result<ExecRun, String> {
     let image = {
         let mut built = Image::default();
-        built.segments = vec![Segment {
-            name: ".text".into(),
-            addr: lay.field,
-            data: lay.field_image(code),
-            writable: false,
-            exec: true,
-            load_addr: None,
+        built.segments = vec![{
+            let mut seg = Segment::new(".text", lay.field, lay.field_image(code));
+            seg.exec = true;
+            seg
         }];
         built
     };
@@ -1012,6 +1009,7 @@ fn run_exec(
         Ok(Exit::Trap) => End::Trap(*trace.last().unwrap_or(&0)),
         Ok(Exit::Cut(_)) => return Err("loop cut point".into()),
         Ok(Exit::Hang) => return Err("endless loop".into()),
+        Ok(_) => return Err("unmodelled exit".into()),
         Err(Stop::Unsupported(s)) => {
             let s = s.split(" at ").next().unwrap_or("");
             return Err(format!("unsupported: {}", s.split(" 0x").next().unwrap_or("")));
@@ -1068,9 +1066,10 @@ fn executor_outcome(
         probed.extend(flag_probe());
         // The probe is Thumb-2: run it on any core (the code itself ran to its end).
         let any = Layout {
-            profile: Profile {
-                fpu: lay.profile.fpu,
-                ..Profile::ANY
+            profile: {
+                let mut built = Profile::ANY;
+                built.fpu = lay.profile.fpu;
+                built
             },
             ..*lay
         };
@@ -1651,9 +1650,10 @@ fn generate(t: &Target, seed: u64, n: usize, batch_seed: u32) -> (Vec<Case>, BTr
                 // instruction (QEMU runs some that its core lacks, see `qemu_m3_runs_dsp`).
                 let reads = full_window(&lay, batch_seed);
                 let any = Layout {
-                    profile: Profile {
-                        fpu: lay.profile.fpu,
-                        ..Profile::ANY
+                    profile: {
+                        let mut built = Profile::ANY;
+                        built.fpu = lay.profile.fpu;
+                        built
                     },
                     ..lay
                 };

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// An input that tells two functions apart, as the prover gave it.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Model {
     /// The message the input was printed in.
     pub text: String,
@@ -33,6 +34,7 @@ pub struct Model {
 
 /// What became of a counterexample when it was run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Replay {
     /// The two runs differ in what the verdict names.
     Reproduced(String),

@@ -117,6 +117,7 @@ impl Shift {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operand {
     /// Immediate. `carry` is Some(c) when a flag-setting *logical* op must set C to c
     /// (Thumb modified-immediate with rotation: C = bit 31 of the value); None = C unchanged.
@@ -127,6 +128,7 @@ pub enum Operand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DpOp {
     And,
     Eor,
@@ -143,6 +145,7 @@ pub enum DpOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Offset {
     Imm(i32),
     /// `shift` is the LSL amount, 0..=3.
@@ -153,6 +156,7 @@ pub enum Offset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Addr {
     /// PC-relative literal; `0` is the absolute address already computed: Align(pc+4, 4) +/- imm.
     Lit(u32),

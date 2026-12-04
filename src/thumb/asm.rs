@@ -31,6 +31,7 @@ use std::collections::HashMap;
 
 /// A value an operand or a data directive names.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Val {
     Imm(u32),
     /// Symbol plus addend.
@@ -38,6 +39,7 @@ pub enum Val {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Item {
     Label(String),
     /// An instruction.  Where it has a target or literal address (a branch, `adr`, a
@@ -56,6 +58,7 @@ pub enum Item {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Line {
     pub item: Item,
     /// Line number within the text, from 1.
@@ -64,6 +67,7 @@ pub struct Line {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Source {
     pub lines: Vec<Line>,
     /// The text selects the unified syntax itself.
@@ -1062,6 +1066,7 @@ pub fn parse(text: &str) -> Result<Source, String> {
 // ----- comparison --------------------------------------------------------------------------
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Fail {
     /// The binary is not what the source says.
     Differs(String),
@@ -1070,6 +1075,7 @@ pub enum Fail {
 }
 
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct Matched {
     /// The address after the last byte accounted for in sequence.
     pub end: u32,

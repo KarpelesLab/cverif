@@ -16,6 +16,7 @@ const FRAME: u64 = 1 << 20;
 
 mod fpu;
 
+#[non_exhaustive]
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
     Return,
@@ -39,6 +40,7 @@ pub enum Exit {
     },
 }
 
+#[non_exhaustive]
 pub enum Callee {
     Internal,
     External(String),
@@ -263,6 +265,7 @@ fn collect_ahead(image: &Image, next: u32, target: u32) -> Vec<u32> {
 
 /// One access to the stack frame.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct StackAcc {
     pub write: bool,
     /// Offset from the entry stack pointer; None when it is not a constant.
@@ -291,6 +294,7 @@ pub type AddrMap = std::sync::Arc<dyn Fn(&mut Ctx, T) -> T + Send + Sync>;
 
 /// How a machine that is compared with another machine sees data memory.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Remap {
     /// Translation applied to the address of every data access.
     pub addr: AddrMap,

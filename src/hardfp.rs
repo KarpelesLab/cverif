@@ -12,6 +12,7 @@ use crate::c::ast::{Program, Type, TypeId};
 
 /// Where one 32-bit word of an argument travels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Word {
     /// Core register r0-r3.
     Reg(u8),
@@ -23,6 +24,7 @@ pub enum Word {
 
 /// How the convention classifies an argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Class {
     /// Core registers and stack: `words` 32-bit words, with 8-byte alignment or not.
     Core { words: u32, align8: bool },

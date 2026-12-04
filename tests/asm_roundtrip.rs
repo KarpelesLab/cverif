@@ -333,22 +333,8 @@ fn single_instructions_match_gnu_as() {
     }
     let configs = [
         ("cortex-m3", "unified", Target::V7M),
-        (
-            "cortex-m0",
-            "unified",
-            Target {
-                syntax: Syntax::Unified,
-                thumb2: false,
-            },
-        ),
-        (
-            "cortex-m0",
-            "divided",
-            Target {
-                syntax: Syntax::Divided,
-                thumb2: false,
-            },
-        ),
+        ("cortex-m0", "unified", Target::V6M),
+        ("cortex-m0", "divided", Target::V6M.with_syntax(Syntax::Divided)),
     ];
     let mut failures = Vec::new();
     let mut checked = 0;
@@ -424,14 +410,7 @@ fn texts_with_labels_match_gnu_as() {
     for (k, text) in LABELS.iter().enumerate() {
         for (cpu, syn, t) in [
             ("cortex-m3", "unified", Target::V7M),
-            (
-                "cortex-m0",
-                "divided",
-                Target {
-                    syntax: Syntax::Divided,
-                    thumb2: false,
-                },
-            ),
+            ("cortex-m0", "divided", Target::V6M.with_syntax(Syntax::Divided)),
         ] {
             let Some(g) = gas(text, cpu, syn, &format!("t{k}{cpu}{syn}")) else {
                 continue;

@@ -23,6 +23,7 @@ use super::decode::{Cond, Op, Reg, decode};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Syntax {
     Unified,
     Divided,
@@ -30,6 +31,7 @@ pub enum Syntax {
 
 /// What the text is assembled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Target {
     pub syntax: Syntax,
     /// 32-bit Thumb-2 encodings are available (ARMv7-M); without, only the 16-bit set and the
@@ -42,6 +44,16 @@ impl Target {
         syntax: Syntax::Unified,
         thumb2: true,
     };
+    /// ARMv6-M: the 16-bit set and the few 32-bit instructions, unified syntax.
+    pub const V6M: Target = Target {
+        syntax: Syntax::Unified,
+        thumb2: false,
+    };
+
+    /// The same target read in another syntax.
+    pub const fn with_syntax(self, syntax: Syntax) -> Target {
+        Target { syntax, ..self }
+    }
 }
 
 /// A value: a number, or a symbol plus a number.
@@ -60,6 +72,7 @@ pub enum ShiftKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MemOff {
     Imm(i64),
     Reg { rm: Reg, sub: bool, lsl: u8 },
@@ -67,6 +80,7 @@ pub enum MemOff {
 
 /// An operand as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Opnd {
     Reg(Reg),
     /// `rN!`
@@ -91,6 +105,7 @@ pub enum Opnd {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Insn {
     /// The statement as written (after operand substitution).
     pub text: String,
@@ -106,6 +121,7 @@ pub struct Insn {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stmt {
     Label(String),
     Insn(Insn),
@@ -2097,6 +2113,7 @@ fn encode_multi(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
 
 /// The result of assembling a text.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Assembled {
     pub base: u32,
     pub bytes: Vec<u8>,
@@ -2263,6 +2280,7 @@ fn nop_bytes(t: Target) -> [u8; 2] {
 // Identity with a binary
 
 /// How a reference to a symbol was found in the binary.
+#[non_exhaustive]
 pub struct Identity {
     /// Byte ranges of the binary accounted for: (address, length).
     pub covered: Vec<(u32, u32)>,
@@ -2500,6 +2518,7 @@ fn enc_bytes(e: &Enc) -> Vec<u8> {
 /// What an instruction of an asm template is, for the lint and for deciding what can be
 /// executed on the source side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// Data processing, loads and stores, branches within the text.
     Ordinary,

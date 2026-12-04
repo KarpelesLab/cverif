@@ -72,6 +72,7 @@ impl std::fmt::Write for Digest {
 }
 
 /// What is stored for a function.
+#[non_exhaustive]
 pub struct Entry {
     pub report: FuncReport,
     pub cov: BTreeSet<u32>,

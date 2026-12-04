@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 /// What a file given as the binary looks like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Format {
     Elf,
     IntelHex,
@@ -153,6 +154,7 @@ pub fn regions_of(bytes: &[u8], base: u32) -> Result<Vec<(u32, Vec<u8>)>, String
 
 /// How the bytes of an input section are used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Class {
     Code,
     Rodata,
@@ -162,6 +164,7 @@ pub enum Class {
 
 /// One input section placed by the linker (a line of the link map).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Contribution {
     pub addr: u32,
     pub size: u32,
@@ -176,6 +179,7 @@ pub struct Contribution {
 
 /// Everything known about the layout of an image from text files.
 #[derive(Default, Debug)]
+#[non_exhaustive]
 pub struct SymInfo {
     pub symbols: Vec<Symbol>,
     /// From a link map: memory regions (name, origin, length, attributes).

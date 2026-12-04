@@ -27,6 +27,7 @@ pub mod matcher;
 
 /// How a function (or a symbol) came to be in the recovered table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Provenance {
     /// In the symbol table given by the user, and consistent with the code.
     Given,
@@ -51,6 +52,7 @@ impl Provenance {
 
 /// An entry point and why it is one.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Root {
     pub addr: u32,
     pub why: String,
@@ -59,6 +61,7 @@ pub struct Root {
 
 /// A function of the image.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Func {
     pub addr: u32,
     /// From the entry to the end of the last block or literal pool that belongs to it.
@@ -98,6 +101,7 @@ pub fn is_helper_name(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// Instructions reached from an entry point.
     Code,
@@ -134,6 +138,7 @@ impl Kind {
 
 /// A classified address range.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Range {
     pub start: u32,
     pub end: u32,
@@ -148,6 +153,7 @@ pub struct Range {
 
 /// Something wrong (or missing) in the symbol table that was given.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Finding {
     pub addr: u32,
     pub name: String,
@@ -160,6 +166,7 @@ pub struct Finding {
 
 /// A discovered function identified as a source function.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Match {
     pub source: String,
     pub addr: u32,
@@ -173,6 +180,7 @@ pub struct Match {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Discovery {
     pub roots: Vec<Root>,
     pub funcs: Vec<Func>,
@@ -196,6 +204,7 @@ pub struct Discovery {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     /// Address of the vector table (default: the lowest address of the image).
     pub vectors: Option<u32>,
@@ -1188,6 +1197,7 @@ fn looks_like_strings(d: &[u8]) -> bool {
 // ----- the driver -----------------------------------------------------------------------
 
 /// What discovery works out about an image, before any source is consulted.
+#[non_exhaustive]
 pub struct Analysis {
     pub discovery: Discovery,
     /// The image with the recovered symbol table (see [`rebuild`]).
@@ -2554,6 +2564,7 @@ pub fn provenance(table: &str) -> Vec<(u32, String, String)> {
 
 /// What a verification rests on when its symbol table came from `--emit-symbols`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Rests {
     /// Proved functions, those among them whose name the user did not give, and those whose
     /// name is not proved either.

@@ -180,6 +180,7 @@ fn json_str(s: &str) -> String {
 
 /// The function symbol containing `addr`, with the offset into it.
 /// Code coverage of one object file of the image.
+#[non_exhaustive]
 pub struct ObjectCoverage {
     pub name: String,
     /// The directory of its source file, as the sources were given; empty without source.
