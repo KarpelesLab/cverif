@@ -204,7 +204,8 @@ fn check(obj: &Path, src: &Path) -> Report {
 }
 
 fn run(tc: Toolchain, levels: &[&str]) {
-    if try_compile(tc, &corpus("rw_ringbuf.c"), "-Os").is_err() {
+    // (Probed at a level of this run: tests that share the toolchain build different files.)
+    if try_compile(tc, &corpus("rw_ringbuf.c"), levels[0]).is_err() {
         eprintln!("skipping: {} cannot build for {}", tc.cc, tc.name);
         return;
     }
@@ -241,9 +242,15 @@ fn run(tc: Toolchain, levels: &[&str]) {
     assert!(bad.is_empty(), "unexpected results\n{bad}");
 }
 
+// All levels for clang, in two tests so that they run in parallel.
 #[test]
-fn clang_m0plus_ropi_all_levels() {
-    run(CLANG_M0PLUS_ROPI, ALL_LEVELS);
+fn clang_m0plus_ropi_size_levels_and_o0() {
+    run(CLANG_M0PLUS_ROPI, &ALL_LEVELS[..3]);
+}
+
+#[test]
+fn clang_m0plus_ropi_speed_levels() {
+    run(CLANG_M0PLUS_ROPI, &ALL_LEVELS[3..]);
 }
 
 #[test]
