@@ -5,7 +5,7 @@ use crate::fp::FpOp;
 use crate::fxhash::FxHashMap;
 use crate::sat::{Lit, SatResult, Solver};
 use crate::term::{Env, Node, T, Terms, mask};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum Verdict {
@@ -1347,11 +1347,13 @@ impl Prover {
                     }
                 }
             }
-            let mut memo = HashMap::new();
-            if addrs.iter().any(|&(t, v)| tm.eval(t, &env, &mut memo) != v) {
+            let mut memo = FxHashMap::default();
+            if addrs.iter().any(|&(t, v)| tm.eval_in(t, &env, &mut memo) != v) {
                 continue;
             }
-            if assumptions.iter().all(|&a| tm.eval(a, &env, &mut memo) == 1) && tm.eval(goal, &env, &mut memo) == 0 {
+            if assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) == 1)
+                && tm.eval_in(goal, &env, &mut memo) == 0
+            {
                 return Some(env);
             }
         }
@@ -1942,7 +1944,7 @@ mod tests {
         // x < y is not valid, and the counterexample really is one.
         let g = tm.ult(x, y);
         match p.prove(&mut tm, &[], g) {
-            Verdict::Refuted(env) => assert_eq!(tm.eval(g, &env, &mut HashMap::new()), 0),
+            Verdict::Refuted(env) => assert_eq!(tm.eval(g, &env, &mut std::collections::HashMap::new()), 0),
             v => panic!("expected refutation, got {v:?}"),
         }
     }
@@ -2029,7 +2031,7 @@ mod tests {
             for &b in &ops[i + 1..] {
                 let g = tm.eq(a, b);
                 if let Verdict::Refuted(env) = p.prove(&mut tm, &[], g) {
-                    let mut memo = HashMap::new();
+                    let mut memo = std::collections::HashMap::new();
                     assert_ne!(
                         tm.eval(a, &env, &mut memo),
                         tm.eval(b, &env, &mut memo),

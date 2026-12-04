@@ -3,6 +3,7 @@
 //! and the machine-code executors.
 
 use crate::bv::{Prover, Verdict};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::term::{Env, Node, T, Terms};
 use std::collections::{HashMap, HashSet};
 
@@ -747,8 +748,8 @@ impl Ctx {
         // goal, is a counterexample without the solver.)
         if self.sample_model.is_some() && self.model_value(goal) == Some(false) {
             let (env, _) = self.sample_model.as_ref().expect("checked by model_value");
-            let mut memo = HashMap::new();
-            if self.ub.iter().all(|&u| self.tm.eval(u, env, &mut memo) == 1) {
+            let mut memo = FxHashMap::default();
+            if self.ub.iter().all(|&u| self.tm.eval_in(u, env, &mut memo) == 1) {
                 return Err(Some(env.clone()));
             }
         }
@@ -855,7 +856,7 @@ impl Ctx {
 
     /// Number of distinct reads of memory in a term (up to a few thousand nodes).
     fn loads(&self, t: T) -> usize {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         let mut n = 0;
         while let Some(x) = stack.pop() {
@@ -1130,10 +1131,10 @@ impl Ctx {
         };
         while !left.is_empty() {
             if let Some(env) = witness.take() {
-                let mut memo = HashMap::new();
+                let mut memo = FxHashMap::default();
                 let (taken, rest): (Vec<Arm>, Vec<Arm>) = left
                     .into_iter()
-                    .partition(|a| self.tm.eval(a.guard, &env, &mut memo) == 1);
+                    .partition(|a| self.tm.eval_in(a.guard, &env, &mut memo) == 1);
                 out.extend(taken);
                 left = rest;
             }
@@ -1161,16 +1162,18 @@ impl Ctx {
         if *upto > self.pc.len() {
             *upto = 0;
         }
-        let mut memo = HashMap::new();
-        let holds = self.pc[*upto..].iter().all(|&c| self.tm.eval(c, model, &mut memo) == 1);
+        let mut memo = FxHashMap::default();
+        let holds = self.pc[*upto..]
+            .iter()
+            .all(|&c| self.tm.eval_in(c, model, &mut memo) == 1);
         if !holds {
             let never = self.tm.fals();
             let pc = self.pc.clone();
             match self.prover.prove(&mut self.tm, &pc, never) {
                 crate::bv::Verdict::Refuted(env) => {
-                    let mut memo = HashMap::new();
+                    let mut memo = FxHashMap::default();
                     // (a model the terms' own evaluation does not agree with is no use)
-                    if !pc.iter().all(|&c| self.tm.eval(c, &env, &mut memo) == 1) {
+                    if !pc.iter().all(|&c| self.tm.eval_in(c, &env, &mut memo) == 1) {
                         self.sample_model = None;
                         return None;
                     }
@@ -1185,7 +1188,7 @@ impl Ctx {
             *upto = self.pc.len();
         }
         let (model, _) = self.sample_model.as_ref()?;
-        Some(self.tm.eval(cond, model, &mut HashMap::new()) == 1)
+        Some(self.tm.eval_in(cond, model, &mut FxHashMap::default()) == 1)
     }
 
     /// Decide a branch condition, forking the path if it is not determined.
@@ -1344,7 +1347,7 @@ impl Ctx {
         }
         let f = self.tm.fals();
         let Err(Some(env)) = self.check(f) else { return None };
-        let v = self.tm.eval(t, &env, &mut HashMap::new());
+        let v = self.tm.eval_in(t, &env, &mut FxHashMap::default());
         let k = self.tm.konst(self.tm.width(t), v);
         let e = self.tm.eq(t, k);
         if self.implied(e) { Some(v) } else { None }
@@ -1463,7 +1466,7 @@ impl Ctx {
     /// May the value be (derived from) the address of a private object?  What was loaded
     /// from never-written private memory is not.
     fn private_address(&self, t: T) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if !seen.insert(x) {
