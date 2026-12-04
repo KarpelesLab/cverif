@@ -5102,8 +5102,15 @@ fn verify_following(
     // unmodelled construct, assembly compared as a block, which is looked for in that
     // function's own code) where the binary has them under their own symbol: their calls
     // stay events whatever the mode, and they are reported on their own as unverified.
+    // The program's own `__stack_chk_fail`, in code built with a stack protector, is not
+    // followed either: the binary calls it where its canary check fails, which the source
+    // never asks for, and following it only reports the first call of its body (the
+    // handler's `layoutDialog`, `memzero`) as the difference instead of the failure itself.
+    // (Comparing a call as a call is always sound; this only keeps the report right.)
+    let protected = stack_guard(image).is_some();
     let pinned = |f: usize| {
         env.replaceable.get(f).copied().unwrap_or(false)
+            || (protected && f as u32 != fid && &*prog.funcs[f].name == "__stack_chk_fail")
             || (f as u32 != fid
                 && (prog.funcs[f].unsupported.is_some()
                     || prog.funcs[f].asm.is_some()

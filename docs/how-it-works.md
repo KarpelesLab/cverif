@@ -246,7 +246,15 @@ could change. In an image that calls `__stack_chk_fail`, cverif takes the guard 
 the value it had when the function was entered, for both sides, across calls: then the
 check never fails, which is what the protector is for in a correct program. A result that
 relied on it says `(assuming stack-protector: nothing changes __stack_chk_guard while the
-function runs)`. A function that stores to the guard itself is not proved that way
+function runs)`. The assumption also covers the function's own stores through pointers it
+does not form from the guard's name (a pointer argument, an element of an array of unknown
+place): none of them is read as a store to the guard, since no caller can hand the
+function a pointer to an object the compiler introduced (a program that does violates the
+assumption the result states). That holds whether the guard comes from the C library or is
+an ordinary global of the program (`uint32_t __stack_chk_guard;`, set at boot), and a
+program that defines `__stack_chk_fail` itself has its calls to it compared as calls:
+where a function's canary check does fail, the difference reported is the call to
+`__stack_chk_fail`, not the first call of the handler's body. A function that stores to the guard itself is not proved that way
 (`INCONCLUSIVE`, or a `MISMATCH` where its own check fails), and a canary kept or read
 back where a callee may write, another object checked in place of the guard, or
 something else stored as the canary, are differences.

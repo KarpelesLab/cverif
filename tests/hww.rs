@@ -207,8 +207,10 @@ fn stack_protector() {
                 if prot == "-fstack-protector-all" {
                     assert!(func(&r, "calls").assumes.iter().any(|a| a == GUARD), "{}", describe(&r));
                     assert!(func(&r, "leaf").assumes.is_empty(), "{}", describe(&r));
+                    // A store through a pointer the caller passes is not one to the guard.
+                    assert!(func(&r, "put").assumes.iter().any(|a| a == GUARD), "{}", describe(&r));
                 }
-                for (n, victim) in [(1, "buffer"), (2, "two_exits")] {
+                for (n, victim) in [(1, "buffer"), (2, "two_exits"), (3, "put")] {
                     let d = format!("-DMUTANT={n}");
                     let r = check(&build(cc, &src, &[opt, prot, &d]), &src);
                     assert!(
@@ -229,7 +231,8 @@ type Edit = Box<dyn Fn(&str) -> String>;
 
 /// Wrong protector code is a difference: the canary checked against bytes a callee may write,
 /// the canary kept inside an object the callee is given, another object taken for the guard,
-/// and something else stored as the canary.
+/// something else stored as the canary, and the canary overwritten after a store through a
+/// pointer.
 #[test]
 fn stack_protector_mutants() {
     if !have(&GCC_M0) {
@@ -237,7 +240,7 @@ fn stack_protector_mutants() {
     }
     let src = corpus("protector.c");
     let flags = ["-Os", "-fstack-protector-all"];
-    let mutants: [(&str, &str, Edit); 4] = [
+    let mutants: [(&str, &str, Edit); 5] = [
         (
             "the canary is read back from inside buf",
             "buffer",
@@ -260,6 +263,11 @@ fn stack_protector_mutants() {
             "the argument is stored as the canary",
             "calls",
             Box::new(|f| replace_nth(f, "str\tr3, [sp, #4]", "str\tr0, [sp, #4]", 0)),
+        ),
+        (
+            "the value stored through the pointer also overwrites the canary",
+            "put",
+            Box::new(|f| replace_nth(f, "str\tr1, [r0]", "str\tr1, [r0]\n\tstr\tr1, [sp, #4]", 0)),
         ),
     ];
     for (what, victim, edit) in &mutants {
@@ -333,6 +341,68 @@ fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
         let _ = std::fs::remove_file(o);
     }
     image
+}
+
+/// A firmware that defines `__stack_chk_guard` as a plain global and `__stack_chk_fail` as a
+/// function of its own (Trezor One): functions storing through pointers and making calls are
+/// proved under the protector assumption, a function that changes the guard and returns
+/// calls `__stack_chk_fail` (reported under that name, not under the first call of its
+/// body), and wrong values and arguments are differences.
+#[test]
+fn stack_protector_defined_by_the_program() {
+    let src = corpus("protector_fw.c");
+    for cc in [&GCC_M3, &GCC_M4, &CLANG_M3] {
+        if !have(cc) || !have(&GCC_M3) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let build = |m: &str| {
+                let d = format!("-DMUTANT={m}");
+                let units: [(&Cc, &str, &[&str]); 2] = [
+                    (cc, "protector_fw.c", &[opt, "-fstack-protector-all", &d]),
+                    (&GCC_M3, "protector_rt.c", &["-Os"]),
+                ];
+                let image = link(&units);
+                let srcs = [src.clone()];
+                let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                let mut opts = Options::default();
+                opts.work_limit = 30_000;
+                opts.jobs = 2;
+                verify(&prog, &image, &opts)
+            };
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = build("0");
+            for f in &r.funcs {
+                if f.name == "reseed" {
+                    assert!(
+                        matches!(&f.status, Status::Mismatch(d) if d.contains("__stack_chk_fail"))
+                            || matches!(f.status, Status::Inconclusive(_)),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                }
+            }
+            // (GCC reads the guard again at the check; clang may compare with the value it
+            // read on entry, which needs nothing.)
+            for name in ["bn_one", "data2hex", "stored_then_called"] {
+                assert!(
+                    cc.name == "clang" || func(&r, name).assumes.iter().any(|a| a == GUARD),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+            for (m, victim) in [("1", "bn_one"), ("2", "stored_then_called")] {
+                let r = build(m);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
 }
 
 /// A call is the call of the symbol at the address called: `memcpy` and `memset` that are

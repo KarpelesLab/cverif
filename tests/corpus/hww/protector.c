@@ -61,3 +61,33 @@ void two_exits(int x)
     sink(b[0]);
 #endif
 }
+
+/* Stores through pointers the caller passes: none of them can be the guard. */
+void put(int *p, int x)
+{
+#if MUTANT == 3
+    *p = x + 1;
+#else
+    *p = x;
+#endif
+}
+
+void hex(unsigned char d, char *s)
+{
+    static const char dig[] = "0123456789abcdef";
+    s[0] = dig[d >> 4];
+    s[1] = dig[d & 15];
+    s[2] = 0;
+}
+
+struct stream {
+    int left;
+    const char *errmsg;
+};
+
+int set_error(struct stream *st, int x)
+{
+    st->errmsg = "io error";
+    st->left = ext(x);
+    return st->left > 0;
+}
