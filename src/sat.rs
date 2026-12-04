@@ -194,10 +194,12 @@ fn lit_val(assigns: &[u8], l: Lit) -> u8 {
 const PINNED: u8 = 1;
 const FOCUS: u8 = 2;
 
-/// Max-heap of variables ordered by activity.
+/// Max-heap of variables ordered by activity.  Each entry holds the variable's activity as
+/// well (kept equal to `Solver::activity`), so that restoring the order reads the entries
+/// themselves rather than the activities of variables all over memory.
 #[derive(Default)]
 struct VarHeap {
-    heap: Vec<u32>,
+    heap: Vec<(f64, u32)>,
     /// Position of each variable in `heap`, or `u32::MAX` if absent.
     pos: Vec<u32>,
 }
@@ -208,51 +210,49 @@ impl VarHeap {
         self.pos[v as usize] != u32::MAX
     }
 
-    fn up(&mut self, mut i: usize, act: &[f64]) {
-        let v = self.heap[i];
-        let a = act[v as usize];
+    fn up(&mut self, mut i: usize) {
+        let e = self.heap[i];
         while i > 0 {
             let parent = (i - 1) / 2;
-            let pv = self.heap[parent];
-            if act[pv as usize] >= a {
+            let p = self.heap[parent];
+            if p.0 >= e.0 {
                 break;
             }
-            self.heap[i] = pv;
-            self.pos[pv as usize] = i as u32;
+            self.heap[i] = p;
+            self.pos[p.1 as usize] = i as u32;
             i = parent;
         }
-        self.heap[i] = v;
-        self.pos[v as usize] = i as u32;
+        self.heap[i] = e;
+        self.pos[e.1 as usize] = i as u32;
     }
 
-    fn down(&mut self, mut i: usize, act: &[f64]) {
-        let v = self.heap[i];
-        let a = act[v as usize];
+    fn down(&mut self, mut i: usize) {
+        let e = self.heap[i];
         let n = self.heap.len();
         loop {
             let mut child = 2 * i + 1;
             if child >= n {
                 break;
             }
-            if child + 1 < n && act[self.heap[child + 1] as usize] > act[self.heap[child] as usize] {
+            if child + 1 < n && self.heap[child + 1].0 > self.heap[child].0 {
                 child += 1;
             }
-            let cv = self.heap[child];
-            if act[cv as usize] <= a {
+            let c = self.heap[child];
+            if c.0 <= e.0 {
                 break;
             }
-            self.heap[i] = cv;
-            self.pos[cv as usize] = i as u32;
+            self.heap[i] = c;
+            self.pos[c.1 as usize] = i as u32;
             i = child;
         }
-        self.heap[i] = v;
-        self.pos[v as usize] = i as u32;
+        self.heap[i] = e;
+        self.pos[e.1 as usize] = i as u32;
     }
 
     fn insert(&mut self, v: u32, act: &[f64]) {
         if !self.contains(v) {
-            self.heap.push(v);
-            self.up(self.heap.len() - 1, act);
+            self.heap.push((act[v as usize], v));
+            self.up(self.heap.len() - 1);
         }
     }
 
@@ -260,27 +260,35 @@ impl VarHeap {
     fn increased(&mut self, v: u32, act: &[f64]) {
         let p = self.pos[v as usize];
         if p != u32::MAX {
-            self.up(p as usize, act);
+            self.heap[p as usize].0 = act[v as usize];
+            self.up(p as usize);
+        }
+    }
+
+    /// Every activity was multiplied by `f`.
+    fn rescale(&mut self, f: f64) {
+        for e in &mut self.heap {
+            e.0 *= f;
         }
     }
 
     /// Remove every variable (as popping them all would, without restoring the order at
     /// every step).
     fn clear(&mut self) {
-        for &v in &self.heap {
+        for &(_, v) in &self.heap {
             self.pos[v as usize] = u32::MAX;
         }
         self.heap.clear();
     }
 
-    fn pop(&mut self, act: &[f64]) -> Option<u32> {
-        let top = *self.heap.first()?;
+    fn pop(&mut self) -> Option<u32> {
+        let top = self.heap.first()?.1;
         let last = self.heap.pop().unwrap();
         self.pos[top as usize] = u32::MAX;
         if !self.heap.is_empty() {
             self.heap[0] = last;
-            self.pos[last as usize] = 0;
-            self.down(0, act);
+            self.pos[last.1 as usize] = 0;
+            self.down(0);
         }
         Some(top)
     }
@@ -874,6 +882,8 @@ impl Solver {
             for a in &mut self.activity {
                 *a *= 1e-100;
             }
+            self.heap.rescale(1e-100);
+            self.focus.rescale(1e-100);
             self.var_inc *= 1e-100;
         }
         self.heap.increased(v as u32, &self.activity);
@@ -1160,7 +1170,7 @@ impl Solver {
 
     fn pick_branch(&mut self) -> Option<Lit> {
         let heap = if self.focused { &mut self.focus } else { &mut self.heap };
-        while let Some(v) = heap.pop(&self.activity) {
+        while let Some(v) = heap.pop() {
             if self.assigns[v as usize] >= V_UNDEF {
                 return Some(Lit::new(v, self.phase_neg[v as usize]));
             }
