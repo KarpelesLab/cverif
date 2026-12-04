@@ -480,6 +480,37 @@ fn addr_reads(a: &Addr) -> u16 {
     }
 }
 
+/// PUSH or POP: a store/load multiple on sp, or their single-register encodings
+/// `str rX, [sp, #-4]!` and `ldr rX, [sp], #4` (PUSH/POP encoding T3, which GCC 14 emits for the
+/// `pop {pc}` that follows an `add sp, #n`; GNU objdump shows it as `ldr.w pc, [sp], #4`).
+fn is_push_pop(op: &Op) -> bool {
+    matches!(
+        *op,
+        Op::StoreMulti { rn: 13, .. }
+            | Op::LoadMulti { rn: 13, .. }
+            | Op::Store {
+                size: 4,
+                addr: Addr::Base {
+                    rn: 13,
+                    offset: Offset::Imm(-4),
+                    index: true,
+                    wback: true,
+                },
+                ..
+            }
+            | Op::Load {
+                size: 4,
+                addr: Addr::Base {
+                    rn: 13,
+                    offset: Offset::Imm(4),
+                    index: false,
+                    wback: true,
+                },
+                ..
+            }
+    )
+}
+
 /// Registers an instruction reads and writes (bit i = register i); approximate for rare forms.
 fn reg_use(op: &Op) -> (u16, u16) {
     let b = |r: u8| 1u16 << r;
@@ -537,7 +568,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
         let op = &d.insn.op;
         let (r, w) = reg_use(op);
         // Pushes and pops only save and restore.
-        if !matches!(op, Op::StoreMulti { rn: 13, .. } | Op::LoadMulti { rn: 13, .. }) {
+        if !is_push_pop(op) {
             reads |= r;
             writes |= w;
             f.r9_reads += (r >> 9 & 1) as u32;
@@ -709,7 +740,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
         }
         // A write to pc that is not a pop or a plain return.
         let (_, w) = reg_use(op);
-        if w >> 15 & 1 == 1 && !matches!(op, Op::LoadMulti { rn: 13, .. }) {
+        if w >> 15 & 1 == 1 && !is_push_pop(op) {
             f.computed_jumps += 1;
         }
         // movs rX, #imm ; lsls rX, rX, #n : a constant built without a literal pool.
@@ -2705,6 +2736,18 @@ mod tests {
         assert_eq!(declared_level("GNU C17 -Os -O3"), Some(OptLevel::O3));
         assert_eq!(declared_level("GNU C17 13.2.1 -mthumb -g"), None);
         assert_eq!(OptLevel::Og.to_string(), "-Og");
+    }
+
+    #[test]
+    fn single_register_push_and_pop_are_not_computed_jumps() {
+        let op = |b: &[u8]| decode(b, 0x100, false).unwrap().op;
+        // ldr.w pc, [sp], #4 (POP {pc}, encoding T3) and str.w lr, [sp, #-4]! (PUSH {lr}, T3)
+        assert!(is_push_pop(&op(&[0x5d, 0xf8, 0x04, 0xfb])));
+        assert!(is_push_pop(&op(&[0x4d, 0xf8, 0x04, 0xed])));
+        assert!(is_push_pop(&op(&[0x00, 0xbd]))); // pop {pc}
+        // ldr.w pc, [r3], #4 and ldr.w pc, [sp, #4] are jumps through memory.
+        assert!(!is_push_pop(&op(&[0x53, 0xf8, 0x04, 0xfb])));
+        assert!(!is_push_pop(&op(&[0xdd, 0xf8, 0x04, 0xf0])));
     }
 
     #[test]
