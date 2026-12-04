@@ -299,41 +299,60 @@ const VLA_MUTANTS: &[(u32, &str)] = &[
     (13, "vl_assert_expr"),   // result changed after an assertion spelt as an array bound
 ];
 
-#[test]
-fn vla_mutants_are_rejected() {
+/// Every mutant of vla.c is rejected, and only in the function it changes.
+/// (One test per toolchain, so that they run in parallel.)
+fn vla_mutants_are_rejected(tc: &Toolchain) {
     let src = corpus("vla.c");
-    for tc in TOOLCHAINS {
-        if !tc.builds("vla.c") {
-            continue;
-        }
-        for level in LEVELS {
-            let base = vla_baseline(tc, level);
-            for &(n, func) in VLA_MUTANTS {
-                if !accepted(status(&base, func)) {
-                    // Already refused for the compiler's own doing: the mutant shows nothing.
-                    continue;
-                }
-                let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
-                let ctx = format!("vla.c mutant {n} ({func}) with {} at {level}", tc.name);
-                assert!(
-                    matches!(status(&r, func), Status::Mismatch(_)),
-                    "{ctx} was not detected\n{}",
-                    describe(&r)
-                );
-                for f in &r.funcs {
-                    if f.name != func {
-                        assert_eq!(
-                            accepted(&f.status),
-                            accepted(status(&base, &f.name)),
-                            "{ctx}: {} should be unaffected\n{}",
-                            f.name,
-                            describe(&r)
-                        );
-                    }
+    if !tc.builds("vla.c") {
+        return;
+    }
+    for level in LEVELS {
+        let base = vla_baseline(tc, level);
+        for &(n, func) in VLA_MUTANTS {
+            if !accepted(status(&base, func)) {
+                // Already refused for the compiler's own doing: the mutant shows nothing.
+                continue;
+            }
+            let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+            let ctx = format!("vla.c mutant {n} ({func}) with {} at {level}", tc.name);
+            assert!(
+                matches!(status(&r, func), Status::Mismatch(_)),
+                "{ctx} was not detected\n{}",
+                describe(&r)
+            );
+            for f in &r.funcs {
+                if f.name != func {
+                    assert_eq!(
+                        accepted(&f.status),
+                        accepted(status(&base, &f.name)),
+                        "{ctx}: {} should be unaffected\n{}",
+                        f.name,
+                        describe(&r)
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn vla_mutants_are_rejected_gcc_m0plus() {
+    vla_mutants_are_rejected(&GCC_M0P);
+}
+
+#[test]
+fn vla_mutants_are_rejected_gcc_m3() {
+    vla_mutants_are_rejected(&GCC_M3);
+}
+
+#[test]
+fn vla_mutants_are_rejected_clang_m0plus_ropi() {
+    vla_mutants_are_rejected(&CLANG_M0P);
+}
+
+#[test]
+fn vla_mutants_are_rejected_clang_m3_rwpi() {
+    vla_mutants_are_rejected(&CLANG_M3);
 }
 
 /// Hand-written code with a frame of computed size, and the mistakes that only assembly can
