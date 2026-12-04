@@ -5774,6 +5774,8 @@ fn verify_attempt(
     let mut by_induction = false;
     let mut induction_failure: Option<loops::Failure> = None;
     rt_probe(&mut ctx, &job, &pre);
+    // (`CVERIF_WORKPROF`: the work done when each phase began, printed with the profile.)
+    let mut marks: Vec<(String, u64)> = vec![("paths".into(), ctx.work())];
     'rounds: for (round, &depth) in schedule.iter().enumerate() {
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
@@ -5886,6 +5888,7 @@ fn verify_attempt(
                         }
                     }
                     retry = job.culprit(&mut ctx);
+                    marks.push(("culprit".into(), ctx.work()));
                     break 'rounds;
                 }
                 Err(Stop::Inconclusive(why)) if ctx.check_deadline().is_ok() && job.culprit(&mut ctx).is_some() => {
@@ -5894,6 +5897,7 @@ fn verify_attempt(
                     }
                     GAVE_UP.with(|g| g.set(true));
                     retry = job.culprit(&mut ctx);
+                    marks.push(("culprit".into(), ctx.work()));
                     break 'rounds;
                 }
                 Err(Stop::Inconclusive(why)) => {
@@ -5968,6 +5972,9 @@ fn verify_attempt(
                 break;
             }
         }
+        if crate::workprof::enabled() {
+            marks.push((format!("d{depth}:{}:{}", out.report.paths, explored), ctx.work()));
+        }
         if !depth_hit {
             break;
         }
@@ -5998,9 +6005,11 @@ fn verify_attempt(
                     saved.0
                 );
             }
+            marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
             ctx.prof_exit();
+            marks.push(("after-induction".into(), ctx.work()));
             if std::env::var_os("CVERIF_DEBUG").is_some() {
                 eprintln!("induction: done at work {}", ctx.work());
             }
@@ -6052,6 +6061,7 @@ fn verify_attempt(
         // (Where the paths of the function fork is a profile of its exploration path by path,
         // which decides whether merging is tried: not of the paths sampled to cut it.)
         let profile = (ctx.forks, ctx.fork_whys.clone());
+        marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
         let mut proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
         ctx.prof_exit();
@@ -6079,6 +6089,7 @@ fn verify_attempt(
                     out.bytes.extend(a..a + n as u32);
                 }
                 bounded = None;
+                marks.push(("by-joins".into(), ctx.work()));
             }
             Err(f) => {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -6202,6 +6213,16 @@ fn verify_attempt(
     LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
     if crate::workprof::enabled() {
         crate::workprof::dump(&sym.name, ctx.tm.len() as u64, props);
+        let by = if by_induction { " by-induction" } else { "" };
+        let marks: Vec<String> = marks.iter().map(|(k, w)| format!("{k}@{w}")).collect();
+        let status = format!("{:?}", out.report.status);
+        let status = status.split(['(', ' ']).next().unwrap_or("");
+        eprintln!(
+            "workphases {}: {status}{by} {} end@{}",
+            sym.name,
+            marks.join(" "),
+            ctx.work()
+        );
     }
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());

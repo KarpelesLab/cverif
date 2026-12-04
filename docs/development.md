@@ -120,6 +120,17 @@ adds the assumptions of those questions, `CVERIF_WORKPROF_FULL` their goals in f
 with debug information) samples where terms are made. Nothing it does changes a result; see
 `src/workprof.rs`.
 
+Each attempt at a function (a modular attempt, one that follows a callee, the exploration
+with merged regions, another order of evaluation) also prints one `workphases` line: its
+outcome (with `by-induction` where the induction proved it), then the work done when each
+phase began, e.g. `paths@0 d1:0:2@165 … induction@402 after-induction@22800 d4:5:24@23100
+joins@30010 end@51200`. `dD:P:E` closes the round of depth D (P paths proved, E explored so
+far); `culprit` marks where a callee to follow was found (the attempt ends there and the
+next one follows it), `by-joins` where the cut at joins proved the function. The work of a
+phase is the difference to the next mark. A line per attempt is what tells whether a
+function left bounded ran out in the induction, in the deeper rounds after it, or in the
+cut at joins (each of which has an allowance of its own: see `verify_attempt`).
+
 ## The cache format
 
 `src/cache.rs` holds a `FORMAT` number that is part of every cache key and of every stored
