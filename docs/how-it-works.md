@@ -139,6 +139,22 @@ and `-fno-strict-aliasing`, for code built with that option, assumes nothing
 about types. A program that declares any type `may_alias` gets no
 type-based assumption about distinct lvalue types.
 
+### Indeterminate values handed over
+
+A byte of a local the source never wrote holds an indeterminate value (C11
+6.7.9p10), and a byte has no trap representation, so any value is one the
+source may produce, a different one at each read (WG14's answer to DR 451).
+Where the source hands such a byte to the outside world unchanged (a member of
+a structure copied whole that was never set, padding, a local passed before it
+is written; in an argument, a result, or memory a callee or the caller can
+read), the binary's byte there is not compared: compilers drop the store or
+pass whatever a register holds. Every other byte of the same value is
+compared (the zero upper bytes of a promoted `unsigned char`, the members
+that were set). A value *computed* from such a byte (arithmetic on it, a
+branch on it) is compared like any other; where it differs, the function is
+reported as unsupported ("computed from the indeterminate contents of a
+local") unless the local's place in the binary is known.
+
 ### Internal functions fitted to their callers
 
 A `static` function whose

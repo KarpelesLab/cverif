@@ -487,3 +487,75 @@ int mm_bytes_local(void) {
     mm_put_ptr(mm_slen, &v);
     return mm_take_ptr();
 }
+
+/* ---- Indeterminate values handed over: a member of a struct copied whole that the source
+ * never set, padding, a local passed before it is written.  The bytes that are the contents
+ * of never-written memory may be anything in the binary (compilers drop the store or pass
+ * what a register holds); every other byte must still be the source's. ---- */
+struct mm_slot { int kind; int *ptr; int pad[7]; };
+struct mm_slot mm_slots[16];
+struct mm_pr { unsigned char a; short s; int w; };
+struct mm_pr mm_prs[4];
+extern void ext_pr(struct mm_pr);
+extern void ext_word(unsigned, unsigned *);
+extern int ext_dispatch(unsigned);
+
+/* 42: the member the source sets holds another value when the dispatcher reads the slot. */
+int mm_slot_partial(unsigned i, int kind) {
+    struct mm_slot s;
+#if MUTANT == 42
+    s.kind = kind + 1;
+#else
+    s.kind = kind;
+#endif
+    mm_slots[i & 15] = s;
+    return ext_dispatch(i);
+}
+
+/* 43: the slot copied is the next one. */
+int mm_slot_where(unsigned i, int kind) {
+    struct mm_slot s;
+    s.kind = kind;
+#if MUTANT == 43
+    mm_slots[(i + 1) & 15] = s;
+#else
+    mm_slots[i & 15] = s;
+#endif
+    return ext_dispatch(i);
+}
+
+/* 44: a member set in a struct with padding, left in memory at return, holds another value. */
+void mm_pad_copy(unsigned i, int v) {
+    struct mm_pr r;
+    r.a = 1;
+#if MUTANT == 44
+    r.s = v + 1;
+#else
+    r.s = v;
+#endif
+    r.w = v;
+    mm_prs[i & 3] = r;
+}
+
+/* 45: the struct passed by value has a set member wrong (the others never set). */
+void mm_pr_arg(int v) {
+    struct mm_pr r;
+#if MUTANT == 45
+    r.w = v ^ 1;
+#else
+    r.w = v;
+#endif
+    ext_pr(r);
+}
+
+/* 46: an `unsigned char` never written is passed as an `unsigned`: its byte may be anything,
+ * the bytes above it are zero. */
+void mm_uchar_arg(void) {
+    unsigned char t;
+    unsigned out;
+#if MUTANT == 46
+    ext_word(t | 0x100u, &out);
+#else
+    ext_word(t, &out);
+#endif
+}

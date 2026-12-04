@@ -248,6 +248,11 @@ const MUTANTS: &[(u32, &str)] = &[
     (39, "mm_bytes_other"),
     (40, "mm_tagged_value"),
     (41, "mm_bytes_local"),
+    (42, "mm_slot_partial"),
+    (43, "mm_slot_where"),
+    (44, "mm_pad_copy"),
+    (45, "mm_pr_arg"),
+    (46, "mm_uchar_arg"),
 ];
 
 fn all(tc: Toolchain) {

@@ -2299,6 +2299,28 @@ impl Ctx {
         false
     }
 
+    /// Is `t` computed from the address of a private object whose place in the binary is
+    /// unknown, other than as the place a read of never-written memory reads (whose value is
+    /// the object's indeterminate contents, not its address)?
+    pub fn unbound_address_used(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.private_bases.contains(&x) && !self.bound.contains(&x) {
+                return true;
+            }
+            let n = self.tm.node(x);
+            if matches!(n, crate::term::Node::Load(m, _) if *m >= UNINIT_EPOCH) {
+                continue;
+            }
+            stack.extend(crate::bv::Prover::children_of(n));
+        }
+        false
+    }
+
     /// The private objects whose address `t` is computed from: the address itself, an offset
     /// from it, or any function of its bits (a byte of it, as code that serialises a pointer
     /// stores).  What is loaded from memory is its contents, not computed from the address it

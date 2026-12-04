@@ -1352,9 +1352,22 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                 )));
             }
             if ctx.mentions_unbound_private(c) || ctx.mentions_unbound_private(b) {
-                return Err(Stop::Unsupported(format!(
-                    "{what}: the address of a local object escapes"
-                )));
+                // A read of never-written memory mentions the address of the object it reads,
+                // but the value is the object's indeterminate contents, not its address.
+                if ctx.unbound_address_used(c) || ctx.unbound_address_used(b) {
+                    return Err(Stop::Unsupported(format!(
+                        "{what}: the address of a local object escapes"
+                    )));
+                }
+                if ctx.mentions_uninit(c) {
+                    return Err(Stop::Unsupported(format!(
+                        "{what}: computed from the indeterminate contents of a local the source never wrote"
+                    )));
+                }
+                // Left: the binary's value is read from a part of its frame it never wrote,
+                // where the source's value is determinate.  Whatever was there (a value left
+                // by an earlier call, by an interrupt handler) is not the source's value on
+                // every input: a difference like any other.
             }
             crate::explain::report::note_goal(c, b);
             let mut memo = Default::default();
@@ -1677,7 +1690,11 @@ fn bind_dangling(
                 found = Some(x);
                 break;
             }
-            stack.extend(crate::bv::Prover::children_of(ctx.tm.node(x)));
+            // (Where a read of never-written memory reads is no value computed from the address.)
+            let n = ctx.tm.node(x);
+            if !matches!(n, crate::term::Node::Load(m, _) if *m >= crate::sym::UNINIT_EPOCH) {
+                stack.extend(crate::bv::Prover::children_of(n));
+            }
         }
         let Some(base) = found else { return Ok(()) };
         let Some((size, align, name)) = cx.local_shapes.get(&base).cloned() else {
@@ -1823,6 +1840,9 @@ fn eq_at_return(
     b: T,
     what: &str,
 ) -> R<()> {
+    let Some((c, b)) = determinate_part(ctx, c, b) else {
+        return Ok(());
+    };
     if !ctx.mentions_unbound_private(c) {
         return prove_eq(ctx, c, b, what);
     }
@@ -2097,6 +2117,43 @@ fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
     false
 }
 
+/// The part of a value the source hands to the outside world (an argument, a result, a byte
+/// of memory a callee or the caller can read) that the binary must reproduce: the source's
+/// value `c` without the bytes that are the contents of never-written local memory, and the
+/// binary's `b` without the same bytes.  `None` when every byte of `c` is such a byte.
+///
+/// Sound because such a byte holds an indeterminate value (C11 6.7.9p10, 6.2.4p6): a byte
+/// (`unsigned char`, which every object can be copied as, 6.2.6.1p4) has no trap
+/// representation, so its value is unspecified (3.19.3), and every value is one the source
+/// may hand over.  Each read of it may give a different one (WG14's answer to DR 451): the
+/// copy the binary hands over need not be consistent with another use of the same byte, and
+/// any use the source makes of it other than copying it whole (arithmetic on it, a bit of it,
+/// a branch on it) is no byte of that kind, stays in the comparison and is compared.  A value
+/// read from such memory only as a plain copy (a member of a struct copied whole that the
+/// source never set, padding, a local passed before it is written) is what compilers drop or
+/// pass as whatever a register holds.  Only whole bytes go: the bits of the value that are
+/// not indeterminate (the zero upper bytes of a promoted `unsigned char`) are compared.
+fn determinate_part(ctx: &mut Ctx, c: T, b: T) -> Option<(T, T)> {
+    use crate::term::Node;
+    let w = ctx.tm.width(c);
+    if !ctx.mentions_uninit(c) || !w.is_multiple_of(8) || ctx.tm.width(b) != w {
+        return Some((c, b));
+    }
+    let mut kept: Option<(T, T)> = None;
+    for j in 0..w / 8 {
+        let cj = ctx.tm.extract(c, 8 * j, 8);
+        if matches!(ctx.tm.node(cj), Node::Load(m, _) if *m >= crate::sym::UNINIT_EPOCH) {
+            continue;
+        }
+        let bj = ctx.tm.extract(b, 8 * j, 8);
+        kept = Some(match kept {
+            None => (cj, bj),
+            Some((ck, bk)) => (ctx.tm.concat(cj, ck), ctx.tm.concat(bj, bk)),
+        });
+    }
+    kept
+}
+
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
 /// equality this accepts pointers that correspond: the address of a C local against its slot in
 /// the binary's stack frame (the correspondence is fixed the first time it is seen), and string
@@ -2113,6 +2170,9 @@ fn match_value(
     if c == b {
         return Ok(());
     }
+    let Some((c, b)) = determinate_part(ctx, c, b) else {
+        return Ok(());
+    };
     if ctx.tm.width(c) != 32 {
         bind_from_bits(ctx, job, esc, ev, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
