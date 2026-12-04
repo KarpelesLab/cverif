@@ -1331,7 +1331,7 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     }
     match ctx.check(e) {
         Ok(()) => Ok(()),
-        Err(Some(env)) => {
+        Err(Some(mut env)) => {
             if ctx.mentions_unspecified(c) || ctx.mentions_unspecified(b) {
                 return Err(Stop::Unsupported(format!(
                     "{what}: depends on the unspecified magnitude of a string comparison result"
@@ -1364,14 +1364,45 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                 return Err(Stop::Inconclusive(format!("{what}: counterexample not confirmed")));
             }
             // The address the source gives a function or object the binary does not contain.
-            if [cv, bv]
-                .iter()
-                .any(|&v| ctx.tm.width(c) == 32 && crate::c::exec::NO_BINARY_ADDRESS.contains(&(v as u32)))
-            {
-                return Err(Stop::Unsupported(format!(
-                    "{what}: uses the address of a function or object that the binary does not contain"
-                )));
-            }
+            // A value in that range may also be a coincidence of the model (a value returned by
+            // a call or read from memory that the solver happened to pick there), so the
+            // difference is put down to such an address only if every difference has one: the
+            // solver is asked again for a counterexample in which neither value lies in the
+            // range, and that one, if there is one, is a difference the invented addresses play
+            // no part in.  Either answer is a verdict that proves nothing (UNSUPPORTED or
+            // MISMATCH), so this choice cannot make a wrong proof.
+            let wide = ctx.tm.width(c) == 32;
+            let ghost = |v: u64| wide && crate::c::exec::NO_BINARY_ADDRESS.contains(&(v as u32));
+            let (cv, bv) = if ghost(cv) || ghost(bv) {
+                let unsupported = || {
+                    Err(Stop::Unsupported(format!(
+                        "{what}: uses the address of a function or object that the binary does not contain"
+                    )))
+                };
+                let range = crate::c::exec::NO_BINARY_ADDRESS;
+                let mut goal = e;
+                for t in [c, b] {
+                    if ctx.tm.width(t) == 32 {
+                        let lo = ctx.tm.konst(32, u64::from(range.start));
+                        let off = ctx.tm.sub(t, lo);
+                        let len = ctx.tm.konst(32, u64::from(range.end - range.start));
+                        let inside = ctx.tm.ult(off, len);
+                        goal = ctx.tm.or(goal, inside);
+                    }
+                }
+                match ctx.check(goal) {
+                    Err(Some(other)) => env = other,
+                    _ => return unsupported(),
+                }
+                memo = Default::default();
+                let (cv, bv) = (ctx.tm.eval(c, &env, &mut memo), ctx.tm.eval(b, &env, &mut memo));
+                if ghost(cv) || ghost(bv) || ctx.tm.eval(e, &env, &mut memo) != 0 {
+                    return unsupported();
+                }
+                (cv, bv)
+            } else {
+                (cv, bv)
+            };
             // The source's pointer to a function and the binary's pointer to another copy
             // of it (see `resolve_ambiguous`): the same function, but not the same value.
             // Whether the program can tell (it compares or stores such pointers) is not
