@@ -386,6 +386,10 @@ struct Cut {
     /// The base case stops the source at the first of its arrivals that agrees with the
     /// machine's first arrival in the value of an induction variable, not after `lead` arrivals.
     sync: bool,
+    /// The source locations that moved by a constant other than zero from the first explored
+    /// arrival to the second (counters), by index into `c_locs`: the induction variables a
+    /// synchronised base case goes by first (see `sync_key`).
+    c_steps: Vec<bool>,
     /// The source may run on to its next arrival at a cut point when the binary goes on to
     /// leave the function (the exit test a rotated loop makes before its head): see
     /// `SegCtl::finish` and `retry_finishing`.
@@ -1888,6 +1892,12 @@ fn build_cut(
         }
         _ => Vec::new(),
     };
+    let c_steps: Vec<bool> = match &cv2 {
+        Some(cv2) => (cv1.iter().zip(cv2))
+            .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
+            .collect(),
+        None => vec![false; cv1.len()],
+    };
     let world_same = second.is_none_or(|(c2, m2)| {
         same_log(&c1.mem.world, &c2.mem.world)
             && same_log(&m1.mem.world, &m2.mem.world)
@@ -1920,6 +1930,7 @@ fn build_cut(
         vfacts,
         fail_vfacts: BTreeSet::new(),
         sync: plan.sync,
+        c_steps,
         finish: false,
         assumed: Vec::new(),
         world_same,
@@ -2739,22 +2750,30 @@ fn rt_arrivals_read(job: &Job, cuts: &[Cut], arrivals: &[(usize, Vec<RtReader>)]
 ///
 /// Which arrival of the source the base case stops at only chooses the state the relation is
 /// checked in: every fact must hold there, so a wrong choice fails the attempt, never proves it.
+///
+/// A counter (a source location that moved by a constant on the explored path) is taken before
+/// any other location: an accumulator such as `acc = acc * 31 + n` is related to the binary's
+/// too, but for some inputs its value after one iteration equals its value after another, so
+/// that the base case would stop the source at an arrival where the accumulator agrees and
+/// the counter does not, and the attempt fail.  (GCC 13 keeps `acc` in r0 and `n` in r3: the
+/// accumulator came first.)  The choice is still only of the state the facts are checked in.
 fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
-    for l in &cut.m_locs {
-        let Some(cand) = l.cands.first() else {
-            continue;
-        };
-        let j = match cand {
-            Cand::Rel(j, _) | Cand::Lin(j, ..) => *j,
-            _ => continue,
-        };
-        let cl = &cut.c_locs[j];
-        if cl.cands.iter().any(|c| matches!(c, Cand::Inv(_))) {
-            continue;
-        }
-        return Some((l.place, j, cand.clone(), cl.place));
-    }
-    None
+    let keys: Vec<_> = (cut.m_locs.iter())
+        .filter_map(|l| {
+            let cand = l.cands.first()?;
+            let j = match cand {
+                Cand::Rel(j, _) | Cand::Lin(j, ..) => *j,
+                _ => return None,
+            };
+            let cl = &cut.c_locs[j];
+            if cl.cands.iter().any(|c| matches!(c, Cand::Inv(_))) {
+                return None;
+            }
+            Some((l.place, j, cand.clone(), cl.place))
+        })
+        .collect();
+    let counter = keys.iter().position(|k| cut.c_steps.get(k.1) == Some(&true));
+    keys.into_iter().nth(counter.unwrap_or(0))
 }
 
 /// Try to prove the function with the given cut points.  Err: the attempt failed.

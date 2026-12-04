@@ -380,6 +380,105 @@ fn loops_unrolled_with_a_remainder_are_proved() {
     });
 }
 
+/// GCC 13's `-funroll-loops` code for two loops of the corpus, checked in as assembly (GCC 13
+/// is the arm-none-eabi compiler of Ubuntu 24.04, not the one these tests are usually run
+/// with).  It differs from later versions in one jump: the remainder of seven iterations is
+/// entered through a jump backwards into the chain of remainder iterations.  The search for a
+/// pairing first takes that jump's target for a loop head, and the unrolled loop's
+/// synchronised base case then has to go by the counter, not by the accumulator, which
+/// cannot tell iterations apart (`sync_key`).  The loops must be proved, and mutants of the
+/// remainder, of its entry and of the unrolled body rejected.
+#[test]
+fn gcc13_unrolled_loops_with_a_backward_remainder_entry() {
+    if !GCC_M3.available() {
+        return;
+    }
+    let dir = corpus("loops_gcc13");
+    let src = dir.join("src.c");
+    // (function, text, replacement, MISMATCH required): each mutant changes one function and
+    // leaves the other.  A mutant that runs the remainder or the body a wrong number of times
+    // misses the exit test (an equality, or the borrow of the counter's decrement) and goes
+    // round some 2^29 times before it returns: only a MISMATCH beyond any path's reach, which
+    // must not be proved.  The others differ in a value and must be a MISMATCH.
+    let mutants: &[(&str, &str, &str, bool)] = &[
+        // The first of seven remainder iterations folded with a wrong constant.
+        ("l_countdown", "add     r0, r3, #31", "add     r0, r3, #30", true),
+        // A remainder of five dispatched as one of seven.
+        (
+            "l_countdown",
+            "cmp     r1, #5\n        beq     .L31",
+            "cmp     r1, #4\n        beq     .L31",
+            false,
+        ),
+        // The counter of the unrolled body steps by seven.
+        ("l_countdown", "subs    r3, r3, #8", "subs    r3, r3, #7", false),
+        // One multiplication of the unrolled body by 17 instead of 31.
+        (
+            "l_countdown",
+            "rsb     r0, r1, r1, lsl #5\n        add     r0, r0, r2\n        sub     ip, r3, #3",
+            "rsb     r0, r1, r1, lsl #4\n        add     r0, r0, r2\n        sub     ip, r3, #3",
+            true,
+        ),
+        // The unrolled body skips a byte.
+        ("l_sum_bytes", "ldrb    r2, [r3, #8]!", "ldrb    r2, [r3, #9]!", false),
+        // The last byte of the unrolled body read twice.
+        ("l_sum_bytes", "ldrb    r1, [r3, #7]", "ldrb    r1, [r3, #8]", true),
+        // The remainder of seven starts at the second byte.
+        ("l_sum_bytes", "ldrb    r0, [r2]", "ldrb    r0, [r2, #1]", true),
+        // A remainder of two dispatched as one of three.
+        (
+            "l_sum_bytes",
+            "cmp     r1, #2\n        beq     .L71",
+            "cmp     r1, #2\n        beq     .L72",
+            false,
+        ),
+    ];
+    let mut items = Vec::new();
+    for level in ["O2", "O3"] {
+        let text = std::fs::read_to_string(dir.join(format!("unroll-{level}.s"))).unwrap();
+        items.push((level, None, text.clone()));
+        for (k, &(f, from, to, quick)) in mutants.iter().enumerate() {
+            assert_eq!(text.matches(from).count(), 1, "{level}: mutant {k} ({from:?})");
+            items.push((level, Some((k, f, quick)), text.replace(from, to)));
+        }
+    }
+    for_each(&items, |(level, mutant, text)| {
+        let tag = mutant.map_or("orig".to_string(), |(k, ..)| format!("m{k}"));
+        let asm = tmp(&format!("gcc13-unroll-{level}-{tag}.s"));
+        let obj = asm.with_extension("o");
+        std::fs::write(&asm, text).unwrap();
+        let out = Command::new(GCC)
+            .args(["-c", "-o"])
+            .arg(&obj)
+            .arg(&asm)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let r = check_obj(&obj, &src);
+        let ctx = format!("loops_gcc13 -{level} {tag}");
+        let mut bad = Vec::new();
+        for f in &r.funcs {
+            let ok = match mutant {
+                Some((_, m, true)) if *m == f.name => matches!(f.status, Status::Mismatch(..)),
+                Some((_, m, false)) if *m == f.name => f.status != Status::Proved,
+                _ => f.status == Status::Proved,
+            };
+            if !ok {
+                bad.push(format!(
+                    "{ctx}: {} is {} {}",
+                    f.name,
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+        if r.funcs.len() != 2 {
+            bad.push(format!("{ctx}: {} functions\n{}", r.funcs.len(), describe(&r)));
+        }
+        bad
+    });
+}
+
 /// `--compare` without a source: loops proved by induction machine code against machine code,
 /// unoptimised against optimised.
 #[test]
