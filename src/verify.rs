@@ -1653,9 +1653,11 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
 #[derive(Default)]
 struct Escapes {
     /// C object base -> (address in the binary's frame, its offset from the initial SP, size).
-    map: HashMap<T, (T, i64, u32)>,
+    /// (Ordered maps: the checks that objects lie apart build terms and ask the solver in the
+    /// order of these, which must not depend on a hasher's seed.)
+    map: BTreeMap<T, (T, i64, u32)>,
     /// The same for objects of dynamic size: C object base -> (address in the binary's frame, size).
-    dynamic: HashMap<T, (T, T)>,
+    dynamic: BTreeMap<T, (T, T)>,
     /// The binary's stack pointer at the event being matched: a local the callee can reach
     /// lies above it.
     sp: Option<T>,

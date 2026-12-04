@@ -2456,7 +2456,10 @@ pub fn match_identity(
             }
         }
     }
-    for (l, a) in &hyp {
+    // (In the order of the labels: the one named must not depend on a hasher's seed.)
+    let mut hyp: Vec<(&String, &u32)> = hyp.iter().collect();
+    hyp.sort_unstable();
+    for (l, a) in hyp {
         if actual.get(l) != Some(a) {
             return Err(format!("label `{l}` is not where the binary's references put it"));
         }

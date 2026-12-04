@@ -1601,7 +1601,9 @@ impl<'a> CEnv<'a> {
         } else {
             HashSet::new()
         };
-        let ranges = static_ranges(prog, &escaping, &holders)
+        // (In the order of the addresses, not of a hash map: each range becomes terms and a
+        // precondition of every function, built in this order.)
+        let mut ranges: Vec<(u32, u8, bool, i128, i128)> = static_ranges(prog, &escaping, &holders)
             .into_iter()
             .filter_map(|(g, (lo, hi))| {
                 let gl = &prog.globals[g as usize];
@@ -1614,6 +1616,7 @@ impl<'a> CEnv<'a> {
                 ))
             })
             .collect();
+        ranges.sort_unstable();
         let sealed: HashMap<u32, (u32, u32)> = (0..prog.globals.len())
             .filter_map(|i| {
                 let g = &prog.globals[i];
