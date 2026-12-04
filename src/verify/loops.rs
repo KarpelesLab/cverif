@@ -145,6 +145,7 @@ use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
 
 pub(super) mod joins;
+mod search;
 
 /// Coverage established by a successful proof.
 #[derive(Default)]
@@ -350,7 +351,18 @@ struct Chains {
     /// The function's code, where the binary's backward jumps of its loops are: (start, end).
     /// Empty where no cut point is to be added during an attempt (see `attempt`).
     range: (u32, u32),
+    /// Paths explored that went round loops (`explore`): their decisions, the seed of a
+    /// steered one's input (`search::sampled`), and the cut blocks they arrived at twice or
+    /// more.  A path prefix for one of those loops is the start of such a path
+    /// (`explore_prefix`), found again without a search.
+    looping: std::cell::RefCell<Vec<Looping>>,
 }
+
+/// A path that went round loops (see `Chains::looping`).
+type Looping = (Vec<bool>, Option<u64>, Vec<usize>);
+
+/// Paths kept in `Chains::looping`.
+const LOOPING: usize = 24;
 
 const BLOCK_MASK: usize = (1 << CHAIN_SHIFT) - 1;
 
@@ -363,6 +375,7 @@ impl Chains {
                 suffix: "1".into(),
             }])],
             range: (0, 0),
+            looping: Default::default(),
         }
     }
 
@@ -1231,98 +1244,176 @@ fn explore(
     avoid: &[u32],
     long: bool,
 ) -> Result<Explored, Failure> {
+    // (Its paths are only looked at: the two sides' values are not compared.)
+    ctx.no_compare = true;
+    let r = explore_paths(ctx, job, chains, pre, loops, range, depths, avoid, long);
+    ctx.no_compare = false;
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explore_paths(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    loops: &[CLoop],
+    range: (u32, u32),
+    depths: &[usize],
+    avoid: &[u32],
+    long: bool,
+) -> Result<Explored, Failure> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let want = if loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
         loops.len()
     } else {
         1
     };
-    // (score, branch decisions, targets of backward jumps, block boundaries passed)
+    // (score, branch decisions, targets of backward jumps, block boundaries passed, the seed
+    // of a steered path's input: see `search::sampled`)
     #[allow(clippy::type_complexity)]
-    let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>)> = None;
-    'search: for &depth in depths {
-        ctx.limits.max_depth = depth;
-        ctx.decisions.clear();
-        // Some path was cut short by the depth: a deeper search can find more.
-        let mut deeper = false;
-        for _ in 0..48 {
-            ctx.restart(pre);
-            let ctl = SegCtl {
-                chains: &chains.sites,
-                c_cuts: &watch,
-                visits: long,
-                ..Default::default()
-            };
-            match run_seg(ctx, job, &ctl) {
-                Ok(end) => {
-                    let twice = loops
-                        .iter()
-                        .filter(|l| {
-                            // (a loop whose head branches two ways inside the loop, as one
-                            // made with `goto` does, need not pass the first of them)
-                            let at = |b: usize| end.cx.cut_snaps.iter().filter(|s| s.block == b).count();
-                            at(l.cands[0]) >= 2 || at(l.head) >= 3
-                        })
-                        .count();
-                    let within = |a: &u32| *a >= range.0 && *a < range.1;
-                    let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
-                    let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
-                    // Prefer a path on which the machine code looped too (at a loop head other
-                    // than those of `avoid`, when looking for another copy of a loop).
-                    // (With loops inside callees, which are often inside the function's own,
-                    // a path on which the binary goes round as many loops.)  On a long path,
-                    // one on which it went round a loop more than once (an unrolled loop
-                    // entered in the middle jumps backwards once before it loops).
-                    let new = avoid.is_empty() || targets.iter().any(|t| !avoid.contains(t));
-                    let rounds = targets
-                        .iter()
-                        .map(|t| end.m.visits.as_ref().and_then(|v| v.get(t)).map_or(0, |&n| n as usize))
-                        .max()
-                        .unwrap_or(0);
-                    let score = if long {
-                        twice * 3 + rounds.min(3)
-                    } else {
-                        twice * 2 + targets.len().min(want)
-                    };
-                    if twice > 0 && new && best.as_ref().is_none_or(|b| score > b.0) {
-                        let done = twice == loops.len() && if long { rounds >= 3 } else { targets.len() >= want };
-                        best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets, leaders));
-                        if done {
+    let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = None;
+    // A path that went to its end: kept if it is the best so far; true once it is all that
+    // is wanted.
+    let any = std::cell::Cell::new(false);
+    let mut consider = |ctx: &mut Ctx, end: &SegEnd, seed: Option<u64>| -> bool {
+        // (kept for the path prefixes of the loops it goes round, see `Chains::looping`)
+        let mut round: Vec<usize> = Vec::new();
+        for s in &end.cx.cut_snaps {
+            if !round.contains(&s.block) && end.cx.cut_snaps.iter().filter(|x| x.block == s.block).count() >= 2 {
+                round.push(s.block);
+            }
+        }
+        let mut kept = chains.looping.borrow_mut();
+        if !round.is_empty() && kept.len() < LOOPING {
+            kept.push((ctx.decisions[..ctx.pos].to_vec(), seed, round));
+        }
+        drop(kept);
+        let twice = loops
+            .iter()
+            .filter(|l| {
+                // (a loop whose head branches two ways inside the loop, as one
+                // made with `goto` does, need not pass the first of them)
+                let at = |b: usize| end.cx.cut_snaps.iter().filter(|s| s.block == b).count();
+                at(l.cands[0]) >= 2 || at(l.head) >= 3
+            })
+            .count();
+        let within = |a: &u32| *a >= range.0 && *a < range.1;
+        let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
+        let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+        // Prefer a path on which the machine code looped too (at a loop head other
+        // than those of `avoid`, when looking for another copy of a loop).
+        // (With loops inside callees, which are often inside the function's own,
+        // a path on which the binary goes round as many loops.)  On a long path,
+        // one on which it went round a loop more than once (an unrolled loop
+        // entered in the middle jumps backwards once before it loops).
+        let new = avoid.is_empty() || targets.iter().any(|t| !avoid.contains(t));
+        let rounds = targets
+            .iter()
+            .map(|t| end.m.visits.as_ref().and_then(|v| v.get(t)).map_or(0, |&n| n as usize))
+            .max()
+            .unwrap_or(0);
+        let score = if long {
+            twice * 3 + rounds.min(3)
+        } else {
+            twice * 2 + targets.len().min(want)
+        };
+        if twice > 0 && new && best.as_ref().is_none_or(|b| score > b.0) {
+            let done = twice == loops.len() && if long { rounds >= 3 } else { targets.len() >= want };
+            best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets, leaders, seed));
+            any.set(true);
+            return done;
+        }
+        false
+    };
+    // The blind search, at most `cap` work (when that runs out: what it found so far).  Ok
+    // with whether a path that is all that is wanted was found.
+    let whole = ctx.work_limit;
+    let blind = |ctx: &mut Ctx, consider: &mut dyn FnMut(&mut Ctx, &SegEnd, Option<u64>) -> bool, cap: u64| {
+        if whole != u64::MAX {
+            ctx.set_budget(whole.min(ctx.work().saturating_add(cap)), ctx.max_terms, ctx.deadline);
+        }
+        let mut out = Ok(false);
+        'search: for &depth in depths {
+            ctx.limits.max_depth = depth;
+            ctx.decisions.clear();
+            // Some path was cut short by the depth: a deeper search can find more.
+            let mut deeper = false;
+            for _ in 0..48 {
+                ctx.restart(pre);
+                let ctl = SegCtl {
+                    chains: &chains.sites,
+                    c_cuts: &watch,
+                    visits: long,
+                    ..Default::default()
+                };
+                match run_seg(ctx, job, &ctl) {
+                    Ok(end) => {
+                        if consider(ctx, &end, None) {
+                            out = Ok(true);
                             break 'search;
                         }
                     }
-                }
-                Err(Stop::Truncated(why)) if why != "branch depth limit" => {
-                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
-                        eprintln!("explore: {why}");
+                    Err(Stop::Truncated(why)) if why != "branch depth limit" => {
+                        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                            eprintln!("explore: {why}");
+                        }
+                        // (only this search's allowance gone: what it found is used)
+                        if why != "work limit" || ctx.work() > whole {
+                            out = Err(why);
+                        }
+                        break 'search;
                     }
-                    return Err(Failure::new(
-                        "budget",
-                        format!("{why} while looking for a path through the loop"),
-                        1,
-                    ));
-                }
-                Err(e) => {
-                    deeper |= matches!(&e, Stop::Truncated(_));
-                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
-                        eprintln!("explore path: {e:?}");
+                    Err(e) => {
+                        deeper |= matches!(&e, Stop::Truncated(_));
+                        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                            eprintln!("explore path: {e:?}");
+                        }
                     }
+                }
+                if !ctx.next_path() {
+                    // Every path within this depth was seen: a deeper search finds more where
+                    // some were cut short, and a long path may still need more.
+                    if deeper || long {
+                        break;
+                    }
+                    break 'search;
                 }
             }
-            if !ctx.next_path() {
-                // Every path within this depth was seen: a deeper search finds more where
-                // some were cut short, and a long path may still need more.
-                if deeper || long {
-                    break;
-                }
-                break 'search;
+        }
+        if ctx.work_limit != whole {
+            ctx.set_budget(whole, ctx.max_terms, ctx.deadline);
+            ctx.prover.forget_unknown();
+        }
+        out
+    };
+    let budget = |why: String| Failure::new("budget", format!("{why} while looking for a path through the loop"), 1);
+    // The blind search first, with half of what is left: where the path wanted is near the
+    // entry it finds the one that has always been found.  Then paths steered round the loops
+    // (`search::steered`): a handful of paths where the blind search may run hundreds.  Then,
+    // if neither found a path round a loop, the blind search again with all that is left.
+    let left = |ctx: &Ctx| whole.saturating_sub(ctx.work());
+    let half = left(ctx) / 2;
+    let done = blind(ctx, &mut consider, half).map_err(budget)?;
+    if !done {
+        let steered = search::steered(ctx, job, chains, pre, &watch, loops, long, &mut |ctx, end, seed| {
+            consider(ctx, end, Some(seed))
+        });
+        if let Err(why) = steered {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("explore: {why} (steered)");
             }
+            return Err(budget(why));
+        }
+        if !any.get() {
+            let all = left(ctx);
+            blind(ctx, &mut consider, all).map_err(budget)?;
         }
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("explore: best {best:x?}");
     }
-    let Some((_, decisions, back, mut targets)) = best else {
+    let Some((_, decisions, back, mut targets, seed)) = best else {
         return Err(Failure::new(
             "no-looping-path",
             "no explored path goes round a loop of the source twice",
@@ -1388,7 +1479,17 @@ fn explore(
         m_cuts: &targets,
         ..Default::default()
     };
-    let end = run_seg(ctx, job, &ctl).map_err(|e| {
+    // (a steered path is run again as it was found, as a sample from the same input)
+    let mut model = None;
+    let r = match seed {
+        None => run_seg(ctx, job, &ctl),
+        Some(seed) => {
+            let (r, m) = search::sampled(ctx, seed, u64::MAX, |ctx| run_seg(ctx, job, &ctl));
+            model = m;
+            r
+        }
+    };
+    let end = r.map_err(|e| {
         Failure::new(
             "unsupported-shape",
             format!("the looping path cannot be replayed: {e:?}"),
@@ -1399,9 +1500,13 @@ fn explore(
     let pc_len = known.len();
     known.extend_from_slice(&ctx.ub);
     let f = ctx.tm.fals();
-    let env = match ctx.check(f) {
-        Err(Some(env)) => Some(env),
-        _ => None,
+    let mut memo = HashMap::new();
+    let env = match model {
+        Some(env) if known.iter().all(|&c| ctx.tm.eval(c, &env, &mut memo) == 1) => Some(env),
+        _ => match ctx.check(f) {
+            Err(Some(env)) => Some(env),
+            _ => None,
+        },
     };
     Ok(Explored {
         c: end.cx.cut_snaps,
@@ -1433,11 +1538,80 @@ fn explore_prefix(
     range: (u32, u32),
     avoid: &[u32],
 ) -> Option<Explored> {
+    // (Its paths are only looked at: the two sides' values are not compared.)
+    ctx.no_compare = true;
+    let r = explore_prefix_paths(ctx, job, chains, pre, loops, li, range, avoid);
+    ctx.no_compare = false;
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explore_prefix_paths(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    loops: &[CLoop],
+    li: usize,
+    range: (u32, u32),
+    avoid: &[u32],
+) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let target = loops[li].cands[0];
     let within = |a: &u32| *a >= range.0 && *a < range.1;
-    let mut found: Option<(Vec<bool>, Vec<u32>, Vec<u32>)> = None;
+    // (branch decisions, targets of backward jumps, block boundaries passed, the seed of a
+    // steered path's input: see `search::sampled`)
+    #[allow(clippy::type_complexity)]
+    let mut found: Option<(Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = None;
+    // A path steered there first (`search::steered_prefix`), then the blind search.
+    let ctl = SegCtl {
+        chains: &chains.sites,
+        c_cuts: &watch,
+        stop: 2,
+        prefix: Some(target),
+        halt_avoid: avoid,
+        ..Default::default()
+    };
+    // (a path explored before that went round the loop: its start, run again)
+    let known: Vec<Looping> = (chains.looping.borrow().iter())
+        .filter(|l| l.2.contains(&target))
+        .take(2)
+        .cloned()
+        .collect();
+    for (decisions, seed, _) in known {
+        ctx.limits.max_depth = decisions.len();
+        ctx.decisions = decisions;
+        ctx.restart(pre);
+        let r = match seed {
+            None => run_seg(ctx, job, &ctl),
+            Some(seed) => search::sampled(ctx, seed, u64::MAX, |ctx| run_seg(ctx, job, &ctl)).0,
+        };
+        if let Ok(end) = r {
+            let back: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
+            let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+            if end.cut.is_some() && !back.is_empty() {
+                found = Some((ctx.decisions[..ctx.pos].to_vec(), back, leaders, seed));
+                break;
+            }
+        }
+    }
+    let steered = if found.is_some() {
+        Some(true)
+    } else {
+        search::steered_prefix(ctx, job, chains, pre, target, &ctl, &mut |ctx, end, seed| {
+            let back: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
+            let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+            if end.cut.is_none() || back.is_empty() {
+                return false;
+            }
+            found = Some((ctx.decisions[..ctx.pos].to_vec(), back, leaders, Some(seed)));
+            true
+        })
+    };
     'search: for depth in [4usize, 8, 14, 24] {
+        if steered == Some(true) {
+            break;
+        }
         ctx.limits.max_depth = depth;
         ctx.decisions.clear();
         let mut deeper = false;
@@ -1456,7 +1630,7 @@ fn explore_prefix(
                     let back: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
                     let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
                     if !back.is_empty() {
-                        found = Some((ctx.decisions[..ctx.pos].to_vec(), back, leaders));
+                        found = Some((ctx.decisions[..ctx.pos].to_vec(), back, leaders, None));
                         break 'search;
                     }
                 }
@@ -1472,7 +1646,7 @@ fn explore_prefix(
             }
         }
     }
-    let (decisions, mut back, mut targets) = found?;
+    let (decisions, mut back, mut targets, seed) = found?;
     for &a in &back {
         if !targets.contains(&a) {
             targets.push(a);
@@ -1501,7 +1675,12 @@ fn explore_prefix(
             halt_avoid: avoid,
             ..Default::default()
         };
-        let Ok(end) = run_seg(ctx, job, &ctl) else {
+        // (a steered path is run again as it was found, as a sample from the same input)
+        let r = match seed {
+            None => run_seg(ctx, job, &ctl),
+            Some(seed) => search::sampled(ctx, seed, u64::MAX, |ctx| run_seg(ctx, job, &ctl)).0,
+        };
+        let Ok(end) = r else {
             if run == 0 {
                 return None;
             }
@@ -5053,7 +5232,12 @@ fn prove_loops(
         let mut kept: Option<(Explored, Vec<Vec<Pair>>)> = None;
         // The plans attempted (the long path offers the short one's pairings again).
         let mut tried: Vec<Vec<Pair>> = Vec::new();
+        // The budget ran out in the attempts of those plans.
+        let mut spent = false;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
+            if spent {
+                break;
+            }
             let ex = match explore(ctx, job, chains, pre, &loops, range, depths, &[], stage == 1) {
                 Ok(ex) => ex,
                 Err(f) => {
@@ -5142,7 +5326,10 @@ fn prove_loops(
                     };
                     // The attempts made so far say more than the limit that ended them.
                     note(Failure::new("budget", format!("{w} before any attempt"), 3), &mut worst);
-                    return None;
+                    // (on to the cut points from path prefixes, which have an allowance of
+                    // their own: a plan from a whole path that fails slowly must not take it)
+                    spent = true;
+                    break;
                 }
                 let mut cuts = Vec::new();
                 for (id, &pair) in plan.iter().enumerate() {
@@ -5221,7 +5408,7 @@ fn prove_loops(
         // A loop head of the source that the binary has in several places, of which the path
         // explored passed only one (the compiler made a copy of the loop for each way into
         // it): a path through another, and both together.
-        if let Some((ex0, pairs0)) = kept.take()
+        if let Some((ex0, pairs0)) = kept.take().filter(|_| !spent)
             && let Ok(ex1) = explore(ctx, job, chains, pre, &loops, range, &[3, 5, 8], &ex0.back, false)
         {
             let mut tries = 0;

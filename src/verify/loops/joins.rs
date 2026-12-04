@@ -51,7 +51,7 @@ const SAMPLES: usize = 12;
 const MAX_SAMPLES: usize = 160;
 
 /// The solver's effort on one question while sampling (conflicts).
-const SAMPLE_CONFLICTS: u64 = 1_000;
+pub(super) const SAMPLE_CONFLICTS: u64 = 1_000;
 
 /// Directed paths tried for one point.
 const DIRECTED_TRIES: usize = 8;
@@ -476,7 +476,7 @@ fn pattern(i: usize, len: usize) -> Vec<bool> {
 
 /// Distance of every block of a body (its successors `succ`) to the nearest of the blocks `to`,
 /// along its edges (`u32::MAX`: none of them can be reached from it).
-fn distances(succ: &[Vec<usize>], to: &[usize]) -> Vec<u32> {
+pub(super) fn distances(succ: &[Vec<usize>], to: &[usize]) -> Vec<u32> {
     let n = succ.len();
     let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, ss) in succ.iter().enumerate() {

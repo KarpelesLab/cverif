@@ -296,6 +296,21 @@ pub struct Ctx {
     /// of whose ways the path condition allows is not told apart from one it decides.  Only
     /// for sampling: nothing a sample shows is concluded from it.
     pub sample_model: Option<(Box<Env>, usize)>,
+    /// With a sample model, a new decision that nothing steers goes the way the model goes
+    /// (rather than the default way), so that a loop no goal is beyond is gone round as often
+    /// as that input makes it go; and a way steering wants is taken where an input of the path
+    /// condition alone goes it that the no-undefined-behaviour assumptions hold for (see
+    /// `verify::loops::search`).
+    pub follow_model: bool,
+    /// Positions in `decisions` of the new decisions that went the model's way so (nothing
+    /// steered them), and the position at which a directed sample reached its last goal.
+    pub free: Vec<usize>,
+    pub goals_at: Option<usize>,
+    /// Paths run only to see where they go (the search for a path round the loops, see
+    /// `verify::loops::search`): the two sides' values are not compared (`verify::prove_eq`
+    /// holds without a question to the prover).  Such a path proves nothing, and nothing is
+    /// concluded from it but where to cut and what to guess.
+    pub no_compare: bool,
     /// What kind of branch is about to be decided (see `FORK_KINDS`), and how many new
     /// decisions each kind opened: a profile of where the paths of a function come from.
     pub fork_kind: usize,
@@ -412,6 +427,10 @@ impl Ctx {
             steer: None,
             steer_from: usize::MAX,
             sample_model: None,
+            follow_model: false,
+            free: Vec::new(),
+            goals_at: None,
+            no_compare: false,
             fork_kind: 0,
             forks: [0; FORK_KINDS.len()],
             profile: false,
@@ -588,6 +607,8 @@ impl Ctx {
         self.arms.clear();
         self.order_trail.clear();
         self.order_scope = 0;
+        self.free.clear();
+        self.goals_at = None;
     }
 
     /// A point of the path where the language leaves the order of evaluation of two parts
@@ -1286,6 +1307,33 @@ impl Ctx {
         Some(self.tm.eval_in(cond, model, &mut FxHashMap::default()) == 1)
     }
 
+    /// Whether a term multiplies or divides values that are not constants (a question about it
+    /// costs the prover a multiplier circuit), or is too large to tell.
+    fn arithmetic(&self, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return true;
+            }
+            let node = self.tm.node(x);
+            match node {
+                Node::Mul(a, b) | Node::UDiv(a, b) | Node::SDiv(a, b)
+                    if self.tm.as_const(*a).is_none() && self.tm.as_const(*b).is_none() =>
+                {
+                    return true;
+                }
+                Node::Fp(..) | Node::Fma(..) => return true,
+                _ => {}
+            }
+            stack.extend(crate::bv::Prover::children_of(node));
+        }
+        false
+    }
+
     /// Decide a branch condition, forking the path if it is not determined.
     #[track_caller]
     pub fn branch(&mut self, cond: T) -> R<bool> {
@@ -1329,7 +1377,14 @@ impl Ctx {
                 if self.decisions.len() >= self.limits.max_depth {
                     return Err(Stop::Truncated("branch depth limit".into()));
                 }
-                steer.filter(|_| self.pos >= self.steer_from).unwrap_or(true)
+                match steer.filter(|_| self.pos >= self.steer_from) {
+                    Some(s) => s,
+                    None if self.follow_model => {
+                        self.free.push(self.pos);
+                        v
+                    }
+                    None => true,
+                }
             };
             let d = if pick == v {
                 pick
@@ -1337,12 +1392,31 @@ impl Ctx {
                 // Can the path go the other way?  A counterexample to its not going there is
                 // an input that does.
                 let other = if pick { n } else { cond };
-                match self.check(other) {
-                    Err(Some(env)) => {
+                let found = if self.follow_model {
+                    // (Looking for a path only: an input of the path condition and of those
+                    // no-undefined-behaviour assumptions that do not multiply or divide, kept
+                    // if the others hold for it too.  Those are as costly to the prover as
+                    // their products, and most inputs satisfy them.)
+                    let mut cheap = self.pc.clone();
+                    cheap.extend(self.ub.iter().copied().filter(|&u| !self.arithmetic(u)));
+                    match self.prover.prove(&mut self.tm, &cheap, other) {
+                        Verdict::Refuted(env) => {
+                            let mut memo = HashMap::new();
+                            let ok = (self.pc.iter().chain(&self.ub)).all(|&c| self.tm.eval(c, &env, &mut memo) == 1)
+                                && self.tm.eval(other, &env, &mut memo) == 0;
+                            ok.then_some(env)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    self.check(other).err().flatten()
+                };
+                match found {
+                    Some(env) => {
                         self.sample_model = Some((env, 0));
                         pick
                     }
-                    _ => v,
+                    None => v,
                 }
             };
             if self.pos < self.decisions.len() {

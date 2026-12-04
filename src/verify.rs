@@ -1277,7 +1277,8 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
 /// an operation returns is left open.  The relaxed equality is the prover's goal, so a
 /// counterexample is one for which it is false under exact arithmetic.
 fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
-    if c == b {
+    // (a path run only to see where it goes, see `Ctx::no_compare`)
+    if c == b || ctx.no_compare {
         return Ok(());
     }
     let float = float && matches!(ctx.tm.width(c), 32 | 64) && ctx.tm.width(c) == ctx.tm.width(b);
@@ -3266,7 +3267,7 @@ struct ExposedLocal {
 }
 
 /// What a proof segment is: where it starts and where it may end besides the function's return.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SegCtl<'s> {
     init: Option<&'s SegInit>,
     /// Branch conditions of the source known to hold at the start: (expression, truth value).

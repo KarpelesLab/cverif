@@ -2699,7 +2699,9 @@ const POINT_SHIFT: u32 = usize::BITS / 2;
 /// body to the point's block (`u32::MAX`: the point cannot be reached from it), then on by
 /// `after` until the first arrival at a cut point after one more event, where the source
 /// stops.  At a conditional branch of the outermost function the side nearer the goal is
-/// preferred (see `Ctx::steer`).  It only chooses among the paths; a sample proves nothing.
+/// preferred (see `Ctx::steer`); for a goal inside a function the source follows, the call
+/// that leads there is gone to the same way, in every activation on the way (`inner`).  It
+/// only chooses among the paths; a sample proves nothing.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Steer {
@@ -2717,6 +2719,19 @@ pub struct Steer {
     /// other way could have led there as well: where to try again from when a path does not
     /// get there; with the block whose branch it was.
     pub open: Vec<(usize, usize)>,
+    /// The source does not stop after the last goal: it goes on by `after` to the end of the
+    /// path (a whole path through the function, see `verify::loops::search`).
+    pub whole: bool,
+    /// Arrivals at a cut point beyond as many as the goals want at any one block after which
+    /// the path is given up (it goes round a loop the way out of which steering does not find;
+    /// 0: no limit).
+    pub spin: usize,
+    /// For each goal inside a followed function (`block | chain << CHAIN_SHIFT`), by the call
+    /// stack of an activation on the way there other than the outermost (an index into
+    /// `CExec::cut_chains`): the distance of every block of that activation's function to the
+    /// block of the call that leads on, or to the goal's own block.  (The goal's distances
+    /// are those of the outermost function, to the block of the first call on the way.)
+    pub inner: Vec<std::collections::HashMap<usize, std::rc::Rc<Vec<u32>>>>,
 }
 
 impl Steer {
@@ -2728,14 +2743,26 @@ impl Steer {
             done: None,
             stopped: false,
             open: Vec::new(),
+            whole: false,
+            spin: 0,
+            inner: Vec::new(),
         }
     }
 
-    /// The distances the path goes by now.
-    fn map(&self) -> &[u32] {
-        match self.goals.get(self.next) {
-            Some(g) => &g.1,
-            None => &self.after,
+    /// The same, going on to the end of the path once the goals are reached.
+    pub fn whole(mut self) -> Steer {
+        self.whole = true;
+        self
+    }
+
+    /// The distances the path goes by now, in an activation with call stack `chain` (see
+    /// `CExec::cut_chains`; 0 for the outermost function).  None where it has none.
+    fn map(&self, chain: Option<usize>) -> Option<&[u32]> {
+        match (self.goals.get(self.next), chain) {
+            (Some(g), Some(0)) => Some(&g.1),
+            (Some(_), Some(c)) => self.inner.get(self.next)?.get(&c).map(|m| &m[..]),
+            (None, Some(0)) => Some(&self.after),
+            _ => None,
         }
     }
 
@@ -2747,8 +2774,8 @@ impl Steer {
     }
 
     /// Whether a goal is still to be reached and both blocks `t` and `f` lead to it.
-    fn both_lead(&self, t: usize, f: usize) -> bool {
-        let m = self.map();
+    fn both_lead(&self, chain: Option<usize>, t: usize, f: usize) -> bool {
+        let Some(m) = self.map(chain) else { return false };
         self.next < self.goals.len() && [t, f].iter().all(|&b| m.get(b).is_some_and(|&d| d != u32::MAX))
     }
 
@@ -2761,8 +2788,8 @@ impl Steer {
     }
 
     /// The preferred way at a branch between blocks `t` (taken) and `f`.
-    fn prefer(&self, t: usize, f: usize) -> Option<bool> {
-        let m = self.map();
+    fn prefer(&self, chain: Option<usize>, t: usize, f: usize) -> Option<bool> {
+        let m = self.map(chain)?;
         let (dt, df) = (
             m.get(t).copied().unwrap_or(u32::MAX),
             m.get(f).copied().unwrap_or(u32::MAX),
@@ -2783,6 +2810,9 @@ pub struct CutSnap {
     /// Events performed before this arrival.
     pub nev: u32,
 }
+
+/// Why a directed sample was given up when it went round a loop too often (`Steer::spin`).
+pub const SPIN: &str = "a steered path goes round a loop too often";
 
 /// The error that unwinds the activations live when the segment stops at a cut point inside
 /// a followed function (`CExec::stopped_inside` tells it from a limit).
@@ -3022,7 +3052,7 @@ pub const MERGEABLE: &str = "mergeable";
 /// Event name of a call through a pointer to unknown code.
 pub const INDIRECT: &str = "<indirect call>";
 
-const NORETURN: &[&str] = &[
+pub(crate) const NORETURN: &[&str] = &[
     "abort",
     "exit",
     "_exit",
@@ -6820,16 +6850,29 @@ impl<'a> CExec<'a> {
             last_br,
             nev: self.events.len() as u32,
         });
-        if let Some(st) = &mut self.steer
-            && depth == 1
-        {
+        if let Some(st) = &mut self.steer {
             let nev = self.events.len() as u32;
+            if st.spin > 0 {
+                // (as often as the goals want some block: the other blocks of its loop are
+                // arrived at as often, or once more)
+                let wanted = (st.goals.iter())
+                    .map(|g| st.goals.iter().filter(|h| h.0 == g.0).count())
+                    .max()
+                    .unwrap_or(0);
+                let came = self.cut_snaps.iter().filter(|s| s.block == at).count();
+                if came > wanted + st.spin {
+                    return Err(Stop::Truncated(SPIN.into()));
+                }
+            }
+            // (a goal inside a followed function is arrived at in an activation of its call
+            // stack, where the cut point is named after it)
             if st.goals.get(st.next).is_some_and(|g| !g.2 && g.0 == at) {
                 st.next += 1;
                 if st.next == st.goals.len() {
                     st.done = Some(nev);
+                    ctx.goals_at = Some(ctx.pos);
                 }
-            } else if st.done.is_some_and(|d| nev > d) {
+            } else if depth == 1 && !st.whole && st.done.is_some_and(|d| nev > d) {
                 st.stopped = true;
                 self.last_br = last_br;
                 return Ok(Some(BodyEnd::Cut(at)));
@@ -6950,10 +6993,8 @@ impl<'a> CExec<'a> {
             match &blk.term {
                 Term::Jump(t) => b = *t,
                 Term::Br(c, t, f) => {
-                    if self.frames.len() == 1
-                        && let Some(st) = &self.steer
-                    {
-                        self.want = st.prefer(*t, *f);
+                    if let Some(st) = &self.steer {
+                        self.want = st.prefer(self.frames.last().and_then(|f| f.chain), *t, *f);
                     }
                     let v = self.eval(ctx, c)?;
                     self.resumed()?;
@@ -7009,11 +7050,10 @@ impl<'a> CExec<'a> {
                         ctx.fork_why = Some("tried");
                     }
                     let mut open = false;
-                    if self.frames.len() == 1
-                        && let Some(st) = &self.steer
-                    {
-                        ctx.steer = st.prefer(*t, *f);
-                        open = st.both_lead(*t, *f);
+                    if let Some(st) = &self.steer {
+                        let chain = self.frames.last().and_then(|f| f.chain);
+                        ctx.steer = st.prefer(chain, *t, *f);
+                        open = st.both_lead(chain, *t, *f);
                     }
                     let p0 = ctx.pos;
                     let taken = ctx.branch(nz)?;
@@ -7044,9 +7084,9 @@ impl<'a> CExec<'a> {
                         && sorted.windows(2).all(|p| p[0].1 < p[1].0);
                     let mut rest: &[(u64, u64, usize)] = if ordered { &sorted } else { cases };
                     // (A directed sample goes for the case nearest its goal, or the default.)
-                    let want: Option<usize> = match &self.steer {
-                        Some(st) if self.frames.len() == 1 => {
-                            let m = st.map();
+                    let chain = self.frames.last().and_then(|f| f.chain);
+                    let want: Option<usize> = match self.steer.as_ref().and_then(|st| st.map(chain)) {
+                        Some(m) => {
                             let d = |b: usize| m.get(b).copied().unwrap_or(u32::MAX);
                             let best = cases.iter().map(|c| c.2).chain([*default]).min_by_key(|&b| d(b));
                             best.filter(|&b| d(b) != u32::MAX)
