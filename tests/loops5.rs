@@ -46,12 +46,15 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
-const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan"];
+const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan", "skip_space"];
 
 /// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
 /// the test of `accept` for an empty string taken out of the inner loop: no pairing of the
-/// loop heads holds).
+/// loop heads holds; and has a copy of `skip_space`'s loop head after the newline's call, at
+/// a test the source makes at its head, which no cut point is added at).
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[
+    ("skip_space", "gcc-m0-O2"),
+    ("skip_space", "gcc-m4-O2"),
     ("span", "gcc-m0-O2"),
     ("span", "gcc-m4-O2"),
     ("cspan", "gcc-m0-O2"),
@@ -59,7 +62,15 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
 ];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "rehash"), (2, "rehash"), (3, "rehash"), (4, "span"), (5, "cspan")];
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "rehash"),
+    (2, "rehash"),
+    (3, "rehash"),
+    (4, "span"),
+    (5, "cspan"),
+    (6, "skip_space"),
+    (7, "skip_space"),
+];
 
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/loops5.c")

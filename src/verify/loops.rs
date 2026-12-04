@@ -1164,6 +1164,79 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
     found
 }
 
+/// Expressions `*(uintN_t *)((char *)p + d)`, `p` a pointer local of the innermost activation
+/// of a cut point, for the loads of memory the machine code has in a location at the first
+/// arrival (`mv1`) whose address is `p`'s value there plus a constant: a member read through a
+/// parameter in a function the source calls inline (`lex->chr0` in `is_end(lex)`), which the
+/// machine code keeps in a register across the loop and reads again after each call that may
+/// change it.  The function's own expressions (`value_exprs`) do not name it.  Like every
+/// expression of `Cut::exprs`, only where to look: a `Cand::Val` of one is a guess that the
+/// base case and the step check at every arrival, the value read from the source's memory
+/// there.
+fn member_loads(
+    ctx: &mut Ctx,
+    job: &Job,
+    frames: &[Frame],
+    named: &HashMap<T, (usize, usize)>,
+    (c_locs, cv1): (&[Loc], &[T]),
+    mv1: &[T],
+    have: &[Expr],
+) -> Vec<Expr> {
+    let p = job.prog;
+    let inner = frames.len() - 1;
+    let fid = frames[inner].fid as usize;
+    let mut out: Vec<Expr> = Vec::new();
+    let loc = crate::c::lex::Loc { file: 0, line: 0 };
+    let e = |kind: EK, ty| Expr { kind, ty, loc };
+    for &v in mv1 {
+        let (load, ty) = match *ctx.tm.node(v) {
+            Node::ZExt(x) if matches!(ctx.tm.node(x), Node::Load(..)) => match ctx.tm.width(x) {
+                8 => (x, crate::c::ast::UCHAR),
+                16 => (x, crate::c::ast::USHORT),
+                _ => continue,
+            },
+            Node::Load(..) if ctx.tm.width(v) == 32 => (v, crate::c::ast::UINT),
+            _ => continue,
+        };
+        let Node::Load(_, addr) = *ctx.tm.node(load) else {
+            continue;
+        };
+        for (j, l) in c_locs.iter().enumerate() {
+            let Place::Mem { base, off: 0, size: 4 } = l.place else {
+                continue;
+            };
+            let Some(&(k, i)) = named.get(&base) else { continue };
+            if k != inner || !matches!(p.ty(p.funcs[fid].locals[i].ty), Type::Ptr(_)) {
+                continue;
+            }
+            let Some(d) = ctx.tm.const_diff(addr, cv1[j]) else {
+                continue;
+            };
+            if crate::term::sext64(d, 32).unsigned_abs() >= 4096 {
+                continue;
+            }
+            let ptr = e(
+                EK::Load(Box::new(e(EK::Local(i as u32), p.funcs[fid].locals[i].ty))),
+                p.funcs[fid].locals[i].ty,
+            );
+            let at = e(
+                EK::Bin(
+                    BinOp::Add,
+                    Box::new(ptr),
+                    Box::new(e(EK::Const(d & 0xffff_ffff), crate::c::ast::UINT)),
+                ),
+                crate::c::ast::UINT,
+            );
+            let x = e(EK::Load(Box::new(e(EK::Deref(Box::new(at)), ty))), ty);
+            let key = format!("{:?}", x.kind);
+            if !have.iter().chain(&out).any(|h| format!("{:?}", h.kind) == key) && out.len() < 8 {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
 /// Could `t` be the address of (part of) a private object?  Indeterminate contents of private
 /// memory are values, not addresses.
 pub(super) fn may_point_private(ctx: &Ctx, t: T) -> bool {
@@ -2572,7 +2645,9 @@ fn build_cut_in(
         ),
         None => (None, None),
     };
-    let exprs = std::rc::Rc::new(value_exprs(p, body));
+    let mut found = value_exprs(p, body);
+    found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
+    let exprs = std::rc::Rc::new(found);
     let ev1: Vec<Option<T>> = exprs.iter().map(|e| value_of(ctx, job, &inner, &c1.mem, e)).collect();
     let ev2: Option<Vec<Option<T>>> =
         second.map(|(c2, _)| exprs.iter().map(|e| value_of(ctx, job, &inner, &c2.mem, e)).collect());
@@ -2628,6 +2703,21 @@ fn build_cut_in(
         }
         if steady {
             l.cands.push(Cand::Inv(mv1[i]));
+            // (A term the path pins to a constant: the result of a test kept to be returned
+            // later, `false` on the way into the loop.  The term itself is a value of the path
+            // explored, an event's result, which the next arrival does not have.)
+            if ctx.tm.as_const(mv1[i]).is_none()
+                && asks < 64
+                && let Some(env) = &ex.env
+                && !matches!(ctx.tm.node(mv1[i]), Node::Sym(_))
+            {
+                let k = ctx.tm.eval(mv1[i], env, &mut HashMap::new());
+                let k = ctx.tm.konst(w, k);
+                asks += 1;
+                if same_on_path(ctx, ex, mv1[i], k) {
+                    l.cands.push(Cand::Inv(k));
+                }
+            }
         } else if let Some(m2) = &mv2 {
             // (A constant at one arrival and, at the other, a term the path pins to it: a
             // register that holds the character a test found to be zero.)

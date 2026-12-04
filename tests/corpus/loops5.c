@@ -101,3 +101,54 @@ size_t cspan(const char *s, const char *reject) {
     }
     return s - ss;
 }
+
+/* skip_whitespace of MicroPython's lexer: the character is read through the lexer by inline
+   helpers, which the binary keeps in a register across the loop and reads again after each
+   call that may change it. */
+typedef struct {
+    int pad[4];
+    unsigned chr0;
+    unsigned chr1;
+    int level;
+} lexer_t;
+
+void next_ch(lexer_t *lex);
+int is_space(unsigned c);
+
+static int at_end(lexer_t *lex) {
+    return lex->chr0 == 0;
+}
+
+static int at_newline(lexer_t *lex) {
+    return lex->chr0 == '\n';
+}
+
+int skip_space(lexer_t *lex, int stop_at_newline) {
+    while (!at_end(lex)) {
+        if (at_newline(lex)) {
+            if (stop_at_newline && lex->level == 0) {
+                return 1;
+            }
+            next_ch(lex);
+        } else if (is_space(lex->chr0)) {
+#if MUTANT == 6
+            next_ch(lex);
+            next_ch(lex);
+#else
+            next_ch(lex);
+#endif
+        } else if (lex->chr0 == '#') {
+            next_ch(lex);
+            while (!at_end(lex) && !at_newline(lex)) {
+                next_ch(lex);
+            }
+        } else {
+            break;
+        }
+    }
+#if MUTANT == 7
+    return lex->level == 0;
+#else
+    return 0;
+#endif
+}
