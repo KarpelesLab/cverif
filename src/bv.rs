@@ -38,6 +38,11 @@ struct LoadByte {
     val: Vec<Lit>,
 }
 
+fn no_ranges() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("CVERIF_NO_RANGES").is_some())
+}
+
 /// Upper bound on the size of the circuit one prover may hold (variables; twice as many
 /// clauses).  The consistency constraints between memory loads grow with the square of their
 /// number, and nothing else stops a pathological path from blasting gigabytes of them: the
@@ -62,6 +67,10 @@ pub struct Prover {
     fps: Vec<FpApp>,
     rng: u64,
     cache: FxHashMap<(Vec<T>, T), Verdict>,
+    /// Assumptions as read by the range reasoning tried before the solver (see `ranges`).
+    ranges: crate::ranges::Cache,
+    /// Queries the range reasoning decided.
+    pub range_hits: u64,
     /// Read-only memory of the image: (address, bytes).  Loads from these addresses are
     /// constrained to the actual contents by counterexample-guided refinement.
     pub rom: Vec<(u32, Vec<u8>)>,
@@ -222,6 +231,8 @@ impl Prover {
             fps: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
             cache: FxHashMap::default(),
+            ranges: Default::default(),
+            range_hits: 0,
             rom: Vec::new(),
             budget: 100_000,
             queries: 0,
@@ -1383,6 +1394,14 @@ impl Prover {
         if let Some(v) = self.cache.get(&(key.clone(), goal)) {
             return v.clone();
         }
+        // Range reasoning on linear terms proves most questions about where a pointer can
+        // point without a circuit (see `ranges`).  (Not when certifying: its answers come
+        // with no proof for the checker.)
+        if self.ranges_imply(tm, &key, goal) {
+            self.range_hits += 1;
+            self.cache.insert((key, goal), Verdict::Proved);
+            return Verdict::Proved;
+        }
         let mut cone = 0usize;
         if !self.scratch
             && !self.no_candidates
@@ -1727,6 +1746,43 @@ impl Prover {
         let c = self.cands.remove(ci);
         self.cands.insert(0, c);
         Some(env)
+    }
+
+    /// Does range reasoning alone (see `ranges`) show that the assumptions imply the goal?
+    /// Never when certifying: such answers come with no proof for the checker.
+    pub fn ranges_imply(&mut self, tm: &Terms, assumptions: &[T], goal: T) -> bool {
+        self.checker.is_none() && !no_ranges() && crate::ranges::implies(tm, &mut self.ranges, assumptions, goal)
+    }
+
+    /// How two accesses relate by range reasoning alone (see `ranges::overlap`); never known
+    /// when certifying (the reasoning comes with no proof for the checker).
+    pub fn ranges_overlap(
+        &mut self,
+        tm: &Terms,
+        assumptions: &[T],
+        a: (T, u32),
+        b: (T, u32),
+    ) -> crate::ranges::Overlap {
+        if self.checker.is_some() || no_ranges() || tm.width(a.0) != tm.width(b.0) {
+            return crate::ranges::Overlap::Unknown;
+        }
+        crate::ranges::overlap(tm, &mut self.ranges, assumptions, a, b)
+    }
+
+    /// [`Prover::prove`] with at most `conflicts` conflicts for the solver; an answer it gives
+    /// up on is not remembered (the question may be asked again with the full budget).
+    pub fn prove_capped(&mut self, tm: &mut Terms, assumptions: &[T], goal: T, conflicts: u64) -> Verdict {
+        let capped = conflicts.min(self.budget);
+        let full = std::mem::replace(&mut self.budget, capped);
+        let v = self.prove(tm, assumptions, goal);
+        self.budget = full;
+        if matches!(v, Verdict::Unknown) {
+            let mut key: Vec<T> = assumptions.iter().copied().filter(|&a| !tm.is_true(a)).collect();
+            key.sort_unstable();
+            key.dedup();
+            self.cache.remove(&(key, goal));
+        }
+        v
     }
 
     /// Can all `conds` hold at once?  None if the solver gave up.

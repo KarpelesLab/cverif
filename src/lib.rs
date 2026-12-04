@@ -16,6 +16,7 @@ pub mod image;
 pub mod inputs;
 pub mod library;
 pub mod lines;
+pub(crate) mod ranges;
 pub mod report;
 pub mod sat;
 pub mod sym;

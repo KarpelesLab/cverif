@@ -93,6 +93,10 @@ pub struct Mem {
     pub exposed: Vec<Exposed>,
 }
 
+/// Conflicts the solver is given to show a goal without the compiler's model of the
+/// language, where ranges show it with the model (see `Ctx::check`).
+const MODEL_SHORT_TRY: u64 = 1000;
+
 /// Snapshot id used for never-written private memory (uninitialised locals, stack).
 pub const UNINIT_EPOCH: u32 = 0x8000_0000;
 
@@ -775,6 +779,27 @@ impl Ctx {
         }
         // First what the standard itself guarantees, then the compiler's model as well.
         all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        // Where ranges of linear terms show the goal with the model's conditions but not
+        // without them (typically: two accesses of different types do not overlap), the
+        // standard's conditions alone are only given a short try before the model is used.
+        // (Same answers as below, except that the model may be relied on where the
+        // standard's conditions would have needed a long search to suffice.)
+        let mut every = self.pc.clone();
+        every.extend_from_slice(&self.ub);
+        if !self.prover.ranges_imply(&self.tm, &all, goal) && self.prover.ranges_imply(&self.tm, &every, goal) {
+            let strict = self.prover.prove_capped(&mut self.tm, &all, goal, MODEL_SHORT_TRY);
+            if matches!(strict, Verdict::Proved) {
+                return Ok(());
+            }
+            if self.model_consistent() {
+                self.model_used = true;
+                return Ok(());
+            }
+            return match strict {
+                Verdict::Refuted(env) => Err(Some(env)),
+                _ => self.check_plain(goal),
+            };
+        }
         let strict = match self.prover.prove(&mut self.tm, &all, goal) {
             Verdict::Proved => return Ok(()),
             Verdict::Refuted(env) => Err(Some(env)),
@@ -1600,6 +1625,11 @@ impl Ctx {
                         self.pc.push(f);
                     }
                 }
+                if e.dyn_size.is_none()
+                    && self.layout((addr, size as u32), (e.base, e.size)) == crate::ranges::Overlap::Apart
+                {
+                    continue;
+                }
                 let inside = self.inside(addr, e);
                 // Settled by the path (or by what the language guarantees about it): the
                 // access does not touch this object.
@@ -1719,6 +1749,11 @@ impl Ctx {
                     break;
                 }
                 None => {
+                    match self.layout((addr, size as u32), (e.addr, e.size as u32)) {
+                        crate::ranges::Overlap::Same if e.size == size => return e.val,
+                        crate::ranges::Overlap::Apart => continue,
+                        _ => {}
+                    }
                     if e.size == size {
                         let same = self.tm.eq(addr, e.addr);
                         if self.implied(same) {
@@ -1822,6 +1857,15 @@ impl Ctx {
         }
         let rest = self.read_log(log, i, addr, 1, init);
         self.tm.ite(inside, sel, rest)
+    }
+
+    /// How an access of `na` bytes at `a` relates to one of `nb` bytes at `b`, as far as ranges
+    /// of linear terms under what the path and the standard's conditions say show it (see
+    /// `ranges::overlap`): no term is built and the solver is not asked.
+    fn layout(&mut self, (a, na): (T, u32), (b, nb): (T, u32)) -> crate::ranges::Overlap {
+        let mut facts = self.pc.clone();
+        facts.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        self.prover.ranges_overlap(&self.tm, &facts, (a, na), (b, nb))
     }
 
     /// Is the address known to be a multiple of `size` (a power of two) on this path?
