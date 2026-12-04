@@ -286,7 +286,7 @@ fn load_view(bytes: &[u8], secs: &[Section], img: &mut Image) -> Result<(), Stri
         for (a, e) in gaps {
             let o = (off + (a - vaddr)) as usize;
             img.segments.push(Segment {
-                name: format!("<load segment {n}, no section>"),
+                name: format!("<load segment {n}{UNSECTIONED}"),
                 addr: a as u32,
                 data: bytes[o..o + (e - a) as usize].to_vec(),
                 writable: false,
@@ -315,6 +315,17 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_INIT_ARRAY: u32 = 14;
+/// End of the name of a segment made from the bytes of an executable load segment that no
+/// section describes (ELF headers, padding, or code of a file without section headers).
+pub(crate) const UNSECTIONED: &str = ", no section>";
+
+impl Segment {
+    /// Bytes a load segment maps but no section of the file describes.
+    pub(crate) fn unsectioned(&self) -> bool {
+        self.name.starts_with('<') && self.name.ends_with(UNSECTIONED)
+    }
+}
+
 const SHF_WRITE: u32 = 1;
 const SHF_ALLOC: u32 = 2;
 const SHF_EXEC: u32 = 4;

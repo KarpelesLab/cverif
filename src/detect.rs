@@ -18,7 +18,7 @@
 //! Simple code is frequently byte-identical at several levels; the report then
 //! contains a tie rather than a guess.
 
-use crate::image::{Image, SymKind};
+use crate::image::{Image, Segment, SymKind};
 use crate::thumb::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, decode};
 use std::fmt;
 
@@ -480,6 +480,13 @@ fn addr_reads(a: &Addr) -> u16 {
     }
 }
 
+/// `addr` lies in the middle of at least 64 zero bytes of `seg`.
+fn zero_fill(seg: &Segment, addr: u32) -> bool {
+    let o = (addr - seg.addr) as usize;
+    let (a, e) = (o.saturating_sub(32), (o + 32).min(seg.data.len()));
+    e - a >= 64 && seg.data[a..e].iter().all(|&b| b == 0)
+}
+
 /// PUSH or POP: a store/load multiple on sp, or their single-register encodings
 /// `str rX, [sp, #-4]!` and `ldr rX, [sp], #4` (PUSH/POP encoding T3, which GCC 14 emits for the
 /// `pop {pc}` that follows an `add sp, #n`; GNU objdump shows it as `ldr.w pc, [sp], #4`).
@@ -564,6 +571,7 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
     let (mut reads, mut writes) = (0u16, 0u16);
     // Per register: distinct constants it is compared against.
     let mut cmp_consts: [Vec<u32>; 16] = Default::default();
+    let sectioned = image.segments.iter().any(|s| !s.unsectioned());
     for (i, d) in code.iter().enumerate() {
         let op = &d.insn.op;
         let (r, w) = reg_use(op);
@@ -690,8 +698,16 @@ fn function_features(image: &Image, start: u32, size: u32, code: &[Decoded], sta
             }),
             _ => None,
         };
+        // Only memory the compiler filled counts.  In a file with sections, bytes no section
+        // describes are not: a linker that maps the ELF headers (binutils 2.45 does, from
+        // address 0 with 64 KiB pages) would otherwise turn every small constant into an
+        // "address of read-only memory".  Nor is the middle of a long run of zeros: the fill
+        // `objcopy -O binary` puts between segments a page apart (or the zeros of a raw image's
+        // `.bss`), where constants such as 0xfff0 land just as well.
         if let Some(v) = abs
             && let Some(seg) = image.segment_at(v & !1)
+            && !(sectioned && seg.unsectioned())
+            && !zero_fill(seg, v & !1)
         {
             if seg.writable {
                 f.abs_rw_refs += 1;

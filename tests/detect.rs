@@ -977,50 +977,75 @@ fn raw_binary_reports_unknown_for_what_it_cannot_see() {
             "{}",
             r.render(true)
         );
-
-        let bin = dir.join("linked.bin");
+        // With 64 KiB pages (the default of binutils 2.45 for arm-none-eabi) the first load
+        // segment starts at 0 and maps the ELF headers: its bytes below the code are no data,
+        // and small constants pointing there are no addresses of read-only memory.
+        let elf64k = dir.join("linked64k.elf");
         assert!(run_ok(
-            Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&bin)
+            Command::new("arm-none-eabi-ld")
+                .args([
+                    "-Ttext=0x8000",
+                    "-e",
+                    "0",
+                    "-z",
+                    "muldefs",
+                    "-z",
+                    "max-page-size=0x10000"
+                ])
+                .args(&objs)
+                .arg(&stub_o)
+                .arg("-o")
+                .arg(&elf64k),
         ));
-        let nm = Command::new("arm-none-eabi-nm").arg("-S").arg(&elf).output().unwrap();
-        let symbols = String::from_utf8_lossy(&nm.stdout).to_string();
-        let img = Image::from_raw(&std::fs::read(&bin).unwrap(), 0x8000, &symbols).unwrap();
-        let r = detect(&img);
-        let text = r.render(true);
-        assert!(
-            r.compiler.is_none() && r.declared.is_none() && r.attributes.is_empty(),
-            "{text}"
-        );
-        assert!(r.contradictions.is_empty(), "{text}");
-        for flag in [
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-g",
-            "-flto",
-            "-fshort-enums",
-            "-fpic",
-        ] {
-            assert_eq!(verdict(&r, flag), Verdict::Unknown, "{flag}\n{text}");
+        let r = detect(&load(&elf64k));
+        assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{}", r.render(true));
+
+        // The raw image of each, with zeros between its segments.
+        for elf in [&elf, &elf64k] {
+            let bin = elf.with_extension("bin");
+            assert!(run_ok(
+                Command::new("arm-none-eabi-objcopy")
+                    .args(["-O", "binary"])
+                    .arg(elf)
+                    .arg(&bin)
+            ));
+            let nm = Command::new("arm-none-eabi-nm").arg("-S").arg(elf).output().unwrap();
+            let symbols = String::from_utf8_lossy(&nm.stdout).to_string();
+            let img = Image::from_raw(&std::fs::read(&bin).unwrap(), 0x8000, &symbols).unwrap();
+            let r = detect(&img);
+            let text = r.render(true);
+            assert!(
+                r.compiler.is_none() && r.declared.is_none() && r.attributes.is_empty(),
+                "{text}"
+            );
+            assert!(r.contradictions.is_empty(), "{text}");
+            for flag in [
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-g",
+                "-flto",
+                "-fshort-enums",
+                "-fpic",
+            ] {
+                assert_eq!(verdict(&r, flag), Verdict::Unknown, "{flag}\n{text}");
+            }
+            assert_eq!(r.best() == Some(OptLevel::O0), level == OptLevel::O0, "{text}");
+            let arch = r.arch.unwrap_or("");
+            assert!(
+                if c.v6m {
+                    arch == "ARMv6-M"
+                } else {
+                    arch.contains("Mainline")
+                },
+                "{text}"
+            );
+            assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{text}");
+            assert_ne!(
+                r.family,
+                Some(family(if c.cc == Cc::Gcc { Cc::Clang } else { Cc::Gcc })),
+                "{text}"
+            );
         }
-        assert_eq!(r.best() == Some(OptLevel::O0), level == OptLevel::O0, "{text}");
-        let arch = r.arch.unwrap_or("");
-        assert!(
-            if c.v6m {
-                arch == "ARMv6-M"
-            } else {
-                arch.contains("Mainline")
-            },
-            "{text}"
-        );
-        assert_eq!(verdict(&r, "-fropi"), yes_no(c.ropi), "{text}");
-        assert_ne!(
-            r.family,
-            Some(family(if c.cc == Cc::Gcc { Cc::Clang } else { Cc::Gcc })),
-            "{text}"
-        );
     }
 }
 
