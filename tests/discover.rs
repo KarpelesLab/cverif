@@ -470,54 +470,63 @@ fn sound(name: &str, b: &Build, o: &Outcome, s: &Score) {
     let _ = b;
 }
 
-/// (i) No symbol table at all, with the sources: the firmware image.  (One test per toolchain,
-/// so that they can run side by side.)
+/// (i) No symbol table at all, with the sources: the firmware image.  (One test per toolchain
+/// and level, so that they can run side by side.)
 #[test]
-fn stripped_firmware_is_rediscovered_gcc_m0() {
-    stripped_firmware(GCC_M0);
+fn stripped_firmware_is_rediscovered_gcc_m0_os() {
+    stripped_firmware(GCC_M0, "-Os");
 }
 
 #[test]
-fn stripped_firmware_is_rediscovered_gcc_m3() {
-    stripped_firmware(GCC_M3);
+fn stripped_firmware_is_rediscovered_gcc_m0_o2() {
+    stripped_firmware(GCC_M0, "-O2");
 }
 
 #[test]
-fn stripped_firmware_is_rediscovered_clang_m0() {
-    stripped_firmware(CLANG_M0);
+fn stripped_firmware_is_rediscovered_gcc_m3_os() {
+    stripped_firmware(GCC_M3, "-Os");
 }
 
-fn stripped_firmware(tc: Toolchain) {
+#[test]
+fn stripped_firmware_is_rediscovered_gcc_m3_o2() {
+    stripped_firmware(GCC_M3, "-O2");
+}
+
+#[test]
+fn stripped_firmware_is_rediscovered_clang_m0_os() {
+    stripped_firmware(CLANG_M0, "-Os");
+}
+
+#[test]
+fn stripped_firmware_is_rediscovered_clang_m0_o2() {
+    stripped_firmware(CLANG_M0, "-O2");
+}
+
+fn stripped_firmware(tc: Toolchain, level: &str) {
     let mut table = vec![HEADER.to_string()];
-    let mut ran = 0;
-    for level in ["-Os", "-O2"] {
-        let Some(b) = fw(tc, level, "stripped") else { continue };
-        let o = analyse_on(&b.bin, &[], &[corpus().join("link/fw")], false, Some(tc.cpu));
-        let s = score(&b, &o);
-        let name = format!("fw {}{level}", tc.name);
-        table.push(row(&name, &s));
-        eprintln!("{}", table.last().unwrap());
-        sound(&name, &b, &o, &s);
-        assert!(o.d.vectors.is_some(), "{name}: vector table not recognised");
-        // The floor: most functions are found from the vector table alone, and the larger
-        // part of the source is matched by proof.
-        assert!(
-            ratio(s.hit, s.truth_starts) >= 0.7,
-            "{name}: start recall {} of {}",
-            s.hit,
-            s.truth_starts
-        );
-        assert!(ratio(s.both, s.true_code) >= 0.85, "{name}: code byte recall");
-        assert!(s.proved >= 10, "{name}: only {} functions matched and proved", s.proved);
-        let r = o.report.as_ref().unwrap();
-        assert!(proved_set(r).len() >= 10, "{name}: {:?}", proved_set(r));
-        // Every proved match carries the name of a function the ELF file has at that address
-        // (or one with identical code).
-        ran += 1;
-    }
-    if ran > 0 {
-        eprintln!("\n{}\n", table.join("\n"));
-    }
+    let Some(b) = fw(tc, level, "stripped") else { return };
+    let o = analyse_on(&b.bin, &[], &[corpus().join("link/fw")], false, Some(tc.cpu));
+    let s = score(&b, &o);
+    let name = format!("fw {}{level}", tc.name);
+    table.push(row(&name, &s));
+    eprintln!("{}", table.last().unwrap());
+    sound(&name, &b, &o, &s);
+    assert!(o.d.vectors.is_some(), "{name}: vector table not recognised");
+    // The floor: most functions are found from the vector table alone, and the larger
+    // part of the source is matched by proof.
+    assert!(
+        ratio(s.hit, s.truth_starts) >= 0.7,
+        "{name}: start recall {} of {}",
+        s.hit,
+        s.truth_starts
+    );
+    assert!(ratio(s.both, s.true_code) >= 0.85, "{name}: code byte recall");
+    assert!(s.proved >= 10, "{name}: only {} functions matched and proved", s.proved);
+    let r = o.report.as_ref().unwrap();
+    assert!(proved_set(r).len() >= 10, "{name}: {:?}", proved_set(r));
+    // Every proved match carries the name of a function the ELF file has at that address
+    // (or one with identical code).
+    eprintln!("\n{}\n", table.join("\n"));
 }
 
 /// The table `--emit-symbols` writes, read back: every name carries how it was obtained, a
