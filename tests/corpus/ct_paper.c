@@ -5,13 +5,21 @@
  * that is not.  The helpers are those of the libraries the paper cites (BearSSL inner.h,
  * HACL* FStar_UInt, BoringSSL constant_time_*, Botan donna128), marked constant time so that a
  * build that does not inline them (-O0, -Os) is checked as a caller of constant-time callees.
+ * With BB_UNMARKED_HELPERS defined (for cverif only: a compiler sees no marks either way) they
+ * are not marked, and cverif checks them as constant time for what their callers give them.
  * dc_* functions declassify (DECLASSIFY of cverif.h). */
 #include <stddef.h>
 #include <stdint.h>
 #include "cverif.h"
 
+#ifdef BB_UNMARKED_HELPERS
+#define HCT
+#else
+#define HCT CT
+#endif
+
 /* ---- Listing 1b: select with a mask (cryptocoding) ----------------------------------- */
-static inline CT uint32_t create_bitmask(SECRET uint32_t bit)
+static inline HCT uint32_t create_bitmask(SECRET uint32_t bit)
 {
     return 0u - ((bit | (0u - bit)) >> 31);
 }
@@ -30,7 +38,7 @@ CT uint32_t bb_ct_sel_s(SECRET uint32_t x, SECRET uint32_t y, SECRET uint32_t bi
 }
 
 /* ---- Listing 2: HACL* cmovznz4 (P-256) ------------------------------------------------- */
-static inline CT uint32_t eq_mask(SECRET uint32_t a, SECRET uint32_t b)   /* FStar_UInt32_eq_mask */
+static inline HCT uint32_t eq_mask(SECRET uint32_t a, SECRET uint32_t b)   /* FStar_UInt32_eq_mask */
 {
     uint32_t x = a ^ b;
     uint32_t minus_x = ~x + 1u;
@@ -56,7 +64,7 @@ CT void bb_cmovznz1(SECRET uint32_t cin, const uint32_t *SECRET x, const uint32_
 }
 
 /* 64-bit limbs, as HACL* P-256 has them (uint64_t on a 32-bit core). */
-static inline CT uint64_t eq_mask64(SECRET uint64_t a, SECRET uint64_t b)
+static inline HCT uint64_t eq_mask64(SECRET uint64_t a, SECRET uint64_t b)
 {
     uint64_t x = a ^ b;
     uint64_t minus_x = ~x + 1u;
@@ -103,33 +111,33 @@ CT uint64_t bb_donna128_add_hi(SECRET uint64_t al, SECRET uint64_t ah, SECRET ui
 }
 
 /* ---- Listing 5: BearSSL check_scalar (ec_p256_m31.c) ---------------------------------- */
-static inline CT uint32_t NOT(SECRET uint32_t ctl) { return ctl ^ 1; }
-static inline CT uint32_t GT(SECRET uint32_t x, SECRET uint32_t y)
+static inline HCT uint32_t NOT(SECRET uint32_t ctl) { return ctl ^ 1; }
+static inline HCT uint32_t GT(SECRET uint32_t x, SECRET uint32_t y)
 {
     uint32_t z = y - x;
     return (z ^ ((x ^ y) & (x ^ z))) >> 31;
 }
-static inline CT int32_t CMP(SECRET uint32_t x, SECRET uint32_t y)
+static inline HCT int32_t CMP(SECRET uint32_t x, SECRET uint32_t y)
 {
     return (int32_t)GT(x, y) | -(int32_t)GT(y, x);
 }
-static inline CT uint32_t EQ0(SECRET int32_t x)
+static inline HCT uint32_t EQ0(SECRET int32_t x)
 {
     uint32_t q = (uint32_t)x;
     return ~(q | -q) >> 31;
 }
-static inline CT uint32_t NEQ(SECRET uint32_t x, SECRET uint32_t y)
+static inline HCT uint32_t NEQ(SECRET uint32_t x, SECRET uint32_t y)
 {
     uint32_t q = x ^ y;
     return (q | -q) >> 31;
 }
-static inline CT uint32_t LT0(SECRET int32_t x) { return (uint32_t)x >> 31; }
-static inline CT uint32_t EQ(SECRET uint32_t x, SECRET uint32_t y)
+static inline HCT uint32_t LT0(SECRET int32_t x) { return (uint32_t)x >> 31; }
+static inline HCT uint32_t EQ(SECRET uint32_t x, SECRET uint32_t y)
 {
     uint32_t q = x ^ y;
     return NOT((q | -q) >> 31);
 }
-static inline CT uint32_t MUX(SECRET uint32_t ctl, SECRET uint32_t x, SECRET uint32_t y)
+static inline HCT uint32_t MUX(SECRET uint32_t ctl, SECRET uint32_t x, SECRET uint32_t y)
 {
     return y ^ (-ctl & (x ^ y));
 }
@@ -224,8 +232,8 @@ CT void bb_mul_comba2(uint32_t *SECRET r, const uint32_t *SECRET a, const uint32
 }
 
 /* ---- Listing 7: BoringSSL fiat_p256_point_add, the "nontrivial double" test ------------- */
-static inline CT uint32_t constant_time_msb_w(SECRET uint32_t a) { return 0u - (a >> 31); }
-static inline CT uint32_t constant_time_is_zero_w(SECRET uint32_t a)
+static inline HCT uint32_t constant_time_msb_w(SECRET uint32_t a) { return 0u - (a >> 31); }
+static inline HCT uint32_t constant_time_is_zero_w(SECRET uint32_t a)
 {
     return constant_time_msb_w(~a & (a - 1));
 }
@@ -241,11 +249,11 @@ CT uint32_t bb_is_nontriv_double(SECRET uint32_t xneq, SECRET uint32_t yneq, SEC
 }
 
 /* ---- Botan hex_decode: character classification with masks ----------------------------- */
-static inline CT uint32_t ct_is_lt(SECRET uint32_t a, SECRET uint32_t b)
+static inline HCT uint32_t ct_is_lt(SECRET uint32_t a, SECRET uint32_t b)
 {
     return 0u - ((a ^ ((a ^ b) | ((a - b) ^ b))) >> 31);
 }
-static inline CT uint32_t ct_in_range(SECRET uint32_t x, SECRET uint32_t lo, SECRET uint32_t hi)
+static inline HCT uint32_t ct_in_range(SECRET uint32_t x, SECRET uint32_t lo, SECRET uint32_t hi)
 {
     return ~ct_is_lt(x, lo) & ct_is_lt(x, hi + 1);
 }

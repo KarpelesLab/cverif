@@ -1130,12 +1130,15 @@ under the source's defined-behaviour preconditions:
 3. instructions whose time depends on their operands get no operand that depends on the secrets
    (see the timing model below);
 4. a call passes nothing that depends on the secrets, as an argument or as the target, and no
-   pointer into secret memory, unless the callee is a function marked constant time and the
-   parameter receiving it is secret there (the caller's claim then rests on the callee's, as the
-   report says), or the callee is `memcpy`, `memmove`, `memset` or their `__aeabi_` forms, which
-   may copy or fill secret bytes but must get public addresses and lengths.  Every other run-time
-   routine of the compiler (division, 64-bit arithmetic, soft float, bit counts) is taken to be
-   variable time: libgcc's are.
+   pointer into secret memory, and leaves no secret in memory where the callee can read it,
+   unless the callee's code is in the image: it is then checked as constant time for what the
+   call gives it (see [Functions given secrets](#functions-given-secrets); the caller's claim
+   rests on the callee's, as the report says).  A function whose code is not here may be given
+   secrets if it is marked constant time and the parameters receiving them are secret there;
+   `memcpy`, `memmove`, `memset` and their `__aeabi_` forms may copy or fill secret bytes but
+   must get public addresses and lengths.  Every other run-time routine of the compiler
+   (division, 64-bit arithmetic, soft float, bit counts) is taken to be variable time: libgcc's
+   are.
 
 "Independent" is decided exactly, by self-composition: a second copy of the secret inputs is
 made (secret symbols renamed, secret memory read from a memory of its own) and the term is
@@ -1149,7 +1152,8 @@ What is secret: the value of a secret parameter that is not a pointer; every byt
 through an address computed from a secret pointer (the whole object is unknown, so any load
 based on the pointer reads secret memory); the contents of a secret object; anything computed
 from these, including values stored to memory and loaded back; after a call that was given
-secrets, its results and all of memory.
+secrets, its results, and all of memory unless the callee is checked here and stores nothing
+that depends on its secrets outside its own frame (see below).
 
 ### Results
 
@@ -1173,13 +1177,61 @@ verdict:         CT-VIOLATION - a function marked constant time is not
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
-* The JSON entry of a marked function has `"constant_time": {"claim": "proved" | "bounded" |
+* The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
-  "violation": {"reason", "address", "symbol", "symbol_offset", "file", "line", "witness"}}`.
+  "checked_for": [callers], "violation": {"reason", "address", "symbol", "symbol_offset",
+  "file", "line", "witness"}}` (`"checked_for"` only for a function checked for the secrets
+  its callers give it, see below).
 
 A function given secrets by a marked caller that is itself a violation makes the caller one
-("gives secrets to f, which is not constant time"); one that is not proved constant time is
-named on the caller's line (`[constant time, provided f: bounded is]`).
+("gives secrets to f, which is not constant time"); one that is only bounded or not established
+makes the caller's verdict as weak (`BOUNDED ... constant time provided f: bounded is`,
+`INCONCLUSIVE`), repeated along chains of calls.  A callee marked constant time whose code is
+not in the image is named on the caller's line (`[constant time, provided f: not verified is]`).
+
+### Functions given secrets
+
+Constant-time code calls helpers that are not marked: masks, comparisons, field arithmetic.
+Where the binary keeps such a call (`-O0`, `-Os`, a function too large to inline) and the call
+gives the helper secrets, cverif checks the helper as constant time itself, for what that call
+gives it: the parameters whose values depend on the secrets there, the pointers into secret
+memory, and every byte of memory when the caller left secrets where the helper can read them (a
+public object, a local object whose address the helper can know) or an earlier call may have.
+The helper's own calls are checked the same way, to any depth; a recursive helper rests on
+itself, by induction on the depth of the calls.  A marked function given more than its marks
+name is checked for that too.  When the program has secret objects, a helper may read them
+wherever it is called from: every helper a constant-time function calls is then checked, and
+its results are secret.
+
+```
+PROVED       h_mix                     16 bytes     1 paths       0 ms  [constant time, checked for caller ct_calls_mix, ct_then_ext]
+PROVED       ct_calls_mix              10 bytes     1 paths       0 ms  [constant time]
+CT-VIOLATION h_lookup                  14 bytes     1 paths       0 ms  the address of a 1-byte load depends on secrets at 0x10020 <h_lookup+0x6> (source ct_callees.c:45): 0x10265 with secret i = 0x1; 0x10264 with secret i = 0x0
+CT-VIOLATION leak_calls_lookup         12 bytes     1 paths       0 ms  gives secrets to h_lookup, which is not constant time for the secrets its callers give it: the address of a 1-byte load depends on secrets at 0x10020 <h_lookup+0x6> (source ct_callees.c:45): 0x10265 with secret i = 0x1; 0x10264 with secret i = 0x0
+```
+
+The JSON entry of such a helper names its callers (`"checked_for"` in `"constant_time"`).  A
+helper called from several places is checked once, for everything its callers give it together
+(the union): one that leaks only for a secret one caller gives it makes every caller that gives
+it secrets a violation, a false alarm for the others but never a wrong proof.
+
+What memory holds after such a call: a callee that stores no value that depends on its secrets
+outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;
+its results are secret.  Any other call given secrets (a callee that stores one in a public
+object or through a pointer it is given, a function whose code is not here, `memcpy` given
+secret bytes) makes all of memory secret from then on.  Which callees store secrets is what
+their own checks say; a caller verified on the assumption that a callee does not is verified
+again if it does.
+
+Not checked: functions whose code is not in the image (external functions, the C library, the
+compiler's run-time routines such as `__aeabi_lmul`), routines written in assembly, functions
+the linker may replace (weak), and a name several static functions share.  Secrets given to
+them, as arguments or in memory they may read, are violations unless the function is marked
+constant time for them or is one of the memory routines above.
+
+`--no-ct-callees` turns the checking of callees off: a call that gives secrets to a function
+that is not marked is a violation (as is a call made while memory may hold secrets, unless the
+callee is `memcpy` or the like), and every call given secrets makes all of memory secret.
 
 **Loops.**  Loops explored to a bound give a bounded claim.  A loop proved by induction
 (see [How it works](#how-it-works)) is constant time for every iteration only if the induction
@@ -1235,16 +1287,23 @@ bits and are never variable.
   public ones; a pointer stored inside a secret object is itself secret, so code that follows it
   is reported.  An index into an image object that cverif cannot attribute to an object counts
   as a read of secret memory when there are secret objects.
-* After a call that was given secrets (to a constant-time function or to `memcpy`), all of
-  memory is treated as secret: later loads through public pointers then count as secret values.
-* An external function is assumed to read secret memory only through its arguments (checked);
-  secrets it reaches by other means are not seen.  The library routines accepted with secret
-  contents (`memcpy`, `memmove`, `memset`) are trusted by name not to depend on contents.
+* After a call that was given secrets and may leave them in memory (see
+  [Functions given secrets](#functions-given-secrets)), all of memory is treated as secret:
+  later loads through public pointers then count as secret values, and a helper called later
+  is checked with all of memory secret, which may be a false alarm.
+* A function whose code is not here is assumed to read secret objects only through its
+  arguments (and, with `--no-ct-callees`, so is every callee that is not marked).
+* A callee is taken to read its caller's frame only through the addresses it is given, as its
+  source does: secrets the caller keeps in locals whose address does not escape (`-O0` spills
+  every value) are not counted as memory the callee may read.  The library routines accepted
+  with secret contents (`memcpy`, `memmove`, `memset`) are trusted by name not to depend on
+  contents.
 * A secret object in read-only memory is `UNSUPPORTED`: its contents are constants to the analysis.
 * Calls to functions verified on their own are compared as calls (see the MicroPython section):
   a constant-time caller that gives secrets to such a function rests on that function's own
-  constant-time claim, which the report names; secrets given to a function that is not marked
-  constant time, or that is and is not, make the caller a violation.
+  constant-time claim, which the report names; secrets given to a function that is not
+  constant time for them make the caller a violation.  A helper is checked once for all its
+  callers together (see above).
 * The claim covers the paths the equivalence proof explores; a `BOUNDED` function has a bounded
   claim, and a function that is not proved equivalent no claim.
 * A function whose selects on secrets the equivalence proof cannot follow (a stack address

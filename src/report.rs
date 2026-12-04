@@ -395,6 +395,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 );
             }
             o.push(']');
+            if !ct.checked_for.is_empty() {
+                let list: Vec<String> = ct.checked_for.iter().map(|c| json_str(c)).collect();
+                let _ = write!(o, ",\"checked_for\":[{}]", list.join(","));
+            }
             if let Some(v) = &ct.violation {
                 let _ = write!(
                     o,

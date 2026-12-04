@@ -279,10 +279,16 @@ CT int32_t cand_cneg(SECRET int32_t x, SECRET uint32_t bit)
 
 /* ---- calls, secret objects, loops ------------------------------------------------------------ */
 
-/* Not marked constant time. */
+/* Not marked constant time: checked as constant time for what its callers give it. */
 __attribute__((noinline)) uint32_t plain_helper(uint32_t x)
 {
     return x * 3 + 1;
+}
+
+/* Not marked, and not constant time for a secret argument. */
+__attribute__((noinline)) uint32_t plain_lookup_helper(uint32_t x)
+{
+    return sbox[(x >> 1) & 0x7f];
 }
 
 /* Secrets given to a constant-time function, for its secret parameters. */
@@ -291,10 +297,17 @@ CT uint32_t ct_calls_ct(SECRET uint32_t c, SECRET uint32_t a, uint32_t b)
     return ct_select(c & 1, a, b) ^ 1;
 }
 
-/* Secrets given to a function that is not known to be constant time. */
-CT uint32_t leak_calls_plain(SECRET uint32_t a)
+/* Secrets given to a function that is not marked: constant time for what it is given (and a
+   violation under --no-ct-callees). */
+CT uint32_t ct_calls_plain(SECRET uint32_t a)
 {
     return plain_helper(a) + 1;
+}
+
+/* Secrets given to a function that is not marked and not constant time. */
+CT uint32_t leak_calls_plain(SECRET uint32_t a)
+{
+    return plain_lookup_helper(a) + 1;
 }
 
 /* Secret contents of an object. */
@@ -311,6 +324,31 @@ CT uint32_t ct_key_diff(const uint8_t *in)
 CT uint32_t leak_key_index(void)
 {
     return sbox[device_key[3]];
+}
+
+/* Functions that are not marked read the secret object: checked for their callers, which give
+   them no secret argument, and their results are secret. */
+__attribute__((noinline)) uint32_t key_byte_helper(uint32_t i)
+{
+    return device_key[i & 15];
+}
+
+CT uint32_t leak_key_result(void)
+{
+    return sbox[key_byte_helper(2)];
+}
+
+__attribute__((noinline)) uint32_t key_test_helper(void)
+{
+    uint32_t r = 0;
+    for (int i = 0; i < 16 && device_key[i]; i++)
+        r++;
+    return r;
+}
+
+CT uint32_t leak_key_callee(void)
+{
+    return key_test_helper() + 1;
 }
 
 /* Marked on the command line only: --constant-time plain_lookup:k --secret session_nonce. */

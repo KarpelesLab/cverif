@@ -1484,6 +1484,9 @@ impl Machine {
         }
         self.check_stack_write(ctx, addr, size);
         self.trace_stack(ctx, addr, size, true);
+        if let Some(ct) = &self.ct {
+            ct.borrow_mut().stored(ctx, addr, val);
+        }
         ctx.mem_write(&mut self.mem, addr, size, val);
     }
 

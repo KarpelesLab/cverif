@@ -14,7 +14,11 @@
 //! 3. no instruction whose latency depends on its operands gets an operand that depends on the
 //!    secrets (`SDIV`/`UDIV`, and the long multiplies of the Cortex-M3);
 //! 4. a call passes secrets only to a function that is itself constant time with respect to
-//!    the parameters receiving them, or to `memcpy`/`memmove`/`memset` (contents only).
+//!    the parameters receiving them, or to `memcpy`/`memmove`/`memset` (contents only), and
+//!    leaves no secret in memory the callee can read unless the callee is constant time with
+//!    all of memory secret.  A callee whose code is in the image is checked for exactly that,
+//!    with the secrets the call gives it (see [`Checker::call_body`]; the driver checks it,
+//!    `verify::ct_hooks::ct_auto`).
 //!
 //! "Independent" is proved exactly, by self-composition: a second copy of every secret input
 //! is made (secret symbols renamed, secret memory read from a memory of its own) and the term
@@ -27,7 +31,8 @@
 //! pointer, every byte loaded through an address computed from it (the pointer value itself
 //! is public); the contents of a secret object; what is computed from these, including what
 //! the function stores and loads back (the terms carry it); after a call that was given
-//! secrets, its results and all of memory.  Everything else is public: in particular a public
+//! secrets, its results, and all of memory unless the callee is checked not to store secrets
+//! outside its frame (see [`Checker::clean_results`]).  Everything else is public: in particular a public
 //! pointer is assumed not to point into secret memory.
 
 use crate::c::ast::Program;
@@ -36,7 +41,7 @@ use crate::sym::{Ctx, UNINIT_EPOCH};
 use crate::term::{Env, Node, T};
 use crate::thumb::arch::{Arch, Core, Profile};
 use crate::thumb::decode::Op;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -51,6 +56,10 @@ pub struct Options {
     pub funcs: Vec<(String, Vec<String>)>,
     /// `--secret OBJECT`: an object whose contents are secret.
     pub secrets: Vec<String>,
+    /// `--no-ct-callees`: a function with code in the image that is given secrets is not
+    /// checked as constant time for them; the call is then a violation unless the callee is
+    /// marked (the behaviour before such callees were checked).
+    pub no_callees: bool,
 }
 
 /// The timing model that applies to a core.  Taken from the cycle tables of the Technical
@@ -194,12 +203,69 @@ pub struct Mark {
     pub pointee: bool,
 }
 
+impl Mark {
+    fn union(self, o: Mark) -> Mark {
+        Mark {
+            value: self.value || o.value,
+            pointee: self.pointee || o.pointee,
+        }
+    }
+
+    fn covers(self, o: Mark) -> bool {
+        (self.value || !o.value) && (self.pointee || !o.pointee)
+    }
+}
+
+/// The secrets a call gives a function with code in the image: per parameter, whether its
+/// value and whether the memory it points to are secret, and whether the callee may find
+/// secrets anywhere in memory (the caller stored some where the callee can read them, or an
+/// earlier call that was given secrets may have).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Need {
+    pub marks: Vec<Mark>,
+    pub memory: bool,
+}
+
+impl Need {
+    /// Add what `o` gives.
+    pub fn union(&mut self, o: &Need) {
+        if self.marks.len() < o.marks.len() {
+            self.marks.resize(o.marks.len(), Mark::default());
+        }
+        for (m, &n) in self.marks.iter_mut().zip(&o.marks) {
+            *m = m.union(n);
+        }
+        self.memory |= o.memory;
+    }
+
+    /// Is everything `o` gives secret here as well?
+    pub fn covers(&self, o: &Need) -> bool {
+        (self.memory || !o.memory)
+            && (o.marks.iter().enumerate()).all(|(i, &n)| self.marks.get(i).copied().unwrap_or_default().covers(n))
+    }
+
+    /// Nothing secret.
+    pub fn is_empty(&self) -> bool {
+        !self.memory && self.marks.iter().all(|m| !m.value && !m.pointee)
+    }
+}
+
 /// What a program marks, located in the image.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Spec {
     pub timing: Timing,
     /// Constant-time functions by name, with the marks of their parameters.
     funcs: HashMap<String, Vec<Mark>>,
+    /// Functions checked with every byte of memory secret (see [`Need`]).
+    memory: HashSet<String>,
+    /// Functions with code in the image that may leave secrets in memory (see
+    /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
+    dirty: HashSet<String>,
+    /// Functions with code in the image that a call giving them secrets has checked as constant
+    /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
+    /// `--no-ct-callees`.
+    bodies: Option<HashMap<String, usize>>,
     /// Secret objects: (start, end, name).
     objects: Vec<(u32, u32, String)>,
     /// Other objects of the program and the image: (start, end).
@@ -326,6 +392,9 @@ impl Spec {
         Some(Spec {
             timing: Timing::of(&image.profile),
             funcs,
+            memory: HashSet::new(),
+            dirty: HashSet::new(),
+            bodies: None,
             objects,
             public,
             image: image_ranges,
@@ -335,6 +404,59 @@ impl Spec {
 
     pub fn is_ct(&self, name: &str) -> bool {
         self.funcs.contains_key(name)
+    }
+
+    /// The marks of a function marked constant time, as a [`Need`] it is checked for.
+    pub fn marked(&self, name: &str) -> Option<Need> {
+        let marks = self.funcs.get(name)?.clone();
+        Some(Need {
+            marks,
+            memory: self.memory.contains(name),
+        })
+    }
+
+    /// The functions whose code is in the image, by name with their number of parameters:
+    /// those a call that gives them secrets checks as constant time for what it gives them.
+    pub fn set_bodies(&mut self, bodies: HashMap<String, usize>) {
+        self.bodies = Some(bodies);
+    }
+
+    /// The number of parameters of `name` if it is a function a call giving it secrets checks
+    /// as constant time (see [`Checker::call_body`]).
+    pub fn body(&self, name: &str) -> Option<usize> {
+        self.bodies.as_ref()?.get(name).copied()
+    }
+
+    /// May a call to `name` that was given secrets leave secrets in memory?  Always for a
+    /// function whose code is not checked here.
+    pub fn is_dirty(&self, name: &str) -> bool {
+        self.body(name).is_none() || self.dirty.contains(name)
+    }
+
+    /// The same, with the functions of `dirty` taken to leave secrets in memory.
+    pub fn with_dirty(&self, dirty: &HashSet<String>) -> Spec {
+        let mut s = self.clone();
+        s.dirty.extend(dirty.iter().cloned());
+        s
+    }
+
+    /// The same, with the functions of `need` marked constant time for (at least) the secrets
+    /// listed there, in addition to their own marks.
+    pub fn with_callees(&self, need: &HashMap<String, Need>) -> Spec {
+        let mut s = self.clone();
+        for (name, n) in need {
+            let marks = s.funcs.entry(name.clone()).or_default();
+            let mut have = Need {
+                marks: std::mem::take(marks),
+                memory: false,
+            };
+            have.union(n);
+            *marks = have.marks;
+            if n.memory {
+                s.memory.insert(name.clone());
+            }
+        }
+        s
     }
 
     /// The checker for one attempt at proving function `fid`, given the symbolic arguments the
@@ -370,6 +492,9 @@ impl Spec {
             unknown: None,
             prov_fail: None,
             callees: BTreeSet::new(),
+            needs: BTreeMap::new(),
+            dirty: false,
+            assumed_clean: BTreeSet::new(),
             unsupported: None,
             steps: false,
             predicated: false,
@@ -417,6 +542,11 @@ impl Spec {
             if mark.pointee {
                 c.bases.extend(leaves.iter().copied());
             }
+        }
+        // Checked for a caller that may have left secrets anywhere in memory: every byte the
+        // function reads from memory it was not given (world memory from the entry on) is secret.
+        if self.memory.contains(&*f.name) {
+            c.from = Some(0);
         }
         c.entry = (c.secret.clone(), c.epochs.clone(), c.from);
         c.refresh(ctx);
@@ -505,6 +635,16 @@ pub struct Checker {
     pub prov_fail: Option<String>,
     /// Constant-time functions given secrets: the result rests on them.
     pub callees: BTreeSet<String>,
+    /// Functions with code in the image given secrets, with what they were given on any path:
+    /// they are to be checked as constant time for (at least) that.
+    pub needs: BTreeMap<String, Need>,
+    /// The function may leave secrets in memory its callers can read: it stored a value that
+    /// depends on the secrets outside its own frame, or called a function given secrets that
+    /// may (see [`Checker::stored`]).
+    pub dirty: bool,
+    /// Functions given secrets that were taken not to leave secrets in memory: the result
+    /// rests on their checks saying so.
+    pub assumed_clean: BTreeSet<String>,
     pub unsupported: Option<String>,
     /// Loop steps were checked (a proof by induction).
     pub steps: bool,
@@ -971,9 +1111,134 @@ impl Checker {
         passed
     }
 
+    /// A call to `callee`, a function whose code is in the image and has `nparams` parameters:
+    /// what the call gives it is recorded (see [`Need`]) instead of being required to be
+    /// public, and the result rests on `callee` being constant time for that.  `memory`: the
+    /// callee may find secrets in memory (see [`Checker::secret_in_memory`]).  Returns whether
+    /// it was given secrets: its results are then secret.
+    ///
+    /// Soundness.  The time of the call is that of the callee's code run on what the call
+    /// gives it: its arguments and the memory it reads.  The callee is checked, on its own
+    /// code, to take a time that depends on nothing but what it is given as public: the
+    /// arguments not marked here, the memory not behind a pointer marked here, when `memory`
+    /// does not hold, and not in a secret object.  Each argument marked public here is
+    /// proved independent of the secrets on this path (a value the prover cannot decide is
+    /// marked secret), and a pointer argument that may point into secret memory (the term
+    /// shows it) has its memory marked; any secret this function stored where the callee may
+    /// read it, or an earlier call given secrets, marks all of memory.  So two runs of this
+    /// function that are on the same path here give the callee inputs it treats as equal, and
+    /// spend the same time in it, provided it is proved constant time for (a superset of)
+    /// these marks, which is what the result rests on.  A call that gives nothing secret
+    /// gives two runs the same inputs: the same time without any check, unless the program has
+    /// secret objects, which the callee may read wherever it is called from: it is then
+    /// checked (with no parameter secret) and its results are secret.  Arguments past the
+    /// callee's parameters (variable arguments) must be public.
+    pub fn call_body(
+        &mut self,
+        ctx: &mut Ctx,
+        at: u32,
+        callee: &str,
+        args: &[T],
+        nparams: usize,
+        memory: bool,
+    ) -> bool {
+        let mut need = Need {
+            marks: vec![Mark::default(); nparams],
+            memory,
+        };
+        for (i, &v) in args.iter().enumerate() {
+            if i >= nparams {
+                let n = i + 1;
+                self.require(ctx, v, at, Show::Value, &|| {
+                    format!("argument {n} (a variable argument) of the call to {callee} depends on secrets")
+                });
+                continue;
+            }
+            need.marks[i] = Mark {
+                value: !self.independent(ctx, v),
+                pointee: self.points_secret(ctx, v),
+            };
+        }
+        // (With secret objects, the callee may read them whatever it is given.)
+        if need.is_empty() && self.spec.objects.is_empty() {
+            return false;
+        }
+        self.callees.insert(callee.to_string());
+        self.needs.entry(callee.to_string()).or_default().union(&need);
+        true
+    }
+
+    /// May a callee find secrets in memory: every byte of memory is secret after a call that
+    /// may have left secrets there (or in a snapshot a loop step stores secrets to), or a
+    /// value that depends on the secrets was stored (`writes`: address and value) anywhere but
+    /// in secret memory (where a pointer marked secret shows it).  `contents`: other values the
+    /// callee can read (the contents of the local objects whose addresses it can know).
+    pub fn secret_in_memory(&mut self, ctx: &mut Ctx, writes: &[(T, T)], contents: &[T]) -> bool {
+        // (Including a snapshot made secret by a loop step that stores secrets.)
+        if self.world_secret() || !self.epochs.is_empty() {
+            return true;
+        }
+        writes
+            .iter()
+            .any(|&(a, v)| self.mentions(ctx, v) && !self.points_secret(ctx, a))
+            || contents.iter().any(|&v| self.mentions(ctx, v))
+    }
+
+    /// The call to `callee` at `at`, which reads memory that may hold secrets (see
+    /// [`Checker::secret_in_memory`]), cannot be relied on: `callee` is not checked for that.
+    pub fn memory_to(&mut self, at: u32, callee: &str) {
+        if self.done() {
+            return;
+        }
+        let reason = format!(
+            "the call to {callee} may read secrets from memory (stored there by this function, or by a call it gave secrets to), and {callee} is not checked as constant time for that"
+        );
+        self.fail(reason, at, "any input".into(), None);
+    }
+
+    /// The function stores `val` at `addr`.  A value that depends on the secrets stored
+    /// anywhere but in a private object (its own frame and locals, dead once it returns)
+    /// makes the function one that may leave secrets in memory for its callers.
+    pub fn stored(&mut self, ctx: &mut Ctx, addr: T, val: T) {
+        if !self.dirty && ctx.region(addr).is_none() && self.mentions(ctx, val) {
+            self.dirty = true;
+        }
+    }
+
+    /// A call to a function whose code is checked here (see [`Checker::call_body`]) was
+    /// given secrets, and the function is taken not to leave secrets in memory: what it
+    /// returns (`results`) is secret, memory is not (unless it was already).
+    ///
+    /// Soundness.  The callee is checked, for (a superset of) the secrets this call gives it,
+    /// to store no value that depends on them outside its own frame, nor to call a function
+    /// given secrets that may (the result rests on that: `assumed_clean`).  Its stores are
+    /// then of values that depend only on what it treats as public, which this function
+    /// treats as public too (the callee's secrets include all this call gives it), at
+    /// addresses independent of the secrets (proved in the callee): the two runs leave the
+    /// same bytes at the same places, and memory that was public before the call is public
+    /// after it.  Secret memory (behind a secret pointer, a secret object) stays secret: it
+    /// is told by its address.  Memory that was secret everywhere before the call (`from`)
+    /// stays so.
+    pub fn clean_results(&mut self, ctx: &mut Ctx, callee: &str, results: &[T], havoc: &[u32]) {
+        self.assumed_clean.insert(callee.to_string());
+        for &r in results {
+            self.secret.extend(sym_leaves(ctx, r));
+        }
+        self.epochs.extend(havoc.iter().copied());
+        self.refresh(ctx);
+    }
+
+    /// Every byte of memory is secret from snapshot `epoch` on.
+    pub fn world_secret_from(&mut self, ctx: &mut Ctx, epoch: u32) {
+        self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
+        self.refresh(ctx);
+    }
+
     /// A call was given secrets: what it returns (`results`, symbols of the first copy) and all of
     /// memory from snapshot `epoch` on are secret.
     pub fn secret_results(&mut self, ctx: &mut Ctx, results: &[T], epoch: u32, havoc: &[u32]) {
+        // (Secrets the callee may have left in memory stay there for this function's callers.)
+        self.dirty = true;
         for &r in results {
             self.secret.extend(sym_leaves(ctx, r));
         }
@@ -1254,6 +1519,16 @@ pub struct Outcome {
     pub source: Option<(String, u32)>,
     /// Constant-time functions this one gives secrets to: the claim rests on them.
     pub rests_on: Vec<(String, String)>,
+    /// Functions with code in the image this one gives secrets to, with what it gives them
+    /// (they are checked as constant time for it).
+    pub needs: Vec<(String, Need)>,
+    /// The callers that gave this function secrets, for which it was checked as constant time
+    /// (in addition to its own marks, if any).
+    pub checked_for: Vec<String>,
+    /// The function may leave secrets in memory (see [`Checker::dirty`]).
+    pub dirty: bool,
+    /// Callees taken not to leave secrets in memory (see [`Checker::assumed_clean`]).
+    pub assumed_clean: Vec<String>,
     /// Instructions were executed as selects and the equivalence proof did not succeed: its
     /// verdict is to be taken from a run without them.
     pub perturbed: bool,

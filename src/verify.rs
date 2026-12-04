@@ -2451,6 +2451,20 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         return Ok(false);
     }
     let n = n as u32;
+    if let Some(ct) = &job.ct {
+        // (Bytes that depend on the secrets copied out of the function's frame: see `ct::Checker::stored`.)
+        let mut ct = ct.borrow_mut();
+        if fill {
+            ct.stored(ctx, dst, arg);
+        } else if ctx.region(dst).is_none() && !ct.dirty {
+            for off in 0..n {
+                let a = ctx.tm.add_const(arg, off as u64);
+                let mut init = image_init(job.image, m.mem.epoch, None);
+                let v = ctx.mem_read(&m.mem, a, 1, &mut init);
+                ct.stored(ctx, dst, v);
+            }
+        }
+    }
     if fill {
         let byte = ctx.tm.trunc(arg, 8);
         mem_fill(ctx, &mut m.mem, dst, byte, n);
@@ -6963,6 +6977,21 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     let env = env;
+    // Functions given secrets by constant-time functions are checked as constant time for
+    // them where their code is here (see `ct_hooks::ct_auto`).
+    let with_bodies;
+    let opts = match &opts.ct_spec {
+        Some(spec) if !opts.ct.no_callees => {
+            let mut spec = (**spec).clone();
+            spec.set_bodies(ct_hooks::ct_bodies(prog, &env));
+            with_bodies = Options {
+                ct_spec: Some(std::sync::Arc::new(spec)),
+                ..opts.clone()
+            };
+            &with_bodies
+        }
+        _ => opts,
+    };
     let mut report = Report {
         no_snan: opts.no_snan,
         aliasing: match opts.aliasing {
@@ -7086,8 +7115,14 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         };
         verify_function(prog, image, &env, fid, &at)
     });
-    let fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
+    let mut fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
     outs.extend(copies);
+    if opts.ct_spec.is_some() && !opts.ct.no_callees {
+        let mut ats: Vec<Option<u32>> = (todo.iter().map(|_| None))
+            .chain(more.iter().map(|c| Some(c.0)))
+            .collect();
+        ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats);
+    }
     for (o, &fid) in outs.iter_mut().zip(&fids) {
         if o.report.given.is_none() {
             continue;

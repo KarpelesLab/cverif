@@ -75,13 +75,42 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         vals.push(v);
     }
     let spec = ct.spec().clone();
-    let (policy, is_ct) = crate::ct::call_policy(&spec, name, vals.len());
-    let args: Vec<(T, Arg)> = vals.into_iter().zip(policy).collect();
-    if !ct.call(ctx, m.at, name, &args) {
-        return;
-    }
-    if is_ct {
-        ct.callees.insert(name.to_string());
+    // memcpy and the like read memory through their pointers only, and their time does not
+    // depend on the bytes.  Any other callee may read what this function stored in memory,
+    // where it can find it: world memory, and the local objects whose addresses it may know.
+    let memory = crate::ct::mem_policy(name).is_none() && {
+        let writes: Vec<(T, T)> = (m.mem.world.iter().chain(&ev.writes))
+            .filter(|w| w.havoc.is_none())
+            .map(|w| (w.addr, w.val))
+            .collect();
+        let mut contents: Vec<T> = Vec::new();
+        for obj in &ev.escaped {
+            contents.extend(obj.pre.iter().filter_map(|p| p.2));
+            if let Some(d) = &obj.dynamic {
+                contents.extend(d.log.iter().filter(|w| w.havoc.is_none()).map(|w| w.val));
+            }
+        }
+        ct.secret_in_memory(ctx, &writes, &contents)
+    };
+    let body = spec.body(name);
+    if let Some(nparams) = body {
+        // A function whose code is here: checked as constant time for what it is given.
+        if !ct.call_body(ctx, m.at, name, &vals, nparams, memory) {
+            return;
+        }
+    } else {
+        let (policy, is_ct) = crate::ct::call_policy(&spec, name, vals.len());
+        let args: Vec<(T, Arg)> = vals.into_iter().zip(policy).collect();
+        let passed = ct.call(ctx, m.at, name, &args);
+        if memory {
+            ct.memory_to(m.at, name);
+        }
+        if !passed && !memory {
+            return;
+        }
+        if is_ct {
+            ct.callees.insert(name.to_string());
+        }
     }
     // What the callee returns or leaves behind is secret from now on.
     let mut results = Vec::new();
@@ -106,7 +135,15 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         results.extend(obj.post.iter().map(|p| p.2));
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
-    ct.secret_results(ctx, &results, ev.epoch + 1, &havoc);
+    if body.is_some() && !spec.is_dirty(name) {
+        ct.clean_results(ctx, name, &results, &havoc);
+        if memory {
+            // (What was secret in memory before the call still is.)
+            ct.world_secret_from(ctx, ev.epoch + 1);
+        }
+    } else {
+        ct.secret_results(ctx, &results, ev.epoch + 1, &havoc);
+    }
 }
 
 /// The checker for an attempt at function `fid`, if it is marked constant time.
@@ -135,6 +172,10 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         violation: None,
         source: None,
         rests_on,
+        needs: c.needs.iter().map(|(n, d)| (n.clone(), d.clone())).collect(),
+        checked_for: Vec::new(),
+        dirty: c.dirty,
+        assumed_clean: c.assumed_clean.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
     };
     let status = &mut out.report.status;
@@ -216,38 +257,100 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
 }
 
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
-/// time makes the caller a violation; one that is not proved so is named on the claim.
+/// time makes the caller a violation; one that is only bounded or not established makes the
+/// caller's claim (and its verdict, where it was PROVED) as weak; a callee that is marked but
+/// not verified here (code outside the image) is named on the claim.  Repeated until nothing
+/// changes, so that a chain of callees passes its verdict to the first caller.
 pub(super) fn ct_callees(report: &mut Report) {
-    let verdict: HashMap<String, (String, Option<String>)> = (report.funcs.iter())
-        .map(|f| {
+    // (Several copies of a function, `f @ 0x...`: the weakest verdict counts.)
+    fn base(n: &str) -> &str {
+        n.split_once(" @ 0x").map_or(n, |s| s.0)
+    }
+    fn rank(claim: &str) -> u8 {
+        match claim {
+            "proved" => 0,
+            "not verified" => 1,
+            "bounded" => 2,
+            "violation" => 4,
+            _ => 3,
+        }
+    }
+    loop {
+        let mut verdict: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for f in &report.funcs {
             let claim = match &f.constant_time {
                 Some(o) => o.claim.to_string(),
+                // (Verified without the constant-time check: a routine in assembly.)
+                None if matches!(f.status, Status::Proved | Status::Bounded(_)) => "not checked".into(),
                 None => f.status.label().to_lowercase(),
             };
             let violation = matches!(f.status, Status::CtViolation(_)).then(|| f.status.detail().to_string());
-            (f.name.clone(), (claim, violation))
-        })
-        .collect();
-    for f in &mut report.funcs {
-        let Some(o) = &mut f.constant_time else { continue };
-        if matches!(f.status, Status::Mismatch(_) | Status::CtViolation(_)) {
-            continue;
-        }
-        let mut bad = None;
-        for (name, state) in &mut o.rests_on {
-            match verdict.get(name) {
-                Some((_, Some(why))) => {
-                    bad.get_or_insert_with(|| format!("gives secrets to {name}, which is not constant time: {why}"));
-                    *state = "violation".into();
-                }
-                Some((claim, None)) => *state = claim.clone(),
-                None => *state = "not verified".into(),
+            let e = verdict
+                .entry(base(&f.name).to_string())
+                .or_insert_with(|| ("proved".into(), None));
+            if rank(&claim) > rank(&e.0) {
+                e.0 = claim;
+            }
+            if e.1.is_none() {
+                e.1 = violation;
             }
         }
-        if let Some(why) = bad {
-            f.status = Status::CtViolation(why);
-            o.claim = "violation";
-            o.note = "not constant time".into();
+        let mut changed = false;
+        for f in &mut report.funcs {
+            let Some(o) = &mut f.constant_time else { continue };
+            if matches!(f.status, Status::Mismatch(_) | Status::CtViolation(_)) {
+                continue;
+            }
+            let mut bad = None;
+            let mut weakest = 0u8;
+            let mut open = Vec::new();
+            for (name, state) in &mut o.rests_on {
+                match verdict.get(name.as_str()) {
+                    Some((_, Some(why))) => {
+                        let what = if o.needs.iter().any(|n| n.0 == *name) {
+                            "which is not constant time for the secrets its callers give it"
+                        } else {
+                            "which is not constant time"
+                        };
+                        bad.get_or_insert_with(|| format!("gives secrets to {name}, {what}: {why}"));
+                        *state = "violation".into();
+                    }
+                    Some((claim, None)) => *state = claim.clone(),
+                    None => *state = "not verified".into(),
+                }
+                let r = if *state == "not verified" { 0 } else { rank(state) };
+                if r > 0 {
+                    open.push(format!("{name}: {state}"));
+                }
+                weakest = weakest.max(r);
+            }
+            if let Some(why) = bad {
+                f.status = Status::CtViolation(why);
+                o.claim = "violation";
+                o.note = "not constant time".into();
+                changed = true;
+            } else if weakest == 2 && o.claim == "proved" {
+                o.claim = "bounded";
+                if f.status == Status::Proved {
+                    f.status = Status::Bounded(format!(
+                        "equivalence proved; constant time provided {} is",
+                        open.join(", ")
+                    ));
+                }
+                changed = true;
+            } else if weakest == 3 && matches!(o.claim, "proved" | "bounded") {
+                o.claim = "inconclusive";
+                if matches!(f.status, Status::Proved | Status::Bounded(_)) {
+                    f.status = Status::Inconclusive(format!(
+                        "constant time not established: it rests on {}",
+                        open.join(", ")
+                    ));
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -287,4 +390,207 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
     e.report.sat_calls += o.report.sat_calls;
     e.report.conflicts += o.report.conflicts;
     e
+}
+
+/// The functions a call giving them secrets checks as constant time (see
+/// [`crate::ct::Checker::call_body`]): those of the source whose code is in the image and is
+/// verified against it, by name with their number of parameters.  Not: a routine written in
+/// assembly, one the linker may replace (weak) or that is not part of this image, and a name
+/// that several functions share (which one a call reaches is not told by the name).
+pub(super) fn ct_bodies(prog: &Program, env: &CEnv) -> HashMap<String, usize> {
+    let mut out: HashMap<String, usize> = HashMap::new();
+    let mut shared: HashSet<String> = HashSet::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_none() {
+            continue;
+        }
+        let name = f.name.to_string();
+        let ok = env.func_addr[i].is_some()
+            && !f.opaque
+            && f.asm.is_none()
+            && !env.replaceable.get(i).copied().unwrap_or(false);
+        if !ok || out.insert(name.clone(), f.ty.params.len()).is_some() {
+            shared.insert(name);
+        }
+    }
+    for n in shared {
+        out.remove(&n);
+    }
+    out
+}
+
+/// Functions with code in the image that constant-time functions give secrets to are checked
+/// as constant time for the secrets they are given (`Outcome::needs`): each with the union of
+/// what all its callers give it, and its own marks if it has any.  That check gives needs of
+/// its own, so this is repeated until every function given secrets has been checked for (a
+/// superset of) all it is given; the marks only grow, so this ends.  A function that calls
+/// itself, or a cycle of them, is checked like any other and rests on itself: its time is
+/// independent of the secrets by induction on the depth of the calls, given that each call
+/// gives the callee no more secrets than it is checked for.
+///
+/// The same fixed point settles which functions may leave secrets in memory (`dirty`, see
+/// `ct::Checker::clean_results`): every function is first taken not to; a function whose check
+/// says it may joins the set, and every result that took a member not to (`assumed_clean`) is
+/// checked again with the larger set.  The set only grows, and a result checked with it takes
+/// none of its members not to, so this ends too; at the end, every callee a result took not
+/// to leave secrets has a check saying so.  (Bounded all the same: past `ROUNDS`, a result
+/// that rests on an assumption not settled is not established.)
+///
+/// `outs[i]` is the result for function `fids[i]`, at address `ats[i]` for a further copy; new
+/// results replace the old ones or are added (a callee that was not verified, under `--only`).
+pub(super) fn ct_auto(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    outs: &mut Vec<FuncOutcome>,
+    fids: &mut Vec<u32>,
+    ats: &mut Vec<Option<u32>>,
+) {
+    let Some(spec) = opts.ct_spec.clone() else { return };
+    fn base(n: &str) -> &str {
+        n.split_once(" @ 0x").map_or(n, |s| s.0)
+    }
+    let mut extra: HashMap<String, crate::ct::Need> = HashMap::new();
+    let mut dirty: HashSet<String> = HashSet::new();
+    let mut tried: HashSet<String> = HashSet::new();
+    let mut cur = spec.clone();
+    let mut rounds = 0;
+    const ROUNDS: usize = 64;
+    loop {
+        let mut want: BTreeMap<String, crate::ct::Need> = BTreeMap::new();
+        for o in outs.iter() {
+            for (n, d) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
+                want.entry(n.clone()).or_default().union(d);
+            }
+        }
+        let checked = |n: &str| (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some());
+        let grow: Vec<String> = (want.iter())
+            .filter(|(n, d)| !(cur.marked(n).is_some_and(|h| h.covers(d)) && (checked(n) || tried.contains(*n))))
+            .map(|(n, _)| n.clone())
+            .collect();
+        // The functions that may leave secrets in memory: by their checks, and every one
+        // given secrets that could not be checked.
+        let mut more = dirty.clone();
+        for o in outs.iter() {
+            if o.report.constant_time.as_ref().is_some_and(|c| c.dirty) {
+                more.insert(base(&o.report.name).to_string());
+            }
+        }
+        more.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        // Results that took one of them not to: checked again.
+        let again: Vec<usize> = (0..outs.len())
+            .filter(|&i| {
+                (outs[i].report.constant_time.iter())
+                    .flat_map(|c| &c.assumed_clean)
+                    .any(|n| more.contains(n))
+            })
+            .collect();
+        if grow.is_empty() && again.is_empty() && more == dirty {
+            break;
+        }
+        rounds += 1;
+        if rounds > ROUNDS {
+            for o in outs.iter_mut() {
+                let Some(c) = &mut o.report.constant_time else { continue };
+                let open = c.assumed_clean.iter().any(|n| more.contains(n))
+                    || (c.needs.iter()).any(|(n, d)| !cur.marked(n).is_some_and(|h| h.covers(d)));
+                if open && !matches!(o.report.status, Status::Mismatch(_) | Status::CtViolation(_)) {
+                    c.claim = "inconclusive";
+                    c.note = "constant time not established: the checks of its callees did not settle".into();
+                    o.report.status = Status::Inconclusive(c.note.clone());
+                }
+            }
+            break;
+        }
+        dirty = more;
+        for n in &grow {
+            extra.entry(n.clone()).or_default().union(&want[n]);
+            tried.insert(n.clone());
+        }
+        cur = std::sync::Arc::new(spec.with_callees(&extra).with_dirty(&dirty));
+        let with = Options {
+            ct_spec: Some(cur.clone()),
+            ..opts.clone()
+        };
+        let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
+        for n in &grow {
+            let Some(fid) = prog.funcs.iter().position(|f| *f.name == **n && f.body.is_some()) else {
+                continue;
+            };
+            let fid = fid as u32;
+            jobs.push((fid, None));
+            let mut copies: Vec<u32> = (env.copies.iter()).filter(|c| *c.1 == fid).map(|c| *c.0).collect();
+            copies.sort_unstable();
+            jobs.extend(copies.into_iter().map(|a| (fid, Some(a))));
+        }
+        jobs.sort_unstable();
+        jobs.dedup();
+        let idx: Vec<u32> = (0..jobs.len() as u32).collect();
+        let results = run_jobs(&idx, opts.jobs, |i| {
+            let (fid, at) = jobs[i as usize];
+            let o = Options { at, ..with.clone() };
+            if at.is_none() && env.clones.contains_key(&fid) {
+                verify_clone(prog, image, env, fid, &o)
+            } else {
+                verify_function(prog, image, env, fid, &o)
+            }
+        });
+        for ((fid, at), mut o) in jobs.into_iter().zip(results) {
+            match (0..fids.len()).find(|&i| fids[i] == fid && ats[i] == at) {
+                Some(i) => {
+                    // (A difference the first run settled otherwise, as one of the calling
+                    // conventions of `private_conventions`: the verdict on equivalence stands,
+                    // constant time is not established.)
+                    if matches!(o.report.status, Status::Mismatch(_))
+                        && !matches!(outs[i].report.status, Status::Mismatch(_))
+                    {
+                        let mut ct = o.report.constant_time.take();
+                        if let Some(c) = &mut ct {
+                            c.claim = "inconclusive";
+                            c.note = "constant time not checked: the binary differs from the source as verified alone"
+                                .into();
+                            c.violation = None;
+                            c.source = None;
+                        }
+                        o = FuncOutcome {
+                            report: FuncReport {
+                                constant_time: ct,
+                                ..outs[i].report.clone()
+                            },
+                            cov: std::mem::take(&mut outs[i].cov),
+                            bytes: std::mem::take(&mut outs[i].bytes),
+                        };
+                    }
+                    outs[i] = o;
+                }
+                None => {
+                    outs.push(o);
+                    fids.push(fid);
+                    ats.push(at);
+                }
+            }
+        }
+    }
+    // Who each function was checked for.
+    let mut callers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for o in outs.iter() {
+        for (n, _) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
+            callers.entry(n.clone()).or_default().insert(o.report.name.clone());
+        }
+    }
+    for o in outs.iter_mut() {
+        let base = base(&o.report.name).to_string();
+        let marked = spec.is_ct(&base);
+        let (Some(ct), Some(by)) = (&mut o.report.constant_time, callers.get(&base)) else {
+            continue;
+        };
+        ct.checked_for = by.iter().cloned().collect();
+        let list = ct.checked_for.join(", ");
+        ct.note = if marked {
+            format!("{}, checked for the secrets of caller {list} too", ct.note)
+        } else {
+            format!("{}, checked for caller {list}", ct.note)
+        };
+    }
 }

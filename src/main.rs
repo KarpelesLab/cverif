@@ -111,6 +111,9 @@ OPTIONS:
                            names or positions from 0) and the secret objects: what the CT and
                            SECRET annotations of include/cverif.h say in the source; may be repeated
     --secret <OBJECT>      The contents of this object are secret (may be repeated)
+    --no-ct-callees        Do not check the functions a constant-time function gives secrets
+                           to as constant time for them: such a call is a violation unless
+                           the callee is marked constant time
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
@@ -397,6 +400,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 };
                 a.opts.ct.funcs.push((name.to_string(), params));
             }
+            "--no-ct-callees" => a.opts.ct.no_callees = true,
             "--secret" => a
                 .opts
                 .ct

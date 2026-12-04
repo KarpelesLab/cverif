@@ -147,11 +147,11 @@ paper reports for LLVM 13–15 on other ISAs, in every release from 18 to 22.
 * **Declassified branches (L7) were not expressible** before this round: BoringSSL branches on a
   value it declassifies, and every build, good or bad, was a violation of the source's own branch.
   Fixed (see 4).
-* **Annotation burden.** Helpers must be marked `CT` with `SECRET` parameters.  With the helpers
-  unmarked (the first run of this review), every `-O0` build, and `-Os` builds where GCC does not
-  inline `ct_in_range`, are violations "argument 1 of the call to eq_mask depends on secrets": a
-  correct but unhelpful verdict.  A user who does not mark helpers gets false alarms, never a wrong
-  PROVED.
+* **Annotation burden** (fixed, see 4).  Helpers had to be marked `CT` with `SECRET`
+  parameters.  With the helpers unmarked (the first run of this review), every `-O0` build, and
+  `-Os` builds where GCC does not inline `ct_in_range`, were violations "argument 1 of the call
+  to eq_mask depends on secrets": false alarms, never a wrong PROVED.  Helpers are now checked
+  as constant time for what their callers give them.
 * **Library helpers are taken to be variable time.** `__aeabi_lmul` on ARMv6-M (a few `muls`) is
   reported without looking at its code.
 * **Cost when the loop does not close.** A violation found in the first loop iteration does not
@@ -168,7 +168,7 @@ paper reports for LLVM 13–15 on other ISAs, in every release from 18 to 22.
 |---|---|---|---|---|
 | 1 | Declassification (`DECLASSIFY(e)`), so that code like BoringSSL's point addition can be checked and the paper's L7 split branch told from a correct single branch | high: the only paper finding cverif could not express | medium | **done** |
 | 2 | The paper's examples as a regression corpus: compiled matrix with exact leak lists for gcc 16 / clang 22, and the paper's machine code as hand-written leaky implementations | high: guards every rule the paper exercises | low | **done** (`tests/ct_paper.rs`) |
-| 3 | Infer constant-time callees: a function with a body that a CT function gives secrets to is checked as CT for the parameters that receive them (sound: the caller already rests on the callee's verdict) | medium: removes the -O0/-Os annotation false alarms | medium (needs per-parameter propagation across verification order) | future |
+| 3 | Infer constant-time callees: a function with a body that a CT function gives secrets to is checked as CT for the parameters that receive them (sound: the caller already rests on the callee's verdict) | medium: removes the -O0/-Os annotation false alarms | medium (needs per-parameter propagation across verification order) | **done** (`--no-ct-callees` for the old behaviour) |
 | 4 | Sweep several compiler releases in the tests (LLVM 18–22 are installed here; tests use the `clang` on `PATH` only), e.g. an env var listing extra compilers, checking "decided" for unmeasured ones | medium: the paper's main lesson is that releases differ (clang 19 vs 18/20/22 on L7) | low | future |
 | 5 | Verify the timing of library helpers instead of refusing them by name (`__aeabi_lmul`, `__aeabi_uidiv` on v6-M), by running the constant-time check on their code in the image | medium for M0 users | medium | future |
 | 6 | Stop the equivalence proof early once a non-provisional violation is found, reporting "CT-VIOLATION (equivalence not established)" | low–medium (speed) | low, but changes the precedence rule | future |
@@ -200,3 +200,51 @@ Tests, `tests/ct_paper.rs` (corpus `tests/corpus/ct_paper.c`, `tests/corpus/ct_p
 * `compiled_{gcc,clang}_cortex_m{0,3}`: every function of every level is PROVED constant time or
   a violation; `dc_point_add_nd` (no declassification) always a violation; for GCC 16 and LLVM
   clang 22 the violations are exactly the table in the test.
+
+**Constant-time callees** (recommendation 3; `src/ct.rs` `Checker::call_body`,
+`src/verify/ct_hooks.rs` `ct_auto`).  A call in a constant-time function that gives secrets to a
+function whose code is in the image no longer needs the callee to be marked: what the call gives
+it is recorded per parameter (value secret, memory behind it secret) together with whether the
+callee may find secrets in memory (the caller stored one where the callee can read it, or an
+earlier call may have), and the callee is then checked as constant time for the union of what all
+its callers give it, its own calls in turn, to a fixed point (recursion included).  The caller's
+claim rests on the callee's: a violation of the callee is the caller's ("gives secrets to h_l1,
+which is not constant time for the secrets its callers give it: ..."), a bounded or unestablished
+callee makes the caller `BOUNDED` or `INCONCLUSIVE`, along whole chains.  The report says which
+functions were checked for which callers (`[constant time, checked for caller f]`,
+`"checked_for"` in the JSON).  Functions whose code is not here (externals, `__aeabi_*`) keep the
+old rule.  With the paper's helpers unmarked (`BB_UNMARKED_HELPERS`), every caller of every
+`-O0` and `-Os` build, GCC and clang, M0 and M3, gets the verdict it gets with the helpers marked
+(`tests/ct_paper.rs`, `unmarked_helpers_*`).
+
+Making the callee's check sound required two rules the old model lacked, and adding them showed
+that the old model gave wrong proofs, for marked callees as well:
+
+* *Secrets left in memory.*  A constant-time function that stored a secret in a public object and
+  then called a function reading it (`g = k; h();` with `h` branching on `g`), or passed a local
+  holding a secret to it, was `PROVED [constant time]`: calls were checked for their arguments
+  only.  A call now also sees what the caller left where the callee can read it (world memory
+  written since the last call, the contents of the locals whose addresses the callee can know,
+  and all of memory after a call that may have left secrets): a callee checked here is then
+  checked with all of memory secret, any other call is a violation.
+* *Secret objects read by callees.*  A function reading a `SECRET` object, called without secret
+  arguments, was taken to return public values: `if (get_key()) ...` was proved.  With secret
+  objects, every callee whose code is here is now checked, and its results are secret.
+
+Memory after a call that was given secrets was all secret, which with the first rule made every
+external call after a helper call a violation (BoringSSL's `point_double` after the
+`constant_time_is_zero_w` calls at `-O0`).  A callee whose check shows that it stores no value
+depending on its secrets outside its own frame (and calls nothing given secrets that may) now
+leaves memory as it was; callers are checked on that assumption first and checked again if a
+callee turns out to store secrets.  A further defect fixed on the way: a violation of a marked
+callee two calls down did not reach the first caller (the verdicts of callees were passed on in
+one round).
+
+Tests, `tests/ct.rs` `callees_{gcc,clang}` (corpus `tests/corpus/ct_callees.c`, `-O0 -O1 -O2
+-Os`): helpers proved for their callers, chains and recursion (a leaking helper two levels down,
+a leaking recursive helper), an external callee, the memory cases (a helper storing the secret
+in a public object followed by an external call and by a load indexed by that object, a public
+pointer given to a helper that stores a secret through it, a caller storing a secret a helper
+branches on), and the mutant where a second caller gives a helper a secret in the parameter for
+which it is not constant time: the helper and both its callers are violations (the union: a false
+alarm for the first caller, never a wrong proof).  `--no-ct-callees` gives the old violations.

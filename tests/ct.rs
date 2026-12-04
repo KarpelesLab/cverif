@@ -59,13 +59,19 @@ impl Cc {
     /// Build `src` to an object: with debug information (for the source lines of violations)
     /// and with every warning an error (the annotations must cost nothing to a compiler).
     fn try_compile(&self, src: &Path, cpu: &str, level: &str) -> Result<PathBuf, String> {
+        self.try_compile_with(src, cpu, level, &[])
+    }
+
+    /// The same with macros defined (`-D`).
+    fn try_compile_with(&self, src: &Path, cpu: &str, level: &str, defines: &[&str]) -> Result<PathBuf, String> {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
         std::fs::create_dir_all(&dir).unwrap();
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let obj = dir.join(format!("{stem}-{}-{cpu}{level}.o", self.name));
+        let tag: String = defines.iter().map(|d| format!("-{d}")).collect();
+        let obj = dir.join(format!("{stem}{tag}-{}-{cpu}{level}.o", self.name));
         let part = dir.join(format!(
-            "{stem}-{}-{cpu}{level}.{}.{}.part",
+            "{stem}{tag}-{}-{cpu}{level}.{}.{}.part",
             self.name,
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -84,6 +90,7 @@ impl Cc {
                 .args(self.target)
                 .args(["-mthumb", &format!("-mcpu={core}"), level, "-g", "-ffreestanding"])
                 .args(float)
+                .args(defines.iter().map(|d| format!("-D{d}")))
                 .args(["-Wall", "-Wextra", "-Werror", "-c"])
                 .arg("-I")
                 .arg(include())
@@ -123,6 +130,13 @@ impl Cc {
 /// Verify the object built for `cpu`, as `--cpu` names the core (GCC records only the
 /// architecture, which does not tell a Cortex-M4 from an M7).
 fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report {
+    check_source(obj, &corpus(), cpu, undefine, &[], opts)
+}
+
+/// The same for the source `src`, with macros defined (`defines`) and undefined.
+fn check_source(obj: &Path, src: &Path, cpu: &str, undefine: &[&str], defines: &[&str], opts: Options) -> Report {
+    let src = src.to_path_buf();
+    let defines: Vec<(String, String)> = defines.iter().map(|d| (d.to_string(), "1".to_string())).collect();
     let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
     image.profile = image.profile.declared(Some(core), None).expect("a known core");
@@ -133,7 +147,8 @@ fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report
             let mut copts = cverif::c::Options::for_image(&image);
             copts.include_dirs.push(include());
             copts.undefines = undefines;
-            let prog = cverif::c::parse_files(&[corpus()], &copts).expect("parse C");
+            copts.defines.extend(defines);
+            let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -376,6 +391,23 @@ fn expect(cc: &str, cpu: &str, level: &str, r: &Report) -> Vec<String> {
             is_violation
         } else if n.starts_with("ct_") || n.starts_with("cand_") {
             ct_proved
+        } else if n == "key_byte_helper" || n == "key_test_helper" {
+            // Checked for its caller where the call is kept (GCC -O3 inlines it).
+            let checked = |c: &str| f.constant_time.as_ref().is_some_and(|ct| ct.checked_for == [c]);
+            (f.status == Status::Proved && f.constant_time.is_none())
+                || if n == "key_byte_helper" {
+                    ct_proved && checked("leak_key_result")
+                } else {
+                    is_violation && checked("leak_key_callee")
+                }
+        } else if n == "plain_lookup_helper" {
+            // Not marked; checked for the secret its caller gives it.
+            is_violation && f.constant_time.as_ref().is_some_and(|c| !c.checked_for.is_empty())
+        } else if n == "plain_helper" {
+            ct_proved
+                && f.constant_time
+                    .as_ref()
+                    .is_some_and(|c| c.checked_for == ["ct_calls_plain"])
         } else {
             f.status == Status::Proved && f.constant_time.is_none()
         };
@@ -514,11 +546,36 @@ fn modular_calls() {
             );
             let plain = func(&r, "leak_calls_plain");
             assert!(
-                matches!(&plain.status, Status::CtViolation(d) if d.contains("plain_helper")),
+                matches!(&plain.status, Status::CtViolation(d) if d.starts_with("gives secrets to plain_lookup_helper, ")),
                 "{} {level}: {}",
                 cc.name,
                 plain.status.detail()
             );
+            // A function that is not marked, checked for what its caller gives it.
+            let ok = func(&r, "ct_calls_plain");
+            let ct = ok.constant_time.as_ref().expect("marked");
+            assert!(
+                ok.status == Status::Proved
+                    && ct.claim == "proved"
+                    && ct.rests_on.iter().any(|c| c.0 == "plain_helper" && c.1 == "proved"),
+                "{} {level}: {} {:?}",
+                cc.name,
+                ok.status.detail(),
+                ct.rests_on
+            );
+            // Not with --no-ct-callees: a violation, as before such callees were checked.
+            let mut strict = options();
+            strict.ct.no_callees = true;
+            let obj = cc.compile("cortex-m3", level);
+            let r = check_with(&obj, "cortex-m3", &[], strict);
+            let plain = func(&r, "ct_calls_plain");
+            assert!(
+                matches!(&plain.status, Status::CtViolation(d) if d.contains("argument 1 of the call to plain_helper")),
+                "{} {level} --no-ct-callees: {}",
+                cc.name,
+                plain.status.detail()
+            );
+            assert!(func(&r, "plain_helper").constant_time.is_none());
         }
     }
 }
@@ -553,7 +610,7 @@ fn reasons_and_witnesses() {
         );
         assert!(d("leak_call").contains("argument 1 of the call to ext_consume"));
         assert!(
-            d("leak_calls_plain").contains("plain_helper"),
+            d("leak_calls_plain").contains("plain_lookup_helper"),
             "{}",
             d("leak_calls_plain")
         );
@@ -969,4 +1026,153 @@ fn symbol_table_marks() {
     }
     let (code, out) = go(&["--base".as_ref(), "08000000".as_ref()], &bin, &emitted);
     expect_tagged(&out, code, "emitted table");
+}
+
+// ----- functions given secrets that are not marked (`tests/corpus/ct_callees.c`) ----------------
+
+fn callees_corpus() -> PathBuf {
+    root().join("tests/corpus/ct_callees.c")
+}
+
+/// (caller, what its violation must say): the reason is the callee's, or the call's.
+const CALLEE_LEAKS: &[(&str, &str)] = &[
+    ("leak_calls_lookup", "gives secrets to h_lookup, "),
+    ("leak_first_index", "gives secrets to h_first_index, "),
+    // Through a chain: h_l1 is a violation because h_l2 is.
+    ("leak_chain", "gives secrets to h_l1, "),
+    ("leak_rec", "gives secrets to h_rec_leak, "),
+    // A function whose code is not here.
+    ("leak_ext", "argument 1 of the call to ext_mix depends on secrets"),
+    // h_store leaves the secret in g_out: memory is secret after it.
+    (
+        "leak_store_then_ext",
+        "the call to ext_log may read secrets from memory",
+    ),
+    (
+        "leak_store_then_index",
+        "the address of a 1-byte load depends on secrets",
+    ),
+    ("leak_put_then_index", "the address of a 1-byte load depends on secrets"),
+    // The caller stores the secret where the callee reads it.
+    ("leak_via_global", "gives secrets to h_read_index, "),
+    ("leak_store_ext", "the call to ext_log may read secrets from memory"),
+    ("leak_local_index", "gives secrets to h_first_index, "),
+];
+
+/// Helpers that are violations for what their callers give them.
+const LEAKY_HELPERS: &[&str] = &[
+    "h_lookup",
+    "h_first_index",
+    "h_l1",
+    "h_l2",
+    "h_rec_leak",
+    "h_read_index",
+];
+
+fn callees(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = callees_corpus();
+    let mut bad = Vec::new();
+    let mut note = |what: String| bad.push(what);
+    for level in ["-O0", "-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let ct = f.constant_time.as_ref();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            if let Some(&(_, why)) = CALLEE_LEAKS.iter().find(|l| l.0 == n) {
+                if !matches!(&f.status, Status::CtViolation(d) if d.starts_with(why)) {
+                    note(format!("  expected a violation ({why}): {line}"));
+                }
+            } else if n == "ct_rec" || n == "h_rec" {
+                // The recursion (or the loop clang makes of it) may be explored to a bound only.
+                let ok = (f.status == Status::Proved && claim(f) == "proved")
+                    || (matches!(f.status, Status::Bounded(_)) && claim(f) == "bounded");
+                if !ok {
+                    note(format!("  expected constant time (or bounded): {line}"));
+                }
+            } else if n.starts_with("ct_") {
+                if !(f.status == Status::Proved && claim(f) == "proved") {
+                    note(format!("  expected proved constant time: {line}"));
+                }
+            } else if n.starts_with("h_") {
+                // Every helper is given secrets by some caller, and checked for it.
+                if ct.is_none_or(|c| c.checked_for.is_empty()) {
+                    note(format!("  expected a helper checked for its callers: {line}"));
+                } else if LEAKY_HELPERS.contains(&n) != matches!(f.status, Status::CtViolation(_)) {
+                    note(format!("  helper: {line}"));
+                }
+            }
+        }
+        for want in ["h_mix", "h_store", "h_c2", "ct_then_ext", "leak_store_then_ext"] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                note(format!("  {tag}: {want} was not verified"));
+            }
+        }
+        let checked_for = |n: &str| {
+            (r.funcs.iter().find(|f| f.name == n))
+                .and_then(|f| f.constant_time.as_ref())
+                .map(|c| c.checked_for.clone())
+                .unwrap_or_default()
+        };
+        if checked_for("h_mix") != ["ct_calls_mix", "ct_then_ext"] || checked_for("h_c2") != ["h_c1"] {
+            note(format!(
+                "  {tag}: h_mix checked for {:?}, h_c2 for {:?}",
+                checked_for("h_mix"),
+                checked_for("h_c2")
+            ));
+        }
+
+        // The mutant: a second caller gives h_pat a secret index.  h_pat is checked for both
+        // callers together, and is not constant time for that: both callers are violations.
+        let obj = cc
+            .try_compile_with(&src, "cortex-m3", level, &["CALLEES_MUTANT"])
+            .unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &["CALLEES_MUTANT"], options());
+        for n in ["h_pat", "leak_pat_i", "ct_pat_a"] {
+            let f = func(&r, n);
+            if !matches!(f.status, Status::CtViolation(_)) {
+                note(format!(
+                    "  {tag} mutant: expected a violation: {} {n}: {}",
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+
+        // --no-ct-callees: as before such callees were checked.
+        let mut strict = options();
+        strict.ct.no_callees = true;
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], strict);
+        let f = func(&r, "ct_calls_mix");
+        if !matches!(&f.status, Status::CtViolation(d) if d.contains("call to h_mix")) {
+            note(format!(
+                "  {tag} --no-ct-callees: {}: {}",
+                f.status.label(),
+                f.status.detail()
+            ));
+        }
+        if r.funcs
+            .iter()
+            .any(|f| f.name.starts_with("h_") && f.constant_time.is_some())
+        {
+            note(format!("  {tag} --no-ct-callees: a helper was checked"));
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn callees_gcc() {
+    callees(GCC);
+}
+
+#[test]
+fn callees_clang() {
+    callees(CLANG);
 }

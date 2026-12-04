@@ -50,6 +50,21 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 }
 
 fn verify_obj(obj: &Path, cpu: &str, only: &[&str]) -> Report {
+    verify_with(obj, cpu, only, Marks::Helpers)
+}
+
+/// How the helpers of the corpus are checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marks {
+    /// Marked constant time with their parameters secret (the corpus as written).
+    Helpers,
+    /// Not marked (`BB_UNMARKED_HELPERS`): checked for what their callers give them.
+    Unmarked,
+    /// Not marked, and not checked for their callers either (`--no-ct-callees`).
+    Strict,
+}
+
+fn verify_with(obj: &Path, cpu: &str, only: &[&str], marks: Marks) -> Report {
     let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     image.profile = image.profile.declared(Some(cpu), None).expect("a known core");
     let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
@@ -58,12 +73,16 @@ fn verify_obj(obj: &Path, cpu: &str, only: &[&str]) -> Report {
         .spawn(move || {
             let mut copts = cverif::c::Options::for_image(&image);
             copts.include_dirs.push(include());
+            if marks != Marks::Helpers {
+                copts.defines.push(("BB_UNMARKED_HELPERS".into(), "1".into()));
+            }
             let prog = cverif::c::parse_files(&[corpus("ct_paper.c")], &copts).expect("parse C");
             let mut opts = Options::default();
             opts.jobs = 2;
             opts.work_limit = 200_000;
             opts.time_limit = Duration::from_secs(600);
             opts.only = only;
+            opts.ct.no_callees = marks == Marks::Strict;
             verify(&prog, &image, &opts)
         })
         .unwrap()
@@ -379,4 +398,132 @@ fn compiled_clang_cortex_m0() {
 #[test]
 fn compiled_clang_cortex_m3() {
     compiled(CLANG, "cortex-m3");
+}
+
+// ----- helpers not marked -------------------------------------------------------------------------
+
+/// The helpers of the corpus (`HCT`): marked constant time, or not with `BB_UNMARKED_HELPERS`.
+const HELPERS: &[&str] = &[
+    "create_bitmask",
+    "eq_mask",
+    "eq_mask64",
+    "NOT",
+    "GT",
+    "CMP",
+    "EQ0",
+    "NEQ",
+    "LT0",
+    "EQ",
+    "MUX",
+    "constant_time_msb_w",
+    "constant_time_is_zero_w",
+    "ct_is_lt",
+    "ct_in_range",
+];
+
+/// The helpers not marked, at -O0 (every helper a call) and -Os (some kept out of line): the
+/// callers get exactly the verdicts they get with the helpers marked, because each helper the
+/// binary calls is checked as constant time for what its callers give it; a helper is never a
+/// violation that is not one marked with all its parameters secret.  Without that check
+/// (`--no-ct-callees`) the -O0 builds are violations that name the helper.
+fn unmarked(cc: Cc, cpu: &str) {
+    if let Err(e) = cc.compile(cpu, "-Os") {
+        eprintln!("skipping {}: {}", cc.name, e.lines().next().unwrap_or("not installed"));
+        return;
+    }
+    let mut bad = Vec::new();
+    for level in ["-O0", "-Os"] {
+        let obj = cc.compile(cpu, level).unwrap();
+        let marked = verify_with(&obj, cpu, &[], Marks::Helpers);
+        let plain = verify_with(&obj, cpu, &[], Marks::Unmarked);
+        let mut checked = Vec::new();
+        for f in &plain.funcs {
+            let n = f.name.as_str();
+            let Some(m) = marked.funcs.iter().find(|g| g.name == f.name) else {
+                bad.push(format!("  {} {cpu} {level}: {n} not in the marked run", cc.name));
+                continue;
+            };
+            if HELPERS.contains(&n) {
+                let Some(ct) = &f.constant_time else { continue };
+                checked.push(n);
+                if ct.checked_for.is_empty() {
+                    bad.push(format!(
+                        "  {} {cpu} {level}: helper checked for no caller: {}",
+                        cc.name,
+                        show(f)
+                    ));
+                }
+                if violation(f) && !violation(m) {
+                    bad.push(format!(
+                        "  {} {cpu} {level}: helper a violation only unmarked: {} / marked {}",
+                        cc.name,
+                        show(f),
+                        show(m)
+                    ));
+                }
+                continue;
+            }
+            if m.constant_time.is_none() {
+                continue;
+            }
+            if violation(f) != violation(m) || ct_proved(f) != ct_proved(m) {
+                bad.push(format!(
+                    "  {} {cpu} {level}: unmarked {} / marked {}",
+                    cc.name,
+                    show(f),
+                    show(m)
+                ));
+            }
+            // A violation of a caller is the helper's when the helper is one.
+            if let Status::CtViolation(why) = &f.status
+                && why.starts_with("gives secrets to ")
+                && !HELPERS
+                    .iter()
+                    .any(|h| why.starts_with(&format!("gives secrets to {h},")))
+            {
+                bad.push(format!("  {} {cpu} {level}: {}", cc.name, show(f)));
+            }
+        }
+        eprintln!(
+            "ct_paper.c {} {cpu} {level}, helpers unmarked: checked for their callers: {}",
+            cc.name,
+            checked.join(" ")
+        );
+        if level == "-O0" {
+            if checked.is_empty() {
+                bad.push(format!("  {} {cpu} -O0: no helper checked for its callers", cc.name));
+            }
+            // The old behaviour: secrets given to a helper that is not marked.
+            let strict = verify_with(&obj, cpu, &["bb_cmovznz4"], Marks::Strict);
+            let f = func(&strict, "bb_cmovznz4");
+            if !(violation(f) && f.status.detail().contains("eq_mask")) {
+                bad.push(format!("  {} {cpu} -O0 --no-ct-callees: {}", cc.name, show(f)));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "unexpected results with the helpers unmarked:\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn unmarked_helpers_gcc_cortex_m0() {
+    unmarked(GCC, "cortex-m0");
+}
+
+#[test]
+fn unmarked_helpers_gcc_cortex_m3() {
+    unmarked(GCC, "cortex-m3");
+}
+
+#[test]
+fn unmarked_helpers_clang_cortex_m0() {
+    unmarked(CLANG, "cortex-m0");
+}
+
+#[test]
+fn unmarked_helpers_clang_cortex_m3() {
+    unmarked(CLANG, "cortex-m3");
 }
