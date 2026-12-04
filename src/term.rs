@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, HashMap};
 /// Term id.
 pub type T = u32;
 
+/// Height above which `Terms::extract` keeps a field of a bitwise term or a sum as a field.
+const EXTRACT_PUSH_HEIGHT: u16 = 32;
+
 /// Longest chain of exclusive ors that `Terms::xor` puts in order.
 const XOR_CHAIN: usize = 32;
 
@@ -61,6 +64,8 @@ pub enum Node {
 
 pub struct Terms {
     nodes: Vec<(Node, u8)>,
+    /// Height of each term's DAG (leaves 0), saturating.
+    heights: Vec<u16>,
     /// The hash-consing table: open addressing over `nodes`, so that a node is stored once.
     map: Interner,
     syms: Vec<String>,
@@ -160,6 +165,7 @@ impl Terms {
     pub fn new() -> Terms {
         Terms {
             nodes: Vec::new(),
+            heights: Vec::new(),
             map: Interner::default(),
             syms: Vec::new(),
             rem_facts: FxHashMap::default(),
@@ -176,6 +182,38 @@ impl Terms {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// The terms a node is built from (memory snapshots aside).
+    fn operands(n: &Node) -> impl Iterator<Item = T> + '_ {
+        let (fixed, many): ([Option<T>; 3], &[(T, u64)]) = match *n {
+            Node::Const(_) | Node::Sym(_) => ([None, None, None], &[]),
+            Node::Sum(ref ts, _) => ([None, None, None], ts),
+            Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Load(_, a) | Node::Clz(a) => {
+                ([Some(a), None, None], &[])
+            }
+            Node::Ite(a, b, c) | Node::Fma(a, b, c) => ([Some(a), Some(b), Some(c)], &[]),
+            Node::Mul(a, b)
+            | Node::UDiv(a, b)
+            | Node::SDiv(a, b)
+            | Node::And(a, b)
+            | Node::Or(a, b)
+            | Node::Xor(a, b)
+            | Node::Shl(a, b)
+            | Node::LShr(a, b)
+            | Node::AShr(a, b)
+            | Node::Eq(a, b)
+            | Node::Ult(a, b)
+            | Node::Slt(a, b)
+            | Node::Concat(a, b)
+            | Node::Fp(_, a, b) => ([Some(a), Some(b), None], &[]),
+        };
+        fixed.into_iter().flatten().chain(many.iter().map(|&(t, _)| t))
+    }
+
+    /// Height of the DAG of `t` (see `heights`).
+    pub fn height(&self, t: T) -> u16 {
+        self.heights[t as usize]
     }
 
     pub fn node(&self, t: T) -> &Node {
@@ -219,6 +257,11 @@ impl Terms {
                 if crate::workprof::enabled() {
                     crate::workprof::new_term(&n);
                 }
+                let mut height = 0u16;
+                for c in Self::operands(&n) {
+                    height = height.max(self.heights[c as usize].saturating_add(1));
+                }
+                self.heights.push(height);
                 self.nodes.push((n, w));
                 self.map.insert(slot, h, t);
                 t
@@ -2376,6 +2419,11 @@ impl Terms {
     fn extract_of_words(&mut self, a: T, lo: u8, w: u8) -> T {
         if lo as u32 + w as u32 <= 32 {
             let low = self.extract(a, 0, 32);
+            // (Where the low word is kept as a field of the sum, see `extract_node`, so is
+            // this one.)
+            if *self.node(low) == Node::Extract(a, 0) {
+                return self.intern(Node::Extract(a, lo), w);
+            }
             return self.extract(low, lo, w);
         }
         if lo > 32 {
@@ -2401,6 +2449,19 @@ impl Terms {
         let wa = self.width(a);
         if let Some(r) = self.magic_extract(a, lo, w) {
             return r;
+        }
+        // A field of a very deep bitwise term, or the low bits of a very deep sum, is kept as
+        // the field: pushing it into the operands would build a copy of the whole DAG at that
+        // width (once per width: the state of a hash after many rounds, at each rotation's
+        // width), which both sides would then build the same way anyway.
+        if self.height(a) > EXTRACT_PUSH_HEIGHT
+            && match self.node(a) {
+                Node::And(..) | Node::Or(..) | Node::Xor(..) | Node::Not(_) => true,
+                Node::Sum(..) => lo == 0,
+                _ => false,
+            }
+        {
+            return self.intern(Node::Extract(a, lo), w);
         }
         if wa == 64 && !(lo == 0 && w <= 32) && lo != 32 && matches!(self.node(a), Node::Sum(..)) {
             return self.extract_of_words(a, lo, w);

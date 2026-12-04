@@ -3432,3 +3432,45 @@ fn double_words_in_halves() {
         "the source and the halves met in {met} of {tried} cases"
     );
 }
+
+/// Fields of terms deeper than the height at which `extract` stops pushing into the operands
+/// (a hash state after many rounds), in words and across them: every value is the
+/// reference's, and building them terminates.
+#[test]
+fn fields_of_deep_terms() {
+    let mut r = Rng::new(seed(48));
+    for i in 0..iters(40) {
+        let w = r.pick(&[32u8, 64]);
+        // (A rotation names its operand twice: at most six of them keep the tree small.)
+        let mut e = Sym(w, 0);
+        let mut rotations = 0;
+        for _ in 0..40 + r.below(16) {
+            let n = 1 + r.below(w as u64 - 1) as u32;
+            let leaf = Sym(w, 1 + r.below(3) as u8);
+            e = match r.below(6) {
+                0 if rotations < 6 => {
+                    rotations += 1;
+                    bin(B::Or, ShC(1, bx(e.clone()), n), ShC(0, bx(e), w as u32 - n))
+                }
+                0..=2 => add(e, leaf),
+                3 => bin(B::Xor, e, leaf),
+                4 => bin(B::And, e, Un(U::Not, bx(leaf))),
+                _ => sub(leaf, e),
+            };
+        }
+        let mut tm = Terms::new();
+        let mut sy = Syms::new();
+        let env = envs(i, 8);
+        for _ in 0..6 {
+            let lo = r.below(w as u64) as u8;
+            let len = 1 + r.below((w - lo) as u64) as u8;
+            assert_sound(
+                &Extract(bx(e.clone()), lo, len),
+                &mut tm,
+                &mut sy,
+                &env,
+                "field of a deep term",
+            );
+        }
+    }
+}
