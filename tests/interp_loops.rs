@@ -187,6 +187,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (2, "e_reverse"),
     (3, "e_pad"),
     (4, "e_mul_overflow"),
+    (5, "e_pool_len"),
+    (6, "e_insert"),
+    (7, "e_term"),
 ];
 
 /// Every function is proved in every configuration but these (toolchain, level, function).
@@ -196,6 +199,13 @@ const NOT_PROVED: &[(&str, &str, &str)] = &[
     // (clang keeps whether the pad is one character as a flag instead of the size)
     ("clang-m0plus-ropi", "-Os", "e_pad"),
     ("clang-m0plus-ropi", "-O2", "e_pad"),
+    // (gcc peels the first round, the loop is entered at its test by a forward jump)
+    ("gcc-m3", "-O2", "e_term"),
+    ("gcc-m0", "-O2", "e_term"),
+    ("gcc-m4", "-O2", "e_term"),
+    // (unrolled)
+    ("clang-m0plus-ropi", "-O2", "e_pool_len"),
+    ("clang-m0plus-ropi", "-O2", "e_insert"),
 ];
 
 #[test]

@@ -156,3 +156,75 @@ bool e_mul_overflow(int x, int y, int *res) {
     *res = x * y;
     return false;
 }
+
+typedef struct pool {
+    const struct pool *prev;
+    unsigned total_prev_len : 31;
+    unsigned sorted : 1;
+    unsigned alloc, len;
+    unsigned char *lengths;
+} pool_t;
+struct state {
+    int pad[8];
+    const pool_t *last_pool;
+} e_state;
+
+/* Finds the pool of a string number: the binary's loop head holds the address of the cell with
+ * the pool and loads it after the head. */
+unsigned e_pool_len(unsigned q) {
+    const pool_t *pool = e_state.last_pool;
+    while (q < pool->total_prev_len) {
+        pool = pool->prev;
+    }
+#if MUTANT == 5
+    q -= pool->total_prev_len + 1;
+#else
+    q -= pool->total_prev_len;
+#endif
+    return pool->lengths[q];
+}
+
+extern void e_append(list_t *l, void *o);
+
+/* Inserts into a list: the index is clamped on the way into the loop, and kept scaled to a byte
+ * offset across the call. */
+void *e_insert(list_t *self, int idx, void *obj) {
+    int index = idx >> 1;
+    if (index < 0) {
+        index += self->len;
+    }
+    if (index < 0) {
+        index = 0;
+    }
+    if ((unsigned)index > self->len) {
+        index = self->len;
+    }
+    e_append(self, NULL);
+#if MUTANT == 6
+    for (int i = self->len - 1; i >= index; i--) {
+#else
+    for (int i = self->len - 1; i > index; i--) {
+#endif
+        self->items[i] = self->items[i - 1];
+    }
+    self->items[index] = obj;
+    return NULL;
+}
+
+extern void e_node(void *c, unsigned n);
+extern void e_binop(void *c, int op);
+
+/* Compiles a chain of binary operators: the bound `i + 1 < num` is compared unsigned in the
+ * binary, the same only because `i` is not negative. */
+void e_term(void *comp, const unsigned *nodes, unsigned kind_num) {
+    int num = kind_num >> 8;
+    e_node(comp, nodes[0]);
+    for (int i = 1; i + 1 < num; i += 2) {
+        e_node(comp, nodes[i + 1]);
+#if MUTANT == 7
+        e_binop(comp, (int)(nodes[i] >> 4) - 34);
+#else
+        e_binop(comp, (int)(nodes[i] >> 4) - 33);
+#endif
+    }
+}

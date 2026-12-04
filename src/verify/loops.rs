@@ -642,9 +642,9 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             _ => {}
         }
     }
-    // Signed variables divided or shifted in a comparison (`i < n / 2`): the binary may
-    // compute the quotient as a shift, which is the same only for a value that is not
-    // negative, and it knows that on the way into the loop.
+    // Signed variables divided, shifted or offset in a comparison (`i < n / 2`, `i + 1 < n`):
+    // the binary may compute the quotient as a shift, or compare unsigned, which is the same
+    // only for a value that is not negative, and it knows that on the way into the loop.
     fn halved<'e>(p: &Program, e: &'e Expr, out: &mut Vec<&'e Expr>) {
         use crate::c::ast::BinOp::*;
         match &e.kind {
@@ -654,6 +654,11 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                 halved(p, b, out);
             }
             EK::Bin(Div | Shr, x, k)
+                if matches!(k.kind, EK::Const(_)) && leaf(p, x) && p.is_signed(x.ty) && !p.is_float(x.ty) =>
+            {
+                out.push(x)
+            }
+            EK::Bin(Add | Sub, x, k)
                 if matches!(k.kind, EK::Const(_)) && leaf(p, x) && p.is_signed(x.ty) && !p.is_float(x.ty) =>
             {
                 out.push(x)
@@ -1304,6 +1309,43 @@ fn explore(
             targets.push(a);
         }
     }
+    // A loop head where the binary holds the address of the cell with the next pointer and
+    // loads it just after (`p = &head; while (...) p = *p`, the head before the load): the
+    // place after each such load in the straight run from a loop head, as a place to cut too.
+    // (Only where to try: the base case and the step are checked there as anywhere.)
+    {
+        use crate::thumb::decode::{Addr, Op, decode};
+        for &a in &back {
+            let mut pc = a;
+            for _ in 0..16 {
+                let Some(b) = job.image.read(pc, 4).or_else(|| job.image.read(pc, 2)) else {
+                    break;
+                };
+                let Some(insn) = decode(b, pc, false) else { break };
+                match insn.op {
+                    Op::Load {
+                        rt,
+                        addr: Addr::Base { rn, .. },
+                        ..
+                    } if rt == rn => {
+                        let n = pc + u32::from(insn.len);
+                        if !targets.contains(&n) {
+                            targets.push(n);
+                        }
+                    }
+                    Op::B { .. }
+                    | Op::Bl { .. }
+                    | Op::Bx { .. }
+                    | Op::Blx { .. }
+                    | Op::Cbz { .. }
+                    | Op::TableBranch { .. }
+                    | Op::It { .. } => break,
+                    _ => {}
+                }
+                pc += u32::from(insn.len);
+            }
+        }
+    }
     // Replay the same path, now watching the block boundaries the machine code passed.
     ctx.limits.max_depth = decisions.len();
     ctx.decisions = decisions;
@@ -1857,7 +1899,13 @@ fn build_cut(
         // Equal to a source variable without being the same term: the two sides computed the
         // value in different ways (a minimum as a conditional move, say), or the path
         // explored makes two variables equal that are not on other paths.
-        let kept = matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. });
+        // (also a register that holds the same value at both arrivals, not an address in the
+        // frame: a bound the paths into the loop compute differently, such as a clamped index)
+        let kept = matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. })
+            || (mv2.is_some()
+                && steady
+                && matches!(l.place, Place::Reg(_))
+                && !may_point_private_besides(ctx, mv1[i], &[]));
         if kept && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
             for (j, &c) in cv1.iter().enumerate() {
                 // (a constant in the source at the first arrival may be an input in the
@@ -1880,6 +1928,22 @@ fn build_cut(
                 };
                 if also {
                     l.cands.push(Cand::Rel(j, View::Same));
+                }
+            }
+        }
+        // A scaled copy of a source variable that does not move: an index kept as a byte
+        // offset across a call.
+        if w == 32 && steady {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) != 32 || cv2.as_ref().is_some_and(|c2| c2[j] != c) {
+                    continue;
+                }
+                for a in [2u64, 4, 8] {
+                    let scaled = ctx.tm.scale(c, a);
+                    if scaled == mv1[i] {
+                        let zero = ctx.tm.konst(32, 0);
+                        l.cands.push(Cand::Lin(j, View::Same, a, zero));
+                    }
                 }
             }
         }
