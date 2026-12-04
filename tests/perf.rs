@@ -107,10 +107,15 @@ fn work_limit_bounds_open_ended_loops() {
     if !have_gcc() {
         return;
     }
-    // Loops of the function itself are proved by induction; one in a callee is explored.
+    // gcd_of is proved with about 10000 units of work; a limit well below that cannot be met.
     let image = compile("work", "inner_loop.c", "-O2");
     let t = Instant::now();
-    let r = run("inner_loop.c", &image, &budgeted(0));
+    let opts = {
+        let mut built = budgeted(0);
+        built.work_limit = 3_000;
+        built
+    };
+    let r = run("inner_loop.c", &image, &opts);
     let gcd = r.funcs.iter().find(|f| f.name == "gcd_of").unwrap();
     assert!(
         matches!(&gcd.status, Status::Bounded(why) if why.starts_with("work limit")),
@@ -119,7 +124,7 @@ fn work_limit_bounds_open_ended_loops() {
     );
     assert!(gcd.paths >= 2, "{} paths", gcd.paths);
     // Overshoot is at most one solver call's worth.
-    assert!(gcd.work < 4 * 20_000, "work {}", gcd.work);
+    assert!(gcd.work < 4 * 3_000, "work {}", gcd.work);
     assert!(t.elapsed() < Duration::from_secs(120));
 }
 
