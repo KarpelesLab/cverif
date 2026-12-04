@@ -727,13 +727,82 @@ impl Ctx {
         }
     }
 
+    /// Open a scope of the work profile (`CVERIF_WORKPROF`, see `crate::workprof`).
+    pub fn prof_enter(&self, label: impl FnOnce() -> String) {
+        if crate::workprof::enabled() {
+            crate::workprof::enter(label, self.tm.len() as u64, self.prover.counters().3);
+        }
+    }
+
+    /// Close the innermost scope of the work profile.
+    pub fn prof_exit(&self) {
+        if crate::workprof::enabled() {
+            crate::workprof::exit(self.tm.len() as u64, self.prover.counters().3);
+        }
+    }
+
     /// Does the path condition (with the no-undefined-behaviour assumptions if needed) imply `goal`?
+    #[track_caller]
     pub fn implied(&mut self, goal: T) -> bool {
         self.check(goal).is_ok()
     }
 
     /// Prove `goal` on this path.  On failure returns a counterexample if one exists (None = solver gave up).
+    #[track_caller]
     pub fn check(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
+        if self.tm.is_true(goal) {
+            return Ok(());
+        }
+        if !crate::workprof::enabled() {
+            return self.check_inner(goal);
+        }
+        let at = std::panic::Location::caller();
+        self.prof_enter(|| format!("q@{}:{}", at.file().trim_start_matches("src/"), at.line()));
+        let p0 = self.prover.counters().3;
+        let r = self.check_inner(goal);
+        let spent = self.prover.counters().3 - p0;
+        if spent > 1_000_000 {
+            let g = self.tm.show(goal);
+            eprintln!(
+                "workprof: query at {}:{} took {} kprops ({:?}), {} path facts, {} ub; goal [{}] {}",
+                at.file(),
+                at.line(),
+                spent / 1000,
+                r.as_ref().map_err(|e| e.is_some()),
+                self.pc.len(),
+                self.ub.len(),
+                g.len(),
+                g.chars()
+                    .take(if std::env::var_os("CVERIF_WORKPROF_FULL").is_some() {
+                        usize::MAX
+                    } else {
+                        3000
+                    })
+                    .collect::<String>()
+            );
+            if std::env::var_os("CVERIF_WORKPROF_DAG").is_some() {
+                eprint!("{}", crate::workprof::dag(&self.tm, goal));
+            }
+            if std::env::var_os("CVERIF_WORKPROF_FACTS").is_some() {
+                for (k, &f) in self.pc.iter().chain(self.ub.iter()).enumerate() {
+                    let t = self.tm.show(f);
+                    eprintln!("   fact{k} [{}] {}", t.len(), t.chars().take(400).collect::<String>());
+                }
+            }
+        }
+        crate::workprof::exit_as(
+            match &r {
+                Ok(()) => " =proved",
+                Err(Some(_)) => " =refuted",
+                Err(None) => " =unknown",
+            },
+            self.tm.len() as u64,
+            self.prover.counters().3,
+        );
+        r
+    }
+
+    fn check_inner(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
         if self.tm.is_true(goal) {
             return Ok(());
         }
@@ -940,6 +1009,7 @@ impl Ctx {
     }
 
     /// What the path says about a condition, without deciding it.
+    #[track_caller]
     pub fn probe(&mut self, cond: T) -> Open {
         if let Some(c) = self.tm.as_const(cond) {
             return Open::Known(c == 1);
@@ -1217,7 +1287,19 @@ impl Ctx {
     }
 
     /// Decide a branch condition, forking the path if it is not determined.
+    #[track_caller]
     pub fn branch(&mut self, cond: T) -> R<bool> {
+        if !crate::workprof::enabled() {
+            return self.branch_inner(cond);
+        }
+        let at = std::panic::Location::caller();
+        self.prof_enter(|| format!("branch@{}:{}", at.file().trim_start_matches("src/"), at.line()));
+        let r = self.branch_inner(cond);
+        self.prof_exit();
+        r
+    }
+
+    fn branch_inner(&mut self, cond: T) -> R<bool> {
         let kind = std::mem::take(&mut self.fork_kind);
         let why = self.fork_why.take();
         let steer = self.steer.take();
@@ -1366,6 +1448,7 @@ impl Ctx {
     }
 
     /// If the path condition pins `t` to a single value, return it.
+    #[track_caller]
     pub fn unique_value(&mut self, t: T) -> Option<u64> {
         if let Some(v) = self.tm.as_const(t) {
             return Some(v);
@@ -1598,7 +1681,26 @@ impl Ctx {
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.
     #[track_caller]
     pub fn mem_read(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
+        let prof = crate::workprof::enabled();
+        if prof {
+            let at = std::panic::Location::caller();
+            self.prof_enter(|| format!("read@{}:{}", at.file().trim_start_matches("src/"), at.line()));
+        }
+        let t0 = self.tm.len();
         let v = self.mem_read_unchecked(mem, addr, size, init);
+        if prof {
+            self.prof_exit();
+            let made = self.tm.len() - t0;
+            if made > 200 {
+                eprintln!(
+                    "workprof: read of {size} at {} made {made} terms",
+                    self.tm.show(addr).chars().take(200).collect::<String>()
+                );
+                if std::env::var_os("CVERIF_WORKPROF_DAG").is_some() {
+                    eprint!("{}", crate::workprof::dag(&self.tm, v));
+                }
+            }
+        }
         // (What a load yields has the width of the load, whoever supplied it: a stored value,
         // unknown contents, or `init`.)
         assert!(

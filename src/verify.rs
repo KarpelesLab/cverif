@@ -5815,7 +5815,9 @@ fn verify_attempt(
                     saved.0
                 );
             }
+            ctx.prof_enter(|| "induction".into());
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+            ctx.prof_exit();
             if std::env::var_os("CVERIF_DEBUG").is_some() {
                 eprintln!("induction: done at work {}", ctx.work());
             }
@@ -5867,7 +5869,9 @@ fn verify_attempt(
         // (Where the paths of the function fork is a profile of its exploration path by path,
         // which decides whether merging is tried: not of the paths sampled to cut it.)
         let profile = (ctx.forks, ctx.fork_whys.clone());
+        ctx.prof_enter(|| "joins".into());
         let mut proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+        ctx.prof_exit();
         (ctx.forks, ctx.fork_whys) = profile;
         ctx.set_budget(saved.0, saved.1, saved.2);
         ctx.prover.forget_unknown();
@@ -5997,6 +6001,9 @@ fn verify_attempt(
     out.report.conflicts = conflicts;
     out.report.work = props / 1000 + ctx.tm.len() as u64;
     LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
+    if crate::workprof::enabled() {
+        crate::workprof::dump(&sym.name, ctx.tm.len() as u64, props);
+    }
     if ctx.model_used {
         out.report.assumes.push("strict-aliasing".into());
     }

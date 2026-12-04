@@ -4359,6 +4359,18 @@ impl<'a> CExec<'a> {
     }
 
     pub fn eval(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
+        if !crate::workprof::enabled() {
+            return self.eval_inner(ctx, e);
+        }
+        let pushed = crate::workprof::enter_unique("c-eval", ctx.tm.len() as u64, ctx.prover.counters().3);
+        let r = self.eval_inner(ctx, e);
+        if pushed {
+            ctx.prof_exit();
+        }
+        r
+    }
+
+    fn eval_inner(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
         let want = self.want.take();
         if !self.pre.is_empty()
             && let Some(i) = self.pre.iter().position(|x| std::ptr::eq(x.0, e))

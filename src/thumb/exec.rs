@@ -1567,6 +1567,18 @@ impl Machine {
     // ----- execution --------------------------------------------------------------
 
     fn exec(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn) -> R<Flow> {
+        if !crate::workprof::enabled() {
+            return self.exec_inner(ctx, image, insn);
+        }
+        let pushed = crate::workprof::enter_unique("thumb-exec", ctx.tm.len() as u64, ctx.prover.counters().3);
+        let r = self.exec_inner(ctx, image, insn);
+        if pushed {
+            ctx.prof_exit();
+        }
+        r
+    }
+
+    fn exec_inner(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn) -> R<Flow> {
         let next = self.pc.wrapping_add(insn.len as u32);
         Ok(match insn.op {
             Op::Dp { op, s, rd, rn, src } => self.dp(ctx, op, s, rd, rn, src),

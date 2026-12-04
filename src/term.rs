@@ -206,6 +206,9 @@ impl Terms {
             Ok(t) => t,
             Err(slot) => {
                 let t = self.nodes.len() as T;
+                if crate::workprof::enabled() {
+                    crate::workprof::new_term(&n);
+                }
                 self.nodes.push((n, w));
                 self.map.insert(slot, h, t);
                 t

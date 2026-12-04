@@ -24,3 +24,4 @@ pub mod term;
 pub mod thumb;
 pub mod timing;
 pub mod verify;
+pub(crate) mod workprof;

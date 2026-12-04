@@ -545,7 +545,11 @@ impl Sampling<'_> {
         let mut own = crate::bv::Prover::configured(false, false);
         own.rom = std::mem::take(&mut ctx.prover.rom);
         own.budget = SAMPLE_CONFLICTS;
+        let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
         let main = std::mem::replace(&mut ctx.prover, own);
+        if crate::workprof::enabled() {
+            crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
+        }
         ctx.set_budget(ctx.work().saturating_add(cap), saved.1, saved.2);
         let directed = steer.is_some();
         ctx.steer_from = if directed { decisions.1 } else { usize::MAX };
@@ -671,9 +675,13 @@ impl Sampling<'_> {
                 }
             }
         }
+        let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
         let mut own = std::mem::replace(&mut ctx.prover, main);
         ctx.prover.rom = std::mem::take(&mut own.rom);
         ctx.prover.absorb(&own);
+        if crate::workprof::enabled() {
+            crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
+        }
         ctx.set_budget(saved.0, saved.1, saved.2);
         if !directed {
             return kept.then(|| Directed {
