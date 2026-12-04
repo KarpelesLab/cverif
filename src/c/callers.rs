@@ -127,6 +127,23 @@ impl Scan<'_> {
                     B::And => x & y,
                     B::Or => x | y,
                     B::Xor => x ^ y,
+                    // (`sizeof (a) / sizeof (a)[0]`, the length of an array.)  Division by
+                    // zero and the quotient of the most negative value by -1 are undefined:
+                    // no value.
+                    B::Div | B::Rem if p.is_signed(e.ty) => {
+                        let s = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
+                        let (x, y) = (s(x), s(y));
+                        if y == 0 || (y == -1 && x == s(1 << (w - 1))) {
+                            return None;
+                        }
+                        (if *op == B::Div { x / y } else { x % y }) as u64
+                    }
+                    B::Div | B::Rem => {
+                        if y == 0 {
+                            return None;
+                        }
+                        if *op == B::Div { x / y } else { x % y }
+                    }
                     _ => return None,
                 };
                 Some(v & mask)
@@ -491,5 +508,24 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         private: eligible,
         callers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Quotients and remainders of constants are constants, with C's rounding towards zero;
+    /// a division by zero is no value.
+    #[test]
+    fn quotients_of_constants() {
+        let src = "static int f(int a, unsigned b, int c) { return a + b + c; }\n\
+                   int g(void) { int t[6]; return f(sizeof t / sizeof t[0], 7u % 4u, -7 / 2); }\n\
+                   int h(void) { return f(1, 1u / 0u, 1); }\n";
+        let prog = crate::c::parse_text("t.c", src, &crate::c::Options::default()).unwrap();
+        let c = super::callers_except(&prog, &vec![false; prog.funcs.len()]);
+        let f = prog.funcs.iter().position(|f| &*f.name == "f").unwrap();
+        let set = |k: usize| c.given[f][k].as_ref().map(|s| s.iter().copied().collect::<Vec<_>>());
+        assert_eq!(set(0), Some(vec![1, 6]));
+        assert_eq!(set(1), None);
+        assert_eq!(set(2), Some(vec![1, 0xffff_fffd]));
     }
 }

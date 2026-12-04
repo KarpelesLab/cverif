@@ -396,3 +396,39 @@ fn calls_through_tail_call_wrappers() {
         }
     }
 }
+
+/// A static function whose callers each pass the length of an array of their own
+/// (`sizeof (a) / sizeof (a)[0]`) is verified for those lengths, as the compilers compile it
+/// (GCC's loops over the array become do-while loops).  A caller passing another length, and
+/// a function that skips an element, are still differences.
+#[test]
+fn static_function_fitted_to_array_lengths() {
+    let src = corpus("specialised.c");
+    for cc in [&GCC_M0, &GCC_M4, &CLANG_M0, &CLANG_M4] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            let given = func(&r, "erase_areas").given.clone();
+            assert_eq!(
+                given.as_deref(),
+                Some("for area_count in {2, 4}: all callers"),
+                "{what}"
+            );
+            for (m, victim) in [(1, "erase_device"), (2, "erase_areas")] {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

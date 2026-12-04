@@ -923,7 +923,8 @@ read:
   unit, and clang compiles it for those: `flags & 2` becomes `flags >= 2` when
   every caller passes 0 to 3, an argument the function ignores is not passed,
   a result no caller uses is not computed. Such a function is verified for
-  the values its callers pass (constants, also handed on through other such
+  the values its callers pass (constants, the length of an array
+  `sizeof a / sizeof a[0]` among them, also handed on through other such
   functions), reported as `PROVED (for flags in 0..3: all callers)`; where the
   values are too many to list but every call passes a constant or a value of a
   narrower unsigned type (a `uint8_t` member, a `bool`), for the bound that
