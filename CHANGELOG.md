@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/KarpelesLab/cverif/compare/v0.1.0...v0.1.1) - 2026-12-04
+
+### Added
+
+- *(ct)* a function a constant-time function gives secrets to is checked as constant time for them where its code is in the image, so -O0 and -Os builds with helpers out of line need no marks on the helpers
+- *(loops)* an interpreter's re-armed exception loop and dispatch loop are cut once each at the place both sides agree on, and an order of evaluation left open is chosen per evaluation
+- *(ct)* a constant-time function may declassify a value with DECLASSIFY(e), after which the machine code may depend on that value and on nothing more of the secrets; the examples of "Breaking Bad" (ASIA CCS 2025) are a constant-time corpus with the paper's leaky machine code as mutants
+- *(loops)* a loop the binary enters at its test by a forward jump is proved: the long path offers the ordinary pairings too, and a cut from a path prefix is also tried at the loop's head and its other blocks, and past the loops already cut
+- *(loops)* a loop whose head holds the address of the next pointer, a bound clamped on the way in, an index kept scaled across a call and an offset signed counter compared unsigned are proved: cut points after a pointer-chasing load, and guesses of such equalities and of a non-negative counter
+- *(term)* a constant divided by a value of either sign is the unsigned quotient of the magnitudes, negated where the signs differ, so overflow checks by division compiled without a signed divide are proved
+- *(loops)* a loop that hands a callee the address of a parameter on one way into it is proved: the local is carried across the loop head as visible to external code from the arrival that holds its address, and bound there to the place of the frame the relation gives it
+- *(loops)* a rotated loop that tests a tag before its head, and a signed bound halved by a shift, are proved: the relation also guesses the low bits a path tested and that a halved signed variable is not negative
+- *(inputs)* symbol tables can tag constant-time functions and secret objects
+
+### Documentation
+
+- review of "Breaking Bad: How Compilers Break Constant-Time Implementations" against cverif's constant-time checker, with the verdicts of 116 Cortex-M builds of the paper's examples
+
+### Fixed
+
+- *(test)* the compile cache names ExitStatus only in its unix-only code, so Windows builds have no unused import
+
+### Other
+
+- The test times list the tests that were split, scaled from a local run, in place of the tests they replace
+- The README says how to run the whole suite locally four tests at a time, longest first across all test binaries
+- The mutants of paths.c are checked in one test per toolchain, so that they run in parallel
+- The real-world modules built by clang for Cortex-M0+ are checked at all levels in two tests that run in parallel
+- Stripped firmware is rediscovered in one test per toolchain and level, so that they run in parallel
+- The loop mutants are checked in one test per toolchain, so that they run in parallel
+- The random-program regressions are checked in one test per target, so that they run in parallel
+- Protected loops are checked in one test per configuration, so that they run in parallel
+- The mutants of vla.c are checked in one test per toolchain, so that they run in parallel
+- The dispatch mutants are checked in one test per toolchain, so that they run in parallel
+- Internal functions fitted to their callers are checked in one test per toolchain and level, so that they run in parallel
+- The mutants of joins.c are checked in one test per toolchain and level, so that they run in parallel
+- Test compiles go through a cache of objects shared by all test binaries and kept across runs, keyed on the compiler, its arguments, its sources and every header it read
+- A literal watched by at most four clauses keeps its watchers inside its watch list, without an allocation of its own
+- The program's library routines are compared with the reference routines side by side
+- Unit propagation without proof logging borrows the solver's fields once, with the same steps
+- Terms are hash-consed in a table that stores each node once, and the prover's tables use a fast deterministic hasher, with read-only memory refined in the same order on every run
+- The preprocessor finds a punctuator by its first character and shares macro definitions instead of copying them at every use
+- Cache format 25: lazy inner cut points and directed join pairing each changed verdicts
+- The joins corpus has a formatter whose digit loops only directed paths reach and a word fill counted down where the binary compares an end pointer, with mutants of both, and the MicroPython floor is 572
+- Join cut points are paired from paths driven to each join on purpose, with a bound on a count the binary keeps as the distance between two pointers, so memset, mp_quicksort and a dozen more MicroPython functions are proved
+- A function's own loops are tried with its callees' call stacks known, so that a callee's loop gets a cut point as a step goes round it, and the stage that cuts at path prefixes leaves innermost nested loops to that: mp_decompress_rom_string is proved
+- A loop that no explored path goes round gets a cut point when a path of the induction goes round it, so an interpreter whose opcodes decode their operands in loops of their own, and MicroPython's skip_whitespace, are proved
+
+### Testing
+
+- *(upy)* the MicroPython floor is 578 functions proved
+
 ## [0.0.8](https://github.com/KarpelesLab/cverif/compare/v0.0.7...v0.0.8) - 2026-12-04
 
 ### Added
