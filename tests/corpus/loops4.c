@@ -154,3 +154,51 @@ unsigned d_words(const char *s) {
     }
     return count;
 }
+
+typedef struct {
+    void *data;
+    void (*print_strn)(void *data, const char *str, size_t len);
+} print_t;
+static const char pad_spaces[] = "                ";
+static const char pad_zeroes[] = "0000000000000000";
+
+/* Pads with a string of fill characters, or with the fill character itself, by address: the
+ * pointer the loop hands to the callee is the address of a parameter (passed on the stack) on
+ * one way into it. */
+int e_pad(const print_t *print, const char *str, size_t len, unsigned flags, char fill, int width) {
+    (void)flags;
+    int pad = width - (int)len;
+    int pad_size;
+    const char *pad_chars;
+    if (!fill || fill == ' ') {
+        pad_chars = pad_spaces;
+        pad_size = sizeof(pad_spaces) - 1;
+    } else if (fill == '0') {
+        pad_chars = pad_zeroes;
+        pad_size = sizeof(pad_zeroes) - 1;
+    } else {
+        pad_chars = &fill;
+#if MUTANT == 3
+        pad_size = 2;
+#else
+        pad_size = 1;
+#endif
+    }
+    int total = 0;
+    if (pad > 0) {
+        total += pad;
+        while (pad > 0) {
+            int p = pad;
+            if (p > pad_size) {
+                p = pad_size;
+            }
+            print->print_strn(print->data, pad_chars, p);
+            pad -= p;
+        }
+    }
+    if (len) {
+        print->print_strn(print->data, str, len);
+        total += len;
+    }
+    return total;
+}

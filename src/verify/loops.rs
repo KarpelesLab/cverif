@@ -381,6 +381,10 @@ struct Cut {
     /// keeps them.  At an arrival where one is not exposed yet, nothing is lost by treating it
     /// as exposed already: the step then covers more states than occur.
     exposed: Vec<ExposedLocal>,
+    /// Locals whose address a location of the source held at some arrival, with the place of
+    /// the frame a machine location paired with it held then (see `note_pointed`).
+    /// (with the machine location and the source location paired)
+    pointed: Vec<(ExposedLocal, usize, usize)>,
     /// Registers that hold a stack address at some arrival and about which the relation says
     /// nothing: neither the code nor a callee may read them before the code writes them.
     stale: u16,
@@ -1558,6 +1562,65 @@ fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) 
     }
 }
 
+/// A location of the source that holds the address of a local no external code has seen yet
+/// (`p = &fill` on one way into the loop, handed to a callee in the loop): the place of the
+/// binary's frame that a machine location paired with it holds at this arrival is noted.
+/// Where the location is then left without a fact, and its unknown value would have to
+/// point to that local, the local is carried across the cut point as visible to external
+/// code (`ExposedLocal`) at that place instead.  Only the choice of a place, as at a call: the
+/// place is checked to be aligned and consistent with what the source assumed of the address
+/// at every arrival and at the start of every step, the frame cells there are checked to hold
+/// the object's bytes, and a wrong place fails the proof.
+fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T]) {
+    let sp0 = job.regs[13];
+    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    let depth = super::frame_depth(job.image, job.entry);
+    for (i, &v) in cvals.iter().enumerate() {
+        let Some((base, off)) = ctx.private_split(v) else {
+            continue;
+        };
+        let Some(d) = ctx.tm.as_const(off) else { continue };
+        if cut
+            .exposed
+            .iter()
+            .chain(cut.pointed.iter().map(|p| &p.0))
+            .any(|e| e.base == base)
+            || !cut.c_full.contains(&base)
+        {
+            continue;
+        }
+        let Some((size, align, name)) = end.cx.object(base) else {
+            continue;
+        };
+        // (the machine location the explored path showed holding this one's value)
+        let at = cut.m_locs.iter().enumerate().find_map(|(mi, m)| {
+            if !m.cands.iter().any(|c| matches!(c, Cand::Rel(j, View::Same) if *j == i)) {
+                return None;
+            }
+            let v = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, m.place);
+            ctx.tm
+                .const_diff(v, sp0)
+                .map(|k| ((k as u32 as i32 as i64) - (d as u32 as i32 as i64), mi))
+        });
+        let Some((at, mi)) = at else { continue };
+        let clash = cut
+            .exposed
+            .iter()
+            .any(|e| at < e.at + e.size as i64 && e.at < at + size as i64);
+        if at < -depth || at + size as i64 > top || at.rem_euclid(align.max(1) as i64) != 0 || clash {
+            continue;
+        }
+        let e = ExposedLocal {
+            base,
+            at,
+            size,
+            align: align.clamp(1, 8),
+            name,
+        };
+        cut.pointed.push((e, mi, i));
+    }
+}
+
 /// Build the cut point (block, address) with the facts suggested by the explored path.
 ///
 /// `group` lists the addresses of the binary paired with the same block of the source in the
@@ -2029,6 +2092,7 @@ fn build_cut(
         m_locs,
         c_full,
         exposed,
+        pointed: Vec::new(),
         stale: 0,
         pred,
         pred_exprs,
@@ -2578,6 +2642,26 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         cut.exposed.push(e);
         cut.grew = true;
     }
+    // An object the relation carries as visible to external code that this path has not
+    // handed out yet (it is at a loop head before the first call that sees it): bound here to
+    // the place the relation gives it, as a call would bind it.  Binding is the choice of the
+    // source object's address, on which the source's behaviour depends no further than what
+    // the path assumed about it (`can_bind`); every path into the cut point and every step
+    // makes the same choice, so they describe one execution.
+    let sp0 = job.regs[13];
+    for e in &cut.exposed {
+        if end.bound.iter().any(|b| b.0 == e.base) || ctx.bound.contains(&e.base) {
+            continue;
+        }
+        let bb = ctx.tm.add_const(sp0, e.at as u64);
+        let name = e.name.trim_start_matches('&');
+        super::aligned(ctx, bb, e.align, name, "loop head")?;
+        super::can_bind(ctx, e.base, bb, name, "loop head")?;
+        let same = ctx.tm.eq(e.base, bb);
+        ctx.pc.push(same);
+        ctx.bound.insert(e.base);
+        ctx.bound.insert(sp0);
+    }
     // Private memory written anywhere must be a location, so that the step starts from a
     // state in which it is unknown.
     let Some(c_ext) = extents(ctx, &end.cx.mem, &cut.c_full) else {
@@ -2612,6 +2696,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         .iter()
         .map(|l| c_read(ctx, job, &end.cx.mem, l.place))
         .collect();
+    note_pointed(ctx, job, cut, end, &cvals);
     let evals = expr_values(ctx, job, cut, &end.cx.mem);
     // Locations thought constant that moved by a constant instead: (location, old value, change).
     let mut c_moved: Vec<(usize, T, i64)> = Vec::new();
@@ -2639,6 +2724,32 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 // (An address of an object external code can reach is a value the start
                 // state's unknowns may have: see `start_state`.)
                 let exposed: Vec<T> = cut.exposed.iter().map(|e| e.base).collect();
+                if may_point_private_besides(ctx, cvals[i], &exposed)
+                    && let Some((base, _)) = ctx.private_split(cvals[i])
+                    && let Some(k) = cut.pointed.iter().position(|p| p.0.base == base)
+                {
+                    // (carried as visible to external code from now on, the machine location
+                    // paired again: see `note_pointed`)
+                    let (e, mi, ci) = cut.pointed.remove(k);
+                    let rel = Cand::Rel(ci, View::Same);
+                    if !cut.m_locs[mi]
+                        .cands
+                        .iter()
+                        .any(|c| matches!(c, Cand::Rel(j, View::Same) if *j == ci))
+                    {
+                        cut.m_locs[mi].cands.push(rel);
+                    }
+                    let mut m_cover = Cover::default();
+                    for l in &cut.m_locs {
+                        if let Place::Mem { base, off, size } = l.place {
+                            m_cover.0.entry(base).or_default().extend(off..off + size as i64);
+                        }
+                    }
+                    expose(&mut cut.m_locs, &mut m_cover, job.regs[13], &e);
+                    cut.exposed.push(e);
+                    cut.grew = true;
+                    return Ok(());
+                }
                 if may_point_private_besides(ctx, cvals[i], &exposed) {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         let Place::Mem { base, .. } = l.place else {

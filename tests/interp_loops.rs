@@ -182,12 +182,15 @@ fn acceptable(s: &Status) -> bool {
 }
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "e_is_subclass"), (2, "e_reverse")];
+const MUTANTS: &[(u32, &str)] = &[(1, "e_is_subclass"), (2, "e_reverse"), (3, "e_pad")];
 
 /// Every function is proved in every configuration but these (toolchain, level, function).
 const NOT_PROVED: &[(&str, &str, &str)] = &[
     // (unrolled by four, with a remainder loop)
     ("clang-m0plus-ropi", "-O2", "e_reverse"),
+    // (clang keeps whether the pad is one character as a flag instead of the size)
+    ("clang-m0plus-ropi", "-Os", "e_pad"),
+    ("clang-m0plus-ropi", "-O2", "e_pad"),
 ];
 
 #[test]
