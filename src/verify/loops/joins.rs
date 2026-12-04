@@ -1339,6 +1339,7 @@ fn attempt_dirty(
                 finish: 0,
                 sync: None,
                 visits: false,
+                revisit: &[],
                 probe: false,
                 sample: false,
             };

@@ -325,6 +325,9 @@ fn local_base(ctx: &mut Ctx, p: &Program, sc: &Frame, i: usize) -> Option<T> {
 struct Chains {
     sites: Vec<Vec<Site>>,
     frames: Vec<std::rc::Rc<Vec<Frame>>>,
+    /// The function's code, where the binary's backward jumps of its loops are: (start, end).
+    /// Empty where no cut point is to be added during an attempt (see `attempt`).
+    range: (u32, u32),
 }
 
 const BLOCK_MASK: usize = (1 << CHAIN_SHIFT) - 1;
@@ -337,6 +340,7 @@ impl Chains {
                 fid,
                 suffix: "1".into(),
             }])],
+            range: (0, 0),
         }
     }
 
@@ -2776,13 +2780,271 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
     keys.into_iter().nth(counter.unwrap_or(0))
 }
 
+/// Most cut points an attempt may have, those added to it included (see `Lazy`).
+const LAZY_MAX: usize = 96;
+
+/// The loops of the source in which no cut point lies, with their blocks named as cut blocks
+/// are (see `Chains`): those of the function and of the functions followed into on the call
+/// stacks of `chains`.
+fn uncut_loops(job: &Job, chains: &Chains, cuts: &[Cut]) -> Vec<CLoop> {
+    let p = job.prog;
+    let mut out = Vec::new();
+    for (k, frames) in chains.frames.iter().enumerate() {
+        let Some(body) = frames.last().and_then(|f| p.funcs[f.fid as usize].body.as_ref()) else {
+            continue;
+        };
+        for mut l in c_loops(body) {
+            let id = |b: usize| b | k << CHAIN_SHIFT;
+            l.cands.iter_mut().for_each(|b| *b = id(*b));
+            l.inside.iter_mut().for_each(|b| *b = id(*b));
+            l.head = id(l.head);
+            if !cuts.iter().any(|c| l.inside.contains(&c.c_block)) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+/// Cut points added while an attempt runs, at loops of the source that the cut points chosen
+/// beforehand leave out.
+///
+/// The cut points of an attempt come from the paths explored before it, and a function with
+/// many loops (an interpreter whose opcodes decode their operands in a loop of their own)
+/// has more than any path explored goes round.  A path of the base case or of a step that
+/// goes round such a loop is unrolled until it runs out of depth.  When the source arrived
+/// at the first block of a loop without a cut point a second time on that path, the loop
+/// gets one: the path is run again up to that second arrival, with the machine code up to
+/// its first backward jump after the same events (as `explore_prefix` does from the entry),
+/// and the cut point (that block, the address jumped back to) is built from those two
+/// arrivals by `build_cut`, with its own relation guessed from them.  The round goes on to
+/// find the other such loops, and the attempt starts its next round with all the cut points
+/// together, the relations found so far kept.  Nothing is assumed of a cut point added: as
+/// every other, its relation is checked in every base case and step that arrives at it and a
+/// step is run from it, and the attempt proves the function only in a round in which every
+/// path of the base case and of every step, from every cut point, arrived or left correctly
+/// with nothing refuted (a round in which a cut point was added proves nothing).
+///
+/// Unlike those guessed from a path from the entry, a relation guessed from a path of a step
+/// may mention the unknowns of that step: the state at the start of the step from cut point
+/// `j` (`hv{j}`), the values of its events (named after the segment, see `Ctx::event_sym`),
+/// world memory read in it.  Each is a value an execution gave it in the last segment that
+/// made it, so the relation holds of the state and of those values.  A path checks the
+/// relation of its arrival for every value of the unknowns that it does not make itself, and
+/// with the values it gives those it makes; the step from a cut point assumes its relation
+/// of whatever values its unknowns have at the start, which is right as long as the step does
+/// not make any of them itself.  It does not: the cut point added has a number of its own,
+/// so its step makes the unknowns of that number (`hv{id}`, segment `id + 1`, memory snapshots
+/// from its own `fresh_epoch` or, keeping world memory, after the snapshot it arrived with),
+/// while what its relation mentions comes from the segment of another cut point, or from
+/// snapshots up to the one it arrived with.
+#[derive(Default)]
+struct Lazy {
+    cuts: Vec<Cut>,
+    /// The blocks the cut points added in this round are at.
+    blocks: Vec<usize>,
+}
+
+impl Lazy {
+    /// The source arrived a second time at the first block of loop `l`, which has no cut point,
+    /// after `at` branch decisions of the path `ctx.decisions` of a segment started from `init`
+    /// (the base case if None) with `assume`.  True if the loop has a cut point added in this
+    /// round (now or before).
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        ctx: &mut Ctx,
+        job: &Job,
+        chains: &Chains,
+        pre: &[T],
+        (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+        (l, at): (&CLoop, usize),
+        cuts: &[Cut],
+    ) -> bool {
+        let block = l.cands[0];
+        if self.blocks.contains(&block) {
+            return true;
+        }
+        if cuts.len() + self.cuts.len() >= LAZY_MAX || at > ctx.decisions.len() {
+            return false;
+        }
+        let saved = std::mem::take(&mut ctx.decisions);
+        ctx.decisions = saved[..at].to_vec();
+        let ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, block);
+        ctx.decisions = saved;
+        let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+        let Some(ex) = ex else {
+            if debug {
+                eprintln!("  no cut point at {block:x}: no path prefix");
+            }
+            return false;
+        };
+        if debug {
+            let c: Vec<(usize, u32)> = ex.c.iter().map(|s| (s.block, s.nev)).collect();
+            let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
+            eprintln!(
+                "  path prefix to {block:x}: source {c:x?}, binary {m:x?}, back {:x?}",
+                ex.back
+            );
+        }
+        // A block of the loop and an address of the binary that the two sides arrive at with
+        // the same calls made, each time: best an address the binary jumped back to (the
+        // last one first), with two arrivals seen to guess the relation from.
+        // Of those, the pair both sides arrive at soonest after the calls made before (where
+        // a call returns into the loop, the two sides then stand at the same point of it,
+        // before any test that may leave it): an arrival's rank is the number of arrivals
+        // at other places seen since the last call.
+        fn ranks(nevs: impl Iterator<Item = u32>) -> Vec<usize> {
+            let mut out: Vec<usize> = Vec::new();
+            let mut prev = None;
+            for nev in nevs {
+                let r = if prev == Some(nev) {
+                    out.last().map_or(0, |r| r + 1)
+                } else {
+                    0
+                };
+                out.push(r);
+                prev = Some(nev);
+            }
+            out
+        }
+        let c_rank = ranks(ex.c.iter().map(|s| s.nev));
+        let m_rank = ranks(ex.m.iter().map(|s| s.nev));
+        let last = ex.m.last().map(|m| m.pc);
+        let mut pcs: Vec<u32> = ex.m.iter().map(|m| m.pc).collect();
+        pcs.sort_unstable();
+        pcs.dedup();
+        #[allow(clippy::type_complexity)]
+        let mut best: Option<((usize, bool, usize, bool, usize), usize, u32)> = None;
+        for (order, &b) in l.cands.iter().enumerate() {
+            let cs: Vec<usize> = (0..ex.c.len()).filter(|&i| ex.c[i].block == b).collect();
+            for &pc in &pcs {
+                let ms: Vec<usize> = (0..ex.m.len()).filter(|&i| ex.m[i].pc == pc).collect();
+                let n = cs.len().min(ms.len());
+                if n == 0 || cs[..n].iter().zip(&ms[..n]).any(|(&i, &j)| ex.c[i].nev != ex.m[j].nev) {
+                    continue;
+                }
+                if (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == pc) {
+                    continue;
+                }
+                let late: usize = cs[..n].iter().zip(&ms[..n]).map(|(&i, &j)| c_rank[i] + m_rank[j]).sum();
+                let key = (
+                    n.min(2),
+                    ex.back.contains(&pc),
+                    usize::MAX - late,
+                    Some(pc) == last,
+                    usize::MAX - order,
+                );
+                if best.as_ref().is_none_or(|x| key > x.0) {
+                    best = Some((key, b, pc));
+                }
+            }
+        }
+        let Some((_, b, pc)) = best else {
+            if debug {
+                eprintln!("  no cut point at {block:x}: no address arrived at with the same calls made");
+            }
+            return false;
+        };
+        let pair = Pair {
+            block: b,
+            pc,
+            lead: 1,
+            ratio: 1,
+            sync: false,
+        };
+        let id = cuts.len() + self.cuts.len();
+        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]) else {
+            if debug {
+                eprintln!("  no cut point at {block:x}: no relation at ({b:x}, {pc:#x})");
+            }
+            return false;
+        };
+        if debug {
+            eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
+        }
+        self.blocks.push(block);
+        self.cuts.push(cut);
+        true
+    }
+}
+
+/// The path `ctx.decisions` of a segment (from `init`, or the entry), run until the source
+/// arrives at `block` a second time and the machine code takes its first backward jump after
+/// the source's events (`SegCtl::prefix`), then again watching the targets of the backward
+/// jumps and the block boundaries the machine code passed, and the source's arrivals at the
+/// blocks of `watch`.  It proves nothing.
+fn explore_from(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+    watch: &[usize],
+    block: usize,
+) -> Option<Explored> {
+    let range = chains.range;
+    let within = |a: &u32| *a >= range.0 && *a < range.1;
+    ctx.limits.max_depth = ctx.decisions.len() + 16;
+    let mut targets: Vec<u32> = Vec::new();
+    let mut back: Vec<u32> = Vec::new();
+    for replay in [false, true] {
+        ctx.restart(pre);
+        let ctl = SegCtl {
+            chains: &chains.sites,
+            init,
+            assume: assume.to_vec(),
+            c_cuts: watch,
+            m_cuts: &targets,
+            stop: 2,
+            prefix: Some(block),
+            ..Default::default()
+        };
+        let end = match run_seg(ctx, job, &ctl) {
+            Ok(end) => end,
+            Err(e) => {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!("  path prefix to {block:x} (replay {replay}): {e:?}");
+                }
+                return None;
+            }
+        };
+        end.cut?;
+        if replay {
+            let mut known = ctx.pc.clone();
+            known.extend_from_slice(&ctx.ub);
+            return Some(Explored {
+                c: end.cx.cut_snaps,
+                m: end.m.cut_snaps,
+                env: None,
+                back,
+                known,
+                bound: end.bound,
+                asked: Default::default(),
+            });
+        }
+        back = end.m.back_targets.iter().copied().filter(within).collect();
+        if back.is_empty() {
+            return None;
+        }
+        targets = end.m.leaders.iter().copied().filter(within).collect();
+        for &a in back.iter().chain(end.m.call_returns.iter().filter(|a| within(a))) {
+            if !targets.contains(&a) {
+                targets.push(a);
+            }
+        }
+        ctx.decisions.truncate(ctx.pos);
+    }
+    None
+}
+
 /// Try to prove the function with the given cut points.  Err: the attempt failed.
 fn attempt(
     ctx: &mut Ctx,
     job: &Job,
     chains: &Chains,
     pre: &[T],
-    cuts: &mut [Cut],
+    cuts: &mut Vec<Cut>,
     depth: usize,
 ) -> Result<Proof, Failure> {
     let mut step = false;
@@ -2795,12 +3057,10 @@ fn attempt_in(
     job: &Job,
     chains: &Chains,
     pre: &[T],
-    cuts: &mut [Cut],
+    cuts: &mut Vec<Cut>,
     depth: usize,
     step: &mut bool,
 ) -> R<Proof> {
-    let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
-    let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
     ctx.limits.max_depth = depth;
     // A pairing of several source iterations per machine iteration (an unrolled loop) or found
     // by value: one of several guesses at the same loop, most of them wrong.  A path of its
@@ -2811,6 +3071,18 @@ fn attempt_in(
     // is left for the other pairings.  (Failing sooner never proves more.)
     let eager = cuts.iter().any(|c| c.ratio > 1 || c.sync);
     for _round in 0..60 {
+        let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
+        let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
+        // Loops without a cut point, where one may be added (see `Lazy`).  (Not in a trial of
+        // discovery, which only needs to tell functions apart.)
+        let watch = if eager || job.ct.is_some() || chains.range == (0, 0) || cuts.len() >= LAZY_MAX || super::trying()
+        {
+            Vec::new()
+        } else {
+            uncut_loops(job, chains, cuts)
+        };
+        let watch_blocks: Vec<usize> = watch.iter().map(|l| l.cands[0]).collect();
+        let mut lazy = Lazy::default();
         let mut proof = Proof {
             object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
             ..Proof::default()
@@ -2895,11 +3167,43 @@ fn attempt_in(
                     },
                     sync: key_fn.as_ref().map(|f| f as &SyncKey),
                     visits: false,
+                    // (The base case stops at the first arrival at any cut point only when the
+                    // first cut point's arrival is the first.)
+                    revisit: if start.is_some() || (cuts[0].lead == 1 && !cuts[0].sync) {
+                        &watch_blocks
+                    } else {
+                        &[]
+                    },
                     prefix: None,
                     probe: false,
                     sample: false,
                 };
-                match run_seg(ctx, job, &ctl) {
+                let mut r = run_seg(ctx, job, &ctl);
+                // A path that went round a loop without a cut point until it ran out of depth:
+                // the loop gets one (see `Lazy`), and the rest of the path is not explored.
+                // (The round then changes the cut points, so that no proof is taken from it,
+                // and every path of the next is explored with the new cut point.)  Where no
+                // cut point can be set up from a step, the step may have started from a state
+                // a wrong guess allows: as any other failure of a path of the step, that
+                // counts only in a round that refutes nothing (see `pending`).
+                if let Err(Stop::Truncated(_)) = &r
+                    && let Some((block, at)) = job.revisited.get()
+                    && let Some(l) = watch.iter().find(|l| l.cands[0] == block)
+                    && ctx.check_deadline().is_ok()
+                {
+                    let assume: Vec<(usize, &Expr, bool)> = exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
+                    let added = lazy.add(ctx, job, chains, pre, (init.as_ref(), &assume), (l, at), cuts);
+                    ctx.limits.max_depth = depth;
+                    if added || start.is_some() {
+                        if !added {
+                            pending
+                                .get_or_insert(std::mem::replace(&mut r, Err(Stop::Undefined)).err().expect("failed"));
+                        }
+                        ctx.decisions.truncate(at);
+                        r = Err(Stop::Undefined);
+                    }
+                }
+                match r {
                     Ok(mut end) => {
                         if let Some(j) = start
                             && end.m.first_reads.get() & cuts[j].stale != 0
@@ -2963,7 +3267,17 @@ fn attempt_in(
                         }
                         pending.get_or_insert(e);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                            eprintln!(
+                                "    {} path {:?}: {e:?} (revisited {:?}, watching {watch_blocks:x?})",
+                                if start.is_some() { "step" } else { "base case" },
+                                ctx.decisions,
+                                job.revisited.get()
+                            );
+                        }
+                        return Err(e);
+                    }
                 }
                 n += 1;
                 if n > 400 {
@@ -2975,7 +3289,13 @@ fn attempt_in(
             }
         }
         // Drop what was refuted; done when nothing was.
-        let mut changed = false;
+        let mut changed = !lazy.cuts.is_empty();
+        if changed && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            for c in &lazy.cuts {
+                eprintln!("  round {_round}: cut point added at ({:x}, {:#x})", c.c_block, c.m_pc);
+            }
+        }
+        cuts.append(&mut lazy.cuts);
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             for cut in cuts.iter() {
                 eprintln!(
@@ -3480,6 +3800,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     let own = c_loops(body);
     // The loops of the functions the source follows into, which the binary has inline.
     let mut chains = Chains::new(job.fid);
+    chains.range = range;
     let mut inlined = Vec::new();
     if !super::trying() {
         callee_loops(job, &mut chains, 0, &mut inlined);
@@ -3502,7 +3823,8 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
     }
     // The function's own loops alone first, as they are most of the time all there is to it;
     // with those of its callees if that fails.
-    let alone = Chains::new(job.fid);
+    let mut alone = Chains::new(job.fid);
+    alone.range = range;
     let first = prove_loops(ctx, job, pre, range, own.clone(), &alone, &mut deferred);
     let Err(f) = first else { return first };
     if inlined.is_empty() || ctx.check_deadline().is_err() {

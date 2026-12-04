@@ -490,6 +490,9 @@ struct Job<'a> {
     /// The last segment failed because one side arrived at a cut point and the other did not:
     /// (the source's cut point, the binary's cut address), whichever was reached.
     cut_miss: std::cell::Cell<(Option<usize>, Option<u32>)>,
+    /// The loop block a segment's source arrived at twice, and the branch decisions made by
+    /// then (`SegCtl::revisit`).
+    revisited: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -3087,6 +3090,9 @@ struct SegCtl<'s> {
     sync: Option<&'s SyncKey<'s>>,
     /// Count how often each instruction of the machine code is executed.
     visits: bool,
+    /// Blocks of loops without a cut point: the first the source arrives at twice is left in
+    /// `Job::revisited`, whether the path ends well or not (see `loops::attempt`).
+    revisit: &'s [usize],
     /// The path only looks for where the binary keeps the source's locals at the first call
     /// that may return twice (see `rt_probe`), and stops there.
     probe: bool,
@@ -3163,6 +3169,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         ct.borrow_mut().begin_entry(ctx);
     }
     cx.cut_only = ctl.prefix;
+    cx.revisit_watch = ctl.revisit.to_vec();
     let rt_map: RtMap = job.rt_map.borrow().clone().unwrap_or_default();
     if job.rt_fn {
         cx.rt_cands = job.rt_cands.clone();
@@ -3187,6 +3194,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
+    job.revisited.set(cx.revisited);
     let (mut ret, mut halted, mut c_cut) = match c_end {
         Ok(BodyEnd::Ret(r)) => (r, false, None),
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
@@ -5324,6 +5332,7 @@ fn verify_attempt(
         self_model,
         ct,
         cut_miss: Default::default(),
+        revisited: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;

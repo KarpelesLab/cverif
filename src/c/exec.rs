@@ -2651,6 +2651,12 @@ pub struct CExec<'a> {
     pub cut_only: Option<usize>,
     /// State at each arrival at a cut block.
     pub cut_snaps: Vec<CutSnap>,
+    /// Blocks of loops without a cut point, named as `cut_blocks` (see `loops::attempt`): the
+    /// first of them the path arrives at a second time is recorded in `revisited`.
+    pub revisit_watch: Vec<usize>,
+    revisit_seen: Vec<usize>,
+    /// (block, branch decisions made before that second arrival)
+    pub revisited: Option<(usize, usize)>,
     /// The conditional branch that led directly into the current block: (block, taken).
     pub last_br: Option<(usize, bool)>,
     /// `asm` statements executed on this path.
@@ -3030,6 +3036,9 @@ impl<'a> CExec<'a> {
             cut_stop: usize::MAX,
             cut_only: None,
             cut_snaps: Vec::new(),
+            revisit_watch: Vec::new(),
+            revisit_seen: Vec::new(),
+            revisited: None,
             last_br: None,
             asm_runs: 0,
             machine_model: None,
@@ -6693,6 +6702,13 @@ impl<'a> CExec<'a> {
                 _ => None,
             };
             if let Some(id) = here {
+                if !skip_cut && self.revisited.is_none() && self.revisit_watch.contains(&id) {
+                    if self.revisit_seen.contains(&id) {
+                        self.revisited = Some((id, ctx.pos));
+                    } else {
+                        self.revisit_seen.push(id);
+                    }
+                }
                 if !skip_cut && let Some(end) = self.at_cut(ctx, id)? {
                     return Ok(end);
                 }

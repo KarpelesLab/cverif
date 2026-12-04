@@ -142,6 +142,8 @@ pub struct Machine {
     /// Addresses at which a basic block was entered so far: jump targets and what follows a
     /// conditional branch.
     pub leaders: Vec<u32>,
+    /// Addresses calls to external code made so far return to.
+    pub call_returns: Vec<u32>,
     /// Number of events (calls, system instructions) matched so far; kept by the driver.
     pub nev: u32,
     /// Exploration of a path prefix (`verify::loops`): the number of events after which
@@ -407,6 +409,7 @@ impl Machine {
             at_start: false,
             back_targets: Vec::new(),
             leaders: Vec::new(),
+            call_returns: Vec::new(),
             nev: 0,
             halt_back: None,
             sp_store: false,
@@ -2230,7 +2233,12 @@ impl Machine {
             }
             Callee::External(name) => {
                 match ret_to {
-                    Some(next) => self.pc = next,
+                    Some(next) => {
+                        self.pc = next;
+                        if !self.call_returns.contains(&next) {
+                            self.call_returns.push(next);
+                        }
+                    }
                     // Tail call: when the callee returns, control goes to the current LR.
                     None => self.resume_jump = Some(self.regs[14]),
                 }
