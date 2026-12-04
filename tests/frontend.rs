@@ -658,3 +658,143 @@ fn compilation_database() {
         );
     }
 }
+
+/// Trezor One's and OneKey Classic 1S's `config.h`: `STORAGE_BYTES(private_key, 32);`, a
+/// macro that declares two members and ends in `;`, inside a structure; also in anonymous
+/// structures and unions and in packed ones.  The layout is GCC's, and a binary built from
+/// another layout is a mismatch.
+#[test]
+fn storage_macros_ending_in_semicolons() {
+    let text = |public_key: u32| {
+        format!(
+            "#include <stdint.h>\n#include <stdbool.h>\n\
+             #define STORAGE_FIELD(TYPE, NAME) \\\n  bool has_##NAME;                \\\n  TYPE NAME;\n\
+             #define STORAGE_BYTES(NAME, SIZE) \\\n  bool has_##NAME;                \\\n  struct {{                       \\\n    uint32_t size;                \\\n    uint8_t bytes[SIZE];          \\\n  }} NAME;\n\
+             #define STORAGE_BOOL(NAME) STORAGE_FIELD(bool, NAME)\n\
+             typedef struct {{\n  uint32_t depth;\n  uint32_t fingerprint;\n  uint32_t child_num;\n\
+               struct {{\n    uint32_t size;\n    uint8_t bytes[32];\n  }} chain_code;\n\n\
+               STORAGE_BYTES(private_key, 32);\n  STORAGE_BYTES(public_key, {public_key});\n}} StorageHDNode;\n\
+             typedef struct __attribute__((packed)) _Storage {{\n  uint32_t version;\n\
+               STORAGE_FIELD(StorageHDNode, node)\n  STORAGE_BOOL(imported);\n  STORAGE_BYTES(homescreen, 10);\n\
+               union {{ STORAGE_BYTES(a, 3); struct {{ STORAGE_FIELD(uint16_t, b); ; }}; }};\n\
+               struct {{ STORAGE_BYTES(c, 5); }} __attribute__((packed)) inner;;\n}} Storage;\n\
+             int sizes(void) {{ return sizeof(StorageHDNode) * 10000 + sizeof(Storage); }}\n\
+             int offsets(void) {{ return __builtin_offsetof(Storage, homescreen.bytes[3]) * 1000\n\
+               + __builtin_offsetof(Storage, b) * 10 + __builtin_offsetof(Storage, inner.c.bytes[1]); }}\n\
+             int public_key(const StorageHDNode *n) {{ return n->public_key.bytes[32] + n->has_private_key + n->has_public_key; }}\n\
+             int imported(const Storage *s) {{ return s->has_imported && s->imported ? s->a.bytes[2] : s->b; }}\n"
+        )
+    };
+    let src = write("fw_storage.c", &text(33));
+    let Some(obj) = compile(GCC, &src, "s", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_storage.c");
+    if let Some(obj) = compile(CLANG, &src, "s", &["-O1"]) {
+        let r = check(&obj, std::slice::from_ref(&src), Default::default());
+        all_proved(&r, "fw_storage.c (clang)");
+    }
+    // A public key four bytes longer moves everything after it.
+    let other = write("fw_storage_other.c", &text(37));
+    let Some(obj) = compile(GCC, &other, "s", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    assert!(matches!(status(&r, "sizes"), Status::Mismatch(_)), "{}", describe(&r));
+    assert!(matches!(status(&r, "offsets"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
+/// GNU attributes wherever GCC takes them: after the declarator of a function-pointer
+/// typedef (tinycbor's `CborStreamFunction`, OneKey Classic 1S), after any declarator, among
+/// pointer qualifiers, opening a parenthesised declarator, on parameters and members, in
+/// type names, on labels and as statements; and the old spelling `__attribute`.
+#[test]
+fn attributes_wherever_gcc_takes_them() {
+    let src = write(
+        "fw_attrs.c",
+        "#define A __attribute__((unused))\n\
+         typedef int CborError;\n\
+         typedef CborError (*CborStreamFunction)(void *, const char *, ...) __attribute__((__format__(printf, 2, 3)));\n\
+         typedef int (*fp2)(int) A, (*fp3)(int) A;\n\
+         typedef void (A *fp4)(void);\n\
+         int (*gfp)(int) A = 0;\n\
+         void (*__attribute__((unused)) fpa)(void);\n\
+         int ext_fn2(int x) A __attribute__((noinline));\n\
+         A int pre_attr(int);\n\
+         int A mid_attr(int);\n\
+         int * A ptr_attr;\n\
+         int * A const cptr_attr = 0;\n\
+         int * const A cptr_attr2 = 0;\n\
+         int A * ptr_attr3;\n\
+         int arr_attr[4] A;\n\
+         int (arr_paren)[2] A;\n\
+         int params(int a A, int A b, A int c, int (*cb)(int) A, int (A *cb2)(int), int d[2] A);\n\
+         int params2(int, int) A;\n\
+         void (*signal2(int sig, void (*func)(int) A))(int) A;\n\
+         struct s { int a A, b A; int (*m)(int) A; int (*m2)(int) __attribute__((aligned(8)));\n\
+           A int c; int A d; int bits : 3 A; int e[2] A; struct { int x; } A inner; struct A { int y; } inner2; } A;\n\
+         enum A e { E1 A, E2 A = 3 };\n\
+         typedef struct { char c; int i; } __attribute__((packed)) P;\n\
+         __extension__ typedef long long ll_t;\n\
+         int call(CborStreamFunction f, void *p) { return f(p, \"%d\", 3); }\n\
+         int layout(void) { return sizeof(struct s) * 100 + __builtin_offsetof(struct s, m2) + sizeof(P) * 1000 + E2; }\n\
+         int casts(void *p) { return *(int __attribute__((aligned(1))) *)p + sizeof(int __attribute__((aligned(8)))); }\n\
+         int forinit(int n) { int s = 0; for (int i __attribute__((unused)) = 0, j = 0; j < n; j++) s += j; return s; }\n\
+         int sw(int x) {\n  int r A = 0;\n  int (*lf)(int) A = 0;\n  switch (x) {\n  case 1: r = 5; __attribute__((fallthrough));\n\
+           case 2: __attribute__((__fallthrough__));\n  case 3: r++; break;\n  }\n\
+         lbl: A;\n  if (x > 10) goto lbl2;\n  x++;\nlbl2: __attribute__((unused)) r++;\n  (void)lf;\n  return r + x;\n}\n\
+         __attribute((unused)) static int old_spelling(int x) { return x; }\n\
+         int use_old(int x) { return old_spelling(x) + (int)(ll_t)x; }\n\
+         int (__attribute__((unused)) paren_name)(int a) { return a + 1; }\n\
+         int (plain_paren)(int a, int b) { return a - b; }\n\
+         int vla_attr(int n) { char buf[n] __attribute__((aligned(4))); buf[0] = 1; return buf[0]; }\n\
+         int compound(void) { return ((struct { int a; } __attribute__((aligned(4)))){ 7 }).a; }\n\
+         int __attribute__((noinline)) A def_attr(int x) A;\n\
+         int def_attr(int x) { return x * 3; }\n\
+         int kr(a) int a A; { return a + 2; }\n",
+    );
+    let Some(obj) = compile(GCC, &src, "a", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_attrs.c");
+    for f in ["call", "layout", "sw", "paren_name", "plain_paren", "kr", "def_attr"] {
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+    }
+}
+
+/// An asm label names the symbol a function or object is defined and referred to as: a call
+/// to `ext_fn` declared `__asm__("ext_renamed")` is a call to `ext_renamed`, and calling
+/// anything else is a mismatch.
+#[test]
+fn asm_labels_name_symbols() {
+    let text = |label: &str| {
+        format!(
+            "int ext_fn(int) __asm__(\"{label}\");\n\
+             int counter __asm__(\"counter_sym\") = 3;\n\
+             extern int ro __asm__(\"ro_sym\");\n\
+             int (*hook)(int) __asm__(\"hook_sym\") __attribute__((unused));\n\
+             int def(int x) __asm__(\"def_sym\");\n\
+             int def(int x) {{ return x * 3 + counter; }}\n\
+             int caller(int y) {{ return ext_fn(y) + def(y) + ro + hook(y); }}\n"
+        )
+    };
+    let src = write("fw_asm_label.c", &text("ext_renamed"));
+    let Some(obj) = compile(GCC, &src, "l", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_asm_label.c");
+    assert_eq!(*status(&r, "def_sym"), Status::Proved, "{}", describe(&r));
+    // The source calls another symbol: a mismatch, and so is one without the label.
+    let other = write("fw_asm_label_other.c", &text("ext_other"));
+    let r = check(&obj, std::slice::from_ref(&other), Default::default());
+    assert!(matches!(status(&r, "caller"), Status::Mismatch(_)), "{}", describe(&r));
+    let plain = write(
+        "fw_asm_label_plain.c",
+        &text("ext_renamed").replace(" __asm__(\"ext_renamed\")", ""),
+    );
+    let r = check(&obj, std::slice::from_ref(&plain), Default::default());
+    assert!(matches!(status(&r, "caller"), Status::Mismatch(_)), "{}", describe(&r));
+}

@@ -393,6 +393,31 @@ impl<'a> Parser<'a> {
         self.is_typename_at(0)
     }
 
+    /// The offset of the first token at or after offset `n` that does not belong to an
+    /// `__attribute__((...))` (or an unbalanced one: Eof's).
+    fn past_attrs_at(&self, mut n: usize) -> usize {
+        while self.peek_at(n).ident().is_some_and(|s| &**s == "__attribute__") && self.peek_at(n + 1).is_punct("(") {
+            let mut depth = 0;
+            n += 1;
+            loop {
+                let t = self.peek_at(n);
+                if matches!(t.tok, Tok::Eof) {
+                    return n;
+                }
+                n += 1;
+                if t.is_punct("(") {
+                    depth += 1;
+                } else if t.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        n
+    }
+
     fn is_typename_at(&self, n: usize) -> bool {
         match self.peek_at(n).ident() {
             Some(s) => TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_))),
@@ -893,6 +918,8 @@ impl<'a> Parser<'a> {
             self.last_const = false;
             self.last_restrict = false;
             loop {
+                // (Attributes may sit among the qualifiers: `int * __attribute__((x)) const p`.)
+                self.attrs()?;
                 if self.eat_kw("const") {
                     self.last_const = true;
                 } else if self.eat_kw("restrict") {
@@ -907,7 +934,9 @@ impl<'a> Parser<'a> {
     fn declarator(&mut self, base: TypeId) -> Res<Declarator> {
         let ty = self.pointers(base)?;
         let loc = self.loc();
-        if self.is("(") && !self.is_typename_at(1) && !self.peek_at(1).is_punct(")") {
+        // (Attributes may open a nested declarator: `void (__attribute__((x)) *f)(void)`.)
+        let inner = self.past_attrs_at(1);
+        if self.is("(") && !self.is_typename_at(inner) && !self.peek_at(inner).is_punct(")") {
             // Nested declarator: parse the suffix first, then the inner part with the resulting type.
             let start = self.pos + 1;
             let mut depth = 0;
@@ -925,12 +954,29 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             self.pos += 1;
+            self.last_params = Vec::new();
+            self.last_param_restrict = Vec::new();
+            self.last_param_secret = Vec::new();
             let ty = self.type_suffix(ty)?;
+            let outer = (
+                std::mem::take(&mut self.last_params),
+                std::mem::take(&mut self.last_param_restrict),
+                std::mem::take(&mut self.last_param_secret),
+            );
+            // Attributes and an asm label after the whole declarator, as GCC allows them:
+            // `typedef int (*F)(const char *, ...) __attribute__((format(printf, 1, 2)));`.
+            self.attrs()?;
             let end = self.pos;
             self.pos = start;
-            let d = self.declarator(ty)?;
+            let mut d = self.declarator(ty)?;
             self.expect(")")?;
             self.pos = end;
+            // A parenthesised name (`int (f)(int a) { ... }`, as macros that keep a function
+            // from being replaced by a function-like macro write it): the parameters are the
+            // outer list's, the inner part adding nothing to the type.
+            if d.ty == ty && d.params.is_empty() {
+                (d.params, d.restrict, d.secret) = outer;
+            }
             return Ok(d);
         }
         let name = if self.tok().ident().is_some() && !self.is_kw("__attribute__") {
@@ -1145,7 +1191,14 @@ impl<'a> Parser<'a> {
         }
         loop {
             self.last_const = spec.is_const;
+            self.asm_label = None;
             let d = self.declarator(base)?;
+            // An asm label (`int f(void) __asm__("g");`) is the name of the symbol: the
+            // assembler name under which the object is defined and referred to.
+            let label: Option<Rc<str>> = self.asm_label.take().map(|l| {
+                let l = l.strip_prefix('*').unwrap_or(&l);
+                Rc::from(l)
+            });
             let Some(name) = d.name.clone() else {
                 return err(
                     self.loc(),
@@ -1193,7 +1246,8 @@ impl<'a> Parser<'a> {
                         self.expect(";")?;
                     }
                 }
-                let id = self.declare_func(&name, ft.clone(), &spec, d.loc);
+                let id = self.declare_func(&name, label.as_ref(), ft.clone(), &spec, d.loc);
+                let name = self.prog.funcs[id as usize].name.clone();
                 self.attrs()?;
                 if self.noreturn_seen {
                     self.prog.noreturn.insert(name.clone());
@@ -1292,9 +1346,9 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
             } else {
-                self.global_var(&name, &d, &spec)?;
+                self.global_var(&name, label.as_ref(), &d, &spec)?;
                 if self.secret_seen {
-                    self.prog.secret_globals.insert(name.clone());
+                    self.prog.secret_globals.insert(label.unwrap_or(name));
                 }
             }
             if !self.eat(",") {
@@ -1304,7 +1358,17 @@ impl<'a> Parser<'a> {
         self.expect(";")
     }
 
-    fn declare_func(&mut self, name: &Rc<str>, ft: Rc<FuncType>, spec: &Spec, loc: Loc) -> u32 {
+    /// Declare function `name` (C's name, in scope), defined or referred to as symbol `label`
+    /// when it has an asm label (else as `name`): the symbol is its identity across units.
+    fn declare_func(
+        &mut self,
+        name: &Rc<str>,
+        label: Option<&Rc<str>>,
+        ft: Rc<FuncType>,
+        spec: &Spec,
+        loc: Loc,
+    ) -> u32 {
+        let sym = label.unwrap_or(name);
         // An inline definition never provides the external function, and every translation
         // unit may have its own: it is a function local to this unit that takes the place of
         // the external one here.  That is `extern inline __attribute__((gnu_inline))`, and in
@@ -1346,7 +1410,7 @@ impl<'a> Parser<'a> {
         let existing = match self.lookup(name) {
             Some(Sym::Func(id)) if local_inline && !self.prog.funcs[*id as usize].is_static => None,
             Some(Sym::Func(id)) => Some(*id),
-            _ if !spec.is_static => match self.externs.get(name) {
+            _ if !spec.is_static => match self.externs.get(sym) {
                 Some(Sym::Func(id)) => Some(*id),
                 _ => None,
             },
@@ -1356,6 +1420,9 @@ impl<'a> Parser<'a> {
         let id = match existing {
             Some(id) => {
                 let f = &mut self.prog.funcs[id as usize];
+                if let Some(l) = label {
+                    f.name = l.clone();
+                }
                 if (!f.ty.proto || ft.proto) && f.body.is_none() {
                     f.ty = ft;
                 }
@@ -1365,7 +1432,7 @@ impl<'a> Parser<'a> {
             None => {
                 let id = self.prog.funcs.len() as u32;
                 self.prog.funcs.push(Func {
-                    name: name.clone(),
+                    name: sym.clone(),
                     ty: ft,
                     is_static: spec.is_static,
                     is_inline: spec.is_inline,
@@ -1392,26 +1459,34 @@ impl<'a> Parser<'a> {
         }
         self.scopes[0].insert(name.clone(), Sym::Func(id));
         if !self.prog.funcs[id as usize].is_static {
-            self.externs.insert(name.clone(), Sym::Func(id));
+            let sym = self.prog.funcs[id as usize].name.clone();
+            self.externs.insert(sym, Sym::Func(id));
         }
         id
     }
 
-    fn global_var(&mut self, name: &Rc<str>, d: &Declarator, spec: &Spec) -> Res<()> {
+    /// Declare global `name`, the symbol `label` when it has an asm label (as for functions).
+    fn global_var(&mut self, name: &Rc<str>, label: Option<&Rc<str>>, d: &Declarator, spec: &Spec) -> Res<()> {
+        let sym = label.unwrap_or(name);
         let existing = match self.scopes[0].get(name) {
             Some(Sym::Global(id)) => Some(*id),
-            _ if !spec.is_static => match self.externs.get(name) {
+            _ if !spec.is_static => match self.externs.get(sym) {
                 Some(Sym::Global(id)) => Some(*id),
                 _ => None,
             },
             _ => None,
         };
         let id = match existing {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(l) = label {
+                    self.prog.globals[id as usize].name = l.clone();
+                }
+                id
+            }
             None => {
                 let id = self.prog.globals.len() as u32;
                 self.prog.globals.push(Global {
-                    name: name.clone(),
+                    name: sym.clone(),
                     ty: d.ty,
                     is_static: spec.is_static,
                     is_local_static: false,
@@ -1429,7 +1504,8 @@ impl<'a> Parser<'a> {
             self.gdecl_ty.insert(id, d.ty);
         }
         if !self.prog.globals[id as usize].is_static {
-            self.externs.insert(name.clone(), Sym::Global(id));
+            let sym = self.prog.globals[id as usize].name.clone();
+            self.externs.insert(sym, Sym::Global(id));
         }
         // A later declaration may complete an array type.
         if self.prog.size_of(self.prog.globals[id as usize].ty).is_none() {
@@ -1926,7 +2002,7 @@ impl<'a> Parser<'a> {
             if spec.typedef {
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
-                let id = self.declare_func(&name, ft, &spec, d.loc);
+                let id = self.declare_func(&name, None, ft, &spec, d.loc);
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
@@ -1940,7 +2016,7 @@ impl<'a> Parser<'a> {
                     _ => {
                         let save = self.scopes.len();
                         let _ = save;
-                        self.global_var(&name, &d, &spec)?;
+                        self.global_var(&name, None, &d, &spec)?;
                         match self.scopes[0].get(&name) {
                             Some(Sym::Global(g)) => *g,
                             _ => return err(d.loc, "bad extern declaration"),
@@ -3657,7 +3733,7 @@ impl<'a> Parser<'a> {
                                 variadic: false,
                                 proto: true,
                             });
-                            let id = self.declare_func(&bn.into(), ft, &Spec::default(), loc);
+                            let id = self.declare_func(&bn.into(), None, ft, &Spec::default(), loc);
                             Sym::Func(id)
                         } else if let Some(plain) = name.strip_prefix("__builtin_")
                             && let Some(s) = self.lookup(plain)
@@ -3673,7 +3749,7 @@ impl<'a> Parser<'a> {
                                 variadic: false,
                                 proto: false,
                             });
-                            let id = self.declare_func(name, ft, &Spec::default(), loc);
+                            let id = self.declare_func(name, None, ft, &Spec::default(), loc);
                             Sym::Func(id)
                         } else {
                             return err(loc, format!("undeclared identifier {name}"));
