@@ -185,7 +185,10 @@ the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
-nets on top: they are the only decisions that depend on the clock, so the statuses,
+nets on top. Under `--timeout` every function is tried: one started while n functions
+(itself included) are still to start, on j threads, gets at most j/n of the time left
+(what it leaves unused goes to the functions after it), so a few slow functions cannot
+take the whole run. These are the only decisions that depend on the clock, so the statuses,
 paths and work of a run are the same whatever `-j` and however busy the machine,
 unless one of them is reached (the detail then says `time limit`). Discovery
 (`--discover`) also stops trying further candidates once `--timeout` has passed.

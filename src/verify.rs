@@ -7990,7 +7990,29 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         defer_library,
         ..opts.clone()
     };
+    // Under `--timeout`, a function started with n functions still to start (itself
+    // included) on j threads gets at most j/n of the time left, so that every function is
+    // tried before the deadline instead of the first ones taking all of it; what a function
+    // leaves unused goes to those started after it.
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let threads = match opts.jobs {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    }
+    .min(todo.len().max(1));
+    let fair_share = || -> Option<Options> {
+        let deadline = opts.deadline?;
+        let before = started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let left = todo.len().saturating_sub(before).max(1);
+        let share = deadline.saturating_duration_since(Instant::now()) * threads as u32 / left as u32;
+        (share < fopts.time_limit).then(|| Options {
+            time_limit: share,
+            ..fopts.clone()
+        })
+    };
     let one = |fid: u32| {
+        let shared = fair_share();
+        let fopts = shared.as_ref().unwrap_or(&fopts);
         // (A routine written in assembly: compared with its text, which costs nothing.)
         if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
             let name = &prog.funcs[fid as usize].name;
@@ -8025,9 +8047,9 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             };
         }
         let o = if env.clones.contains_key(&fid) {
-            verify_clone(prog, image, &env, fid, &fopts)
+            verify_clone(prog, image, &env, fid, fopts)
         } else {
-            verify_function(prog, image, &env, fid, &fopts)
+            verify_function(prog, image, &env, fid, fopts)
         };
         // A difference or an undecided proof comes with an explanation that is not stored:
         // those are established afresh every time.
