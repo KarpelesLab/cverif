@@ -6216,61 +6216,78 @@ fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
     let fids: Vec<u32> = (0..prog.funcs.len() as u32)
         .filter(|&f| env.library.get(f as usize).copied().unwrap_or(false))
         .collect();
-    for fid in fids {
-        let name = &*prog.funcs[fid as usize].name;
-        for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
-            if *which != name {
-                continue;
-            }
-            let code = if code.is_empty() { LIBRARY_REFERENCE[2].1 } else { code };
-            const AT: u32 = 0x0800_0000;
-            let reference = Image {
-                segments: vec![crate::image::Segment {
-                    name: ".text".into(),
-                    addr: AT,
-                    data: code.iter().flat_map(|h| h.to_le_bytes()).collect(),
-                    writable: false,
-                    exec: true,
-                    load_addr: None,
-                }],
-                symbols: vec![crate::image::Symbol {
-                    name: name.to_string(),
-                    addr: AT,
-                    size: 2 * code.len() as u32,
-                    kind: SymKind::Func,
-                    global: true,
-                    file: None,
-                }],
-                ..Default::default()
-            };
-            let mut renv = CEnv::new(prog, &reference);
-            renv.aliasing = env.aliasing;
-            if renv.func_addr[fid as usize] != Some(AT) {
-                continue;
-            }
-            let o = Options {
-                only: Vec::new(),
-                cache: None,
-                jobs: 1,
-                dump: 0,
-                time_limit: opts.time_limit.min(Duration::from_secs(10)),
-                ..opts.clone()
-            };
-            let r = verify_function(prog, &reference, &renv, fid, &o).report;
-            match r.status {
-                Status::Proved if r.assumes.is_empty() => {
-                    env.library_proved[fid as usize] = true;
-                    env.library_differs.retain(|d| d.0 != fid);
-                    break;
-                }
-                Status::Mismatch(why) if name != "memcpy" && i < 3 => {
-                    env.library_differs
-                        .push((fid, format!("the program's {name} differs from the library's ({why})")));
-                }
-                _ => {}
-            }
+    // Each function is compared with the references in a fresh environment of its own,
+    // so the functions are independent of each other: they are checked side by side and the
+    // outcomes recorded in the order of the functions, as one after the other would.
+    let aliasing = env.aliasing;
+    let outcomes = run_jobs(&fids, opts.jobs, |fid| library_contract(prog, fid, aliasing, opts));
+    for (&fid, (proved, differs)) in fids.iter().zip(outcomes) {
+        if proved {
+            env.library_proved[fid as usize] = true;
+        } else {
+            env.library_differs.extend(differs.into_iter().map(|why| (fid, why)));
         }
     }
+}
+
+/// Whether the program's function `fid` is proved to be one of the library's reference
+/// routines of its name, and if not, how it differs from them.
+fn library_contract(
+    prog: &Program,
+    fid: u32,
+    aliasing: crate::c::exec::Aliasing,
+    opts: &Options,
+) -> (bool, Vec<String>) {
+    let mut differs = Vec::new();
+    let name = &*prog.funcs[fid as usize].name;
+    for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
+        if *which != name {
+            continue;
+        }
+        let code = if code.is_empty() { LIBRARY_REFERENCE[2].1 } else { code };
+        const AT: u32 = 0x0800_0000;
+        let reference = Image {
+            segments: vec![crate::image::Segment {
+                name: ".text".into(),
+                addr: AT,
+                data: code.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                writable: false,
+                exec: true,
+                load_addr: None,
+            }],
+            symbols: vec![crate::image::Symbol {
+                name: name.to_string(),
+                addr: AT,
+                size: 2 * code.len() as u32,
+                kind: SymKind::Func,
+                global: true,
+                file: None,
+            }],
+            ..Default::default()
+        };
+        let mut renv = CEnv::new(prog, &reference);
+        renv.aliasing = aliasing;
+        if renv.func_addr[fid as usize] != Some(AT) {
+            continue;
+        }
+        let o = Options {
+            only: Vec::new(),
+            cache: None,
+            jobs: 1,
+            dump: 0,
+            time_limit: opts.time_limit.min(Duration::from_secs(10)),
+            ..opts.clone()
+        };
+        let r = verify_function(prog, &reference, &renv, fid, &o).report;
+        match r.status {
+            Status::Proved if r.assumes.is_empty() => return (true, Vec::new()),
+            Status::Mismatch(why) if name != "memcpy" && i < 3 => {
+                differs.push(format!("the program's {name} differs from the library's ({why})"));
+            }
+            _ => {}
+        }
+    }
+    (false, differs)
 }
 
 /// A function GCC kept only as a clone with another interface (`f.isra.0`: a parameter
