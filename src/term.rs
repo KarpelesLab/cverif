@@ -66,8 +66,10 @@ pub struct Terms {
     /// the multiply-and-compare form compilers emit.
     rem_facts: FxHashMap<T, (T, u64, bool)>,
     in_rem_test: bool,
-    /// Extracts already pushed through an if-then-else: shared branches are walked once.
-    ite_extracts: FxHashMap<(T, u8, u8), T>,
+    /// Extracts already pushed into their operand (`(term, lo, width)` to the result): a
+    /// term shared many times over (the state of a hash after many rounds, both branches of
+    /// an if-then-else) is walked once per field, not once per path to it in the DAG.
+    extracts: FxHashMap<(T, u8, u8), T>,
     /// Inputs known to be multiples of `2^n` (the entry stack pointer under the AAPCS).
     aligned_syms: FxHashMap<u32, u8>,
 }
@@ -155,7 +157,7 @@ impl Terms {
             syms: Vec::new(),
             rem_facts: FxHashMap::default(),
             in_rem_test: false,
-            ite_extracts: FxHashMap::default(),
+            extracts: FxHashMap::default(),
             aligned_syms: FxHashMap::default(),
         }
     }
@@ -1996,6 +1998,23 @@ impl Terms {
         if lo == 0 && w == wa {
             return a;
         }
+        if matches!(self.node(a), Node::Const(_) | Node::Sym(_) | Node::Load(..)) {
+            return self.extract_node(a, lo, w);
+        }
+        // (Every result is equal to the bits taken, whatever the store held when it was
+        // made: reusing it is exact, and the order of the calls, hence the result, is the
+        // same on every run.)
+        if let Some(&r) = self.extracts.get(&(a, lo, w)) {
+            return r;
+        }
+        let r = self.extract_node(a, lo, w);
+        self.extracts.insert((a, lo, w), r);
+        r
+    }
+
+    /// [`Terms::extract`] of a term `a` of more than `w` bits, without the memo.
+    fn extract_node(&mut self, a: T, lo: u8, w: u8) -> T {
+        let wa = self.width(a);
         if let Some(r) = self.magic_extract(a, lo, w) {
             return r;
         }
@@ -2058,13 +2077,8 @@ impl Terms {
                 self.not(x)
             }
             Node::Ite(c, x, y) => {
-                if let Some(&r) = self.ite_extracts.get(&(a, lo, w)) {
-                    return r;
-                }
                 let (x, y) = (self.extract(x, lo, w), self.extract(y, lo, w));
-                let r = self.ite(c, x, y);
-                self.ite_extracts.insert((a, lo, w), r);
-                r
+                self.ite(c, x, y)
             }
             // clz(x) reaches the width (a power of two) only for x == 0: that bit is the zero test.
             Node::Clz(x) if wa.is_power_of_two() && lo as u32 == wa.trailing_zeros() => {
