@@ -709,6 +709,35 @@ fn borrowed_and_kept_pointers() {
     }
 }
 
+/// A local whose block has ended is dead: the callees it was handed to can no longer use it,
+/// so a later local may take its storage, and a new round of the block starts without its
+/// contents.  While the block lasts, the local stays reachable and its contents compared.
+#[test]
+fn dead_locals_free_their_storage() {
+    const MUTANTS: [(u32, &str); 4] = [
+        (1, "s_live"),   // a local the callee may still reach shares storage with another
+        (2, "s_scoped"), // the local that takes the dead one's place holds a wrong value
+        (3, "s_rounds"), // the same after a loop whose body had the dead local
+        (4, "s_rounds"), // a wrong value stored into the loop body's local before a call
+    ];
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("scopes.c {} {level}", tc.name);
+            let r = check(&tc.compile("scopes.c", level), &["scopes.c"], budget());
+            all_proved(&r, &ctx, &[]);
+            for (n, name) in MUTANTS {
+                let obj = tc.compile_with("scopes.c", level, &format!("MUTANT={n}"));
+                let r = check(&obj, &["scopes.c"], budget());
+                assert!(
+                    matches!(status(&r, name), Status::Mismatch(_)),
+                    "{ctx}: mutant {n} in {name}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// A function of another translation unit is a possible target of a call through a
 /// pointer even though that unit has a type of its own for the structure in its signature.
 #[test]
@@ -976,7 +1005,7 @@ fn micropython_minimal() {
 /// a little below what was measured so that compiler versions do not matter.
 /// (Source coverage counts each definition once and only those with code in the image;
 /// binary coverage counts the constants among the code that equal the source's.)
-const MICROPYTHON_PROVED: usize = 578;
+const MICROPYTHON_PROVED: usize = 583;
 const MICROPYTHON_BINARY: f64 = 0.78;
 const MICROPYTHON_SOURCE: f64 = 0.75;
 
