@@ -2297,6 +2297,14 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a
   *computed* address that the source never treats as volatile is not detected.
+  An access is the source's when its address is proved equal to the source's on
+  that path, not only when the two are the same expression: libopencm3 addresses
+  USB registers as `MMIO32(x + usbd_dev->driver->base_address)`, and the binary
+  uses a constant offset where the branch taken fixes the endpoint number, or
+  keeps the pointer `driver` across a store of a `uint32_t` (which cannot change
+  a pointer) where the source reads it again. A result that needed the
+  compilers' aliasing rules for it says `(assuming strict-aliasing)`; a base
+  address kept across a store that may change it is a difference.
 - A local whose address was given away stays reachable, as far as the binary
   side is concerned, until the next external call even if its scope has ended.
 - `malloc` and friends are ordinary external functions: the freshness of the

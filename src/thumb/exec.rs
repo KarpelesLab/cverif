@@ -108,6 +108,9 @@ pub struct Machine {
     pub vol: Vec<VolAccess>,
     pub vol_pos: usize,
     vol_err: Option<Stop>,
+    /// Addresses of accesses found not to be the source's volatile access number `.0` (see
+    /// `volatile_access`).
+    vol_apart: Vec<(usize, T)>,
     /// Stack pointer at entry and the size of the incoming stack arguments above it: the
     /// function owns the stack below `sp0 + stack_top` and nothing above.
     pub sp0: T,
@@ -419,6 +422,7 @@ impl Machine {
             vol: Vec::new(),
             vol_pos: 0,
             vol_err: None,
+            vol_apart: Vec::new(),
             remap: None,
             io: Vec::new(),
             sp0: regs[13],
@@ -1458,6 +1462,24 @@ impl Machine {
             && next.write == write
         {
             return Some(true);
+        }
+        // The source's next access by another term for the same address: the path makes
+        // them equal (an index the branch taken fixes, which the binary has folded into a
+        // constant), or the assumptions do (a pointer to the peripheral, loaded from memory
+        // before a store of another type, that the binary keeps where the source loads it
+        // again).  The same access, then; a proof that rests on the compilers' aliasing rules
+        // says so (see `Ctx::check`).
+        if let Some(next) = self.vol.get(self.vol_pos)
+            && next.size == size
+            && next.write == write
+            && ctx.tm.const_diff(addr, next.addr).is_none()
+            && !self.vol_apart.contains(&(self.vol_pos, addr))
+        {
+            let same = ctx.tm.eq(addr, next.addr);
+            if ctx.check(same).is_ok() {
+                return Some(true);
+            }
+            self.vol_apart.push((self.vol_pos, addr));
         }
         let vol = std::mem::take(&mut self.vol);
         let hit = vol.iter().any(|a| touches(ctx, a));

@@ -432,3 +432,34 @@ fn static_function_fitted_to_array_lengths() {
         }
     }
 }
+
+/// Accesses to peripheral registers at an address read from memory are the source's where
+/// the path or the assumptions make the addresses equal: an index the branch taken fixes
+/// (the binary uses a constant offset), a pointer kept across a store of another type (the
+/// source reads it again).  An access to another register, and a base address kept across
+/// a store that may change it, are still differences.
+#[test]
+fn registers_at_addresses_read_from_memory() {
+    let src = corpus("rebase.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (m, victim) in [(1, "stall_set"), (2, "poll")] {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
