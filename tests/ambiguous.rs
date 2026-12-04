@@ -12,6 +12,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -55,9 +57,11 @@ fn corpus(f: &str) -> PathBuf {
         .join(f)
 }
 
+/// Runs a compile, a link or a binary utility: its output, or None (after a `skipping` line)
+/// when the tool is absent or cannot build for the configuration; a failure of a tool that
+/// can panics.
 fn run(cmd: &mut Command) -> Option<Vec<u8>> {
-    let o = cc_cache::output(cmd).ok()?;
-    o.status.success().then_some(o.stdout)
+    toolchain::run_or_skip(cmd, "the ambiguous-name tests").map(|o| o.stdout)
 }
 
 /// The raw image and its symbol table, in which `foo_a`/`foo_b` are both `foo` and

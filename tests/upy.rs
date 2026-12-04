@@ -15,6 +15,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -146,11 +148,7 @@ impl Toolchain {
 
     /// Is the compiler installed and able to generate code for this target?
     fn available(&self) -> bool {
-        let ok = self.try_compile(&corpus("slots.c"), "-Os").is_ok();
-        if !ok {
-            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
-        }
-        ok
+        toolchain::available(self.cc, self.flags, self.name)
     }
 }
 
@@ -723,10 +721,12 @@ fn compatible_types_across_units() {
             };
             let objs = [a, tc.compile("compat_b.c", "-Os")];
             let linked = tmp(&format!("compat-{}-{mutant}.o", tc.name));
-            if let Err(e) = build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked) {
-                eprintln!("skipping: arm-none-eabi-ld -r failed: {e}");
+            if !toolchain::installed("arm-none-eabi-ld") {
+                eprintln!("skipping: arm-none-eabi-ld is not installed");
                 return;
             }
+            build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked)
+                .unwrap_or_else(|e| panic!("arm-none-eabi-ld -r failed: {e}"));
             for modular in [true, false] {
                 let r = check(&linked, &["compat_a.c", "compat_b.c"], {
                     let mut built = budget();
@@ -760,10 +760,12 @@ fn headers_shared_between_units() {
         for level in LEVELS {
             let objs = [tc.compile("frontend_a.c", level), tc.compile("frontend_b.c", level)];
             let linked = tmp(&format!("frontend-{}{level}.o", tc.name));
-            if let Err(e) = build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked) {
-                eprintln!("skipping: arm-none-eabi-ld -r failed: {e}");
+            if !toolchain::installed("arm-none-eabi-ld") {
+                eprintln!("skipping: arm-none-eabi-ld is not installed");
                 return;
             }
+            build(Command::new("arm-none-eabi-ld").arg("-r").args(&objs), &linked)
+                .unwrap_or_else(|e| panic!("arm-none-eabi-ld -r failed: {e}"));
             let r = check(&linked, &["frontend_a.c", "frontend_b.c"], budget());
             let ctx = format!("frontend {} {level}", tc.name);
             all_proved(&r, &ctx, &[]);

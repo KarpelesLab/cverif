@@ -7,6 +7,11 @@
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -71,21 +76,17 @@ impl Config {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let obj = dir.join(format!("{}-{mutant}-{}-{n}.o", self.name, std::process::id()));
-        let out = Command::new(self.cc)
-            .args(self.flags)
-            .args(["-ffreestanding", "-c"])
-            .arg(format!("-DMUTANT={mutant}"))
-            .arg(src())
-            .arg("-o")
-            .arg(&obj)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => Some(obj),
-            _ => {
-                eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
-                None
-            }
-        }
+        toolchain::compile_or_skip(
+            Command::new(self.cc)
+                .args(self.flags)
+                .args(["-ffreestanding", "-c"])
+                .arg(format!("-DMUTANT={mutant}"))
+                .arg(src())
+                .arg("-o")
+                .arg(&obj),
+            self.name,
+        )?;
+        Some(obj)
     }
 }
 

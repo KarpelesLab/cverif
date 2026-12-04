@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -152,13 +154,7 @@ impl Toolchain {
     }
 
     fn available(&self) -> bool {
-        let ok = self
-            .try_compile(&corpus("memory/alias.c"), "-Os", &["-DCVERIF_PROBE"])
-            .is_ok();
-        if !ok {
-            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
-        }
-        ok
+        toolchain::available(self.cc, self.flags, self.name)
     }
 
     /// Every function of `file` is proved at every level, also with `extra` compiler flags.

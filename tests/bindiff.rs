@@ -9,6 +9,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::bindiff::{Assumptions, Comparison, Options, Route, Verdict, compare, compare_replayed};
 use cverif::image::Image;
@@ -188,11 +190,7 @@ impl Tc {
 
     /// Is the compiler installed and able to generate code for this target?
     fn available(&self) -> bool {
-        let ok = self.try_build(&corpus("arith.c"), "-Os", &["-DCVERIF_PROBE"]).is_ok();
-        if !ok {
-            eprintln!("skipping: {} cannot build for {}", self.cc, self.name);
-        }
-        ok
+        toolchain::available(self.cc, self.flags, self.name)
     }
 }
 
@@ -1300,13 +1298,13 @@ fn folded_functions_and_aliases() {
     assert_eq!(flagged(&c), ["qr"], "division routines, mutant\n{}", describe(&c));
 
     // Folding at link time.
-    if !ok(Command::new("ld.lld").arg("--version")) {
+    if !toolchain::installed("ld.lld") {
         eprintln!("skipping the folded functions: no ld.lld");
         return;
     }
     let ext = dir.join(format!("ext-{uniq}.o"));
     assert!(cc(&alias("ext.c"), &ext, &["-Os"]));
-    let link = |tag: &str, mutant: u32, fold: bool| -> Option<PathBuf> {
+    let link = |tag: &str, mutant: u32, fold: bool| -> PathBuf {
         let (o, elf) = (
             dir.join(format!("folded-{tag}-{uniq}.o")),
             dir.join(format!("folded-{tag}-{uniq}.elf")),
@@ -1328,14 +1326,14 @@ fn folded_functions_and_aliases() {
         if fold {
             ld.arg("--icf=all");
         }
-        ok(ld.args(["-e", "g1"]).arg(&o).arg(&ext).arg("-o").arg(&elf)).then_some(elf)
+        toolchain::run_or_skip(
+            ld.args(["-e", "g1"]).arg(&o).arg(&ext).arg("-o").arg(&elf),
+            "the folded functions",
+        )
+        .expect("ld.lld is installed");
+        elf
     };
-    let (Some(plain), Some(folded), Some(changed)) =
-        (link("plain", 0, false), link("icf", 0, true), link("icf-m1", 1, true))
-    else {
-        eprintln!("skipping the folded functions: ld.lld cannot link for this target");
-        return;
-    };
+    let (plain, folded, changed) = (link("plain", 0, false), link("icf", 0, true), link("icf-m1", 1, true));
     let at = |p: &Path, n: &str| load(p).func(n).map(|s| s.addr);
     assert_eq!(
         at(&folded, "f1"),

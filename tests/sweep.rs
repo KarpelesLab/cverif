@@ -12,6 +12,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Status, verify};
@@ -199,39 +201,34 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// Compile the two units and link them into one relocatable object; None when the compiler
-/// (or the linker) is not there.
+/// (or the linker) is not there or cannot build for the configuration (a failure of one that
+/// can panics).
 fn build(dir: &Path, cfg: &Config, opt: &str, srcs: &[PathBuf]) -> Option<Image> {
     let tag = format!("{}{opt}-{}", cfg.name, std::process::id());
     let mut objs = Vec::new();
     for (i, s) in srcs.iter().enumerate() {
         let o = dir.join(format!("{tag}-{i}.o"));
-        let out = cc_cache::output(
+        toolchain::run_or_skip(
             Command::new(cfg.cc)
                 .args(cfg.flags)
                 .args([opt, "-std=gnu11", "-w", "-c"])
                 .arg(s)
                 .arg("-o")
                 .arg(&o),
-        )
-        .ok()?;
-        if !out.status.success() {
-            eprintln!(
-                "{}: {}",
-                cfg.name,
-                String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")
-            );
-            return None;
-        }
+            cfg.name,
+        )?;
         objs.push(o);
     }
     let all = dir.join(format!("{tag}.o"));
-    let ok = Command::new("arm-none-eabi-ld")
-        .arg("-r")
-        .args(&objs)
-        .arg("-o")
-        .arg(&all)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let ok = toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .arg("-r")
+            .args(&objs)
+            .arg("-o")
+            .arg(&all),
+        cfg.name,
+    )
+    .is_some();
     let image = ok.then(|| Image::from_elf(&std::fs::read(&all).unwrap()).expect("load ELF"));
     for o in objs.iter().chain([&all]) {
         let _ = std::fs::remove_file(o);

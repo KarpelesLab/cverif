@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::c::exec::Aliasing;
 use cverif::image::Image;
@@ -15,19 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 fn have(cc: &Cc) -> bool {
-    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/falsealarm/order.c");
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fa-probe-{}-{}.o", cc.name, std::process::id()));
-    let ok = cc_cache::output(
-        Command::new(cc.name)
-            .args(cc.flags)
-            .args(["-w", "-c"])
-            .arg(&probe)
-            .arg("-o")
-            .arg(&out),
-    )
-    .is_ok_and(|o| o.status.success());
-    let _ = std::fs::remove_file(&out);
-    ok
+    toolchain::available(cc.name, cc.flags, cc.name)
 }
 
 struct Cc {

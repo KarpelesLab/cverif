@@ -18,6 +18,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -204,9 +206,8 @@ fn check(obj: &Path, src: &Path) -> Report {
 }
 
 fn run(tc: Toolchain, levels: &[&str]) {
-    // (Probed at a level of this run: tests that share the toolchain build different files.)
-    if try_compile(tc, &corpus("rw_ringbuf.c"), levels[0]).is_err() {
-        eprintln!("skipping: {} cannot build for {}", tc.cc, tc.name);
+    let flags = [tc.flags, &levels[..1]].concat();
+    if !toolchain::available(tc.cc, &flags, tc.name) {
         return;
     }
     let mut bad = String::new();

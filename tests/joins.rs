@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -72,7 +74,7 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let ok = cc_cache::output(
+    toolchain::run_or_skip(
         Command::new(tc.cc)
             .args(tc.flags)
             .args(["-ffreestanding", "-c", level])
@@ -80,11 +82,8 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
             .arg(source())
             .arg("-o")
             .arg(&part),
-    )
-    .is_ok_and(|o| o.status.success());
-    if !ok {
-        return None;
-    }
+        tc.name,
+    )?;
     std::fs::rename(&part, &out).unwrap();
     Some(out)
 }

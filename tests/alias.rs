@@ -3,6 +3,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -37,8 +39,10 @@ fn corpus(f: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/alias").join(f)
 }
 
+/// Runs a compile or a link: false (after a `skipping` line) when the toolchain is absent or
+/// cannot build for the configuration; a failure of a toolchain that can panics.
 fn run(cmd: &mut Command) -> bool {
-    cc_cache::output(cmd).is_ok_and(|o| o.status.success())
+    toolchain::run_or_skip(cmd, "the alias tests").is_some()
 }
 
 /// app.c, def.c and lib.c compiled and joined into one relocatable object (built under a
@@ -171,7 +175,7 @@ fn folded_identical_functions() {
     let src = corpus("folded.c");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alias");
     std::fs::create_dir_all(&dir).unwrap();
-    let have_lld = run(Command::new("ld.lld").arg("--version"));
+    let have_lld = toolchain::installed("ld.lld");
     // (toolchain, compiler flags, fold at link time)
     let builds: [(&Tc, &[&str], bool); 4] = [
         (&TCS[0], &["-O2", "-fno-inline"], false),

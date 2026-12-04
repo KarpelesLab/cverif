@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::discover::{self, Analysis, Discovery, Kind, Provenance};
 use cverif::image::Image;
@@ -120,17 +122,17 @@ fn build(tc: Toolchain, level: &str, tag: &str, sources: &[PathBuf], script: Opt
     let mut objs = Vec::new();
     for s in sources {
         let obj = dir.join(format!("{}.o", s.file_stem().unwrap().to_string_lossy()));
-        let r = run(Command::new(tc.cc)
-            .args(tc.flags)
-            .args([level, "-ffreestanding", "-ffunction-sections", "-fdata-sections", "-c"])
-            .arg(s)
-            .arg("-o")
-            .arg(&obj));
-        if let Err(e) = r {
-            // An older compiler that does not know the target or a flag: not a failure of ours.
-            eprintln!("skipping {} {level}: {e}", tc.name);
-            return None;
-        }
+        // (A compiler that does not know the target or a flag is skipped; a source that does
+        // not build with a compiler that does is a broken test.)
+        toolchain::run_or_skip(
+            Command::new(tc.cc)
+                .args(tc.flags)
+                .args([level, "-ffreestanding", "-ffunction-sections", "-fdata-sections", "-c"])
+                .arg(s)
+                .arg("-o")
+                .arg(&obj),
+            &format!("{} {level}", tc.name),
+        )?;
         objs.push(obj);
     }
     let elf = dir.join("image.elf");

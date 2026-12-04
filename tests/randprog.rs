@@ -26,6 +26,8 @@ mod randprog;
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -103,27 +105,7 @@ fn tmpdir(sub: &str) -> PathBuf {
 }
 
 fn have(target: &Target) -> bool {
-    static CACHE: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
-    let mut c = CACHE.lock().unwrap();
-    if let Some((_, ok)) = c.iter().find(|(n, _)| *n == target.name) {
-        return *ok;
-    }
-    let dir = tmpdir("randprog");
-    let src = dir.join(format!("probe-{}.c", target.name));
-    std::fs::write(&src, "int probe(int x) { return x + 1; }\n").unwrap();
-    let ok = compile(
-        *target,
-        "-O1",
-        &src,
-        &dir.join(format!("probe-{}.o", target.name)),
-        false,
-    )
-    .is_ok();
-    if !ok {
-        eprintln!("skipping {}: {} cannot build for it", target.name, target.cc);
-    }
-    c.push((target.name, ok));
-    ok
+    toolchain::available(target.cc, target.flags, target.name)
 }
 
 /// Compile `src` to `obj`.  `strict` turns the warnings that would mean undefined behaviour in a

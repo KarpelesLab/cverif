@@ -3,10 +3,13 @@
 //! return twice): the corpora `vla.c`, `vla_frame.c` / `vla_frame.S` and `asm.c`, built with
 //! the gcc and clang firmware command lines at several optimisation levels, and their mutants.
 //!
-//! The tests skip themselves when a compiler is not installed or cannot build for the target.
+//! The tests skip themselves when a compiler is not installed or cannot build for the target
+//! (see `tests/support/toolchain.rs`).
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -110,17 +113,14 @@ impl Toolchain {
             .unwrap_or_else(|e| panic!("{} failed: {e}", self.cc))
     }
 
-    /// Is the compiler installed and able to build `file` for this target?  (An old compiler
-    /// may lack an instruction or an attribute the corpus uses: then there is nothing to test.)
+    /// Is the compiler installed and able to generate code for this target?  (Then `file`
+    /// must build: a failure is a broken test, and panics.)
     fn builds(&self, file: &str) -> bool {
-        match self.try_compile(&corpus(file), "-Os", &["-DCVERIF_PROBE"]) {
-            Ok(_) => true,
-            Err(e) => {
-                let first = e.lines().next().unwrap_or("not installed").to_string();
-                eprintln!("skipping {file} with {}: {first}", self.name);
-                false
-            }
+        if !toolchain::available(self.cc, self.flags, self.name) {
+            return false;
         }
+        self.compile(&corpus(file), "-Os", &[]);
+        true
     }
 
     fn is_gcc(&self) -> bool {
@@ -361,8 +361,7 @@ fn vla_mutants_are_rejected_clang_m3_rwpi() {
 fn frame_mistakes_are_rejected() {
     let (c, s) = (corpus("vla_frame.c"), corpus("vla_frame.S"));
     let tc = GCC_M0P;
-    if tc.try_compile(&s, "-Os", &["-DMUTANT=0"]).is_err() {
-        eprintln!("skipping: {} cannot assemble for this profile", tc.cc);
+    if !toolchain::available(tc.cc, tc.flags, tc.name) {
         return;
     }
     let r = check(&tc.compile(&s, "-Os", &["-DMUTANT=0"]), &c);

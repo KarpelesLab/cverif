@@ -13,6 +13,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{FuncReport, Options, Report, Status, verify};
@@ -113,17 +115,8 @@ impl Cc {
     }
 
     fn available(&self) -> bool {
-        match self.try_compile(&corpus(), "cortex-m3", "-Os") {
-            Ok(_) => true,
-            Err(e) => {
-                eprintln!(
-                    "skipping {}: {}",
-                    self.name,
-                    e.lines().next().unwrap_or("not installed")
-                );
-                false
-            }
-        }
+        let flags = [self.target, &["-mthumb", "-mcpu=cortex-m3"]].concat();
+        toolchain::available(self.bin, &flags, self.name)
     }
 }
 

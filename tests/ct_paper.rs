@@ -16,6 +16,11 @@
 //!
 //! The tests skip a compiler that is not installed.
 
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
 use cverif::image::Image;
 use cverif::verify::{FuncReport, Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -140,16 +145,16 @@ const HANDWRITTEN_CT: &[&str] = &["bb_mux", "dc_point_add"];
 #[test]
 fn handwritten() {
     let obj = tmp("ct_paper_s.o");
-    if let Err(e) = run(Command::new("arm-none-eabi-gcc")
-        .args(["-c", "-mthumb", "-mcpu=cortex-m3"])
-        .arg(corpus("ct_paper.s"))
-        .arg("-o")
-        .arg(&obj))
+    if toolchain::run_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-c", "-mthumb", "-mcpu=cortex-m3"])
+            .arg(corpus("ct_paper.s"))
+            .arg("-o")
+            .arg(&obj),
+        "the hand-written assembly",
+    )
+    .is_none()
     {
-        eprintln!(
-            "skipping: {}",
-            e.lines().next().unwrap_or("arm-none-eabi-gcc not installed")
-        );
         return;
     }
     let names: Vec<&str> = (HANDWRITTEN_LEAKS.iter().map(|l| l.0))
@@ -208,6 +213,14 @@ impl Cc {
             .arg("-o")
             .arg(&obj))?;
         Ok(obj)
+    }
+
+    /// Is the compiler installed and able to generate code for `cpu`?  (Then the corpus must
+    /// build: a failure is a broken test.)
+    fn available(&self, cpu: &str) -> bool {
+        let mcpu = format!("-mcpu={cpu}");
+        let flags = [self.target, &["-mthumb", &mcpu, "-mfloat-abi=soft"]].concat();
+        toolchain::available(self.bin, &flags, &format!("{} {cpu}", self.name))
     }
 
     /// The major version, when it is one of the releases `COMPILER_LEAKS` was measured with.
@@ -332,8 +345,7 @@ fn expected_leaks(cc: &str, cpu: &str, level: &str) -> Vec<&'static str> {
 }
 
 fn compiled(cc: Cc, cpu: &str) {
-    if let Err(e) = cc.compile(cpu, "-Os") {
-        eprintln!("skipping {}: {}", cc.name, e.lines().next().unwrap_or("not installed"));
+    if !cc.available(cpu) {
         return;
     }
     let measured = cc.measured();
@@ -427,8 +439,7 @@ const HELPERS: &[&str] = &[
 /// violation that is not one marked with all its parameters secret.  Without that check
 /// (`--no-ct-callees`) the -O0 builds are violations that name the helper.
 fn unmarked(cc: Cc, cpu: &str) {
-    if let Err(e) = cc.compile(cpu, "-Os") {
-        eprintln!("skipping {}: {}", cc.name, e.lines().next().unwrap_or("not installed"));
+    if !cc.available(cpu) {
         return;
     }
     let mut bad = Vec::new();
