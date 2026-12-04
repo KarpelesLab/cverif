@@ -104,7 +104,7 @@ fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
         .unwrap_or_else(|| panic!("{name} not verified"))
 }
 
-const FUNCS: &[&str] = &["steps", "em_label", "classify", "fmt_loop"];
+const FUNCS: &[&str] = &["steps", "em_label", "classify", "fmt_loop", "fmt_digits", "fill"];
 
 /// What every profile proves; the loop is proved where the pairing finds a relation at every
 /// cut point (not yet for every compiler).
@@ -113,6 +113,24 @@ const EVERYWHERE: &[&str] = &["steps", "em_label", "classify"];
 /// The build where the loop is proved with the cuts only (the other builds leave it bounded):
 /// where it is built (a runner with clang only does not have it), it must be.
 const LOOP_PROVED: (&str, &str) = ("gcc-m0plus", "-Os");
+
+/// Functions proved only in some builds, and those builds: the digit loops of `fmt_digits`
+/// are only reached by paths that pass a `%`, its flags and a digit, which the pairing
+/// drives the source to on purpose; `fill` counts words down where the binary compares an
+/// end pointer, which the relation keeps with a bound on the count.
+const PROVED_IN: &[(&str, &[(&str, &str)])] = &[
+    ("fmt_digits", &[("gcc-m4", "-Os")]),
+    (
+        "fill",
+        &[
+            ("gcc-m0plus", "-Os"),
+            ("gcc-m0plus", "-O2"),
+            ("gcc-m4", "-Os"),
+            ("gcc-m4", "-O2"),
+            ("clang-m0plus-ropi", "-Os"),
+        ],
+    ),
+];
 
 /// Every shape is proved with the cuts; without them the budget runs out on some.
 #[test]
@@ -151,6 +169,15 @@ fn joined_paths_are_proved() {
                     tc.name,
                     a.status
                 );
+                let must = PROVED_IN
+                    .iter()
+                    .any(|(f, builds)| f == name && builds.contains(&(tc.name, *level)));
+                assert!(
+                    !must || matches!(a.status, Status::Proved),
+                    "{} {level}: {name} is {:?}",
+                    tc.name,
+                    a.status
+                );
                 if *name == "fmt_loop" && matches!((&a.status, &b.status), (Status::Proved, Status::Bounded(_))) {
                     loop_only_with_cuts += 1;
                 }
@@ -183,6 +210,9 @@ fn cuts_do_not_hide_differences() {
         (3, "classify"),
         (4, "fmt_loop"),
         (5, "steps"),
+        (6, "fmt_digits"),
+        (7, "fill"),
+        (8, "fill"),
     ];
     for tc in TCS {
         for level in LEVELS {

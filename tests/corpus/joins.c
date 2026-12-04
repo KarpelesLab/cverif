@@ -238,3 +238,108 @@ int fmt_loop(const char *f, int x) {
     }
     return n;
 }
+
+/* 5. A formatter whose width and precision are digit loops inside the loop over the format:
+ * reached only on the paths that pass a '%', its flags and a digit. */
+int fmt_digits(const char *f, int x) {
+    int n = 0;
+    for (;;) {
+        const char *s = f;
+        while (*s != '\0' && *s != '%') {
+            ++s;
+        }
+        if (s > f) {
+            put(f, s - f);
+            n += s - f;
+            f = s;
+        }
+        if (*f == '\0') {
+            break;
+        }
+        ++f;
+        int flags = 0;
+        char fill = ' ';
+        while (*f != '\0') {
+            if (*f == '-') {
+                flags |= 1;
+            } else if (*f == '+') {
+                flags |= 2;
+            } else if (*f == '0') {
+                flags |= 4;
+                fill = '0';
+            } else {
+                break;
+            }
+            ++f;
+        }
+        int width = 0;
+        for (; '0' <= *f && *f <= '9'; ++f) {
+#if MUTANT == 6
+            width = width * 10 + *f - '0' + (width > 100);
+#else
+            width = width * 10 + *f - '0';
+#endif
+        }
+        int prec = -1;
+        if (*f == '.') {
+            ++f;
+            prec = 0;
+            for (; '0' <= *f && *f <= '9'; ++f) {
+                prec = prec * 10 + *f - '0';
+            }
+        }
+        if (*f == '\0') {
+            break;
+        }
+        if (flags & 2) {
+            put("+", 1);
+        }
+        if (width > 1 && !(flags & 1)) {
+            pad(width - 1, fill);
+        }
+        if (*f == 'd') {
+            note(x, prec);
+        } else if (*f == 's') {
+            put(f, 1);
+        }
+        if (width > 1 && (flags & 1)) {
+            pad(width - 1, ' ');
+        }
+        n += width;
+        ++f;
+    }
+    return n;
+}
+
+/* 6. Zero fill by words then halves and bytes: the binary counts words with an end pointer
+ * where the source counts down. */
+void *fill(void *s, int c, unsigned n) {
+    if (c == 0 && ((unsigned long)s & 3) == 0) {
+        unsigned *w = s;
+#if MUTANT == 8
+        /* one word too many, for sizes no exploration path by path reaches */
+        for (unsigned i = (n >> 2) + (n > 4000); i > 0; i--) {
+#else
+        for (unsigned i = n >> 2; i > 0; i--) {
+#endif
+            *w++ = 0;
+        }
+        if (n & 2) {
+            *(unsigned short *)w = 0;
+            w = (unsigned *)((unsigned short *)w + 1);
+        }
+#if MUTANT == 7
+        if ((n & 1) && n > 4) {
+#else
+        if (n & 1) {
+#endif
+            *(unsigned char *)w = 0;
+        }
+    } else {
+        unsigned char *b = s;
+        for (; n > 0; n--) {
+            *b++ = c;
+        }
+    }
+    return s;
+}

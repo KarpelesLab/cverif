@@ -942,7 +942,7 @@ fn micropython_minimal() {
 /// a little below what was measured so that compiler versions do not matter.
 /// (Source coverage counts each definition once and only those with code in the image;
 /// binary coverage counts the constants among the code that equal the source's.)
-const MICROPYTHON_PROVED: usize = 569;
+const MICROPYTHON_PROVED: usize = 572;
 const MICROPYTHON_BINARY: f64 = 0.78;
 const MICROPYTHON_SOURCE: f64 = 0.75;
 
