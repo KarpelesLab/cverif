@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/KarpelesLab/cverif/compare/v0.1.1...v0.1.2) - 2026-12-04
+
+### Added
+
+- *(verify)* code built with a stack protector is proved under a named assumption that nothing changes __stack_chk_guard while the function runs, so its canary check is no call to __stack_chk_fail the source lacks
+- *(loops)* induction steers its search for a path round the loops by the source's control-flow graph, so a loop behind many checks or in a followed callee is reached in a handful of paths
+- *(thumb)* a double-word comparison made with SUBS and SBCS is the 64-bit comparison, and a double-word negation the 64-bit negation, so clang's MicroPython mp_mul_ll_overflow is proved
+- *(loops)* a void function's tail calls to itself are proved as the loop the compiler makes of them, around its own loops, so MicroPython's c_if_cond is proved (gcc -Os and -O2)
+- *(memory)* a local whose address leaves the function in any form (a byte of it in a buffer, a tagged pointer, an argument computed from it) is visible to every later callee, and the binary's place for it is found from the value it stores, so stash-and-dispatch code proves
+- *(term)* a value put together a byte at a time from the bytes of another (b0 | b1 << 8 | b2 << 16 | b3 << 24) is that value, so a pointer read back from the bytes it was serialised into is the pointer
+- *(asm)* GNU assembler macros (.macro with :req, :vararg and default parameters, \arg and \@ substitution, .exitm, .purgem, nested invocation) are expanded in assembly sources
+- *(inputs)* each source file is read with the options of its own unit: the standard its compile unit records, `--compile-commands` for per-file flags, and `__STDC_HOSTED__` 1 unless the build was freestanding
+- *(discover)* a jump through a register whose values, formed from the pc, all lie inside the function is followed as a jump inside it, so compiler-rt's ARMv6-M __aeabi_uidiv is found whole (418 bytes, its unrolled table code included) in a stripped image
+
+### Fixed
+
+- *(api)* Ctx and Prover are Send and Sync again, and sym::Write is no longer Copy
+- *(verify)* a counterexample whose value only happens to fall where cverif puts what the binary lacks is asked for again outside that range, so a real difference is a mismatch, not an unsupported use of a missing address; cache format 36
+- *(verify)* an access to a volatile object at an address the path proves equal to the source's is the source's access, so registers addressed through a pointer read from memory (libopencm3's REBASE) are no omitted volatile read
+- *(callers)* a quotient or remainder of constants is a constant argument, so a static function every caller of which passes the length of an array is fitted to those lengths
+- *(verify)* a call to a function that only jumps on is the call of the symbol at the address called, so memcpy and memset wrappers of an image linked with Rust and newlib's explicit_bzero are the functions the source calls
+- *(test)* loops4's corpus includes stddef.h for e_pad's size_t, so its configurations build again instead of skipping silently; e_pad is expected proved except on clang
+- *(loops)* the stage that cuts at path prefixes asks a solver of its own after the attempts from whole paths, so their circuits do not make its questions dearer
+- *(loops)* a branch on an integer constant is no edge of the loops induction cuts, so a macro's do { } while (0) is not a loop to look for a path round
+- *(discover)* the search for a source function's code is bounded by effort, not by time, so the names found are the same on any machine
+- *(c)* a call through a pointer that may be a function whose activation is running is a call event, not followed into it again, so MicroPython's mp_call_function_0/_1, mp_call_method_n_kw and mp_make_raise_obj are proved (gcc -O2)
+- *(c)* vendor sources GCC accepts are read: an empty declaration in a structure, a stray `@` or lone quote in a skipped group, an enumeration with a fixed underlying type, and `__FILE_NAME__`, `__BASE_FILE__`, `__INCLUDE_LEVEL__`
+
+### Performance
+
+- *(bv)* range reasoning on linear terms answers questions about where a pointer can point before any circuit is built, and the memory model asks it first whether two accesses coincide or are apart
+- *(c)* a string literal the image does not hold is laid out eight bytes per store, so its contents cost an eighth of the terms and write-log entries (about 5% less work on the functions MicroPython gcc -Os proves, most in those that raise errors with compressed messages)
+- *(term)* `const_diff` reads a constant difference off the operands' linear forms instead of building `a - b`, so the memory model's offset tests no longer add terms (about 11% less work on the functions MicroPython gcc -Os proves)
+- *(sym)* evaluations of terms under a model memoise with the fast hasher
+- *(sym)* memory logs are copied as plain data
+- *(sat)* a simplification that deletes no clause does not walk every watch list
+- *(term)* sums are built without intermediate vectors, and the region of an address is read without building its terms
+- *(sat)* propagation walks a watch list where it is and copies clauses literal by literal
+
+### Testing
+
+- *(loops)* loops behind many failing checks, two loops in a row and a loop in an inlined helper are proved by the steered search, and their mutants are not
+
 ## [0.1.1](https://github.com/KarpelesLab/cverif/compare/v0.1.0...v0.1.1) - 2026-12-04
 
 ### Added
