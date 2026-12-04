@@ -559,3 +559,39 @@ void mm_uchar_arg(void) {
     ext_word(t, &out);
 #endif
 }
+
+/* 47-48: an allocator's state at a fixed address, and a table it reaches through a pointer
+ * kept in that state.  C lets the pointer point into the state itself, so a byte stored
+ * through it may change what the state holds (MicroPython's gc_alloc). */
+struct mm_heap {
+    unsigned char *table;
+    unsigned used;
+    unsigned count;
+};
+struct mm_heap mm_heap;
+
+/* 47: the count is read before the byte stored through the table pointer, not after. */
+unsigned mm_heap_mark(unsigned i) {
+#if MUTANT == 47
+    unsigned c = mm_heap.count;
+    mm_heap.table[i] |= 1;
+    mm_heap.count = c + 1;
+#else
+    mm_heap.table[i] |= 1;
+    mm_heap.count = mm_heap.count + 1;
+#endif
+    return mm_heap.used;
+}
+
+/* 48: the table pointer is not loaded again after the first byte stored through it. */
+unsigned mm_heap_two(unsigned i, unsigned j) {
+#if MUTANT == 48
+    unsigned char *t = mm_heap.table;
+    t[i] = 2;
+    t[j] = 3;
+#else
+    mm_heap.table[i] = 2;
+    mm_heap.table[j] = 3;
+#endif
+    return mm_heap.used;
+}

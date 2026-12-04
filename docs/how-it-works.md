@@ -59,6 +59,17 @@ behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
 accesses to known objects). The machine code only has to match on inputs that
 satisfy them, which is precisely the freedom the C standard gives a compiler.
 
+Memory is a log of stores per side. A read whose relation to a store is not
+known (a pointer of unknown target may or may not have pointed there) yields a
+choice: the stored byte where the store covers it, the older contents
+elsewhere. Where a program reads an object at a fixed address after storing
+through a pointer it may hold (an allocator storing into a table reached through
+a pointer kept in its own state, which C allows to point into that state), the
+path is split instead, once per store and read: on one path the store missed
+the bytes read, on the others it landed at each place it can land. Each path
+then reads the bytes without a choice, and every input takes exactly one of
+them.
+
 A proof never rests on sampled inputs or on running the code. A reported
 counterexample is a concrete input on which the two sides evaluate differently;
 for floating-point code the search for one also tries inputs near the solver's

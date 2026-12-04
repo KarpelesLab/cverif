@@ -3589,6 +3589,7 @@ impl<'a> CExec<'a> {
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
         self.whole_object_access(ctx, addr, size, ty)?;
+        ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().unqual(ty) == BOOL {
             let two = ctx.tm.konst(8, 2);

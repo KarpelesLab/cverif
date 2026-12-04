@@ -1510,7 +1510,7 @@ impl Machine {
         (addr, io)
     }
 
-    fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> T {
+    fn rd_mem(&mut self, ctx: &mut Ctx, image: &Image, addr: T, size: u8) -> R<T> {
         self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
             format!("the address of a {size}-byte load depends on secrets")
         });
@@ -1529,17 +1529,25 @@ impl Machine {
                     event,
                     float: false,
                 });
-                return val;
+                return Ok(val);
             }
-            return load(ctx, &r.data, &self.mem, &mut self.data_covered, addr, size);
+            return Ok(load(ctx, &r.data, &self.mem, &mut self.data_covered, addr, size));
         }
         if self.volatile_access(ctx, addr, size, false) == Some(true) {
             self.vol_pos += 1;
-            return self.vol[self.vol_pos - 1].val;
+            return Ok(self.vol[self.vol_pos - 1].val);
         }
         self.check_above_sp(ctx, addr, size, false);
         self.trace_stack(ctx, addr, size, false);
-        load(ctx, image, &self.mem, &mut self.data_covered, addr, size)
+        // (Read-only memory is read without the write log, see `load`.)
+        if !ctx
+            .tm
+            .as_const(addr)
+            .is_some_and(|a| image.read_const(a as u32, size as u32).is_some())
+        {
+            ctx.alias_split(&self.mem.world, addr, size)?;
+        }
+        Ok(load(ctx, image, &self.mem, &mut self.data_covered, addr, size))
     }
 
     fn wr_mem(&mut self, ctx: &mut Ctx, addr: T, size: u8, val: T) {
@@ -1745,7 +1753,7 @@ impl Machine {
             }
             Op::Load { rt, size, signed, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
-                let v = self.rd_mem(ctx, image, a, size);
+                let v = self.rd_mem(ctx, image, a, size)?;
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
                     self.put(r, nv);
@@ -1771,8 +1779,8 @@ impl Machine {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let a2 = ctx.tm.add_const(a, 4);
-                let v1 = self.rd_mem(ctx, image, a, 4);
-                let v2 = self.rd_mem(ctx, image, a2, 4);
+                let v1 = self.rd_mem(ctx, image, a, 4)?;
+                let v2 = self.rd_mem(ctx, image, a2, 4)?;
                 if let Some((r, nv)) = wb {
                     self.put(r, nv);
                 }
@@ -1819,7 +1827,7 @@ impl Machine {
                 for r in 0..16u8 {
                     if regs >> r & 1 == 1 {
                         let a = ctx.tm.add_const(start, 4 * k);
-                        vals.push((r, self.rd_mem(ctx, image, a, 4)));
+                        vals.push((r, self.rd_mem(ctx, image, a, 4)?));
                         k += 1;
                     }
                 }

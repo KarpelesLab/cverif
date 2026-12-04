@@ -186,10 +186,10 @@ impl Machine {
                 if self.misaligned_word(ctx, a) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
-                let lo = self.rd_mem(ctx, image, a, 4);
+                let lo = self.rd_mem(ctx, image, a, 4)?;
                 let v = if vd.is_double() {
                     let a2 = ctx.tm.add_const(a, 4);
-                    let hi = self.rd_mem(ctx, image, a2, 4);
+                    let hi = self.rd_mem(ctx, image, a2, 4)?;
                     ctx.tm.concat(hi, lo)
                 } else {
                     lo
@@ -241,7 +241,7 @@ impl Machine {
                 for k in 0..words as usize {
                     let a = ctx.tm.add_const(start, 4 * k as u64);
                     if load {
-                        self.fregs[s0 + k] = self.rd_mem(ctx, image, a, 4);
+                        self.fregs[s0 + k] = self.rd_mem(ctx, image, a, 4)?;
                     } else {
                         let v = self.fregs[s0 + k];
                         self.wr_mem(ctx, a, 4, v);

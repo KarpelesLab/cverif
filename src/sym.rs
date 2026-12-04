@@ -93,6 +93,9 @@ pub struct Mem {
     pub exposed: Vec<Exposed>,
 }
 
+/// Reason of the stop of a path that would make more than `Limits::max_depth` decisions.
+const DEPTH_LIMIT: &str = "branch depth limit";
+
 /// Conflicts the solver is given to show a goal without the compiler's model of the
 /// language, where ranges show it with the model (see `Ctx::check`).
 const MODEL_SHORT_TRY: u64 = 1000;
@@ -401,6 +404,13 @@ pub struct Ctx {
     /// a callee may have written): the world-memory snapshot from which they exist.
     births: HashMap<T, u32>,
     named: HashMap<String, T>,
+    /// Split a path on where a store through a pointer of unknown target lands before a read
+    /// of a fixed address goes through it (see `alias_split`).  On by default; off with
+    /// `CVERIF_NO_ALIAS_SPLIT` (a measurement aid).
+    pub split_aliases: bool,
+    /// Store addresses a split pinned to a constant on some path: (the equality, the
+    /// constant).  Used only on a path whose condition holds the equality (see `pinned`).
+    pins: FxHashMap<T, Vec<(T, T)>>,
 }
 
 impl Ctx {
@@ -470,6 +480,11 @@ impl Ctx {
             bound: HashSet::new(),
             births: HashMap::new(),
             named: HashMap::new(),
+            split_aliases: {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var_os("CVERIF_NO_ALIAS_SPLIT").is_none())
+            },
+            pins: FxHashMap::default(),
         }
     }
 
@@ -1509,7 +1524,7 @@ impl Ctx {
                     .unwrap_or(self.decisions[self.pos])
             } else {
                 if self.decisions.len() >= self.limits.max_depth {
-                    return Err(Stop::Truncated("branch depth limit".into()));
+                    return Err(Stop::Truncated(DEPTH_LIMIT.into()));
                 }
                 match steer.filter(|_| self.pos >= self.steer_from) {
                     Some(s) => s,
@@ -1578,7 +1593,7 @@ impl Ctx {
             self.decisions[self.pos]
         } else {
             if self.decisions.len() >= self.limits.max_depth {
-                return Err(Stop::Truncated("branch depth limit".into()));
+                return Err(Stop::Truncated(DEPTH_LIMIT.into()));
             }
             let d = steer.filter(|_| self.pos >= self.steer_from).unwrap_or(true);
             self.decisions.push(d);
@@ -1995,6 +2010,183 @@ impl Ctx {
         self.read_log(log, log.len(), addr, size, init)
     }
 
+    /// The constant the path condition pins a store address to, if a split did (see
+    /// `alias_split`): only an equality the path condition holds as it stands is used, so a
+    /// pin of another path, or one a merged arm or a restart dropped, is not.
+    fn pinned(&self, addr: T) -> Option<T> {
+        if self.pins.is_empty() {
+            return None;
+        }
+        let cands = self.pins.get(&addr)?;
+        cands.iter().find(|(f, _)| self.pc.contains(f)).map(|&(_, c)| c)
+    }
+
+    /// Before the program reads `size` bytes at a fixed address of world memory: split the
+    /// path on where each store of the write log through a pointer of unknown target lands
+    /// relative to the bytes read, so that the read resolves on each path without a choice.
+    ///
+    /// Without this, such a store is a choice in every byte read later (the byte the store
+    /// wrote if the pointer happened to hold that address, else the older contents): an
+    /// allocator that stores through a pointer it loaded from its own state at fixed
+    /// addresses (MicroPython's `gc_alloc`) has every later read of that state, and every
+    /// pointer read from it, carry that choice, nested once per store, and questions about
+    /// them grow without bound.  C allows the pointer to point there, so the choice is real:
+    /// here it is made once per store and read, as a branch of the path, and recorded.
+    ///
+    /// For a store of `m` bytes at `p` and the read of `n` bytes at the constant `A`, the
+    /// path splits on whether `[p, p + m)` meets `[A, A + n)`, that is `p - (A - m + 1) <u
+    /// n + m - 1`.  Where it does not, the path condition says so in the form the range
+    /// reasoning reads (`ranges`), and the read (and every later read of those bytes) passes
+    /// the store by (`layout` answers "apart").  Where it does, the path splits again on each
+    /// of the `n + m - 1` values `p` can take (`p == A - m + 1 + j`), and the store is read on
+    /// each as the store at that constant (`pinned`).
+    ///
+    /// Sound: a split is a branch of the path (`Ctx::branch`) on a condition over the
+    /// path's own values, so every input that takes the path takes one of the paths it
+    /// splits into, and each of them is explored like any other branch; what a path then
+    /// assumes is its branch condition, or (pushed explicitly) a condition the path
+    /// condition already implies.  A pinned store is read at the constant equal to its
+    /// address on that path: the same bytes.  Nothing here changes what a read yields on
+    /// any input, only how it is written.  Where a split is not possible (inside an arm of
+    /// a merged region, or at the limit of branches per path) the read keeps the
+    /// choice, as before.
+    pub fn alias_split(&mut self, log: &[Write], addr: T, size: u8) -> R<()> {
+        if !self.split_aliases || self.no_fork > 0 || size == 0 {
+            return Ok(());
+        }
+        let Some(a) = self.tm.as_const(addr) else { return Ok(()) };
+        if self.tm.width(addr) != 32 {
+            return Ok(());
+        }
+        for i in (0..log.len()).rev() {
+            let e = &log[i];
+            if e.havoc.is_some() || e.guard.is_some() {
+                break;
+            }
+            let ea = self.pinned(e.addr).unwrap_or(e.addr);
+            let covers = |d: u64| {
+                let d = d as u32 as i32 as i64;
+                d >= 0 && d + size as i64 <= e.size as i64
+            };
+            if let Some(d) = self.tm.const_diff(addr, ea) {
+                if covers(d) {
+                    break;
+                }
+                continue;
+            }
+            if self.layout((addr, size as u32), (ea, e.size as u32)) == crate::ranges::Overlap::Apart {
+                continue;
+            }
+            if !self.reads_at(e.addr, a, size) {
+                // (Not a store through a pointer read from these bytes: the choice stays.)
+                continue;
+            }
+            let n = size as u64 + e.size as u64 - 1;
+            let lo = a.wrapping_sub(e.size as u64 - 1) & 0xffff_ffff;
+            let off = self.tm.add_const(e.addr, lo.wrapping_neg());
+            let span = self.tm.konst(32, n);
+            let meets = self.tm.ult(off, span);
+            match self.side_branch(meets)? {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Ok(()),
+            }
+            let mut pin = None;
+            for j in 0..n {
+                let c = self.tm.konst(32, lo.wrapping_add(j) & 0xffff_ffff);
+                let at = self.tm.eq(e.addr, c);
+                if self.tm.is_false(at) {
+                    continue;
+                }
+                if j + 1 == n {
+                    // The last value: the path says `p` is one of the `n` and none of the
+                    // others, so it is this one.
+                    if !self.pc.contains(&at) {
+                        self.pc.push(at);
+                    }
+                    pin = Some((at, c));
+                    break;
+                }
+                match self.side_branch(at)? {
+                    Some(true) => {
+                        pin = Some((at, c));
+                        break;
+                    }
+                    Some(false) => {}
+                    None => return Ok(()),
+                }
+            }
+            let Some((at, c)) = pin else {
+                // (Every value refuted: the path condition contradicts itself; the read
+                // keeps the choice, and the path is as infeasible as it was.)
+                continue;
+            };
+            let list = self.pins.entry(e.addr).or_default();
+            if !list.contains(&(at, c)) {
+                list.push((at, c));
+            }
+            let d = self.tm.const_diff(addr, c).expect("both constants");
+            if covers(d) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Does `t` depend on a load of some of the `n` bytes at the constant address `a` (within
+    /// its first few hundred nodes)?
+    fn reads_at(&self, t: T, a: u64, n: u8) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 512 {
+                continue;
+            }
+            let node = self.tm.node(x);
+            if let Node::Load(_, at) = *node
+                && let Some(b) = self.tm.as_const(at)
+            {
+                let len = self.tm.width(x) as u64 / 8;
+                let d = b.wrapping_sub(a) & 0xffff_ffff;
+                let back = a.wrapping_sub(b) & 0xffff_ffff;
+                if d < n as u64 || back < len {
+                    return true;
+                }
+            }
+            stack.extend(Prover::children_of(node));
+        }
+        false
+    }
+
+    /// A branch of the path made for the memory model (`alias_split`): what the program's
+    /// next branch is steered by, and counted as, is left for that branch.  The outcome is
+    /// in the path condition afterwards, also where the path already implied it (so that
+    /// `pinned` and the range reasoning see it).  None where the branch would be a new
+    /// decision past the limit of branches per path: the read then keeps the choice.
+    ///
+    /// (That happens only where a decision would be made at position `max_depth` of the
+    /// path, which no run of the same decisions with a limit at least as long as the path
+    /// reaches either: a replay of a path takes the same splits.)
+    fn side_branch(&mut self, cond: T) -> R<Option<bool>> {
+        let kept = (
+            std::mem::take(&mut self.fork_kind),
+            self.fork_why.take(),
+            self.steer.take(),
+        );
+        let r = self.branch(cond);
+        (self.fork_kind, self.fork_why, self.steer) = kept;
+        let d = match r {
+            Ok(d) => d,
+            Err(Stop::Truncated(why)) if why == DEPTH_LIMIT => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let fact = if d { cond } else { self.tm.not(cond) };
+        if !self.tm.is_true(fact) && !self.pc.contains(&fact) {
+            self.pc.push(fact);
+        }
+        Ok(Some(d))
+    }
+
     /// Read from an explicit write log (newest entry last).
     pub fn read_world(&mut self, log: &[Write], addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         self.read_log(log, log.len(), addr, size, init)
@@ -2009,6 +2201,9 @@ impl Ctx {
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
     ) -> T {
         let mut slow_at = None;
+        // (The entry at `slow_at` is a store whose relation to the read is unknown, rather
+        // than one that partly overlaps it at a known offset, or a havocked range.)
+        let mut unplaced = false;
         for i in (0..n).rev() {
             self.log_scans += 1;
             let e = &log[i];
@@ -2046,6 +2241,16 @@ impl Ctx {
                     continue;
                 }
             }
+            // A store whose address the path pins to a constant (see `alias_split`) is read
+            // as the store at that constant: the same bytes wherever the path condition holds.
+            let pinned_e;
+            let e = match self.pinned(e.addr) {
+                Some(c) => {
+                    pinned_e = Write { addr: c, ..e.clone() };
+                    &pinned_e
+                }
+                None => e,
+            };
             match self.tm.const_diff(addr, e.addr) {
                 Some(d) => {
                     let d = d as u32 as i32 as i64;
@@ -2055,8 +2260,24 @@ impl Ctx {
                     if d >= 0 && d + size as i64 <= e.size as i64 {
                         return self.tm.extract(e.val, d as u8 * 8, size * 8);
                     }
-                    slow_at = Some(i);
-                    break;
+                    // Part of the read, at a known offset: those bytes from the store, the
+                    // others from the older entries, read once for the whole access.
+                    let (ev, esize) = (e.val, e.size as i64);
+                    let rest = self.read_log(log, i, addr, size, init);
+                    let mut acc: Option<T> = None;
+                    for k in 0..size {
+                        let at = d + k as i64;
+                        let b = if (0..esize).contains(&at) {
+                            self.tm.extract(ev, 8 * at as u8, 8)
+                        } else {
+                            self.tm.extract(rest, 8 * k, 8)
+                        };
+                        acc = Some(match acc {
+                            None => b,
+                            Some(lo) => self.tm.concat(b, lo),
+                        });
+                    }
+                    return acc.expect("a partial overlap is more than one byte");
                 }
                 None => {
                     match self.layout((addr, size as u32), (e.addr, e.size as u32)) {
@@ -2091,6 +2312,7 @@ impl Ctx {
                         }
                     }
                     slow_at = Some(i);
+                    unplaced = true;
                     break;
                 }
             }
@@ -2098,6 +2320,33 @@ impl Ctx {
         let Some(i) = slow_at else {
             return init(self, addr, size);
         };
+        if size > 1 && unplaced {
+            // A store whose place relative to the read is unknown: each byte read is the
+            // store's byte where the store covers it, else what the older entries hold
+            // there, and those are read once for the whole access (not once per byte, which
+            // would ask about each older entry once per byte again).
+            let e = &log[i];
+            let pinned_e;
+            let e = match self.pinned(e.addr) {
+                Some(c) => {
+                    pinned_e = Write { addr: c, ..e.clone() };
+                    &pinned_e
+                }
+                None => e,
+            };
+            let rest = self.read_log(log, i, addr, size, init);
+            let mut acc: Option<T> = None;
+            for k in 0..size {
+                let a = self.tm.add_const(addr, k as u64);
+                let old = self.tm.extract(rest, 8 * k, 8);
+                let b = self.entry_byte(e, a, old);
+                acc = Some(match acc {
+                    None => b,
+                    Some(lo) => self.tm.concat(b, lo),
+                });
+            }
+            return acc.expect("size > 1");
+        }
         if size > 1 {
             // Assemble from single bytes.
             let mut acc: Option<T> = None;
@@ -2113,6 +2362,14 @@ impl Ctx {
         }
         // One byte against an entry whose relation is unknown.
         let e = &log[i];
+        let pinned_e;
+        let e = match self.pinned(e.addr) {
+            Some(c) => {
+                pinned_e = Write { addr: c, ..e.clone() };
+                &pinned_e
+            }
+            None => e,
+        };
 
         let w = self.tm.width(addr);
         let d = self.tm.sub(addr, e.addr);
@@ -2167,6 +2424,32 @@ impl Ctx {
         }
         let rest = self.read_log(log, i, addr, 1, init);
         self.tm.ite(inside, sel, rest)
+    }
+
+    /// The byte at `a` after the store `e` (a plain store whose place relative to `a` is not
+    /// known), where `old` is the byte there before it: byte `j` of the stored value if `a`
+    /// is `j` bytes past the store's address, for some `j` below its size, else `old`.
+    fn entry_byte(&mut self, e: &Write, a: T, old: T) -> T {
+        if self.layout((a, 1), (e.addr, e.size as u32)) == crate::ranges::Overlap::Apart {
+            return old;
+        }
+        let w = self.tm.width(a);
+        let d = self.tm.sub(a, e.addr);
+        if self.track_overlaps && self.overlaps.len() < 256 {
+            let sz = self.tm.konst(w, e.size as u64);
+            let inside = self.tm.ult(d, sz);
+            if !self.tm.is_true(inside) && !self.tm.is_false(inside) && !self.overlaps.contains(&inside) {
+                self.overlaps.push(inside);
+            }
+        }
+        let mut acc = old;
+        for j in (0..e.size).rev() {
+            let k = self.tm.konst(w, j as u64);
+            let at = self.tm.eq(d, k);
+            let b = self.tm.extract(e.val, 8 * j, 8);
+            acc = self.tm.ite(at, b, acc);
+        }
+        acc
     }
 
     /// How an access of `na` bytes at `a` relates to one of `nb` bytes at `b`, as far as ranges
@@ -2614,5 +2897,136 @@ mod tests {
         let pick = ctx.tm.ite(wz, a, b);
         let g = ctx.tm.eq(pick, a);
         assert!(!ctx.under_equalities(g));
+    }
+
+    /// A read after stores through pointers of unknown target yields what a plain byte array
+    /// holds after the same stores: of a fixed address, with the path split on where the
+    /// stores land (`Ctx::alias_split`; the paths cover every input once), and without the
+    /// split, of a fixed address or through a pointer (the choices `read_log` makes).
+    /// Pointers are drawn near the address read, so that every way of landing is taken.
+    #[test]
+    fn reads_what_memory_holds() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        const BASE: u64 = 0x2000_0080;
+        for case in 0..1200 {
+            let mut ctx = Ctx::new(Limits::default());
+            // Split; not split; through a pointer.
+            let mode = case % 3;
+            ctx.split_aliases = mode == 0;
+            // The pointers are read from the bytes at BASE and BASE + 4, some of which the
+            // program reads again (the case `alias_split` splits on).
+            let ps: Vec<T> = (0..2u64)
+                .map(|i| {
+                    let a = ctx.tm.konst(32, BASE + 4 * i);
+                    ctx.tm.load(0, a, 4)
+                })
+                .collect();
+            // Stores: (pointer index or none for a fixed address, offset, size, value symbol).
+            let mut ops: Vec<(Option<usize>, u64, u8, T)> = Vec::new();
+            for k in 0..1 + next(4) {
+                let size = [1u8, 2, 4][next(3) as usize];
+                let val = ctx.tm.sym(&format!("v{case}_{k}"), size * 8);
+                if next(3) == 0 {
+                    ops.push((None, BASE + next(10), size, val));
+                } else {
+                    ops.push((Some(next(2) as usize), next(3), size, val));
+                }
+            }
+            let rsize = [1u8, 2, 4][next(3) as usize];
+            let (rp, roff) = (next(2) as usize, next(3));
+            let raddr = BASE + next(10);
+            let at = if mode == 2 {
+                ctx.tm.add_const(ps[rp], roff)
+            } else {
+                ctx.tm.konst(32, raddr)
+            };
+            // Every path of the split, with what the read yields there.
+            let mut leaves: Vec<(Vec<T>, T)> = Vec::new();
+            ctx.decisions.clear();
+            loop {
+                ctx.restart(&[]);
+                let mut mem = Mem::default();
+                for &(p, off, size, val) in &ops {
+                    let a = match p {
+                        Some(i) => ctx.tm.add_const(ps[i], off),
+                        None => ctx.tm.konst(32, off),
+                    };
+                    ctx.mem_write(&mut mem, a, size, val);
+                }
+                ctx.alias_split(&mem.world, at, rsize).expect("no limit is reached");
+                let v = ctx.mem_read(&mem, at, rsize, &mut |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(0, a, s));
+                leaves.push((ctx.pc.clone(), v));
+                if !ctx.next_path() {
+                    break;
+                }
+            }
+            // (At most 8 ways for each of the two pointers to land: the stores through one
+            // pointer are placed together once one of them is.)
+            assert!(leaves.len() <= 81, "case {case}: {} paths", leaves.len());
+            for trial in 0..30 {
+                let mut env = Env {
+                    seed: 0x9e37 + trial,
+                    ..Default::default()
+                };
+                for i in 0..ps.len() as u64 {
+                    let v = if next(4) == 0 {
+                        next(1 << 32)
+                    } else {
+                        BASE - 4 + next(16)
+                    };
+                    for k in 0..4 {
+                        env.mem.insert((0, BASE + 4 * i + k), (v >> (8 * k)) as u8);
+                    }
+                }
+                for &(_, _, _, val) in &ops {
+                    let Node::Sym(id) = *ctx.tm.node(val) else {
+                        unreachable!()
+                    };
+                    env.syms.insert(id, next(1 << 32));
+                }
+                let mut memo = HashMap::new();
+                let raddr = if mode == 2 {
+                    ctx.tm.eval(at, &env, &mut memo)
+                } else {
+                    raddr
+                };
+                // The reference: initial memory, then the stores in order, byte by byte.
+                let mut bytes: Vec<u64> = (0..rsize as u64)
+                    .map(|k| {
+                        let a = ctx.tm.konst(32, raddr.wrapping_add(k) & 0xffff_ffff);
+                        let l = ctx.tm.load(0, a, 1);
+                        ctx.tm.eval(l, &env, &mut memo)
+                    })
+                    .collect();
+                for &(p, off, size, val) in &ops {
+                    let a = match p {
+                        Some(i) => ctx.tm.eval(ps[i], &env, &mut memo).wrapping_add(off) & 0xffff_ffff,
+                        None => off,
+                    };
+                    let v = ctx.tm.eval(val, &env, &mut memo);
+                    for j in 0..size as u64 {
+                        let b = a.wrapping_add(j) & 0xffff_ffff;
+                        let k = b.wrapping_sub(raddr) & 0xffff_ffff;
+                        if k < rsize as u64 {
+                            bytes[k as usize] = v >> (8 * j) & 0xff;
+                        }
+                    }
+                }
+                let want = bytes.iter().enumerate().fold(0u64, |acc, (k, b)| acc | b << (8 * k));
+                let taken: Vec<&(Vec<T>, T)> = leaves
+                    .iter()
+                    .filter(|(pc, _)| pc.iter().all(|&c| ctx.tm.eval(c, &env, &mut memo) == 1))
+                    .collect();
+                assert_eq!(taken.len(), 1, "case {case}: the input takes {} paths", taken.len());
+                let got = ctx.tm.eval(taken[0].1, &env, &mut memo);
+                assert_eq!(got, want, "case {case}: read {rsize}@{raddr:#x} after {ops:?}");
+            }
+        }
     }
 }

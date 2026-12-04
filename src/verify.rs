@@ -1508,6 +1508,10 @@ fn compare_world(
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
         }
+        // (Where each side's stores through pointers of unknown target land, if they may
+        // land here: see `Ctx::alias_split`.)
+        ctx.alias_split(c_log, addr, size)?;
+        ctx.alias_split(&m.mem.world, addr, size)?;
         let env = job.env;
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
         let cv = ctx.read_world(c_log, addr, size, &mut c_init);
