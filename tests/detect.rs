@@ -24,6 +24,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::detect::{Compiler, FlagReport, OptLevel, Verdict, detect, features};
 use cverif::image::Image;
@@ -501,21 +503,34 @@ fn calibrated(cc: Cc) -> bool {
     }
 }
 
+/// The programs the detection weights were tuned on (the corpus when this test was written).
+/// Not every file of `tests/corpus`: later ones are written for other tests, and some build
+/// for some configurations only (inline assembly for one core, CMSIS intrinsics of ARMv7-M,
+/// include paths of their own).  A file listed here that does not build is a broken test.
+const CORPUS: &[&str] = &[
+    "arith.c",
+    "calls.c",
+    "cfeatures.c",
+    "control.c",
+    "extcalls.c",
+    "float.c",
+    "memory.c",
+    "mutants.c",
+    "mutants_c.c",
+    "mutants_f.c",
+    "mutants_x.c",
+];
+
 fn corpus() -> Vec<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
-    let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "c"))
-        .collect();
-    v.sort();
-    v
+    CORPUS.iter().map(|f| dir.join(f)).collect()
 }
 
 type Built = Option<(Vec<PathBuf>, PathBuf)>;
 
 /// Compile the corpus with one configuration: the objects, and all of them as one relocatable
-/// object.  `None` when this compiler rejects the flags.  Tests run in parallel and share
+/// object.  `None` when this compiler rejects the flags (it does not build a trivial file with
+/// them); a corpus file that does not build with flags the compiler takes panics.  Tests run in parallel and share
 /// builds, so each one is made exactly once.
 fn built(c: &Config, level: &str, extra: &[&str]) -> Built {
     use std::collections::HashMap;
@@ -545,20 +560,19 @@ fn built(c: &Config, level: &str, extra: &[&str]) -> Built {
                 .arg(&src)
                 .arg("-o")
                 .arg(&o);
-            if !run_ok(&mut cmd) {
-                return None;
-            }
+            toolchain::run_or_skip(&mut cmd, &key)?;
             objs.push(o);
         }
         let all = dir.join("all.o");
-        run_ok(
+        toolchain::run_or_skip(
             Command::new("arm-none-eabi-ld")
                 .args(["-r", "-z", "muldefs"])
                 .args(&objs)
                 .arg("-o")
                 .arg(&all),
-        )
-        .then_some((objs, all))
+            &key,
+        )?;
+        Some((objs, all))
     })
     .clone()
 }
@@ -813,6 +827,12 @@ fn flag_toggles() {
         ];
         for level in ["-Os", "-O2"] {
             for &(extra, flag, want, always) in cases {
+                if cc == Cc::Clang && extra == ["-flto"] {
+                    // clang's LTO objects are LLVM bitcode, which `arm-none-eabi-ld -r` cannot
+                    // combine: no image to look at.
+                    println!("{} {level} {extra:?}: not built (LLVM bitcode objects)", c.name);
+                    continue;
+                }
                 let Some(o) = build(c, level, extra) else {
                     println!("{} {level} {extra:?}: not supported by this compiler", c.name);
                     continue;
