@@ -87,6 +87,9 @@ pub struct Image {
     /// Relocations of a relocatable object against undefined symbols, as they were before
     /// cverif applied them (see `with_extern_objects`).
     pub undef_relocs: UndefRelocs,
+    /// Constant-time marks carried by the symbol table (`ct`, `secret` after a name), each
+    /// checked against the image's own symbols (see [`crate::inputs::Tag`]).
+    pub tags: Vec<crate::inputs::SymTag>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -674,7 +677,9 @@ impl Image {
     /// `address [size] type name` per line (hex address and size).
     pub fn from_raw(bytes: &[u8], base: u32, symtab: &str) -> Result<Image, String> {
         let info = crate::inputs::parse_symbols(symtab)?;
-        crate::inputs::build_image(vec![(base, bytes.to_vec())], &info)
+        let mut img = crate::inputs::build_image(vec![(base, bytes.to_vec())], &info)?;
+        crate::inputs::attach_tags(&mut img, &info.tags)?;
+        Ok(img)
     }
 
     pub(crate) fn finish(&mut self) {

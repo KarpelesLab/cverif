@@ -47,7 +47,10 @@ OPTIONS:
                            one that did) is reported as changed in the source, with what each
                            image is against its own source, and compared as machine code
     --symbols <FILE>       Symbol table for a non-ELF image: `nm` output (any format) or a GNU ld
-                           link map; may be repeated (a map also names the object files)
+                           link map; may be repeated (a map also names the object files).
+                           A line may mark its name after it, for an ELF image too:
+                           `ct` / `ct=p,*q` (as --constant-time NAME[:p,*q]), `secret` (as
+                           --secret NAME); a marked name must be the image's
     --base <HEX>           Load address of a raw binary (default 0)
     --discover             The image has no symbol table, or an incomplete or wrong one: find its
                            functions from the vector table (and the symbols given, which are
@@ -55,8 +58,8 @@ OPTIONS:
                            proof; then verify with the recovered table.  -v lists everything
     --vectors <HEX>        Address of the vector table for --discover (default: start of the image)
     --no-vectors           The image has no vector table: entry points come from --symbols only
-    --emit-symbols <FILE>  Write the symbol table --discover recovers (nm format, provenance
-                           after each name; readable back with --symbols)
+    --emit-symbols <FILE>  Write the symbol table --discover recovers (nm format, the marks and
+                           provenance after each name; readable back with --symbols)
     --data <HEX>-<HEX>     Declare an address range (end exclusive) of a raw image to be data.
                            Without a link map nothing says what the bytes outside the functions
                            are: they count as unproved unless a proved path reads them or they
@@ -623,6 +626,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
+    // The marks of the symbol table mean what the same --constant-time and --secret mean.
+    let tagged = cverif::inputs::tag_options(&image.tags);
+    cverif::ct::validate(&prog, &tagged).map_err(|e| format!("{e} (a mark of the symbol table)"))?;
+    a.opts.ct.funcs.extend(tagged.funcs);
+    a.opts.ct.secrets.extend(tagged.secrets);
     cverif::ct::validate(&prog, &a.opts.ct)?;
     cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();

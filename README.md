@@ -76,7 +76,9 @@ executable — or a memory image without symbols: a raw binary (placed with
 `--symbols <file>`, which may be repeated and takes `nm` output (BSD, POSIX or
 SysV format, sizes optional) and GNU ld link maps (`-Map`). A map also works
 alongside an ELF file, and gives binary coverage per object file, with
-library code that has no source counted as unverified.
+library code that has no source counted as unverified. An `nm` table may also
+carry constant-time marks after its names, for an ELF file as well (see
+[Constant-time code](#constant-time-code)).
 
 In a linked image, `.data` is compared where its initial values are stored
 (the load address), the vector table is compared as the array of function
@@ -1045,8 +1047,45 @@ The timing model is that of the core the binary is for: the core clang records i
 attributes, or `--cpu` (and `--fpu`).  GCC records only the architecture; an ARMv7E-M build
 without `--cpu` is checked under the rules of the Cortex-M4 and the M7 together, the stricter
 of each.
-Constant-time checking is part of the normal mode only, not of `--compare`.  `-U __CVERIF__` makes cverif
+Constant-time checking is part of the normal mode only, not of `--compare` (where the marks of a
+table are checked against each image but not used).  `-U __CVERIF__` makes cverif
 ignore the annotations, as a compiler does.
+
+### Marks in the symbol table
+
+A verification script can ship the marks with the symbol table instead: a line of an `nm`
+listing may carry them after the name, so neither the source nor the command line changes.
+
+```
+08001234 00000120 T aes_encrypt ct=*key,*state    # --constant-time aes_encrypt:*key,*state
+08001400 T mix ct=k                               # --constant-time mix:k
+08001480 T mix2 ct=0                              # parameters by position, from 0
+08001500 T zeroize ct                             # --constant-time zeroize (no secret parameter)
+20000100 00000010 D round_keys secret             # --secret round_keys
+```
+
+`ct`, `ct=<params>` and `secret` mean exactly what `--constant-time NAME`,
+`--constant-time NAME:<params>` and `--secret NAME` mean; the parameter list is the same (names,
+positions, `*` for the memory a pointer points to) and has no spaces.  In the POSIX format
+(`nm -P`) the marks follow the value and size, in the System V format (`nm -f sysv`) they are an
+eighth `|`-separated field, and in a table written by `--emit-symbols` they come before the
+provenance column (`  # ...`).  Other words after a name are left alone as before (`nm -l` puts
+`file:line` there), so a marked table is still read by tools that take the first columns; a word
+`key=value` with an unknown lower-case key is refused as a misspelt mark.  A link map carries no
+marks.
+
+Marks are checked, not trusted to fit: `ct` is accepted only on a function line (`T`, `t`, `W`,
+`w`, `i`), `secret` only on a data object (`D`, `d`, `B`, `b`, `R`, `r`, ...), and every marked name
+must be a function or object of the image.  For a raw, HEX or S-record image the table is the
+symbol table; for an ELF file the table may be given alongside it as well (its other lines are
+not used, as before), and a marked name must then be one of the ELF file's symbols of the same
+kind at the address the line gives (in a relocatable object, whose addresses cverif chooses, the
+name and kind are enough).  A mark on a name the image does not have, at another address, or
+naming a parameter the source function does not have, is an error (exit status 2), not ignored.
+The marks of a function add up, wherever they come from: source annotations, `--constant-time`
+flags and any number of marked lines, each naming more secret parameters (the union: declaring
+more secrets only makes the claim stronger).  `--emit-symbols` writes the marks of the table it
+was given back after the names, one `ct=` list per function.
 
 ### What is proved
 

@@ -248,6 +248,7 @@ pub fn open(
         }
     }
     let mut img = inputs::build_image(regions, &info)?;
+    inputs::attach_tags(&mut img, &info.tags)?;
     flatten(&mut img);
     Ok(img)
 }
@@ -2547,13 +2548,14 @@ pub fn provenance(table: &str) -> Vec<(u32, String, String)> {
         let Some((body, note)) = line.split_once('#') else {
             continue;
         };
+        // address [size] type name [marks]
         let f: Vec<&str> = body.split_whitespace().collect();
-        let (Some(addr), Some(name)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.last()) else {
+        let Some(ty) = (1..f.len().min(3)).find(|&i| f[i].len() == 1 && f[i].eq_ignore_ascii_case("t")) else {
             continue;
         };
-        if f.len() < 3 || !f[f.len() - 2].eq_ignore_ascii_case("t") {
+        let (Some(addr), Some(name)) = (f.first().and_then(|a| u32::from_str_radix(a, 16).ok()), f.get(ty + 1)) else {
             continue;
-        }
+        };
         let prov = note.split(':').next().unwrap_or("").trim();
         if KINDS.iter().any(|k| prov == *k || prov.starts_with(&format!("{k},"))) {
             out.push((addr & !1, name.to_string(), prov.to_string()));
@@ -2644,6 +2646,35 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 
 // ----- output ---------------------------------------------------------------------------
 
+/// The constant-time marks the given tables put on a name, as written after it (with a
+/// leading space; empty when there are none): the parameters of every `ct` mark in one list.
+fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
+    let mut ct: Option<Vec<String>> = None;
+    let mut secret = false;
+    for t in image.tags.iter().filter(|t| t.name == name) {
+        match &t.tag {
+            inputs::Tag::ConstantTime(p) if kind == SymKind::Func => {
+                let all = ct.get_or_insert_with(Vec::new);
+                for p in p {
+                    if !all.contains(p) {
+                        all.push(p.clone());
+                    }
+                }
+            }
+            inputs::Tag::Secret if kind == SymKind::Object => secret = true,
+            _ => {}
+        }
+    }
+    let mut o = String::new();
+    if let Some(p) = ct {
+        let _ = write!(o, " {}", inputs::Tag::ConstantTime(p).text());
+    }
+    if secret {
+        o.push_str(" secret");
+    }
+    o
+}
+
 impl Discovery {
     /// The recovered symbol table in `nm` format, one line per symbol, with the provenance
     /// after the name (cverif reads the file back with `--symbols`; other tools read the
@@ -2680,7 +2711,8 @@ impl Discovery {
                 }
             }
             for (name, prov) in names {
-                let _ = writeln!(o, "{:08x} {:08x} T {}  # {}: {}", f.addr, f.size, name, prov, f.why);
+                let marks = marks_of(image, &name, SymKind::Func);
+                let _ = writeln!(o, "{:08x} {:08x} T {name}{marks}  # {prov}: {}", f.addr, f.size, f.why);
             }
         }
         for s in image.symbols.iter().filter(|s| s.kind != SymKind::Func) {
@@ -2696,10 +2728,11 @@ impl Discovery {
             } else {
                 "given"
             };
+            let marks = marks_of(image, &s.name, s.kind);
             if s.size > 0 {
-                let _ = writeln!(o, "{:08x} {:08x} {class} {}  # {prov}", s.addr, s.size, s.name);
+                let _ = writeln!(o, "{:08x} {:08x} {class} {}{marks}  # {prov}", s.addr, s.size, s.name);
             } else {
-                let _ = writeln!(o, "{:08x} {class} {}  # {prov}", s.addr, s.name);
+                let _ = writeln!(o, "{:08x} {class} {}{marks}  # {prov}", s.addr, s.name);
             }
         }
         o
@@ -3098,10 +3131,13 @@ mod provenance_tests {
                  08000110 00000010 T g  # discovered, bounded: called from 0x8000000\n\
                  08000120 00000010 T fn_08000120  # discovered: called from 0x8000000\n\
                  08000130 00000010 T h\n\
-                 08000140 00000010 T k  # given: symbol k given by the user\n";
+                 08000140 00000010 T k  # given: symbol k given by the user\n\
+                 08000150 00000010 T m ct=*key,0  # discovered, bounded: called from 0x8000000\n";
         let p = provenance(t);
-        assert_eq!(p.len(), 4);
+        assert_eq!(p.len(), 5);
         let firm: Vec<bool> = p.iter().map(|x| provenance_is_firm(&x.2)).collect();
-        assert_eq!(firm, [true, false, false, true]);
+        assert_eq!(firm, [true, false, false, true, false]);
+        // The marks of a function come between its name and the provenance.
+        assert_eq!((p[4].0, p[4].1.as_str()), (0x0800_0150, "m"));
     }
 }

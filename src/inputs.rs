@@ -1,6 +1,10 @@
 //! Firmware images that are not ELF files: raw binaries, Intel HEX and Motorola S-record
 //! files, described by a symbol table (`nm` output in any of its formats) and/or a GNU ld
 //! link map.
+//!
+//! A line of an `nm` table may carry constant-time marks after the name (see [`Tag`]), so that
+//! a table can name the functions and objects of a library that are constant time and secret
+//! without any change to its sources.
 
 use crate::image::{Image, Segment, SymKind, Symbol};
 use std::collections::BTreeMap;
@@ -187,6 +191,8 @@ pub struct SymInfo {
     /// From a link map: output sections (name, address, size, load address).
     pub sections: Vec<(String, u32, u32, Option<u32>)>,
     pub contributions: Vec<Contribution>,
+    /// Constant-time marks of the lines of an `nm` table.
+    pub tags: Vec<SymTag>,
 }
 
 impl SymInfo {
@@ -209,7 +215,143 @@ impl SymInfo {
         self.memory.extend(other.memory);
         self.sections.extend(other.sections);
         self.contributions.extend(other.contributions);
+        self.tags.extend(other.tags);
     }
+}
+
+/// A constant-time mark written after the name on a line of an `nm` table:
+///
+/// ```text
+/// 08001234 00000120 T aes_encrypt ct=*key,*state
+/// 08001400 T ct_compare ct=*a,*b
+/// 08001480 T ct_mix ct=0
+/// 08001500 T ct_zeroize ct
+/// 20000100 00000010 D round_keys secret
+/// ```
+///
+/// `ct` is the command line's `--constant-time NAME`, `ct=p,*q,2` its `--constant-time
+/// NAME:p,*q,2` (parameters by name or position, `*` for the memory a pointer points to, no
+/// spaces in the list), `secret` its `--secret NAME`.  In the POSIX format (`nm -P`) the marks
+/// follow the value and size, in the System V format (`nm -f sysv`) they are an eighth
+/// `|`-separated field.  They come before the provenance column (`# ...`) of a table that
+/// `--emit-symbols` wrote.  Any other word after the name is left alone, as before (`nm -l`
+/// appends `file:line`), except a word `key=value` with an unknown lower-case key, which is
+/// taken for a misspelt mark and refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Tag {
+    /// `ct` / `ct=p,*q,...`: the function is constant time; these parameters are secret.
+    ConstantTime(Vec<String>),
+    /// `secret`: the contents of the object are secret.
+    Secret,
+}
+
+/// A mark with the line that carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SymTag {
+    pub name: String,
+    /// Address as the line gives it (the Thumb bit cleared for a function).
+    pub addr: u32,
+    pub tag: Tag,
+    /// Line of the table, from 1.
+    pub line: usize,
+}
+
+impl Tag {
+    /// The words of a line that follow the name (and, in the POSIX format, the value and
+    /// size), up to the provenance column.
+    fn parse_words(words: &[&str], ln: usize) -> Result<Vec<Tag>, String> {
+        let bad = |why: String| format!("symbol table line {ln}: {why}");
+        let mut out = Vec::new();
+        for w in words.iter().take_while(|w| !w.starts_with('#')) {
+            if *w == "ct" {
+                out.push(Tag::ConstantTime(Vec::new()));
+            } else if *w == "secret" {
+                out.push(Tag::Secret);
+            } else if let Some(list) = w.strip_prefix("ct=") {
+                let params: Vec<String> = list.split(',').map(str::to_string).collect();
+                let ok = |p: &str| {
+                    let p = p.strip_prefix('*').unwrap_or(p);
+                    p.bytes().all(|c| c.is_ascii_digit())
+                        || p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                            && !p.as_bytes()[0].is_ascii_digit()
+                };
+                if let Some(p) = params.iter().find(|p| p.is_empty() || !ok(p)) {
+                    return Err(bad(format!(
+                        "`{w}`: `{p}` is not a parameter (a name or a position, `*` for what it points to; no spaces in the list)"
+                    )));
+                }
+                out.push(Tag::ConstantTime(params));
+            } else if let Some((k, _)) = w.split_once('=')
+                && !k.is_empty()
+                && k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            {
+                return Err(bad(format!(
+                    "unknown mark `{w}` (the marks are ct, ct=PARAMS and secret)"
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The mark as it is written after a name.
+    pub fn text(&self) -> String {
+        match self {
+            Tag::ConstantTime(p) if p.is_empty() => "ct".into(),
+            Tag::ConstantTime(p) => format!("ct={}", p.join(",")),
+            Tag::Secret => "secret".into(),
+        }
+    }
+}
+
+/// Check the marks of the symbol tables against the image and keep them in it.  A mark names
+/// a function (`ct`) or an object (`secret`) of the image: a name the image does not have, or
+/// has as the other kind, is an error, and so is a linked image that has the name at another
+/// address than the line gives (the table is then of another build).  The addresses of a
+/// relocatable object are those cverif gave its sections, not the table's: there only the name
+/// and kind count.
+pub fn attach_tags(image: &mut Image, tags: &[SymTag]) -> Result<(), String> {
+    for t in tags {
+        let kind = match t.tag {
+            Tag::ConstantTime(_) => SymKind::Func,
+            Tag::Secret => SymKind::Object,
+        };
+        let what = if kind == SymKind::Func { "function" } else { "object" };
+        let bad = |why: String| format!("symbol table line {}: `{} {}`: {why}", t.line, t.name, t.tag.text());
+        let named: Vec<&Symbol> = (image.symbols.iter())
+            .filter(|s| s.name == t.name && s.kind == kind)
+            .collect();
+        if named.is_empty() {
+            return Err(bad(format!("the image has no {what} {}", t.name)));
+        }
+        if !image.relocatable && !named.iter().any(|s| s.addr == t.addr) {
+            return Err(bad(format!(
+                "the image has {} at {:#x}, the line says {:#x}",
+                t.name, named[0].addr, t.addr
+            )));
+        }
+        image.tags.push(t.clone());
+    }
+    Ok(())
+}
+
+/// What the marks of an image say, in the form of the command line's `--constant-time` and
+/// `--secret` (and with the same meaning: marks of one function add up, whether they come from
+/// the source, the command line or several lines of tables).
+pub fn tag_options(tags: &[SymTag]) -> crate::ct::Options {
+    let mut o = crate::ct::Options::default();
+    for t in tags {
+        match &t.tag {
+            Tag::ConstantTime(p) => o.funcs.push((t.name.clone(), p.clone())),
+            Tag::Secret => {
+                if !o.secrets.contains(&t.name) {
+                    o.secrets.push(t.name.clone())
+                }
+            }
+        }
+    }
+    o
 }
 
 fn hex(s: &str) -> Option<u32> {
@@ -243,6 +385,7 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
         }
         let bad = || format!("symbol table line {}: expected 'address [size] type name'", ln + 1);
         let (name, class, addr, size);
+        let marks: Vec<&str>;
         if line.contains('|') {
             // System V: Name |Value |Class |Type |Size |Line |Section
             let f: Vec<&str> = line.split('|').map(str::trim).collect();
@@ -252,6 +395,12 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
             let Some(a) = hex(f[1]) else { continue }; // undefined
             (name, class, addr) = (f[0], f[2].chars().next().unwrap_or('?'), a);
             size = hex(f[4]).unwrap_or(0);
+            marks = f
+                .get(7..)
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|x| x.split_whitespace())
+                .collect();
         } else {
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() < 2
@@ -263,7 +412,11 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
             }
             let one = |s: &str| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '?' || c == '-');
             if one(f[0]) {
-                continue; // BSD line of an undefined symbol: "U name"
+                // BSD line of an undefined symbol: "U name"
+                if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
+                    return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
+                }
+                continue;
             }
             if hex(f[0]).is_some() && f.len() >= 3 && (one(f[1]) || (hex(f[1]).is_some() && f.len() >= 4 && one(f[2])))
             {
@@ -273,32 +426,68 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 size = if sized { hex(f[1]).unwrap() } else { 0 };
                 class = f[1 + sized as usize].chars().next().unwrap();
                 name = f[2 + sized as usize];
+                marks = f[3 + sized as usize..].to_vec();
             } else if one(f[1]) {
                 // POSIX: name type [value [size]]
                 let Some(a) = f.get(2).and_then(|v| hex(v)) else {
+                    if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
+                        return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
+                    }
                     continue;
                 };
                 (name, class, addr) = (f[0], f[1].chars().next().unwrap(), a);
-                size = f.get(3).and_then(|v| hex(v)).unwrap_or(0);
+                let sized = f.get(3).and_then(|v| hex(v));
+                size = sized.unwrap_or(0);
+                marks = f[3 + sized.is_some() as usize..].to_vec();
             } else {
                 return Err(bad());
             }
         }
         // `nm -A` prefixes the file name.
         let name = name.rsplit(':').next().unwrap_or(name);
+        let tags = Tag::parse_words(&marks, ln + 1)?;
         if name.is_empty() || name.starts_with('$') {
+            if !tags.is_empty() {
+                return Err(format!("symbol table line {}: a mark on a mapping symbol", ln + 1));
+            }
             continue;
         }
-        let Some(kind) = nm_kind(class) else { continue };
+        let kind = match nm_kind(class) {
+            Some(_) if class.eq_ignore_ascii_case(&'a') => SymKind::Other,
+            Some(k) => k,
+            None if tags.is_empty() => continue,
+            None => return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1)),
+        };
+        let addr = addr & !((kind == SymKind::Func) as u32);
+        for tag in tags {
+            let fits = match tag {
+                Tag::ConstantTime(_) => kind == SymKind::Func,
+                Tag::Secret => kind == SymKind::Object,
+            };
+            if !fits {
+                return Err(format!(
+                    "symbol table line {}: `{}` marks a {}, and {name} (type {class}) is not one",
+                    ln + 1,
+                    tag.text(),
+                    if matches!(tag, Tag::Secret) {
+                        "data object"
+                    } else {
+                        "function"
+                    },
+                ));
+            }
+            info.tags.push(SymTag {
+                name: name.to_string(),
+                addr,
+                tag,
+                line: ln + 1,
+            });
+        }
         info.symbols.push(Symbol {
             name: name.to_string(),
-            addr: addr & !((kind == SymKind::Func) as u32),
+            addr,
             size,
-            kind: if class.eq_ignore_ascii_case(&'a') {
-                SymKind::Other
-            } else {
-                kind
-            },
+            kind,
             global: class.is_ascii_uppercase(),
             file: None,
         });
@@ -779,6 +968,7 @@ pub fn load(
         }
         build_image(regions, &info)?
     };
+    attach_tags(&mut image, &info.tags)?;
     if static_base.is_some() {
         image.static_base = static_base;
     }
@@ -835,5 +1025,132 @@ mod tests {
         assert_eq!(sniff(srec.as_bytes()), Format::Srec);
         assert_eq!(parse_srec(srec).unwrap(), vec![(0x0800_0000, vec![1, 2, 3, 4])]);
         assert_eq!(sniff(&[0x00, 0x20, 0x00, 0x20, 0x21, 0x01]), Format::Raw);
+    }
+
+    fn tags(text: &str) -> Vec<(String, u32, Tag)> {
+        let i = parse_symbols(text).unwrap();
+        i.tags.into_iter().map(|t| (t.name, t.addr, t.tag)).collect()
+    }
+
+    fn ct(p: &[&str]) -> Tag {
+        Tag::ConstantTime(p.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn marks_in_every_nm_format() {
+        let want = vec![
+            ("aes_encrypt".to_string(), 0x0800_1234, ct(&["*key", "*state"])),
+            ("ct_zero".to_string(), 0x0800_1300, ct(&[])),
+            ("mix".to_string(), 0x0800_1400, ct(&["0", "k"])),
+            ("round_keys".to_string(), 0x2000_0100, Tag::Secret),
+        ];
+        // BSD, without and with sizes, `nm -l` decorations, the provenance column.
+        let bsd = "08001235 T aes_encrypt ct=*key,*state\n\
+                   08001301 00000010 t ct_zero ct\t/src/a.c:12\n\
+                   08001401 00000020 T mix /src/a.c:40 ct=0,k  # given: symbol mix given by the user\n\
+                   08001501 T plain /src/a.c:50  # discovered, proved: secret ct=x\n\
+                   20000100 00000010 D round_keys secret\n\
+                   20000200 B counter\n";
+        assert_eq!(tags(bsd), want);
+        let i = parse_symbols(bsd).unwrap();
+        assert_eq!(i.symbols.len(), 6);
+        assert_eq!(
+            (i.symbols[0].addr, i.symbols[0].name.as_str()),
+            (0x0800_1234, "aes_encrypt")
+        );
+        assert_eq!(i.tags[0].line, 1);
+        // POSIX: name type value [size] marks.
+        let posix = "aes_encrypt T 08001235 ct=*key,*state\nct_zero t 08001301 10 ct\n\
+                     mix T 08001401 00000020 ct=0,k\nround_keys D 20000100 10 secret\next U\n";
+        assert_eq!(tags(posix), want);
+        // System V: an eighth field.
+        let sysv = "Name                  Value   Class        Type         Size     Line  Section\n\
+                    aes_encrypt |08001235|   T  |  FUNC|00000050|     |.text| ct=*key,*state\n\
+                    ct_zero     |08001301|   t  |  FUNC|00000010|     |.text|ct\n\
+                    mix         |08001401|   T  |  FUNC|00000020|a.c:4|.text|ct=0,k\n\
+                    round_keys  |20000100|   D  |OBJECT|00000010|     |.data|secret\n";
+        assert_eq!(tags(sysv), want);
+        // Without marks nothing changes, and a link map carries none.
+        assert!(parse_symbols("08000018 T app_step\n").unwrap().tags.is_empty());
+        let map = "Memory Configuration\n\nLinker script and memory map\n\n.text           0x08000000      0x100\n \
+                   .text.f        0x08000000       0x10 a.o\n                0x08000000                f\n";
+        let m = parse_symbols(map).unwrap();
+        assert!(m.tags.is_empty() && m.symbols.iter().any(|s| s.name == "f"));
+    }
+
+    #[test]
+    fn wrong_marks_are_refused() {
+        for (text, why) in [
+            ("08001235 T f ct=*key, *state\n", "no spaces"),
+            ("08001235 T f ct=\n", "not a parameter"),
+            ("08001235 T f ct=a-b\n", "not a parameter"),
+            ("08001235 T f cr=*key\n", "unknown mark"),
+            ("08001235 T f secret\n", "data object"),
+            ("20000100 D k ct\n", "function"),
+            ("080003cc A _sidata secret\n", "data object"),
+            ("         U ext ct\n", "undefined"),
+            ("ext U ct\n", "undefined"),
+        ] {
+            let e = parse_symbols(text)
+                .err()
+                .unwrap_or_else(|| panic!("{text:?} was accepted"));
+            assert!(e.contains(why) && e.contains("line 1"), "{text:?}: {e}");
+        }
+        // Words that are not marks are other decorations, as before.
+        assert!(
+            parse_symbols("08001235 T f /a=b/c.c:3 CT Secret\n")
+                .unwrap()
+                .tags
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn marks_name_symbols_of_the_image() {
+        let image = |relocatable: bool| {
+            let mut img = Image {
+                relocatable,
+                ..Default::default()
+            };
+            for (name, addr, kind) in [("f", 0x100, SymKind::Func), ("k", 0x2000_0000, SymKind::Object)] {
+                img.symbols.push(Symbol {
+                    name: name.into(),
+                    addr,
+                    size: 4,
+                    kind,
+                    global: true,
+                    file: None,
+                });
+            }
+            img
+        };
+        let info = |t: &str| parse_symbols(t).unwrap().tags;
+        let mut img = image(false);
+        attach_tags(
+            &mut img,
+            &info("00000101 T f ct=*p\n20000000 D k secret\n00000101 T f ct=q\n"),
+        )
+        .unwrap();
+        let o = tag_options(&img.tags);
+        assert_eq!(
+            o.funcs,
+            vec![
+                ("f".to_string(), vec!["*p".to_string()]),
+                ("f".to_string(), vec!["q".to_string()])
+            ]
+        );
+        assert_eq!(o.secrets, vec!["k".to_string()]);
+        for (t, why) in [
+            ("00000101 T g ct\n", "no function g"),
+            ("00000201 T f ct\n", "at 0x100, the line says 0x200"),
+            ("20000000 D f secret\n", "no object f"),
+            ("20000004 D k secret\n", "at 0x20000000"),
+        ] {
+            let e = attach_tags(&mut image(false), &info(t)).unwrap_err();
+            assert!(e.contains(why) && e.contains("line 1"), "{t:?}: {e}");
+        }
+        // The addresses of a relocatable object are cverif's own: the name and kind count.
+        attach_tags(&mut image(true), &info("00000001 T f ct\n00000000 D k secret\n")).unwrap();
+        assert!(attach_tags(&mut image(true), &info("00000001 T g ct\n")).is_err());
     }
 }

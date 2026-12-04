@@ -770,3 +770,203 @@ fn command_line() {
     let (code, _) = cli(&obj, &["--secret", "no_such_object"]);
     assert_eq!(code, 2);
 }
+
+fn run_cverif(args: &[&std::ffi::OsStr]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif")).args(args).output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn tool(bin: &str, args: &[&std::ffi::OsStr]) -> Vec<u8> {
+    let out = Command::new(bin).args(args).output().expect(bin);
+    assert!(out.status.success(), "{bin}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// `nm` output with marks added after the names in `marks`.
+fn mark_table(nm: &str, marks: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for line in nm.lines() {
+        out.push_str(line);
+        let name = line.split_whitespace().last().unwrap_or("");
+        if let Some((_, m)) = marks.iter().find(|(n, _)| *n == name) {
+            out.push(' ');
+            out.push_str(m);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// What `tests/corpus/ct_tags.c` must give with the marks of its symbol table.
+fn expect_tagged(out: &str, code: i32, what: &str) {
+    assert_eq!(code, 1, "{what}:\n{out}");
+    for f in ["tag_compare", "tag_key_mix"] {
+        let l = line_for(out, f);
+        assert!(
+            l.starts_with("PROVED") && l.contains("[constant time"),
+            "{what}: {f}\n{out}"
+        );
+    }
+    for f in ["tag_compare_leaky", "tag_key_lookup"] {
+        assert!(line_for(out, f).starts_with("CT-VIOLATION"), "{what}: {f}\n{out}");
+    }
+}
+
+/// Constant-time marks shipped in a symbol table (`ct=...`, `secret` after a name) for a
+/// source without any annotation: for the linked ELF file, its relocatable object, and the raw
+/// binary described by the table; marks add up with the command line's; a mark on a name or at
+/// an address the image does not have is an error; `--emit-symbols` writes the marks back.
+#[test]
+fn symbol_table_marks() {
+    if !GCC.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_tags.c");
+    let obj = GCC.try_compile(&src, "cortex-m3", "-O2").expect("compile");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    let p = |name: &str| dir.join(format!("ct_tags-{}-{name}", std::process::id()));
+    let (elf, bin, table) = (p("linked.elf"), p("linked.bin"), p("table.sym"));
+    let os = |s: &Path| s.as_os_str().to_owned();
+    tool(
+        "arm-none-eabi-gcc",
+        &[
+            "-mthumb".as_ref(),
+            "-mcpu=cortex-m3".as_ref(),
+            "-nostdlib".as_ref(),
+            "-Wl,-Ttext=0x08000000".as_ref(),
+            "-Wl,-Tbss=0x20000000".as_ref(),
+            "-Wl,-e,tag_compare".as_ref(),
+            "-o".as_ref(),
+            &os(&elf),
+            &os(&obj),
+        ],
+    );
+    tool(
+        "arm-none-eabi-objcopy",
+        &[
+            "-O".as_ref(),
+            "binary".as_ref(),
+            "-j".as_ref(),
+            ".text".as_ref(),
+            &os(&elf),
+            &os(&bin),
+        ],
+    );
+    let marks = [
+        ("tag_compare", "ct=*a,*b"),
+        ("tag_compare_leaky", "ct=*0,*1"),
+        ("tag_key_mix", "ct"),
+        ("tag_key_lookup", "ct"),
+        ("round_keys", "secret"),
+    ];
+    let nm = String::from_utf8(tool("arm-none-eabi-nm", &["-S".as_ref(), &os(&elf)])).unwrap();
+    std::fs::write(&table, mark_table(&nm, &marks)).unwrap();
+    let common = |extra: &[&std::ffi::OsStr]| -> Vec<std::ffi::OsString> {
+        let mut v: Vec<std::ffi::OsString> = vec!["--cpu".into(), "cortex-m3".into()];
+        v.extend(extra.iter().map(|s| s.to_os_string()));
+        v
+    };
+    let go = |extra: &[&std::ffi::OsStr], binary: &Path, table: &Path| {
+        let mut v = common(extra);
+        v.extend(["--symbols".into(), os(table), os(binary), os(&src)]);
+        let refs: Vec<&std::ffi::OsStr> = v.iter().map(|s| s.as_os_str()).collect();
+        run_cverif(&refs)
+    };
+    // The linked ELF file with the table.
+    let (code, out) = go(&[], &elf, &table);
+    expect_tagged(&out, code, "ELF");
+    // Without the marks nothing is claimed.
+    let plain = p("plain.sym");
+    std::fs::write(&plain, &nm).unwrap();
+    let (code, out) = go(&[], &elf, &plain);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("constant time"), "{out}");
+    // The raw binary described by the table.
+    let (code, out) = go(&["--base".as_ref(), "08000000".as_ref()], &bin, &table);
+    expect_tagged(&out, code, "raw binary");
+    // The relocatable object with the object's own table (its addresses are not the image's).
+    let otable = p("obj.sym");
+    let onm = String::from_utf8(tool("arm-none-eabi-nm", &["-S".as_ref(), &os(&obj)])).unwrap();
+    std::fs::write(&otable, mark_table(&onm, &marks)).unwrap();
+    let (code, out) = go(&[], &obj, &otable);
+    expect_tagged(&out, code, "object");
+    // Marks add up with the command line's (a public length made secret leaks through the
+    // loop bound), and repeating one is harmless.
+    let (code, out) = go(
+        &[
+            "--constant-time".as_ref(),
+            "tag_compare:n".as_ref(),
+            "--constant-time".as_ref(),
+            "tag_key_mix".as_ref(),
+            "--secret".as_ref(),
+            "round_keys".as_ref(),
+        ],
+        &elf,
+        &table,
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(line_for(&out, "tag_compare").starts_with("CT-VIOLATION"), "{out}");
+    assert!(line_for(&out, "tag_key_mix").contains("[constant time"), "{out}");
+    // Marks that the image or the source does not bear out are errors.
+    let nm_line = |name: &str| {
+        nm.lines()
+            .find(|l| l.ends_with(&format!(" {name}")))
+            .unwrap()
+            .to_string()
+    };
+    let compare = nm_line("tag_compare");
+    let moved = format!(
+        "{:08x}{}",
+        u32::from_str_radix(&compare[..8], 16).unwrap() + 0x40,
+        &compare[8..]
+    );
+    for (bad, why) in [
+        (
+            "08000001 T no_such_function ct\n".to_string(),
+            "no function no_such_function",
+        ),
+        (format!("{moved} ct\n"), "the line says"),
+        (
+            format!("{compare} ct=*nope\n"),
+            "no parameter *nope (a mark of the symbol table)",
+        ),
+        (format!("{} ct\n", nm_line("round_keys")), "marks a function"),
+        (format!("{compare} secret\n"), "marks a data object"),
+    ] {
+        let t = p("bad.sym");
+        std::fs::write(&t, bad.as_bytes()).unwrap();
+        let (code, out) = go(&[], &elf, &t);
+        assert_eq!(code, 2, "{bad}{out}");
+        assert!(out.contains(why), "{bad}: {out}");
+    }
+    // --emit-symbols writes the marks back, and the table it writes gives the same results.
+    let emitted = p("emitted.sym");
+    let (code, out) = run_cverif(&[
+        "--discover".as_ref(),
+        "--cpu".as_ref(),
+        "cortex-m3".as_ref(),
+        "--base".as_ref(),
+        "08000000".as_ref(),
+        "--symbols".as_ref(),
+        &os(&table),
+        "--emit-symbols".as_ref(),
+        &os(&emitted),
+        &os(&bin),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let text = std::fs::read_to_string(&emitted).unwrap();
+    for (name, mark) in marks {
+        assert!(
+            text.lines()
+                .any(|l| l.split("  #").next().unwrap().ends_with(&format!(" {name} {mark}"))),
+            "{name} {mark} not written back:\n{text}"
+        );
+    }
+    let (code, out) = go(&["--base".as_ref(), "08000000".as_ref()], &bin, &emitted);
+    expect_tagged(&out, code, "emitted table");
+}
