@@ -4,6 +4,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -16,8 +18,10 @@ fn corpus(f: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/lib").join(f)
 }
 
+/// Runs a compile or a link: false (after a `skipping` line) when the toolchain is absent or
+/// cannot build for the CPU; a failure of a toolchain that can is a broken test, and panics.
 fn run(cmd: &mut Command) -> bool {
-    cc_cache::output(cmd).is_ok_and(|o| o.status.success())
+    toolchain::run_or_skip(cmd, "the library tests").is_some()
 }
 
 /// Compile `units` (file, extra flags) and link them with `link.ld` and libgcc into an
@@ -54,8 +58,12 @@ fn link_with(tag: &str, cpu: &str, units: &[(&str, &[&str])], script: &str) -> O
         objs.push(o);
     }
     let part = dir.join(format!("{tag}-{cpu}-{uniq}.part.elf"));
+    // `bad.S` replaces routines of libgcc, whose objects may define other routines the image
+    // needs (`__aeabi_uidivmod` comes with `__aeabi_uidiv`): its definitions, linked first, win.
+    let replaces = units.iter().any(|(f, _)| *f == "bad.S");
     let ok = run(Command::new("arm-none-eabi-gcc")
         .args([&mcpu, "-mthumb", "-nostdlib"])
+        .args(replaces.then_some("-Wl,--allow-multiple-definition"))
         .arg(format!("-Wl,-T,{}", corpus(script).display()))
         .args(&objs)
         .arg("-o")
