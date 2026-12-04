@@ -3678,8 +3678,13 @@ impl Terms {
 
     fn fmt_term(&self, t: T, s: &mut String, depth: u32) {
         use std::fmt::Write;
-        if depth > 12 {
-            s.push_str("...");
+        // (Printed as a tree, a term shared many times over is exponentially long: what is
+        // printed stops at a length that still reads, instead of exhausting memory.)
+        const MAX_SHOWN: usize = 1 << 20;
+        if depth > 12 || s.len() > MAX_SHOWN {
+            if !s.ends_with("...") {
+                s.push_str("...");
+            }
             return;
         }
         let w = self.width(t);
