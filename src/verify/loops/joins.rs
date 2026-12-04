@@ -1681,6 +1681,7 @@ fn attempt_dirty(
                 stop: 1,
                 m_stop: 1,
                 prefix: None,
+                halt_avoid: &[],
                 finish: 0,
                 sync: None,
                 visits: false,

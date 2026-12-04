@@ -228,3 +228,86 @@ void e_term(void *comp, const unsigned *nodes, unsigned kind_num) {
 #endif
     }
 }
+
+extern const type_t *e_get_type(const void *o);
+
+/* Casts to a base class: the subclass walk inlined after a test of `t == classinfo` that the
+ * caller already made, so the binary enters the rotated loop at its tag test by a forward jump
+ * (no path that leaves at once goes round it twice). */
+const void *e_cast(const void *self, const void *classinfo) {
+    const type_t *t = e_get_type(self);
+    if ((const void *)t == classinfo) {
+        return self;
+    }
+    if (!e_is_subclass(t, classinfo)) {
+        return NULL;
+    }
+#if MUTANT == 8
+    return ((const void *const *)self)[2];
+#else
+    return ((const void *const *)self)[1];
+#endif
+}
+
+typedef struct hnode {
+    struct hnode *child, *child_last, *next;
+} hnode_t;
+#define RIGHTMOST(n) (((uintptr_t)(n)) & 1)
+#define PARENT(n) ((hnode_t *)(((uintptr_t)(n)) & ~(uintptr_t)1))
+extern hnode_t *e_pairing(hnode_t *child);
+
+/* Deletes a node of a pairing heap: two loops, the binary enters each at its test, and no
+ * whole path through both is found within the budget (the cut points come from path
+ * prefixes, the second one's past the first loop). */
+hnode_t *e_heap_delete(hnode_t *heap, hnode_t *nd) {
+    if (nd == heap) {
+        hnode_t *child = heap->child;
+        nd->child = NULL;
+        return e_pairing(child);
+    }
+    if (nd->next == NULL) {
+        return heap;
+    }
+    hnode_t *parent = nd;
+    while (!RIGHTMOST(parent->next)) {
+        parent = parent->next;
+    }
+    parent = PARENT(parent->next);
+    hnode_t *next;
+    if (nd == parent->child && nd->child == NULL) {
+        parent->child = RIGHTMOST(nd->next) ? NULL : nd->next;
+        nd->next = NULL;
+        return heap;
+    } else if (nd == parent->child) {
+        hnode_t *child = nd->child;
+        next = nd->next;
+        nd->child = NULL;
+        nd->next = NULL;
+        nd = e_pairing(child);
+        parent->child = nd;
+    } else {
+        hnode_t *n = parent->child;
+        while (nd != n->next) {
+            n = n->next;
+        }
+        hnode_t *child = nd->child;
+        next = nd->next;
+        nd->child = NULL;
+        nd->next = NULL;
+        nd = e_pairing(child);
+        if (nd == NULL) {
+            nd = n;
+        } else {
+            n->next = nd;
+        }
+    }
+    nd->next = next;
+#if MUTANT == 9
+    if (!RIGHTMOST(next)) {
+#else
+    if (RIGHTMOST(next)) {
+#endif
+        parent->child_last = nd;
+    }
+    return heap;
+}

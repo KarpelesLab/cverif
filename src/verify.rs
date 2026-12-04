@@ -3078,6 +3078,8 @@ struct SegCtl<'s> {
     /// alone, and the machine code at the first backward jump it takes once it has made all
     /// the source's calls.  Nothing is proved by such a path; it only shows where to cut.
     prefix: Option<usize>,
+    /// Targets of backward jumps at which such a path does not end.
+    halt_avoid: &'s [u32],
     /// The source may run on past the cut point at which it stopped when the machine code goes
     /// on to make a call the source has not made yet, or leaves the function: the segment then
     /// ends at the return of both sides (a remainder loop, after the unrolled loop is left).
@@ -3299,6 +3301,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     }
     if ctl.prefix.is_some() {
         m.halt_back = Some(cx.events.len() as u32);
+        m.halt_avoid = ctl.halt_avoid.to_vec();
     }
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();

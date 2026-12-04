@@ -1388,7 +1388,9 @@ fn explore(
 /// calls of that stretch.  Unlike `explore` this needs no path through the whole function,
 /// which a function with a large loop body (an interpreter's dispatch loop) does not yield
 /// within any budget: the path stops as soon as the loop has gone round once.  Like `explore`
-/// it proves nothing; what it shows are places to cut and facts to try there.
+/// it proves nothing; what it shows are places to cut and facts to try there.  The machine
+/// code does not stop at the addresses of `avoid` (loops already cut, gone round on the way).
+#[allow(clippy::too_many_arguments)]
 fn explore_prefix(
     ctx: &mut Ctx,
     job: &Job,
@@ -1397,6 +1399,7 @@ fn explore_prefix(
     loops: &[CLoop],
     li: usize,
     range: (u32, u32),
+    avoid: &[u32],
 ) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let target = loops[li].cands[0];
@@ -1413,6 +1416,7 @@ fn explore_prefix(
                 c_cuts: &watch,
                 stop: 2,
                 prefix: Some(target),
+                halt_avoid: avoid,
                 ..Default::default()
             };
             match run_seg(ctx, job, &ctl) {
@@ -1451,6 +1455,7 @@ fn explore_prefix(
         m_cuts: &targets,
         stop: 2,
         prefix: Some(target),
+        halt_avoid: avoid,
         ..Default::default()
     };
     let end = run_seg(ctx, job, &ctl).ok()?;
@@ -1469,9 +1474,50 @@ fn explore_prefix(
     })
 }
 
+/// What a path prefix shows of a loop besides its first cut point (`prefix_plan`).
+struct PrefixMore {
+    /// The paths explored, by loop.
+    exs: Vec<(usize, Explored)>,
+    /// Other pairings of a loop already cut: (index of its cut, index into `exs`, pairing).
+    alts: Vec<(usize, usize, Pair)>,
+    /// Loops whose prefix stopped at an address already cut.
+    later: Vec<usize>,
+}
+
+/// The pairings of loop `l`'s blocks with the address `pc` the prefix `ex` ended at, the
+/// first block inside the loop first, then the head (a loop the binary enters at its test,
+/// where the source's first block is not reached when it runs no round), then the others.
+fn prefix_pairs(ex: &Explored, l: &CLoop, pc: u32, taken: &[usize]) -> Vec<Pair> {
+    let m_ev: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
+    let mut blocks: Vec<usize> = Vec::new();
+    for b in [l.cands[0], l.head].into_iter().chain(l.cands.iter().copied()) {
+        if !blocks.contains(&b) && !taken.contains(&b) {
+            blocks.push(b);
+        }
+    }
+    let mut out = Vec::new();
+    for block in blocks {
+        let c_ev: Vec<u32> = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev).collect();
+        if let Some(lead) =
+            (1..=2usize).find(|&lead| c_ev.len() >= lead && c_ev[lead - 1..].iter().zip(&m_ev).all(|(a, b)| a == b))
+        {
+            out.push(Pair {
+                block,
+                pc,
+                lead,
+                ratio: 1,
+                sync: false,
+            });
+        }
+    }
+    out.truncate(3);
+    out
+}
+
 /// One cut point per loop of the source, each from its own path prefix (`explore_prefix`):
 /// the first block of the loop with the address the machine code jumped back to.  A loop no
-/// prefix reaches twice gets none and has to be unrolled by the paths of the proof.
+/// prefix reaches twice gets none and has to be unrolled by the paths of the proof.  What else
+/// the prefixes show is kept for `prefix_more`.
 fn prefix_plan(
     ctx: &mut Ctx,
     job: &Job,
@@ -1480,7 +1526,7 @@ fn prefix_plan(
     loops: &[CLoop],
     range: (u32, u32),
     debug: bool,
-) -> Option<Vec<Cut>> {
+) -> Option<(Vec<Cut>, PrefixMore)> {
     let mut cuts: Vec<Cut> = Vec::new();
     if debug {
         for (li, l) in loops.iter().enumerate() {
@@ -1495,6 +1541,11 @@ fn prefix_plan(
             eprintln!("loop {li}: head {:x}, inside {outer}, around {inner}", l.head);
         }
     }
+    let mut more = PrefixMore {
+        exs: Vec::new(),
+        alts: Vec::new(),
+        later: Vec::new(),
+    };
     for li in 0..loops.len() {
         ctx.check_deadline().ok()?;
         // An innermost loop inside another gets its cut point when a path of the attempt goes
@@ -1505,41 +1556,110 @@ fn prefix_plan(
         if lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l)) {
             continue;
         }
-        let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range) else {
+        let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range, &[]) else {
             if debug {
                 eprintln!("no path prefix goes round loop {li}");
             }
             continue;
         };
-        let block = loops[li].cands[0];
-        let c_ev: Vec<u32> = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev).collect();
         // The address the path ended at, reached with the same calls made as the source.
-        let Some(last) = ex.m.last() else { continue };
-        let pc = last.pc;
-        if cuts.iter().any(|c| c.m_pc == pc || c.c_block == block) {
+        let Some(pc) = ex.m.last().map(|s| s.pc) else {
+            continue;
+        };
+        if cuts.iter().any(|c| c.m_pc == pc) {
+            more.later.push(li);
             continue;
         }
-        let m_ev: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
-        let Some(lead) =
-            (1..=2usize).find(|&lead| c_ev.len() >= lead && c_ev[lead - 1..].iter().zip(&m_ev).all(|(a, b)| a == b))
-        else {
-            continue;
-        };
-        let pair = Pair {
-            block,
-            pc,
-            lead,
-            ratio: 1,
-            sync: false,
-        };
+        let taken: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
+        let pairs = prefix_pairs(&ex, &loops[li], pc, &taken);
+        let Some(&pair) = pairs.first() else { continue };
         if debug {
-            eprintln!("path prefix: loop {li} cut at block {block}, {pc:#x}, lead {lead}");
+            eprintln!(
+                "path prefix: loop {li} cut at block {}, {pc:#x}, lead {}",
+                pair.block, pair.lead
+            );
         }
         if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), pair, &[]) {
+            let k = more.exs.len();
+            more.alts.extend(pairs[1..].iter().map(|&p| (cuts.len(), k, p)));
+            more.exs.push((li, ex));
             cuts.push(cut);
         }
     }
-    (!cuts.is_empty()).then_some(cuts)
+    (!cuts.is_empty()).then_some((cuts, more))
+}
+
+/// The plans to attempt when the cut points of `prefix_plan` give no proof, in order: with cut
+/// points for the loops whose prefix stopped at a loop already cut, from a prefix that goes on
+/// past it; with the next block of every loop paired with the same address; with the next
+/// block of one loop.
+#[allow(clippy::too_many_arguments)]
+fn prefix_more(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    loops: &[CLoop],
+    range: (u32, u32),
+    cuts: &[Cut],
+    more: PrefixMore,
+) -> Vec<Vec<Cut>> {
+    let mut plans = Vec::new();
+    let avoid: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
+    let mut extra: Vec<Cut> = Vec::new();
+    let (mut exs, mut alts) = (more.exs, more.alts);
+    for li in more.later {
+        if ctx.check_deadline().is_err() {
+            return plans;
+        }
+        let Some(ex) = explore_prefix(ctx, job, chains, pre, loops, li, range, &avoid) else {
+            continue;
+        };
+        let Some(pc) = ex.m.last().map(|s| s.pc) else { continue };
+        if cuts.iter().chain(&extra).any(|c| c.m_pc == pc) {
+            continue;
+        }
+        let taken: Vec<usize> = cuts.iter().chain(&extra).map(|c| c.c_block).collect();
+        let pairs = prefix_pairs(&ex, &loops[li], pc, &taken);
+        let at = cuts.len() + extra.len();
+        if let Some(&pair) = pairs.first()
+            && let Some(cut) = build_cut(ctx, job, chains, &ex, at, pair, &[])
+        {
+            alts.extend(pairs[1..].iter().map(|&p| (at, exs.len(), p)));
+            exs.push((li, ex));
+            extra.push(cut);
+        }
+    }
+    let cuts: Vec<Cut> = cuts.iter().chain(&extra).cloned().collect();
+    if !extra.is_empty() {
+        plans.push(cuts.clone());
+    }
+    let mut built: Vec<(usize, Cut)> = Vec::new();
+    for (k, x, pair) in alts {
+        if ctx.check_deadline().is_err() {
+            break;
+        }
+        if let Some(cut) = build_cut(ctx, job, chains, &exs[x].1, k, pair, &[]) {
+            built.push((k, cut));
+        }
+    }
+    let mut next = cuts.to_vec();
+    let mut seen = Vec::new();
+    for (k, alt) in &built {
+        if !seen.contains(k) {
+            seen.push(*k);
+            next[*k] = alt.clone();
+        }
+    }
+    if seen.len() >= 2 {
+        plans.push(next);
+    }
+    for (k, alt) in built {
+        let mut all = cuts.to_vec();
+        all[k] = alt;
+        plans.push(all);
+    }
+    plans
 }
 
 /// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
@@ -3646,6 +3766,7 @@ fn attempt_in(
                         &[]
                     },
                     prefix: None,
+                    halt_avoid: &[],
                     probe: false,
                     sample: false,
                     steer: None,
@@ -4377,6 +4498,8 @@ fn prove_loops(
         let mut short = false;
         // The first path explored and its pairings, by loop (see below).
         let mut kept: Option<(Explored, Vec<Vec<Pair>>)> = None;
+        // The plans attempted (the long path offers the short one's pairings again).
+        let mut tried: Vec<Vec<Pair>> = Vec::new();
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
             let ex = match explore(ctx, job, chains, pre, &loops, range, depths, &[], stage == 1) {
                 Ok(ex) => ex,
@@ -4388,10 +4511,12 @@ fn prove_loops(
             let plain = !short;
             short = true;
             // Candidate pairings per loop: a cut block of the source with a machine address that
-            // was reached about as often on the explored path.
+            // was reached about as often on the explored path.  (On the long path the ordinary
+            // pairings come after the unrolled ones: a loop entered by a forward jump at its
+            // test that the short path passed only once is gone round on the long one.)
             let by_loop: Vec<Vec<Pair>> = loops
                 .iter()
-                .map(|l| loop_pairs(ctx, job, &ex, l, plain, stage))
+                .map(|l| loop_pairs(ctx, job, &ex, l, true, stage))
                 .collect();
             let per_loop: Vec<Vec<Pair>> = by_loop.iter().filter(|p| !p.is_empty()).cloned().collect();
             // One loop at a time first, then all loops together.
@@ -4454,7 +4579,9 @@ fn prove_loops(
                 );
                 note(f, &mut worst);
             }
+            plans.retain(|p| !tried.contains(p));
             for plan in plans.into_iter().take(64) {
+                tried.push(plan.clone());
                 if let Err(e) = ctx.check_deadline() {
                     let w = match e {
                         Stop::Truncated(w) => w,
@@ -4625,9 +4752,21 @@ fn prove_loops(
             ctx.set_budget(whole.0.max(more), whole.1, whole.2);
             ctx.prover.forget_unknown();
         }
-        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|cuts| {
+        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
             let mut all = cuts.clone();
             let r = attempt(ctx, job, chains, pre, &mut all, 16);
+            if r.is_err() {
+                for mut all in prefix_more(ctx, job, chains, pre, &loops, range, &cuts, more) {
+                    if ctx.check_deadline().is_err() {
+                        break;
+                    }
+                    match attempt(ctx, job, chains, pre, &mut all, 16) {
+                        Ok(proof) => return Ok(proof),
+                        Err(e) if debug => eprintln!("loop proof with other cuts from path prefixes failed: {e:?}"),
+                        Err(_) => {}
+                    }
+                }
+            }
             // (A cut point paired wrongly spoils the others: then each alone, those of loops
             // of callees too, whose prefixes are the least reliable.)
             if r.is_err() && cuts.len() >= 2 && cuts.iter().any(|c| c.c_block >> CHAIN_SHIFT != 0) {

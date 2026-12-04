@@ -190,6 +190,8 @@ const MUTANTS: &[(u32, &str)] = &[
     (5, "e_pool_len"),
     (6, "e_insert"),
     (7, "e_term"),
+    (8, "e_cast"),
+    (9, "e_heap_delete"),
 ];
 
 /// Every function is proved in every configuration but these (toolchain, level, function).
@@ -206,6 +208,7 @@ const NOT_PROVED: &[(&str, &str, &str)] = &[
     // (unrolled)
     ("clang-m0plus-ropi", "-O2", "e_pool_len"),
     ("clang-m0plus-ropi", "-O2", "e_insert"),
+    ("clang-m0plus-ropi", "-O2", "e_heap_delete"),
 ];
 
 #[test]

@@ -149,6 +149,8 @@ pub struct Machine {
     /// Exploration of a path prefix (`verify::loops`): the number of events after which
     /// the first backward jump ends the path, as an arrival at its target.
     pub halt_back: Option<u32>,
+    /// Targets of backward jumps that do not end such a path (the heads of loops already cut).
+    pub halt_avoid: Vec<u32>,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// Accesses to the function's stack since tracing was switched on.
@@ -412,6 +414,7 @@ impl Machine {
             call_returns: Vec::new(),
             nev: 0,
             halt_back: None,
+            halt_avoid: Vec::new(),
             sp_store: false,
             trace: None,
             call_addr: None,
@@ -2217,7 +2220,7 @@ impl Machine {
                 }
                 let back = addr <= self.pc && ret_to.is_none();
                 self.pc = addr;
-                if back && self.halt_back == Some(self.nev) {
+                if back && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {
                     if self.cuts.contains(&addr) {
                         self.cut_snaps.push(MachSnap {
                             pc: addr,
