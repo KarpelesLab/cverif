@@ -89,6 +89,10 @@ pub struct CEnv<'a> {
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
     pub replaceable: Vec<bool>,
+    /// For each function, the first function of the program whose definition is the same
+    /// as its own (see `verify::same_definitions`): itself if no earlier one is.  Empty: none
+    /// computed.
+    pub(crate) same_code: Vec<u32>,
     /// For each function of `library`: whether the program's definition was proved to do
     /// what the library function of that name does (filled in by the verifier), and if it
     /// was found not to, how it differs.
@@ -187,6 +191,7 @@ impl CEnv<'_> {
             borrowed,
             nonzero_result,
             replaceable,
+            same_code,
             follow_code,
             veneers,
             library_proved,
@@ -219,7 +224,10 @@ impl CEnv<'_> {
             sorted(clones),
             sorted(canon)
         )?;
-        write!(out, "{borrowed:?};{nonzero_result:?};{replaceable:?};{follow_code:?};")?;
+        write!(
+            out,
+            "{borrowed:?};{nonzero_result:?};{replaceable:?};{same_code:?};{follow_code:?};"
+        )?;
         write!(
             out,
             "{:?};{library_proved:?};{library_differs:?};{hosted:?};",
@@ -1764,6 +1772,7 @@ impl<'a> CEnv<'a> {
             borrowed: Vec::new(),
             nonzero_result: Vec::new(),
             replaceable: Vec::new(),
+            same_code: Vec::new(),
             follow_code: false,
             veneers: HashMap::new(),
             library_proved: Vec::new(),

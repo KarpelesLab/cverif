@@ -660,6 +660,116 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     }
 }
 
+/// For each function, the first function of the program whose definition is the same as its
+/// own: the same type, the same parameters and locals (by type, whatever their names), the
+/// same attributes that change what a call means, and the same body statement for
+/// statement (the same operations on the same objects and callees, string literals by their
+/// contents), only where it is written differing.  Itself if no earlier one is.  Only
+/// functions compared as calls (`callable`) are grouped.
+///
+/// GCC's identical code folding (`-fipa-icf`, on at `-O2` and `-Os`) keeps one of two such
+/// functions and makes callers of the other call the one kept (`system_exit_fatal` where the
+/// source calls `__fatal_error`).  Two definitions alike in all of the above compute the
+/// same thing from the same arguments and memory, in every state: the call of one is the
+/// call of the other (see `same_code_call`).
+fn same_definitions(prog: &Program, callable: &[bool]) -> Vec<u32> {
+    let mut first: HashMap<String, u32> = HashMap::new();
+    (0..prog.funcs.len() as u32)
+        .map(|fid| {
+            match callable
+                .get(fid as usize)
+                .copied()
+                .unwrap_or(false)
+                .then(|| code_key(prog, fid))
+                .flatten()
+            {
+                Some(key) => *first.entry(key).or_insert(fid),
+                None => fid,
+            }
+        })
+        .collect()
+}
+
+/// The definition of function `fid` as text in which what `same_definitions` disregards (where
+/// the code is written, the names of its locals) does not appear, or `None` for a function
+/// that is not plain C (assembly, a body the front end cannot model, a `naked` function).
+fn code_key(prog: &Program, fid: u32) -> Option<String> {
+    use std::fmt::Write;
+    let f = &prog.funcs[fid as usize];
+    let body = f.body.as_ref()?;
+    if f.opaque || f.asm.is_some() || f.unsupported.is_some() || f.naked || !f.asm_blocks.is_empty() {
+        return None;
+    }
+    let raw = format!("{body:?}");
+    if raw.contains("Asm(") || raw.contains("AsmBlock(") {
+        return None;
+    }
+    let mut key = String::new();
+    let locals: Vec<crate::c::ast::TypeId> = f.locals.iter().map(|l| l.ty).collect();
+    let flags = (
+        prog.noreturn.contains(&f.name),
+        prog.returns_twice.contains(&f.name),
+        prog.naked.contains(&f.name),
+        prog.constant_time.contains(&f.name),
+        prog.secret_params.get(&f.name),
+        (0..f.nparams as u32)
+            .filter(|&i| prog.restrict_params.contains(&(fid, i)))
+            .collect::<Vec<_>>(),
+    );
+    let _ = write!(key, "{:?};{};{};{locals:?};{flags:?};", f.ty, f.nparams, f.variadic_def);
+    // (Locations and coverage points name where the code is written; a string literal is
+    // given by its contents, which is all a pointer to it is compared by.)
+    let mut rest = raw.as_str();
+    while !rest.is_empty() {
+        let next = ["Loc { ", "cov: ", "Str("]
+            .iter()
+            .filter_map(|p| rest.find(p).map(|i| (i, *p)))
+            .min();
+        let Some((i, pat)) = next else {
+            key.push_str(rest);
+            break;
+        };
+        key.push_str(&rest[..i]);
+        rest = &rest[i + pat.len()..];
+        match pat {
+            "Loc { " => {
+                key.push_str("Loc");
+                rest = &rest[rest.find('}').map_or(rest.len(), |j| j + 1)..];
+            }
+            "cov: " => {
+                key.push_str("cov");
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            }
+            _ => {
+                let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                match rest[..digits].parse::<usize>().ok().and_then(|n| prog.strings.get(n)) {
+                    Some(bytes) => {
+                        let _ = write!(key, "Str({bytes:?}");
+                        rest = &rest[digits..];
+                    }
+                    None => key.push_str("Str("),
+                }
+            }
+        }
+    }
+    Some(key)
+}
+
+/// The binary calls `called` where the source calls `want`, two functions of the program
+/// with the same definition (see `same_definitions`), both compared as calls: the call the source
+/// makes, its arguments compared as for `want` (the same parameter types are passed the
+/// same way).  Returns the function called.  The result then rests on the verdict of the
+/// code the binary calls, `called` verified against its own source (`Job::used`), as for
+/// any callee compared as a call; that source being the same as `want`'s, the call does
+/// what the source's does.  Not where the linker may replace either definition: the code
+/// that runs is then not the one the source shows.
+fn same_code_call(job: &Job, want: &str, called: &str) -> Option<u32> {
+    let (&f, &t) = (job.opaque_names.get(want)?, job.opaque_names.get(called)?);
+    let replaceable = |g: u32| job.env.replaceable.get(g as usize).copied().unwrap_or(false);
+    let class = |g: u32| job.env.same_code.get(g as usize).copied();
+    (f != t && class(f).is_some() && class(f) == class(t) && !replaceable(f) && !replaceable(t)).then_some(t)
+}
+
 /// Functions a caller may treat as an observable call instead of following their code: the
 /// source defines them, the binary has their code under a symbol of exactly that name (not
 /// a clone the compiler specialised, whose interface differs), and no other function symbol
@@ -4427,6 +4537,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 };
                 let called = m.call_addr.take();
                 let name = stub_name(job, called, cx.events.get(k), name);
+                // (The source's callee folded into one of the same definition: see
+                // `same_code_call`.)
+                let name = match cx.events.get(k).filter(|ev| ev.name != name && ev.asm.is_none()) {
+                    Some(ev) => match same_code_call(job, &ev.name, &name) {
+                        Some(t) => {
+                            job.used.borrow_mut().insert(t);
+                            ev.name.clone()
+                        }
+                        None => name,
+                    },
+                    None => name,
+                };
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
@@ -5738,6 +5860,16 @@ fn verify_following(
                         .is_some_and(|s| base_name(&s.name) == &*prog.funcs[fu].name)
                 })
                 && !addrs.into_iter().any(|a| code.contains(&(a & !1)))
+                // (Nor one of the same definition as a function the binary calls: the call
+                // of one is the call of the other, see `same_code_call`.)
+                && !(0..prog.funcs.len()).any(|g| {
+                    g != fu
+                        && opaque[g]
+                        && env.same_code.get(g).is_some_and(|c| Some(c) == env.same_code.get(fu))
+                        && !env.replaceable.get(g).copied().unwrap_or(false)
+                        && !env.replaceable.get(fu).copied().unwrap_or(false)
+                        && env.func_addr[g].is_some_and(|a| code.contains(&(a & !1)))
+                })
             {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
                     eprintln!("  following {}: the binary's code never calls it", prog.funcs[fu].name);
@@ -8121,6 +8253,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     crate::timing::mark("callable");
     if opts.modular {
         env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
+        env.same_code = same_definitions(prog, &env.callable);
     }
     env.aliasing = opts.aliasing;
     // A function with internal linkage that another, global symbol names as well (an alias)

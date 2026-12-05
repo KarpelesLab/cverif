@@ -802,6 +802,23 @@ address (for what is not handled, see
 `__foo_veneer`, is not a copy: a call to it is a call to `foo`, see [Linker
 stubs](#linker-stubs).)
 
+## Functions with the same definition (identical code folding)
+
+GCC folds two functions of a unit whose bodies are the same (`-fipa-icf`, on at
+`-O2` and `-Os`): one keeps the code, the other becomes a call or a jump to it,
+and callers of the second may call the first directly (`system_exit_fatal`
+where the source calls `__fatal_error`). Where calls are compared as calls and
+the binary calls another function of the program than the source does, the
+call is the source's when the two definitions are the same: the same type,
+parameters and locals by type (their names do not matter), the same
+attributes, and the same statements over the same objects and callees, string
+literals by their contents. The arguments are compared as for the function the
+source calls, and the caller's result rests on the verdict of the function the
+binary calls, listed under `modulo` like any callee compared as a call (with
+the one the source names). Definitions that differ in anything else (another
+constant, another literal, another global) are different functions, and such
+a call is a difference; so is a call to a function the linker may replace.
+
 ## Library routines without source
 
 A division on a core without a divide instruction is a call to `__aeabi_uidiv`; a struct

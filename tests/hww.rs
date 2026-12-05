@@ -898,6 +898,44 @@ fn statics_of_other_units() {
     }
 }
 
+/// GCC's identical code folding: a caller that calls the kept function where the source
+/// calls the one folded into it is proved; a call of a function whose body differs (in a
+/// constant, in a string literal) and a call with other arguments are differences.
+#[test]
+fn identical_code_folding() {
+    let src = corpus("icf.c");
+    let mutants = [(1, "check_value"), (2, "check_value"), (3, "__assert_impl")];
+    for cc in [&GCC_M3, &GCC_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in ["__assert_impl", "check_value"] {
+                assert_eq!(func(&r, name).status, Status::Proved, "{name} {opt}\n{}", describe(&r));
+            }
+            assert!(
+                func(&r, "__assert_impl")
+                    .modulo
+                    .iter()
+                    .any(|m| m.0 == "system_exit_fatal"),
+                "{opt}\n{}",
+                describe(&r)
+            );
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{opt} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
 /// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
 /// memory order than the source's (a barrier missing), and code edited to drop a barrier,
