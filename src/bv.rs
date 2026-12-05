@@ -2005,13 +2005,18 @@ impl Prover {
     /// certified), its effort so far and the certification record carried over.  Every
     /// question asked of a solver pays for propagating through the circuits of all the terms
     /// asked about before; after a stage of work whose questions are done with, the next
-    /// stage's are as cheap as if it came first.  The answers are those of any solver.
+    /// stage's are as cheap as if it came first (and those it asks again are answered from
+    /// what was kept).  The answers are those of any solver.
     pub fn renew(&mut self) {
         let mut fresh = Prover::build(self.checked, self.checker.is_some());
         fresh.rom = std::mem::take(&mut self.rom);
         fresh.budget = self.budget;
         fresh.no_candidates = self.no_candidates;
         fresh.cert = std::mem::take(&mut self.cert);
+        // The answers given so far are kept: each is about terms (which keep their numbers)
+        // and holds whatever the solver; those given up on are asked again.
+        fresh.cache = std::mem::take(&mut self.cache);
+        fresh.cache.retain(|_, v| !matches!(v, Verdict::Unknown));
         fresh.absorb(self);
         fresh.set_limits(self.prop_limit, self.sat.deadline);
         *self = fresh;
@@ -2072,6 +2077,45 @@ mod tests {
         let rhs = tm.add(x, y);
         let g = tm.eq(lhs, rhs);
         p.prove(tm, &[], g)
+    }
+
+    /// A renewed solver keeps the answers already given (they are about terms, whatever the
+    /// solver), and answers new questions, true or false, as any solver does.
+    #[test]
+    fn renewed_solver_keeps_answers() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, false);
+        let x = tm.sym("x", 16);
+        let y = tm.sym("y", 16);
+        let xo = tm.xor(x, y);
+        let an = tm.and(x, y);
+        let an2 = tm.scale(an, 2);
+        let lhs = tm.add(xo, an2);
+        let rhs = tm.add(x, y);
+        let right = tm.eq(lhs, rhs);
+        let one = tm.konst(16, 1);
+        let off = tm.add(rhs, one);
+        let wrong = tm.eq(lhs, off);
+        assert!(matches!(p.prove(&mut tm, &[], right), Verdict::Proved));
+        assert!(matches!(p.prove(&mut tm, &[], wrong), Verdict::Refuted(_)));
+        p.renew();
+        let spent = p.counters();
+        assert!(matches!(p.prove(&mut tm, &[], right), Verdict::Proved));
+        assert!(matches!(p.prove(&mut tm, &[], wrong), Verdict::Refuted(_)));
+        // (answered from what was kept: no SAT call, no propagation)
+        let now = p.counters();
+        assert_eq!((now.1, now.3), (spent.1, spent.3));
+        // Questions not asked before, decided afresh: the same with an assumption, and a
+        // mutant of it.
+        let small = tm.ult(x, one);
+        let rhs2 = tm.add(y, x);
+        let right2 = tm.eq(lhs, rhs2);
+        assert!(matches!(p.prove(&mut tm, &[small], right2), Verdict::Proved));
+        let xo2 = tm.or(x, y);
+        let lhs2 = tm.add(xo2, an2);
+        let wrong2 = tm.eq(lhs2, rhs);
+        assert!(matches!(p.prove(&mut tm, &[], wrong2), Verdict::Refuted(_)));
+        assert!(p.counters().3 > now.3);
     }
 
     /// Results that differ at most in which NaN they are, because one side applied an
