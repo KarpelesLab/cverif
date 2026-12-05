@@ -272,6 +272,30 @@ fn calls_are_compared_as_calls() {
     }
 }
 
+/// Calls of the program's own `strcmp` on constant strings, which the compiler folds: the
+/// binary never calls it, so the source follows it from the start.  A binary that tests
+/// differently, or passes another text, is still a difference.
+#[test]
+fn folded_calls_of_the_programs_own_functions() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("folded.c {} {level}", tc.name);
+            let r = check(&tc.compile("folded.c", level), &["folded.c"], budget());
+            // (strcmp's own loop is not what this is about)
+            all_proved(&r, &ctx, &["strcmp"]);
+            assert_eq!(*status(&r, "sum_checked"), Status::Proved, "{ctx}\n{}", describe(&r));
+            for define in ["MUTANT", "MUTANT_TEXT"] {
+                let r = check(&tc.compile_with("folded.c", level, define), &["folded.c"], budget());
+                assert!(
+                    matches!(status(&r, "sum_checked"), Status::Mismatch(_)),
+                    "{ctx} {define}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Fortified library calls and what the compiler knows about `snprintf`.
 #[test]
 fn fortified_library_calls() {

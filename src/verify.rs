@@ -5527,6 +5527,42 @@ fn verify_following(
     for &f in follow {
         opaque[f as usize] = false;
     }
+    // A callee the source may call (from the function or from what it follows on the way)
+    // that the binary's code never calls, directly or otherwise, is code the binary has inline
+    // or has folded away (the program's own `strcmp` on constant strings): its calls cannot
+    // be compared as calls, so the source follows it from the first attempt instead of after
+    // an attempt that fails at one of them, on a path the budget may not let it reach.
+    // (Following a callee instead of comparing its call is the source's own meaning either
+    // way: which callees are followed decides what can be proved, never whether a proof
+    // holds.)
+    if let Some(code) = (opts.at.or(env.func_addr[fid as usize]))
+        .and_then(|a| image.func_at(a))
+        .and_then(|s| binary_callees(image, (s.addr & !1, (s.addr & !1) + s.size.max(2))))
+    {
+        for f in source_callees(prog, image, env, &opaque, fid) {
+            let addrs = env.func_addr[f as usize]
+                .into_iter()
+                .chain(env.copies.iter().filter(|c| *c.1 == f).map(|c| *c.0));
+            let fu = f as usize;
+            if f != fid
+                && opaque[fu]
+                && !pinned(fu)
+                && !env.library.get(fu).copied().unwrap_or(false)
+                && !env.clones.contains_key(&f)
+                && !code.iter().any(|&a| {
+                    image
+                        .func_at(a)
+                        .is_some_and(|s| base_name(&s.name) == &*prog.funcs[fu].name)
+                })
+                && !addrs.into_iter().any(|a| code.contains(&(a & !1)))
+            {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("  following {}: the binary's code never calls it", prog.funcs[fu].name);
+                }
+                opaque[fu] = false;
+            }
+        }
+    }
     let mut spent = (0u64, 0u64, 0u64);
     let finish = |mut o: FuncOutcome, spent: (u64, u64, u64)| {
         o.report.millis = start.elapsed().as_millis();
@@ -8450,6 +8486,85 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     report
+}
+
+/// The addresses the machine code in `range` calls directly (`BL`), found by following its
+/// branches from the start of the range.  None where it may transfer control elsewhere in a
+/// way that names no address: a call or a jump through a register, a load into the program
+/// counter, a branch out of the range (a tail call, or code of the function placed elsewhere),
+/// a call to an address that is not the start of a function (a veneer), or code that cannot
+/// be decoded.  Used only to choose which callees the source follows (see
+/// `verify_following`), never in a proof.
+fn binary_callees(image: &Image, range: (u32, u32)) -> Option<BTreeSet<u32>> {
+    use crate::thumb::decode::{Cond, Op, decode};
+    let inside = |a: u32| a >= range.0 && a < range.1;
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut work = vec![range.0];
+    while let Some(a) = work.pop() {
+        if !inside(a) {
+            return None;
+        }
+        if image.is_data_in_code(a) || !seen.insert(a) {
+            continue;
+        }
+        if seen.len() > 20_000 {
+            return None;
+        }
+        let insn = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))?;
+        let next = a.wrapping_add(insn.len as u32);
+        match insn.op {
+            Op::B { cond: Cond::Al, target } => work.push(target),
+            Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
+            Op::Bl { target } => {
+                // (not a veneer or other code without a symbol of its own)
+                image.func_at(target)?;
+                out.insert(target & !1);
+                work.push(next);
+            }
+            Op::Bx { rm: 14 } | Op::Udf => {}
+            Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => {}
+            Op::TableBranch { .. } | Op::Bx { .. } | Op::Blx { .. } => return None,
+            Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => return None,
+            _ => work.push(next),
+        }
+    }
+    Some(out)
+}
+
+/// The functions the source may call, as calls, from `fid`: the callees of `fid` and of
+/// every function it follows (not `opaque`) on the way that the binary has no code of its
+/// own for (inline everywhere: no address, no copy, no clone), that are themselves `opaque`.
+fn source_callees(prog: &Program, image: &Image, env: &CEnv, opaque: &[bool], fid: u32) -> BTreeSet<u32> {
+    // (A clone of a function, `f.constprop.0`, is code of its own for `f`.)
+    let named: HashSet<&str> = (image.symbols.iter())
+        .filter(|s| s.kind == SymKind::Func)
+        .map(|s| base_name(&s.name))
+        .collect();
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::from([fid]);
+    let mut work = vec![fid];
+    while let Some(f) = work.pop() {
+        for g in direct_callees(prog, f) {
+            let gu = g as usize;
+            if opaque.get(gu).copied().unwrap_or(false) {
+                out.insert(g);
+            } else if prog.funcs[gu].body.is_some()
+                && env.func_addr[gu].is_none()
+                && !env.clones.contains_key(&g)
+                && !env.copies.values().any(|&c| c == g)
+                && !named.contains(&*prog.funcs[gu].name)
+                && seen.insert(g)
+                && seen.len() < 200
+            {
+                work.push(g);
+            }
+        }
+    }
+    out
 }
 
 /// Functions called directly from the body of `fid`.
