@@ -60,8 +60,12 @@ const FUNCTIONS: &[&str] = &[
 /// the test of `accept` for an empty string taken out of the inner loop: no pairing of the
 /// loop heads holds; and has a copy of `skip_space`'s loop head after the newline's call, at
 /// a test the source makes at its head, which no cut point is added at; and for Cortex-M0+
-/// runs out of budget in `copy_mem`'s word loop).
+/// runs out of budget in `copy_mem`'s word loop; gcc 14 at -O2 for Cortex-M0+ leaves
+/// `find_id`'s loop straight to the return, with r0 still the null pointer that ended the
+/// loop over the parents, where gcc 16 loads the 0 on the way out: no relation at the inner
+/// loop's cut point says that r0 is 0).
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[
+    ("find_global", "gcc-m0-O2"),
     ("skip_space", "gcc-m0-O2"),
     ("skip_space", "gcc-m4-O2"),
     ("span", "gcc-m0-O2"),
