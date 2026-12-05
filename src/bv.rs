@@ -839,40 +839,39 @@ impl Prover {
         let addr_bits = self.blast(tm, addr);
         let val: Vec<Lit> = (0..8).map(|_| self.fresh()).collect();
         // Functional consistency with every earlier byte of this snapshot that may alias.
-        let n = self.loads.get(&mem).map_or(0, |v| v.len());
-        for i in 0..n {
+        // (The list is taken out while it is walked, so that its bits are read in place: the
+        // gates below do not look at it.)
+        let mut list = self.loads.remove(&mem).unwrap_or_default();
+        for o in &list {
             if self.sat.num_clauses() > 2 * CIRCUIT_CAP {
                 self.overflow = true;
                 break;
             }
-            let (oaddr, obits, oval) = {
-                let o = &self.loads[&mem][i];
-                (o.addr, o.addr_bits.clone(), o.val.clone())
-            };
             // Addresses are numbers: terms of different widths are compared zero-extended.
-            let (mut x, mut y) = (addr_bits.clone(), obits);
-            if x.len() == y.len() {
-                if tm.const_diff(addr, oaddr).is_some_and(|d| d != 0) {
+            let same = if addr_bits.len() == o.addr_bits.len() {
+                if tm.const_diff(addr, o.addr).is_some_and(|d| d != 0) {
                     continue;
                 }
+                self.eq(&addr_bits, &o.addr_bits)
             } else {
-                let n = x.len().max(y.len());
+                let n = addr_bits.len().max(o.addr_bits.len());
+                let (mut x, mut y) = (addr_bits.clone(), o.addr_bits.clone());
                 x.resize(n, !self.tt);
                 y.resize(n, !self.tt);
-            }
-            let same = self.eq(&x, &y);
+                self.eq(&x, &y)
+            };
             for k in 0..8 {
-                let d = self.xor(val[k], oval[k]);
+                let d = self.xor(val[k], o.val[k]);
                 self.sat.add_clause(&[!same, !d]);
             }
         }
-        let list = self.loads.entry(mem).or_default();
         list.push(LoadByte {
             addr,
             addr_bits,
             val: val.clone(),
         });
         self.load_index.insert((mem, addr), list.len() - 1);
+        self.loads.insert(mem, list);
         val
     }
 
@@ -1491,9 +1490,12 @@ impl Prover {
         if key.iter().any(|&a| tm.is_false(a)) {
             return Verdict::Proved;
         }
-        if let Some(v) = self.cache.get(&(key.clone(), goal)) {
+        // (The key is looked up as it is and taken back, not copied.)
+        let asked = (key, goal);
+        if let Some(v) = self.cache.get(&asked) {
             return v.clone();
         }
+        let (key, goal) = asked;
         // Range reasoning on linear terms proves most questions about where a pointer can
         // point without a circuit (see `ranges`).  (Not when certifying: its answers come
         // with no proof for the checker.)
