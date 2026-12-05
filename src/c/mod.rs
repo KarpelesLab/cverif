@@ -47,6 +47,44 @@ pub struct Options {
     /// `-ftrivial-auto-var-init=` given to cverif: for every unit, in place of what the
     /// image records (a unit's own options in `per_file` still come first).
     pub auto_var_init: Option<AutoVarInit>,
+    /// `-ffp-contract=` given to cverif: for every unit, in place of what the image records
+    /// (a unit's own options in `per_file` still come first).
+    pub fp_contract: Option<FpContract>,
+}
+
+/// Whether the compiler may contract a floating-point expression, `a * b + c` into a fused
+/// multiply-add rounded once (`-ffp-contract=`; C11 6.5p8 permits it within an expression).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FpContract {
+    /// Never (`off`, GCC's default in the ISO modes, `#pragma STDC FP_CONTRACT OFF`).
+    Off,
+    /// Within an expression (`on`, clang's default).
+    On,
+    /// Also across statements (`fast`, GCC's default in the GNU modes).  cverif accepts
+    /// contraction within an expression only, as for `On`.
+    Fast,
+}
+
+impl FpContract {
+    /// The value of `-ffp-contract=VALUE`.
+    pub fn parse(value: &str) -> Option<FpContract> {
+        match value {
+            "off" => Some(FpContract::Off),
+            "on" => Some(FpContract::On),
+            "fast" | "fast-honor-pragmas" => Some(FpContract::Fast),
+            _ => None,
+        }
+    }
+
+    /// The option's spelling.
+    pub fn flag(self) -> &'static str {
+        match self {
+            FpContract::Off => "-ffp-contract=off",
+            FpContract::On => "-ffp-contract=on",
+            FpContract::Fast => "-ffp-contract=fast",
+        }
+    }
 }
 
 /// What the compiler stores in an automatic variable the source declares without an
@@ -102,6 +140,8 @@ pub struct UnitOptions {
     pub prefix_maps: Vec<(String, String)>,
     /// `-ftrivial-auto-var-init=`.
     pub auto_var_init: Option<AutoVarInit>,
+    /// `-ffp-contract=` (or `-ffast-math`, which implies `fast`).
+    pub fp_contract: Option<FpContract>,
 }
 
 impl Options {
@@ -168,6 +208,12 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     prog.files = pp.files.iter().map(|f| f.display().to_string()).collect();
     parse::parse_unit(&mut prog, &mut externs, toks).map_err(|e| fmt_err(&pp.files, &e))?;
     prog.units.push(name.to_string());
+    let contract = if pp.fp_contract_off {
+        FpContract::Off
+    } else {
+        opts.fp_contract.unwrap_or_else(|| opts.target.fp_contract())
+    };
+    prog.unit_fp_contract.push(contract);
     prog.func_unit.resize(prog.funcs.len(), 0);
     prog.global_unit.resize(prog.globals.len(), 0);
     Ok(prog)
@@ -190,7 +236,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
-    type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>), (Option<usize>, String)>;
+    type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>, FpContract), (Option<usize>, String)>;
     let preprocess = |index: usize| -> Pre {
         let path = &paths[index];
         let unit = (opts.per_file.iter())
@@ -243,6 +289,11 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
             .or(opts.auto_var_init.as_ref())
             .or(target.auto_var_init.as_ref());
         let auto_fill = auto_init.and_then(|i| target.auto_fill(i));
+        // Whether the compiler may contract floating-point expressions: likewise, else the
+        // compiler's default for the unit's language (see `Target::fp_contract`).
+        let contract = (unit.fp_contract)
+            .or(opts.fp_contract)
+            .unwrap_or_else(|| target.fp_contract());
         defs.extend(unit.defines.iter().cloned());
         // (cverif's own -D and -U override everything.)
         defs.extend(global_defs.iter().cloned());
@@ -272,7 +323,10 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let toks = pp
             .preprocess_file(unit.file.as_ref().unwrap_or(path), &forced)
             .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
-        Ok((toks, pp.files.clone(), auto_fill))
+        // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
+        // of it: more than the pragma's scope, which only makes proofs harder.)
+        let contract = if pp.fp_contract_off { FpContract::Off } else { contract };
+        Ok((toks, pp.files.clone(), auto_fill, contract))
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -296,7 +350,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
-        let (toks, files, auto_fill) = done[index]
+        let (toks, files, auto_fill, contract) = done[index]
             .lock()
             .unwrap()
             .take()
@@ -335,6 +389,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
+        prog.unit_fp_contract.push(contract);
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }

@@ -4829,22 +4829,42 @@ impl<'a> CExec<'a> {
                 Ok(self.bool_to_int(ctx, z))
             }
             EK::Bin(op, a, b) => {
+                let fuse = self.contraction(ctx, e);
+                let (fuse_a, fuse_b) = (fuse == Some(false), fuse == Some(true));
                 let t0 = self.activity();
                 let kind = crate::sym::ORDER_OPERANDS;
                 let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
-                let (va, vb) = if other {
-                    let vb = self.eval(ctx, b)?;
+                let ((va, pa), (vb, pb)) = if other {
+                    let vb = self.eval_part(ctx, b, fuse_b)?;
                     let t1 = self.activity();
-                    let va = self.eval(ctx, a)?;
+                    let va = self.eval_part(ctx, a, fuse_a)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 } else {
-                    let va = self.eval(ctx, a)?;
+                    let va = self.eval_part(ctx, a, fuse_a)?;
                     let t1 = self.activity();
-                    let vb = self.eval(ctx, b)?;
+                    let vb = self.eval_part(ctx, b, fuse_b)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 };
+                // The product fused with the sum or difference: one rounding (C11 6.5p8).
+                // `x*y - c` is `x*y + (-c)` and `c - x*y` is `(-x)*y + c` exactly, negation
+                // being exact, as in the binary's VFNMS / VFMS.
+                if let Some((x, y)) = pa.or(pb) {
+                    let tm = &mut ctx.tm;
+                    return Ok(match (op, pa.is_some()) {
+                        (BinOp::Add, true) => crate::fp::fma(tm, x, y, vb),
+                        (BinOp::Add, false) => crate::fp::fma(tm, x, y, va),
+                        (_, true) => {
+                            let c = crate::fp::fneg(tm, vb);
+                            crate::fp::fma(tm, x, y, c)
+                        }
+                        (_, false) => {
+                            let nx = crate::fp::fneg(tm, x);
+                            crate::fp::fma(tm, nx, y, va)
+                        }
+                    });
+                }
                 if p.is_float(a.ty) || p.is_float(b.ty) {
                     if a.ty != b.ty && p.bits(a.ty) != p.bits(b.ty) {
                         return self.unsupported("floating-point operands of different types", e);
@@ -5413,6 +5433,86 @@ impl<'a> CExec<'a> {
             }
             (false, false) => unreachable!(),
         }
+    }
+
+    /// Under the contraction plan (`Ctx::contract`), which operand of `e` is a product to fuse
+    /// with it: `Some(false)` the left, `Some(true)` the right.
+    ///
+    /// C11 6.5p8: a floating expression may be contracted, evaluated as though it were an
+    /// atomic operation that omits the rounding errors of the source's operations; GCC and
+    /// clang then fuse `x * y + c` into a fused multiply-add, rounded once.  Contraction is
+    /// confined to one expression: the product must be an operand of the sum or difference
+    /// itself, of the same type, not a value stored in between (a statement boundary, which
+    /// GCC's `-ffp-contract=fast` crosses and cverif does not) nor one converted by a cast or
+    /// an assignment, which remove extra precision (6.3.1.8p2).  It is allowed where the unit
+    /// was built with contraction on (see `FpContract`).  The plan is one choice for every
+    /// such expression of the function, fixed before the paths are explored, so the proof
+    /// is one of a source the standard allows: a compiler's choice made where it compiles
+    /// the expression, as GCC (which fuses the first product of `a*b + c*d`) and clang do.
+    fn contraction(&mut self, ctx: &mut Ctx, e: &Expr) -> Option<bool> {
+        let EK::Bin(BinOp::Add | BinOp::Sub, a, b) = &e.kind else {
+            return None;
+        };
+        let p = self.prog();
+        if !p.is_float(e.ty) {
+            return None;
+        }
+        let product =
+            |x: &Expr| matches!(x.kind, EK::Bin(BinOp::Mul, ..)) && p.is_float(x.ty) && p.bits(x.ty) == p.bits(e.ty);
+        let (left, right) = (product(a), product(b));
+        if !left && !right {
+            return None;
+        }
+        let fid = self.frames.last()?.func;
+        let unit = *p.func_unit.get(fid as usize)? as usize;
+        let mode = p.unit_fp_contract.get(unit).copied()?;
+        if mode == crate::c::FpContract::Off {
+            return None;
+        }
+        ctx.contract_seen |= if left && right {
+            crate::sym::CONTRACT_SEEN_ONE | crate::sym::CONTRACT_SEEN_TWO
+        } else {
+            crate::sym::CONTRACT_SEEN_ONE
+        };
+        let fuse_right = match ctx.contract {
+            crate::sym::CONTRACT_LEFT => !left,
+            crate::sym::CONTRACT_RIGHT => right,
+            _ => return None,
+        };
+        ctx.contract_used = Some(match ctx.contract_used {
+            Some(crate::c::FpContract::Fast) => crate::c::FpContract::Fast,
+            _ => mode,
+        });
+        Some(fuse_right)
+    }
+
+    /// An operand of a binary operator: its value, and where `fuse` asks for it (see
+    /// `contraction`), the operands of the product it is.
+    fn eval_part(&mut self, ctx: &mut Ctx, e: &Expr, fuse: bool) -> R<(T, Option<(T, T)>)> {
+        if !fuse {
+            return Ok((self.eval(ctx, e)?, None));
+        }
+        let EK::Bin(BinOp::Mul, a, b) = &e.kind else {
+            unreachable!("only a product is fused")
+        };
+        // (Evaluated as `EK::Bin` evaluates the product.)
+        let t0 = self.activity();
+        let kind = crate::sym::ORDER_OPERANDS;
+        let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
+        let (va, vb) = if other {
+            let vb = self.eval(ctx, b)?;
+            let t1 = self.activity();
+            let va = self.eval(ctx, a)?;
+            self.note_order(ctx, (kind, at), t0, t1);
+            (va, vb)
+        } else {
+            let va = self.eval(ctx, a)?;
+            let t1 = self.activity();
+            let vb = self.eval(ctx, b)?;
+            self.note_order(ctx, (kind, at), t0, t1);
+            (va, vb)
+        };
+        Ok((crate::fp::fmul(&mut ctx.tm, va, vb), Some((va, vb))))
     }
 
     fn float_binop(&mut self, ctx: &mut Ctx, e: &Expr, op: BinOp, a: T, b: T) -> R<T> {

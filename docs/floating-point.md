@@ -56,11 +56,32 @@ NaN gives a NaN, +0 > -0), so such code is proved, not merely left unrefuted.
 A fused multiply-add (`VFMA`, `fma()`) rounds once and is a function of its own,
 never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/
 `VNMLA`/`VNMLS` are exactly those two operations, each rounded. A source
-`a * b + c` is therefore two roundings, and code that the compiler contracted
-into a fused multiply-add is reported as a mismatch (with an input whose result
-differs): build with `-ffp-contract=off`, which GCC needs explicitly (its
-default for GNU C is `fast`, which fuses even across statements) and clang too
-(its default fuses within an expression). `sqrt`, `fma`, `fmin`, `fmax`,
+`a * b + c` is two roundings as written, but C11 6.5p8 lets the compiler
+*contract* it, within one expression, into a fused multiply-add rounded once,
+and GCC (whose default in the GNU modes is `-ffp-contract=fast`) and clang
+(`-ffp-contract=on`) do. Where the build allows it, a function whose binary
+differs from the source as written (or for which the prover cannot decide) is
+verified again with every product that is an operand of a sum or difference of
+the same type fused with it: `a * b + c` as `fma(a, b, c)`, `a * b - c` as
+`fma(a, b, -c)`, `c - a * b` as `fma(-a, b, c)`, `acc += a * b` likewise, and
+where both operands are products first the left one fused (as GCC and clang do),
+then the right one. The compiler chose, and a binary that is the source under
+one of these choices is the source: the result then says
+`(assuming floating-point contraction allowed (-ffp-contract=fast))` (or `on`).
+Contraction never crosses a statement or a cast: a product stored in a variable
+and added in the next statement, `(float)(a * b) + c`, or a product inside a
+function the compiler inlined, is rounded, and GCC's `fast`, which fuses those
+too, is then reported as a mismatch (build with `-ffp-contract=on` or `off`).
+Whether contraction is allowed is taken, per translation unit, from
+`-ffp-contract=` (or `-ffast-math`, `-Ofast`) on the unit's line of a
+compilation database, else from cverif's own `-ffp-contract=`, else from the
+unit's records (the flags GCC records in the debug information), else from the
+compiler's default for the unit's language: GCC's is `off` in the ISO modes
+(`-std=c11`) and `fast` in the GNU ones, clang's is `on`; of a compiler the
+image does not name nothing is assumed (`off`). `#pragma STDC FP_CONTRACT OFF`
+anywhere in a unit turns it off for the whole unit. With contraction off a
+fused multiply-add is a mismatch (with an input whose result differs).
+`sqrt`, `fma`, `fmin`, `fmax`,
 `trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint` (and their `float`
 versions and `__builtin_` forms) are the correctly rounded IEEE operations on
 both sides, whether the binary computes them with an instruction or calls the

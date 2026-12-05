@@ -75,7 +75,7 @@ with different flags is described by its compilation database
 lists as a source (and `.s`/`.S` files as assembly sources) and reads each one
 with its own command line: `-I`, `-isystem`, `-iquote`, `-idirafter`, `-D` and
 `-U` (in order), `-include`, `-imacros`, `-std=`, `-ansi`, `-ffreestanding`,
-`-ftrivial-auto-var-init=` and `@file` response files, relative names taken from the entry's directory (so
+`-ftrivial-auto-var-init=`, `-ffp-contract=` and `@file` response files, relative names taken from the entry's directory (so
 `__FILE__` is the name the compiler was given). All of them are verified in one
 run, so a call from one unit to another is a call to code with a source. The
 options given to cverif itself apply to every file and come after the
@@ -103,6 +103,9 @@ A unit's `-ftrivial-auto-var-init=zero` or `=pattern` is read the same way (GCC
 records it; clang records no options, so give it to cverif or in a compilation
 database); what it changes is in
 [how-it-works.md](how-it-works.md#locals-the-compiler-fills--ftrivial-auto-var-init).
+So is `-ffp-contract=` (whether a floating-point `a * b + c` may be fused, with the
+compiler's default for the unit's language where nothing is recorded); see
+[floating-point.md](floating-point.md).
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
@@ -269,7 +272,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--cpu`, `--fpu` | [The core](#the-core) |

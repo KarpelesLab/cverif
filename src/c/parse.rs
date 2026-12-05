@@ -3540,7 +3540,11 @@ impl<'a> Parser<'a> {
             let ty = self.prog.unqual(ty);
             let e = self.cast()?;
             let e = self.rval(e);
-            if e.ty == ty {
+            // (A product cast to its own floating type keeps the cast: the cast removes extra
+            // range and precision, so the product cannot be contracted with a sum around it,
+            // see `CExec::contraction`.)
+            let product = matches!(e.kind, EK::Bin(BinOp::Mul, ..)) && self.prog.is_float(ty);
+            if e.ty == ty && !product {
                 // Still an rvalue; wrap so it is not mistaken for an lvalue.
                 return Ok(e);
             }

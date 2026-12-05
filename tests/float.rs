@@ -523,7 +523,8 @@ fn hard_float_mutants_are_rejected_clang() {
 }
 
 /// The compilers' default contraction of `a * b + c` into a fused multiply-add changes the
-/// result: such builds are not proved.
+/// result: such builds are not proved where nothing says the compiler may contract (here no
+/// compiler is identified; see `contraction_where_the_build_allows_it`).
 #[test]
 fn contraction_is_not_proved() {
     let src = corpus("float.c");
@@ -543,6 +544,162 @@ fn contraction_is_not_proved() {
         }
         let f = r.funcs.iter().find(|f| f.name == "f_add").unwrap();
         assert_eq!(f.status, Status::Proved, "{} {flag}: f_add", t.name);
+    }
+}
+
+/// `check_obj` with the front end set for the image, as the command line does: the
+/// compiler its records name decides whether floating-point expressions may be contracted
+/// (GCC's default `fast` in the GNU modes, clang's `on`), unless `contract` says.
+fn check_obj_for_image(obj: &Path, src: &Path, contract: Option<cverif::c::FpContract>) -> Report {
+    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let src = src.to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let mut copts = cverif::c::Options::for_image(&image);
+            copts.fp_contract = contract;
+            let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
+            let mut opts = Options::default();
+            opts.time_limit = Duration::from_secs(10);
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Compile `src` to assembly, change it with `edit`, and assemble it.
+fn compile_edited(t: &Toolchain, src: &Path, level: &str, extra: &[&str], edit: impl Fn(&str) -> String) -> PathBuf {
+    let stem = src.file_stem().unwrap().to_string_lossy();
+    let asm = tmp(&format!("{stem}-{}{level}-edited.s", t.name));
+    let obj = asm.with_extension("o");
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(Command::new(t.cc)
+        .args(t.flags)
+        .args(["-ffreestanding", "-S", level])
+        .args(extra)
+        .arg(src)
+        .arg("-o")
+        .arg(&asm));
+    let text = std::fs::read_to_string(&asm).unwrap();
+    let edited = edit(&text);
+    assert_ne!(text, edited, "the edit changed nothing");
+    std::fs::write(&asm, edited).unwrap();
+    run(Command::new(t.cc).args(t.flags).arg("-c").arg(&asm).arg("-o").arg(&obj));
+    obj
+}
+
+/// The text of function `func` in GCC's assembly output, with `from` replaced by `to` once.
+fn edit_in(text: &str, func: &str, from: &str, to: &str) -> String {
+    let start = text.find(&format!("\n{func}:\n")).expect("function in the assembly") + 1;
+    let end = start + text[start..].find("\t.size\t").expect("end of function");
+    let at = start
+        + text[start..end]
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from:?} in {func}"));
+    format!("{}{to}{}", &text[..at], &text[at + from.len()..])
+}
+
+const CONTRACTION: &str = "floating-point contraction allowed";
+
+/// Where the build lets the compiler contract `a * b + c` within an expression (C11 6.5p8;
+/// GCC's default `-ffp-contract=fast`, clang's `on`), a fused multiply-add is one of the
+/// source's evaluations and the result says the proof relies on it; a build that does not
+/// fuse needs nothing.  Fusion across a statement or a cast is still a difference, as are a
+/// fused multiply-add of the wrong operands or with a sign wrong, and fusion in a unit built
+/// with `-ffp-contract=off` or under `#pragma STDC FP_CONTRACT OFF`.
+#[test]
+fn contraction_where_the_build_allows_it() {
+    let src = corpus("fpcontract.c");
+    let fused = ["madd", "msub", "nmsub", "two", "chain", "horner", "scale", "axpy"];
+    for (t, flag) in [
+        (GCC_M4F, "-ffp-contract=fast"),
+        (GCC_M7, "-ffp-contract=fast"),
+        (CLANG_M7, "-ffp-contract=on"),
+    ] {
+        if !t.available() {
+            continue;
+        }
+        for level in ["-O0", "-Os", "-O2"] {
+            let ctx = format!("{} {flag} {level}", t.name);
+            let r = check_obj_for_image(&t.compile(&src, level, &[flag]), &src, None);
+            let get = |name: &str| r.funcs.iter().find(|f| f.name == name).unwrap();
+            for name in fused {
+                let f = get(name);
+                assert_eq!(f.status, Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // (GCC does not fuse at -O0, clang does.)
+            if level != "-O0" || t.cc == CLANG {
+                let f = get("madd");
+                assert!(
+                    f.assumes.iter().any(|a| a.starts_with(CONTRACTION)),
+                    "{ctx}: {:?}",
+                    f.assumes
+                );
+            }
+            if level != "-O0" && t.cc == GCC {
+                for name in ["across", "cast"] {
+                    assert!(
+                        matches!(get(name).status, Status::Mismatch(_)),
+                        "{ctx}: {name} is {:?}",
+                        get(name).status
+                    );
+                }
+            }
+            // Contraction off, from the command line or by the pragma: the fused build differs.
+            if level != "-O0" || t.cc == CLANG {
+                let obj = t.compile(&src, level, &[flag]);
+                let off = check_obj_for_image(&obj, &src, Some(cverif::c::FpContract::Off));
+                let pragma = check_obj_for_image(&obj, &corpus("fpcontract_off.c"), None);
+                for r in [&off, &pragma] {
+                    let f = r.funcs.iter().find(|f| f.name == "madd").unwrap();
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{ctx} off: madd is {:?}",
+                        f.status
+                    );
+                }
+            }
+        }
+        // Built without contraction: proved, with nothing assumed.
+        let r = check_obj_for_image(&t.compile(&src, "-O2", &["-ffp-contract=off"]), &src, None);
+        for name in fused.iter().chain(&["across", "cast"]) {
+            let f = r.funcs.iter().find(|f| f.name == *name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{} off: {name}\n{}", t.name, describe(&r));
+            assert!(f.assumes.is_empty(), "{} off: {name} {:?}", t.name, f.assumes);
+        }
+    }
+    if !GCC_M4F.available() {
+        return;
+    }
+    let fast = ["-ffp-contract=fast"];
+    for (what, func, from, to) in [
+        (
+            "the wrong operand",
+            "madd",
+            "vfma.f32\ts2, s0, s1",
+            "vfma.f32\ts2, s0, s0",
+        ),
+        ("the addend negated, not the product", "nmsub", "vfms.f32", "vfnms.f32"),
+        ("the product negated, not the addend", "msub", "vfnms.f32", "vfms.f32"),
+        (
+            "the other product's operand",
+            "two",
+            "vfma.f32\ts2, s0, s1",
+            "vfma.f32\ts2, s0, s2",
+        ),
+    ] {
+        let obj = compile_edited(&GCC_M4F, &src, "-O2", &fast, |t| edit_in(t, func, from, to));
+        let r = check_obj_for_image(&obj, &src, None);
+        let f = r.funcs.iter().find(|f| f.name == func).unwrap();
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{what}: {func} is {:?}",
+            f.status
+        );
     }
 }
 

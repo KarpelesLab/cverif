@@ -619,6 +619,9 @@ pub struct Program {
     pub may_alias: bool,
     /// Translation units, in the order they were parsed: the path of each main file.
     pub units: Vec<String>,
+    /// For each translation unit, whether its floating-point expressions may be contracted
+    /// (see [`crate::c::FpContract`]).
+    pub unit_fp_contract: Vec<crate::c::FpContract>,
     /// For each function / global, the translation unit that first declared it.  For objects
     /// with internal linkage this is the unit that owns them.
     pub func_unit: Vec<u16>,

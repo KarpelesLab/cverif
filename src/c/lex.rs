@@ -402,6 +402,8 @@ pub struct Preprocessor {
     macros: HashMap<Rc<str>, Rc<Macro>>,
     include_dirs: Vec<PathBuf>,
     once: Vec<PathBuf>,
+    /// `#pragma STDC FP_CONTRACT OFF` was met (see `FpContract`).
+    pub fp_contract_off: bool,
     depth: u32,
     counter: u32,
     /// The main source file, for `__BASE_FILE__`.
@@ -688,6 +690,7 @@ impl Preprocessor {
             macros: HashMap::new(),
             include_dirs,
             once: Vec::new(),
+            fp_contract_off: false,
             depth: 0,
             counter: 0,
             base_file: None,
@@ -1346,6 +1349,10 @@ impl Preprocessor {
                     && let Some(c) = cur
                 {
                     self.once.push(c.to_path_buf());
+                }
+                let words: Vec<&str> = rest.iter().filter_map(|t| t.ident()).map(|i| &**i).collect();
+                if words == ["STDC", "FP_CONTRACT", "OFF"] {
+                    self.fp_contract_off = true;
                 }
             }
             "error" => {

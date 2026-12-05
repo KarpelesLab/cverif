@@ -140,6 +140,8 @@ impl<'a> Cache<'a> {
         base.debug(&(image.profile, image.hard_float));
         // The source as a whole: its types, and what is declared about functions by name.
         base.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
+        // Whether each unit's floating-point expressions may be contracted.
+        base.debug(&prog.unit_fp_contract);
         // Where each coverage point is: a result carries the points it reached by number.
         base.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
         let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();

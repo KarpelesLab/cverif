@@ -290,6 +290,10 @@ pub fn unit_options(args: &[String], dir: &Path) -> Result<UnitOptions, String> 
         } else if let Some(v) = a.strip_prefix("-ftrivial-auto-var-init=") {
             u.auto_var_init =
                 Some(super::AutoVarInit::parse(v).ok_or_else(|| format!("unknown -ftrivial-auto-var-init={v}"))?);
+        } else if let Some(v) = a.strip_prefix("-ffp-contract=") {
+            u.fp_contract = Some(super::FpContract::parse(v).ok_or_else(|| format!("unknown -ffp-contract={v}"))?);
+        } else if a == "-ffast-math" || a == "-Ofast" {
+            u.fp_contract = Some(super::FpContract::Fast);
         } else if let Some(m) = super::target::prefix_map(&a) {
             u.prefix_maps.push(m);
         } else if matches!(

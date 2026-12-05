@@ -95,6 +95,10 @@ pub struct Options {
     /// settled while the function is verified: the assumption about the program's library
     /// functions is left to `settle_library`, once their outcome is known.
     defer_library: bool,
+    /// (Set by the verifier.)  The floating-point contraction plan the source is run with
+    /// (`sym::CONTRACT_*`): a difference found without contraction is reported only if no
+    /// plan proves the function (see `verify_function`).
+    contract: u8,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -134,6 +138,7 @@ impl Default for Options {
             ct: Default::default(),
             ct_spec: None,
             defer_library: false,
+            contract: crate::sym::CONTRACT_NONE,
         }
     }
 }
@@ -5421,7 +5426,75 @@ fn locate_blocks(
 /// compared as events; where that fails because the compiler did not treat a callee as a
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
+/// The assumption a proof that fused products under a contraction plan states.
+fn contraction_assumption(mode: crate::c::FpContract) -> String {
+    format!("floating-point contraction allowed ({})", mode.flag())
+}
+
+/// Verify a function; where the source run as written (every product rounded on its own)
+/// differs from the binary and the source has expressions the build lets the compiler
+/// contract (C11 6.5p8), run it again with the products fused (see `CExec::contraction`):
+/// first the left one of two, then the right one.  The compiler chose; a binary that is the
+/// source under one such choice is the source.  (Also where the prover could not decide: a
+/// product by 2 fused with a sum is the sum of two sums but for overflow, where both are
+/// infinite, which the prover cannot see through functions it knows nothing about.)  As for
+/// the orders of evaluation, a difference is one under every plan, and a plan under which
+/// nothing could be decided leaves the question open.
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let outer = CONTRACT_SEEN.with(|m| m.replace(0));
+    let mut first = verify_orders(prog, image, env, fid, opts);
+    let seen = CONTRACT_SEEN.with(|m| m.replace(outer));
+    if !matches!(first.report.status, Status::Mismatch(_) | Status::Inconclusive(_))
+        || seen == 0
+        || opts.contract != crate::sym::CONTRACT_NONE
+        || opts.dump != 0
+    {
+        return first;
+    }
+    let mut plans = vec![crate::sym::CONTRACT_LEFT];
+    if seen & crate::sym::CONTRACT_SEEN_TWO != 0 {
+        plans.push(crate::sym::CONTRACT_RIGHT);
+    }
+    let mut undecided: Option<FuncOutcome> = None;
+    let mut chosen: Option<FuncOutcome> = None;
+    for contract in plans {
+        let other = verify_orders(
+            prog,
+            image,
+            env,
+            fid,
+            &Options {
+                contract,
+                ..opts.clone()
+            },
+        );
+        first.report.millis += other.report.millis;
+        first.report.sat_calls += other.report.sat_calls;
+        first.report.conflicts += other.report.conflicts;
+        first.report.work += other.report.work;
+        if other.report.status == Status::Proved {
+            chosen = Some(other);
+            break;
+        }
+        if !matches!(other.report.status, Status::Mismatch(_)) && undecided.is_none() {
+            undecided = Some(other);
+        }
+    }
+    // (A first verdict that is itself undecided stands unless a plan proves the function.)
+    if !matches!(first.report.status, Status::Mismatch(_)) {
+        undecided = None;
+    }
+    if let Some(mut other) = chosen.or(undecided) {
+        other.report.millis = first.report.millis;
+        other.report.sat_calls = first.report.sat_calls;
+        other.report.conflicts = first.report.conflicts;
+        other.report.work = first.report.work;
+        first = other;
+    }
+    first
+}
+
+fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let outer = ORDER_SEEN.with(|m| m.replace(0));
     let mut first = verify_in_order(prog, image, env, fid, opts);
     let seen = ORDER_SEEN.with(|m| m.replace(outer));
@@ -5486,6 +5559,9 @@ thread_local! {
     /// The kinds of expression (`sym::ORDER_*`) where the order of evaluation could be told
     /// apart in the attempts of the function being verified.
     static ORDER_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// What the source of the function being verified offered to contract in its attempts
+    /// (`sym::CONTRACT_SEEN_*`).
+    static CONTRACT_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
@@ -6145,6 +6221,7 @@ fn verify_attempt(
     ctx.merge = opts.merge;
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
     ctx.order = opts.order;
+    ctx.contract = opts.contract;
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
         if let Some(map) = u.borrow_mut().as_mut() {
@@ -7012,6 +7089,12 @@ fn verify_attempt(
     let joinable = ctx.fork_whys.get(crate::c::exec::MERGEABLE).copied().unwrap_or(0);
     MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
     ORDER_SEEN.with(|m| m.set(m.get() | ctx.order_seen));
+    CONTRACT_SEEN.with(|m| m.set(m.get() | ctx.contract_seen));
+    if let Some(mode) = ctx.contract_used
+        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
+    {
+        out.report.assumes.push(contraction_assumption(mode));
+    }
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "attempt: {:?} after {} ms: {} terms, {} thousand propagations, {} solver calls, {} paths explored, retry {:?}",

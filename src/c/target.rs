@@ -39,6 +39,8 @@ pub struct Target {
     /// `-ftrivial-auto-var-init=` recorded, where every unit that records its flags agrees
     /// (a unit without the option records `uninitialized`).
     pub auto_var_init: Option<super::AutoVarInit>,
+    /// `-ffp-contract=` recorded (`-ffast-math` and `-Ofast` imply `fast`).
+    pub fp_contract_flag: Option<super::FpContract>,
 }
 
 impl Target {
@@ -375,7 +377,17 @@ impl Target {
             .flat_map(|p| p.split_whitespace())
             .collect();
         let mut std = None;
+        // (A unit's own records replace the image's: one that records its flags without
+        // `-ffp-contract=` was built with the default.)
+        if !flags.is_empty() {
+            self.fp_contract_flag = None;
+        }
         for f in &flags {
+            if let Some(v) = f.strip_prefix("-ffp-contract=") {
+                self.fp_contract_flag = super::FpContract::parse(v).or(self.fp_contract_flag);
+            } else if *f == "-ffast-math" || *f == "-Ofast" {
+                self.fp_contract_flag = Some(super::FpContract::Fast);
+            }
             match *f {
                 "-O0" => self.optimize = Some(false),
                 "-Os" | "-Oz" => (self.optimize, self.optimize_size) = (Some(true), true),
@@ -449,6 +461,24 @@ impl Target {
             super::AutoVarInit::Pattern => 0xfe,
         };
         Some((byte, clang))
+    }
+
+    /// Whether this unit's floating-point expressions may be contracted, as the records say,
+    /// else by the compiler's default: GCC's is `off` in the ISO modes (`-std=c11`) and `fast`
+    /// in the GNU ones, clang's is `on`.  Of a compiler not identified nothing is assumed:
+    /// `off`.  (Where contraction is allowed the binary decides whether it took place, and
+    /// a proof that relies on it says so.)
+    pub fn fp_contract(&self) -> super::FpContract {
+        use super::FpContract;
+        if let Some(c) = self.fp_contract_flag {
+            return c;
+        }
+        match self.compiler {
+            Compiler::Gcc(..) if self.strict_ansi => FpContract::Off,
+            Compiler::Gcc(..) => FpContract::Fast,
+            Compiler::Clang(..) => FpContract::On,
+            Compiler::Unknown => FpContract::Off,
+        }
     }
 
     /// Whether the compiler predefines `__FILE_NAME__`: GCC from 12, clang from 9 (and an
@@ -670,4 +700,48 @@ pub fn std_value(std: &str) -> Option<Option<u32>> {
             Some(stdc_version(v)?)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::c::FpContract;
+
+    /// Contraction: GCC's default is `fast` in the GNU modes and `off` in the ISO ones,
+    /// clang's is `on`, nothing is assumed of an unknown compiler; a recorded
+    /// `-ffp-contract=` (or `-ffast-math`) wins, and a unit's own records replace the image's.
+    #[test]
+    fn fp_contract_defaults_and_records() {
+        let gcc = Target {
+            compiler: Compiler::Gcc(13, 2, 1),
+            ..Default::default()
+        };
+        assert_eq!(gcc.fp_contract(), FpContract::Fast);
+        assert_eq!(
+            gcc.for_unit("GNU C11 13.2.1 -mthumb -std=c11 -O2").fp_contract(),
+            FpContract::Off
+        );
+        assert_eq!(
+            gcc.for_unit("GNU C17 13.2.1 -mthumb -O2").fp_contract(),
+            FpContract::Fast
+        );
+        let off = gcc.for_unit("GNU C17 13.2.1 -mthumb -O2 -ffp-contract=off");
+        assert_eq!(off.fp_contract(), FpContract::Off);
+        assert_eq!(
+            off.for_unit("GNU C17 13.2.1 -mthumb -Os").fp_contract(),
+            FpContract::Fast
+        );
+        assert_eq!(
+            gcc.for_unit("GNU C11 13.2.1 -std=c11 -ffast-math").fp_contract(),
+            FpContract::Fast
+        );
+        let clang = Target {
+            compiler: Compiler::Clang(17, 0, 0),
+            ..Default::default()
+        };
+        assert_eq!(clang.fp_contract(), FpContract::On);
+        assert_eq!(Target::default().fp_contract(), FpContract::Off);
+        assert_eq!(FpContract::parse("fast"), Some(FpContract::Fast));
+        assert_eq!(FpContract::parse("bogus"), None);
+    }
 }

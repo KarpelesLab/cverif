@@ -141,6 +141,12 @@ OPTIONS:
     -ffreestanding, -fhosted
                            Read the sources as a freestanding / hosted compilation
                            (__STDC_HOSTED__; default: what the image records, else hosted)
+    -ffp-contract=<off|on|fast>
+                           Whether the compiler may contract a floating-point expression,
+                           a * b + c into a fused multiply-add (within an expression only,
+                           with on or fast).  Default: what each unit's debug information
+                           records, else the compiler's default (GCC: fast, off with an ISO
+                           -std=c..; clang: on)
     -ftrivial-auto-var-init=<uninitialized|zero|pattern>
                            What the compiler stored in each local declared without an
                            initialiser: nothing, zero bytes, or its pattern (0xFE for GCC,
@@ -156,7 +162,7 @@ OPTIONS:
                            A compilation database (compile_commands.json): each C file listed
                            is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
                            -U, -include, -imacros, -std, -ffreestanding,
-                           -ftrivial-auto-var-init and prefix maps of
+                           -ftrivial-auto-var-init, -ffp-contract and prefix maps of
                            its own command line (then the options above, which apply to
                            every file and come after them); .S and .s files listed are
                            assembly sources
@@ -465,6 +471,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.copts.auto_var_init = Some(
                     cverif::c::AutoVarInit::parse(&s["-ftrivial-auto-var-init=".len()..])
                         .ok_or_else(|| format!("{s}: uninitialized, zero or pattern expected"))?,
+                );
+            }
+            s if s.starts_with("-ffp-contract=") => {
+                a.copts.fp_contract = Some(
+                    cverif::c::FpContract::parse(&s["-ffp-contract=".len()..])
+                        .ok_or_else(|| format!("{s}: off, on or fast expected"))?,
                 );
             }
             s if s.starts_with("-std=") => {

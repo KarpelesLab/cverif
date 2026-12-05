@@ -209,6 +209,16 @@ pub const FORK_KINDS: [&str; 12] = [
 pub const ORDER_ASSIGN: u8 = 1;
 /// The right operand of a binary operator is evaluated before the left one.
 pub const ORDER_OPERANDS: u8 = 2;
+
+/// Contraction plans (see `Ctx::contract`): nothing is fused (the source as written, two
+/// roundings); a product operand is fused, the left one where both operands are products;
+/// likewise, the right one.
+pub const CONTRACT_NONE: u8 = 0;
+pub const CONTRACT_LEFT: u8 = 1;
+pub const CONTRACT_RIGHT: u8 = 2;
+/// What `Ctx::contract_seen` records.
+pub const CONTRACT_SEEN_ONE: u8 = 1;
+pub const CONTRACT_SEEN_TWO: u8 = 2;
 /// In `a op= b`, `b` is evaluated before `a` is read (the default reads `a` first).
 pub const ORDER_COMPOUND: u8 = 4;
 /// The arguments of a call are evaluated from the last to the first.
@@ -346,6 +356,16 @@ pub struct Ctx {
     pub fork_whys: std::collections::BTreeMap<&'static str, u32>,
     /// Which of the orders the language leaves open the source is run with (`ORDER_*`).
     pub order: u8,
+    /// The floating-point contraction plan the source is run with (`CONTRACT_*`): which
+    /// products C11 6.5p8 lets the compiler fuse with the sum or difference they are an
+    /// operand of, in units where the build allows it (see `CExec::contraction`).
+    pub contract: u8,
+    /// What the source offered to contract on the paths explored: `CONTRACT_SEEN_ONE` a sum
+    /// or difference with a product operand, `CONTRACT_SEEN_TWO` one whose operands are both
+    /// products.
+    pub contract_seen: u8,
+    /// A product was fused under the plan, in a unit built with this option.
+    pub contract_used: Option<crate::c::FpContract>,
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
@@ -443,6 +463,9 @@ impl Ctx {
             library_used: Default::default(),
             library_values: Default::default(),
             order: 0,
+            contract: CONTRACT_NONE,
+            contract_seen: 0,
+            contract_used: None,
             order_seen: 0,
             order_trail: Vec::new(),
             order_flips: HashSet::new(),
