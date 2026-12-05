@@ -435,7 +435,9 @@ point in the source loop with one in the machine loop, finds a relation
 between the two states and proves that it holds on entry and is preserved by
 every iteration. Peeled, rotated and plainly unrolled loops are handled,
 as are loops around calls, loops made with `goto`, and loops the compiler
-tests at another point than the source does. The relation is a conjunction
+tests at another point than the source does (entered by a jump over the test
+into the body, left at the bottom into code the source reaches only after its
+head's test, also inside a callee the binary has inline). The relation is a conjunction
 of guesses, each of which the base case and the step must prove: a machine
 location equals a source variable or expression, or is a linear function of
 one or two of them (an array walked by a pointer, an index kept as the
