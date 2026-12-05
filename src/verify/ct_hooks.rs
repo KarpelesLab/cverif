@@ -7,6 +7,9 @@ use crate::ct::{Arg, Checker, Outcome, Show};
 /// The binary calls a run-time helper (or a switch dispatcher) at this point.  `from_source`:
 /// the source calls a function of this name here, which `ct_event` checks instead.
 pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str, from_source: bool) {
+    if ct.failing() {
+        return;
+    }
     let at = m.at;
     if name.starts_with("__gnu_thumb1_case_") {
         ct.require(ctx, m.regs[0], at, Show::Value, &|| {
@@ -31,7 +34,13 @@ pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
 /// unless the callee is constant time with respect to the parameters receiving secrets.
 pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machine, ev: &Event, k: usize, name: &str) {
-    if ev.asm.is_some() {
+    if ev.asm.is_some() || ct.failing() {
+        return;
+    }
+    // A function declared not to return: the run ends in it, and has no time to compare
+    // (see `ct::Checker::fatal_condition`); nothing it is given bears on the claim.
+    if job.prog.noreturn.contains(name) {
+        ct.set_failing();
         return;
     }
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
@@ -93,14 +102,17 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         ct.secret_in_memory(ctx, &writes, &contents)
     };
     let body = spec.body(name);
+    // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
+    let mut pointees: Vec<bool> = Vec::new();
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
         if !ct.call_body(ctx, m.at, name, &vals, nparams, memory) {
             return;
         }
+        pointees = ct.last_pointees().to_vec();
     } else {
         let (policy, is_ct) = crate::ct::call_policy(&spec, name, vals.len());
-        let args: Vec<(T, Arg)> = vals.into_iter().zip(policy).collect();
+        let args: Vec<(T, Arg)> = vals.iter().copied().zip(policy).collect();
         let passed = ct.call(ctx, m.at, name, &args);
         if memory {
             ct.memory_to(m.at, name);
@@ -136,7 +148,18 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         results.extend(obj.post.iter().filter(|p| !obj.kept(p)).map(|p| p.2));
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
-    if body.is_some() && !spec.is_dirty(name) {
+    // A callee that stores secrets only behind pointer parameters whose memory this call
+    // marks secret leaves nothing new in memory this function treats as public; it stored
+    // them through those arguments itself, as far as its own callers are concerned.
+    let behind = spec.dirty_params(name);
+    let clean =
+        body.is_some() && !spec.is_dirty(name) && behind.iter().all(|&i| pointees.get(i).copied().unwrap_or(false));
+    if clean {
+        for &i in &behind {
+            if let Some(&v) = vals.get(i) {
+                ct.secret_store_to(ctx, v);
+            }
+        }
         ct.clean_results(ctx, name, &results, &havoc);
         if memory {
             // (What was secret in memory before the call still is.)
@@ -176,6 +199,8 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         needs: c.needs.iter().map(|(n, d)| (n.clone(), d.clone())).collect(),
         checked_for: Vec::new(),
         dirty: c.dirty,
+        dirty_params: c.dirty_params.iter().copied().collect(),
+        fatal: c.fatal.iter().cloned().collect(),
         assumed_clean: c.assumed_clean.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
     };
@@ -254,7 +279,27 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
             }
         }
     }
+    set_fatal_note(&mut outcome);
     out.report.constant_time = Some(outcome);
+}
+
+/// What a claim that excludes the runs ending in a function declared not to return says
+/// (see `ct::Checker::fatal_condition`), after the note of the claim itself.
+const FATAL_NOTE: &str = ", for the runs that do not end in ";
+
+/// Put the functions of `o.fatal` on the claim's note.
+fn set_fatal_note(o: &mut Outcome) {
+    if o.fatal.is_empty() || !matches!(o.claim, "proved" | "bounded") {
+        return;
+    }
+    if let Some(at) = o.note.find(FATAL_NOTE) {
+        o.note.truncate(at);
+    }
+    o.note = format!(
+        "{}{FATAL_NOTE}{} (whether they do may depend on the secrets)",
+        o.note,
+        o.fatal.join(", ")
+    );
 }
 
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
@@ -274,6 +319,35 @@ pub(super) fn ct_callees(report: &mut Report) {
             "bounded" => 2,
             "violation" => 4,
             _ => 3,
+        }
+    }
+    // A claim that rests on a callee's holds for the runs the callee's claim is about: the
+    // functions a callee's runs may end in are the caller's too.
+    loop {
+        let mut fatal: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for f in &report.funcs {
+            if let Some(o) = &f.constant_time {
+                fatal
+                    .entry(base(&f.name).to_string())
+                    .or_default()
+                    .extend(o.fatal.iter().cloned());
+            }
+        }
+        let mut grew = false;
+        for f in &mut report.funcs {
+            let Some(o) = &mut f.constant_time else { continue };
+            let mut all: BTreeSet<String> = o.fatal.iter().cloned().collect();
+            for (name, _) in &o.rests_on {
+                all.extend(fatal.get(name.as_str()).into_iter().flatten().cloned());
+            }
+            if all.len() > o.fatal.len() {
+                o.fatal = all.into_iter().collect();
+                set_fatal_note(o);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
         }
     }
     loop {
@@ -454,6 +528,7 @@ pub(super) fn ct_auto(
     }
     let mut extra: HashMap<String, crate::ct::Need> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
+    let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut tried: HashSet<String> = HashSet::new();
     let mut cur = spec.clone();
     let mut rounds = 0;
@@ -479,15 +554,29 @@ pub(super) fn ct_auto(
             }
         }
         more.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        // Where the others store secrets behind their pointer parameters: a caller that took
+        // one of them not to leave secrets in memory with fewer such parameters is checked
+        // again too (the sets only grow).
+        let mut more_params = dparams.clone();
+        for o in outs.iter() {
+            if let Some(c) = o.report.constant_time.as_ref().filter(|c| !c.dirty_params.is_empty()) {
+                (more_params.entry(base(&o.report.name).to_string()).or_default())
+                    .extend(c.dirty_params.iter().copied());
+            }
+        }
+        let changed: HashSet<&String> = (more_params.iter())
+            .filter(|(n, p)| dparams.get(*n) != Some(*p))
+            .map(|(n, _)| n)
+            .collect();
         // Results that took one of them not to: checked again.
         let again: Vec<usize> = (0..outs.len())
             .filter(|&i| {
                 (outs[i].report.constant_time.iter())
                     .flat_map(|c| &c.assumed_clean)
-                    .any(|n| more.contains(n))
+                    .any(|n| more.contains(n) || changed.contains(n))
             })
             .collect();
-        if grow.is_empty() && again.is_empty() && more == dirty {
+        if grow.is_empty() && again.is_empty() && more == dirty && changed.is_empty() {
             break;
         }
         rounds += 1;
@@ -505,11 +594,12 @@ pub(super) fn ct_auto(
             break;
         }
         dirty = more;
+        dparams = more_params;
         for n in &grow {
             extra.entry(n.clone()).or_default().union(&want[n]);
             tried.insert(n.clone());
         }
-        cur = std::sync::Arc::new(spec.with_callees(&extra).with_dirty(&dirty));
+        cur = std::sync::Arc::new(spec.with_callees(&extra).with_dirty(&dirty).with_dirty_params(&dparams));
         let with = Options {
             ct_spec: Some(cur.clone()),
             ..opts.clone()

@@ -1169,3 +1169,57 @@ fn callees_gcc() {
 fn callees_clang() {
     callees(CLANG);
 }
+
+// ----- stores into secret memory, public globals, fatal error paths (`tests/corpus/ct_fatal.c`) --
+
+/// A helper that stores secrets only through a pointer whose memory its caller treats as
+/// secret leaves the rest of memory public: a public global read afterwards stays public.
+/// A branch on the secrets into a handler declared not to return is accepted, the claim
+/// naming it (for the runs that do not end in it).  Still violations: the secret stored into
+/// memory the caller treats as public and then used as an index, a branch on a key byte, a
+/// secret-indexed lookup, an arm that logs a secret before failing, and a handler that
+/// returns.
+fn fatal_and_stores(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_fatal.c");
+    let mut bad = Vec::new();
+    for level in ["-O0", "-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let note = f.constant_time.as_ref().map_or("", |c| c.note.as_str());
+            if n.starts_with("leak_") {
+                if !matches!(f.status, Status::CtViolation(_)) {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if n.starts_with("ct_checked") {
+                let fatal = f.constant_time.as_ref().is_some_and(|c| c.fatal == ["fatal_error"]);
+                if !(f.status == Status::Proved && claim(f) == "proved" && fatal && note.contains("fatal_error")) {
+                    bad.push(format!("  expected constant time but for fatal_error: {line} ({note})"));
+                }
+            } else if n.starts_with("ct_") || n.starts_with("h_") {
+                // (clang -O2 unrolls the rounds with a remainder loop: explored to a bound.)
+                let bounded = cc.name == "clang" && level == "-O2" && matches!(f.status, Status::Bounded(_));
+                if !((f.status == Status::Proved && claim(f) == "proved") || bounded) {
+                    bad.push(format!("  expected constant time: {line}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn fatal_and_stores_gcc() {
+    fatal_and_stores(GCC);
+}
+
+#[test]
+fn fatal_and_stores_clang() {
+    fatal_and_stores(CLANG);
+}

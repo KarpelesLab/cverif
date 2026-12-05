@@ -498,6 +498,42 @@ impl Machine {
         }
     }
 
+    /// The condition `c` of a conditional branch to `target` (else `next`), in a function
+    /// checked as constant time: proved independent of the secrets, unless one arm only leads
+    /// to a function declared not to return (see `ct::Checker::fatal_condition`).  Returns
+    /// that arm (`true`: the target) when there is one.
+    fn ct_branch(
+        &self,
+        ctx: &mut Ctx,
+        image: &Image,
+        c: T,
+        target: u32,
+        next: u32,
+        what: &dyn Fn() -> String,
+    ) -> Option<bool> {
+        let ct = self.ct.as_ref()?;
+        let spec = ct.borrow().spec().clone();
+        let fatal = (spec.leads_to_noreturn(image, target).map(|n| (true, n)))
+            .or_else(|| spec.leads_to_noreturn(image, next).map(|n| (false, n)));
+        match &fatal {
+            Some((_, name)) if ct.borrow_mut().fatal_condition(ctx, c, name) => {}
+            _ => ct.borrow_mut().require(ctx, c, self.pc, crate::ct::Show::Cond, what),
+        }
+        fatal.map(|f| f.0)
+    }
+
+    /// The path took `arm` of a branch whose arm `fatal` only leads to a function declared not
+    /// to return: nothing on it after this bears on a constant-time claim.  (Not inside a
+    /// region whose arms are merged, which runs both.)
+    fn ct_took(&self, ctx: &Ctx, fatal: Option<bool>, arm: bool) {
+        if let Some(ct) = &self.ct
+            && fatal == Some(arm)
+            && ctx.guards.is_empty()
+        {
+            ct.borrow_mut().set_failing();
+        }
+    }
+
     /// Execute an instruction of an IT block whose condition `c` depends on secrets as a select:
     /// both outcomes take the same time, and the path does not fork on a secret.
     fn predicated(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn, c: T) -> R<()> {
@@ -1993,14 +2029,18 @@ impl Machine {
             Op::B { cond: Cond::Al, target } if target == self.pc && self.itstate == 0 => Flow::Exit(Exit::Hang),
             Op::B { cond, target } => {
                 let c = self.cond_term(ctx, cond);
-                if cond != Cond::Al {
-                    self.ct_require(ctx, c, crate::ct::Show::Cond, &|| {
+                let fatal = if cond != Cond::Al {
+                    self.ct_branch(ctx, image, c, target, next, &|| {
                         format!("the condition of the branch `{insn}` depends on secrets")
-                    });
-                }
+                    })
+                } else {
+                    None
+                };
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
-                if ctx.branch(c)? {
+                let taken = ctx.branch(c)?;
+                self.ct_took(ctx, fatal, taken);
+                if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
                     Flow::Next
@@ -2025,12 +2065,14 @@ impl Machine {
                 let zero = ctx.tm.konst(32, 0);
                 let z = ctx.tm.eq(v, zero);
                 let c = if nonzero { ctx.tm.not(z) } else { z };
-                self.ct_require(ctx, c, crate::ct::Show::Cond, &|| {
+                let fatal = self.ct_branch(ctx, image, c, target, next, &|| {
                     format!("the condition of the branch `{insn}` depends on secrets")
                 });
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
-                if ctx.branch(c)? {
+                let taken = ctx.branch(c)?;
+                self.ct_took(ctx, fatal, taken);
+                if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
                     Flow::Next
@@ -2860,7 +2902,27 @@ impl Machine {
                     (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
                 };
                 let c = self.cond_term(ctx, cond);
+                // The last instruction of the block transfers control (a conditional return)
+                // and the code after the block only leads to a function declared not to
+                // return: a branch to that function when the condition fails (see
+                // `ct::Checker::fatal_condition`).
+                let transfers = match insn.op {
+                    Op::Bx { .. } | Op::Blx { .. } | Op::B { .. } | Op::Bl { .. } => true,
+                    Op::LoadMulti { regs, .. } => regs >> 15 & 1 == 1,
+                    Op::Load { rt, .. } => rt == 15,
+                    Op::Dp { rd, .. } => rd == Some(15),
+                    _ => false,
+                };
+                let fatal = match &self.ct {
+                    Some(ct) if self.itstate == 0 && transfers => {
+                        let spec = ct.borrow().spec().clone();
+                        spec.leads_to_noreturn(image, next)
+                            .map(|name| ct.borrow_mut().fatal_condition(ctx, c, &name))
+                    }
+                    _ => None,
+                };
                 let select = match &self.ct {
+                    Some(_) if fatal.is_some() => false,
                     Some(ct) => ct.borrow_mut().it_condition(ctx, c, pc, &insn.op, &|| insn.to_string()),
                     None => false,
                 };
@@ -2880,7 +2942,9 @@ impl Machine {
                     // open a path each, 2^n for n of them, when merging joins them all.)
                     ctx.fork_why = Some(crate::c::exec::MERGEABLE);
                 }
-                if !ctx.branch(c)? {
+                let taken = ctx.branch(c)?;
+                self.ct_took(ctx, fatal.map(|_| false), taken);
+                if !taken {
                     self.pc = next;
                     continue;
                 }

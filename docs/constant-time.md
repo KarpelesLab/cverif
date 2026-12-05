@@ -151,6 +151,20 @@ from these, including values stored to memory and loaded back; after a call that
 secrets, its results, and all of memory unless the callee is checked here and stores nothing
 that depends on its secrets outside its own frame (see below).
 
+**Error paths.**  Firmware checks its secrets and stops on a failure: `ensure(ok)` calls a
+handler declared `_Noreturn` / `__attribute__((noreturn))` (`__fatal_error`, which then drives
+a display).  A run that calls such a function never returns and has no time to compare, so the
+claim is made for the runs that return: a conditional branch (or a conditional return ending an
+IT block) one of whose arms only leads to a call to a function the source declares not to
+return (straight-line code, unconditional branches followed, no other call) need not have a
+condition independent of the secrets, and nothing on that arm or in the handler is checked.
+Two runs that both return take the branch the same way.  What the failure reveals is that it
+happened, which the run shows anyway; when the condition may depend on the secrets, the result
+says so: `[constant time, for the runs that do not end in __fatal_error (whether they do may
+depend on the secrets)]` (`"unless_ends_in"` in the JSON), and callers whose claims rest on such
+a function say it too.  An arm that does anything observable before failing (logs a value,
+calls another function) and a handler that is not declared noreturn are checked as before.
+
 ## Results
 
 ```
@@ -213,7 +227,14 @@ it secrets a violation, a false alarm for the others but never a wrong proof.
 
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;
-its results are secret.  Any other call given secrets (a callee that stores one in a public
+its results are secret.  So does a callee that stores such values only into a secret object or
+through pointer parameters whose memory it was checked as secret (a field routine writing its
+result into a secret big number), for a call that marks the memory of each of those arguments
+secret: the bytes it changed are in memory the caller already treats as secret, and a public
+global read after the call (a clock, a round count) stays public.  A call that passes public
+memory for such a parameter (the helper being checked for the union of what its callers give
+it) takes it as storing secrets anywhere, as below.  Bytes at a fixed address in a part of the
+image that is not writable (constants in flash) are never secret.  Any other call given secrets (a callee that stores one in a public
 object or through a pointer it is given, a function whose code is not here, `memcpy` given
 secret bytes) makes all of memory secret from then on.  Which callees store secrets is what
 their own checks say; a caller verified on the assumption that a callee does not is verified

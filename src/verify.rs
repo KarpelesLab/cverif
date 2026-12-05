@@ -4095,10 +4095,12 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     cx.cut_points = ctl.c_cuts.iter().any(|&c| crate::c::exec::point_parts(c).1 > 0);
     cx.cut_chains = ctl.chains.to_vec();
     cx.cut_stop = stop;
-    if ctl.init.is_none()
-        && let Some(ct) = &job.ct
-    {
-        ct.borrow_mut().begin_entry(ctx);
+    if let Some(ct) = &job.ct {
+        // (Whatever the last path or segment ended in.)
+        ct.borrow_mut().begin_path();
+        if ctl.init.is_none() {
+            ct.borrow_mut().begin_entry(ctx);
+        }
     }
     cx.cut_only = ctl.prefix;
     cx.revisit_watch = ctl.revisit.to_vec();

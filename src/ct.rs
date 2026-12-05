@@ -262,6 +262,9 @@ pub struct Spec {
     /// Functions with code in the image that may leave secrets in memory (see
     /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
     dirty: HashSet<String>,
+    /// Functions with code in the image that store secrets only into memory behind some of
+    /// their pointer parameters marked secret (by position; see [`Checker::dirty_params`]).
+    dirty_params: HashMap<String, BTreeSet<usize>>,
     /// Functions with code in the image that a call giving them secrets has checked as constant
     /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
     /// `--no-ct-callees`.
@@ -272,6 +275,11 @@ pub struct Spec {
     public: Vec<(u32, u32)>,
     /// Loaded parts of the image.
     image: Vec<(u32, u32)>,
+    /// Loaded parts of the image that are not writable (flash).
+    rom: Vec<(u32, u32)>,
+    /// Functions of the image declared `_Noreturn` / `noreturn`, by address (Thumb bit
+    /// clear), with their names.
+    noreturn: HashMap<u32, String>,
     /// Secret objects whose contents the analysis cannot treat as unknown.
     readonly: Vec<String>,
 }
@@ -389,15 +397,25 @@ impl Spec {
             .iter()
             .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
             .collect();
+        let rom = (image.segments.iter())
+            .filter(|s| !s.writable)
+            .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
+            .collect();
+        let noreturn = (prog.noreturn.iter())
+            .filter_map(|n| Some((image.func(n)?.addr & !1, n.to_string())))
+            .collect();
         Some(Spec {
             timing: Timing::of(&image.profile),
             funcs,
             memory: HashSet::new(),
             dirty: HashSet::new(),
+            dirty_params: HashMap::new(),
             bodies: None,
             objects,
             public,
             image: image_ranges,
+            rom,
+            noreturn,
             readonly,
         })
     }
@@ -438,6 +456,62 @@ impl Spec {
         let mut s = self.clone();
         s.dirty.extend(dirty.iter().cloned());
         s
+    }
+
+    /// The pointer parameters (by position) behind which a call to `name`, given secrets, may
+    /// store values that depend on them, where that is all it may leave in memory (see
+    /// [`Checker::dirty_params`]).
+    pub fn dirty_params(&self, name: &str) -> Vec<usize> {
+        self.dirty_params
+            .get(name)
+            .map_or_else(Vec::new, |s| s.iter().copied().collect())
+    }
+
+    /// The same, with the functions of `params` taken to store secrets behind those of their
+    /// pointer parameters.
+    pub fn with_dirty_params(&self, params: &HashMap<String, BTreeSet<usize>>) -> Spec {
+        let mut s = self.clone();
+        for (n, p) in params {
+            s.dirty_params.entry(n.clone()).or_default().extend(p.iter().copied());
+        }
+        s
+    }
+
+    /// Does the code at `start` only lead to a call to a function declared not to return?
+    /// Straight-line code (anything that does not transfer control, unconditional branches
+    /// followed) up to a `BL` to such a function: its name.  A conditional branch, an IT
+    /// block, any other call, a return or a computed jump answers no.
+    pub fn leads_to_noreturn(&self, image: &Image, start: u32) -> Option<String> {
+        if self.noreturn.is_empty() {
+            return None;
+        }
+        let mut a = start & !1;
+        for _ in 0..64 {
+            let insn = image
+                .read(a, 4)
+                .or_else(|| image.read(a, 2))
+                .and_then(|b| crate::thumb::decode::decode(b, a, false))?;
+            let pc = |r: Option<u8>| r == Some(15);
+            match insn.op {
+                Op::Bl { target } => return self.noreturn.get(&(target & !1)).cloned(),
+                Op::B {
+                    cond: crate::thumb::decode::Cond::Al,
+                    target,
+                } => {
+                    a = target;
+                    continue;
+                }
+                Op::Dp { rd, .. } if !pc(rd) => {}
+                Op::ShiftReg { rd, .. } | Op::Movt { rd, .. } | Op::Adr { rd, .. } | Op::Mul { rd, .. } if rd != 15 => {
+                }
+                Op::Load { rt, .. } if rt != 15 => {}
+                Op::Store { .. } | Op::StoreDual { .. } | Op::StoreMulti { .. } => {}
+                Op::LoadDual { rt, rt2, .. } if rt != 15 && rt2 != 15 => {}
+                _ => return None,
+            }
+            a = a.wrapping_add(insn.len as u32);
+        }
+        None
     }
 
     /// The same, with the functions of `need` marked constant time for (at least) the secrets
@@ -494,6 +568,11 @@ impl Spec {
             callees: BTreeSet::new(),
             needs: BTreeMap::new(),
             dirty: false,
+            dirty_params: BTreeSet::new(),
+            base_params: HashMap::new(),
+            last_pointees: Vec::new(),
+            fatal: BTreeSet::new(),
+            failing: false,
             assumed_clean: BTreeSet::new(),
             unsupported: None,
             steps: false,
@@ -541,6 +620,9 @@ impl Spec {
             }
             if mark.pointee {
                 c.bases.extend(leaves.iter().copied());
+                for &l in &leaves {
+                    c.base_params.insert(l, i);
+                }
             }
         }
         // Checked for a caller that may have left secrets anywhere in memory: every byte the
@@ -642,6 +724,21 @@ pub struct Checker {
     /// depends on the secrets outside its own frame, or called a function given secrets that
     /// may (see [`Checker::stored`]).
     pub dirty: bool,
+    /// Where the function stores values that depend on the secrets only behind pointer
+    /// parameters whose memory is secret (and not `dirty`): their positions.  A caller that
+    /// marks the memory of each of them secret has no new secret in its memory after the
+    /// call (see [`Checker::secret_store_to`]).
+    pub dirty_params: BTreeSet<usize>,
+    /// The parameter (position) each symbol of `bases` stands for.
+    base_params: HashMap<T, usize>,
+    /// What the last [`Checker::call_body`] marked as pointing to secret memory, by argument.
+    last_pointees: Vec<bool>,
+    /// Functions declared not to return that the code calls after a branch on a condition
+    /// that may depend on the secrets (see [`Checker::fatal_condition`]): the claim is for
+    /// the runs that do not end in them.
+    pub fatal: BTreeSet<String>,
+    /// This path ends in a function declared not to return: no obligation on what follows.
+    failing: bool,
     /// Functions given secrets that were taken not to leave secrets in memory: the result
     /// rests on their checks saying so.
     pub assumed_clean: BTreeSet<String>,
@@ -671,6 +768,9 @@ impl Checker {
 
     /// Nothing more to learn on this path.
     fn done(&self) -> bool {
+        if self.failing {
+            return true;
+        }
         if self.provisional {
             self.prov_fail.is_some() || self.violation.is_some()
         } else {
@@ -783,6 +883,18 @@ impl Checker {
     fn load_secret(&mut self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
         if m >= UNINIT_EPOCH {
             return false;
+        }
+        // Bytes at a fixed address in a part of the image that is not writable are the image's,
+        // whatever was stored since: no secret, unless they belong to a secret object (which
+        // makes the function unsupported anyway, see `Spec::readonly`).
+        if let Some(k) = ctx.tm.as_const(a) {
+            let (k, end) = (k as u32, (k as u32).wrapping_add(size));
+            if end > k
+                && self.spec.rom.iter().any(|&(lo, hi)| k >= lo && end <= hi)
+                && !self.spec.objects.iter().any(|o| k < o.1 && end > o.0)
+            {
+                return false;
+            }
         }
         if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
             return true;
@@ -1159,6 +1271,7 @@ impl Checker {
                 pointee: self.points_secret(ctx, v),
             };
         }
+        self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
         // (With secret objects, the callee may read them whatever it is given.)
         if need.is_empty() && self.spec.objects.is_empty() {
             return false;
@@ -1201,8 +1314,98 @@ impl Checker {
     /// makes the function one that may leave secrets in memory for its callers.
     pub fn stored(&mut self, ctx: &mut Ctx, addr: T, val: T) {
         if !self.dirty && ctx.region(addr).is_none() && self.mentions(ctx, val) {
-            self.dirty = true;
+            self.secret_store_to(ctx, addr);
         }
+    }
+
+    /// A value that depends on the secrets is stored at `addr`, outside the function's frame.
+    /// Into a secret object: nothing more is secret than was (every caller treats the object
+    /// as secret).  Through a pointer parameter whose memory is secret (the address is
+    /// computed from it and from nothing else secret): that parameter joins `dirty_params`.
+    /// Anywhere else: the function is `dirty`.
+    ///
+    /// Soundness.  A caller takes the call to leave memory as it found it only if it marked
+    /// the memory of every parameter in the callee's `dirty_params` secret for this call (see
+    /// `verify::ct_hooks::ct_event`): the bytes the callee changed are then in memory the
+    /// caller already treats as secret, told by its address (the argument points into it,
+    /// as the term shows, and an access through the parameter stays within the object it
+    /// points to, the source having defined behaviour), and nothing the caller treats as
+    /// public changed.  A caller that did not mark one of them, because the callee was
+    /// checked for the union of what its callers give it, takes the callee as `dirty`: all of
+    /// memory secret after the call, as before.  The caller itself then stored secrets
+    /// through its argument: the same rule applies to it, with that argument as the address.
+    pub fn secret_store_to(&mut self, ctx: &mut Ctx, addr: T) {
+        if self.dirty || ctx.region(addr).is_some() {
+            return;
+        }
+        let leaves = sym_leaves(ctx, addr);
+        let based: Vec<T> = leaves.iter().copied().filter(|l| self.bases.contains(l)).collect();
+        if based.is_empty() {
+            // A fixed offset into a secret object (and nothing else that is a pointer).
+            let (terms, k) = ctx.tm.linear(addr);
+            let k = k as u32;
+            if terms.is_empty() && self.spec.objects.iter().any(|o| k >= o.0 && k < o.1) {
+                return;
+            }
+            self.dirty = true;
+            return;
+        }
+        let params: BTreeSet<usize> = based.iter().filter_map(|l| self.base_params.get(l).copied()).collect();
+        // (Exactly one parameter's memory, the address otherwise built of public values.)
+        let others_secret = leaves
+            .iter()
+            .any(|l| !self.bases.contains(l) && self.secret.contains(l));
+        if params.len() != 1
+            || based.len() != based.iter().filter(|l| self.base_params.contains_key(l)).count()
+            || others_secret
+        {
+            self.dirty = true;
+            return;
+        }
+        self.dirty_params.extend(params);
+    }
+
+    /// What the last call given secrets marked, per argument, as pointing to secret memory.
+    pub fn last_pointees(&self) -> &[bool] {
+        &self.last_pointees
+    }
+
+    /// The code branches on `c` to an arm that only leads to a call to `name`, a function
+    /// declared not to return (a fatal error handler: `ensure` → `__fatal_error`).  Returns
+    /// whether the branch is accepted without its condition being proved independent of the
+    /// secrets; where it may depend on them, `name` is recorded and the claim becomes one
+    /// about the runs that do not end in such a function.
+    ///
+    /// Soundness.  A run that takes that arm calls `name` and never returns: it has no time
+    /// to compare.  The claim, two runs with the same public inputs take the same time,
+    /// is made for the runs that return; for two such runs the branch goes the same way
+    /// (the other way ends in `name`), so both follow the same path through it.  What the
+    /// failure reveals is that it happened, which the run shows anyway by not returning; the
+    /// report names the functions so that the weaker claim is visible (`fatal`).
+    pub fn fatal_condition(&mut self, ctx: &mut Ctx, c: T, name: &str) -> bool {
+        if self.done() {
+            return true;
+        }
+        if !self.independent(ctx, c) {
+            self.fatal.insert(name.to_string());
+        }
+        true
+    }
+
+    /// The path follows an arm that only leads to a function declared not to return, or calls
+    /// one: nothing after this point bears on the time of a run that returns.
+    pub fn set_failing(&mut self) {
+        self.failing = true;
+    }
+
+    /// See [`Checker::set_failing`].
+    pub fn failing(&self) -> bool {
+        self.failing
+    }
+
+    /// A path or a segment of one starts.
+    pub fn begin_path(&mut self) {
+        self.failing = false;
     }
 
     /// A call to a function whose code is checked here (see [`Checker::call_body`]) was
@@ -1252,6 +1455,7 @@ impl Checker {
     /// A path from the function entry starts.
     pub fn begin_entry(&mut self, ctx: &mut Ctx) {
         self.provisional = false;
+        self.failing = false;
         if self.secret != self.entry.0 || self.epochs != self.entry.1 || self.from != self.entry.2 {
             self.secret = self.entry.0.clone();
             self.epochs = self.entry.1.clone();
@@ -1264,6 +1468,7 @@ impl Checker {
     /// `fresh` and the world-memory snapshot `world` (if any) are secret.
     pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>) {
         self.provisional = true;
+        self.failing = false;
         self.steps = true;
         let mut secret = self.entry.0.clone();
         secret.extend(fresh.iter().copied());
@@ -1527,6 +1732,11 @@ pub struct Outcome {
     pub checked_for: Vec<String>,
     /// The function may leave secrets in memory (see [`Checker::dirty`]).
     pub dirty: bool,
+    /// Pointer parameters behind which it may store secrets (see [`Checker::dirty_params`]).
+    pub dirty_params: Vec<usize>,
+    /// Functions declared not to return whose call may depend on the secrets (see
+    /// [`Checker::fatal_condition`]): the claim is for the runs that do not end in them.
+    pub fatal: Vec<String>,
     /// Callees taken not to leave secrets in memory (see [`Checker::assumed_clean`]).
     pub assumed_clean: Vec<String>,
     /// Instructions were executed as selects and the equivalence proof did not succeed: its
