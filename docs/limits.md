@@ -66,9 +66,6 @@ link back.
   writes through it (a syntactic analysis that errs towards "kept"); a
   compiler that proves more than that about a callee may release the local
   earlier than the model allows, which shows as a false `MISMATCH`.
-- A library `memcpy`/`memset` into a local is taken to be able to change any
-  global memory, so a value the compiler keeps across it instead of loading
-  it again is a false `MISMATCH` (seen once, GCC for Cortex-M0+).
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a
