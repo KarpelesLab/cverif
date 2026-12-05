@@ -88,7 +88,8 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
     Some(out)
 }
 
-fn check(obj: &Path, joins: bool) -> Report {
+/// `only`: the functions to verify (all when empty).
+fn check(obj: &Path, joins: bool, only: &[&str]) -> Report {
     let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
@@ -97,6 +98,7 @@ fn check(obj: &Path, joins: bool) -> Report {
         built.jobs = 2;
         built.work_limit = 30_000;
         built.joins = joins;
+        built.only = only.iter().map(|n| n.to_string()).collect();
         built
     };
     verify(&prog, &image, &opts)
@@ -152,8 +154,8 @@ fn joined_paths_are_proved() {
             };
             ran += 1;
             loop_build |= (tc.name, *level) == LOOP_PROVED;
-            let with = check(&obj, true);
-            let without = check(&obj, false);
+            let with = check(&obj, true, &[]);
+            let without = check(&obj, false, &[]);
             eprintln!("{} {level}:", tc.name);
             for name in FUNCS {
                 let (a, b) = (func(&with, name), func(&without, name));
@@ -223,7 +225,12 @@ fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
             eprintln!("skipping: {} {level} cannot build", tc.name);
             continue;
         };
-        let r = check(&obj, true);
+        // (The functions looked at below only: the changed one and those proved everywhere.)
+        let mut only = EVERYWHERE.to_vec();
+        if !only.contains(&name) {
+            only.push(name);
+        }
+        let r = check(&obj, true, &only);
         for f in &r.funcs {
             if f.name == name {
                 eprintln!("{} {level} mutant {mutant}: {name} is {:?}", tc.name, f.status);

@@ -107,13 +107,15 @@ impl Toolchain {
 }
 
 /// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
-fn check(obj: &Path, src: &Path) -> Report {
+/// `only`: the functions to verify (all when empty).
+fn check(obj: &Path, src: &Path, only: &[&str]) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.work_limit = 30_000;
         built.jobs = 2;
+        built.only = only.iter().map(|n| n.to_string()).collect();
         built
     };
     verify(&prog, &image, &opts)
@@ -193,7 +195,7 @@ fn dispatch_loops_are_proved_or_bounded() {
     for_each(&cfgs, |&(tc, level)| {
         let src = corpus("dispatch.c");
         let obj = tc.try_compile(&src, level, &[]).expect("compile");
-        let r = check(&obj, &src);
+        let r = check(&obj, &src, &[]);
         let mut bad = Vec::new();
         for f in &r.funcs {
             if !acceptable(&f.status) {
@@ -236,7 +238,9 @@ fn dispatch_mutants_are_never_proved(tc: Toolchain) {
         let src = corpus("dispatch.c");
         let flag = format!("-DMUTANT={n}");
         let obj = tc.try_compile(&src, level, &[&flag]).expect("compile");
-        let r = check(&obj, &src);
+        // (Only the function the mutant changes is looked at: the others, `vm_exc` above all,
+        // are not verified again for every mutant.)
+        let r = check(&obj, &src, &[name]);
         let mut bad = Vec::new();
         match r.funcs.iter().find(|f| f.name == name) {
             Some(f) if f.status == Status::Proved => {
