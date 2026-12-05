@@ -4654,13 +4654,19 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 // expands the same copy inline elsewhere.  (Applying the routine's effect to
                 // the binary is what the call does either way: which comparison is made
                 // decides only whether the code is found equal, never that it is.)
-                let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name))
-                    .then(|| {
-                        let n = ctx.unique_value(m.regs[2])?;
-                        (cx.inline_mem.iter().enumerate())
-                            .position(|(i, x)| x.0 == k && x.1 == name && x.2 == n && !inline_taken.contains(&i))
-                    })
-                    .flatten();
+                // (The length is asked of the solver only where the source made such a call
+                // here: every other call of the same name as the source's next event is matched
+                // as the call it is, without a query whose cost and model would change how the
+                // rest of the path is explored.)
+                let candidate =
+                    |i: usize, x: &(usize, &str, u64)| x.0 == k && x.1 == name && !inline_taken.contains(&i);
+                let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name)
+                    && cx.inline_mem.iter().enumerate().any(|(i, x)| candidate(i, x)))
+                .then(|| {
+                    let n = ctx.unique_value(m.regs[2])?;
+                    (cx.inline_mem.iter().enumerate()).position(|(i, x)| candidate(i, x) && x.2 == n)
+                })
+                .flatten();
                 if let Some(i) = inlined
                     && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                 {
