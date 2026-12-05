@@ -460,7 +460,11 @@ head's test, also inside a callee the binary has inline). The relation is a conj
 of guesses, each of which the base case and the step must prove: a machine
 location equals a source variable or expression, or is a linear function of
 one or two of them (an array walked by a pointer, an index kept as the
-distance between two pointers, an end pointer, a count running down), or a
+distance between two pointers, an end pointer, a count running down, a
+pointer that walks an array backwards down to its base, `base + 4 * (n - i)`
+with `n` a parameter), the value of an expression of the source (a byte of a
+table of bit fields at `block / 4`, which the binary read for the loop's test
+and keeps for the next iteration), or a
 fact the binary relies on: the tag a rotated loop tested before its head
 where the source tests it after (`x & 3 == 0` of a pointer it follows), a
 signed bound that is not negative where the binary halves it by a shift,
@@ -472,7 +476,12 @@ for null, in an inline helper inside the loop).
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the
-binary keeps it. A loop whose memory accesses the prover cannot tell apart
+binary keeps it. A store `p[i]` through a pointer the function was given is
+in the object `p` points into whatever `i` is (C11 6.5.6p8), so it does not
+reach such a local even where the step starts with `i` unknown; and an
+unsigned count computed for pointer arithmetic (`n - 1 - i`) moves the
+pointer by less than `PTRDIFF_MAX` bytes, read with a sign as the compilers
+do. A loop whose memory accesses the prover cannot tell apart
 within the budget is not proved, nor is one whose exit test the compiler
 replaced by a comparison of pointers that is only equivalent because no
 object is larger than half the address space. An attempt that runs out of

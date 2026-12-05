@@ -295,3 +295,39 @@ too_short:
 too_long:
     raise_value_error("long");
 }
+
+/* gc_free: a table of two-bit entries, four to a byte, freed from a block on while the next
+   is a tail.  gcc -O2 keeps the byte it tested for the next block in a register and clears
+   the entry in it, where the source reads the table again: the register holds
+   `table[block / 4]`, which the binary computes as `x >> 6` from the pointer. */
+typedef struct {
+    unsigned char *alloc_table;
+    size_t last_free;
+    unsigned char *pool;
+} heap_t;
+
+extern heap_t heap;
+
+#define KIND(b) ((heap.alloc_table[(b) / 4] >> (2 * ((b) & 3))) & 3)
+
+void heap_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    size_t block = ((unsigned char *)ptr - heap.pool) / (4 * sizeof(void *));
+    if (block / 4 < heap.last_free) {
+        heap.last_free = block / 4;
+    }
+    do {
+#if MUTANT == 16
+        heap.alloc_table[block / 4] &= ~(1 << (2 * (block & 3)));
+#else
+        heap.alloc_table[block / 4] &= ~(3 << (2 * (block & 3)));
+#endif
+        block += 1;
+#if MUTANT == 17
+    } while (KIND(block) == 2 && block != 9);
+#else
+    } while (KIND(block) == 2);
+#endif
+}

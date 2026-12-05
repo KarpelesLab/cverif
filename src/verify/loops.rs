@@ -1122,6 +1122,8 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
             if ctx.tm.width(x) != ctx.tm.width(y) {
                 return None;
             }
+            let w = ctx.tm.width(x) as u64;
+            let signed = p.is_signed(a.ty);
             Some(match op {
                 BinOp::Add => ctx.tm.add(x, y),
                 BinOp::Sub => ctx.tm.sub(x, y),
@@ -1129,6 +1131,16 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
                 BinOp::And => ctx.tm.and(x, y),
                 BinOp::Or => ctx.tm.or(x, y),
                 BinOp::Xor => ctx.tm.xor(x, y),
+                // (by a constant the operation is defined for, as `simple` admits them)
+                BinOp::Div if !signed && ctx.tm.as_const(y).is_some_and(|c| c != 0) => ctx.tm.udiv(x, y),
+                BinOp::Shl if ctx.tm.as_const(y).is_some_and(|c| c < w) => ctx.tm.shl(x, y),
+                BinOp::Shr if ctx.tm.as_const(y).is_some_and(|c| c < w) => {
+                    if signed {
+                        ctx.tm.ashr(x, y)
+                    } else {
+                        ctx.tm.lshr(x, y)
+                    }
+                }
                 _ => return None,
             })
         }
@@ -1151,6 +1163,15 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
     }
 }
 
+/// The value of a constant operand, through conversions.
+fn const_operand(e: &Expr) -> Option<u64> {
+    match &e.kind {
+        EK::Const(c) => Some(*c),
+        EK::Cast(x) => const_operand(x),
+        _ => None,
+    }
+}
+
 /// Expressions of the function whose value the machine code may keep in a register or a stack
 /// slot across the iterations of a loop: every side-effect-free subexpression that is more than
 /// a variable or a constant, and the address of whatever is read through a pointer.
@@ -1163,6 +1184,8 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
             EK::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
                 simple(p, a) && simple(p, b)
             }
+            // (an index into a table of bit fields: `block / 4`, `bits >> shift`)
+            EK::Bin(BinOp::Div | BinOp::Shl | BinOp::Shr, a, b) => simple(p, a) && const_operand(b).is_some(),
             EK::PtrAdd(a, b, _) => simple(p, a) && simple(p, b),
             // (`!flag` passed on, as a tail call that turns into a loop does with a negated
             // parameter: the machine code keeps the negation in a register)
@@ -2836,6 +2859,7 @@ fn build_cut_in(
     }
     let mut asks = 0;
     let mut pinned_asks = 0;
+    let mut val_asks = 0;
     for (i, l) in m_locs.iter_mut().enumerate() {
         let w = l.width();
         let steady = mv2.as_ref().is_none_or(|v| v[i] == mv1[i]);
@@ -3037,8 +3061,20 @@ fn build_cut_in(
                     if !matches!(view, View::Same | View::Zext | View::Sext) {
                         continue;
                     }
-                    if apply_view(ctx, v1, view, w) != Some(mv1[i]) || ctx.tm.as_const(mv1[i]).is_some() {
+                    if ctx.tm.as_const(mv1[i]).is_some() {
                         continue;
+                    }
+                    // (Or not the same term: the binary computed the address another way, a
+                    // byte index as `x >> 6` where the source has `x / 16 / 4`.)
+                    match apply_view(ctx, v1, view, w) {
+                        Some(t1) if t1 == mv1[i] => {}
+                        Some(t1) if val_asks < 32 && ctx.tm.as_const(t1).is_none() => {
+                            val_asks += 1;
+                            if !same_on_path(ctx, ex, t1, mv1[i]) {
+                                continue;
+                            }
+                        }
+                        _ => continue,
                     }
                     let also = match (&ev2, &mv2) {
                         (Some(e2), Some(m2)) => match e2[k].and_then(|v| apply_view(ctx, v, view, w)) {
