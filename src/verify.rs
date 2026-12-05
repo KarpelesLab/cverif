@@ -3955,6 +3955,8 @@ struct SegInit {
     m_mem: Mem,
     /// What else is known of the start state (see `loops::start_state`).
     also: Vec<T>,
+    /// What else is known of it in the compilers' model of the language (`Ctx::model`).
+    model: Vec<T>,
     /// Prefix of the symbols standing for unknown flags.
     tag: String,
     /// Locals of the source that external code can reach at the start, and where the binary
@@ -4129,6 +4131,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         Some(init) => {
             ctx.pc.extend_from_slice(&init.also);
+            for &f in &init.model {
+                ctx.assume_model(f)?;
+            }
             cx.mem = init.c_mem.clone();
             let dyn_out = init.dyns.iter().filter(|d| d.exposed).map(|d| d.obj.base);
             cx.set_escaped(init.exposed.iter().map(|e| e.base).chain(dyn_out).collect());

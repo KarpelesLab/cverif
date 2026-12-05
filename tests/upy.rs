@@ -792,6 +792,61 @@ fn dead_locals_free_their_storage() {
     }
 }
 
+/// A loop after a store through a pointer argument: in every round, the pointer is still apart
+/// from what the loop reads where the code before the loop showed it to be (`loops::
+/// input_facts`), and a binary that differs where it is not is still a difference.
+#[test]
+fn what_the_inputs_are_holds_in_every_round() {
+    use cverif::c::exec::Aliasing;
+    // (mutant, function, aliasing rules, whether the difference is found rather than only
+    // not proved)
+    const MUTANTS: [(u32, &str, &[Aliasing], bool); 4] = [
+        // the length read before the store: only the rules on types rule out the overlap
+        (1, "stats_static", &[Aliasing::Off], true),
+        // a wrong constant in a local table
+        (2, "stats_local", &[Aliasing::Compiler], true),
+        // a difference far into the loop, beyond the paths explored
+        (3, "stats_sum", &[Aliasing::Compiler], false),
+        // the store moved after the reads of bytes that may be its own
+        (4, "stats_param", &[Aliasing::Compiler, Aliasing::Standard], true),
+    ];
+    let mode = |aliasing| {
+        let mut built = budget();
+        built.aliasing = aliasing;
+        built
+    };
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("inputs.c {} {level}", tc.name);
+            let r = check(&tc.compile("inputs.c", level), &["inputs.c"], budget());
+            // (clang -O2 unrolls the loops over the table: proved with a larger budget)
+            let bounded: &[&str] = match (tc.cc, *level) {
+                (CLANG, "-O2") => &["stats_static", "stats_local"],
+                _ => &[],
+            };
+            all_proved(&r, &ctx, bounded);
+            for (n, name, modes, found) in MUTANTS {
+                let found = found && !bounded.contains(&name);
+                let obj = tc.compile_with("inputs.c", level, &format!("MUTANT={n}"));
+                for &aliasing in modes {
+                    let r = check(&obj, &["inputs.c"], mode(aliasing));
+                    // (A wrong entry of the local table may be reported as unsupported: the
+                    // source's read of it at an index it does not bound syntactically has the
+                    // never-written bytes past its end as a choice, see `prove_eq`.)
+                    let s = status(&r, name);
+                    assert!(
+                        matches!(s, Status::Mismatch(_))
+                            || (n == 2 && matches!(s, Status::Unsupported(_)))
+                            || (!found && matches!(s, Status::Bounded(_))),
+                        "{ctx} {aliasing:?}: mutant {n} in {name}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A callee whose source never returns zero: a caller's compiler that sees it drops the test
 /// of the result, and so does the comparison of the call.  A callee that may return zero
 /// gives nothing of the kind.

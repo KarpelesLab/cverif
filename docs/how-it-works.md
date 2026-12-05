@@ -472,7 +472,11 @@ a state variable that stays within the constants it is given or compared
 with (also one toggled or reflected about a constant, `q = 3 - q`, as a
 scanner's quote state is), a pointer the source dereferenced before the loop
 and keeps through it that is not null (the compiler drops a later test of it
-for null, in an inline helper inside the loop).
+for null, in an inline helper inside the loop), or what the code before the
+loop tested or assumed of the function's inputs alone (that the pointer it stored
+through before the loop is apart from the fields of a global the loop reads,
+or from the constants the loop looks up: without that, every read of the
+loop could be that store's bytes).
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the

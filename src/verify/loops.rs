@@ -473,6 +473,10 @@ struct Cut {
     /// Facts about the values of the locations (see `VFact`).
     vfacts: Vec<VFact>,
     fail_vfacts: BTreeSet<usize>,
+    /// Conditions on the function's inputs alone (see `input_facts`), and whether each is one
+    /// of the compilers' model of the language (`Ctx::model`).
+    inputs: Vec<(T, bool)>,
+    fail_inputs: BTreeSet<usize>,
     /// The base case stops the source at the first of its arrivals that agrees with the
     /// machine's first arrival in the value of an induction variable, not after `lead` arrivals.
     sync: bool,
@@ -565,6 +569,7 @@ impl Cut {
             || !self.fail_m.is_empty()
             || !self.fail_facts.is_empty()
             || !self.fail_vfacts.is_empty()
+            || !self.fail_inputs.is_empty()
             || self.fail_pred
             || self.fail_world
             || self.grew
@@ -580,6 +585,7 @@ impl Cut {
             m: self.fail_m.clone(),
             facts: self.fail_facts.clone(),
             vfacts: self.fail_vfacts.clone(),
+            inputs: self.fail_inputs.clone(),
             pred: self.fail_pred,
             world: self.fail_world,
             ct_c: self.ct_fail_c.clone(),
@@ -595,6 +601,7 @@ impl Cut {
         self.fail_m = r.m;
         self.fail_facts = r.facts;
         self.fail_vfacts = r.vfacts;
+        self.fail_inputs = r.inputs;
         self.fail_pred = r.pred;
         self.fail_world = r.world;
         self.ct_fail_c = r.ct_c;
@@ -609,6 +616,7 @@ struct Refutations {
     m: BTreeSet<(usize, usize)>,
     facts: BTreeSet<usize>,
     vfacts: BTreeSet<usize>,
+    inputs: BTreeSet<usize>,
     pred: bool,
     world: bool,
     ct_c: BTreeSet<usize>,
@@ -1533,6 +1541,9 @@ struct Explored {
     /// How many of `known`, from the start, are the path condition (the rest are the
     /// assumptions the source's operations make, such as the alignment of what it reads).
     pc_len: usize,
+    /// Those of the assumptions that hold in the compilers' model of the language (see
+    /// `Ctx::model`).
+    model: Vec<T>,
     /// Where the binary kept the locals external code could reach on that path.
     bound: Vec<(T, i64, u32)>,
     /// The same for objects of dynamic size: (object, address, size).
@@ -1894,6 +1905,7 @@ fn explore_paths(
         pc_len,
         bound: end.bound,
         bound_dyn: end.bound_dyn,
+        model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
         asked: Default::default(),
     })
 }
@@ -2096,6 +2108,7 @@ fn explore_prefix_paths(
             pc_len,
             bound: end.bound,
             bound_dyn: end.bound_dyn,
+            model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
             asked: Default::default(),
         };
         if sample || best_pair(&ex, &loops[li].cands, 1, true, &|_, _| false).is_some_and(|b| b.0.0 >= 2) {
@@ -3362,6 +3375,8 @@ fn build_cut_in(
         fail_facts: BTreeSet::new(),
         vfacts,
         fail_vfacts: BTreeSet::new(),
+        inputs: input_facts(ctx, job, ex, c1),
+        fail_inputs: BTreeSet::new(),
         sync: plan.sync,
         c_steps,
         finish: false,
@@ -3508,6 +3523,71 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
 /// the low bits of a location that changes by a multiple of a power of two (alone, or its
 /// distance to one that does not change).
 #[allow(clippy::too_many_arguments)]
+/// Most conditions on the inputs a cut point carries (see `input_facts`).
+const INPUT_FACTS: usize = 16;
+
+/// Conditions on the function's inputs alone that held on the explored path when the source
+/// first arrived (branch conditions, and the assumptions its operations made, such as that a
+/// pointer it stored through is apart from an object it read, or from the constants): guesses
+/// at facts of every arrival.
+///
+/// A condition qualifies when it is built from the registers the function was entered with
+/// and from loads of world memory as it was at entry (snapshot 0) at fixed addresses, and from
+/// nothing else: no unknown of a call, of a step, or of private memory.  Such a condition means the same thing
+/// at every point of every execution, since nothing the function does changes its inputs.
+///
+/// Sound as every fact of the relation: each is proved at every arrival of the base case
+/// (`arrive`; one that some arrival does not show is dropped, and the round repeated), so
+/// it holds at the first arrival of every execution (or the arrival's behaviour is undefined,
+/// for an assumption the source's operations make).  The step assumes it of its start state
+/// (`start_state`), and since it only speaks of the inputs it still holds, unchanged, at the
+/// step's arrival (where `arrive` finds it among what the path assumed).  Without such facts a
+/// step forgets what the code before the loop told about its inputs: the store before a loop
+/// through a pointer the source then had to keep apart from what the loop reads is, in the
+/// step, a store that may have landed anywhere, and every read of the loop is a choice.  A
+/// condition of the compilers' model of the language (`Ctx::model`) stays one in the step, so
+/// that a proof that needs it says so.
+fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, bool)> {
+    use crate::term::Node;
+    let mut entry: HashSet<T> = job.regs.iter().chain(job.fregs.iter()).copied().collect();
+    entry.extend(job.args.iter().copied());
+    entry.extend(job.stack_args.iter().map(|a| a.1));
+    entry.insert(job.lr0);
+    let only_inputs = |t: T| {
+        let mut seen: HashSet<T> = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match ctx.tm.node(x) {
+                Node::Sym(_) if !entry.contains(&x) => return false,
+                // (a load through a pointer loaded in turn is mostly a step of a walk the
+                // path made, along a list, say, which other paths make further)
+                Node::Load(m, a) if *m != 0 || ctx.tm.as_const(*a).is_none() => return false,
+                _ => {}
+            }
+            crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+        }
+        true
+    };
+    // (what the path knew when the source arrived, not what it learnt later on)
+    let (pcs, ubs) = at.known;
+    let ub = ex.pc_len..ex.known.len();
+    let arrived = (ex.known.iter().take(pcs.min(ex.pc_len))).chain(ex.known[ub].iter().take(ubs));
+    let mut out: Vec<(T, bool)> = Vec::new();
+    for &f in arrived {
+        if out.len() >= INPUT_FACTS {
+            break;
+        }
+        if ctx.tm.width(f) != 1 || ctx.tm.as_const(f).is_some() || out.iter().any(|o| o.0 == f) || !only_inputs(f) {
+            continue;
+        }
+        out.push((f, ex.model.contains(&f)));
+    }
+    out
+}
+
 fn guess_vfacts(
     ctx: &mut Ctx,
     job: &Job,
@@ -4224,6 +4304,19 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.fail_vfacts.insert(k);
         }
     }
+    for k in 0..cut.inputs.len() {
+        let f = cut.inputs[k].0;
+        if cut.fail_inputs.contains(&k) {
+            continue;
+        }
+        // (A condition of the compilers' model on this path is one in the step too.)
+        if ctx.model.contains(&f) {
+            cut.inputs[k].1 = true;
+        }
+        if !(ctx.pc.contains(&f) || ctx.ub.contains(&f) || ctx.implied(f)) {
+            cut.fail_inputs.insert(k);
+        }
+    }
     if cut.pred.is_some() && end.cx.last_br != cut.pred {
         cut.fail_pred = true;
     }
@@ -4492,6 +4585,15 @@ fn fresh_epoch(cut: &Cut) -> u32 {
 /// An arbitrary state satisfying the relation of `cut`.
 fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     let tag = format!("hv{}", cut.id);
+    // The values of the start state are read under the conditions on the inputs the step
+    // assumes (see `input_facts`): equal, under them, to what they would be read as without.
+    for &(f, m) in &cut.inputs {
+        if m {
+            ctx.assume_model(f).ok()?;
+        } else if !ctx.pc.contains(&f) {
+            ctx.pc.push(f);
+        }
+    }
     let fresh_epoch = fresh_epoch(cut);
     let mut c_mem = Mem::default();
     let mut m_mem = Mem::default();
@@ -4682,6 +4784,16 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         let c = vfact_cond(ctx, f, &cvals, &mvals);
         also.push(c);
     }
+    // So do the conditions on the inputs (those of the compilers' model as such, so that a
+    // proof that needs one says so as on any path).
+    let mut model = Vec::new();
+    for &(f, m) in &cut.inputs {
+        if m {
+            model.push(f);
+        } else {
+            also.push(f);
+        }
+    }
     Some(SegInit {
         c_block: cut.c_block,
         c_mem,
@@ -4690,6 +4802,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         m_fregs: fregs,
         m_mem,
         also,
+        model,
         tag,
         exposed: cut.exposed.clone(),
         dyns: (cut.dyns.iter().zip(dyns))
@@ -4915,6 +5028,7 @@ impl Lazy {
                     known,
                     bound: end.bound,
                     bound_dyn: end.bound_dyn,
+                    model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                     asked: Default::default(),
                 }
             }
@@ -5180,6 +5294,7 @@ fn explore_from(
                 pc_len,
                 bound: end.bound,
                 bound_dyn: end.bound_dyn,
+                model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                 asked: Default::default(),
             });
         }
@@ -5684,7 +5799,7 @@ fn attempt_in(
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             for cut in cuts.iter() {
                 eprintln!(
-                    "  round {_round} cut ({}, {:#x}): refuted source {:?} machine {:?} facts {:?} vfacts {:?}/{} pred {} world {} grew {}",
+                    "  round {_round} cut ({}, {:#x}): refuted source {:?} machine {:?} facts {:?} vfacts {:?}/{} inputs {:?}/{} pred {} world {} grew {}",
                     cut.c_block,
                     cut.m_pc,
                     cut.fail_c,
@@ -5692,6 +5807,8 @@ fn attempt_in(
                     cut.fail_facts,
                     cut.fail_vfacts,
                     cut.vfacts.len(),
+                    cut.fail_inputs,
+                    cut.inputs.len(),
                     cut.fail_pred,
                     cut.fail_world,
                     cut.grew
@@ -5712,6 +5829,15 @@ fn attempt_in(
             if !dead.is_empty() {
                 let mut k = 0;
                 cut.vfacts.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_inputs);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.inputs.retain(|_| {
                     k += 1;
                     !dead.contains(&(k - 1))
                 });
@@ -6339,6 +6465,9 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                 .collect();
             eprintln!("  {side} {i} {:?}: {}", l.place, cands.join(" | "));
         }
+    }
+    for &(f, model) in &cut.inputs {
+        eprintln!("  input{} {}", if model { " (model)" } else { "" }, ctx.tm.show(f));
     }
 }
 

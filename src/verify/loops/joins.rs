@@ -662,6 +662,7 @@ impl Sampling<'_> {
                             pc_len,
                             bound: end.bound,
                             bound_dyn: end.bound_dyn,
+                            model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                             asked: Default::default(),
                         },
                         model,
@@ -1533,6 +1534,7 @@ pub(super) fn join_cuts(
                 pc_len: ex.pc_len,
                 bound: ex.bound.clone(),
                 bound_dyn: ex.bound_dyn.clone(),
+                model: ex.model.clone(),
                 asked: Default::default(),
             };
             let ex = &ex;
@@ -1685,6 +1687,7 @@ fn settle(c: &mut Cut) {
     c.fail_m.clear();
     c.fail_facts.clear();
     c.fail_vfacts.clear();
+    c.fail_inputs.clear();
     c.fail_pred = false;
     c.fail_world = false;
     c.grew = false;
@@ -1907,6 +1910,15 @@ fn attempt_dirty(
             if !dead.is_empty() {
                 let mut k = 0;
                 cut.vfacts.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_inputs);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.inputs.retain(|_| {
                     k += 1;
                     !dead.contains(&(k - 1))
                 });

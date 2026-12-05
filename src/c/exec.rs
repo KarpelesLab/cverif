@@ -3125,6 +3125,9 @@ pub struct CutSnap {
     pub nev: u32,
     /// The objects of dynamic size live at this arrival, in the order they were created.
     pub dyns: Vec<DynObj>,
+    /// How many conditions the path condition and the assumptions of the path held at this
+    /// arrival (`Ctx::pc`, `Ctx::ub`).
+    pub known: (usize, usize),
 }
 
 /// An object of dynamic size (a variable-length array, an `alloca` block) of the outermost
@@ -7763,6 +7766,7 @@ impl<'a> CExec<'a> {
             last_br,
             nev: self.events.len() as u32,
             dyns,
+            known: (ctx.pc.len(), ctx.ub.len()),
         });
         if let Some(st) = &mut self.steer {
             let nev = self.events.len() as u32;
