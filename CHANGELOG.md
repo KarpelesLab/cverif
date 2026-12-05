@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/KarpelesLab/cverif/compare/v0.1.4...v0.1.5) - 2026-12-05
+
+### Added
+
+- *(loops)* an attempt that ran out of budget is resumed before cutting at path prefixes
+- *(loops)* a variable-length array or alloca block live at a loop head is carried in the relation
+- *(loops)* a pointer the source dereferenced and keeps through a loop is guessed not null at its head
+- *(loops)* a step on which the binary jumps back and then leaves the function where the source stopped at a loop head adds a copy of the loop head there
+- *(loops)* a loop added while an attempt runs is also tried cut at its body, where the binary enters a rotated loop by a jump over its test
+- *(verify)* under --timeout every function is tried: one started with n functions still to start on j threads gets at most j/n of the time left
+- *(atomics)* GCC's __atomic_* and __sync_* built-ins, clang's __c11_atomic_* and <stdatomic.h> are their operations with the barriers their memory order asks for; ldrex/strex/clrex are executed, and calls of the atomic library on ARMv6-M are the operation their name says
+- *(library)* a pure library function called again with the same arguments over unchanged memory is the first call's value, and memcpy, memmove and memset into a local leave world memory as it was
+- *(inputs)* code built with -ftrivial-auto-var-init=zero or =pattern (read from GCC's records, a compilation database or cverif's option) has a variable-length array's fill in its declaration, and with clang every local declared without an initialiser holds the fill
+
+### Documentation
+
+- *(how-it-works)* callees the binary never calls are followed from the start, and pointers dereferenced before a loop are not null at its head
+- *(how-it-works)* rotated loops entered by a jump into the body or left at the bottom, also inside an inline callee
+- *(how-it-works)* the normal forms that keep double words in 32-bit words, rotations and xor chains canonical, and deep fields lazy, and what of SHA-2 they prove
+
+### Fixed
+
+- *(loops)* a resumed attempt that runs out of budget leaves the stage that cuts at path prefixes its whole allowance
+- *(loops)* a function whose only loops are in callees compared as calls is reported no-source-loop, not callee-loop
+- *(c)* a local of a loop body whose address is taken stays reachable by callees from one round to the next, so a loop re-arming nlr_push on its body's buffer is proved again
+- *(term)* the low word of a deep sum widened for its carry is the sum at its own width again, so clang's SHA-256 rounds for Cortex-M0+ are proved at -O1 to -O3
+- *(library)* a memcpy, memmove or memset into part of a local leaves the bytes outside its range, and the other locals the callee can reach, as they were
+- *(term)* a term printed for a diagnostic stops at a megabyte instead of exhausting memory on a term shared many times over
+- *(c)* cverif's own <assert.h> makes assert a no-op where NDEBUG is defined, so builds with -DNDEBUG (trezor-crypto's) are not false differences
+- *(term)* a rotation written with shifts is recognised when the right shift's normal form does not show the value shifted, as after some rounds of SHA-2
+- *(verify)* under the stack-protector assumption no store through a pointer the function is given is read as a store to __stack_chk_guard, whether the guard is the library's or a global of the program, and a program's own __stack_chk_fail is compared as a call, not followed
+
+### Performance
+
+- *(discover)* the second matching run does not repeat the trials that failed in the first
+- *(bv)* a renewed solver keeps the answers already given
+- *(calls)* a callee the binary's code never calls is followed from the first attempt
+- *(bv)* the circuit of a byte read compares it with the earlier reads in place, and a query's cache key is not copied to be looked up
+- *(merge)* an instruction of an IT block that does not branch counts as a fork merging joins, so comparisons computed as values get the merged exploration
+- *(term)* a field of a very deep bitwise term, or the low bits of a very deep sum, is kept as a field instead of copying the whole DAG at that width
+- *(term)* 64-bit sums are kept in 32-bit words, so double-word arithmetic done in halves (adds/adc chains, rotations, bitwise operations word by word) meets the source's 64-bit computation without the solver
+- *(term)* an extract pushed into a term is remembered, so a term shared many times over (the state of SHA-2 after some rounds) is walked once per field instead of once per path to it
+
+### Testing
+
+- *(qemu_diff)* a misaligned store-exclusive whose status goes to sp, lr or pc is not run on QEMU
+- *(loops5)* gcc 14's find_global at -O2 for Cortex-M0+ may be bounded
+- *(qemu_diff)* a misaligned store-exclusive QEMU fails without the alignment fault is a known difference
+- *(hww)* the edited atomics are skipped without arm-none-eabi-gcc
+- the test times are those of a recent CI run, so that the shares are balanced again
+- *(dispatch,nlr,joins)* a mutant build is verified for the functions the test looks at only
+- *(perf)* tidy the comment of the work-limit corpus
+- *(perf)* the work-limit test runs gcd_of under a limit below what its proof now needs, since the callee's loop is proved
+- *(hww)* trezor-crypto's sha256_Transform (gcc -O3 and -O2, Cortex-M3, -fstack-protector-all) and SHA-512's double-word arithmetic are proved at the test work limit; a wrong rotation, a wrong schedule word late in the rounds and a wrong 64-bit sum are mismatches
+
 ## [0.1.4](https://github.com/KarpelesLab/cverif/compare/v0.1.3...v0.1.4) - 2026-12-04
 
 ### Added
