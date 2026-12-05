@@ -357,6 +357,13 @@ same place with no `clrex` or call in between, as it does when no exception is
 taken between the two; an exception would make it fail and the code go round
 its loop again, which is not followed. A result that relies on it says
 `(assuming no exception between a load-exclusive and its store-exclusive)`.
+On ARMv8-M (Cortex-M23, M33) GCC's code has no barriers for the memory order but
+load-acquire and store-release instructions (`lda`, `stl`, `ldaex`, `stlex` and
+their byte and halfword forms): the source then asks for the acquire side right
+after the read and the release side right before the write, and these
+instructions are matched with them only (not with a `dmb` the source asks for,
+which they do not replace); the `dmb` GCC keeps after a `__sync`
+read-modify-write is asked for too.
 On ARMv6-M (no exclusive accesses) the compilers call the atomic library
 (`__atomic_exchange_1`, `__atomic_fetch_add_4`, `__atomic_test_and_set`,
 `__sync_fetch_and_add_4`, ...; clang for loads and stores too): such a call is

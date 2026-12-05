@@ -5722,23 +5722,35 @@ impl<'a> CExec<'a> {
             "__atomic_signal_fence" => return Ok(void),
             // The barriers of an atomic built-in (see `c::parse::atomic_text`): those GCC and
             // clang both put where the memory order asks for one (a non-constant order is
-            // taken as sequentially consistent, as GCC does).
+            // taken as sequentially consistent, as GCC does).  Kinds 0 to 3 are the `dmb`s of
+            // the code for cores without load-acquire / store-release (ARMv6-M, ARMv7-M);
+            // kinds 4 to 6 are what GCC's code for ARMv8-M has instead: the acquire side of
+            // the load (LDA, LDAEX), the release side of the store (STL, STLEX), each made by
+            // that instruction (see `thumb::exec`), and the `dmb` GCC puts after a `__sync`
+            // read-modify-write.
             "__cverif_fence" if vals.len() == 2 => {
                 let mo = ctx.tm.as_const(vals[1].0).unwrap_or(5);
                 let kind = ctx.tm.as_const(vals[0].0).unwrap_or(0);
+                use crate::thumb::arch::Arch;
+                let v8 = matches!(self.env.profile.arch, Some(Arch::V8MBase | Arch::V8MMain));
+                let acquire = matches!(mo, 1 | 2 | 4 | 5);
+                let release = matches!(mo, 3..=5);
                 let wanted = match kind {
+                    _ if v8 != (kind >= 4) => false,
                     // release, acq_rel, seq_cst
-                    0 | 3 => matches!(mo, 3..=5),
+                    0 | 3 | 5 => release,
                     // consume, acquire, acq_rel, seq_cst
-                    1 => matches!(mo, 1 | 2 | 4 | 5),
+                    1 | 4 => acquire,
                     _ => mo == 5,
                 };
                 if wanted {
-                    if kind == 3 {
-                        self.sys_event(ctx, FLEXIBLE_FENCE.into(), Vec::new(), false, true);
-                    } else {
-                        self.fence(ctx);
-                    }
+                    let name = match kind {
+                        3 => FLEXIBLE_FENCE,
+                        4 => "asm:acquire",
+                        5 => "asm:release",
+                        _ => "asm:dmb",
+                    };
+                    self.sys_event(ctx, name.into(), Vec::new(), false, true);
                 }
                 return Ok(void);
             }

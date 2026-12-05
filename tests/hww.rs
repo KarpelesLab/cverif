@@ -31,6 +31,14 @@ const GCC_M4: Cc = Cc {
     name: "arm-none-eabi-gcc",
     flags: &["-mthumb", "-mcpu=cortex-m4"],
 };
+const GCC_M33: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m33"],
+};
+const GCC_M23: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m23"],
+};
 const CLANG_M0: Cc = Cc {
     name: "clang",
     flags: &["--target=armv6m-none-eabi", "-mcpu=cortex-m0plus", "-mthumb"],
@@ -799,6 +807,75 @@ fn atomics() {
     for (victim, edit) in &mutants {
         let r = check(
             &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, victim, edit)),
+            &src,
+        );
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "edited {victim}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// The same atomic built-ins on ARMv8-M (Cortex-M33, Cortex-M23), where GCC's code uses
+/// load-acquire and store-release (`lda`, `stl`, `ldaex`, `stlex`) instead of barriers: proved,
+/// and a weaker memory order, or a load-acquire or store-release edited into a plain access,
+/// are differences.
+#[test]
+fn atomics_armv8m() {
+    let src = corpus("atomic.c");
+    for cc in [&GCC_M33, &GCC_M23] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in [
+                (1, "ld"),
+                (2, "st"),
+                (3, "xch"),
+                (4, "addf"),
+                (5, "cas"),
+                (6, "publish"),
+            ] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M33) {
+        return;
+    }
+    // Edited code: the acquire load of `tas` made a plain load-exclusive, its release store
+    // a plain store-exclusive, the store-release of `st` a plain store, the acquire load
+    // of `lda` a plain load.
+    let mutants: [(&str, Edit); 4] = [
+        ("tas", Box::new(|t: &str| replace_nth(t, "\tldaexb\t", "\tldrexb\t", 0))),
+        ("tas", Box::new(|t: &str| replace_nth(t, "\tstlexb\t", "\tstrexb\t", 0))),
+        ("st", Box::new(|t: &str| replace_nth(t, "\tstl\t", "\tstr\t", 0))),
+        ("lda", Box::new(|t: &str| replace_nth(t, "\tlda\t", "\tldr\t", 0))),
+    ];
+    for (victim, edit) in &mutants {
+        let r = check(
+            &build_edited(&GCC_M33, &src, &["-Os"], |t| in_function(t, victim, edit)),
             &src,
         );
         assert!(

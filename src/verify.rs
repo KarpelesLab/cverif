@@ -4300,6 +4300,18 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         continue;
                     }
                 }
+                // The acquire side of a load-acquire and the release side of a store-release
+                // (ARMv8-M) likewise: matched with the source's barrier of that kind (an atomic
+                // access's, see `c::exec`), else passed over.  Neither stands for a `dmb`.
+                if name == "acquire" || name == "release" {
+                    let due = cx.volatile.iter().filter(|a| a.event <= k).count();
+                    let want = format!("asm:{name}");
+                    let fits =
+                        cx.events.get(k).is_some_and(|ev| ev.asm.is_some() && ev.name == want) && m.vol_pos == due;
+                    if !fits {
+                        continue;
+                    }
+                }
                 m.note_read(0xffff);
                 check_result_slot(ctx, job, &m)?;
                 let full = format!("asm:{name}");

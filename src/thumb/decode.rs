@@ -211,6 +211,8 @@ pub fn sysm_name(sysm: u8) -> Option<&'static str> {
         5 => "ipsr",
         8 => "msp",
         9 => "psp",
+        10 => "msplim",
+        11 => "psplim",
         16 => "primask",
         17 => "basepri",
         18 => "basepri_max",
@@ -362,6 +364,26 @@ pub enum Op {
     },
     /// CLREX: clear the mark.
     ClearExcl,
+    /// LDA, LDAB, LDAH (ARMv8-M): a load with acquire semantics (no later access is made
+    /// before it); `excl`: LDAEX, LDAEXB, LDAEXH, which also mark the address as
+    /// [`Op::LoadExcl`] does.
+    #[non_exhaustive]
+    LoadAcq {
+        rt: Reg,
+        rn: Reg,
+        size: u8,
+        excl: bool,
+    },
+    /// STL, STLB, STLH (ARMv8-M): a store with release semantics (every earlier access is
+    /// made before it); with `status`, STLEX, STLEXB, STLEXH: the store is made as by
+    /// [`Op::StoreExcl`], which writes 0 or 1 to that register.
+    #[non_exhaustive]
+    StoreRel {
+        status: Option<Reg>,
+        rt: Reg,
+        rn: Reg,
+        size: u8,
+    },
     LoadDual {
         rt: Reg,
         rt2: Reg,
@@ -1323,6 +1345,38 @@ fn decode32_dual(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
             });
         }
         let rt = ((hw2 >> 12) & 15) as Reg;
+        // ARMv8-M load-acquire / store-release (DDI0553 C2.4): op (bits 7:4) 8-10 LDA/STL
+        // B/H/word, 12-14 the exclusive forms; bits 11:8 are all ones, and so are bits 3:0
+        // but in STLEX*, where they name the status register.
+        if u && matches!((hw2 >> 4) & 15, 8..=10 | 12..=14) {
+            let op = (hw2 >> 4) & 15;
+            let size = [1, 2, 4][(op & 3) as usize];
+            let excl = op >= 12;
+            let rd = (hw2 & 15) as Reg;
+            if hw2 & 0x0f00 != 0x0f00 || rn == 15 || rt == 13 || rt == 15 {
+                return None;
+            }
+            if load {
+                return (rd == 15).then_some(Op::LoadAcq { rt, rn, size, excl });
+            }
+            if !excl {
+                return (rd == 15).then_some(Op::StoreRel {
+                    status: None,
+                    rt,
+                    rn,
+                    size,
+                });
+            }
+            if rd == 13 || rd == 15 || rd == rn || rd == rt {
+                return None;
+            }
+            return Some(Op::StoreRel {
+                status: Some(rd),
+                rt,
+                rn,
+                size,
+            });
+        }
         // LDREX / STREX (a word, with an offset of words), LDREXB/H / STREXB/H.
         let (size, imm, rd) = if !u {
             (4, ((hw2 & 0xff) << 2) as u16, ((hw2 >> 8) & 15) as Reg)
@@ -1812,6 +1866,18 @@ impl fmt::Display for Op {
                 }
             }
             Op::ClearExcl => write!(f, "clrex"),
+            Op::LoadAcq { rt, rn, size, excl } => {
+                let sfx = ["", "b", "h", "", ""][size as usize];
+                let ex = if excl { "ex" } else { "" };
+                write!(f, "lda{ex}{sfx} {}, [{}]", R(rt), R(rn))
+            }
+            Op::StoreRel { status, rt, rn, size } => {
+                let sfx = ["", "b", "h", "", ""][size as usize];
+                match status {
+                    None => write!(f, "stl{sfx} {}, [{}]", R(rt), R(rn)),
+                    Some(rd) => write!(f, "stlex{sfx} {}, {}, [{}]", R(rd), R(rt), R(rn)),
+                }
+            }
             Op::StoreDual { rt, rt2, addr } => write!(f, "strd {}, {}, {addr}", R(rt), R(rt2)),
             Op::LoadMulti {
                 rn,
@@ -2393,6 +2459,63 @@ mod tests {
                 op: Op::Unsupported(0xf000_e800)
             }
         );
+    }
+
+    /// ARMv8-M load-acquire / store-release and the stack limit registers, as GNU as encodes
+    /// them (`-mcpu=cortex-m33`).
+    #[test]
+    fn acquire_release() {
+        let cases: [([u16; 2], &str); 16] = [
+            ([0xe8d1, 0x0faf], "lda r0, [r1]"),
+            ([0xe8d3, 0x2f8f], "ldab r2, [r3]"),
+            ([0xe8d5, 0x4f9f], "ldah r4, [r5]"),
+            ([0xe8d7, 0x6fef], "ldaex r6, [r7]"),
+            ([0xe8d6, 0x3fcf], "ldaexb r3, [r6]"),
+            ([0xe8d9, 0x8fdf], "ldaexh r8, [r9]"),
+            ([0xe8c1, 0x0faf], "stl r0, [r1]"),
+            ([0xe8c3, 0x2f8f], "stlb r2, [r3]"),
+            ([0xe8c5, 0x4f9f], "stlh r4, [r5]"),
+            ([0xe8c3, 0x2fe1], "stlex r1, r2, [r3]"),
+            ([0xe8c6, 0x5fc4], "stlexb r4, r5, [r6]"),
+            ([0xe8c2, 0x1fdc], "stlexh r12, r1, [r2]"),
+            ([0xf383, 0x880a], "msr MSPLIM, r3"),
+            ([0xf380, 0x880b], "msr PSPLIM, r0"),
+            ([0xf3ef, 0x810a], "mrs r1, MSPLIM"),
+            ([0xf3ef, 0x820b], "mrs r2, PSPLIM"),
+        ];
+        for (hw, want) in cases {
+            assert_eq!(text(&hw, 0), want, "{hw:04x?}");
+        }
+        assert_eq!(
+            d(&[0xe8d6, 0x3fcf], 0, false).op,
+            Op::LoadAcq {
+                rt: 3,
+                rn: 6,
+                size: 1,
+                excl: true
+            }
+        );
+        assert_eq!(
+            d(&[0xe8c3, 0x2fe1], 0, false).op,
+            Op::StoreRel {
+                status: Some(1),
+                rt: 2,
+                rn: 3,
+                size: 4
+            }
+        );
+        // Unallocated forms: the fixed fields not all ones, a status register that is the
+        // base or the value, the PC as base.
+        for hw in [
+            [0xe8d1, 0x0eaf],
+            [0xe8d1, 0x0fae],
+            [0xe8c1, 0x0fa0],
+            [0xe8c3, 0x2fe3],
+            [0xe8c3, 0x2fe2],
+            [0xe8df, 0x0faf],
+        ] {
+            assert!(matches!(d(&hw, 0, false).op, Op::Unsupported(_)), "{hw:04x?}");
+        }
     }
 
     #[test]

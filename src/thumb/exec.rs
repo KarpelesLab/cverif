@@ -169,6 +169,9 @@ pub struct Machine {
     /// The address and size a load-exclusive marked for a store-exclusive (the local
     /// exclusive monitor), until a store-exclusive, CLREX or call clears it.
     monitor: Option<(T, u8)>,
+    /// The store-release at this address has made its barrier (the `release` event, before
+    /// the store) and is to make the store when execution resumes there.
+    released: Option<u32>,
     /// Accesses to the function's stack since tracing was switched on.
     pub trace: Option<Vec<StackAcc>>,
     /// Address of the code the pending `Exit::Call` calls; None through a pointer to unknown code.
@@ -478,6 +481,7 @@ impl Machine {
             first_back_pos: 0,
             sp_store: false,
             monitor: None,
+            released: None,
             trace: None,
             call_addr: None,
             join: None,
@@ -1830,28 +1834,60 @@ impl Machine {
                 if self.misaligned(ctx, a, size) {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
-                let status = match self.monitor.take() {
-                    None => 1,
-                    Some((m, ms)) if ms == size && ctx.tm.const_diff(a, m) == Some(0) => {
-                        let v = self.reg(ctx, rt);
-                        let v = ctx.tm.trunc(v, size * 8);
-                        self.wr_mem(ctx, a, size, v);
-                        ctx.exclusive_kept = true;
-                        0
-                    }
-                    Some(_) => {
-                        return Err(Stop::Unsupported(format!(
-                            "store-exclusive at {:#x} to another place than the load-exclusive before it",
-                            self.pc
-                        )));
-                    }
-                };
-                let v = ctx.tm.konst(32, status);
-                self.set(rd, v)
+                return self.store_exclusive(ctx, rd, rt, a, size);
             }
             Op::ClearExcl => {
                 self.monitor = None;
                 Flow::Next
+            }
+            // Load-acquire (ARMv8-M): the load, then the event `acquire`, which stands for the
+            // acquire side of the access: no later access is made before it.  It is matched
+            // with the source's acquire barrier of an atomic access (see `c::exec`, where the
+            // compilers' code for ARMv8-M uses these instructions) and is otherwise passed over,
+            // as an unrequested `dmb` is (see `verify`): it adds order a single thread does not
+            // see.  It never stands for a `dmb` the source asks for.
+            Op::LoadAcq { rt, rn, size, excl } => {
+                let a = self.reg(ctx, rn);
+                // (These accesses always fault where they are not aligned.)
+                if self.misaligned(ctx, a, size) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
+                let v = self.rd_mem(ctx, image, a, size)?;
+                if excl {
+                    self.monitor = Some((a, size));
+                }
+                let v = ctx.tm.resize(v, 32, false);
+                self.put(rt, v);
+                Flow::Exit(Exit::Asm {
+                    name: "acquire".into(),
+                    arg: None,
+                    out: None,
+                })
+            }
+            // Store-release: the event `release` (every earlier access is made before the
+            // store), then, when execution resumes at the same instruction (see `run`), the
+            // store, made as by STR or STREX.
+            Op::StoreRel { status, rt, rn, size } => {
+                if self.released != Some(self.pc) {
+                    self.released = Some(self.pc);
+                    return Ok(Flow::Exit(Exit::Asm {
+                        name: "release".into(),
+                        arg: None,
+                        out: None,
+                    }));
+                }
+                self.released = None;
+                let a = self.reg(ctx, rn);
+                if self.misaligned(ctx, a, size) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
+                let Some(rd) = status else {
+                    let v = self.reg(ctx, rt);
+                    let v = ctx.tm.trunc(v, size * 8);
+                    self.wr_mem(ctx, a, size, v);
+                    return Ok(Flow::Next);
+                };
+                return self.store_exclusive(ctx, rd, rt, a, size);
             }
             Op::LoadDual { rt, rt2, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
@@ -2490,6 +2526,29 @@ impl Machine {
     /// likewise), so executing one is a trap, not an access.  Only constant addresses and
     /// constant offsets from the (8-byte aligned) entry stack pointer are decided here.
     /// `addr` is known not to be a multiple of `size`.
+    /// The store of a store-exclusive (STREX, STLEX) at `a`: made where the monitor marks
+    /// that address and size; `rd` = 0 if it stored, 1 if not.
+    fn store_exclusive(&mut self, ctx: &mut Ctx, rd: Reg, rt: Reg, a: T, size: u8) -> R<Flow> {
+        let status = match self.monitor.take() {
+            None => 1,
+            Some((m, ms)) if ms == size && ctx.tm.const_diff(a, m) == Some(0) => {
+                let v = self.reg(ctx, rt);
+                let v = ctx.tm.trunc(v, size * 8);
+                self.wr_mem(ctx, a, size, v);
+                ctx.exclusive_kept = true;
+                0
+            }
+            Some(_) => {
+                return Err(Stop::Unsupported(format!(
+                    "store-exclusive at {:#x} to another place than the load-exclusive before it",
+                    self.pc
+                )));
+            }
+        };
+        let v = ctx.tm.konst(32, status);
+        Ok(self.set(rd, v))
+    }
+
     fn misaligned(&self, ctx: &mut Ctx, addr: T, size: u8) -> bool {
         let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
         v.is_some_and(|v| v & (size as u64 - 1) != 0)
@@ -2643,6 +2702,7 @@ impl Machine {
             && a.nev == b.nev
             && a.sp_store == b.sp_store
             && a.monitor == b.monitor
+            && a.released == b.released
             && a.indirect.is_none()
             && b.indirect.is_none()
             && a.call_addr == b.call_addr
@@ -2732,7 +2792,9 @@ impl Machine {
         loop {
             ctx.step()?;
             let pc = self.pc;
-            if self.join == Some(pc) {
+            // (Resuming a store-release after its barrier: the instruction was reached already.)
+            let resumed = self.released == Some(pc);
+            if self.join == Some(pc) && !resumed {
                 return Ok(Exit::Cut(pc));
             }
             if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
@@ -2749,7 +2811,7 @@ impl Machine {
                 self.pc = next;
                 return Ok(Exit::Asm { name, arg, out: None });
             }
-            if !self.cuts.is_empty() {
+            if !self.cuts.is_empty() && !resumed {
                 if !self.at_start && !in_it && self.cuts.contains(&pc) {
                     self.cut_snaps.push(MachSnap {
                         pc,
@@ -2782,7 +2844,14 @@ impl Machine {
                     )));
                 }
             }
-            self.covered.push((pc, insn.len));
+            if in_it && matches!(insn.op, Op::LoadAcq { .. } | Op::StoreRel { .. }) {
+                return Err(Stop::Unsupported(format!(
+                    "load-acquire / store-release at {pc:#x} in an IT block is not modelled"
+                )));
+            }
+            if !resumed {
+                self.covered.push((pc, insn.len));
+            }
             self.at = pc;
             crate::explain::report::at_bin(ctx.pc.len(), pc);
             let next = pc.wrapping_add(insn.len as u32);
@@ -2879,7 +2948,8 @@ impl Machine {
                 Flow::Jump(t) => self.jump(ctx, image, t, lr0, classify, None)?,
                 Flow::CallTo(t) => self.jump(ctx, image, t, lr0, classify, Some(next))?,
                 Flow::Exit(e) => {
-                    if matches!(e, Exit::Asm { .. }) {
+                    // (A store-release that has made its barrier resumes at itself.)
+                    if matches!(e, Exit::Asm { .. }) && self.released != Some(pc) {
                         self.pc = next;
                     }
                     Some(e)

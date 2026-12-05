@@ -242,7 +242,10 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
 /// write), and the barriers the memory order asks for are `__cverif_fence(kind, order)` (see
 /// `c::exec`): kind 0 before the access for the release side, 1 after it for the acquire
 /// side, 2 after a sequentially consistent store, 3 before the write of a compare-and-exchange,
-/// which a compiler may put before the read instead.  A barrier GCC or clang puts where the order does not
+/// which a compiler may put before the read instead.  Those are the `dmb`s of the code for
+/// ARMv6-M and ARMv7-M; on ARMv8-M, kind 4 right after the read is the acquire side of the
+/// load (LDA, LDAEX), 5 right before the write the release side of the store (STL, STLEX),
+/// and 6 the `dmb` GCC puts after a `__sync` read-modify-write.  A barrier GCC or clang puts where the order does not
 /// require one (GCC's before a sequentially consistent load) is not asked for: the binary may
 /// have more barriers than the source asks for, never fewer.
 fn atomic_text(name: &str) -> Option<(usize, String)> {
@@ -271,45 +274,67 @@ fn atomic_text(name: &str) -> Option<(usize, String)> {
         };
         format!("({T})({e})")
     };
-    let rmw = |o: &str, mo: &str, new: bool| -> String {
+    // (`sync`: a `__sync` built-in, for which GCC's code for ARMv8-M has a plain
+    // load-exclusive and a `dmb` after the store-release.)
+    let rmw = |o: &str, mo: &str, new: bool, sync: bool| -> String {
         format!(
-            "({{ {P} {T} __cv_v = (__cv_arg1); __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {T} __cv_n = {}; {OBJ} = __cv_n; __cverif_fence(1, {mo}); {}; }})",
+            "({{ {P} {T} __cv_v = (__cv_arg1); __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {} {T} __cv_n = {}; __cverif_fence(5, {mo}); {OBJ} = __cv_n; __cverif_fence(1, {mo}); {} {}; }})",
+            if sync {
+                String::new()
+            } else {
+                format!("__cverif_fence(4, {mo});")
+            },
             apply(o),
+            if sync { "__cverif_fence(6, 5);" } else { "" },
             if new { "__cv_n" } else { "__cv_o" }
         )
     };
     let load = |ret: Option<&str>, mo: &str| -> String {
         match ret {
-            None => format!("({{ {P} {T} __cv_v = {OBJ}; __cverif_fence(1, {mo}); __cv_v; }})"),
-            Some(r) => format!("({{ {P} {T} *__cv_r = ({r}); *__cv_r = {OBJ}; __cverif_fence(1, {mo}); (void)0; }})"),
+            None => {
+                format!("({{ {P} {T} __cv_v = {OBJ}; __cverif_fence(1, {mo}); __cverif_fence(4, {mo}); __cv_v; }})")
+            }
+            Some(r) => format!(
+                "({{ {P} {T} *__cv_r = ({r}); *__cv_r = {OBJ}; __cverif_fence(1, {mo}); __cverif_fence(4, {mo}); (void)0; }})"
+            ),
         }
     };
     let store = |v: &str, mo: &str| -> String {
         format!(
-            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); {OBJ} = __cv_v; __cverif_fence(2, {mo}); (void)0; }})"
+            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); __cverif_fence(5, {mo}); {OBJ} = __cv_v; __cverif_fence(2, {mo}); (void)0; }})"
         )
     };
-    let exchange = |v: &str, ret: Option<&str>, mo: &str| -> String {
+    let exchange = |v: &str, ret: Option<&str>, mo: &str, sync: bool| -> String {
         let tail = match ret {
             None => "__cv_o".to_string(),
             Some(r) => format!("*({r}) = __cv_o, (void)0"),
         };
         format!(
-            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {OBJ} = __cv_v; __cverif_fence(1, {mo}); {tail}; }})"
+            "({{ {P} {T} __cv_v = {v}; __cverif_fence(0, {mo}); {T} __cv_o = {OBJ}; {} __cverif_fence(5, {mo}); {OBJ} = __cv_v; __cverif_fence(1, {mo}); {} {tail}; }})",
+            if sync {
+                String::new()
+            } else {
+                format!("__cverif_fence(4, {mo});")
+            },
+            if sync { "__cverif_fence(6, 5);" } else { "" },
         )
     };
     // The expected value is read before the object (GCC and clang both do).  The release
     // barrier is asked for where the exchange is made (clang makes it there, GCC before
     // the read: see `FLEXIBLE_FENCE`), the acquire one after the comparison for the order of
     // its outcome, and the expected value is written back after that.
+    // On ARMv8-M the load is an acquire one where the order on success asks for that, and
+    // GCC's code has nothing else for the order on failure: where only that one asks for
+    // it, the acquire is asked for all the same (the binary may then differ: never wrongly
+    // the same).
     let cmpxchg = |e: &str, d: &str, extra: &str, s: &str, f: &str| -> String {
         format!(
-            "({{ {P} {T} *__cv_e = ({e}); {T} __cv_d = {d}; {extra} {T} __cv_ev = *__cv_e; {T} __cv_o = {OBJ}; _Bool __cv_ok = __cv_o == __cv_ev; (void)(__cv_ok ? (void)(__cverif_fence(3, {s}), {OBJ} = __cv_d) : (void)0); (void)(__cv_ok ? __cverif_fence(1, {s}) : __cverif_fence(1, {f})); (void)(__cv_ok ? (void)0 : (void)(*__cv_e = __cv_o)); __cv_ok; }})"
+            "({{ {P} {T} *__cv_e = ({e}); {T} __cv_d = {d}; {extra} {T} __cv_ev = *__cv_e; {T} __cv_o = {OBJ}; __cverif_fence(4, ({s}) == 0 || ({s}) == 3 ? ({f}) : ({s})); _Bool __cv_ok = __cv_o == __cv_ev; (void)(__cv_ok ? (void)(__cverif_fence(3, {s}), __cverif_fence(5, {s}), {OBJ} = __cv_d) : (void)0); (void)(__cv_ok ? __cverif_fence(1, {s}) : __cverif_fence(1, {f})); (void)(__cv_ok ? (void)0 : (void)(*__cv_e = __cv_o)); __cv_ok; }})"
         )
     };
     let sync_cas = |val: bool| -> String {
         format!(
-            "({{ {P} {T} __cv_ev = (__cv_arg1); {T} __cv_d = (__cv_arg2); {T} __cv_o = {OBJ}; (void)(__cv_o == __cv_ev ? (void)(__cverif_fence(3, 5), {OBJ} = __cv_d) : (void)0); __cverif_fence(1, 5); {}; }})",
+            "({{ {P} {T} __cv_ev = (__cv_arg1); {T} __cv_d = (__cv_arg2); {T} __cv_o = {OBJ}; (void)(__cv_o == __cv_ev ? (void)(__cverif_fence(3, 5), __cverif_fence(5, 5), {OBJ} = __cv_d) : (void)0); __cverif_fence(1, 5); __cverif_fence(6, 5); {}; }})",
             if val { "__cv_o" } else { "(_Bool)(__cv_o == __cv_ev)" }
         )
     };
@@ -318,13 +343,13 @@ fn atomic_text(name: &str) -> Option<(usize, String)> {
             "init" => (2, "({ *(__cv_arg0) = (__cv_arg1); (void)0; })".to_string()),
             "load" => (2, load(None, "__cv_arg1")),
             "store" => (3, store("(__cv_arg1)", "__cv_arg2")),
-            "exchange" => (3, exchange("(__cv_arg1)", None, "__cv_arg2")),
+            "exchange" => (3, exchange("(__cv_arg1)", None, "__cv_arg2", false)),
             "compare_exchange_strong" | "compare_exchange_weak" => {
                 (5, cmpxchg("__cv_arg1", "(__cv_arg2)", "", "__cv_arg3", "__cv_arg4"))
             }
             _ => {
                 let o = op(rest.strip_prefix("fetch_")?)?;
-                (3, rmw(o, "__cv_arg2", false))
+                (3, rmw(o, "__cv_arg2", false, false))
             }
         });
     }
@@ -334,21 +359,21 @@ fn atomic_text(name: &str) -> Option<(usize, String)> {
             "load" => (3, load(Some("__cv_arg1"), "__cv_arg2")),
             "store_n" => (3, store("(__cv_arg1)", "__cv_arg2")),
             "store" => (3, store("*(__cv_arg1)", "__cv_arg2")),
-            "exchange_n" => (3, exchange("(__cv_arg1)", None, "__cv_arg2")),
-            "exchange" => (4, exchange("*(__cv_arg1)", Some("__cv_arg2"), "__cv_arg3")),
+            "exchange_n" => (3, exchange("(__cv_arg1)", None, "__cv_arg2", false)),
+            "exchange" => (4, exchange("*(__cv_arg1)", Some("__cv_arg2"), "__cv_arg3", false)),
             "compare_exchange_n" => (6, cmpxchg("__cv_arg1", "(__cv_arg2)", "(void)(__cv_arg3);", "__cv_arg4", "__cv_arg5")),
             "compare_exchange" => (6, cmpxchg("__cv_arg1", "*(__cv_arg2)", "(void)(__cv_arg3);", "__cv_arg4", "__cv_arg5")),
             "test_and_set" => (
                 2,
-                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); _Bool __cv_o = *__cv_p; *__cv_p = 1; __cverif_fence(1, __cv_arg1); __cv_o; })".to_string(),
+                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); _Bool __cv_o = *__cv_p; __cverif_fence(4, __cv_arg1); __cverif_fence(5, __cv_arg1); *__cv_p = 1; __cverif_fence(1, __cv_arg1); __cv_o; })".to_string(),
             ),
             "clear" => (
                 2,
-                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); *__cv_p = 0; __cverif_fence(2, __cv_arg1); (void)0; })".to_string(),
+                "({ volatile _Bool *__cv_p = (volatile _Bool *)(__cv_arg0); __cverif_fence(0, __cv_arg1); __cverif_fence(5, __cv_arg1); *__cv_p = 0; __cverif_fence(2, __cv_arg1); (void)0; })".to_string(),
             ),
             _ => match rest.strip_prefix("fetch_") {
-                Some(o) => (3, rmw(op(o)?, "__cv_arg2", false)),
-                None => (3, rmw(op(rest.strip_suffix("_fetch")?)?, "__cv_arg2", true)),
+                Some(o) => (3, rmw(op(o)?, "__cv_arg2", false, false)),
+                None => (3, rmw(op(rest.strip_suffix("_fetch")?)?, "__cv_arg2", true, false)),
             },
         });
     }
@@ -357,11 +382,11 @@ fn atomic_text(name: &str) -> Option<(usize, String)> {
         "val_compare_and_swap" => (3, sync_cas(true)),
         "bool_compare_and_swap" => (3, sync_cas(false)),
         // An acquire barrier, and a release one.
-        "lock_test_and_set" => (2, exchange("(__cv_arg1)", None, "2")),
+        "lock_test_and_set" => (2, exchange("(__cv_arg1)", None, "2", true)),
         "lock_release" => (1, store("0", "3")),
         _ => match rest.strip_prefix("fetch_and_") {
-            Some(o) => (2, rmw(op(o)?, "5", false)),
-            None => (2, rmw(op(rest.strip_suffix("_and_fetch")?)?, "5", true)),
+            Some(o) => (2, rmw(op(o)?, "5", false, true)),
+            None => (2, rmw(op(rest.strip_suffix("_and_fetch")?)?, "5", true, true)),
         },
     })
 }
@@ -1032,8 +1057,14 @@ impl<'a> Parser<'a> {
                     return err(e.loc, "constant expression expected");
                 };
                 let t = self.prog.unqual(e.ty);
-                let wide_unsigned =
-                    matches!(self.prog.ty(t), Type::Int { size: 8, signed: false, .. });
+                let wide_unsigned = matches!(
+                    self.prog.ty(t),
+                    Type::Int {
+                        size: 8,
+                        signed: false,
+                        ..
+                    }
+                );
                 next = if wide_unsigned { v as i128 } else { v as i64 as i128 };
             }
             // Provisional type while the body is read (GCC gives a constant that doesn't fit
@@ -1090,7 +1121,11 @@ impl<'a> Parser<'a> {
         if fixed.is_none() {
             let all_int = consts.iter().all(|c| fits_int(c.1));
             for (n, v) in consts {
-                let t = if all_int || (self.prog.per_value_enum_consts && fits_int(v)) { INT } else { ty };
+                let t = if all_int || (self.prog.per_value_enum_consts && fits_int(v)) {
+                    INT
+                } else {
+                    ty
+                };
                 self.declare(n, Sym::EnumConst(v as i64, t));
             }
         }

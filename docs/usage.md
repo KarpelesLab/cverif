@@ -139,7 +139,8 @@ ARMv6-M), so cverif executes it as a trap, like a `udf`. A path through it is th
 instruction would compute on a larger core. Concretely: Thumb-2 (any 32-bit instruction but
 `bl`, `mrs`, `msr` and the barriers) and `cbz`/`cbnz`/`it` on ARMv6-M (Cortex-M0, M0+); all
 of Thumb-2 but `b.w`, `movw`/`movt`, `sdiv`/`udiv` and the exclusives on ARMv8-M Baseline
-(Cortex-M23); the DSP extension (`smulbb`, `smlad`, `sxtah`, `sadd16`, `qadd`, `ssat16`,
+(Cortex-M23); load-acquire / store-release (`lda`, `stl`, `ldaex`, `stlex`) and the
+stack limit registers (`msr MSPLIM`, `mrs PSPLIM`) on ARMv6-M and ARMv7-M; the DSP extension (`smulbb`, `smlad`, `sxtah`, `sadd16`, `qadd`, `ssat16`,
 `pkhbt`, ...) on ARMv7-M (Cortex-M3) and on ARMv8-M Mainline without DSP
 (`cortex-m33+nodsp`); every floating-point instruction without a unit, double precision on
 a single-precision unit, and the ARMv8 additions on FPv4. Inside an IT block this happens

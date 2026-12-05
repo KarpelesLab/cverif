@@ -117,8 +117,8 @@ must execute in the same order, with the same operands:
 | `dsb`, `dmb`, `isb`, with any option | by name (the M profile executes every option as `sy`) |
 | `bkpt #n` | name and number |
 | `svc #n` | name and number; the registers the statement sets for the handler (local register variables, registers its text writes) must hold the same values, and those it declares as outputs or clobbers come back as unknowns, the same on both sides |
-| `mrs rX, PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| CONTROL \| IPSR \| MSP \| PSP` | name; the value read is unknown, the same on both sides |
-| `msr PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK, rX` | name; the value written must be equal |
+| `mrs rX, PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| CONTROL \| IPSR \| MSP \| PSP \| MSPLIM \| PSPLIM` | name; the value read is unknown, the same on both sides |
+| `msr PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| MSPLIM \| PSPLIM, rX` | name; the value written must be equal |
 
 `nop` is no event (and nothing is said about timing), and an `asm` without instructions (a
 compiler barrier) has no effect. Without a `memory` clobber an event is ordered like an access

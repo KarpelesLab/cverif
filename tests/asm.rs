@@ -328,3 +328,33 @@ fn real_cmsis_header() {
         }
     }
 }
+
+/// ARMv8-M's stack limit registers (CMSIS `__set_MSPLIM`, `__get_PSPLIM`, as a startup
+/// routine sets them) are special registers like the others: an `msr` / `mrs` of them is an
+/// event of the binary's matched with the source's.  A write to the other one is a
+/// difference.
+#[test]
+fn stack_limit_registers() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("stack_limit.c");
+    std::fs::write(
+        &src,
+        "#if MUTANT == 1\n#define LIM \"psplim\"\n#else\n#define LIM \"msplim\"\n#endif\n\
+         void set_msplim(unsigned v) { __asm volatile (\"msr \" LIM \", %0\" :: \"r\" (v) : \"memory\"); }\n\
+         unsigned get_psplim(void) { unsigned v; __asm volatile (\"mrs %0, psplim\" : \"=r\" (v)); return v + 1; }\n",
+    )
+    .unwrap();
+    for cpu in ["cortex-m33", "cortex-m23"] {
+        let r = check(&compile(GCC, &src, cpu, "-O2", &[]), &src);
+        assert!(
+            r.funcs.len() == 2 && r.funcs.iter().all(|f| f.status == Status::Proved),
+            "{cpu}\n{}",
+            describe(&r)
+        );
+        let r = check(&compile(GCC, &src, cpu, "-O2", &["-DMUTANT=1"]), &src);
+        let f = r.funcs.iter().find(|f| f.name == "set_msplim").unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{cpu}\n{}", describe(&r));
+    }
+}

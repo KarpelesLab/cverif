@@ -152,6 +152,9 @@ pub enum Need {
     V6M,
     /// ARMv8-M Baseline or Mainline, or ARMv7-M (CBZ, MOVW, B.W, SDIV, the exclusives, ...).
     V8MBase,
+    /// ARMv8-M, Baseline or Mainline (not ARMv7-M): load-acquire / store-release, the stack
+    /// limit registers.
+    V8M,
     /// Thumb-2: ARMv7-M or ARMv8-M Mainline.
     Main,
     /// The DSP extension.
@@ -165,6 +168,7 @@ impl Need {
         match self {
             Need::V6M => "any M-profile core",
             Need::V8MBase => "ARMv7-M or ARMv8-M",
+            Need::V8M => "ARMv8-M",
             Need::Main => "ARMv7-M or ARMv8-M Mainline (Thumb-2)",
             Need::Dsp => "the DSP extension",
             Need::Fp => "a floating-point unit",
@@ -345,6 +349,7 @@ impl Profile {
         Some(match need {
             Need::V6M => true,
             Need::V8MBase => arch != Arch::V6M,
+            Need::V8M => matches!(arch, Arch::V8MBase | Arch::V8MMain),
             Need::Main => arch.mainline(),
             Need::Dsp => arch.mainline() && self.dsp,
             Need::Fp => {
@@ -423,6 +428,13 @@ pub fn need(hw1: u32, hw2: Option<u32>) -> Need {
         return Need::V6M;
     };
     let op2 = (hw2 >> 4) & 0xf;
+    // ARMv8-M only: load-acquire / store-release, and MSR / MRS of MSPLIM and PSPLIM
+    // (SYSm 10 and 11, reserved before ARMv8-M).
+    if hw1 & 0xffe0 == 0xe8c0 && matches!(op2, 8..=10 | 12..=14)
+        || (hw1 & 0xffe0 == 0xf380 || hw1 & 0xffe0 == 0xf3e0) && hw2 & 0xd000 == 0x8000 && matches!(hw2 & 0xff, 10 | 11)
+    {
+        return Need::V8M;
+    }
     // ARMv6-M: BL, MSR, MRS, DSB / DMB / ISB, UDF.W.
     if hw1 & 0xf800 == 0xf000 && hw2 & 0xd000 == 0xd000
         || (hw1 & 0xffe0 == 0xf380 || hw1 & 0xffe0 == 0xf3e0) && hw2 & 0xd000 == 0x8000
@@ -431,14 +443,14 @@ pub fn need(hw1: u32, hw2: Option<u32>) -> Need {
     {
         return Need::V6M;
     }
-    // ARMv8-M Baseline: B.W, MOVW / MOVT, SDIV / UDIV, CLREX, the exclusive and
-    // load-acquire / store-release accesses, TT, SG.
+    // ARMv8-M Baseline (and ARMv7-M): B.W, MOVW / MOVT, SDIV / UDIV, CLREX, the exclusive
+    // accesses, TT, SG.
     if hw1 & 0xf800 == 0xf000 && hw2 & 0xd000 == 0x9000
         || hw1 & 0xfb70 == 0xf240 && hw2 & 0x8000 == 0
         || hw1 & 0xffd0 == 0xfb90 && op2 == 0xf
         || hw1 & 0xfff0 == 0xf3b0 && hw2 & 0xd000 == 0x8000 && op2 == 2
         || hw1 & 0xffe0 == 0xe840
-        || hw1 & 0xffe0 == 0xe8c0 && matches!(op2, 4 | 5 | 8..=10 | 12..=14)
+        || hw1 & 0xffe0 == 0xe8c0 && matches!(op2, 4 | 5)
         || hw1 == 0xe97f && hw2 == 0xe97f
     {
         return Need::V8MBase;
@@ -506,6 +518,10 @@ mod tests {
         assert_eq!(n32(0xe850, 0x0f00), Need::V8MBase); // ldrex
         assert_eq!(n32(0xe8d0, 0xf000), Need::Main); // tbb [r0, r0]
         assert_eq!(n32(0xe8d0, 0x0f4f), Need::V8MBase); // ldrexb
+        assert_eq!(n32(0xe8d6, 0x3fcf), Need::V8M); // ldaexb r3, [r6]
+        assert_eq!(n32(0xe8c3, 0x2faf), Need::V8M); // stl r2, [r3]
+        assert_eq!(n32(0xf383, 0x880a), Need::V8M); // msr msplim, r3
+        assert_eq!(n32(0xf3ef, 0x800b), Need::V8M); // mrs r0, psplim
         assert_eq!(n32(0xfb01, 0xf002), Need::Main); // mul r0, r1, r2
         assert_eq!(n32(0xfb01, 0x3002), Need::Main); // mla r0, r1, r2, r3
         assert_eq!(n32(0xfb01, 0x3012), Need::Main); // mls r0, r1, r2, r3

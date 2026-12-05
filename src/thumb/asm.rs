@@ -246,6 +246,8 @@ fn sysm(name: &str) -> Option<u8> {
         "iepsr" => 7,
         "msp" => 8,
         "psp" => 9,
+        "msplim" => 10,
+        "psplim" => 11,
         "primask" => 16,
         "basepri" if name == "basepri_max" => 18,
         "basepri" => 17,
