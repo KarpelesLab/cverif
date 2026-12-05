@@ -71,6 +71,8 @@ pub struct Prover {
     bits: FxHashMap<T, Vec<Lit>>,
     and_cache: FxHashMap<(Lit, Lit), Lit>,
     xor_cache: FxHashMap<(Lit, Lit), Lit>,
+    /// Literals true only if the two bits differ (see `eq_implies`), by pair of bits.
+    ne_cache: FxHashMap<(Lit, Lit), Lit>,
     /// Circuits of sums without their constant, by term list in canonical sign (see `sum_base`).
     sum_cache: FxHashMap<Box<[(T, u64)]>, SumCircuit>,
     /// The circuit of each term translated (see `focus_vars`): the solver variables its
@@ -249,7 +251,7 @@ impl Prover {
             })*};
         }
         keep!(
-            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache
+            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache, ne_cache
         );
         let (mut vars, mut terms) = old.rec_spare;
         vars.clear();
@@ -276,6 +278,7 @@ impl Prover {
             bits: FxHashMap::default(),
             and_cache: FxHashMap::default(),
             xor_cache: FxHashMap::default(),
+            ne_cache: FxHashMap::default(),
             sum_cache: FxHashMap::default(),
             circ: FxHashMap::default(),
             rec: Vec::new(),
@@ -475,6 +478,58 @@ impl Prover {
         let tt = self.tt;
         // x - y borrows iff no carry out of x + ~y + 1.
         !self.adder(x, &ny, tt).1
+    }
+
+    /// A literal that `x == y` forces true (and that is free otherwise), or None if they can
+    /// never be equal (see `load_byte`).  Each `d` below is true only if its two bits differ
+    /// (an exclusive or already built is that and more); the clause `s | d0 | d1 | ...` then
+    /// forces `s` when no bit differs.
+    fn eq_implies(&mut self, x: &[Lit], y: &[Lit]) -> Option<Lit> {
+        let (tt, ff) = (self.tt, !self.tt);
+        let mut diffs: Vec<Lit> = Vec::with_capacity(x.len() + 1);
+        for (&a, &b) in x.iter().zip(y) {
+            if a == b {
+                continue;
+            }
+            if a == !b {
+                return None;
+            }
+            // d: true only if a != b.
+            let d = if a == tt {
+                !b
+            } else if a == ff {
+                b
+            } else if b == tt {
+                !a
+            } else if b == ff {
+                a
+            } else {
+                let key = if a < b { (a, b) } else { (b, a) };
+                let (pa, pb) = (Lit::new(a.var(), false), Lit::new(b.var(), false));
+                let pkey = if pa < pb { (pa, pb) } else { (pb, pa) };
+                if let Some(&o) = self.xor_cache.get(&pkey) {
+                    self.touch(o.var());
+                    if a.is_neg() ^ b.is_neg() { !o } else { o }
+                } else if let Some(&o) = self.ne_cache.get(&key) {
+                    self.touch(o.var());
+                    o
+                } else {
+                    let o = self.fresh();
+                    self.sat.add_clause(&[!o, a, b]);
+                    self.sat.add_clause(&[!o, !a, !b]);
+                    self.ne_cache.insert(key, o);
+                    o
+                }
+            };
+            diffs.push(d);
+        }
+        if diffs.is_empty() {
+            return Some(tt);
+        }
+        let s = self.fresh();
+        diffs.push(s);
+        self.sat.add_clause(&diffs);
+        Some(s)
     }
 
     fn eq(&mut self, x: &[Lit], y: &[Lit]) -> Lit {
@@ -878,21 +933,33 @@ impl Prover {
                 break;
             }
             // Addresses are numbers: terms of different widths are compared zero-extended.
+            //
+            // The constraint is `addresses equal -> bytes equal`, through a literal `same`
+            // that equal addresses force true (`eq_implies`) and that forces the bytes equal,
+            // bit by bit.  Nothing forces `same` false when the addresses differ: it is free
+            // there, and the solver can always leave the bytes apart by making it false.  So
+            // the assignments of the address and byte bits these clauses allow are exactly
+            // those where equal addresses read equal bytes, as with `same` defined as the
+            // equality itself, with about a third of the clauses and variables (the
+            // comparisons are quadratic in the number of loads).  Addresses that can never be
+            // equal (a bit of one is the negation of the same bit of the other) need none.
             let same = if addr_bits.len() == o.addr_bits.len() {
                 if tm.const_diff(addr, o.addr).is_some_and(|d| d != 0) {
                     continue;
                 }
-                self.eq(&addr_bits, &o.addr_bits)
+                self.eq_implies(&addr_bits, &o.addr_bits)
             } else {
                 let n = addr_bits.len().max(o.addr_bits.len());
                 let (mut x, mut y) = (addr_bits.clone(), o.addr_bits.clone());
                 x.resize(n, !self.tt);
                 y.resize(n, !self.tt);
-                self.eq(&x, &y)
+                self.eq_implies(&x, &y)
             };
+            let Some(same) = same else { continue };
             for k in 0..8 {
-                let d = self.xor(val[k], o.val[k]);
-                self.sat.add_clause(&[!same, !d]);
+                let (a, b) = (val[k], o.val[k]);
+                self.sat.add_clause(&[!same, !a, b]);
+                self.sat.add_clause(&[!same, a, !b]);
             }
         }
         list.push(LoadByte {
@@ -2348,6 +2415,52 @@ mod tests {
         let l1 = tm.load(0, a1, 1);
         let ex = tm.extract(la, 8, 8);
         assert_eq!(l1, ex);
+    }
+
+    /// Mutants of the memory constraints (see `load_byte`): bytes read at addresses that
+    /// may differ are never proved equal, and bytes read at equal addresses always are,
+    /// whatever the form of the addresses (some bits constant, other widths, offsets).
+    #[test]
+    fn memory_consistency_forms() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let a = tm.sym("a", 32);
+        let b = tm.sym("b", 32);
+        let m = tm.konst(32, !3);
+        let (am, bm) = (tm.and(a, m), tm.and(b, m));
+        let (la, lb) = (tm.load(0, am, 1), tm.load(0, bm, 1));
+        let g = tm.eq(la, lb);
+        let same = tm.eq(am, bm);
+        assert!(matches!(p.prove(&mut tm, &[same], g), Verdict::Proved));
+        assert!(matches!(p.prove(&mut tm, &[], g), Verdict::Refuted(_)));
+        let differ = tm.ne(a, b);
+        assert!(matches!(p.prove(&mut tm, &[differ], g), Verdict::Refuted(_)));
+        // Equal under the assumption, with other loads in between.
+        let a3 = tm.add_const(a, 3);
+        let b3 = tm.add_const(b, 3);
+        let (x, y) = (tm.load(0, a3, 1), tm.load(0, b3, 1));
+        let _ = tm.load(0, b, 2);
+        let gxy = tm.eq(x, y);
+        let ab = tm.eq(a, b);
+        assert!(matches!(p.prove(&mut tm, &[ab], gxy), Verdict::Proved));
+        assert!(matches!(p.prove(&mut tm, &[differ], gxy), Verdict::Refuted(_)));
+        // Addresses of different widths are compared zero-extended.
+        let c = tm.sym("c", 16);
+        let cz = tm.zext(c, 32);
+        let (lc, lcz) = (tm.load(1, c, 1), tm.load(1, cz, 1));
+        let gc = tm.eq(lc, lcz);
+        assert!(matches!(p.prove(&mut tm, &[], gc), Verdict::Proved));
+        let (ld, la1) = (tm.load(1, a, 1), tm.load(1, c, 1));
+        let gd = tm.eq(ld, la1);
+        assert!(matches!(p.prove(&mut tm, &[], gd), Verdict::Refuted(_)));
+        let az = tm.eq(a, cz);
+        assert!(matches!(p.prove(&mut tm, &[az], gd), Verdict::Proved));
+        // Addresses that differ in a constant bit are never the same.
+        let one = tm.konst(32, 1);
+        let a1 = tm.or(am, one);
+        let (l0, l1) = (tm.load(2, am, 1), tm.load(2, a1, 1));
+        let g01 = tm.eq(l0, l1);
+        assert!(matches!(p.prove(&mut tm, &[], g01), Verdict::Refuted(_)));
     }
 
     #[test]
