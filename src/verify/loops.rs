@@ -5895,8 +5895,10 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
 }
 
 /// A function with a loop among those `fid` mentions (calls, most of the time), directly or
-/// through other functions: where the loop of a function without one may be.
-fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
+/// through other functions the source follows: where the loop of a function without one may
+/// be.  (A callee compared as a call, `opaque`, is not executed: its loops are not the
+/// function's, and neither are those of what it calls.)
+fn callee_with_loop<'p>(p: &'p Program, fid: u32, opaque: &[bool]) -> Option<&'p str> {
     use crate::c::ast::OpKind;
     fn mentions(e: &Expr, out: &mut Vec<u32>) {
         if let EK::Func(id) = e.kind {
@@ -5935,7 +5937,7 @@ fn callee_with_loop(p: &Program, fid: u32) -> Option<&str> {
             }
         }
         for g in found {
-            if seen.insert(g) {
+            if !opaque.get(g as usize).copied().unwrap_or(false) && seen.insert(g) {
                 work.push((g, depth + 1));
             }
         }
@@ -6107,7 +6109,7 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
 pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
-    let no_loop = || match callee_with_loop(job.prog, job.fid) {
+    let no_loop = || match callee_with_loop(job.prog, job.fid, &job.opaque) {
         Some(g) => Failure::new(
             "callee-loop",
             format!(
@@ -6115,7 +6117,11 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> R
             ),
             0,
         ),
-        None => Failure::new("no-source-loop", "neither the function nor what it calls has a loop", 0),
+        None => Failure::new(
+            "no-source-loop",
+            "neither the function nor a callee it follows has a loop (one compared as a call does not count): what bounds it is the number of its paths",
+            0,
+        ),
     };
     let body = job.prog.funcs[job.fid as usize].body.as_ref().ok_or_else(no_loop)?;
     let own = c_loops(body);
