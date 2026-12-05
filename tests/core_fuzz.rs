@@ -3473,4 +3473,18 @@ fn fields_of_deep_terms() {
             );
         }
     }
+    // The low word of a deep sum the machine makes one bit wider for its carry (`adds`) is
+    // the sum at its own width, the term the source builds, not a field of the wider sum.
+    let mut tm = Terms::new();
+    let mut x = tm.sym("x", 32);
+    for k in 0..48 {
+        let y = tm.sym(&format!("y{k}"), 32);
+        let r = tm.xor(x, y);
+        x = tm.add(x, r);
+    }
+    let y = tm.sym("y", 32);
+    let narrow = tm.add(x, y);
+    let (wx, wy) = (tm.zext(x, 33), tm.zext(y, 33));
+    let wide = tm.add(wx, wy);
+    assert_eq!(tm.extract(wide, 0, 32), narrow, "low word of a widened deep sum");
 }

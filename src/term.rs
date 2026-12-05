@@ -2453,11 +2453,20 @@ impl Terms {
         // A field of a very deep bitwise term, or the low bits of a very deep sum, is kept as
         // the field: pushing it into the operands would build a copy of the whole DAG at that
         // width (once per width: the state of a hash after many rounds, at each rotation's
-        // width), which both sides would then build the same way anyway.
+        // width), which both sides would then build the same way anyway.  (Not a sum whose
+        // every operand is an extension of a term no wider than the field: pushing the field
+        // in copies nothing, it takes the extensions off, and it must, for a sum the machine
+        // makes one bit wider to get its carry (`adds`) to meet the source's sum at its own
+        // width.)
         if self.height(a) > EXTRACT_PUSH_HEIGHT
             && match self.node(a) {
                 Node::And(..) | Node::Or(..) | Node::Xor(..) | Node::Not(_) => true,
-                Node::Sum(..) => lo == 0,
+                Node::Sum(ts, _) => {
+                    lo == 0
+                        && !ts
+                            .iter()
+                            .all(|&(t, _)| matches!(*self.node(t), Node::ZExt(x) | Node::SExt(x) if self.width(x) <= w))
+                }
                 _ => false,
             }
         {
