@@ -1514,7 +1514,8 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
     let lacks = arch_lacks(&lay.profile, &c.code);
     // A difference that is expected rather than a bug: armsim is not core-specific; QEMU runs
     // CBZ / CBNZ / IT on its Cortex-M0; ARMv6-M faults on every misaligned access; the
-    // executor decides the alignment of LDM / STM / LDRD / STRD only for constant addresses.
+    // executor decides the alignment of LDM / STM / LDRD / STRD only for constant addresses;
+    // QEMU fails a misaligned store-exclusive with nothing marked instead of faulting.
     // (The executor is told the core's profile: an instruction the core lacks is a trap for
     // both it and QEMU.)
     let known_kind = |who: &str, want: &Outcome| -> Option<String> {
@@ -1536,6 +1537,9 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
         }
         if exception && t.arch == Arch::V6M && unaligned_access(c) {
             return Some(format!("{name}: misaligned access (ARMv6-M) not modelled"));
+        }
+        if matches!(want.end, End::Return) && strex_misaligned(c) {
+            return Some("misaligned store-exclusive: QEMU fails it without the alignment fault".into());
         }
         if cfsr == UNALIGNED && who == "executor" && mode != Mode::Concrete {
             return Some(format!("{name}: alignment of a symbolic address not decided"));
@@ -1598,6 +1602,29 @@ fn nan_results(d: &[String], want: &Outcome, got: &Outcome) -> bool {
     let nan64 = |lo: u32, hi: u32| hi & 0x7ff0_0000 == 0x7ff0_0000 && (hi & 0x000f_ffff != 0 || lo != 0);
     let nan = |o: &Outcome| nan32(o.r[0]) || nan64(o.r[0], o.r[1]);
     d.iter().all(|l| l.starts_with("r0:") || l.starts_with("r1:")) && nan(want) && nan(got)
+}
+
+/// Is the case's first instruction a STREX, STREXB or STREXH at a misaligned address?  The
+/// architecture (the ExclusiveMonitorsPass pseudocode of the ARMv7-M ARM) raises the alignment
+/// fault before it looks at the monitor; QEMU compares the address with the one
+/// marked first and, with nothing marked (every case starts so), fails the store without
+/// checking the alignment.  armsim and the executor follow the architecture.
+fn strex_misaligned(c: &Case) -> bool {
+    let [hw1, hw2] = match halfwords(&c.code)[..] {
+        [a, b, ..] => [a, b],
+        _ => return false,
+    };
+    let n = usize::from(hw1 & 15);
+    let (size, imm) = match hw1 & 0xfff0 {
+        0xe840 => (4, u32::from(hw2 & 0xff) * 4),
+        0xe8c0 => match (hw2 >> 4) & 15 {
+            4 => (1, 0),
+            5 => (2, 0),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    n < 15 && !c.st.r[n].wrapping_add(imm).is_multiple_of(size)
 }
 
 /// Did armsim's run of the case make a misaligned access (a fault on ARMv6-M)?
