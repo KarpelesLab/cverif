@@ -254,6 +254,14 @@ fn a_static_function_with_a_global_alias() {
 
 // ----- aliasing -------------------------------------------------------------------------------
 
+/// A modifiable global whose section an object file places between two read-only sections
+/// is not among the constants a store cannot reach: the store through `p` may be to it, and
+/// reading it before the store is a difference.
+#[test]
+fn a_writable_object_between_constants() {
+    case("rwgap", &["bump"], &["control"]);
+}
+
 /// What each tier of the aliasing rules may assume.  Members of one scalar type in two
 /// structure types (`t1`) and a store moved before a load of another type (`t5`, `t6`) are
 /// the compilers' reading only: named by default, refused under the standard's rules.

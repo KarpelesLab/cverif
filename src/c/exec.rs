@@ -31,6 +31,8 @@ pub struct CEnv<'a> {
     pub no_store: Vec<(u32, u32)>,
     /// The read-only segments of the image: [start, end).
     ro_segments: Vec<(u32, u32)>,
+    /// The writable segments of the image: [start, end).
+    rw_segments: Vec<(u32, u32)>,
     pub addr_to_func: HashMap<u32, u32>,
     /// Functions without a body, by the (odd) address the binary uses for them.
     pub ext_funcs: HashMap<u32, u32>,
@@ -173,6 +175,7 @@ impl CEnv<'_> {
             rom_ranges,
             no_store,
             ro_segments,
+            rw_segments,
             addr_to_func,
             ext_funcs,
             targets,
@@ -209,7 +212,10 @@ impl CEnv<'_> {
         let mut ghosts: Vec<&u32> = ghosts.iter().collect();
         ghosts.sort();
         write!(out, "{global_addr:?};{:?};{func_addr:?};{str_addr:?};", sorted(split))?;
-        write!(out, "{rom:?};{rom_ranges:?};{no_store:?};{ro_segments:?};")?;
+        write!(
+            out,
+            "{rom:?};{rom_ranges:?};{no_store:?};{ro_segments:?};{rw_segments:?};"
+        )?;
         write!(out, "{:?};{:?};", sorted(addr_to_func), sorted(ext_funcs))?;
         write!(
             out,
@@ -1753,6 +1759,7 @@ impl<'a> CEnv<'a> {
             rom_ranges: Vec::new(),
             no_store: Vec::new(),
             ro_segments: Vec::new(),
+            rw_segments: Vec::new(),
             addr_to_func,
             ext_funcs,
             targets,
@@ -1825,6 +1832,10 @@ impl<'a> CEnv<'a> {
             .filter(|s| !s.writable)
             .map(|s| (s.addr, s.addr + s.data.len() as u32))
             .collect();
+        env.rw_segments = (image.segments.iter())
+            .filter(|s| s.writable)
+            .map(|s| (s.addr, s.addr + s.data.len() as u32))
+            .collect();
         env.merge_rom_ranges();
         crate::timing::mark("environment: constants");
         env
@@ -1839,10 +1850,14 @@ impl<'a> CEnv<'a> {
             .collect();
         ranges.sort_unstable();
         self.rom_ranges.clear();
+        // (A gap that a writable segment meets may hold an object the program stores to: an
+        // object file with a section per object can place a small one between two constants.)
+        let rw = self.rw_segments.clone();
+        let writable = |lo: u32, hi: u32| rw.iter().any(|&(a, b)| a < hi && lo < b);
         for (lo, hi) in ranges {
             match self.rom_ranges.last_mut() {
                 // Alignment gaps between constants are not objects either: merge across small gaps.
-                Some(last) if lo <= last.1 + 8 => last.1 = last.1.max(hi),
+                Some(last) if lo <= last.1 + 8 && !writable(last.1, lo) => last.1 = last.1.max(hi),
                 _ => self.rom_ranges.push((lo, hi)),
             }
         }
@@ -1861,6 +1876,18 @@ impl<'a> CEnv<'a> {
             }
         }
         if merged.len() <= 4 {
+            // (The gaps closed may hold writable sections, of objects the program stores to:
+            // they are cut out again.)
+            for &(a, b) in &rw {
+                merged = (merged.into_iter())
+                    .flat_map(|(lo, hi)| {
+                        if a >= hi || b <= lo {
+                            return vec![(lo, hi)];
+                        }
+                        [(lo, a), (b, hi)].into_iter().filter(|r| r.0 < r.1).collect()
+                    })
+                    .collect();
+            }
             // (Constants the source has and the image does not are placed outside it.)
             let outside: Vec<(u32, u32)> = (self.rom_ranges.iter().copied())
                 .filter(|r| !merged.iter().any(|s| r.0 >= s.0 && r.1 <= s.1))
