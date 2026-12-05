@@ -778,6 +778,9 @@ fn atomics() {
     // storing the difference, the plain store moved past the release barrier, and the
     // store-exclusive's result not tested (no loop: still the same single-threaded run, so
     // not a difference; the store exclusive to another object is not modelled).
+    if !have(&GCC_M3) {
+        return;
+    }
     let mutants: [(&str, Edit); 3] = [
         ("st", Box::new(|t: &str| replace_nth(t, "\tdmb\tish\n", "", 1))),
         ("fadd", Box::new(|t: &str| replace_nth(t, "\tadd\t", "\tsub\t", 0))),
