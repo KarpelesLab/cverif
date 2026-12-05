@@ -99,6 +99,11 @@ The search for each source function is bounded by effort, not by time: the work 
 trials (as for `--work-limit`) plus one per thousand entries of the memory logs they looked
 at (start-up code that clears memory word by word builds few terms but walks long logs). The
 names found are therefore the same on a fast machine, a slow one and a loaded one.
+When proofs place functions that nothing reached, discovery runs again with
+them as entry points, and matching runs a second time over the extended table; a trial
+that failed in the first run is not made again in the second when it is the same trial (the
+same placement of everything, the same code at the address tried). Only failures are taken
+over: every name comes from a trial that succeeded in the run that gives it.
 
 A table written by `--emit-symbols` records after each name where it comes from, and a later
 run that reads it with `--symbols` says how many of its proved functions rest on names the

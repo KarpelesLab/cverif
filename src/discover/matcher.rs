@@ -445,6 +445,92 @@ pub struct Outcome {
     pub dropped: Vec<(String, u32)>,
 }
 
+/// What one trial gave: status, paths, the callees compared as calls, the unnamed functions
+/// taken for source functions, and its effort.
+type TrialResult = (Status, usize, Vec<String>, Vec<(String, u32)>, u64);
+
+/// Trials that failed, by what they were given, for the second run of the matcher (see
+/// `discover_with_source`).
+///
+/// That run works on the table the first one extended: what discovery adds to it (functions
+/// that proofs placed where nothing reached, what those call, run-time helpers recognised
+/// there, neighbours of the names added) changes the symbols of the image the trials run on,
+/// and nothing else.  Most of its trials are the trials of the first run again, and most of
+/// the time goes to those that fail (the search for a second address where a proved function
+/// fits goes through every candidate).  A trial that failed is taken from here when the
+/// second run makes it with the same environment (every placement, as text, see
+/// `CEnv::fingerprint`), the same options, at the same address, on an image that is the same
+/// apart from the symbols and literal pools outside the code at that address.
+///
+/// Only failures are kept: a name is only ever given by a trial that succeeded in the run that
+/// gives it, so what is taken from here can cost a name, never give a wrong one.  (The
+/// discovery tests and MicroPython's image give the same names with and without it.)  A trial
+/// that a time limit cut short depends on the clock and is not kept.
+#[derive(Default)]
+pub(crate) struct Failed {
+    done: std::sync::Mutex<HashMap<String, TrialResult>>,
+}
+
+impl Failed {
+    fn get(&self, key: &str) -> Option<TrialResult> {
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    fn keep(&self, key: String, r: &TrialResult) {
+        if is_good(&r.0, r.1).is_none() && !r.0.detail().contains("time limit") {
+            self.done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, r.clone());
+        }
+    }
+}
+
+/// What the keys of [`Failed`] hold of the image, apart from the code at an address: all but
+/// the function symbols and the literal pools.
+fn image_key(image: &Image) -> String {
+    let Image {
+        segments,
+        symbols,
+        externals,
+        data_ranges: _,
+        comment,
+        producer,
+        short_enums,
+        static_base,
+        rwpi,
+        needs_static_base,
+        relocatable,
+        owners,
+        meta,
+        hard_float,
+        soft_bounds,
+        set_aside,
+        profile,
+        lines,
+        units,
+        undef_relocs,
+        tags,
+    } = image;
+    let mut d = crate::cache::Digest::new();
+    for s in segments {
+        d.bytes(format!("{} {:#x} {} {} {:?}", s.name, s.addr, s.writable, s.exec, s.load_addr).as_bytes());
+        d.bytes(&s.data);
+    }
+    let objects: Vec<&Symbol> = symbols.iter().filter(|s| s.kind != SymKind::Func).collect();
+    let mut ext: Vec<(&u32, &String)> = externals.iter().collect();
+    ext.sort();
+    d.bytes(
+        format!(
+            "{objects:?};{ext:?};{comment:?};{producer:?};{short_enums:?};{static_base:?};{rwpi:?};\
+             {needs_static_base:?};{relocatable:?};{owners:?};{meta:?};{hard_float:?};{soft_bounds:?};\
+             {set_aside:?};{profile:?};{lines:?};{units:?};{undef_relocs:?};{tags:?}"
+        )
+        .as_bytes(),
+    );
+    d.hex()
+}
+
 /// Result of trying one source function.
 struct Try {
     fid: u32,
@@ -581,6 +667,20 @@ pub fn run(
     prior: &HashMap<u32, BTreeSet<u32>>,
     prior_last: &HashMap<u32, String>,
 ) -> Outcome {
+    run_with(prog, given, a, vopts, prior, prior_last, &Failed::default())
+}
+
+/// [`run`], with the trials that failed in an earlier run over the same program in `failed`
+/// (and those that fail in this one added to it).
+pub(crate) fn run_with(
+    prog: &Program,
+    given: &Image,
+    a: &Analysis,
+    vopts: &VerifyOptions,
+    prior: &HashMap<u32, BTreeSet<u32>>,
+    prior_last: &HashMap<u32, String>,
+    failed: &Failed,
+) -> Outcome {
     let d = &a.discovery;
     let mut out = Outcome::default();
     let funcs: BTreeMap<u32, &Func> = d.funcs.iter().map(|f| (f.addr, f)).collect();
@@ -682,6 +782,8 @@ pub fn run(
         o.work_limit = o.work_limit.min(60_000);
         o
     };
+    // What the keys of `failed` share in this run.
+    let run_key = format!("{};{trial_opts:?};{full_opts:?};{big}", image_key(&image));
     let mut claimed: BTreeMap<u32, Vec<u32>> = BTreeMap::new(); // address -> source functions
     let mut done: HashMap<u32, Try> = HashMap::new();
     let mut pending: Vec<u32> = todo.clone();
@@ -907,6 +1009,7 @@ pub fn run(
                     big,
                     round,
                     plan.get(&fid).map(|v| &v[..]),
+                    (failed, &run_key),
                 )
             })
             // A defect of the tool leaves the one function unplaced, with the reason.
@@ -1367,8 +1470,40 @@ fn try_function(
     big: bool,
     round: usize,
     plan: Option<&[(u32, i32)]>,
+    (failed, run_key): (&Failed, &str),
 ) -> Try {
     let f = &prog.funcs[fid as usize];
+    // A trial, or its failure in an earlier run (see `Failed`).
+    let run = |e: &CEnv, o: &VerifyOptions| -> TrialResult {
+        // The key: everything the trial is given, but of the image's function symbols and
+        // literal pools only those over the code at the address tried (and the next symbol).
+        let addr = e.func_addr[fid as usize].unwrap_or(0);
+        let end = image.func_at(addr).map_or(addr + 2, |s| addr + s.size.max(2));
+        let mut text = format!("{run_key};{fid};{addr:#x};{};", std::ptr::eq(o, full));
+        for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+            if (s.addr < end && s.addr.wrapping_add(s.size) > addr) || s.addr == end {
+                text += &format!("{s:?};");
+            }
+        }
+        for r in image.data_ranges.iter().filter(|r| r.0 < end && r.1 > addr) {
+            text += &format!("{r:?};");
+        }
+        let _ = e.fingerprint(&mut text);
+        let mut key = crate::cache::Digest::new();
+        key.bytes(text.as_bytes());
+        let key = key.hex();
+        if let Some(r) = failed.get(&key) {
+            return r;
+        }
+        let r = if big {
+            crate::verify::trial_unifying(prog, image, e, fid, o)
+        } else {
+            let (s, p, m, w) = trial(prog, image, e, fid, o);
+            (s, p, m, Vec::new(), w)
+        };
+        failed.keep(key, &r);
+        r
+    };
     let mut t = Try {
         fid,
         hit: None,
@@ -1657,19 +1792,14 @@ fn try_function(
                     e.set_global(image, g, at);
                 }
                 e.set_func(fid, Some(addr));
-                let (status, paths, mut modulo, bound, w) = if big {
-                    crate::verify::trial_unifying(prog, image, &e, fid, opts)
-                } else {
-                    let (s, p, m, w) = trial(prog, image, &e, fid, opts);
-                    (s, p, m, Vec::new(), w)
-                };
+                let (status, paths, mut modulo, bound, w) = run(&e, opts);
                 spent += w;
                 modulo.extend(bound.iter().map(|b| b.0.clone()));
                 // A trial that ran out of its small budget says little: such a candidate is
                 // kept only if the full budget finds no difference either.
                 let (status, paths) = match (&status, big) {
                     (Status::Bounded(_), true) if paths > 0 => {
-                        let (s, p, _, _, w) = crate::verify::trial_unifying(prog, image, &e, fid, full);
+                        let (s, p, _, _, w) = run(&e, full);
                         spent += w;
                         (s, p)
                     }

@@ -2521,7 +2521,17 @@ pub fn discover_with_source(
     vopts: &crate::verify::Options,
 ) -> (Analysis, crate::verify::Preset) {
     let first_analysis = discover(given, opts);
-    let first = matcher::run(prog, given, &first_analysis, vopts, &HashMap::new(), &HashMap::new());
+    // (The second run below makes most trials of the first again: see `matcher::Failed`.)
+    let failed = matcher::Failed::default();
+    let first = matcher::run_with(
+        prog,
+        given,
+        &first_analysis,
+        vopts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &failed,
+    );
     let has = |img: &Image, name: &str, addr: u32| {
         img.symbols
             .iter()
@@ -2565,7 +2575,7 @@ pub fn discover_with_source(
         g2.symbols
             .sort_by_key(|s| (s.addr, s.kind != SymKind::Func, s.name.clone()));
         let mut a2 = discover(&g2, &o2);
-        let mut second = matcher::run(prog, &g2, &a2, vopts, &first.tried, &first.last);
+        let mut second = matcher::run_with(prog, &g2, &a2, vopts, &first.tried, &first.last, &failed);
         second.findings.extend(first.findings.iter().cloned());
         second.dropped = first.dropped.clone();
         for f in a2.discovery.funcs.iter_mut() {

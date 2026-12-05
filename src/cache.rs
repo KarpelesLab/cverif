@@ -34,19 +34,19 @@ const FORMAT: u32 = 59;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
-struct Digest(
+pub(crate) struct Digest(
     std::collections::hash_map::DefaultHasher,
     std::collections::hash_map::DefaultHasher,
 );
 
 impl Digest {
-    fn new() -> Digest {
+    pub(crate) fn new() -> Digest {
         let mut d = Digest(Default::default(), Default::default());
         d.1.write(b"cverif second lane");
         d
     }
 
-    fn bytes(&mut self, b: &[u8]) {
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.0.write_u64(b.len() as u64);
         self.0.write(b);
         self.1.write_u64(b.len() as u64);
@@ -59,7 +59,7 @@ impl Digest {
         self.bytes(text.as_bytes());
     }
 
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
     }
 }

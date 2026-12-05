@@ -147,6 +147,92 @@ impl CEnv<'_> {
             && f.ty.params.len() == 3
             && matches!(&*f.name, "memcpy" | "memmove" | "memset")
     }
+
+    /// Everything the environment holds besides the program, written to `out` in an order
+    /// that does not depend on how its hash maps lay out their entries: two environments over
+    /// the same program that write the same text place everything alike (discovery keys the
+    /// results of its trials by it).  Every field is named here, so that a field added to
+    /// the environment cannot be left out without the compiler saying so.
+    pub(crate) fn fingerprint(&self, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
+        fn sorted<K: Ord, V>(m: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
+            let mut v: Vec<(K, V)> = m.into_iter().collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        }
+        let CEnv {
+            prog: _,
+            global_addr,
+            split,
+            func_addr,
+            str_addr,
+            rom,
+            rom_ranges,
+            no_store,
+            ro_segments,
+            addr_to_func,
+            ext_funcs,
+            targets,
+            ambiguous,
+            copies,
+            one_name,
+            several,
+            data_notes,
+            frozen,
+            callable,
+            library,
+            callers,
+            clones,
+            alias_of,
+            canon,
+            borrowed,
+            nonzero_result,
+            replaceable,
+            follow_code,
+            veneers,
+            library_proved,
+            library_differs,
+            hosted,
+            asm_target,
+            profile,
+            ghosts,
+            sealed,
+            holders,
+            ranges,
+            ghost_funcs,
+            aliasing,
+        } = self;
+        let mut ghosts: Vec<&u32> = ghosts.iter().collect();
+        ghosts.sort();
+        write!(out, "{global_addr:?};{:?};{func_addr:?};{str_addr:?};", sorted(split))?;
+        write!(out, "{rom:?};{rom_ranges:?};{no_store:?};{ro_segments:?};")?;
+        write!(out, "{:?};{:?};", sorted(addr_to_func), sorted(ext_funcs))?;
+        write!(
+            out,
+            "{targets:?};{ambiguous:?};{:?};{:?};",
+            sorted(copies),
+            sorted(one_name)
+        )?;
+        write!(out, "{several:?};{data_notes:?};{frozen:?};{callable:?};{library:?};")?;
+        write!(
+            out,
+            "{callers:?};{:?};{alias_of:?};{:?};",
+            sorted(clones),
+            sorted(canon)
+        )?;
+        write!(out, "{borrowed:?};{nonzero_result:?};{replaceable:?};{follow_code:?};")?;
+        write!(
+            out,
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};",
+            sorted(veneers)
+        )?;
+        write!(out, "{asm_target:?};{profile:?};{ghosts:?};{:?};", sorted(sealed))?;
+        write!(
+            out,
+            "{:?};{ranges:?};{:?};{aliasing:?}",
+            sorted(holders),
+            sorted(ghost_funcs)
+        )
+    }
 }
 
 /// How much of "an object is only accessed with its own type" the source is held to.
