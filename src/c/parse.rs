@@ -83,6 +83,9 @@ pub struct Parser<'a> {
     noreturn_seen: bool,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
     gnu_inline_seen: bool,
+    /// Reads of `const` objects with a constant initializer fold to their value (see
+    /// `fold_const_object`): set while the initializer of a static object is evaluated.
+    init_fold: bool,
     /// Inline definitions of this unit standing in for an external function: function ->
     /// whether it is the GNU kind (`extern inline`), which a later definition replaces.
     local_inlines: HashMap<u32, bool>,
@@ -474,6 +477,7 @@ pub(crate) fn parse_unit_filling(
         last_const: false,
         noreturn_seen: false,
         gnu_inline_seen: false,
+        init_fold: false,
         local_inlines: HashMap::new(),
         decl_ty: HashMap::new(),
         gdecl_ty: HashMap::new(),
@@ -1784,6 +1788,16 @@ impl<'a> Parser<'a> {
             bytes: vec![0; extent as usize],
             relocs: Vec::new(),
         };
+        self.init_fold = true;
+        let r = self.init_items(items, &mut init);
+        self.init_fold = false;
+        r?;
+        self.prog.globals[id as usize].init = Some(init);
+        Ok(ty)
+    }
+
+    /// The bytes and relocations of a static object's initializer `items`.
+    fn init_items(&mut self, items: Vec<(u32, Expr)>, init: &mut Init) -> Res<()> {
         for (off, e) in items {
             if let EK::Bits(v, bit, w) = &e.kind {
                 let Some(v) = self.fold(v) else {
@@ -1812,8 +1826,7 @@ impl<'a> Parser<'a> {
                 return err(e.loc, "initializer element is not a compile-time constant");
             }
         }
-        self.prog.globals[id as usize].init = Some(init);
-        Ok(ty)
+        Ok(())
     }
 
     /// Parse an initializer for an object of type `ty` at `off`, appending scalar stores.
@@ -4443,9 +4456,48 @@ impl<'a> Parser<'a> {
                 }
             }
             EK::Comma(_, b) => self.fold(b)?,
+            EK::Load(lv) if self.init_fold => self.fold_const_object(lv)?,
             _ => return None,
         };
         Some(self.trunc_to(v, e.ty))
+    }
+
+    /// The value of a scalar read from an object whose contents are known when the program is
+    /// compiled, as GCC folds it in the initializer of a static object (`.end_x =
+    /// params.hres - 1` with `static const struct lcd params = {...}`, `"ab"[0]`): a string
+    /// literal, or a `const` (not volatile) object defined with an initializer earlier in the
+    /// unit, at bytes no address is stored in.  Such an object cannot change: writing it is
+    /// undefined.  (GCC folds the initializer of a weak one too, though another unit's
+    /// definition may take its place: the binary's data holds that value, as the source's.)
+    fn fold_const_object(&self, lv: &Expr) -> Option<u64> {
+        let p = &self.prog;
+        if !p.is_scalar(lv.ty) || p.is_volatile(lv.ty) {
+            return None;
+        }
+        let size = p.size_of(lv.ty)? as usize;
+        let (sym, off) = self.fold_lvalue(lv)?;
+        let off = usize::try_from(off).ok()?;
+        let bytes: &[u8] = match sym {
+            SymRef::Str(s) => p.strings.get(s as usize)?,
+            SymRef::Global(g) => {
+                let gl = p.globals.get(g as usize)?;
+                let init = gl.init.as_ref()?;
+                if !gl.is_const || gl.is_volatile {
+                    return None;
+                }
+                if init
+                    .relocs
+                    .iter()
+                    .any(|r| (r.0 as usize) < off + size && off < r.0 as usize + 4)
+                {
+                    return None;
+                }
+                &init.bytes
+            }
+            _ => return None,
+        };
+        let b = bytes.get(off..off.checked_add(size)?)?;
+        Some(b.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64))
     }
 
     /// Evaluate an address constant: symbol + offset.

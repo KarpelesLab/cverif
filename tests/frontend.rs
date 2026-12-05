@@ -463,6 +463,49 @@ fn enumerations_wider_than_int() {
     }
 }
 
+/// Initializers GCC folds as constants (OneKey's `mipi_lcd.c`, `usbd_msc_storage.c`): a member
+/// of a `const` object with a constant initializer and a subscripted string literal.  The
+/// values are compared with the binary's data: other values are differences.  A read of an
+/// object that is not `const` is still no constant.
+#[test]
+fn initializers_folded_from_const_objects() {
+    let text = "#ifndef MUTANT\n#define MUTANT 0\n#endif\n\
+         typedef struct { unsigned short hres, vres; } lcd_params_t;\n\
+         static const lcd_params_t lcd_params = { 480, 800 };\n\
+         struct win { unsigned short start_x, end_x, end_y; };\n\
+         const struct win full = { .start_x = 0, .end_x = lcd_params.hres - 1 + MUTANT, .end_y = lcd_params.vres - 1 };\n\
+         #define STR_(x) #x\n#define TO_STR(x) STR_(x)\n#define VER 7\n\
+         const char ver_char[2] = { (TO_STR(VER))[MUTANT], 0 };\n\
+         const unsigned char second = \"xyz\"[1];\n\
+         static const int tbl[] = { 10, 20, 30 };\n\
+         const int pick = tbl[2 - MUTANT] * 2;\n\
+         static const double scale = 1.5;\n\
+         const float half = scale / 3;\n\
+         int width(void) { return full.end_x; }\n";
+    let src = write("fw_const_fold.c", text);
+    let Some(obj) = compile(GCC, &src, "c", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    all_proved(&r, "fw_const_fold.c");
+    let Some(obj) = compile(GCC, &src, "m", &["-O1", "-DMUTANT=1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    for name in ["full", "ver_char", "pick"] {
+        assert!(
+            r.data_issues.iter().any(|d| d.contains(name)),
+            "{name}\n{}",
+            describe(&r)
+        );
+    }
+    let bad = write("fw_const_fold_bad.c", "static int n = 5;\nint m = n;\n");
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&bad), &Default::default()) else {
+        panic!("a read of a variable was taken as a constant");
+    };
+    assert!(e.contains("not a compile-time constant"), "{e}");
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.
