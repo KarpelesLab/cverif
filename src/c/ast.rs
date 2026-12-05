@@ -640,6 +640,11 @@ pub struct Program {
     /// `int` for the aliasing rules, as both GCC and clang treat it.  Otherwise `long` is read
     /// as `int`, which assumes less.
     pub distinct_long: bool,
+    /// The compiler is GCC before 13: once an enumeration is complete, each of its constants
+    /// that fits `int` keeps type `int` (the others have the enumeration's type).  Otherwise
+    /// (GCC 13 and later, clang, the C23 rule) the constants are all `int` when every value
+    /// fits `int`, and all of the enumeration's type when one doesn't.
+    pub(crate) per_value_enum_consts: bool,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.

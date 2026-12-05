@@ -246,7 +246,10 @@ binary is being checked.
 ## Other options
 
 - `-fshort-enums` / `-fno-short-enums`: enumerated types take the smallest type that fits,
-  or are at least `int` (default: what the ELF file records).
+  or are at least `int` (default: what the ELF file records).  Either way, an enumeration
+  with a value that doesn't fit 32 bits is a 64-bit type, as in GCC, and then its constants
+  have its type (GCC 13 and later, clang; with GCC before 13 a constant that fits `int`
+  stays `int`).
 - `--list-unsupported` summarises why functions are `UNSUPPORTED`, grouped by reason.
 - `--explain-flags` shows the evidence behind every compiler flag the report detects.
 

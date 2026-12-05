@@ -419,6 +419,50 @@ fn enumerations_with_a_fixed_underlying_type() {
     all_proved(&r, "fw_enum_fixed.c");
 }
 
+/// An enumeration with a value that doesn't fit 32 bits is a 64-bit type in GCC (Trezor
+/// core's `bootargs.h`: `BOOT_COMMAND_POWER_OFF = 0x24EEE8828`): stored with `strd`, passed
+/// in `r0:r1`.  Once complete, its constants all have the enumeration's type (C23's rule,
+/// which GCC 13 and later and clang apply in every mode).  A binary that
+/// keeps only the low word is a mismatch.
+#[test]
+fn enumerations_wider_than_int() {
+    let text = "typedef enum { BOOT_NONE = 0, BOOT_STOP = 0x0FC35A96, BOOT_OFF = 0x24EEE8828 } boot_command_t;\n\
+         boot_command_t g_cmd;\n\
+         void set_cmd(boot_command_t c) { g_cmd = c; }\n\
+         boot_command_t get_cmd(void) { return g_cmd; }\n\
+         int is_off(void) { return g_cmd == BOOT_OFF; }\n\
+         int sizes(void) { return sizeof(boot_command_t) * 100 + sizeof(BOOT_OFF) * 10 + sizeof(BOOT_STOP); }\n\
+         enum neg { N_LO = -1, N_HI = 0x100000000 };\n\
+         long long neg_lo(void) { return N_LO * 10 + (sizeof(enum neg) == 8); }\n\
+         long long neg_hi(void) { return N_HI; }\n\
+         enum top { T_ONE = 1, T_TOP = 0x80000000, T_IN = (T_ONE - 2 < 0) + sizeof(T_TOP) * 2 };\n\
+         int top_positive(void) { return (T_TOP > 0) + (T_ONE - 2 < 0) * 2 + T_IN * 4; }\n\
+         long long top(void) { return T_TOP; }\n";
+    let src = write("fw_enum_wide.c", text);
+    for (tag, extra) in [("i", &["-O1"][..]), ("s", &["-O1", "-fshort-enums"][..])] {
+        let Some(obj) = compile(GCC, &src, tag, extra) else {
+            return;
+        };
+        let r = check(&obj, std::slice::from_ref(&src), Default::default());
+        all_proved(&r, &format!("fw_enum_wide.c {tag}"));
+    }
+    // A 32-bit reading of the command: noticed.
+    let low = write(
+        "fw_enum_wide_low.c",
+        "unsigned long long g_cmd;\n\
+         void set_cmd(unsigned long long c) { g_cmd = (unsigned)c; }\n\
+         unsigned long long get_cmd(void) { return (unsigned)g_cmd; }\n\
+         int top_positive(void) { return 0; }\n",
+    );
+    let Some(obj) = compile(GCC, &low, "l", &["-O1"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    for f in ["set_cmd", "get_cmd", "top_positive"] {
+        assert!(matches!(status(&r, f), Status::Mismatch(_)), "{f}\n{}", describe(&r));
+    }
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.

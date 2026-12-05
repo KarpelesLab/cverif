@@ -158,6 +158,7 @@ pub fn parse_files_lenient(
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
+    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
     let mut externs = parse::Externs::default();
     let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
     pp.set_file_name_macro(opts.target.has_file_name_macro());
@@ -177,6 +178,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
+    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
     prog.hosted = opts.hosted;
     let mut externs = parse::Externs::default();
     let global_defs: Vec<(String, Option<String>)> = opts

@@ -1016,15 +1016,37 @@ impl<'a> Parser<'a> {
             // Complete from its opening brace on (its constants may use `sizeof(enum E)`).
             self.tags.last_mut().unwrap().insert(n.clone(), t);
         }
-        let mut next: i64 = 0;
-        let (mut lo, mut hi) = (0i64, 0i64);
+        // Values are kept exactly (as i128) so that an enumerator that doesn't fit 32 bits, or
+        // an unsigned 64-bit one, chooses the enumeration's type as GCC does.
+        let mut next: i128 = 0;
+        let (mut lo, mut hi) = (0i128, 0i128);
+        let mut consts: Vec<(Rc<str>, i128)> = Vec::new();
+        let fits_int = |v: i128| (i32::MIN as i128..=i32::MAX as i128).contains(&v);
         while !self.eat("}") {
             let ename = self.ident()?;
             self.attrs()?;
             if self.eat("=") {
-                next = self.const_expr()? as i64;
+                let e = self.cond()?;
+                let e = self.rval(e);
+                let Some(v) = self.fold(&e) else {
+                    return err(e.loc, "constant expression expected");
+                };
+                let t = self.prog.unqual(e.ty);
+                let wide_unsigned =
+                    matches!(self.prog.ty(t), Type::Int { size: 8, signed: false, .. });
+                next = if wide_unsigned { v as i128 } else { v as i64 as i128 };
             }
-            self.declare(ename, Sym::EnumConst(next, fixed.unwrap_or(INT)));
+            // Provisional type while the body is read (GCC gives a constant that doesn't fit
+            // `int` the type of its value until the enumeration is complete).
+            let pty = match fixed {
+                Some(t) => t,
+                None if fits_int(next) => INT,
+                None if next >= 0 && next <= u32::MAX as i128 => UINT,
+                None if next >= i64::MIN as i128 && next <= i64::MAX as i128 => LLONG,
+                None => ULLONG,
+            };
+            self.declare(ename.clone(), Sym::EnumConst(next as i64, pty));
+            consts.push((ename, next));
             lo = lo.min(next);
             hi = hi.max(next);
             next = next.wrapping_add(1);
@@ -1034,8 +1056,15 @@ impl<'a> Parser<'a> {
             }
         }
         packed |= self.attrs()?;
+        // GCC's `finish_enum`: the enumeration is `unsigned int` if every value is
+        // non-negative and fits it, `int` if they fit `int`, else the 64-bit type
+        // (`unsigned long long` when no value is negative); with -fshort-enums (or a packed
+        // enumeration) the smallest such type.
+        let wide = if lo >= 0 { ULLONG } else { LLONG };
         let ty = if let Some(t) = fixed {
             t
+        } else if lo < i32::MIN as i128 || hi > u32::MAX as i128 || (lo < 0 && hi > i32::MAX as i128) {
+            wide
         } else if self.prog.int_enums && !packed {
             // -fno-short-enums: unsigned int unless a value is negative.
             if lo >= 0 { UINT } else { INT }
@@ -1055,6 +1084,16 @@ impl<'a> Parser<'a> {
         } else {
             INT
         };
+        // Once complete: with GCC 13 and later and clang (C23's rule, applied in every mode),
+        // the constants are all `int` if every value fits `int` and all of the enumeration's
+        // type otherwise; GCC before 13 kept `int` for each constant whose value fits it.
+        if fixed.is_none() {
+            let all_int = consts.iter().all(|c| fits_int(c.1));
+            for (n, v) in consts {
+                let t = if all_int || (self.prog.per_value_enum_consts && fits_int(v)) { INT } else { ty };
+                self.declare(n, Sym::EnumConst(v as i64, t));
+            }
+        }
         if let Some(n) = name {
             self.tags.last_mut().unwrap().insert(n, ty);
         }
