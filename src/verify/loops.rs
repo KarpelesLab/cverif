@@ -5402,6 +5402,15 @@ fn attempt_in(
             }
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
+            // The start state is built with nothing known but what every path starts with:
+            // the path condition and the language's facts the last path explored left behind
+            // (that a pointer it stored through is apart from an object it read, say) are of
+            // that path alone, and a value of the start state read under them (a load
+            // through the world memory's log) would be wrong in the states where they fail,
+            // so that the step, assuming it, would leave those states out.
+            if start.is_some() {
+                ctx.restart(pre);
+            }
             let init = match start {
                 Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
                 None => None,

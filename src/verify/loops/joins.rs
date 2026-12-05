@@ -1717,6 +1717,10 @@ fn attempt_dirty(
         *from = start.map(|j| (cuts[j].c_block, cuts[j].m_pc));
         ctx.seg = s as u32;
         *step = start.is_some();
+        // (with nothing known but what every path starts with, see `loops::attempt_in`)
+        if start.is_some() {
+            ctx.restart(pre);
+        }
         let init = match start {
             Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
             None => None,
