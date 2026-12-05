@@ -16,6 +16,7 @@ use armsim::{Bus, Cpu, SparseMem};
 use cverif::image::{Image, Segment};
 use cverif::sym::{Ctx, Limits, Mem, Stop, UNINIT_EPOCH};
 use cverif::term::{Env, Node, T};
+use cverif::thumb::arch;
 use cverif::thumb::exec::{Callee, Exit, Machine};
 use std::collections::{BTreeMap, HashMap};
 
@@ -323,6 +324,17 @@ fn disasm_hint(code: &[u8]) -> String {
 /// caller appended) from `st`.
 fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
     stats.cases += 1;
+    // The reference models ARMv7-M; an encoding only ARMv8-M defines (load-acquire /
+    // store-release, the stack limit registers) is refused by the profile check of a run for
+    // an older core (see `thumb::arch`), not by the executor, so it is not compared here.
+    let hw1 = u16::from_le_bytes([code[0], code[1]]) as u32;
+    if is_wide(hw1 as u16) {
+        let hw2 = u16::from_le_bytes([code[2], code[3]]) as u32;
+        if arch::need(hw1, Some(hw2)) == arch::Need::V8M {
+            *stats.declined.entry("ARMv8-M only".into()).or_default() += 1;
+            return;
+        }
+    }
     let image = image_for(code);
     let (want, reads) = match run_reference(&image, st, mode) {
         Ok(x) => x,
