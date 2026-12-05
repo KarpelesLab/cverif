@@ -83,6 +83,8 @@ pub struct Parser<'a> {
     noreturn_seen: bool,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
     gnu_inline_seen: bool,
+    /// `__attribute__((weak))` seen in the current external declaration.
+    weak_seen: bool,
     /// Reads of `const` objects with a constant initializer fold to their value (see
     /// `fold_const_object`): set while the initializer of a static object is evaluated.
     init_fold: bool,
@@ -106,6 +108,8 @@ pub struct Parser<'a> {
     /// Functions declared `naked` (the definition need not repeat the attribute), and
     /// whether the function being parsed is one.
     naked_names: std::collections::HashSet<Rc<str>>,
+    /// Functions a declaration of this unit says are weak: this unit's definition of them is.
+    weak_decl: std::collections::HashSet<u32>,
     cur_naked: bool,
     returns_twice_seen: bool,
     /// The last asm label (`asm("name")` after a declarator).
@@ -477,6 +481,7 @@ pub(crate) fn parse_unit_filling(
         last_const: false,
         noreturn_seen: false,
         gnu_inline_seen: false,
+        weak_seen: false,
         init_fold: false,
         local_inlines: HashMap::new(),
         decl_ty: HashMap::new(),
@@ -485,6 +490,7 @@ pub(crate) fn parse_unit_filling(
         asm_text: None,
         asm_blocks: Vec::new(),
         naked_names: Default::default(),
+        weak_decl: Default::default(),
         cur_naked: false,
         returns_twice_seen: false,
         asm_label: None,
@@ -671,6 +677,8 @@ impl<'a> Parser<'a> {
                         self.noreturn_seen = true;
                     } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
                         self.gnu_inline_seen = true;
+                    } else if self.is_kw("weak") || self.is_kw("__weak__") {
+                        self.weak_seen = true;
                     } else if self.is_kw("naked") || self.is_kw("__naked__") {
                         self.naked_seen = true;
                     } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
@@ -1417,6 +1425,7 @@ impl<'a> Parser<'a> {
         }
         self.noreturn_seen = false;
         self.gnu_inline_seen = false;
+        self.weak_seen = false;
         self.naked_seen = false;
         self.returns_twice_seen = false;
         if self.is_asm_kw() {
@@ -1507,6 +1516,9 @@ impl<'a> Parser<'a> {
                     self.prog.naked.insert(name.clone());
                     self.naked_names.insert(name.clone());
                 }
+                if self.weak_seen {
+                    self.weak_decl.insert(id);
+                }
                 if self.ct_seen {
                     self.prog.constant_time.insert(name.clone());
                 }
@@ -1515,6 +1527,31 @@ impl<'a> Parser<'a> {
                     set.extend(d.secret.iter().enumerate().filter(|p| *p.1).map(|p| p.0));
                 }
                 if self.is("{") {
+                    // A weak definition and a strong one (a library's default callback and the
+                    // program's): the strong one is the function, as the linker makes it, and
+                    // the weak one is dropped wherever it comes.  Of two weak ones the first
+                    // is kept (the first in the link order wins); two strong ones are an error.
+                    let weak = self.weak_decl.contains(&id);
+                    if self.prog.funcs[id as usize].body.is_some() {
+                        if weak {
+                            // (A `naked` on the weak one says nothing of the strong one.)
+                            let f = &self.prog.funcs[id as usize];
+                            if self.naked_seen && !f.opaque && !f.naked {
+                                self.prog.naked.remove(&name);
+                                self.naked_names.remove(&name);
+                            }
+                            self.skip_braces()?;
+                            return Ok(());
+                        }
+                        if self.prog.weak_defs.contains(&id) {
+                            self.forget_definition(id);
+                        }
+                    }
+                    if weak {
+                        self.prog.weak_defs.insert(id);
+                    } else {
+                        self.prog.weak_defs.remove(&id);
+                    }
                     let start = self.pos;
                     let (nscopes, ntags) = (self.scopes.len(), self.tags.len());
                     // A function written in assembly: `naked`, or nothing but assembly statements
@@ -1560,19 +1597,8 @@ impl<'a> Parser<'a> {
                         self.scopes.truncate(nscopes);
                         self.tags.truncate(ntags);
                         self.pos = start;
-                        let mut depth = 0usize;
-                        loop {
-                            if self.is("{") {
-                                depth += 1;
-                            } else if self.is("}") {
-                                depth -= 1;
-                            } else if matches!(self.tok().tok, Tok::Eof) {
-                                return Err(e);
-                            }
-                            self.pos += 1;
-                            if depth == 0 {
-                                break;
-                            }
+                        if self.skip_braces().is_err() {
+                            return Err(e);
                         }
                         let f = &mut self.prog.funcs[id as usize];
                         f.ty = ft.clone();
@@ -1604,6 +1630,47 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(";")
+    }
+
+    /// Skip a brace-enclosed body.
+    fn skip_braces(&mut self) -> Res<()> {
+        let mut depth = 0usize;
+        loop {
+            if self.is("{") {
+                depth += 1;
+            } else if self.is("}") {
+                depth -= 1;
+            } else if matches!(self.tok().tok, Tok::Eof) {
+                return err(self.loc(), "unterminated function body");
+            }
+            self.pos += 1;
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Drop the (weak) definition of function `id`, which a strong one replaces.
+    fn forget_definition(&mut self, id: u32) {
+        let f = &mut self.prog.funcs[id as usize];
+        f.body = None;
+        f.unsupported = None;
+        f.opaque = false;
+        f.asm = None;
+        f.asm_blocks = Vec::new();
+        f.naked = false;
+        f.variadic_def = false;
+        f.locals = Vec::new();
+        f.nparams = 0;
+        let name = f.name.clone();
+        // (Unless the strong definition says `naked` itself.)
+        if !self.naked_seen {
+            self.prog.naked.remove(&name);
+            self.naked_names.remove(&name);
+        }
+        let p = &mut *self.prog;
+        p.cov_dropped
+            .extend((0..p.cov_info.len() as u32).filter(|&c| p.cov_info[c as usize].0 == id));
     }
 
     /// Declare function `name` (C's name, in scope), defined or referred to as symbol `label`

@@ -8417,7 +8417,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let nf = prog.funcs.len();
     let mut first: Vec<u32> = vec![u32::MAX; nf];
     let mut npoints: Vec<u32> = vec![0; nf];
+    // (The points of a weak definition a strong one replaced are no part of any.)
+    let live = |c: usize| !prog.cov_dropped.contains(&(c as u32));
     for (c, (fid, _)) in prog.cov_info.iter().enumerate() {
+        if !live(c) {
+            continue;
+        }
         first[*fid as usize] = first[*fid as usize].min(c as u32);
         npoints[*fid as usize] += 1;
     }
@@ -8482,7 +8487,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     report.absent = absent.into_iter().map(|a| a.0).collect();
     for (c, (fid, loc)) in prog.cov_info.iter().enumerate() {
         let fid = *fid as usize;
-        if rep[fid] != fid as u32 || !def_has_code[fid] {
+        if rep[fid] != fid as u32 || !def_has_code[fid] || !live(c) {
             continue;
         }
         let proved = proved_points.contains(&(c as u32));

@@ -506,6 +506,103 @@ fn initializers_folded_from_const_objects() {
     assert!(e.contains("not a compile-time constant"), "{e}");
 }
 
+/// Link `srcs` with GCC into an image (no start files, no library); None when GCC is missing.
+fn link(srcs: &[PathBuf], tag: &str, extra: &[&str]) -> Option<PathBuf> {
+    let out = tmp(&format!("{tag}.elf"));
+    let o = cc_cache::output(
+        Command::new(GCC[0])
+            .args(&GCC[1..])
+            .args([
+                "-ffreestanding",
+                "-nostdlib",
+                "-nostartfiles",
+                "-Wl,--entry=0",
+                "-Wl,-Ttext=0x8000",
+            ])
+            .args(extra)
+            .args(srcs)
+            .arg("-o")
+            .arg(&out),
+    )
+    .ok()?;
+    assert!(
+        o.status.success(),
+        "link failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Some(out)
+}
+
+/// A function defined weak (the STM32 HAL's default callbacks, or a definition after a weak
+/// declaration in the unit) and strong in another unit (the program's): the strong one is the
+/// function, as the linker makes it, in whichever order the units come; the unit holding it
+/// is not rejected.  The binary's function is compared with the strong definition: a binary
+/// that keeps the weak one, or a strong one that differs, is a difference.  Two strong
+/// definitions are still an error.
+#[test]
+fn weak_definitions_yield_to_strong_ones() {
+    let hal = write(
+        "fw_weak/hal.c",
+        "void USBD_LL_StallEP(int ep);\n\
+         __attribute__((weak)) void HAL_PCD_SetupStageCallback(int *h) { (void)h; }\n\
+         void HAL_PCD_SOFCallback(int *h) __attribute__((weak));\n\
+         void HAL_PCD_SOFCallback(int *h) { h[1] = 0; }\n\
+         __attribute__((weak)) int HAL_Default(void) { return 7; }\n\
+         void HAL_PCD_IRQHandler(int *h) { HAL_PCD_SetupStageCallback(h); HAL_PCD_SOFCallback(h); }\n",
+    );
+    let app_text = |delta: u32| {
+        format!(
+            "void USBD_LL_StallEP(int ep);\n\
+             void HAL_PCD_SetupStageCallback(int *h) {{ USBD_LL_StallEP(h[0] + {delta}); }}\n\
+             void HAL_PCD_SOFCallback(int *h) {{ h[1] += 1; }}\n\
+             int app_main(void) {{ return 1; }}\n"
+        )
+    };
+    let app = write("fw_weak/app.c", &app_text(0));
+    // (A function without source, linked in.)
+    let stub = write("fw_weak/stub.c", "void USBD_LL_StallEP(int ep) { (void)ep; }\n");
+    let Some(elf) = link(&[hal.clone(), app.clone(), stub.clone()], "fw_weak", &["-O1"]) else {
+        return;
+    };
+    for order in [[hal.clone(), app.clone()], [app.clone(), hal.clone()]] {
+        let r = check(&elf, &order, Default::default());
+        all_proved(&r, &format!("weak and strong, {:?}", order[0].file_name()));
+        for f in [
+            "HAL_PCD_SetupStageCallback",
+            "HAL_PCD_SOFCallback",
+            "HAL_PCD_IRQHandler",
+            "HAL_Default",
+            "app_main",
+        ] {
+            assert_eq!(status(&r, f), &Status::Proved, "{f}\n{}", describe(&r));
+        }
+    }
+    // The binary keeps the weak definitions (the strong unit not linked), or its strong one
+    // differs: noticed.
+    let lone = write("fw_weak/lone.c", "int app_main(void) { return 1; }\n");
+    let other = write("fw_weak/other.c", &app_text(1));
+    for (srcs, tag) in [
+        ([hal.clone(), lone, stub.clone()], "fw_weak_lone"),
+        ([hal.clone(), other, stub.clone()], "fw_weak_other"),
+    ] {
+        let Some(elf) = link(&srcs, tag, &["-O1"]) else {
+            return;
+        };
+        let r = check(&elf, &[hal.clone(), app.clone()], Default::default());
+        assert!(
+            matches!(status(&r, "HAL_PCD_SetupStageCallback"), Status::Mismatch(_)),
+            "{tag}\n{}",
+            describe(&r)
+        );
+    }
+    // Two strong definitions.
+    let again = write("fw_weak/again.c", &app_text(2));
+    let Err(e) = cverif::c::parse_files(&[app, again], &Default::default()) else {
+        panic!("two strong definitions were accepted");
+    };
+    assert!(e.contains("redefinition of HAL_PCD_SetupStageCallback"), "{e}");
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.

@@ -42,6 +42,11 @@ the object named in the map; build with `-ffunction-sections -fdata-sections`
 for a map to name statics at all). With a bare `nm` listing, objects are told
 apart by their initial contents and functions by proving which candidate is
 which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
+A function defined `__attribute__((weak))` in one source (a library's default
+callback, or a definition after a weak declaration) and without it in another
+is the strong definition, as the linker makes it, whatever the order of the
+sources; of two weak definitions the first is kept, and two strong ones are an
+error.
 String literals are compared by content: a pointer to a literal is correct if
 it points to read-only bytes equal to the literal, wherever the linker put
 or merged them.

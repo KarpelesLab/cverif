@@ -645,6 +645,11 @@ pub struct Program {
     /// (GCC 13 and later, clang, the C23 rule) the constants are all `int` when every value
     /// fits `int`, and all of the enumeration's type when one doesn't.
     pub(crate) per_value_enum_consts: bool,
+    /// Functions whose definition (so far) is `__attribute__((weak))`: a strong definition
+    /// in this or a later unit takes its place, as the linker's choice does.
+    pub(crate) weak_defs: std::collections::HashSet<u32>,
+    /// Coverage points of a weak definition a strong one replaced: no code exists for them.
+    pub(crate) cov_dropped: std::collections::HashSet<u32>,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.
