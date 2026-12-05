@@ -34,7 +34,9 @@ jobs:
       - name: Install ARM cross compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
+          # (No recommended packages: see ci.yml.)
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi clang qemu-system-arm
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -60,7 +62,8 @@ jobs:
       - name: Install ARM cross compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi
           echo "GCC_VERSION=$(arm-none-eabi-gcc -dumpfullversion)" >> "$GITHUB_ENV"
 
       - name: Install Rust

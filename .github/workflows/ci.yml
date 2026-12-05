@@ -74,11 +74,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Without the recommended packages: those are a C++ library for the cross compiler
+      # (nearly 500 MB, which no test uses) and QEMU's graphical front ends, and downloading
+      # them took minutes on a slow mirror.  The C library's headers are named.
       - name: Install ARM cross compiler and QEMU
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi clang qemu-system-arm
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi clang qemu-system-arm
           arm-none-eabi-gcc --version
 
       - name: Install Rust
