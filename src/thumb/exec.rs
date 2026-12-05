@@ -1454,6 +1454,28 @@ impl Machine {
         {
             return Some(true);
         }
+        // The source's next access by another term for the same address: the path makes
+        // them equal (an index the branch taken fixes, which the binary has folded into a
+        // constant, or a register address loaded from memory that a comparison on the path
+        // fixed, which the binary uses as the constant: before the peripheral-range test
+        // below, which would take it for an access the source does not make), or the
+        // assumptions do (a pointer to the peripheral, loaded from memory before a store of
+        // another type, that the binary keeps where the source loads it again).  The same
+        // access, then: the equality is proved on this path under the conditions for defined
+        // behaviour, so the binary touches exactly the object the source does.  A proof that
+        // rests on the compilers' aliasing rules says so (see `Ctx::check`).
+        if let Some(next) = self.vol.get(self.vol_pos)
+            && next.size == size
+            && next.write == write
+            && ctx.tm.const_diff(addr, next.addr).is_none()
+            && !self.vol_apart.contains(&(self.vol_pos, addr))
+        {
+            let same = ctx.tm.eq(addr, next.addr);
+            if ctx.check(same).is_ok() {
+                return Some(true);
+            }
+            self.vol_apart.push((self.vol_pos, addr));
+        }
         // A peripheral register: every access is observable, so the binary may make only those
         // the source makes.  (An address the source accesses through an ordinary lvalue is
         // ordinary memory as far as the source is concerned.)
@@ -1492,31 +1514,6 @@ impl Machine {
             }
             None => false,
         };
-        if let Some(next) = self.vol.get(self.vol_pos)
-            && next.addr == addr
-            && next.size == size
-            && next.write == write
-        {
-            return Some(true);
-        }
-        // The source's next access by another term for the same address: the path makes
-        // them equal (an index the branch taken fixes, which the binary has folded into a
-        // constant), or the assumptions do (a pointer to the peripheral, loaded from memory
-        // before a store of another type, that the binary keeps where the source loads it
-        // again).  The same access, then; a proof that rests on the compilers' aliasing rules
-        // says so (see `Ctx::check`).
-        if let Some(next) = self.vol.get(self.vol_pos)
-            && next.size == size
-            && next.write == write
-            && ctx.tm.const_diff(addr, next.addr).is_none()
-            && !self.vol_apart.contains(&(self.vol_pos, addr))
-        {
-            let same = ctx.tm.eq(addr, next.addr);
-            if ctx.check(same).is_ok() {
-                return Some(true);
-            }
-            self.vol_apart.push((self.vol_pos, addr));
-        }
         let vol = std::mem::take(&mut self.vol);
         let hit = vol.iter().any(|a| touches(ctx, a));
         self.vol = vol;

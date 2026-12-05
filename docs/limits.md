@@ -78,7 +78,11 @@ link back.
   USB registers as `MMIO32(x + usbd_dev->driver->base_address)`, and the binary
   uses a constant offset where the branch taken fixes the endpoint number, or
   keeps the pointer `driver` across a store of a `uint32_t` (which cannot change
-  a pointer) where the source reads it again. A result that needed the
+  a pointer) where the source reads it again. Such an access is matched before
+  its address is looked up in the peripheral ranges, so a register whose address
+  the source loads from memory and compares with constants (the STM32 HAL's
+  `IS_DMA_STREAM_INSTANCE(hdma->Instance)`) may be addressed by the binary with
+  the constant on the path where the comparison holds. A result that needed the
   compilers' aliasing rules for it says `(assuming strict-aliasing)`; a base
   address kept across a store that may change it is a difference.
 - A local whose address was given away stays reachable, as far as the binary

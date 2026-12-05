@@ -542,6 +542,54 @@ fn registers_at_addresses_read_from_memory() {
     }
 }
 
+/// A register reached through a handle's `Instance` pointer, which the source compares with
+/// each stream's address: on the path where it equals one, the binary addresses the register
+/// with that constant (GCC -O2), and that is the source's access, not one to a peripheral
+/// register the source does not touch (the STM32H7 HAL's `HAL_DMA_Start_IT`).  Writing the
+/// count to the first stream whatever the stream, one more read of a register, a register
+/// read once where a `volatile uint32_t *` argument is read twice, and ordinary memory read
+/// once across a store that may change it are differences; so is the folded path reading
+/// another stream's register.
+#[test]
+fn registers_of_a_handle_compared_with_constants() {
+    let src = corpus("dmahandle.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (m, victim) in [(1, "start_it"), (2, "start_it"), (3, "twice"), (4, "reread")] {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M4) {
+        return;
+    }
+    // GCC -O2 for the M4 gives each stream's path its constant register address; the path of
+    // the first stream (CR at base + 16) reads the second stream's CR instead.
+    let image = build_edited(&GCC_M4, &src, &["-O2"], |t| {
+        in_function(t, "start_it", |f| replace_nth(f, "[r2, #16]", "[r2, #40]", 0))
+    });
+    let r = check(&image, &src);
+    assert!(
+        matches!(func(&r, "start_it").status, Status::Mismatch(_)),
+        "the first stream's path reads another stream's register\n{}",
+        describe(&r)
+    );
+}
+
 /// Verify `image` against `src` with `-ftrivial-auto-var-init=` given as `init` (None: what
 /// the image records).
 fn check_init(image: &Image, src: &Path, init: Option<&str>) -> Report {
