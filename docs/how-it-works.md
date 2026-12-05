@@ -447,7 +447,9 @@ where the source tests it after (`x & 3 == 0` of a pointer it follows), a
 signed bound that is not negative where the binary halves it by a shift,
 a state variable that stays within the constants it is given or compared
 with (also one toggled or reflected about a constant, `q = 3 - q`, as a
-scanner's quote state is).
+scanner's quote state is), a pointer the source dereferenced before the loop
+and keeps through it that is not null (the compiler drops a later test of it
+for null, in an inline helper inside the loop).
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the
@@ -493,7 +495,11 @@ bound) make the unrolled exit test provable.
 
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
-than inlining the callee. Recursion is proved by
+than inlining the callee. A callee the source calls (or calls from what it
+follows) and the binary's code never calls is followed from the start: where
+the function's code, followed from its entry, calls only named functions
+directly, that callee is inline or folded away (the program's own `strcmp` on
+constant strings), and comparing its calls could only fail. Recursion is proved by
 assuming that the recursive calls compute what the source function computes
 (induction over the depth of recursion); a tail-recursive function, also one
 accumulating with `+`, `*` or a bitwise operation on an unsigned value, is
