@@ -273,6 +273,15 @@ differences. A string is an object, and GCC and clang create no object larger
 than `PTRDIFF_MAX` bytes and compile on it (`(int)strlen(s) <= 8` becomes an
 unsigned comparison): the length `strlen` returns is taken to be below that.
 
+None of these functions writes memory either, and the compiler relies on that
+too: a value it loaded before `strlen(url)` (the pointer `url` itself, read
+from a global) is used after the call, where the source reads it again. A call
+of one of them leaves world memory, and the locals it can reach, as they were
+on both sides; the call is still compared as a call, and the result says `the
+library's strlen writes no memory` among what it rests on. As above, a
+function the program defines under one of these names is its own code, which
+may write anything.
+
 `memcpy`, `memmove` and `memset` write their destination and nothing else:
 where the destination is a local of the function, world memory keeps its
 contents across a call to one of them (the local becomes the same unknown

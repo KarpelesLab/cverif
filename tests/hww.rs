@@ -737,6 +737,60 @@ fn pure_library_calls() {
     }
 }
 
+/// A value loaded before a call of a pure library function is used after it (the function
+/// writes no memory): proved under the named assumption.  A value kept across a call of
+/// another function, or across a store that may change it, is a difference.
+#[test]
+fn pure_library_calls_write_nothing() {
+    let src = corpus("purekeep.c");
+    let good = [
+        "vendor_request",
+        "render",
+        "same_name",
+        "across_call",
+        "across_store",
+        "local_keep",
+        "local_across",
+    ];
+    let mutants = [(1, "across_call"), (2, "across_store"), (3, "local_across")];
+    for cc in [&GCC_M3, &GCC_M4, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in good {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            let what = "the library's strlen writes no memory";
+            assert!(
+                func(&r, "vendor_request").assumes.iter().any(|a| a == what),
+                "{}",
+                describe(&r)
+            );
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
 /// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
 /// memory order than the source's (a barrier missing), and code edited to drop a barrier,

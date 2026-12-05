@@ -249,6 +249,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(assuming strict-aliasing)` | [Strict aliasing](how-it-works.md#strict-aliasing) |
 | `the library's isdigit` (and other functions a hosted compiler computes) | [Library functions a hosted compiler computes itself](how-it-works.md#library-functions-a-hosted-compiler-computes-itself) |
 | `the library's strlen: the same length for the same unchanged string` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
+| `the library's strlen writes no memory` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove` and `memset`](how-it-works.md#a-programs-own-memcpy-memmove-and-memset) |
 | `(assuming stack-protector: ...)` | [Stack protector](how-it-works.md#stack-protector) |
 | `(assuming no exception between a load-exclusive and its store-exclusive)`, `the library's atomic routines: ...` | [Atomic built-ins](how-it-works.md#atomic-built-ins) |

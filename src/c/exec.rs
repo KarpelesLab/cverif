@@ -2672,6 +2672,50 @@ pub const PURE_LIBRARY: &[(&str, &str)] = &[
 /// it whatever the comparison finds), see `verify`.
 pub const FLEXIBLE_FENCE: &str = "asm:dmb~";
 
+/// The functions of `PURE_LIBRARY` again, with what a result that relies on their writing no
+/// memory says it assumes.
+///
+/// A call of one of them in a hosted program that does not define it leaves world memory,
+/// and every byte of the locals it can reach, as they were (`Event::keeps_world`): a value
+/// the binary loaded before the call may be used after it (GCC keeps `webusb_https_url` in a
+/// register across `strlen(webusb_https_url)`, where the source reads it again).  Sound for
+/// the reason `PURE_LIBRARY` is: the C standard gives none of these functions a side effect
+/// (C11 7.24.4, 7.24.5, 7.24.6.3 and 7.4: they compute a value from their arguments and the
+/// bytes they read, and write nothing), and GCC and clang declare them so (`pure`).  The call
+/// is still compared as a call, with its arguments; a function the program defines itself
+/// under one of these names is a call to that code, which may write anything, and is never
+/// read this way (`as_library`).
+pub(crate) const PURE_WRITES_NOTHING: &[(&str, &str)] = &[
+    ("strlen", "strlen writes no memory"),
+    ("strnlen", "strnlen writes no memory"),
+    ("strcmp", "strcmp writes no memory"),
+    ("strncmp", "strncmp writes no memory"),
+    ("strcasecmp", "strcasecmp writes no memory"),
+    ("strncasecmp", "strncasecmp writes no memory"),
+    ("memcmp", "memcmp writes no memory"),
+    ("bcmp", "bcmp writes no memory"),
+    ("strchr", "strchr writes no memory"),
+    ("strrchr", "strrchr writes no memory"),
+    ("memchr", "memchr writes no memory"),
+    ("strstr", "strstr writes no memory"),
+    ("strspn", "strspn writes no memory"),
+    ("strcspn", "strcspn writes no memory"),
+    ("strpbrk", "strpbrk writes no memory"),
+    ("isalnum", "isalnum writes no memory"),
+    ("isalpha", "isalpha writes no memory"),
+    ("iscntrl", "iscntrl writes no memory"),
+    ("isdigit", "isdigit writes no memory"),
+    ("isgraph", "isgraph writes no memory"),
+    ("islower", "islower writes no memory"),
+    ("isprint", "isprint writes no memory"),
+    ("ispunct", "ispunct writes no memory"),
+    ("isspace", "isspace writes no memory"),
+    ("isupper", "isupper writes no memory"),
+    ("isxdigit", "isxdigit writes no memory"),
+    ("tolower", "tolower writes no memory"),
+    ("toupper", "toupper writes no memory"),
+];
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
@@ -2732,6 +2776,9 @@ pub struct CExec<'a> {
     /// The next event is a call of a library function that writes only this range of a local
     /// (see `Event::keeps_world`): (destination, length).
     pending_range: Option<(T, T)>,
+    /// The next event is a call of one of the C library's pure functions (see
+    /// `PURE_WRITES_NOTHING`): it writes no memory at all.
+    pending_pure: bool,
     /// Values of the modelled locals when a call is made: (event, [(local, value)]).
     pub rt_snaps: Vec<(usize, Vec<(u32, T)>)>,
     /// At each call that may return twice made by the function under verification:
@@ -3328,6 +3375,7 @@ impl<'a> CExec<'a> {
             rt_dirty: Vec::new(),
             pure_calls: Vec::new(),
             pending_range: None,
+            pending_pure: false,
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
             cov: Vec::new(),
@@ -6059,6 +6107,13 @@ impl<'a> CExec<'a> {
                 {
                     self.pending_range = Some((vals[0].0, vals[2].0));
                 }
+                // A pure function writes no memory at all (see `PURE_WRITES_NOTHING`).
+                if let Some(&(name, _)) = pure
+                    && let Some(&(_, what)) = PURE_WRITES_NOTHING.iter().find(|x| x.0 == name)
+                {
+                    self.pending_pure = true;
+                    ctx.library_values.insert(what);
+                }
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
                 if pure.is_some() {
                     let counts = (self.mem.stores, self.mem.private_stores.clone());
@@ -6398,11 +6453,13 @@ impl<'a> CExec<'a> {
         let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
         if noreturn {
             self.pending_range = None;
+            self.pending_pure = false;
         }
         let escaped = self.escapes(ctx, &args, k, noreturn);
-        // A library function that writes only a local: world memory is what it was.  (The
-        // local is one of the objects the call can reach, which `escapes` made unknown.)
-        let keeps_world = self.pending_range.take().is_some();
+        // A library function that writes only a local, or nothing at all: world memory is
+        // what it was.  (The local is one of the objects the call can reach, which `escapes`
+        // made unknown where the call may write it.)
+        let keeps_world = self.pending_range.take().is_some() | std::mem::take(&mut self.pending_pure);
         let writes = if keeps_world {
             self.mem.world.clone()
         } else {
@@ -6523,9 +6580,11 @@ impl<'a> CExec<'a> {
             self.note_escape(ctx, v);
         }
         // A call of `memcpy`, `memmove` or `memset` writes only its destination range (see
-        // `copy_range`): every other byte of the objects it can reach keeps its value.
+        // `copy_range`): every other byte of the objects it can reach keeps its value.  A
+        // pure library function writes none of them (`Some(None)`).
         let range = match self.pending_range {
-            Some((dst, n)) if !noreturn => self.copy_range(ctx, dst, n),
+            Some((dst, n)) if !noreturn => self.copy_range(ctx, dst, n).map(Some),
+            _ if self.pending_pure && !noreturn => Some(None),
             _ => None,
         };
         let mut out = Vec::new();
@@ -6606,7 +6665,7 @@ impl<'a> CExec<'a> {
                     dyn_size: e.dynamic.as_ref().map(|d| d.size),
                     // (After a call that leaves world memory as it was, pointers read
                     // from it may be read again: from the snapshot it is in on.)
-                    since: self.mem.epoch + u32::from(self.pending_range.is_none()),
+                    since: self.mem.epoch + u32::from(self.pending_range.is_none() && !self.pending_pure),
                     alias: None,
                 });
             }
@@ -6623,14 +6682,15 @@ impl<'a> CExec<'a> {
                     ctx.mem_havoc(&mut self.mem, e.base, d.size, id, e.base);
                     continue;
                 }
-                if let Some((dbase, lo, hi)) = range {
+                if let Some(written) = range {
                     // Bytes outside [lo, hi) of the destination's object, and every byte of
                     // the other objects, keep the value they had (the same value on both
                     // sides: the binary's was found equal to it at the call, see
                     // `Escaped::kept`).  Bytes the program left indeterminate stay unknown.
                     for j in 0..e.pre.len() {
                         let (off, n, v) = e.pre[j];
-                        let outside = e.base != dbase || off + n as u32 <= lo || off >= hi;
+                        let outside =
+                            written.is_none_or(|(dbase, lo, hi)| e.base != dbase || off + n as u32 <= lo || off >= hi);
                         match v {
                             Some(v) if outside => e.post.push((off, n, v)),
                             _ => {
