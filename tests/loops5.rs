@@ -54,6 +54,7 @@ const FUNCTIONS: &[&str] = &[
     "skip_space",
     "find_global",
     "copy_mem",
+    "unpack",
 ];
 
 /// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
@@ -89,6 +90,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (10, "find_global"),
     (11, "copy_mem"),
     (12, "copy_mem"),
+    (13, "unpack"),
+    (14, "unpack"),
+    (15, "unpack"),
 ];
 
 fn src() -> PathBuf {

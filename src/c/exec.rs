@@ -2883,6 +2883,13 @@ pub struct CExec<'a> {
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
+    /// The pointer that the last pointer-valued expression `pointer` evaluated was computed
+    /// from by pointer arithmetic (its base operand, through casts and additions).
+    ptr_root: Option<T>,
+    /// The address of the lvalue `*p` (or a member of it) evaluated last and the value `p` was
+    /// computed from by pointer arithmetic: the access about to be made lies in the object that
+    /// value points into (see `whole_object_access`).  Taken by the access.
+    access_root: Option<(T, T)>,
     /// Earlier accesses to world memory on this path.
     accesses: Vec<Access>,
     /// Value-bit masks of the arguments collected for the call being made.
@@ -3447,6 +3454,8 @@ impl<'a> CExec<'a> {
             named: Vec::new(),
             unknown_derefs: Vec::new(),
             deref_roots: Vec::new(),
+            ptr_root: None,
+            access_root: None,
             accesses: Vec::new(),
             pending_masks: Vec::new(),
             pending_fp: Default::default(),
@@ -3557,12 +3566,39 @@ impl<'a> CExec<'a> {
     ///
     /// A variable's effective type is its declared type (C11 6.5p6): an lvalue of a type the
     /// variable cannot hold (a pointer read where an `int` lives) does not access it at all.
-    fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, ty: TypeId) -> R<()> {
+    ///
+    /// `root` is the pointer the address was computed from by pointer arithmetic (`p` of
+    /// `p[i]`, `*(p + i)` or `p->m`), when the lvalue says so.  Pointer arithmetic stays within
+    /// the object its pointer operand points into (C11 6.5.6p8: leaving it, but for one past
+    /// its end, is undefined, and so is an access one past the end), whatever the count, so
+    /// the access lies in that object.  A pointer that cannot point into an exposed local (it
+    /// was computed before the local's address was known to anyone, see
+    /// `Ctx::may_point_into`) then gives an access that does not touch the local, even where
+    /// the count could hold its address (a counter that a loop's step starts with as an
+    /// unknown): that is assumed as a condition for defined behaviour.
+    fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, ty: TypeId, root: Option<T>) -> R<()> {
         if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
             return Ok(());
         }
         for e in self.mem.exposed.clone() {
             if !ctx.may_point_into(addr, &e) {
+                continue;
+            }
+            if let Some(r) = root
+                && ctx.region(r).is_none()
+                && !ctx.may_point_into(r, &e)
+            {
+                let off = ctx.tm.sub(addr, e.base);
+                let osize = match e.dyn_size {
+                    Some(total) => total,
+                    None => ctx.tm.konst(32, e.size as u64),
+                };
+                let after = ctx.tm.ule(osize, off);
+                let back = ctx.tm.sub(e.base, addr);
+                let n = ctx.tm.konst(32, size as u64);
+                let before = ctx.tm.ule(n, back);
+                let apart = ctx.tm.and(after, before);
+                ctx.assume(apart)?;
                 continue;
             }
             if let Some(&decl) = self.obj_types.get(&e.base)
@@ -3876,7 +3912,8 @@ impl<'a> CExec<'a> {
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
-        self.whole_object_access(ctx, addr, size, ty)?;
+        let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().unqual(ty) == BOOL {
@@ -3896,7 +3933,8 @@ impl<'a> CExec<'a> {
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
         self.not_const_object(ctx, addr, size);
-        self.whole_object_access(ctx, addr, size, ty)?;
+        let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        self.whole_object_access(ctx, addr, size, ty, root)?;
         let float = self.prog().is_float(ty);
         ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
@@ -4464,8 +4502,11 @@ impl<'a> CExec<'a> {
             }
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
             EK::Deref(ptr) => {
+                self.ptr_root = None;
                 let (a, bounds) = self.pointer(ctx, ptr)?;
+                let root = self.ptr_root.take();
                 let a = ctx.settle(a)?;
+                self.access_root = root.map(|r| (a, r));
                 let bounds = match bounds {
                     Some((base, size)) => Some((ctx.settle(base)?, size)),
                     None => None,
@@ -4566,7 +4607,13 @@ impl<'a> CExec<'a> {
                     return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
                 }
                 let (a, bounds) = self.lvalue(ctx, b)?;
-                Ok((ctx.tm.add_const(a, *off as u64), bounds))
+                let m = ctx.tm.add_const(a, *off as u64);
+                // (A member of `*p` is in the object `p` points into.)
+                self.access_root = match self.access_root {
+                    Some((x, r)) if x == a => Some((m, r)),
+                    _ => None,
+                };
+                Ok((m, bounds))
             }
             EK::Compound { var, zero, items } => {
                 let base = self.frames.last().unwrap().locals[*var as usize];
@@ -4590,11 +4637,15 @@ impl<'a> CExec<'a> {
                 let n = self.deref_roots.len();
                 let r = self.lvalue(ctx, lv);
                 self.deref_roots.truncate(n);
+                (self.ptr_root, self.access_root) = (None, None);
                 r
             }
             EK::PtrAdd(ptr, idx, es) => {
                 let (pv, bounds) = self.pointer(ctx, ptr)?;
+                let root = self.ptr_root.take();
                 let iv = self.eval(ctx, idx)?;
+                // (The count may itself have evaluated pointers.)
+                self.ptr_root = root;
                 let iv = ctx.tm.resize(iv, 32, true);
                 let scaled = ctx.tm.scale(iv, *es as u64);
                 let sum = ctx.tm.add(pv, scaled);
@@ -4634,6 +4685,21 @@ impl<'a> CExec<'a> {
                     if plain && ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }
+                    // A computed count read with a sign (the step back) moves the pointer
+                    // by less than PTRDIFF_MAX bytes either way, both pointers being in one
+                    // object (or one past its end), no object being that large: `es` times
+                    // its signed value is within the 32 bits.  (`n - 1 - i` as a loop's
+                    // step starts it, an unknown: the binary's pointer that steps down by
+                    // `es` then meets the array's base exactly when the count reaches zero.)
+                    if !plain && *es >= 2 {
+                        let half = (1u64 << 31) / *es as u64;
+                        let shifted = ctx.tm.add_const(iv, half);
+                        let lim = ctx.tm.konst(32, 2 * half);
+                        let ok = ctx.tm.ult(shifted, lim);
+                        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                            ctx.ub.push(ok);
+                        }
+                    }
                 } else if let Some(c) = ctx.tm.as_const(iv)
                     && ctx.region(pv).is_none()
                     && (c as u32 as i32) < 0
@@ -4652,7 +4718,11 @@ impl<'a> CExec<'a> {
                 // A cast to another pointer type keeps the object but not the element type; keep the bounds.
                 self.pointer(ctx, x)
             }
-            _ => Ok((self.eval(ctx, e)?, None)),
+            _ => {
+                let v = self.eval(ctx, e)?;
+                self.ptr_root = Some(v);
+                Ok((v, None))
+            }
         }
     }
 
@@ -7569,6 +7639,8 @@ impl<'a> CExec<'a> {
             && a.escaped == b.escaped
             && a.temps == b.temps
             && a.deref_roots == b.deref_roots
+            && a.ptr_root == b.ptr_root
+            && a.access_root == b.access_root
             && a.pending_masks == b.pending_masks
             && a.pending_borrow == b.pending_borrow
             && a.borrowing == b.borrowing

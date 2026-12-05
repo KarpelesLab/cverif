@@ -229,3 +229,69 @@ void *copy_mem(void *dst, const void *src, size_t n) {
     }
     return dst;
 }
+
+/* mp_unpack_sequence: a callee fills a local through its address, another is handed a buffer
+   local of the function, and both loops store backwards through a parameter: the tuple loop
+   kept as a pointer that steps down to the array's base (`base + 4 * (n - i)`), the iterator
+   loop with its counter in the frame cell the callee filled on the other branch. */
+typedef struct {
+    const void *type;
+} base_t;
+
+typedef struct {
+    base_t base;
+    void *buf[3];
+} iter_buf_t;
+
+extern const base_t tuple_type, list_type;
+void get_array(void *seq, size_t *len, void ***items);
+void *get_iter(void *seq, iter_buf_t *buf);
+void *iter_next(void *it);
+void raise_value_error(const char *msg) __attribute__((noreturn));
+
+#define IS_TYPE(o, t) ((((size_t)(o)) & 3) == 0 && ((const base_t *)(o))->type == (t))
+
+void unpack(void *seq_in, size_t num, void **items) {
+    size_t seq_len;
+    if (IS_TYPE(seq_in, &tuple_type) || IS_TYPE(seq_in, &list_type)) {
+        void **seq_items;
+        get_array(seq_in, &seq_len, &seq_items);
+        if (seq_len < num) {
+            goto too_short;
+        } else if (seq_len > num) {
+            goto too_long;
+        }
+        for (size_t i = 0; i < num; i++) {
+#if MUTANT == 13
+            items[i] = seq_items[i];
+#elif MUTANT == 14
+            items[i] = seq_items[num - i - (i == 5)];
+#else
+            items[i] = seq_items[num - 1 - i];
+#endif
+        }
+    } else {
+        iter_buf_t iter_buf;
+        void *iterable = get_iter(seq_in, &iter_buf);
+        for (seq_len = 0; seq_len < num; seq_len++) {
+            void *el = iter_next(iterable);
+            if (el == NULL) {
+                goto too_short;
+            }
+#if MUTANT == 15
+            items[seq_len] = el;
+#else
+            items[num - 1 - seq_len] = el;
+#endif
+        }
+        if (iter_next(iterable) != NULL) {
+            goto too_long;
+        }
+    }
+    return;
+
+too_short:
+    raise_value_error("short");
+too_long:
+    raise_value_error("long");
+}

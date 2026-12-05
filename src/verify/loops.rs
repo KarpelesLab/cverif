@@ -247,8 +247,11 @@ enum Cand {
     Val(usize, View),
     /// A machine location holds `a * view(source location .0) + base + d`, where the base is
     /// the value of another source location or of an expression of the source: a pointer
-    /// that walks an array whose address is not the same on every path into the loop.
-    Lin2(usize, View, u64, Base, u64),
+    /// that walks an array whose address is not the same on every path into the loop.  `d`
+    /// is a constant, or a term of the function's register inputs (the end of an array
+    /// walked backwards, `base + 4 * n` with `n` a parameter): like every fact, a guess the
+    /// base case and the step prove.
+    Lin2(usize, View, u64, Base, T),
     /// A location holds `a * (source location .0) + sign * (source location .2) + d`: two
     /// variables of the source that both move, or a difference of them (an index kept as
     /// the distance between two pointers), plus a third that does not move when `.4` names
@@ -3007,6 +3010,7 @@ fn build_cut_in(
                         && cv2.as_ref().is_none_or(|c2| c2[k] == ck)
                         && let Some(d) = ctx.tm.const_diff(b, ck)
                     {
+                        let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, View::Same, a, Base::Loc(k), d));
                     }
                 }
@@ -3017,6 +3021,7 @@ fn build_cut_in(
                         && ev2.as_ref().is_none_or(|e| e[k] == Some(ek))
                         && let Some(d) = ctx.tm.const_diff(b, ek)
                     {
+                        let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, View::Same, a, Base::Expr(k), d));
                     }
                 }
@@ -3102,13 +3107,11 @@ fn build_cut_in(
                 }
                 let mut more = Vec::new();
                 for (k, &ck) in cv1.iter().enumerate() {
-                    if k != j
-                        && ctx.tm.width(ck) == 32
-                        && ctx.tm.as_const(ck).is_none()
-                        && let Some(d) = ctx.tm.const_diff(b, ck)
-                        && c2[k] == ck
-                    {
-                        more.push(Cand::Lin2(j, view, a, Base::Loc(k), d));
+                    if k != j && ctx.tm.width(ck) == 32 && ctx.tm.as_const(ck).is_none() && c2[k] == ck {
+                        let rest = ctx.tm.sub(b, ck);
+                        if ctx.tm.as_const(rest).is_some() || entry_only(ctx, rest) {
+                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), rest));
+                        }
                     }
                 }
                 for (k, &ek) in ev1.iter().enumerate() {
@@ -3118,6 +3121,7 @@ fn build_cut_in(
                         && let Some(d) = ctx.tm.const_diff(b, ek)
                         && ev2.as_ref().is_some_and(|e| e[k] == Some(ek))
                     {
+                        let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, view, a, Base::Expr(k), d));
                     }
                 }
@@ -3138,7 +3142,8 @@ fn build_cut_in(
                         }
                         asks += 1;
                         if same_on_path(ctx, ex, b, ck) {
-                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), 0));
+                            let zero = ctx.tm.konst(32, 0);
+                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), zero));
                         }
                     }
                 }
@@ -3820,9 +3825,35 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
                 return None;
             }
             let t = ctx.tm.add(s, b);
-            Some(ctx.tm.add_const(t, *d))
+            Some(ctx.tm.add(t, *d))
         }
     }
+}
+
+/// Is `t` built from constants and the registers the function was entered with alone (the
+/// same values in the base case and in every step)?
+fn entry_only(ctx: &Ctx, t: T) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        match ctx.tm.node(x) {
+            Node::Sym(id) => {
+                let n = ctx.tm.sym_name(*id);
+                let reg = n
+                    .strip_prefix('r')
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+                if !reg {
+                    return false;
+                }
+            }
+            Node::Load(..) => return false,
+            n => crate::bv::Prover::push_children(n, &mut stack),
+        }
+    }
+    true
 }
 
 fn holds(ctx: &mut Ctx, a: T, b: T) -> bool {
@@ -6250,7 +6281,7 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                         *d as u32 as i32
                     ),
                     Cand::Lin2(j, _, a, base, d) => {
-                        format!("= {}*source {j} + {base:?} + {}", *a as u32 as i32, *d as u32 as i32)
+                        format!("= {}*source {j} + {base:?} + {}", *a as u32 as i32, ctx.tm.show(*d))
                     }
                     Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
                     Cand::Into(k, w) => format!("= into dynamic {k} {w}"),
