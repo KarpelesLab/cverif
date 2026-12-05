@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/cverif/compare/v0.1.5...v0.2.0) - 2026-12-05
+
+### Added
+
+- *(float)* a product fused with the sum it is an operand of is one of the source's evaluations where the build allows contraction
+- *(calls)* a call of a function folded into one with the same definition is the call the source makes
+- *(library)* a call of a pure library function leaves memory as it was, so a value loaded before strlen may be used after it
+- *(asm)* immediates written as expressions are evaluated as GNU as does
+- *(thumb)* ARMv8-M load-acquire / store-release and the stack limit registers are decoded and executed
+
+### Documentation
+
+- *(limits)* a library memcpy or memset into a local no longer changes global memory
+
+### Fixed
+
+- *(ct)* stores into memory the caller treats as secret, constants in flash and error paths into a noreturn handler are no longer violations
+- *(volatile)* a register whose address a comparison on the path fixed is the source's access where the binary uses the constant
+- *(inputs)* a static function is never bound to a symbol the image records for another file
+- *(library)* initialisers and short copies are matched whether the compiler made library calls of them or not
+- *(frontend)* a strong definition of a function takes the place of a weak one, as the linker's choice does
+- *(frontend)* a static initializer may read a const object or a string literal, as GCC folds them
+- *(frontend)* an enumeration with a value that doesn't fit 32 bits is a 64-bit type, as in GCC
+
+### Testing
+
+- ARMv8-M-only encodings are not compared with the ARMv7-M reference, and the edited DMA path is skipped where GCC does not make one
+
 ## [0.1.5](https://github.com/KarpelesLab/cverif/compare/v0.1.4...v0.1.5) - 2026-12-05
 
 ### Added
