@@ -845,6 +845,59 @@ fn initialisers_as_calls() {
     }
 }
 
+/// A static function inlined everywhere in its unit (no symbol) is not compared with another
+/// unit's static function of the same name that has one, whether or not that unit's source
+/// is given; the other unit's is compared with its own source, and a wrong one is a
+/// difference.
+#[test]
+fn statics_of_other_units() {
+    let (a, b) = (corpus("statics_a.c"), corpus("statics_b.c"));
+    for cc in [&GCC_M3, &GCC_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for mutant in ["-DMUTANT=0", "-DMUTANT=1"] {
+                let image = link(&[(cc, "statics_a.c", &[opt]), (cc, "statics_b.c", &[opt, mutant])]);
+                let only_a = {
+                    let srcs = [a.clone()];
+                    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                    let mut opts = Options::default();
+                    opts.work_limit = 30_000;
+                    opts.jobs = 2;
+                    verify(&prog, &image, &opts)
+                };
+                assert!(
+                    only_a.funcs.iter().all(|f| f.name != "erase_sector"),
+                    "{opt} {mutant}\n{}",
+                    describe(&only_a)
+                );
+                assert_eq!(func(&only_a, "flash_area_erase_bulk").status, Status::Proved);
+                let both = {
+                    let srcs = [a.clone(), b.clone()];
+                    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                    let mut opts = Options::default();
+                    opts.work_limit = 30_000;
+                    opts.jobs = 2;
+                    verify(&prog, &image, &opts)
+                };
+                let es: Vec<_> = both.funcs.iter().filter(|f| f.name == "erase_sector").collect();
+                assert_eq!(es.len(), 1, "{opt} {mutant}\n{}", describe(&both));
+                if mutant.ends_with('0') {
+                    assert_eq!(es[0].status, Status::Proved, "{opt}\n{}", describe(&both));
+                } else {
+                    assert!(
+                        matches!(es[0].status, Status::Mismatch(_)),
+                        "{opt}\n{}",
+                        describe(&both)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
 /// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
 /// memory order than the source's (a barrier missing), and code edited to drop a barrier,

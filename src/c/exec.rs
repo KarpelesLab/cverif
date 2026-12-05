@@ -317,23 +317,40 @@ fn strip_unique(name: &str, bare_number: bool) -> &str {
 /// absent or unverified rather than checked against the wrong code.
 pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     let unit_stems: Vec<&str> = prog.units.iter().map(|u| file_stem(u)).collect();
-    // The unit a symbol's file denotes, if it is one of the program's (and only one).
-    let unit_of = |s: &crate::image::Symbol| -> Option<usize> {
+    // Whether the files the image records are named as the program's units are: some
+    // piece of the image comes from a file with a unit's name.  (Otherwise the code was
+    // built from files under other names, and a file's name says nothing.)
+    let named_alike = (image.owners.iter().map(|o| o.1.as_str()))
+        .chain(image.symbols.iter().filter_map(|s| s.file.as_deref()))
+        .any(|f| unit_stems.contains(&file_stem(f)));
+    // The unit a symbol's file denotes, if it is one of the program's (and only one):
+    // `Some(Some(unit))`; `Some(None)` for a file that is none of the program's units (a
+    // static of a unit whose source was not given) in an image whose files are named as the
+    // units are; `None` where the image does not say or several units have the file's name.
+    let unit_of = |s: &crate::image::Symbol| -> Option<Option<usize>> {
         let stem = file_stem(s.file.as_deref()?);
         let mut it = unit_stems.iter().enumerate().filter(|(_, u)| **u == stem);
         match (it.next(), it.next()) {
-            (Some((i, _)), None) => Some(i),
+            (Some((i, _)), None) => Some(Some(i)),
+            (None, _) if named_alike => Some(None),
             _ => None,
         }
     };
     // Choose among local symbols for an internal-linkage definition of unit `unit`;
     // `rivals` says whether other units define the same static name.
+    //
+    // A symbol the image records as coming from another file is never this unit's: a
+    // function of internal linkage exists once per unit, and the compiler may have
+    // inlined this unit's everywhere (no symbol) while another unit's of the same name,
+    // given or not among the sources, has one (Trezor One's `erase_sector` of
+    // `flash_area.c` and of `norcow.c`).  The function is then absent from the image, which
+    // is what it is reported as.
     let pick_static = |cands: &[&crate::image::Symbol], unit: usize, rivals: bool| -> Result<Option<u32>, Vec<u32>> {
         let mut addrs: Vec<u32> = Vec::new();
         let mut unknown: Vec<u32> = Vec::new();
         for s in cands {
             match unit_of(s) {
-                Some(u) if u == unit => addrs.push(s.addr),
+                Some(Some(u)) if u == unit => addrs.push(s.addr),
                 Some(_) => {}
                 None => unknown.push(s.addr),
             }
@@ -421,7 +438,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                                     .and_then(|r| r.strip_prefix('.'))
                                     .is_some_and(digits)
                         })
-                        .filter(|s| unit_of(s).is_none_or(|u| u == unit))
+                        .filter(|s| unit_of(s).is_none_or(|u| u == Some(unit)))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -432,7 +449,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     let r = strip_unique(&s.name, false).strip_prefix(&prefix)?;
                     digits(r).then(|| (r.parse().unwrap_or(u32::MAX), s))
                 })
-                .filter(|(_, s)| unit_of(s).is_none_or(|u| u == unit))
+                .filter(|(_, s)| unit_of(s).is_none_or(|u| u == Some(unit)))
                 .collect();
             gcc.sort_by_key(|c| c.0);
             // The local statics of that name this may be, in declaration order: within the
@@ -474,7 +491,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 let alike = (peers.iter())
                     .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                     .count();
-                let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(unit)) || prog.units.len() == 1;
+                let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(Some(unit))) || prog.units.len() == 1;
                 if sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1 {
                     Some(sized[0])
                 } else {

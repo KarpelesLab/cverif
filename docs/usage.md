@@ -39,7 +39,10 @@ addresses it is in the source, and symbols defined by the linker script are
 constants. Static functions and objects with the same name in several source
 files are told apart by the file the symbol belongs to (ELF `FILE` symbols, or
 the object named in the map; build with `-ffunction-sections -fdata-sections`
-for a map to name statics at all). With a bare `nm` listing, objects are told
+for a map to name statics at all). A local symbol of a file that is none of
+the sources given is never taken for a static of the sources: a static
+function the compiler inlined everywhere in its own file is reported as having
+no code, not compared with another file's static of the same name. With a bare `nm` listing, objects are told
 apart by their initial contents and functions by proving which candidate is
 which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
 A function defined `__attribute__((weak))` in one source (a library's default
