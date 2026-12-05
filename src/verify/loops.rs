@@ -6546,22 +6546,27 @@ fn prove_loops(
         // (A function too large for a whole path has used the budget looking for one: this
         // stage has half as much again, a fixed amount of work like the rest.)
         let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
-        if whole.0 != u64::MAX {
-            let more = ctx.work() + whole.0.saturating_sub(work0) / 2;
-            ctx.set_budget(whole.0.max(more), whole.1, whole.2);
-            ctx.prover.forget_unknown();
-            if !tried.is_empty() {
-                // (with a solver that holds none of the circuits of the attempts before:
-                // this stage's questions do not pay for theirs)
-                ctx.prover.renew();
+        let extra = whole.0.saturating_sub(work0) / 2;
+        let allow = |ctx: &mut Ctx| {
+            if whole.0 != u64::MAX {
+                ctx.set_budget(whole.0.max(ctx.work() + extra), whole.1, whole.2);
+                ctx.prover.forget_unknown();
+                if !tried.is_empty() {
+                    // (with a solver that holds none of the circuits of the attempts before:
+                    // this stage's questions do not pay for theirs)
+                    ctx.prover.renew();
+                }
             }
-        }
+        };
+        allow(ctx);
         // An attempt from a whole path that was getting on when the budget ran out: the same
-        // attempt again, with this stage's allowance, before cutting at path prefixes (which
-        // mostly finds the same cut points or near ones, and begins again with them).  This
-        // one goes on where it stopped: the prover kept its answers, and the terms are those
-        // built before.  (The same attempt with the same cut points: a proof it gives is one
-        // like any other, with every obligation checked again.)
+        // attempt again, with an allowance as large as this stage's, before cutting at path
+        // prefixes (which mostly finds the same cut points or near ones, and begins again
+        // with them).  This one goes on where it stopped: the prover kept its answers, and
+        // the terms are those built before.  (The same attempt with the same cut points: a
+        // proof it gives is one like any other, with every obligation checked again.)  If it
+        // fails, this stage has its whole allowance still: an attempt nowhere near its end
+        // does not take what cutting at path prefixes needs.
         if let Some(mut cuts) = starved.take() {
             let r = attempt(ctx, job, chains, pre, &mut cuts, 16);
             crate::workprof::note(|| {
@@ -6575,6 +6580,7 @@ fn prove_loops(
                 Ok(proof) => return Some(proof),
                 Err(e) => note(e, &mut worst),
             }
+            allow(ctx);
         }
         crate::workprof::note(|| format!("P@{}", ctx.work()));
         ctx.prof_enter(|| "prefix-stage".into());

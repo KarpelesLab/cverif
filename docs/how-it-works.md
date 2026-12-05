@@ -460,8 +460,9 @@ binary keeps it. A loop whose memory accesses the prover cannot tell apart
 within the budget is not proved, nor is one whose exit test the compiler
 replaced by a comparison of pointers that is only equivalent because no
 object is larger than half the address space. An attempt that runs out of
-budget is resumed once, with the allowance of the search for other cut points
-and the prover's answers so far, before that search.
+budget is resumed once, with the prover's answers so far and as much again as
+the search for other cut points has, before that search (which keeps its whole
+allowance if the resumed attempt fails).
 
 A dispatch loop (an interpreter's `switch` over opcodes, a scanner driven by
 a state variable) is the same proof with one path of the step per arm; every
