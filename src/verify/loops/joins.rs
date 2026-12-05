@@ -661,6 +661,7 @@ impl Sampling<'_> {
                             known,
                             pc_len,
                             bound: end.bound,
+                            bound_dyn: end.bound_dyn,
                             asked: Default::default(),
                         },
                         model,
@@ -1360,7 +1361,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let Some(want) = expected(ctx, &cand, &cvals, &evals, w) else {
+                let Some(want) = expected(ctx, &cand, &cvals, &evals, &[], w) else {
                     ok = false;
                     break;
                 };
@@ -1531,6 +1532,7 @@ pub(super) fn join_cuts(
                 known: ex.known.clone(),
                 pc_len: ex.pc_len,
                 bound: ex.bound.clone(),
+                bound_dyn: ex.bound_dyn.clone(),
                 asked: Default::default(),
             };
             let ex = &ex;

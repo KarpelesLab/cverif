@@ -241,9 +241,15 @@ also how an assertion written `(void)sizeof(char[1 - 2 * !(cond)])` on a
 condition the compiler folds is read). Arrays of variable-length arrays,
 pointers to and typedefs of variable-length array types and casts to them
 make the function `UNSUPPORTED` with the construct named. A loop that creates such objects is explored to a bound
-(eight per path) and reported `BOUNDED`; proofs by induction are not attempted
-while one is live. Code that fills an array in a loop whose trip count is the
-array's length is `BOUNDED` for the same reason as any such loop.
+(eight per path) and reported `BOUNDED`. A proof by induction with such an
+object live at a loop head needs the object to be of the function itself (not
+of a function the source follows into), its size to be the same term at every
+arrival or held in a variable of the source, and its block in the binary to
+lie below the cells of the frame the relation has; a binary that stores into
+the block ahead of the source (the separator of the next piece, stored before
+the loop's test where the source stores it after) is not proved, since a byte
+the source has not written yet is taken to be the same unknown on both sides
+at the loop head.
 
 ## One name at several addresses
 

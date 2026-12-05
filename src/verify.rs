@@ -2141,6 +2141,102 @@ fn match_dynamic(
     Ok(())
 }
 
+/// At a loop head, the source's object of dynamic size `base` (its write log `c_log`) and the
+/// binary's block for it at `bb` (in `m_mem`) hold the same contents, wherever either side
+/// stored something since the segment began, `size` bytes from those addresses.  Bytes the
+/// source never wrote are indeterminate and are not compared: whatever the binary holds there
+/// is one of the values they may have.  (As at a call that hands the object over, see
+/// `match_dynamic`; the step then starts with both the same unknown, `loops::start_state`.)
+fn dyn_agree(
+    ctx: &mut Ctx,
+    job: &Job,
+    (c_log, m_mem): (&[crate::sym::Write], &Mem),
+    (base, bb, size): (T, T, T),
+    name: &str,
+) -> R<()> {
+    let name = name.trim_start_matches('&');
+    // Where to look: (offset in the object, size, whether the location is known to be inside).
+    let mut locs: Vec<(T, u8, bool)> = Vec::new();
+    for w in c_log.iter().filter(|w| w.havoc.is_none()) {
+        let off = ctx.tm.sub(w.addr, base);
+        let known = w.guard.is_none();
+        if !locs.contains(&(off, w.size, known)) {
+            locs.push((off, w.size, known));
+        }
+    }
+    let stack: Vec<(T, u8)> = ctx
+        .region(bb)
+        .and_then(|r| m_mem.private.get(&r))
+        .map(|log| {
+            log.iter()
+                .filter(|w| w.havoc.is_none())
+                .map(|w| (w.addr, w.size))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (addr, n) in stack {
+        let off = ctx.tm.sub(addr, bb);
+        if locs.iter().any(|l| l.0 == off && l.1 == n) {
+            continue;
+        }
+        // A store wholly outside the block is none of its contents.
+        let nk = ctx.tm.konst(32, n as u64);
+        let after = ctx.tm.ule(size, off);
+        let back = ctx.tm.sub(bb, addr);
+        let before = ctx.tm.ule(nk, back);
+        let outside = ctx.tm.and(after, before);
+        if ctx.implied(outside) {
+            continue;
+        }
+        for j in 0..n {
+            let o = ctx.tm.add_const(off, j as u64);
+            if !locs.iter().any(|l| l.0 == o && l.1 == 1) {
+                locs.push((o, 1, false));
+            }
+        }
+    }
+    for (off, n, known) in locs {
+        let ca = ctx.tm.add(base, off);
+        let mut c_init = |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(crate::sym::UNINIT_EPOCH, a, s);
+        let cv = ctx.read_world(c_log, ca, n, &mut c_init);
+        let parts: Vec<(T, u8, T)> = if !ctx.mentions_uninit(cv) {
+            vec![(off, n, cv)]
+        } else {
+            (0..n)
+                .filter_map(|j| {
+                    let o = ctx.tm.add_const(off, j as u64);
+                    let a = ctx.tm.add_const(ca, j as u64);
+                    let b = ctx.read_world(c_log, a, 1, &mut c_init);
+                    (!ctx.mentions_uninit(b)).then_some((o, 1, b))
+                })
+                .collect()
+        };
+        for (off, n, cv) in parts {
+            let ba = ctx.tm.add(bb, off);
+            let mut init = image_init(job.image, m_mem.epoch, None);
+            let bv = ctx.mem_read(m_mem, ba, n, &mut init);
+            if cv == bv {
+                continue;
+            }
+            let what = format!("{name} (offset {}) at a loop head", ctx.tm.show(off));
+            if known {
+                prove_eq(ctx, cv, bv, &what)?;
+            } else {
+                let nk = ctx.tm.konst(32, n as u64);
+                let fits = ctx.tm.ule(nk, size);
+                let room = ctx.tm.sub(size, nk);
+                let low = ctx.tm.ule(off, room);
+                let inside = ctx.tm.and(fits, low);
+                ctx.pc.push(inside);
+                let r = prove_eq(ctx, cv, bv, &what);
+                ctx.pc.pop();
+                r?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The bytes of the string literal a constant C-side pointer points into, from that pointer on.
 fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
     env.prog.strings.iter().zip(&env.str_addr).find_map(|(s, a)| {
@@ -3741,6 +3837,18 @@ struct SegInit {
     /// Locals of the source that external code can reach at the start, and where the binary
     /// keeps them.
     exposed: Vec<ExposedLocal>,
+    /// Objects of dynamic size live at the start (see `loops::DynCut`).
+    dyns: Vec<DynStart>,
+}
+
+/// An object of dynamic size a segment starts with: the source's object, the address of the
+/// binary's block for it, whether external code can reach it.  The contents of both are the
+/// same unknown (`loops::start_state`).
+#[derive(Clone, Debug)]
+struct DynStart {
+    obj: crate::c::exec::DynObj,
+    at: T,
+    exposed: bool,
 }
 
 /// A local object of the source whose address external code has seen, with the place the
@@ -3828,8 +3936,9 @@ struct SegEnd<'a> {
     /// Where the binary keeps the locals external code can reach: (object, offset from the
     /// entry stack pointer, size).
     bound: Vec<(T, i64, u32)>,
-    /// Objects of dynamic size were bound too.
-    bound_dynamic: bool,
+    /// Where the binary keeps the objects of dynamic size that were bound: (object, address
+    /// in the binary's frame, size).
+    bound_dyn: Vec<(T, T, T)>,
     /// Calls that may have returned a second time before the path arrived at a loop head.
     rt_readers: Vec<RtReader>,
 }
@@ -3896,7 +4005,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         Some(init) => {
             ctx.pc.extend_from_slice(&init.also);
             cx.mem = init.c_mem.clone();
-            cx.set_escaped(init.exposed.iter().map(|e| e.base).collect());
+            let dyn_out = init.dyns.iter().filter(|d| d.exposed).map(|d| d.obj.base);
+            cx.set_escaped(init.exposed.iter().map(|e| e.base).chain(dyn_out).collect());
+            cx.set_start_dyns(init.dyns.iter().map(|d| d.obj.clone()).collect());
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
@@ -4046,6 +4157,32 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 alias: Some(e.base),
             });
         }
+        // The objects of dynamic size live at the start are bound to the blocks the relation
+        // gives them, as the arrivals were (see `loops::arrive`).
+        for d in &init.dyns {
+            let sp0 = job.regs[13];
+            let (base, size, at) = (d.obj.base, d.obj.size, d.at);
+            let name = d.obj.name.trim_start_matches('&');
+            let max = ctx.tm.konst(32, crate::c::exec::MAX_DYN as u64);
+            let fits = ctx.tm.ule(size, max);
+            ctx.pc.push(fits);
+            aligned(ctx, at, d.obj.align, name, "loop head")?;
+            esc.dynamic.insert(base, (at, size));
+            can_bind(ctx, base, at, name, "loop head")?;
+            let same = ctx.tm.eq(base, at);
+            ctx.pc.push(same);
+            ctx.bound.insert(base);
+            ctx.bound.insert(sp0);
+            if d.exposed {
+                m.mem.exposed.push(Exposed {
+                    base: at,
+                    size: 0,
+                    dyn_size: Some(size),
+                    since: 0,
+                    alias: None,
+                });
+            }
+        }
     }
     // Calls that may return twice made so far: (return address, position in the machine's
     // trace of stack accesses, callee, the symbol standing for the value returned).
@@ -4114,7 +4251,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     cx,
                     m,
                     bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
-                    bound_dynamic: !esc.dynamic.is_empty(),
+                    bound_dyn: esc.dynamic.iter().map(|(b, v)| (*b, v.0, v.1)).collect(),
                     rt_readers: Vec::new(),
                 });
             }
@@ -4135,7 +4272,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 cx,
                 m,
                 bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
-                bound_dynamic: !esc.dynamic.is_empty(),
+                bound_dyn: esc.dynamic.iter().map(|(b, v)| (*b, v.0, v.1)).collect(),
                 rt_readers: Vec::new(),
             });
         }
@@ -4663,7 +4800,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     cx,
                     m,
                     bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
-                    bound_dynamic: !esc.dynamic.is_empty(),
+                    bound_dyn: esc.dynamic.iter().map(|(b, v)| (*b, v.0, v.1)).collect(),
                     rt_readers,
                 });
             }
@@ -4877,7 +5014,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     cx,
                     m,
                     bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
-                    bound_dynamic: !esc.dynamic.is_empty(),
+                    bound_dyn: esc.dynamic.iter().map(|(b, v)| (*b, v.0, v.1)).collect(),
                     rt_readers: Vec::new(),
                 });
             }
@@ -4903,7 +5040,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         cx,
         m,
         bound: esc.map.iter().map(|(b, v)| (*b, v.1, v.2)).collect(),
-        bound_dynamic: !esc.dynamic.is_empty(),
+        bound_dyn: esc.dynamic.iter().map(|(b, v)| (*b, v.0, v.1)).collect(),
         rt_readers: Vec::new(),
     })
 }

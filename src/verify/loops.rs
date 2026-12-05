@@ -127,7 +127,9 @@
 //!   assumed about that address (`can_bind` checks that the choice contradicts none of it);
 //!   the step then has to show that the binary passes exactly that address at every call, as
 //!   the first call of an ordinary path does, and that the place is aligned.  An arrival with
-//!   the object bound elsewhere, or with an object of dynamic size exposed, fails the attempt.
+//!   the object bound elsewhere fails the attempt.  Objects of dynamic size (variable-length
+//!   arrays, `alloca` blocks) live at a cut point are carried in a relation of their own,
+//!   exposed or not: see `DynCut`.
 //!   Unknown values of the start state are marked as possibly pointing into exposed objects.
 //! * **Bytes the source never wrote.**  A frame cell of an exposed local "holds the object's
 //!   bytes" also where the source's bytes are indeterminate: the step then starts with the
@@ -256,6 +258,18 @@ enum Cand {
     /// `.1`: the object is visible to external code and the two are the same memory.  Bytes
     /// the source never wrote are indeterminate there, and the cell may hold anything.
     Obj(T, i64),
+    /// A source location holds a pointer into the object of dynamic size `.0` (see
+    /// `DynCut`), at an offset nothing else is known of (with `.1`, at most the object's
+    /// size: inside the object or just past its end): the step starts with the object's base
+    /// plus an unknown.  (A pointer that a loop moves by amounts it computes, as one that
+    /// appends strings to a buffer.)
+    Into(usize, bool),
+    /// A machine location holds the address of the binary's block for object `.0` plus `.1`.
+    DynAt(usize, u64),
+    /// A machine location holds the address source location `.1` holds, as an address in the
+    /// binary's block for object `.0` (that is, the block plus the location's offset from the
+    /// object), plus `.2`.
+    DynPtr(usize, usize, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -434,6 +448,9 @@ struct Cut {
     /// keeps them.  At an arrival where one is not exposed yet, nothing is lost by treating it
     /// as exposed already: the step then covers more states than occur.
     exposed: Vec<ExposedLocal>,
+    /// Objects of dynamic size live at the cut point (see `DynCut`), in the order the source
+    /// created them.
+    dyns: Vec<DynCut>,
     /// Locals whose address a location of the source held at some arrival, with the place of
     /// the frame a machine location paired with it held then (see `note_pointed`).
     /// (with the machine location and the source location paired)
@@ -492,6 +509,51 @@ struct Cut {
     ct_fail_c: BTreeSet<usize>,
     ct_fail_m: BTreeSet<usize>,
     ct_fail_world: bool,
+}
+
+/// An object of dynamic size (a variable-length array, an `alloca` block) live at a cut point.
+///
+/// The relation says three things of it, each the same at every arrival:
+///
+/// * its size is the term `obj.size` (the one the explored path's arrival had: a term of the
+///   inputs, or of the unknowns of an earlier cut point's step, not of anything the loop moves);
+/// * the binary keeps it at `at`, an address in the binary's frame (again a term the loop does
+///   not move: the stack pointer once the block is allocated, or where the explored path
+///   handed it to a callee);
+/// * the two hold the same bytes, wherever the source's bytes are determinate.
+///
+/// Every arrival is checked for all three (`arrive`): the object live there is the same in
+/// number, kind and size, it is bound to `at` (bound there by the arrival if no call had bound
+/// it yet: the choice of the object's address, as at a call that first hands it out, with the
+/// same checks that the place is inside the live frame, aligned and consistent with what the
+/// source assumed of the address), and its contents are compared byte by byte with the block
+/// (`verify::dyn_agree`).  The step then starts with the object of the explored arrival
+/// (`obj.base`, so that facts about pointers into it carry over) bound to `at`, and with both
+/// the object and the block holding one and the same unknown, of the size of the object
+/// (`start_state`): every state the relation admits, since a byte both hold may be anything and
+/// a byte the source never wrote may be anything on the source's side.  An object the source
+/// handed to external code at some arrival is visible to external code from the start of the
+/// step (`exposed`), which only lets the step cover more states.
+#[derive(Clone, Debug)]
+struct DynCut {
+    obj: crate::c::exec::DynObj,
+    at: T,
+    /// `at` less the binary's stack pointer, at the explored arrival.
+    sp_off: Option<i64>,
+    /// The size is the same term at every arrival (`obj.size`); otherwise it is the value of
+    /// source location `size_loc` (a length a first loop computed, kept through a second).
+    size_inv: bool,
+    size_loc: Option<usize>,
+    /// The binary's block is at `at` at every arrival; otherwise somewhere the arrival's
+    /// stack pointer says (`sp_off`), which the step starts as an unknown place below the
+    /// cells of the frame the relation has (see `frame_floor`).
+    at_inv: bool,
+    exposed: bool,
+}
+
+/// The memory both sides' views of the dynamic object `k` of cut point `id` start a step with.
+fn dyn_havoc_id(id: usize, k: usize) -> u32 {
+    0x7000_0000 + (((id as u32) & 0xffff) << 8) + (k as u32 & 0xff)
 }
 
 impl Cut {
@@ -1363,6 +1425,13 @@ impl Cover {
 /// Written extents of the private objects of `mem`: (base, offset, size).  None if some write is
 /// at a non-constant offset of an object not listed in `full`.
 fn extents(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>) -> Option<Vec<(T, i64, u32)>> {
+    extents_besides(ctx, mem, full, &[])
+}
+
+/// `extents`, leaving out the stores (and unknown contents) that lie wholly inside one of the
+/// `blocks` (address, size): the binary's blocks for objects of dynamic size, compared as a
+/// whole at a cut point (see `DynCut`).
+fn extents_besides(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>, blocks: &[(T, T)]) -> Option<Vec<(T, i64, u32)>> {
     let mut out = Vec::new();
     let mut bases: Vec<&T> = mem.private.keys().collect();
     bases.sort_unstable();
@@ -1379,6 +1448,26 @@ fn extents(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>) -> Option<Vec<(T, i64, u
             {
                 out.push((base, d as u32 as i32 as i64, size));
                 continue;
+            }
+            if !blocks.is_empty() && (e.havoc.is_some() || ctx.tm.const_diff(e.addr, base).is_none()) {
+                let n = ctx.tm.konst(32, e.size as u64);
+                let within = blocks.iter().any(|&(at, bsize)| {
+                    if let Some(h) = &e.havoc {
+                        return e.addr == at && h.size == bsize;
+                    }
+                    if e.guard.is_some() {
+                        return false;
+                    }
+                    let off = ctx.tm.sub(e.addr, at);
+                    let fits = ctx.tm.ule(n, bsize);
+                    let room = ctx.tm.sub(bsize, n);
+                    let low = ctx.tm.ule(off, room);
+                    let inside = ctx.tm.and(fits, low);
+                    ctx.implied(inside)
+                });
+                if within {
+                    continue;
+                }
             }
             let d = ctx.tm.const_diff(e.addr, base)?;
             out.push((base, d as u32 as i32 as i64, e.size as u32));
@@ -1420,6 +1509,8 @@ struct Explored {
     pc_len: usize,
     /// Where the binary kept the locals external code could reach on that path.
     bound: Vec<(T, i64, u32)>,
+    /// The same for objects of dynamic size: (object, address, size).
+    bound_dyn: Vec<(T, T, T)>,
     /// Equalities between values of that path already put to the prover.
     asked: std::cell::RefCell<HashMap<(T, T), bool>>,
 }
@@ -1776,6 +1867,7 @@ fn explore_paths(
         known,
         pc_len,
         bound: end.bound,
+        bound_dyn: end.bound_dyn,
         asked: Default::default(),
     })
 }
@@ -1977,6 +2069,7 @@ fn explore_prefix_paths(
             known,
             pc_len,
             bound: end.bound,
+            bound_dyn: end.bound_dyn,
             asked: Default::default(),
         };
         if sample || best_pair(&ex, &loops[li].cands, 1, true, &|_, _| false).is_some_and(|b| b.0.0 >= 2) {
@@ -2598,11 +2691,44 @@ fn build_cut_in(
         .collect();
     let mut m_cover = Cover::default();
     let none = HashSet::new();
+    // Objects of dynamic size: the same at both arrivals, each with the place of the binary's
+    // frame it is guessed to be at (where the explored path handed it to a callee, or else
+    // the stack pointer at the arrival: the block a moved stack pointer leaves above it).
+    let mut dyns: Vec<DynCut> = Vec::new();
+    if !c1.dyns.is_empty() {
+        if job.ct.is_some() || job.rt_fn || second.is_some_and(|(c2, _)| c2.dyns != c1.dyns) {
+            return None;
+        }
+        let sp0 = job.regs[13];
+        for d in &c1.dyns {
+            let at = match ex.bound_dyn.iter().find(|b| b.0 == d.base) {
+                Some(b) => b.1,
+                None => m1.regs[13],
+            };
+            if !matches!(ctx.private_split(at), Some((b, _)) if b == sp0) {
+                return None;
+            }
+            let exposed = all.iter().any(|c| c.mem.exposed.iter().any(|e| e.base == d.base));
+            let sp_off = ctx.tm.const_diff(at, m1.regs[13]).map(|d| d as u32 as i32 as i64);
+            dyns.push(DynCut {
+                obj: d.clone(),
+                at,
+                sp_off,
+                size_inv: true,
+                size_loc: None,
+                at_inv: true,
+                exposed,
+            });
+        }
+    }
+    let mut c_skip = c_full.clone();
+    c_skip.extend(dyns.iter().map(|d| d.obj.base));
+    let blocks: Vec<(T, T)> = dyns.iter().map(|d| (d.at, d.obj.size)).collect();
     for (c, m) in [Some((c1, m1)), second].into_iter().flatten() {
-        for (base, off, size) in extents(ctx, &c.mem, &c_full)? {
+        for (base, off, size) in extents(ctx, &c.mem, &c_skip)? {
             c_cover.add(&mut c_locs, base, off, size);
         }
-        for (base, off, size) in extents(ctx, &m.mem, &none)? {
+        for (base, off, size) in extents_besides(ctx, &m.mem, &none, &blocks)? {
             m_cover.add(&mut m_locs, base, off, size);
         }
     }
@@ -2611,6 +2737,9 @@ fn build_cut_in(
     for c in &all {
         for e in &c.mem.exposed {
             if exposed.iter().any(|x| x.base == e.base) {
+                continue;
+            }
+            if dyns.iter().any(|d| d.obj.base == e.base) {
                 continue;
             }
             let (_, at, size) = *ex.bound.iter().find(|b| b.0 == e.base)?;
@@ -3098,6 +3227,40 @@ fn build_cut_in(
             vfacts.push(f);
         }
     }
+    // Objects of dynamic size: the location that holds the size, the machine locations that
+    // hold addresses in the binary's block, the source locations that point into the object.
+    for (k, d) in dyns.iter_mut().enumerate() {
+        let steady = |j: usize| cv2.as_ref().is_none_or(|v| v[j] == cv1[j]);
+        d.size_loc = (0..c_locs.len()).find(|&j| {
+            ctx.tm.width(cv1[j]) == 32
+                && steady(j)
+                && (cv1[j] == d.obj.size || same_on_path(ctx, ex, cv1[j], d.obj.size))
+        });
+        let into: Vec<usize> = (0..c_locs.len())
+            .filter(|&j| {
+                ctx.tm.width(cv1[j]) == 32 && matches!(ctx.private_split(cv1[j]), Some((b, _)) if b == d.obj.base)
+            })
+            .collect();
+        for &j in &into {
+            c_locs[j].cands.push(Cand::Into(k, true));
+            c_locs[j].cands.push(Cand::Into(k, false));
+        }
+        for (i, l) in m_locs.iter_mut().enumerate() {
+            if l.width() != 32 || matches!(l.cands.first(), Some(Cand::Obj(..))) {
+                continue;
+            }
+            if let Some(c) = ctx.tm.const_diff(mv1[i], d.at) {
+                l.cands.push(Cand::DynAt(k, c));
+            }
+            for &j in &into {
+                let off = ctx.tm.sub(cv1[j], d.obj.base);
+                let x = ctx.tm.add(d.at, off);
+                if let Some(c) = ctx.tm.const_diff(mv1[i], x) {
+                    l.cands.push(Cand::DynPtr(k, j, c));
+                }
+            }
+        }
+    }
     // A source location that keeps its value from one arrival to the next and that the path
     // assumed not null (it dereferenced it): not null at the loop head either.  A guess like
     // the rest, which the base case proves where the dereference came before the loop.
@@ -3142,6 +3305,7 @@ fn build_cut_in(
         m_locs,
         c_full,
         exposed,
+        dyns,
         pointed: Vec::new(),
         stale: 0,
         pred,
@@ -3601,10 +3765,25 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
         .collect()
 }
 
-fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], w: u8) -> Option<T> {
+/// `dy` gives, for each object of dynamic size of the cut point (see `DynCut`), its base in
+/// the source and the address of the binary's block for it, in the state the values are of.
+fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[(T, T)], w: u8) -> Option<T> {
     match cand {
         Cand::Inv(v) => Some(*v),
-        Cand::Obj(..) => None,
+        Cand::Obj(..) | Cand::Into(..) => None,
+        Cand::DynAt(k, d) => {
+            let &(_, at) = dy.get(*k)?;
+            (w == 32).then(|| ctx.tm.add_const(at, *d))
+        }
+        Cand::DynPtr(k, j, d) => {
+            let &(base, at) = dy.get(*k)?;
+            if w != 32 || ctx.tm.width(cvals[*j]) != 32 {
+                return None;
+            }
+            let off = ctx.tm.sub(cvals[*j], base);
+            let a = ctx.tm.add(at, off);
+            Some(ctx.tm.add_const(a, *d))
+        }
         Cand::Val(k, view) => apply_view(ctx, (*evals.get(*k)?)?, *view, w),
         Cand::Rel(j, view) => apply_view(ctx, cvals[*j], *view, w),
         Cand::Lin(j, view, a, b) => {
@@ -3656,12 +3835,15 @@ fn holds(ctx: &mut Ctx, a: T, b: T) -> bool {
 
 /// Both sides arrived at the cut point: check every fact of the relation in the state reached.
 fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
-    if end.bound_dynamic {
-        return Err(fail(
-            "an object of dynamic size is visible to external code at the loop head",
-        ));
+    let dyns = arrive_dyns(ctx, job, cut, end)?;
+    if cut.grew {
+        return Ok(());
     }
+    let dy: Vec<(T, T)> = dyns.iter().map(|d| (d.0, d.1)).collect();
     for (base, dynamic) in end.cx.escaped_objects() {
+        if dyns.iter().any(|d| d.0 == base) {
+            continue;
+        }
         let place = end.bound.iter().find(|b| b.0 == base);
         if let Some(e) = cut.exposed.iter().find(|e| e.base == base) {
             // The step assumes the object where the relation says it is.
@@ -3719,10 +3901,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     }
     // Private memory written anywhere must be a location, so that the step starts from a
     // state in which it is unknown.
-    let Some(c_ext) = extents(ctx, &end.cx.mem, &cut.c_full) else {
+    let mut c_skip = cut.c_full.clone();
+    c_skip.extend(dyns.iter().map(|d| d.0));
+    let Some(c_ext) = extents(ctx, &end.cx.mem, &c_skip) else {
         return Err(fail("the source writes a local object at a computed offset"));
     };
-    let Some(m_ext) = extents(ctx, &end.m.mem, &HashSet::new()) else {
+    let blocks: Vec<(T, T)> = dyns.iter().map(|d| (d.1, d.2)).collect();
+    let Some(m_ext) = extents_besides(ctx, &end.m.mem, &HashSet::new(), &blocks) else {
         return Err(fail("the binary writes its stack frame at a computed offset"));
     };
     let mut c_cover = Cover::default();
@@ -3759,9 +3944,18 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     for (i, l) in cut.c_locs.iter().enumerate() {
         // Every candidate still standing is part of the relation (see `start_state`).
         for (n, cand) in l.cands.iter().enumerate() {
-            let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
-                Some(want) => holds(ctx, cvals[i], want),
-                None => false,
+            let ok = match (cand, expected(ctx, cand, &cvals, &evals, &dy, l.width())) {
+                (&Cand::Into(k, within), _) => match (ctx.private_split(cvals[i]), dyns.get(k)) {
+                    (Some((b, off)), Some(&(d, _, size))) if b == d => {
+                        !within || {
+                            let c = ctx.tm.ule(off, size);
+                            ctx.tm.is_true(c) || ctx.implied(c)
+                        }
+                    }
+                    _ => false,
+                },
+                (_, Some(want)) => holds(ctx, cvals[i], want),
+                (_, None) => false,
             };
             if !ok {
                 cut.fail_c.insert((i, n));
@@ -3840,13 +4034,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 }
                 continue;
             }
-            let ok = match expected(ctx, cand, &cvals, &evals, l.width()) {
+            let ok = match expected(ctx, cand, &cvals, &evals, &dy, l.width()) {
                 Some(want) => holds(ctx, got, want),
                 None => false,
             };
             if !ok {
                 if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && !cut.fail_m.contains(&(i, n)) {
-                    let want = expected(ctx, cand, &cvals, &evals, l.width());
+                    let want = expected(ctx, cand, &cvals, &evals, &dy, l.width());
                     eprintln!(
                         "    machine {i}.{n} refuted: holds {} wanted {:?}",
                         ctx.tm.show(got),
@@ -3990,6 +4184,176 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     Ok(())
 }
 
+/// The lowest offset from the entry stack pointer of the cells of the binary's frame the
+/// relation of `cut` has (or the top of the frame, the caller's stack arguments, if none):
+/// the blocks of the objects of dynamic size lie below it (see `DynCut`).  A moved stack
+/// pointer leaves the fixed part of the frame above it, and a cell at a constant offset is
+/// in the fixed part; that a block lies below is checked at every arrival in any case.
+fn frame_floor(job: &Job, cut: &Cut) -> i64 {
+    let sp0 = job.regs[13];
+    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    (cut.m_locs.iter())
+        .filter_map(|l| match l.place {
+            Place::Mem { base, off, .. } if base == sp0 => Some(off),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(top)
+        .min(top)
+}
+
+/// Where a block of `size` bytes at `at` may be in the binary's frame (see `frame_floor`):
+/// the conditions, as frame positions (`verify::frame_pos`).
+fn dyn_room(ctx: &mut Ctx, job: &Job, cut: &Cut, at: T, size: T) -> Vec<T> {
+    let pos = super::frame_pos(ctx, job, at);
+    let lim = ctx
+        .tm
+        .konst(32, (super::FRAME_SPAN as i64 + frame_floor(job, cut)) as u64);
+    let room = ctx.tm.sub(lim, pos);
+    vec![ctx.tm.ule(pos, lim), ctx.tm.ule(size, room)]
+}
+
+/// The objects of dynamic size live at an arrival: each is the one the relation of `cut`
+/// describes (see `DynCut`), bound to its place in the binary's frame (here, if no call has
+/// bound it yet), with the same contents on both sides.  Returns, for each, the object's
+/// base and the address of the binary's block.  A relation found too narrow (the size or the
+/// place is not the same term as at the explored arrival) is widened and the round is to be
+/// run again (`Cut::grew`).
+fn arrive_dyns(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd) -> R<Vec<(T, T, T)>> {
+    let Some(live) = end.cx.live_dyns() else {
+        return Err(fail(
+            "an object of dynamic size of a followed function is live at the loop head",
+        ));
+    };
+    if live.len() != cut.dyns.len() {
+        return Err(fail(
+            "the objects of dynamic size live at the loop head are not the same at every arrival",
+        ));
+    }
+    // A binding of an object no longer live is not carried.
+    if (end.bound_dyn.iter()).any(|b| !live.iter().any(|o| o.base == b.0)) {
+        return Err(fail(
+            "an object of dynamic size that is not live at the loop head was bound",
+        ));
+    }
+    let sp0 = job.regs[13];
+    let sp = end.m.regs[13];
+    let escaped = end.cx.escaped_objects();
+    let mut out = Vec::new();
+    for (k, o) in live.iter().enumerate() {
+        let d = cut.dyns[k].clone();
+        let name = d.obj.name.trim_start_matches('&').to_string();
+        if o.vla != d.obj.vla || o.align != d.obj.align {
+            return Err(fail(
+                "the objects of dynamic size live at the loop head are not the same at every arrival",
+            ));
+        }
+        let max = ctx.tm.konst(32, crate::c::exec::MAX_DYN as u64);
+        let fits = ctx.tm.ule(o.size, max);
+        if !(ctx.tm.is_true(fits) || ctx.implied(fits)) {
+            return Err(fail("an object of dynamic size at the loop head may be too large"));
+        }
+        // Its size.
+        let want = match (d.size_inv, d.size_loc) {
+            (true, _) => d.obj.size,
+            (false, Some(j)) => c_read(ctx, job, &end.cx.mem, cut.c_locs[j].place),
+            (false, None) => unreachable!("a size without a relation"),
+        };
+        if !holds(ctx, o.size, want) {
+            if d.size_inv && d.size_loc.is_some() {
+                cut.dyns[k].size_inv = false;
+                cut.grew = true;
+                return Ok(Vec::new());
+            }
+            return Err(fail("an object of dynamic size has another size at the loop head"));
+        }
+        // Where the binary keeps it: where a call on the way bound it, or where the stack
+        // pointer says.
+        let bound = (end.bound_dyn.iter())
+            .find(|b| b.0 == o.base)
+            .map(|b| b.1)
+            .or_else(|| ctx.bound.contains(&o.base).then_some(o.base));
+        let at = match (bound, d.sp_off) {
+            (Some(b), _) => b,
+            (None, Some(off)) => ctx.tm.add_const(sp, off as u64),
+            (None, None) if d.at_inv => d.at,
+            (None, None) => {
+                return Err(fail(
+                    "an object of dynamic size is at an unknown place at the loop head",
+                ));
+            }
+        };
+        if !matches!(ctx.private_split(at), Some((b, _)) if b == sp0) {
+            return Err(fail("an object of dynamic size is not in the frame at the loop head"));
+        }
+        if d.at_inv && !holds(ctx, at, d.at) {
+            cut.dyns[k].at_inv = false;
+            cut.grew = true;
+            return Ok(Vec::new());
+        }
+        for base in [o.base, d.obj.base] {
+            if ctx.bound.contains(&base) {
+                if !holds(ctx, base, at) {
+                    return Err(fail("an object of dynamic size is at another place in the frame"));
+                }
+                continue;
+            }
+            if base != o.base {
+                // The object of the explored arrival, which the step starts with, and which
+                // this path (from another start) does not have: its name is given the same
+                // place, so that the facts about it speak of this one.  The name means nothing
+                // else here, or names an object whose life is over, whose address no defined
+                // operation uses (C11 6.2.4p2); `can_bind` checks that nothing the path assumed
+                // contradicts the choice.  The name of a live object is not taken over.
+                if end.cx.object(base).is_some() || cut.c_full.contains(&base) {
+                    return Err(fail("an object of dynamic size at the loop head is not understood"));
+                }
+            }
+            // The choice of the object's address, as at the call that first hands it out
+            // (`verify::bind_dynamic`): aligned, and consistent with what the source assumed.
+            super::aligned(ctx, at, d.obj.align, &name, "loop head")?;
+            super::can_bind(ctx, base, at, &name, "loop head")?;
+            let same = ctx.tm.eq(base, at);
+            ctx.pc.push(same);
+            ctx.bound.insert(base);
+            ctx.bound.insert(sp0);
+        }
+        // Inside the live part of the frame, below its cells that the relation has, and apart
+        // from the locals external code can reach and from the other objects of dynamic size.
+        let pos = super::frame_pos(ctx, job, at);
+        let psp = super::frame_pos(ctx, job, sp);
+        let mut ok = dyn_room(ctx, job, cut, at, o.size);
+        ok.push(ctx.tm.ule(psp, pos));
+        for e in &cut.exposed {
+            let p2 = ctx.tm.konst(32, (super::FRAME_SPAN as i64 + e.at) as u64);
+            let n2 = ctx.tm.konst(32, e.size as u64);
+            ok.push(super::apart(ctx, pos, o.size, p2, n2));
+        }
+        for &(_, at2, size2) in &out {
+            let p2 = super::frame_pos(ctx, job, at2);
+            ok.push(super::apart(ctx, pos, o.size, p2, size2));
+        }
+        for c in ok {
+            if !(ctx.tm.is_true(c) || ctx.implied(c)) {
+                return Err(fail(
+                    "an object of dynamic size is not inside the frame at the loop head",
+                ));
+            }
+        }
+        let c_log: Vec<crate::sym::Write> = (ctx.region(o.base))
+            .and_then(|r| end.cx.mem.private.get(&r))
+            .cloned()
+            .unwrap_or_default();
+        super::dyn_agree(ctx, job, (&c_log, &end.m.mem), (o.base, at, o.size), &name)?;
+        if !d.exposed && escaped.iter().any(|e| e.0 == o.base) {
+            cut.dyns[k].exposed = true;
+            cut.grew = true;
+        }
+        out.push((o.base, at, o.size));
+    }
+    Ok(out)
+}
+
 /// Constant time: every location assumed to hold the same value in the two runs at the start
 /// of a step must hold the same value on every arrival (in the base case from the entry, in
 /// the step from any state the assumption allows).  A location with candidates standing gets
@@ -4074,7 +4438,21 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         m_mem.epoch = fresh_epoch;
     }
     // With locals visible to external code, an unknown value may be the address of one.
-    let open = !cut.exposed.is_empty();
+    let open = !cut.exposed.is_empty() || cut.dyns.iter().any(|d| d.exposed);
+    // Objects of dynamic size: the source's object is that of the explored arrival, the
+    // binary's block is where the relation says or at an unknown place of the frame.
+    let sp0 = job.regs[13];
+    let dy: Vec<(T, T)> = (cut.dyns.iter().enumerate())
+        .map(|(k, d)| {
+            let at = if d.at_inv {
+                d.at
+            } else {
+                let delta = ctx.named_sym(&format!("{tag}.dyn{k}.at"), 32);
+                ctx.tm.add(sp0, delta)
+            };
+            (d.obj.base, at)
+        })
+        .collect();
     for e in &cut.exposed {
         c_mem.exposed.push(Exposed {
             base: e.base,
@@ -4092,15 +4470,25 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     // satisfies whatever subset is truly inductive, so what a round refutes is rightly gone.)
     let mut also: Vec<T> = Vec::new();
     let mut cvals = Vec::with_capacity(cut.c_locs.len());
+    // (offsets into objects of dynamic size that are at most the size)
+    let mut into: Vec<(usize, T)> = Vec::new();
     for (i, l) in cut.c_locs.iter().enumerate() {
         let Place::Mem { base, off, size } = l.place else {
             unreachable!()
         };
         let v = match l.cands.first() {
+            Some(&Cand::Into(k, within)) => {
+                // (somewhere in the object, or about it: see `Cand::Into`)
+                let off = ctx.named_sym(&format!("{tag}.c{i}.into"), 32);
+                if within {
+                    into.push((k, off));
+                }
+                ctx.tm.add(dy.get(k)?.0, off)
+            }
             Some(cand) => {
-                let v = expected(ctx, cand, &cvals, &[], size * 8)?;
+                let v = expected(ctx, cand, &cvals, &[], &dy, size * 8)?;
                 for other in &l.cands[1..] {
-                    if let Some(w) = expected(ctx, other, &cvals, &[], size * 8) {
+                    if let Some(w) = expected(ctx, other, &cvals, &[], &dy, size * 8) {
                         also.push(ctx.tm.eq(v, w));
                     }
                 }
@@ -4118,6 +4506,48 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         ctx.mem_write(&mut c_mem, a, size, v);
         cvals.push(v);
     }
+    // The contents of each object of dynamic size and of the binary's block for it are the
+    // same unknown bytes (see `DynCut`), and the block is where the arrivals showed it to be.
+    let mut dyns = Vec::new();
+    for (k, d) in cut.dyns.iter().enumerate() {
+        let (base, at) = dy[k];
+        let size = match (d.size_inv, d.size_loc) {
+            (true, _) => d.obj.size,
+            (false, Some(j)) => cvals[j],
+            (false, None) => return None,
+        };
+        let id = dyn_havoc_id(cut.id, k);
+        ctx.mem_havoc(&mut c_mem, base, size, id, base);
+        ctx.mem_havoc(&mut m_mem, at, size, id, base);
+        if d.exposed {
+            c_mem.exposed.push(Exposed {
+                base,
+                size: 0,
+                dyn_size: Some(size),
+                since: 0,
+                alias: None,
+            });
+        }
+        if !d.at_inv {
+            let bits = d.obj.align.clamp(1, 8).trailing_zeros() as u8;
+            if bits > 0 {
+                let delta = ctx.tm.sub(at, sp0);
+                let low = ctx.tm.extract(delta, 0, bits);
+                let zero = ctx.tm.konst(bits, 0);
+                also.push(ctx.tm.eq(low, zero));
+            }
+        }
+        also.extend(dyn_room(ctx, job, cut, at, size));
+        for &(at2, size2) in &dyns {
+            let (p1, p2) = (super::frame_pos(ctx, job, at), super::frame_pos(ctx, job, at2));
+            also.push(super::apart(ctx, p1, size, p2, size2));
+        }
+        dyns.push((at, size));
+    }
+    for (k, off) in into {
+        let size = dyns.get(k)?.1;
+        also.push(ctx.tm.ule(off, size));
+    }
     let evals = expr_values(ctx, job, cut, &c_mem);
     let mut regs = [ctx.tm.konst(32, 0); 16];
     let mut fregs = [ctx.tm.konst(32, 0); 32];
@@ -4131,10 +4561,32 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 };
                 c_read(ctx, job, &c_mem, Place::Mem { base, off, size })
             }
-            Some(cand) => {
-                let v = expected(ctx, cand, &cvals, &evals, w)?;
+            Some(cand) if dy.is_empty() => {
+                let v = expected(ctx, cand, &cvals, &evals, &dy, w)?;
                 for other in &l.cands[1..] {
-                    if let Some(x) = expected(ctx, other, &cvals, &evals, w) {
+                    if let Some(x) = expected(ctx, other, &cvals, &evals, &dy, w) {
+                        also.push(ctx.tm.eq(v, x));
+                    }
+                }
+                v
+            }
+            Some(_) => {
+                // The machine code's value is one of its own: an address in the source's
+                // object of dynamic size (equal to the binary's by the binding, but another
+                // object of the memory model) is not one, and is only assumed equal to it.
+                let mut vals = Vec::new();
+                for c in &l.cands {
+                    vals.push(expected(ctx, c, &cvals, &evals, &dy, w));
+                }
+                vals[0]?;
+                let own = vals
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|&x| !dy.iter().any(|d| ctx.region(x) == Some(d.0)));
+                let v = own.unwrap_or_else(|| ctx.named_sym(&format!("{tag}.m{i}.{w}"), w));
+                for x in vals.into_iter().flatten() {
+                    if x != v {
                         also.push(ctx.tm.eq(v, x));
                     }
                 }
@@ -4173,6 +4625,17 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         also,
         tag,
         exposed: cut.exposed.clone(),
+        dyns: (cut.dyns.iter().zip(dyns))
+            .map(|(d, (at, size))| {
+                let mut obj = d.obj.clone();
+                obj.size = size;
+                DynStart {
+                    obj,
+                    at,
+                    exposed: d.exposed,
+                }
+            })
+            .collect(),
     })
 }
 
@@ -4384,6 +4847,7 @@ impl Lazy {
                     pc_len,
                     known,
                     bound: end.bound,
+                    bound_dyn: end.bound_dyn,
                     asked: Default::default(),
                 }
             }
@@ -4648,6 +5112,7 @@ fn explore_from(
                 known,
                 pc_len,
                 bound: end.bound,
+                bound_dyn: end.bound_dyn,
                 asked: Default::default(),
             });
         }
@@ -4888,7 +5353,7 @@ fn attempt_in(
                     let c = c_read(ctx, job, &cx.mem, *c_place);
                     let got = m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, *m_place);
                     let vals = vec![c; *j + 1];
-                    let want = expected(ctx, cand, &vals, &[], ctx.tm.width(got))?;
+                    let want = expected(ctx, cand, &vals, &[], &[], ctx.tm.width(got))?;
                     Some(ctx.tm.eq(got, want))
                 }
             });
@@ -5782,6 +6247,9 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                         format!("= {}*source {j} + {base:?} + {}", *a as u32 as i32, *d as u32 as i32)
                     }
                     Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
+                    Cand::Into(k, w) => format!("= into dynamic {k} {w}"),
+                    Cand::DynAt(k, d) => format!("= block {k} + {}", *d as u32 as i32),
+                    Cand::DynPtr(k, j, d) => format!("= source {j} in block {k} + {}", *d as u32 as i32),
                     Cand::Lin(j, _, a, b) => {
                         format!("= {}*source {j} + {}", *a as u32 as i32, ctx.tm.show(*b))
                     }

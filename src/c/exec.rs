@@ -2675,6 +2675,9 @@ pub struct CExec<'a> {
     dyn_objs: HashMap<T, T>,
     /// Number of objects of dynamic size created on this path.
     dyn_count: u32,
+    /// Objects of dynamic size the outermost activation starts with (a step from a cut point
+    /// at which they are live).
+    start_dyns: Vec<DynObj>,
     /// Live local objects whose address has been passed to an external function.
     escaped: Vec<T>,
     /// Targets of calls through pointers to unknown code: (index into `events`, pointer value).
@@ -2908,6 +2911,24 @@ pub struct CutSnap {
     pub last_br: Option<(usize, bool)>,
     /// Events performed before this arrival.
     pub nev: u32,
+    /// The objects of dynamic size live at this arrival, in the order they were created.
+    pub dyns: Vec<DynObj>,
+}
+
+/// An object of dynamic size (a variable-length array, an `alloca` block) of the outermost
+/// activation, live at a cut point.  A step from the cut point starts with it already there
+/// (see `CExec::set_start_dyns`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DynObj {
+    pub base: T,
+    /// Size in bytes.
+    pub size: T,
+    pub align: u32,
+    pub name: String,
+    /// The declaration of a variable-length array (None: an `alloca` block, which lives
+    /// until the function returns).
+    pub vla: Option<u32>,
 }
 
 /// Why a directed sample was given up when it went round a loop too often (`Steer::spin`).
@@ -3233,6 +3254,7 @@ impl<'a> CExec<'a> {
             obj_aligns: HashMap::new(),
             dyn_objs: HashMap::new(),
             dyn_count: 0,
+            start_dyns: Vec::new(),
             escaped: Vec::new(),
             indirect: Vec::new(),
             opaque: Default::default(),
@@ -6537,7 +6559,18 @@ impl<'a> CExec<'a> {
     /// caller makes sure the function is the C library's and the program hosted.)
     fn copy_range(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Option<(T, u32, u32)> {
         let (base, off) = ctx.private_split(dst)?;
-        if self.dyn_objs.contains_key(&base) || ctx.tm.width(off) != 32 || ctx.tm.width(n) != 32 {
+        if ctx.tm.width(off) != 32 || ctx.tm.width(n) != 32 {
+            return None;
+        }
+        if let Some(&total) = self.dyn_objs.get(&base) {
+            // Inside the object, as for any other (below); what else it keeps is not tracked.
+            let within = ctx.tm.ule(off, total);
+            let room = ctx.tm.sub(total, off);
+            let fits = ctx.tm.ule(n, room);
+            let ok = ctx.tm.and(within, fits);
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
             return None;
         }
         let size = self.objs.get(&base)?.0;
@@ -6962,6 +6995,21 @@ impl<'a> CExec<'a> {
             restricts: live_restricts,
         });
         self.at.push((0, 0));
+        if self.frames.len() == 1 && args.is_none() {
+            // A step from a cut point at which objects of dynamic size are live: they exist
+            // from the start (the relation of the cut point says where and how large).
+            for d in std::mem::take(&mut self.start_dyns) {
+                self.objs.insert(d.base, (0, d.name.clone()));
+                self.dyn_objs.insert(d.base, d.size);
+                self.obj_aligns.insert(d.base, d.align);
+                self.dyn_count += 1;
+                let frame = self.frames.last_mut().expect("an activation");
+                frame.allocas.push(d.base);
+                if let Some(decl) = d.vla {
+                    frame.vlas.push((decl, d.base));
+                }
+            }
+        }
         for &(e, want) in assume {
             let v = self.eval(ctx, e)?;
             let nz = ctx.tm.nonzero(v);
@@ -7033,6 +7081,34 @@ impl<'a> CExec<'a> {
             }
         }
         out
+    }
+
+    /// The objects of dynamic size live now, in the order they were created; None if one of
+    /// them is not of the outermost activation.
+    pub fn live_dyns(&self) -> Option<Vec<DynObj>> {
+        let mut out = Vec::new();
+        for (i, fr) in self.frames.iter().enumerate() {
+            for &b in &fr.allocas {
+                let Some(&size) = self.dyn_objs.get(&b) else { continue };
+                if i > 0 {
+                    return None;
+                }
+                let (_, name) = self.objs.get(&b)?.clone();
+                out.push(DynObj {
+                    base: b,
+                    size,
+                    align: self.obj_aligns.get(&b).copied().unwrap_or(8),
+                    name,
+                    vla: fr.vlas.iter().find(|v| v.1 == b).map(|v| v.0),
+                });
+            }
+        }
+        Some(out)
+    }
+
+    /// Start the outermost activation with these objects of dynamic size live (see `DynObj`).
+    pub fn set_start_dyns(&mut self, dyns: Vec<DynObj>) {
+        self.start_dyns = dyns;
     }
 
     /// Start with these local objects already handed over to external code.
@@ -7245,11 +7321,12 @@ impl<'a> CExec<'a> {
             // A loop head inside an arm: the region is not merged.
             return Err(Stop::Truncated(crate::sym::NO_FORK.into()));
         }
-        if !self.dyn_objs.is_empty() {
+        let Some(dyns) = self.live_dyns() else {
             return Err(Stop::Unsupported(
-                "loop proof: an object of dynamic size (variable-length array, alloca) is live".into(),
+                "loop proof: an object of dynamic size (variable-length array, alloca) of a followed function is live"
+                    .into(),
             ));
-        }
+        };
         // (the branch that led here, if it was one of this activation's)
         let depth = self.frames.len();
         let last_br = self.last_br.filter(|_| self.last_br_depth == depth);
@@ -7259,6 +7336,7 @@ impl<'a> CExec<'a> {
             mem: self.mem.clone(),
             last_br,
             nev: self.events.len() as u32,
+            dyns,
         });
         if let Some(st) = &mut self.steer {
             let nev = self.events.len() as u32;

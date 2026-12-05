@@ -427,6 +427,125 @@ fn unmodelled_vla_shapes_are_refused() {
     }
 }
 
+// ----- objects of dynamic size live across a loop --------------------------------------------
+
+const GCC_M4: Toolchain = Toolchain {
+    name: "gcc-m4",
+    cc: "arm-none-eabi-gcc",
+    flags: &["-mcpu=cortex-m4", "-mthumb"],
+};
+const CLANG_M4: Toolchain = Toolchain {
+    name: "clang-m4",
+    cc: "clang",
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m4", "-mthumb"],
+};
+const LOOP_TOOLCHAINS: &[Toolchain] = &[GCC_M0P, GCC_M4, CLANG_M0P, CLANG_M4];
+const LOOP_LEVELS: &[&str] = &["-Os", "-O2"];
+
+/// The functions of `vla_loop.c` that are proved by induction with each toolchain and level:
+/// (toolchain, level, functions).  Elsewhere they are bounded: the binary stores a separator
+/// one piece ahead of the source (gcc -O2), or the step has too many paths (clang -O2), or the
+/// loop is rotated so that it returns from its head (clang -Os).
+fn vla_loop_proved(tc: &Toolchain, level: &str) -> &'static [&'static str] {
+    match (tc.is_gcc(), level) {
+        (true, "-Os") => &["vl_fill", "al_fill_read", "al_join"],
+        (true, _) => &["vl_fill", "al_fill_read"],
+        (false, "-Os") => &["vl_fill", "al_join"],
+        (false, _) => &["vl_fill"],
+    }
+}
+
+fn vla_loop_baseline(tc: &Toolchain, level: &str) -> Report {
+    let src = corpus("vla_loop.c");
+    let r = check(&tc.compile(&src, level, &[]), &src);
+    let ctx = format!("vla_loop.c {} {level}", tc.name);
+    assert_eq!(r.funcs.len(), 3, "{ctx}: {} functions verified", r.funcs.len());
+    for f in &r.funcs {
+        assert!(accepted(&f.status), "{ctx}: unexpected results\n{}", describe(&r));
+    }
+    for name in vla_loop_proved(tc, level) {
+        assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+    }
+    r
+}
+
+/// A variable-length array or an `alloca` block live at a loop head (filled in the loop,
+/// handed out or read after it) is proved by induction.
+#[test]
+fn vla_live_across_a_loop_is_proved() {
+    for tc in LOOP_TOOLCHAINS {
+        if !tc.builds("vla_loop.c") {
+            continue;
+        }
+        for level in LOOP_LEVELS {
+            vla_loop_baseline(tc, level);
+        }
+    }
+}
+
+/// Mutants of `vla_loop.c`: (number, function, whether a path from the entry shows the
+/// difference).  The last three differ only three hundred iterations into the loop, beyond
+/// any path explored from the entry: the proof by induction must fail for them, and the
+/// function is left bounded.
+const VLA_LOOP_MUTANTS: &[(u32, &str, bool)] = &[
+    (1, "vl_fill", true),       // the last element left unwritten
+    (2, "vl_fill", true),       // stores run past the array
+    (3, "al_fill_read", true),  // a block of the wrong size
+    (4, "al_fill_read", true),  // the wrong value in every element
+    (5, "al_join", true),       // a block too short
+    (6, "al_join", true),       // the separator overwritten
+    (7, "vl_fill", false),      // a wrong element far into the loop
+    (8, "al_fill_read", false), // a store to the wrong element far into the loop
+    (9, "al_join", false),      // a wrong piece far into the loop
+];
+
+fn vla_loop_mutants_are_rejected(tc: &Toolchain) {
+    let src = corpus("vla_loop.c");
+    if !tc.builds("vla_loop.c") {
+        return;
+    }
+    for level in LOOP_LEVELS {
+        let base = vla_loop_baseline(tc, level);
+        for &(n, func, shallow) in VLA_LOOP_MUTANTS {
+            let r = check(&tc.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+            let ctx = format!("vla_loop.c mutant {n} ({func}) with {} at {level}", tc.name);
+            let st = status(&r, func);
+            if shallow {
+                assert!(
+                    matches!(st, Status::Mismatch(_)),
+                    "{ctx} was not detected\n{}",
+                    describe(&r)
+                );
+            } else {
+                assert!(*st != Status::Proved, "{ctx} was proved");
+            }
+            for f in &r.funcs {
+                if f.name != func {
+                    assert_eq!(
+                        f.status == Status::Proved,
+                        *status(&base, &f.name) == Status::Proved,
+                        "{ctx}: {} should be unaffected\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vla_loop_mutants_are_rejected_gcc() {
+    vla_loop_mutants_are_rejected(&GCC_M0P);
+    vla_loop_mutants_are_rejected(&GCC_M4);
+}
+
+#[test]
+fn vla_loop_mutants_are_rejected_clang() {
+    vla_loop_mutants_are_rejected(&CLANG_M0P);
+    vla_loop_mutants_are_rejected(&CLANG_M4);
+}
+
 // ----- inline assembly --------------------------------------------------------------------------
 
 fn asm_baseline(tc: &Toolchain, level: &str) -> Report {

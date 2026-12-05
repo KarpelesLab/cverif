@@ -677,6 +677,18 @@ continues through a frame pointer. Nothing is assumed about that frame:
 - at return, the stack pointer and the callee-saved registers must be those of
   entry, whatever the size was.
 
+A loop at whose head such an object is live (an array filled in the loop and
+handed out after it, a buffer pieces are appended to) is proved by induction
+like any other, with the object in the relation of the loop head: its size is
+the same term at every arrival or the value of a variable of the source (a
+length a first loop computed), the binary's block for it is at the same place
+or where the arrival's stack pointer says, and the two hold the same bytes
+wherever the source's are determinate. Every arrival is checked for all of it
+(an object not yet handed out is bound to that block there, with the checks
+of a call that first hands it out); the step starts with the object and the
+block holding one and the same unknown, and a pointer into the object may be
+related to it only by being in it, at an offset nothing else is known of.
+
 When the path fixes the size (a bound the compiler folded, an inlined helper
 called with a constant) the object is an ordinary local. What is assumed about the
 size, and what is not supported, is in
