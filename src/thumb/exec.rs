@@ -162,6 +162,8 @@ pub struct Machine {
     /// `first_back` (the path goes on).
     pub watch_back: Option<u32>,
     pub first_back: Option<u32>,
+    /// The branch decisions of the path made when that jump was taken (`Ctx::pos`).
+    pub(crate) first_back_pos: usize,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// The address and size a load-exclusive marked for a store-exclusive (the local
@@ -473,6 +475,7 @@ impl Machine {
             halt_avoid: Vec::new(),
             watch_back: None,
             first_back: None,
+            first_back_pos: 0,
             sp_store: false,
             monitor: None,
             trace: None,
@@ -2448,6 +2451,7 @@ impl Machine {
                 let back = addr <= self.pc && ret_to.is_none();
                 if back && self.first_back.is_none() && self.watch_back == Some(self.nev) {
                     self.first_back = Some(addr);
+                    self.first_back_pos = ctx.pos;
                 }
                 self.pc = addr;
                 if back && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {

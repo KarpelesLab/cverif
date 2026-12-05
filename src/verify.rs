@@ -506,8 +506,9 @@ struct Job<'a> {
     /// then (`SegCtl::revisit`).
     revisited: std::cell::Cell<Option<(usize, usize)>>,
     /// The source stopped at a cut point with the branch decisions made by then, and the
-    /// first backward jump the binary took after the source's last event (see `loops::Lazy`).
-    copy_miss: std::cell::Cell<Option<(usize, usize, u32)>>,
+    /// first backward jump the binary took after the source's last event, with the branch
+    /// decisions made when it took it (see `loops::Lazy`).
+    copy_miss: std::cell::Cell<Option<(usize, usize, u32, usize)>>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -4100,7 +4101,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
         }
         let run = m.run(ctx, job.image, job.lr0, &classify);
         if let (Some(b), Some(a)) = (c_cut, m.first_back) {
-            job.copy_miss.set(Some((b, stop_pos, a)));
+            job.copy_miss.set(Some((b, stop_pos, a, m.first_back_pos)));
         }
         let exit = match run {
             // (A sample whose machine code wanders off once the source has stopped: what it

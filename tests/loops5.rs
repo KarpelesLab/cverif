@@ -46,12 +46,21 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
-const FUNCTIONS: &[&str] = &["rehash", "find_char", "span", "cspan", "skip_space", "find_global"];
+const FUNCTIONS: &[&str] = &[
+    "rehash",
+    "find_char",
+    "span",
+    "cspan",
+    "skip_space",
+    "find_global",
+    "copy_mem",
+];
 
 /// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
 /// the test of `accept` for an empty string taken out of the inner loop: no pairing of the
 /// loop heads holds; and has a copy of `skip_space`'s loop head after the newline's call, at
-/// a test the source makes at its head, which no cut point is added at).
+/// a test the source makes at its head, which no cut point is added at; and for Cortex-M0+
+/// runs out of budget in `copy_mem`'s word loop).
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[
     ("skip_space", "gcc-m0-O2"),
     ("skip_space", "gcc-m4-O2"),
@@ -59,6 +68,7 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
     ("span", "gcc-m4-O2"),
     ("cspan", "gcc-m0-O2"),
     ("cspan", "gcc-m4-O2"),
+    ("copy_mem", "gcc-m0-O2"),
 ];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
@@ -73,6 +83,8 @@ const MUTANTS: &[(u32, &str)] = &[
     (8, "find_global"),
     (9, "find_global"),
     (10, "find_global"),
+    (11, "copy_mem"),
+    (12, "copy_mem"),
 ];
 
 fn src() -> PathBuf {

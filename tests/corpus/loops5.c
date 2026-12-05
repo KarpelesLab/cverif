@@ -194,3 +194,38 @@ id_t *find_global(scope_t *s, unsigned qst) {
     }
     return find_id(s, qst);
 }
+
+/* memcpy of MicroPython's libc: gcc -O2 leaves the word loop at its bottom and goes on to the
+   tail, where the source leaves it at its head; that point is a copy of the loop head. */
+void *copy_mem(void *dst, const void *src, size_t n) {
+    if (!(((size_t)dst) & 3) && !(((size_t)src) & 3)) {
+        unsigned *d = dst;
+        const unsigned *s = src;
+#if MUTANT == 11
+        for (size_t i = (n >> 2) + 1; i; i--) {
+#else
+        for (size_t i = (n >> 2); i; i--) {
+#endif
+            *d++ = *s++;
+        }
+        if (n & 2) {
+            *(unsigned short *)d = *(const unsigned short *)s;
+            d = (unsigned *)((unsigned short *)d + 1);
+            s = (const unsigned *)((const unsigned short *)s + 1);
+        }
+        if (n & 1) {
+#if MUTANT == 12
+            *((unsigned char *)d) = *((const unsigned char *)s + 1);
+#else
+            *((unsigned char *)d) = *((const unsigned char *)s);
+#endif
+        }
+    } else {
+        unsigned char *d = dst;
+        const unsigned char *s = src;
+        for (; n; n--) {
+            *d++ = *s++;
+        }
+    }
+    return dst;
+}

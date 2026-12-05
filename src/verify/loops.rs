@@ -371,6 +371,10 @@ struct Chains {
     /// `j`).  Tried, one at a time, with the cut points the attempt started with when it
     /// fails (see `attempt`).
     alternates: std::cell::RefCell<Vec<(u32, Cut)>>,
+    /// A path of an attempt on which the binary left the function where the source stopped at
+    /// a loop head was given a copy of the loop head (see `attempt_in`): the attempt is also
+    /// one to try again with the source running on (`retry_finishing`).
+    returned: std::cell::Cell<bool>,
 }
 
 /// A path that went round loops (see `Chains::looping`).
@@ -394,6 +398,7 @@ impl Chains {
             joined: Default::default(),
             crowded: Default::default(),
             alternates: Default::default(),
+            returned: Default::default(),
         }
     }
 
@@ -4285,9 +4290,10 @@ impl Lazy {
     /// The source arrived at cut block `block` after `at` branch decisions of the path
     /// `ctx.decisions` of a segment, and the binary, which had made the same calls, did not
     /// arrive at a cut address of that block but jumped back to `pc` and went round until the
-    /// path ran out of depth: the compiler made a copy of the loop head there (one per way
-    /// into the loop, say a dispatch reached from the arms that leave the opcode's address in
-    /// another register than the rest).  The pair (block, pc) gets a cut point of its own,
+    /// path ran out of depth, or left the function from there: the compiler made a copy of the
+    /// loop head there (one per way into the loop, say a dispatch reached from the arms that
+    /// leave the opcode's address in another register than the rest, or the exit of a loop
+    /// rotated to test at its bottom, where the source still has its head's test to make).  The pair (block, pc) gets a cut point of its own,
     /// with its relation guessed from the path run again up to those two arrivals (the
     /// source's at the block, the binary's at `pc` by its jump back).  Where a cut address of
     /// the block runs straight into `pc` (`falls_into`), every path from it arrives there
@@ -4944,16 +4950,26 @@ fn attempt_in(
                 // A path on which the source arrived at a cut point and the binary went round
                 // a loop of its own instead, without arriving at the cut address: a copy of
                 // the loop head (see `Lazy::add_copy`).
-                if matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit")
+                // (Also a path on which the binary, having jumped back there, then left the
+                // function where the source stopped at the cut point: the copy is where the
+                // binary has the rest of the source's loop head, its exit test among it.)
+                // (The path is run again up to that jump, the binary's decisions after the
+                // source stopped included.)
+                let returned = matches!(&r, Err(Stop::Unsupported(w)) if w.ends_with("the binary returns where the source reaches a loop head"));
+                if (returned || matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit"))
                     && !eager
                     && lazy_ok(job, chains)
-                    && let Some((block, at, pc)) = job.copy_miss.get()
+                    && let Some((block, at, pc, back_at)) = job.copy_miss.get()
+                    && let at = if returned { back_at.max(at) } else { at }
                     && cuts.iter().any(|c| c.c_block == block)
                     && ctx.check_deadline().is_ok()
                 {
                     let assume: Vec<(usize, &Expr, bool)> = exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
                     let added = lazy.add_copy(ctx, job, chains, pre, (init.as_ref(), &assume), (block, at, pc), cuts);
                     ctx.limits.max_depth = depth;
+                    if added && returned {
+                        chains.returned.set(true);
+                    }
                     if added {
                         ctx.decisions.truncate(at);
                         r = Err(Stop::Undefined);
@@ -5909,14 +5925,17 @@ fn prove_loops(
                     }
                 }
                 let fresh = cuts.clone();
+                chains.returned.set(false);
                 let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
                 // The binary leaves the function where the source goes round once more: a
                 // rotated loop's exit test before its head, which the source makes after it.
                 // Tried again at the end, letting the source run on (`retry_finishing`).
+                // (Also where such a path was given a copy of the loop head instead.)
                 if let Err(e) = &r
-                    && e.code == "events"
-                    && e.detail
-                        .contains("the binary returns where the source reaches a loop head")
+                    && ((e.code == "events"
+                        && e.detail
+                            .contains("the binary returns where the source reaches a loop head"))
+                        || chains.returned.get())
                     && fresh.iter().all(|c| c.ratio == 1 && !c.sync)
                     && deferred.len() < 4
                 {
