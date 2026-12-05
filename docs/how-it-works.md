@@ -459,7 +459,9 @@ as the same memory on both sides, at the place of the frame where the
 binary keeps it. A loop whose memory accesses the prover cannot tell apart
 within the budget is not proved, nor is one whose exit test the compiler
 replaced by a comparison of pointers that is only equivalent because no
-object is larger than half the address space.
+object is larger than half the address space. An attempt that runs out of
+budget is resumed once, with the allowance of the search for other cut points
+and the prover's answers so far, before that search.
 
 A dispatch loop (an interpreter's `switch` over opcodes, a scanner driven by
 a state variable) is the same proof with one path of the step per arm; every

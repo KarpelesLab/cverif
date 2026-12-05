@@ -6301,6 +6301,9 @@ fn prove_loops(
         let mut tried: Vec<Vec<Pair>> = Vec::new();
         // The budget ran out in the attempts of those plans.
         let mut spent = false;
+        // The cut points of the last attempt that ran out of budget (not one that failed):
+        // resumed first with the allowance of the stage that cuts at path prefixes.
+        let mut starved: Option<Vec<Cut>> = None;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
             if spent {
                 break;
@@ -6450,7 +6453,7 @@ fn prove_loops(
                 if r.is_err() && !sizes.is_empty() {
                     // Once more with what the size limit of objects says about the loops
                     // the cut points are in.
-                    cuts = fresh;
+                    cuts = fresh.clone();
                     let mut any = false;
                     for cut in cuts.iter_mut() {
                         for (l, a) in &sizes {
@@ -6477,6 +6480,9 @@ fn prove_loops(
                     Err(e) => {
                         if debug {
                             eprintln!("loop proof with cuts {plan:x?} failed: {e:?}");
+                        }
+                        if e.code == "budget" {
+                            starved = Some(fresh.clone());
                         }
                         note(e, &mut worst);
                     }
@@ -6548,6 +6554,26 @@ fn prove_loops(
                 // (with a solver that holds none of the circuits of the attempts before:
                 // this stage's questions do not pay for theirs)
                 ctx.prover.renew();
+            }
+        }
+        // An attempt from a whole path that was getting on when the budget ran out: the same
+        // attempt again, with this stage's allowance, before cutting at path prefixes (which
+        // mostly finds the same cut points or near ones, and begins again with them).  This
+        // one goes on where it stopped: the prover kept its answers, and the terms are those
+        // built before.  (The same attempt with the same cut points: a proof it gives is one
+        // like any other, with every obligation checked again.)
+        if let Some(mut cuts) = starved.take() {
+            let r = attempt(ctx, job, chains, pre, &mut cuts, 16);
+            crate::workprof::note(|| {
+                format!(
+                    "R{}@{}",
+                    r.as_ref().map_or_else(|e| e.code.to_string(), |_| "ok".into()),
+                    ctx.work()
+                )
+            });
+            match r {
+                Ok(proof) => return Some(proof),
+                Err(e) => note(e, &mut worst),
             }
         }
         crate::workprof::note(|| format!("P@{}", ctx.work()));
