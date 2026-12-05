@@ -46,6 +46,16 @@ fn no_focus() -> bool {
     *P.get_or_init(|| std::env::var_os("CVERIF_NO_FOCUS").is_some())
 }
 
+/// Is the environment variable set?  Read once (a lookup takes the environment's lock and
+/// walks it, and some of these are asked at every query).
+fn env_flag(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
+static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TRACE_ASSUME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static NO_CANDIDATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn no_ranges() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var_os("CVERIF_NO_RANGES").is_some())
@@ -306,7 +316,7 @@ impl Prover {
             probe_tries: 0,
             probe_hits: 0,
             scratch: false,
-            no_candidates: std::env::var_os("CVERIF_NO_CANDIDATES").is_some(),
+            no_candidates: env_flag(&NO_CANDIDATES, "CVERIF_NO_CANDIDATES"),
             checked,
             checker: certify.then(Default::default),
             cert: CertStats::default(),
@@ -1647,8 +1657,8 @@ impl Prover {
         }
         let g = self.blast(tm, goal)[0];
         lits.push(!g);
-        let trace = std::env::var_os("CVERIF_TRACE").is_some();
-        if std::env::var_os("CVERIF_TRACE_ASSUME").is_some() {
+        let trace = env_flag(&TRACE, "CVERIF_TRACE");
+        if env_flag(&TRACE_ASSUME, "CVERIF_TRACE_ASSUME") {
             for &a in &key {
                 let t = tm.show(a);
                 eprintln!("   assume[{}] {}", t.len(), t.chars().take(160).collect::<String>());
