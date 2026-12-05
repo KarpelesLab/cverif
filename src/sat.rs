@@ -431,6 +431,32 @@ impl Solver {
         }
     }
 
+    /// A solver in the state of `Solver::new()`, made from `old`'s memory: its buffers are
+    /// emptied and kept with their capacity, so that a solver built again and again (one per
+    /// query) does not allocate and grow them every time.  Every other field is that of a new
+    /// solver, so the answers and the effort counts are those of `Solver::new()`.
+    pub(crate) fn recycled(old: Solver) -> Solver {
+        let mut s = Solver::new();
+        macro_rules! keep {
+            ($($f:ident),*) => {$({
+                let mut v = old.$f;
+                v.clear();
+                s.$f = v;
+            })*};
+        }
+        keep!(
+            arena, clauses, learnts, watches, assigns, level, reason, phase_neg, activity, trail, trail_lim, seen,
+            learnt_buf, stack, toclear, moved, lbd_stamp, model, model_open, allow, unit_id
+        );
+        for (new, old) in [(&mut s.heap, old.heap), (&mut s.focus, old.focus)] {
+            let VarHeap { mut heap, mut pos } = old;
+            heap.clear();
+            pos.clear();
+            *new = VarHeap { heap, pos };
+        }
+        s
+    }
+
     /// Create a fresh variable and return its index.
     pub fn new_var(&mut self) -> u32 {
         let v = self.assigns.len() as u32;

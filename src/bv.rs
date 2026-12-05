@@ -124,6 +124,8 @@ pub struct Prover {
     pub scratch_queries: u64,
     extra_conflicts: u64,
     extra_props: u64,
+    /// The last scratch prover, kept for its memory (see `Prover::rebuilt`).
+    spare: Option<Box<Prover>>,
 }
 
 /// What certification of UNSAT answers has done so far (see `Prover::certified`).
@@ -229,7 +231,34 @@ impl Prover {
     }
 
     fn build(checked: bool, certify: bool) -> Prover {
-        let mut sat = Solver::new();
+        Self::build_on(Solver::new(), checked, certify)
+    }
+
+    /// A prover in the state of `build(checked, certify)`, made from `old`'s memory: its
+    /// solver's buffers and its tables are emptied and kept with their capacity (see
+    /// `Solver::recycled`).  Nothing else is carried over: what it answers, and the effort
+    /// it counts, are those of a new prover.  (The tables are only looked up, never walked
+    /// in an order that their capacity could change.)
+    fn rebuilt(old: Prover, checked: bool, certify: bool) -> Prover {
+        let mut p = Self::build_on(Solver::recycled(old.sat), checked, certify);
+        macro_rules! keep {
+            ($($f:ident),*) => {$({
+                let mut v = old.$f;
+                v.clear();
+                p.$f = v;
+            })*};
+        }
+        keep!(
+            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache
+        );
+        let (mut vars, mut terms) = old.rec_spare;
+        vars.clear();
+        terms.clear();
+        p.rec_spare = (vars, terms);
+        p
+    }
+
+    fn build_on(mut sat: Solver, checked: bool, certify: bool) -> Prover {
         if checked {
             sat.enable_checking();
         }
@@ -283,6 +312,7 @@ impl Prover {
             extra_conflicts: 0,
             extra_props: 0,
             sat_calls: 0,
+            spare: None,
         }
     }
 
@@ -1519,7 +1549,10 @@ impl Prover {
         // decide it in a scratch solver holding the cone alone.
         let vars = self.sat.num_vars() as usize;
         if !self.scratch && vars > 20_000 && cone.saturating_mul(3) < vars {
-            let mut sub = Prover::build(self.checked, self.checker.is_some());
+            let mut sub = match self.spare.take() {
+                Some(old) => Box::new(Prover::rebuilt(*old, self.checked, self.checker.is_some())),
+                None => Box::new(Prover::build(self.checked, self.checker.is_some())),
+            };
             sub.scratch = true;
             sub.rom = std::mem::take(&mut self.rom);
             sub.budget = self.budget;
@@ -1534,6 +1567,7 @@ impl Prover {
             self.sat_calls += sub.sat_calls;
             self.cert.add(&sub.cert);
             self.scratch_queries += 1;
+            self.spare = Some(sub);
             if let Verdict::Refuted(env) = &v {
                 self.remember((**env).clone());
             }
@@ -2019,6 +2053,7 @@ impl Prover {
         fresh.cache.retain(|_, v| !matches!(v, Verdict::Unknown));
         fresh.absorb(self);
         fresh.set_limits(self.prop_limit, self.sat.deadline);
+        fresh.spare = self.spare.take();
         *self = fresh;
     }
 
