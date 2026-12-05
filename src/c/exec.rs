@@ -2716,6 +2716,18 @@ pub(crate) const PURE_WRITES_NOTHING: &[(&str, &str)] = &[
     ("toupper", "toupper writes no memory"),
 ];
 
+/// The name of the unknown a call leaves in `n` bytes at offset `off` of the local `name`
+/// (event `k`).  The width is part of the name: the same bytes may be one word on one path
+/// and single bytes on another (a call that writes only part of the object, bytes the
+/// program left indeterminate), and one name stands for one unknown of one width.
+fn esc_name(k: usize, name: &str, off: u32, n: u8) -> String {
+    if n == 4 {
+        format!("esc{k}:{name}+{off}")
+    } else {
+        format!("esc{k}:{name}+{off}:{n}")
+    }
+}
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
@@ -2779,6 +2791,10 @@ pub struct CExec<'a> {
     /// The next event is a call of one of the C library's pure functions (see
     /// `PURE_WRITES_NOTHING`): it writes no memory at all.
     pending_pure: bool,
+    /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
+    /// the memory effect they are, instead of events: (number of events made before it,
+    /// name, length).
+    pub(crate) inline_mem: Vec<(usize, &'static str, u64)>,
     /// Values of the modelled locals when a call is made: (event, [(local, value)]).
     pub rt_snaps: Vec<(usize, Vec<(u32, T)>)>,
     /// At each call that may return twice made by the function under verification:
@@ -3376,6 +3392,7 @@ impl<'a> CExec<'a> {
             pure_calls: Vec::new(),
             pending_range: None,
             pending_pure: false,
+            inline_mem: Vec::new(),
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
             cov: Vec::new(),
@@ -5911,6 +5928,12 @@ impl<'a> CExec<'a> {
                     if n > 0 {
                         self.not_const_object(ctx, dst, n as u32);
                     }
+                    let name = match &*f.name {
+                        "memset" => "memset",
+                        "memcpy" => "memcpy",
+                        _ => "memmove",
+                    };
+                    self.inline_mem.push((self.events.len(), name, n));
                     if &*f.name == "memset" {
                         let byte = ctx.tm.trunc(vals[1].0, 8);
                         mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
@@ -6694,7 +6717,7 @@ impl<'a> CExec<'a> {
                         match v {
                             Some(v) if outside => e.post.push((off, n, v)),
                             _ => {
-                                let v = ctx.event_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                                let v = ctx.event_sym(&esc_name(k, &e.name, off, n), n * 8);
                                 let a = ctx.tm.add_const(e.base, off as u64);
                                 ctx.mem_write(&mut self.mem, a, n, v);
                                 e.post.push((off, n, v));
@@ -6706,7 +6729,7 @@ impl<'a> CExec<'a> {
                 let mut off = 0;
                 while off < e.size {
                     let n: u8 = if e.size - off >= 4 { 4 } else { 1 };
-                    let v = ctx.event_sym(&format!("esc{k}:{}+{off}", e.name), n * 8);
+                    let v = ctx.event_sym(&esc_name(k, &e.name, off, n), n * 8);
                     let a = ctx.tm.add_const(e.base, off as u64);
                     ctx.mem_write(&mut self.mem, a, n, v);
                     e.post.push((off, n, v));

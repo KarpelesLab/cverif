@@ -883,6 +883,21 @@ address stops at 1 KB.  The loop on the other side runs its iterations, each wit
 condition, and the two memories are compared where they are next observed (the call to
 `main`).  MicroPython's `Reset_Handler` at `-O2` is proved that way, in 55 ms. Its limits are in [limits.md](limits.md#start-up-code).
 
+## Initialisers and copies made calls, or not
+
+A local initialised with `= {0}` or from a constant (`Features msg =
+Features_init_default`) is a list of stores in the source. GCC clears a large
+one with a call to `memset`, copies a template with `memcpy`, and expands a
+short one inline. Both are the same stores: a library `memset`, `memcpy` or
+`memmove` into the function's own frame is carried out as its stores up to 64
+KB (the source stores as many bytes itself), and compared where the local is
+next observed. The other way round, the source carries out a `memcpy` of a
+known length as its stores, and GCC may call the library for it anyway (a
+6-byte copy to an odd address at `-Os` on a core without unaligned accesses):
+a binary's call of the same name with the same constant length, made before
+the source's next event, is taken as that copy even when the source's next
+event is a `memcpy` too.
+
 ## Functions that return twice
 
 A call to `setjmp`, `_setjmp`, `sigsetjmp`,

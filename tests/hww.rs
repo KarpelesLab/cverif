@@ -791,6 +791,60 @@ fn pure_library_calls_write_nothing() {
     }
 }
 
+/// Initialisers and copies the compiler makes library calls of: a large local cleared with
+/// `= {0}`, one copied from a constant template, and a short constant copy GCC calls where
+/// it may not access memory unaligned (while the source's next call is a copy too) are
+/// proved, inline or as calls; clearing too little, a template that differs, and a copy
+/// from the wrong place or of too few bytes are differences.
+#[test]
+fn initialisers_as_calls() {
+    let src = corpus("initcalls.c");
+    let good = ["read_start", "send_features", "ble_write"];
+    let mutants = [
+        (1, "read_start"),
+        (2, "send_features"),
+        (3, "ble_write"),
+        (4, "ble_write"),
+    ];
+    for (cc, extra) in [
+        (&GCC_M3, &[][..]),
+        (&GCC_M4, &["-mno-unaligned-access"][..]),
+        (&GCC_M0, &[][..]),
+    ] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let flags: Vec<&str> = [opt].iter().chain(extra).copied().collect();
+            let r = check(&build(cc, &src, &flags), &src);
+            for name in good {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {} {:?} {flags:?}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let mut f = flags.clone();
+                f.push(&d);
+                let r = check(&build(cc, &src, &f), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {flags:?} mutant {n}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
 /// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
 /// memory order than the source's (a barrier missing), and code edited to drop a barrier,

@@ -2910,7 +2910,15 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     let Some(n) = ctx.unique_value(len).filter(|&n| n <= MAX_MEM_FIXED) else {
         return Ok(false);
     };
-    if n > MAX_MEM_INLINE && !(ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some())) {
+    // (Also a long one into the function's own frame: GCC clears a large local initialised
+    // with `= {0}`, or copies its initialiser from a constant template, with a call, where
+    // the source stores every byte of the initialiser itself, as many stores as here.  The
+    // length decides only what the model costs: the effect is what the routine does either
+    // way.)
+    if n > MAX_MEM_INLINE
+        && !(ctx.unique_value(dst).is_some() && (fill || ctx.unique_value(arg).is_some()))
+        && ctx.region(dst).is_none()
+    {
         return Ok(false);
     }
     let n = n as u32;
@@ -4133,6 +4141,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     // Calls of the C library's pure functions the binary made, as matched with the source's
     // (see `pure_repeat`).
     let mut pure_seen: Vec<PureSeen> = Vec::new();
+    // The source's memory calls (`CExec::inline_mem`) the binary's calls were taken for.
+    let mut inline_taken: Vec<usize> = Vec::new();
     let mut esc = Escapes::default();
     if let Some(init) = ctl.init {
         // The segment starts with these locals already visible to external code, at the
@@ -4500,6 +4510,30 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && pure_repeat(ctx, job, &mut m, &name, (k, &cx.events), &pure_seen, &mut helper_calls)
                 {
+                    continue;
+                }
+                // A call of `memcpy`, `memmove` or `memset` of a known length that the source
+                // made as a memory effect since its last event (`CExec::inline_mem`), where
+                // the source's next event is a call of the same name (with another length):
+                // the binary's call is the one the source expanded.  GCC calls the library
+                // for a short copy at -Os where an unaligned access is not allowed, and
+                // expands the same copy inline elsewhere.  (Applying the routine's effect to
+                // the binary is what the call does either way: which comparison is made
+                // decides only whether the code is found equal, never that it is.)
+                let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name))
+                    .then(|| {
+                        let n = ctx.unique_value(m.regs[2])?;
+                        (cx.inline_mem.iter().enumerate())
+                            .position(|(i, x)| x.0 == k && x.1 == name && x.2 == n && !inline_taken.contains(&i))
+                    })
+                    .flatten();
+                if let Some(i) = inlined
+                    && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
+                {
+                    inline_taken.push(i);
+                    if library_code(job.image, job.env, &name) {
+                        job.lib_used.borrow_mut().insert(name.clone());
+                    }
                     continue;
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
