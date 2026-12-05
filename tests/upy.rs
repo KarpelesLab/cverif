@@ -296,6 +296,36 @@ fn folded_calls_of_the_programs_own_functions() {
     }
 }
 
+/// A pointer dereferenced before a loop is not null at its head, which the compiler relies
+/// on inside it (an inline helper's test for null dropped); one only tested inside the loop
+/// is not, and a binary that stops testing it after some rounds is not proved.
+#[test]
+fn pointers_dereferenced_before_a_loop() {
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("nonnull.c {} {level}", tc.name);
+            let r = check(&tc.compile("nonnull.c", level), &["nonnull.c"], budget());
+            all_proved(&r, &ctx, &[]);
+            for (n, name) in [(1, "declare_all"), (2, "walk"), (3, "walk"), (4, "walk")] {
+                let r = check(
+                    &tc.compile_with("nonnull.c", level, &format!("MUTANT={n}")),
+                    &["nonnull.c"],
+                    budget(),
+                );
+                let st = status(&r, name);
+                // (The fourth differs only from the hundredth round on: no path explored from
+                // the entry gets there, and the proof by induction must not hold.)
+                let ok = if n == 4 {
+                    !matches!(st, Status::Proved)
+                } else {
+                    matches!(st, Status::Mismatch(_))
+                };
+                assert!(ok, "{ctx} MUTANT={n}\n{}", describe(&r));
+            }
+        }
+    }
+}
+
 /// Fortified library calls and what the compiler knows about `snprintf`.
 #[test]
 fn fortified_library_calls() {

@@ -291,6 +291,10 @@ enum VFact {
     DiffLow(VRef, VRef, u64, u64),
     /// `b - a >= d`, unsigned: at least one more round of an unrolled loop to go.
     Gap(VRef, VRef, u64),
+    /// `a != 0`: a pointer the source dereferenced on the way in and keeps through the loop
+    /// (a compiler that saw the dereference may test it no more inside, or test it on a copy
+    /// it made of the loop's head).
+    NonZero(VRef),
     /// `a <= k`, unsigned: a count the binary keeps scaled (`end - p` for `n` elements of `k`
     /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
     /// scaled, so that the scaled value is zero exactly where the count is.
@@ -3094,6 +3098,26 @@ fn build_cut_in(
             vfacts.push(f);
         }
     }
+    // A source location that keeps its value from one arrival to the next and that the path
+    // assumed not null (it dereferenced it): not null at the loop head either.  A guess like
+    // the rest, which the base case proves where the dereference came before the loop.
+    let zero = ctx.tm.konst(32, 0);
+    let mut nonzero = 0;
+    for (i, l) in c_locs.iter().enumerate() {
+        let v = cv1[i];
+        if nonzero >= 4 || l.width() != 32 || ctx.tm.width(v) != 32 || ctx.tm.as_const(v).is_some() {
+            continue;
+        }
+        if cv2.as_ref().is_some_and(|c| c[i] != v) {
+            continue;
+        }
+        let ne = ctx.tm.ne(v, zero);
+        let f = VFact::NonZero(VRef::C(i));
+        if ex.known.contains(&ne) && !vfacts.contains(&f) {
+            vfacts.push(f);
+            nonzero += 1;
+        }
+    }
     vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
@@ -3259,6 +3283,10 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
         VFact::AtMost(a, k) => {
             let k = ctx.tm.konst(32, k);
             ctx.tm.ule(val(a), k)
+        }
+        VFact::NonZero(a) => {
+            let zero = ctx.tm.konst(32, 0);
+            ctx.tm.ne(val(a), zero)
         }
         VFact::DiffLow(a, b, mask, c) => {
             let d = ctx.tm.sub(val(b), val(a));
