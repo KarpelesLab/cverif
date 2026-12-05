@@ -884,7 +884,8 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 | EK::Func(_)
                 | EK::Prev
                 | EK::VlaLive(_)
-                | EK::ScopeEnd(_) => {}
+                | EK::ScopeEnd(_)
+                | EK::RoundEnd(_) => {}
                 EK::Alloca(n, ..) => self.rv(n),
                 EK::Assign(a, b) => match a.kind {
                     EK::Local(l) => self.hold(l, b),
@@ -1046,7 +1047,8 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
         | EK::Func(_)
         | EK::Prev
         | EK::VlaLive(_)
-        | EK::ScopeEnd(_) => vec![],
+        | EK::ScopeEnd(_)
+        | EK::RoundEnd(_) => vec![],
         EK::Alloca(a, ..) => vec![a],
         EK::Deref(a)
         | EK::Member(a, _)
@@ -1289,7 +1291,8 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
             | EK::Func(_)
             | EK::Prev
             | EK::VlaLive(_)
-            | EK::ScopeEnd(_) => {}
+            | EK::ScopeEnd(_)
+            | EK::RoundEnd(_) => {}
             EK::Deref(a)
             | EK::Member(a, _)
             | EK::BitField(a, ..)
@@ -3032,6 +3035,7 @@ fn mergeable(e: &Expr) -> bool {
             | EK::Alloca(..)
             | EK::VlaLive(_)
             | EK::ScopeEnd(_)
+            | EK::RoundEnd(_)
             | EK::Asm(_)
             | EK::AsmBlock(_)
             | EK::Compound { .. }
@@ -5054,6 +5058,22 @@ impl<'a> CExec<'a> {
                     .collect();
                 self.escaped.retain(|e| !gone.contains(e));
                 self.mem.exposed.retain(|e| !gone.contains(&e.base));
+                for b in &gone {
+                    self.mem.private.remove(b);
+                }
+                Ok(ctx.tm.konst(32, 0))
+            }
+            EK::RoundEnd(dead) => {
+                // The end of a round of the loop body that declares them: the next round
+                // begins new lifetimes in the same place, with indeterminate values (C11
+                // 6.2.4p6), so what the objects held is forgotten.  They stay among the objects
+                // a callee can reach until the loop is left (where a `ScopeEnd` follows), as
+                // if their lifetime lasted that long: that only compares more.
+                let frame = self.frames.last().expect("an activation");
+                let gone: Vec<T> = dead
+                    .iter()
+                    .filter_map(|&l| frame.locals.get(l as usize).copied())
+                    .collect();
                 for b in &gone {
                     self.mem.private.remove(b);
                 }

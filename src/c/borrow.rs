@@ -177,7 +177,7 @@ impl Walk<'_> {
     /// Does the value of `e` derive from the pointer?  `prev` says so of `EK::Prev`.
     fn val(&mut self, e: &Expr, prev: bool) -> Result<bool, Kept> {
         Ok(match &e.kind {
-            EK::Const(_) | EK::FConst(_) | EK::VlaLive(_) | EK::ScopeEnd(_) => false,
+            EK::Const(_) | EK::FConst(_) | EK::VlaLive(_) | EK::ScopeEnd(_) | EK::RoundEnd(_) => false,
             EK::Prev => prev,
             EK::Load(lv) => match &lv.kind {
                 EK::Local(j) => self.held.contains(j),

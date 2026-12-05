@@ -304,7 +304,7 @@ fn walk_expr(e: &Expr, sig: &mut SrcSig) {
         EK::Func(f) => {
             sig.callees.insert(*f);
         }
-        EK::FConst(_) | EK::Local(_) | EK::Prev | EK::VlaLive(_) | EK::ScopeEnd(_) => {}
+        EK::FConst(_) | EK::Local(_) | EK::Prev | EK::VlaLive(_) | EK::ScopeEnd(_) | EK::RoundEnd(_) => {}
         EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| walk_expr(&o.expr, sig)),
         EK::AsmBlock(a) => a.input.iter().for_each(|x| walk_expr(x, sig)),
         EK::Alloca(a, ..) => walk_expr(a, sig),

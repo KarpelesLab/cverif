@@ -75,6 +75,8 @@ pub struct Parser<'a> {
     vla_live: Vec<u32>,
     /// Number declared so far in the current function.
     vla_total: u32,
+    /// The statement about to be parsed is the body of a loop (see `stmt`).
+    loop_body: bool,
     last_restrict: bool,
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
@@ -442,6 +444,7 @@ pub(crate) fn parse_unit_filling(
         vla_sizes: HashMap::new(),
         vla_live: Vec::new(),
         vla_total: 0,
+        loop_body: false,
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
@@ -2393,6 +2396,12 @@ impl<'a> Parser<'a> {
         self.expect(";")
     }
 
+    /// The body of a loop: a statement (see `EK::RoundEnd`).
+    fn body(&mut self) -> Res<Stmt> {
+        self.loop_body = true;
+        self.stmt()
+    }
+
     /// A statement.  Variable-length arrays declared inside it are out of scope after it,
     /// however control leaves it (falling out, `break`, `goto`); a labelled statement can be
     /// reached from anywhere, so the same is said there.
@@ -2405,6 +2414,7 @@ impl<'a> Parser<'a> {
             && self.peek_at(1).is_punct(":");
         let (live, total) = (self.vla_live.len(), self.vla_total);
         let first = self.locals.len() as u32;
+        let body = std::mem::take(&mut self.loop_body);
         let s = self.stmt_inner()?;
         let marker = |live: &[u32]| Stmt {
             kind: SK::Expr(Expr {
@@ -2445,12 +2455,17 @@ impl<'a> Parser<'a> {
         if !dead.is_empty() {
             dead.sort_unstable();
             dead.dedup();
+            // (At the end of a round of a loop body the locals' contents are forgotten, the
+            // next round beginning new lifetimes, but they stay reachable by callees until
+            // control falls out of the loop statement, which ends their scope: see
+            // `EK::RoundEnd`.)
+            let kind = if body {
+                EK::RoundEnd(dead.into())
+            } else {
+                EK::ScopeEnd(dead.into())
+            };
             v.push(Stmt {
-                kind: SK::Expr(Expr {
-                    kind: EK::ScopeEnd(dead.into()),
-                    ty: VOID,
-                    loc,
-                }),
+                kind: SK::Expr(Expr { kind, ty: VOID, loc }),
                 loc,
             });
         }
@@ -2501,12 +2516,12 @@ impl<'a> Parser<'a> {
                     self.expect("(")?;
                     let c = self.cond_expr()?;
                     self.expect(")")?;
-                    let b = self.stmt()?;
+                    let b = self.body()?;
                     return mk(SK::While(c, Box::new(b)));
                 }
                 "do" => {
                     self.pos += 1;
-                    let b = self.stmt()?;
+                    let b = self.body()?;
                     if !self.eat_kw("while") {
                         return err(self.loc(), "expected 'while'");
                     }
@@ -2544,7 +2559,7 @@ impl<'a> Parser<'a> {
                         Some(self.rval(e))
                     };
                     self.expect(")")?;
-                    let body = self.stmt()?;
+                    let body = self.body()?;
                     self.leave();
                     return mk(SK::For(init, cond, step, Box::new(body)));
                 }

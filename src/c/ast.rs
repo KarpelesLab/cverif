@@ -289,6 +289,11 @@ pub enum EK {
     /// statement that declares them takes): their objects are dead, and a pointer to them
     /// that external code may still hold is one it can no longer use.
     ScopeEnd(Rc<[u32]>),
+    /// A round of a loop body that declares these locals (as for `ScopeEnd`) has ended:
+    /// their contents are forgotten, the next round beginning new lifetimes in the same
+    /// place, but they stay among the objects callees can reach until control falls out of
+    /// the loop statement (a `ScopeEnd` there), which only compares more.
+    RoundEnd(Rc<[u32]>),
     /// An inline assembly statement (type `void`).
     Asm(Rc<Asm>),
     /// An inline assembly statement compared as a block of instructions (see [`AsmBlock`]),
@@ -337,7 +342,8 @@ impl Expr {
             | EK::Func(_)
             | EK::Prev
             | EK::VlaLive(_)
-            | EK::ScopeEnd(_) => Vec::new(),
+            | EK::ScopeEnd(_)
+            | EK::RoundEnd(_) => Vec::new(),
             EK::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|o| &o.expr).collect(),
             EK::AsmBlock(a) => a.input.iter().collect(),
             EK::Alloca(a, ..)

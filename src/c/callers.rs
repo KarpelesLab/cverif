@@ -246,7 +246,8 @@ impl Scan<'_> {
             | EK::Global(_)
             | EK::Prev
             | EK::VlaLive(_)
-            | EK::ScopeEnd(_) => {}
+            | EK::ScopeEnd(_)
+            | EK::RoundEnd(_) => {}
             EK::Addr(a) => {
                 self.lvalue_root(a);
                 self.expr(a);

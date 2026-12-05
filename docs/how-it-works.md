@@ -186,10 +186,13 @@ A local declared inside a block lives until control leaves the block (C11
 control falls out of a statement that declares a local and takes its address,
 the local stops being one a callee can reach: a callee it was handed to can no
 longer use it, so a local declared later may share its storage in the binary
-(GCC and clang reuse such slots), and a new round of a loop body that declares
-it starts with its contents indeterminate. Leaving the block another way
+(GCC and clang reuse such slots). A new round of a loop body that declares it
+starts with its contents indeterminate, but the local stays reachable by
+callees from one round to the next, until control falls out of the loop
+statement (the binary keeps the slot, which a callee handed it in an earlier
+round may still hold, as `nlr_push` does). Leaving the block another way
 (`break`, `continue`, `goto`) leaves it reachable until control falls out of
-that statement again or the function returns, which only compares more.
+that statement again or the function returns; both only compare more.
 
 ### Callees that never return zero
 
