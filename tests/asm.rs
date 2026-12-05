@@ -358,3 +358,31 @@ fn stack_limit_registers() {
         assert!(matches!(f.status, Status::Mismatch(_)), "{cpu}\n{}", describe(&r));
     }
 }
+
+/// An immediate written as an expression (`#~7`, as in Trezor core's `ensure_thread_mode`) is
+/// evaluated as GNU as does; another value is a difference.
+#[test]
+fn immediate_expressions() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("imm_expr.c");
+    std::fs::write(
+        &src,
+        "#if MUTANT == 1\n#define MASK \"#~3\"\n#else\n#define MASK \"#~7\"\n#endif\n\
+         unsigned clear_low(unsigned x) { __asm volatile (\"AND %0, %0, \" MASK : \"+r\" (x)); return x; }\n\
+         unsigned shifted(unsigned x) { __asm (\"add %0, %0, #(1 << 4) | 3\" : \"+r\" (x)); return x; }\n",
+    )
+    .unwrap();
+    for level in ["-O0", "-O2"] {
+        let r = check(&compile(GCC, &src, "cortex-m3", level, &[]), &src);
+        assert!(
+            r.funcs.len() == 2 && r.funcs.iter().all(|f| f.status == Status::Proved),
+            "{level}\n{}",
+            describe(&r)
+        );
+        let r = check(&compile(GCC, &src, "cortex-m3", level, &["-DMUTANT=1"]), &src);
+        let f = r.funcs.iter().find(|f| f.name == "clear_low").unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{level}\n{}", describe(&r));
+    }
+}

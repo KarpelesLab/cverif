@@ -325,9 +325,16 @@ impl Parser {
         ok.then(|| s.to_string())
     }
 
-    /// `number`, `symbol`, `symbol + number`, `symbol - number`, sums of numbers, and one
-    /// symbol less another (`. - start`).
+    /// `number`, `symbol`, `symbol + number`, `symbol - number`, sums of numbers, one
+    /// symbol less another (`. - start`), and any other absolute expression (`abs_expr`).
     fn value(&self, s: &str) -> Result<Val, String> {
+        self.value_terms(s).or_else(|e| {
+            let t = s.trim();
+            self.abs_expr(t.strip_prefix('#').unwrap_or(t)).map(Val::Imm).ok_or(e)
+        })
+    }
+
+    fn value_terms(&self, s: &str) -> Result<Val, String> {
         let s = s.trim();
         let s = s.strip_prefix('#').unwrap_or(s).trim();
         let s = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s);
@@ -361,6 +368,93 @@ impl Parser {
             (Some(name), Some(other)) => Val::Diff(name, other, k as i32),
             (None, None) => Val::Imm(k),
             (None, Some(_)) => return Err(format!("expression `{s}`")),
+        })
+    }
+
+    /// An absolute expression as GNU as evaluates it (`#~7`, `#(1 << 4) | 3`): numbers,
+    /// `.equ` names, unary `-` `+` `~`, parentheses and the binary operators by GNU as's
+    /// precedence (as manual, "Infix Operators"): `* / % << >>` bind tightest, then
+    /// `| & ^ !` (`a ! b` is `a | ~b`), then `+ -`.  Arithmetic is on 64 bits (`>>` logical),
+    /// the result taken modulo 2^32 as an instruction's immediate is.  None for anything
+    /// else (a symbol, a comparison, a division by zero).
+    fn abs_expr(&self, s: &str) -> Option<u32> {
+        let mut toks: Vec<&str> = Vec::new();
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'\'' {
+                // A character constant: 'c' (or 'c, as GNU as also takes it).
+                let end = if b.get(i + 2) == Some(&b'\'') { i + 3 } else { i + 2 };
+                toks.push(s.get(i..end.min(b.len()))?);
+                i = end;
+            } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$' {
+                let st = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b'$')) {
+                    i += 1;
+                }
+                toks.push(&s[st..i]);
+            } else if (c == b'<' || c == b'>') && b.get(i + 1) == Some(&c) {
+                toks.push(&s[i..i + 2]);
+                i += 2;
+            } else if b"+-~*/%|&^!()".contains(&c) {
+                toks.push(&s[i..i + 1]);
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        let mut pos = 0;
+        let v = self.expr_level(&toks, &mut pos, 0)?;
+        (pos == toks.len()).then_some(v as u32)
+    }
+
+    fn expr_level(&self, toks: &[&str], pos: &mut usize, level: u8) -> Option<u64> {
+        const LEVELS: [&[&str]; 3] = [&["+", "-"], &["|", "&", "^", "!"], &["*", "/", "%", "<<", ">>"]];
+        if level as usize == LEVELS.len() {
+            return self.expr_unary(toks, pos);
+        }
+        let mut v = self.expr_level(toks, pos, level + 1)?;
+        while let Some(&op) = toks.get(*pos).filter(|t| LEVELS[level as usize].contains(t)) {
+            *pos += 1;
+            let r = self.expr_level(toks, pos, level + 1)?;
+            v = match op {
+                "+" => v.wrapping_add(r),
+                "-" => v.wrapping_sub(r),
+                "|" => v | r,
+                "&" => v & r,
+                "^" => v ^ r,
+                "!" => v | !r,
+                "*" => v.wrapping_mul(r),
+                "/" => (v as i64).checked_div(r as i64)? as u64,
+                "%" => (v as i64).checked_rem(r as i64)? as u64,
+                "<<" => v.checked_shl(u32::try_from(r).ok()?).unwrap_or(0),
+                _ => v.checked_shr(u32::try_from(r).ok()?).unwrap_or(0),
+            };
+        }
+        Some(v)
+    }
+
+    fn expr_unary(&self, toks: &[&str], pos: &mut usize) -> Option<u64> {
+        let t = *toks.get(*pos)?;
+        *pos += 1;
+        Some(match t {
+            "-" => self.expr_unary(toks, pos)?.wrapping_neg(),
+            "+" => self.expr_unary(toks, pos)?,
+            "~" => !self.expr_unary(toks, pos)?,
+            "(" => {
+                let v = self.expr_level(toks, pos, 0)?;
+                if toks.get(*pos) != Some(&")") {
+                    return None;
+                }
+                *pos += 1;
+                v
+            }
+            // (a number, or a name `.equ` gave a value; 32-bit, extended as a signed value
+            // only by an operator above)
+            _ => self.number(t)? as u64,
         })
     }
 
@@ -2199,6 +2293,34 @@ mod tests {
         assert!(matches!(&s.lines[2].item, Item::Insn(_, Some(Val::Sym(n, 0))) if n == "1\u{1}2"));
         assert!(matches!(&s.lines[5].item, Item::Data(4, Val::Sym(n, 4)) if n == "sym"));
         assert!(matches!(&s.lines[6].item, Item::Data(1, Val::Imm(3))));
+    }
+
+    /// Immediates written as expressions are evaluated as GNU as does, by its precedence
+    /// (`|` binds tighter than `+`).
+    #[test]
+    fn immediate_expressions() {
+        for (text, plain) in [
+            ("and r0, r0, #~7", "and r0, r0, #0xfffffff8"),
+            ("AND R0, R0, #~7", "and r0, r0, #0xfffffff8"),
+            ("movs r1, #(1 << 4) | 3", "movs r1, #19"),
+            ("movs r1, #1 + 2 | 4", "movs r1, #7"),
+            ("movs r1, #2 * 3 + 1", "movs r1, #7"),
+            ("movs r1, #(0x80 >> 3) - 1", "movs r1, #15"),
+            ("cmp r1, #-(2 * 3) & 0xff", "cmp r1, #250"),
+            ("movs r1, #1 ! ~4", "movs r1, #5"),
+            (".equ N, 5\n movs r1, #N * 2 + (N % 3)", "movs r1, #12"),
+            ("ldr r0, =~0xff", "ldr r0, =0xffffff00"),
+        ] {
+            assert_eq!(items(text).last(), items(plain).last(), "{text}");
+        }
+        for bad in [
+            "movs r1, #1 / 0",
+            "movs r1, #(1 << 2",
+            "movs r1, #1 == 1",
+            "movs r1, #sym * 2",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     /// The items of a source, to compare a text with macros with the text written out.

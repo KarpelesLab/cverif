@@ -22,7 +22,9 @@ routine as an external function, as before.
 
 Supported: labels, numeric local labels, `.` (the location counter: `b .`,
 `bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
-`.equ`/`.set`, the data directives
+`.equ`/`.set`, absolute expressions as GNU as evaluates them (`#~7`,
+`#(1 << 4) | 3`: numbers and `.equ` names with unary `- + ~`, parentheses and
+`* / % << >> | & ^ ! + -` by GNU as's precedence), the data directives
 (`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii .asciz
 .string`), `.align .balign .p2align`, `.pool .ltorg`, the directives that
 emit nothing (`.thumb_set` among them), GNU macros (`.macro name params` /
@@ -37,8 +39,9 @@ the system instructions of the table below. In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
 without `s` is the flag-setting one. Not supported: `.irpc`, `.altmacro`,
 macro arguments whose meaning depends on GNU's blank and quote stripping (an
-error, not a guess), conditional assembly, expressions beyond symbol ±
-constant, ARM state, floating point.
+error, not a guess), conditional assembly, expressions with symbols beyond
+symbol ± constant (and one symbol less another), comparisons and `&& ||` in
+expressions, ARM state, floating point.
 
 ## Assembly statements inside a C function
 
