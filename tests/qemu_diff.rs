@@ -1538,7 +1538,7 @@ fn compare_case(t: &Target, lay: &Layout, seed: u32, c: &Case, q: &QemuOut, mode
         if exception && t.arch == Arch::V6M && unaligned_access(c) {
             return Some(format!("{name}: misaligned access (ARMv6-M) not modelled"));
         }
-        if matches!(want.end, End::Return) && strex_misaligned(c) {
+        if matches!(want.end, End::Return) && strex_misaligned(&c.code, &c.st).is_some() {
             return Some("misaligned store-exclusive: QEMU fails it without the alignment fault".into());
         }
         if cfsr == UNALIGNED && who == "executor" && mode != Mode::Concrete {
@@ -1604,27 +1604,28 @@ fn nan_results(d: &[String], want: &Outcome, got: &Outcome) -> bool {
     d.iter().all(|l| l.starts_with("r0:") || l.starts_with("r1:")) && nan(want) && nan(got)
 }
 
-/// Is the case's first instruction a STREX, STREXB or STREXH at a misaligned address?  The
-/// architecture (the ExclusiveMonitorsPass pseudocode of the ARMv7-M ARM) raises the alignment
-/// fault before it looks at the monitor; QEMU compares the address with the one
-/// marked first and, with nothing marked (every case starts so), fails the store without
-/// checking the alignment.  armsim and the executor follow the architecture.
-fn strex_misaligned(c: &Case) -> bool {
-    let [hw1, hw2] = match halfwords(&c.code)[..] {
+/// The register a STREX, STREXB or STREXH that starts the case at a misaligned address sets
+/// to its status, if the case starts with one.  The architecture (the ExclusiveMonitorsPass
+/// pseudocode of the ARMv7-M ARM) raises the alignment fault before it looks at the monitor;
+/// QEMU compares the address with the one marked first and, with nothing marked (every case
+/// starts so), fails the store without checking the alignment.  armsim and the executor
+/// follow the architecture.
+fn strex_misaligned(code: &[u8], st: &State) -> Option<u16> {
+    let [hw1, hw2] = match halfwords(code)[..] {
         [a, b, ..] => [a, b],
-        _ => return false,
+        _ => return None,
     };
     let n = usize::from(hw1 & 15);
-    let (size, imm) = match hw1 & 0xfff0 {
-        0xe840 => (4, u32::from(hw2 & 0xff) * 4),
+    let (size, imm, d) = match hw1 & 0xfff0 {
+        0xe840 => (4, u32::from(hw2 & 0xff) * 4, (hw2 >> 8) & 15),
         0xe8c0 => match (hw2 >> 4) & 15 {
-            4 => (1, 0),
-            5 => (2, 0),
-            _ => return false,
+            4 => (1, 0, hw2 & 15),
+            5 => (2, 0, hw2 & 15),
+            _ => return None,
         },
-        _ => return false,
+        _ => return None,
     };
-    n < 15 && !c.st.r[n].wrapping_add(imm).is_multiple_of(size)
+    (n < 15 && !st.r[n].wrapping_add(imm).is_multiple_of(size)).then_some(d)
 }
 
 /// Did armsim's run of the case make a misaligned access (a fault on ARMv6-M)?
@@ -1657,6 +1658,13 @@ fn generate(t: &Target, seed: u64, n: usize, batch_seed: u32) -> (Vec<Case>, BTr
     while cases.len() < n {
         let (code, class) = gen_code(&mut rng, t.arch);
         let st = random_state(&mut rng, &lay);
+        // (QEMU runs a misaligned store-exclusive as a failed one: one whose status goes to
+        // sp, lr or pc leaves the harness, which on the Cortex-M33 runs it again from the
+        // start, over the results of the batch.)
+        if strex_misaligned(&code, &st).is_some_and(|d| d >= 13) {
+            *dropped.entry("leaves the harness's memory or loops").or_default() += 1;
+            continue;
+        }
         let field = lay.field_image(&code);
         match run_armsim(&lay, batch_seed, &field, &st) {
             Ok(Some(r)) => cases.push(Case {
