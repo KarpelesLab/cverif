@@ -268,6 +268,14 @@ computes something else (`x - '0' < 9`, the wrong byte, a `memchr` over less
 than the whole string, `strcmp` for a `strncmp` whose bound may stop the
 comparison) is a `MISMATCH`.
 
+`memcpy`, `memmove` and `memset` return their destination (C11 7.24.2.1,
+7.24.2.2, 7.24.6.1), and a compiler reads through the value the call returned
+where the source reads the destination. A freestanding program gets the same
+meaning for these three where it does not define them: GCC and clang require
+them of a freestanding environment too and rely on what they return there
+(GCC at `-Os -ffreestanding` does). The result then names it: `the library's
+memcpy returns its destination (freestanding)`.
+
 ### Pure library functions called again
 
 A hosted program's compiler knows that `strlen`, `strcmp`, `strncmp`,

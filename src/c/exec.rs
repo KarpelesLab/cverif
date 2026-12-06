@@ -2769,6 +2769,12 @@ pub const PURE_LIBRARY: &[(&str, &str)] = &[
 pub const STRCMP_EMPTY: &str =
     "strcmp with an empty string returns the first byte of the other, negated when the empty one comes first";
 
+/// What a result of a freestanding program that relies on `memcpy`, `memmove` or `memset`
+/// returning its destination says it assumes (see `CExec::call`'s `returns_dest`).
+const FREESTANDING_MEMCPY: &str = "memcpy returns its destination (freestanding)";
+const FREESTANDING_MEMMOVE: &str = "memmove returns its destination (freestanding)";
+const FREESTANDING_MEMSET: &str = "memset returns its destination (freestanding)";
+
 /// The barrier before the write of a compare-and-exchange (made only where it exchanges): the
 /// binary may make it there (clang) or before the read of the object (GCC, which then makes
 /// it whatever the comparison finds), see `verify`.
@@ -6448,6 +6454,31 @@ impl<'a> CExec<'a> {
                 _ => None,
             })
             .flatten()
+            // A freestanding program's `memcpy`, `memmove` and `memset` (not defined in its
+            // sources) return their destination too, as an assumption the results name (#42).
+            // The C standard says so of the hosted library only (C11 7.24.2.1, 7.24.2.2,
+            // 7.24.6.1), but GCC and clang require these functions of a freestanding
+            // environment as well, with their standard meaning (GCC's manual, "Standards":
+            // "GCC requires the freestanding environment provide memcpy, memmove, memset and
+            // memcmp"), and rely on it there: GCC at -Os -ffreestanding reads through the
+            // value `memcpy` returned where the source reads its destination.  Sound under
+            // that assumption: the source's call then returns its first argument.
+            .or_else(|| {
+                let name = match &*f.name {
+                    "memcpy" => FREESTANDING_MEMCPY,
+                    "memmove" => FREESTANDING_MEMMOVE,
+                    "memset" => FREESTANDING_MEMSET,
+                    _ => return None,
+                };
+                let library = !self.env.hosted
+                    && f.body.is_none()
+                    && vals.len() == 3
+                    && vals.iter().all(|v| ctx.tm.width(v.0) == 32);
+                library.then(|| {
+                    ctx.library_values.insert(name);
+                    vals[0].0
+                })
+            })
             // A function of the program that is compared as a call returns what its source
             // says: where that is plainly one of its parameters, the caller's compiler knew.
             .or_else(|| {

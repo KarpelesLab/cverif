@@ -1581,3 +1581,83 @@ fn objects_do_not_wrap_around() {
         }
     }
 }
+
+/// What `memcpy`, `memmove` and `memset` return is their destination (issue #42): GCC at -Os
+/// reads through the value the call returned where the source reads its destination.  Proved
+/// in a hosted program (the C standard's library) and in a freestanding one (under the named
+/// assumption: GCC and clang require these functions there too), also for constant time;
+/// reading another byte, the source's byte, or another address is a difference.
+#[test]
+fn memory_routines_return_their_destination() {
+    let src = corpus("memret.c");
+    let good = [
+        "copy_then_read",
+        "copy_then_read_src",
+        "set_then_read",
+        "move_then_read",
+        "copy_to",
+        "ret_copy",
+        "ct_copy_read",
+        "ct_index",
+    ];
+    let mutants = [
+        (1, "copy_then_read"),
+        (2, "copy_then_read_src"),
+        (3, "set_then_read"),
+        (4, "copy_to"),
+        (5, "ret_copy"),
+        (6, "ct_index"),
+    ];
+    let check_as = |image: &Image, hosted: bool| {
+        let srcs = [src.clone()];
+        let mut copts = cverif::c::Options::for_image(image);
+        copts.hosted = Some(hosted);
+        let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = 2;
+        verify(&prog, image, &opts)
+    };
+    for cc in [&GCC_M0, &GCC_M3, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for hosted in [true, false] {
+                let mode: &[&str] = if hosted { &[] } else { &["-ffreestanding"] };
+                let what = format!("{} {:?} {opt} {mode:?}", cc.name, cc.flags);
+                let flags: Vec<&str> = [opt].iter().chain(mode).copied().collect();
+                let r = check_as(&build(cc, &src, &flags), hosted);
+                for name in good {
+                    assert_eq!(
+                        func(&r, name).status,
+                        Status::Proved,
+                        "{name}: {what}\n{}",
+                        describe(&r)
+                    );
+                }
+                let assumed = (r.funcs.iter()).any(|f| {
+                    f.assumes
+                        .iter()
+                        .any(|a| a.contains("returns its destination (freestanding)"))
+                });
+                assert!(
+                    assumed != hosted || cc.name == "clang",
+                    "the assumption is named where it is made only: {what}\n{}",
+                    describe(&r)
+                );
+                for (n, victim) in mutants {
+                    let d = format!("-DMUTANT={n}");
+                    let flags: Vec<&str> = [opt, &d].iter().chain(mode).copied().collect();
+                    let r = check_as(&build(cc, &src, &flags), hosted);
+                    assert!(
+                        matches!(func(&r, victim).status, Status::Mismatch(_)),
+                        "{what} mutant {n}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
