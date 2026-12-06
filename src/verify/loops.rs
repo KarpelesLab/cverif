@@ -3146,11 +3146,16 @@ fn build_cut_in(
         // conditions pin it: a flag the compiler spilled where the path had tested it, and
         // that other paths into the loop store another value of.  (Or a register the code
         // keeps across calls: the bound of a second loop, `n - k` with `k` 0 and `n` the count
-        // the first loop ran to on the path explored.)
+        // the first loop ran to on the path explored.  Or a low register a loop that makes
+        // no call of its own keeps it in, or the cell of `!flag` next to the one of `flag`:
+        // clang's c_if_cond, a tail call that negates the flag made a loop, and loops inside
+        // it that pass the flag on, where every cell of the frame and every register holds a
+        // constant the path pinned, so that a few asks for each of the first ones leave none
+        // for the last.)  Only guesses: each is checked at every arrival like any other.
         if steady
-            && matches!(l.place, Place::Mem { .. } | Place::Reg(4..=11))
+            && matches!(l.place, Place::Mem { .. } | Place::Reg(0..=12))
             && ctx.tm.as_const(mv1[i]).is_some()
-            && pinned_asks < 16
+            && pinned_asks < 48
         {
             let vals: Vec<(bool, usize, T)> = (cv1.iter().enumerate().map(|(j, &c)| (true, j, c)))
                 .chain(ev1.iter().enumerate().filter_map(|(k, e)| e.map(|e| (false, k, e))))
@@ -3159,7 +3164,7 @@ fn build_cut_in(
                 if ctx.tm.as_const(c).is_some()
                     || ctx.tm.width(c) > w
                     || ctx.mentions_uninit(c)
-                    || pinned_asks >= 16
+                    || pinned_asks >= 48
                     || cv2.as_ref().is_some_and(|c2| loc && c2[j] != c)
                 {
                     continue;
