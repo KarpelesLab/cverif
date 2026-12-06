@@ -66,11 +66,25 @@ impl Cc {
 
     /// The same with macros defined (`-D`).
     fn try_compile_with(&self, src: &Path, cpu: &str, level: &str, defines: &[&str]) -> Result<PathBuf, String> {
+        self.try_compile_flags(src, cpu, level, defines, &[])
+    }
+
+    /// The same with further compiler flags.
+    fn try_compile_flags(
+        &self,
+        src: &Path,
+        cpu: &str,
+        level: &str,
+        defines: &[&str],
+        flags: &[&str],
+    ) -> Result<PathBuf, String> {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
         std::fs::create_dir_all(&dir).unwrap();
         let stem = src.file_stem().unwrap().to_string_lossy();
-        let tag: String = defines.iter().map(|d| format!("-{d}")).collect();
+        let tag: String = (defines.iter().chain(flags))
+            .map(|d| format!("-{}", d.trim_start_matches('-')))
+            .collect();
         let obj = dir.join(format!("{stem}{tag}-{}-{cpu}{level}.o", self.name));
         let part = dir.join(format!(
             "{stem}{tag}-{}-{cpu}{level}.{}.{}.part",
@@ -93,6 +107,7 @@ impl Cc {
                 .args(["-mthumb", &format!("-mcpu={core}"), level, "-g", "-ffreestanding"])
                 .args(float)
                 .args(defines.iter().map(|d| format!("-D{d}")))
+                .args(flags)
                 .args(["-Wall", "-Wextra", "-Werror", "-c"])
                 .arg("-I")
                 .arg(include())
@@ -1222,4 +1237,46 @@ fn fatal_and_stores_gcc() {
 #[test]
 fn fatal_and_stores_clang() {
     fatal_and_stores(CLANG);
+}
+
+// ----- the C library's memory routines (`tests/corpus/ct_mem.c`) ---------------------------------
+
+/// Wiping (`explicit_bzero`, `bzero`) is `memset`: constant time for secret memory, and zeros
+/// stored there leave public memory public; secret bytes copied into secret memory too.  Still
+/// violations: a secret length, secret bytes copied (from a local array or from secret memory)
+/// or a secret fill byte stored into public memory and then used as an index, and a secret fill
+/// byte read back from secret memory.
+fn memory_routines(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_mem.c");
+    let mut bad = Vec::new();
+    for level in ["-O0", "-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            if n.starts_with("leak_") {
+                if !matches!(f.status, Status::CtViolation(_)) {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved") {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn memory_routines_gcc() {
+    memory_routines(GCC);
+}
+
+#[test]
+fn memory_routines_clang() {
+    memory_routines(CLANG);
 }

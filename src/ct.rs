@@ -966,7 +966,7 @@ impl Checker {
     }
 
     /// Does the value `t` point into secret memory (as far as the term shows)?
-    fn points_secret(&mut self, ctx: &Ctx, t: T) -> bool {
+    pub fn points_secret(&mut self, ctx: &Ctx, t: T) -> bool {
         if self.mentions_base(ctx, t) {
             return true;
         }
@@ -1338,17 +1338,27 @@ impl Checker {
         if self.dirty || ctx.region(addr).is_some() {
             return;
         }
+        match self.secret_target(ctx, addr) {
+            Some(Some(p)) => {
+                self.dirty_params.insert(p);
+            }
+            Some(None) => {}
+            None => self.dirty = true,
+        }
+    }
+
+    /// Where a store at `addr` (outside the frame) lands, if in secret memory: `Some(None)`, a
+    /// fixed offset into a secret object; `Some(Some(i))`, the memory of pointer parameter
+    /// `i`, marked secret, the address built of it and of public values only.  `None`:
+    /// anywhere else, as far as the term shows.
+    fn secret_target(&mut self, ctx: &mut Ctx, addr: T) -> Option<Option<usize>> {
         let leaves = sym_leaves(ctx, addr);
         let based: Vec<T> = leaves.iter().copied().filter(|l| self.bases.contains(l)).collect();
         if based.is_empty() {
             // A fixed offset into a secret object (and nothing else that is a pointer).
             let (terms, k) = ctx.tm.linear(addr);
             let k = k as u32;
-            if terms.is_empty() && self.spec.objects.iter().any(|o| k >= o.0 && k < o.1) {
-                return;
-            }
-            self.dirty = true;
-            return;
+            return (terms.is_empty() && self.spec.objects.iter().any(|o| k >= o.0 && k < o.1)).then_some(None);
         }
         let params: BTreeSet<usize> = based.iter().filter_map(|l| self.base_params.get(l).copied()).collect();
         // (Exactly one parameter's memory, the address otherwise built of public values.)
@@ -1359,10 +1369,15 @@ impl Checker {
             || based.len() != based.iter().filter(|l| self.base_params.contains_key(l)).count()
             || others_secret
         {
-            self.dirty = true;
-            return;
+            return None;
         }
-        self.dirty_params.extend(params);
+        params.into_iter().next().map(Some)
+    }
+
+    /// Does a memory routine that writes from `dest` on write only into secret memory (see
+    /// [`Checker::copied_into_secret`])?
+    pub fn into_secret(&mut self, ctx: &mut Ctx, dest: T) -> bool {
+        ctx.region(dest).is_none() && self.secret_target(ctx, dest).is_some()
     }
 
     /// What the last call given secrets marked, per argument, as pointing to secret memory.
@@ -1428,6 +1443,26 @@ impl Checker {
             self.secret.extend(sym_leaves(ctx, r));
         }
         self.epochs.extend(havoc.iter().copied());
+        self.refresh(ctx);
+    }
+
+    /// A memory routine stored values that depend on the secrets only from `dest` on, which
+    /// points into secret memory ([`Checker::into_secret`]): what it returns or leaves in
+    /// registers (`results`) is secret, memory is as secret as it was, and the function
+    /// stored those values at `dest` itself (see [`Checker::secret_store_to`]).
+    ///
+    /// Soundness.  The routine (`mem_write`) writes nothing but the bytes from `dest` on, as
+    /// many as its length says, and the source having defined behaviour they lie within the
+    /// object `dest` points into: a secret object (a fixed offset into it), or the memory of
+    /// a pointer parameter marked secret, every access through which is secret (told by its
+    /// address, as for the function's own stores; a public pointer is taken not to point
+    /// into secret memory).  Memory that was public before the call is unchanged, so public
+    /// after it; what the routine read and may hold in registers is taken as secret.
+    pub fn copied_into_secret(&mut self, ctx: &mut Ctx, dest: T, results: &[T]) {
+        self.secret_store_to(ctx, dest);
+        for &r in results {
+            self.secret.extend(sym_leaves(ctx, r));
+        }
         self.refresh(ctx);
     }
 
@@ -1677,16 +1712,52 @@ pub fn helper_words(name: &str) -> usize {
 
 /// The library functions that are accepted with secret contents: their time depends on the
 /// addresses and the length only.
+///
+/// The wiping functions are `memset` under another name: newlib's `explicit_bzero` calls
+/// `bzero`, which calls `memset` (they exist so that the compiler cannot drop the call, which
+/// changes nothing in what the call does or how long it takes), `explicit_memset` (NetBSD) and
+/// C11's `memset_s` fill as `memset` does, after checking their public sizes.  Like `memset`,
+/// they are trusted by name.
 pub fn mem_policy(name: &str) -> Option<Vec<Arg>> {
     use Arg::*;
     Some(match name {
         "memcpy" | "memmove" => vec![Pointee, Pointee, Public],
-        "memset" => vec![Pointee, Value, Public],
+        "memset" | "explicit_memset" => vec![Pointee, Value, Public],
+        "bzero" | "explicit_bzero" => vec![Pointee, Public],
+        // memset_s(dest, destsz, c, n)
+        "memset_s" => vec![Pointee, Public, Value, Public],
         "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove" | "__aeabi_memmove4"
         | "__aeabi_memmove8" => vec![Pointee, Pointee, Public],
         // __aeabi_memset(dest, n, c)
         "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => vec![Pointee, Public, Value],
         "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => vec![Pointee, Public],
+        _ => return None,
+    })
+}
+
+/// What a memory routine of [`mem_policy`] stores, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemWrite {
+    /// The bytes at the source argument (by position).
+    Copy(usize),
+    /// The fill byte argument (by position); `None`: zeros.
+    Fill(Option<usize>),
+}
+
+/// The destination argument (by position) of a memory routine of [`mem_policy`] and what it
+/// stores there: nothing else, the routine writing no memory but the bytes from the
+/// destination on, as many as its length says (within the destination's object, the source
+/// having defined behaviour).
+pub fn mem_write(name: &str) -> Option<(usize, MemWrite)> {
+    use MemWrite::*;
+    Some(match name {
+        "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
+        | "__aeabi_memmove4" | "__aeabi_memmove8" => (0, Copy(1)),
+        "memset" | "explicit_memset" => (0, Fill(Some(1))),
+        "memset_s" => (0, Fill(Some(2))),
+        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => (0, Fill(Some(2))),
+        "bzero" | "explicit_bzero" | "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => (0, Fill(None)),
         _ => return None,
     })
 }

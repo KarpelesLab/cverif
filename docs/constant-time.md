@@ -131,8 +131,10 @@ under the source's defined-behaviour preconditions:
    call gives it (see [Functions given secrets](#functions-given-secrets); the caller's claim
    rests on the callee's, as the report says).  A function whose code is not here may be given
    secrets if it is marked constant time and the parameters receiving them are secret there;
-   `memcpy`, `memmove`, `memset` and their `__aeabi_` forms may copy or fill secret bytes but
-   must get public addresses and lengths.  Every other run-time routine of the compiler
+   `memcpy`, `memmove`, `memset`, their `__aeabi_` forms and the wiping functions
+   (`explicit_bzero`, `bzero`, `explicit_memset`, `memset_s`: `memset` under another name, as in
+   newlib, where `explicit_bzero` calls `bzero`, which calls `memset`) may copy or fill secret
+   bytes but must get public addresses and lengths.  Every other run-time routine of the compiler
    (division, 64-bit arithmetic, soft float, bit counts) is taken to be variable time: libgcc's
    are.
 
@@ -234,9 +236,15 @@ secret: the bytes it changed are in memory the caller already treats as secret, 
 global read after the call (a clock, a round count) stays public.  A call that passes public
 memory for such a parameter (the helper being checked for the union of what its callers give
 it) takes it as storing secrets anywhere, as below.  Bytes at a fixed address in a part of the
-image that is not writable (constants in flash) are never secret.  Any other call given secrets (a callee that stores one in a public
-object or through a pointer it is given, a function whose code is not here, `memcpy` given
-secret bytes) makes all of memory secret from then on.  Which callees store secrets is what
+image that is not writable (constants in flash) are never secret.  A memory routine stores
+nothing but the bytes from its destination on: zeros, a public fill byte or bytes copied from
+public memory leave memory as it was (and what `memcpy` or `memset` returns is the
+destination, a public pointer); secret bytes stored into secret memory (behind a pointer marked
+secret, in a secret object) leave the rest public.  Bytes copied from memory that may hold
+secrets (secret memory, or memory this function or a call it gave secrets to stored secrets
+in, its local objects included) count as secret.  Any other call given secrets (a callee that stores one in a public
+object or through a pointer it is given, a function whose code is not here, `memcpy` copying
+secret bytes into public memory) makes all of memory secret from then on.  Which callees store secrets is what
 their own checks say; a caller verified on the assumption that a callee does not is verified
 again if it does.
 

@@ -31,6 +31,25 @@ pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str
     ct.call(ctx, at, name, &args);
 }
 
+/// May the callee of `ev` read secrets in memory: what this function stored in memory, where
+/// the callee can find it (world memory, and the local objects whose addresses it may know),
+/// or memory a call it gave secrets to may have left them in (see
+/// `ct::Checker::secret_in_memory`).
+fn secret_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) -> bool {
+    let writes: Vec<(T, T)> = (m.mem.world.iter().chain(&ev.writes))
+        .filter(|w| w.havoc.is_none())
+        .map(|w| (w.addr, w.val))
+        .collect();
+    let mut contents: Vec<T> = Vec::new();
+    for obj in &ev.escaped {
+        contents.extend(obj.pre.iter().filter_map(|p| p.2));
+        if let Some(d) = &obj.dynamic {
+            contents.extend(d.log.iter().filter(|w| w.havoc.is_none()).map(|w| w.val));
+        }
+    }
+    ct.secret_in_memory(ctx, &writes, &contents)
+}
+
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
 /// unless the callee is constant time with respect to the parameters receiving secrets.
 pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machine, ev: &Event, k: usize, name: &str) {
@@ -85,25 +104,21 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     }
     let spec = ct.spec().clone();
     // memcpy and the like read memory through their pointers only, and their time does not
-    // depend on the bytes.  Any other callee may read what this function stored in memory,
-    // where it can find it: world memory, and the local objects whose addresses it may know.
-    let memory = crate::ct::mem_policy(name).is_none() && {
-        let writes: Vec<(T, T)> = (m.mem.world.iter().chain(&ev.writes))
-            .filter(|w| w.havoc.is_none())
-            .map(|w| (w.addr, w.val))
-            .collect();
-        let mut contents: Vec<T> = Vec::new();
-        for obj in &ev.escaped {
-            contents.extend(obj.pre.iter().filter_map(|p| p.2));
-            if let Some(d) = &obj.dynamic {
-                contents.extend(d.log.iter().filter(|w| w.havoc.is_none()).map(|w| w.val));
-            }
+    // depend on the bytes: they are not checked for what memory holds, but what they copy
+    // may be secret (below).
+    let write = crate::ct::mem_write(name);
+    let copies_secret = match write {
+        Some((_, crate::ct::MemWrite::Copy(src))) => {
+            vals.get(src).is_some_and(|&v| ct.points_secret(ctx, v)) || secret_in_memory(ctx, ct, m, ev)
         }
-        ct.secret_in_memory(ctx, &writes, &contents)
+        _ => false,
     };
+    let memory = crate::ct::mem_policy(name).is_none() && secret_in_memory(ctx, ct, m, ev);
     let body = spec.body(name);
     // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
     let mut pointees: Vec<bool> = Vec::new();
+    // A memory routine that stores secrets only into secret memory: its destination.
+    let mut secret_dest = None;
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
         if !ct.call_body(ctx, m.at, name, &vals, nparams, memory) {
@@ -117,7 +132,23 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         if memory {
             ct.memory_to(m.at, name);
         }
-        if !passed && !memory {
+        if let Some((dest, w)) = write {
+            // What a memory routine leaves behind is what it stores (and what it read, in
+            // registers): bytes copied from where secrets may be, a secret fill byte.
+            // Zeros, a public fill byte and public bytes copied leave nothing secret, the
+            // addresses and the length being public (`mem_policy`): two runs store the same
+            // bytes at the same places, and the registers the routine returns or clobbers
+            // hold values computed from its public arguments and the public bytes it read.
+            let secret = match w {
+                crate::ct::MemWrite::Copy(_) => copies_secret,
+                crate::ct::MemWrite::Fill(Some(i)) => vals.get(i).is_some_and(|&v| !ct.independent(ctx, v)),
+                crate::ct::MemWrite::Fill(None) => false,
+            };
+            if !secret {
+                return;
+            }
+            secret_dest = vals.get(dest).copied().filter(|&d| ct.into_secret(ctx, d));
+        } else if !passed && !memory {
             return;
         }
         if is_ct {
@@ -126,7 +157,11 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     }
     // What the callee returns or leaves behind is secret from now on.
     let mut results = Vec::new();
-    if let Some((r, _)) = ev.ret {
+    // (Except what a memory routine returns: its destination, as `memcpy`, `memmove` and
+    // `memset` do, or what its public sizes decide, as `memset_s` does; never the bytes.)
+    if let Some((r, _)) = ev.ret
+        && write.is_none()
+    {
         results.push(r);
     }
     for what in ["r0", "r1", "r2", "r3", "r12", "lr"] {
@@ -147,6 +182,10 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         // (Bytes the call did not write are what they were.)
         results.extend(obj.post.iter().filter(|p| !obj.kept(p)).map(|p| p.2));
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
+    }
+    if let Some(dest) = secret_dest {
+        ct.copied_into_secret(ctx, dest, &results);
+        return;
     }
     // A callee that stores secrets only behind pointer parameters whose memory this call
     // marks secret leaves nothing new in memory this function treats as public; it stored
