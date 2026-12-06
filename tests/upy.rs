@@ -625,8 +625,8 @@ fn callees_whose_code_is_not_relied_upon() {
     }
 }
 
-/// A program with its own `memcpy` and `memset`, whose callers the compiler built against
-/// the C library's meaning of those names.
+/// A program with its own `memcpy`, `memset` and `strlen`, whose callers the compiler built
+/// against the C library's meaning of those names.
 #[test]
 fn own_memcpy_is_the_library_function_to_its_callers() {
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
@@ -641,8 +641,15 @@ fn own_memcpy_is_the_library_function_to_its_callers() {
                 };
                 let r = check(&tc.compile("libmem.c", level), &["libmem.c"], opts());
                 // The definitions themselves are loops.
-                all_proved(&r, &ctx, &["memcpy", "memset"]);
-                for (n, name) in [(1, "checked_copy"), (2, "fill_packet"), (3, "clear")] {
+                all_proved(&r, &ctx, &["memcpy", "memset", "strlen"]);
+                for (n, name) in [
+                    (1, "checked_copy"),
+                    (2, "fill_packet"),
+                    (3, "clear"),
+                    (4, "set_text"),
+                    (5, "set_text"),
+                    (6, "is_empty"),
+                ] {
                     let obj = tc.compile_with("libmem.c", level, &format!("MUTANT={n}"));
                     let r = check(&obj, &["libmem.c"], opts());
                     assert!(
@@ -1173,7 +1180,7 @@ fn micropython_minimal() {
 /// a little below what was measured so that compiler versions do not matter.
 /// (Source coverage counts each definition once and only those with code in the image;
 /// binary coverage counts the constants among the code that equal the source's.)
-const MICROPYTHON_PROVED: usize = 606;
+const MICROPYTHON_PROVED: usize = 607;
 const MICROPYTHON_BINARY: f64 = 0.78;
 const MICROPYTHON_SOURCE: f64 = 0.75;
 

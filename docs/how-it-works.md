@@ -503,14 +503,16 @@ statements, `&&`, `||`, `?:`, the comma operator, and a call's arguments
 before the call. Initialiser lists and the operands of subscripts are run
 left to right only.
 
-### A program's own `memcpy`, `memmove` and `memset`
+### A program's own `memcpy`, `memmove`, `memset` and `strlen`
 
-A program that defines `memcpy`, `memmove` or `memset` itself and is not built
-`-ffreestanding` still has its calls to them compiled as C library calls
-(`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores): calls to these three
-are compared as library calls first and as calls to the program's code second.
+A program that defines `memcpy`, `memmove`, `memset` or `strlen` itself and is
+not built `-ffreestanding` still has its calls to them compiled as C library
+calls (`__aeabi_memcpy`, `__aeabi_memclr`, loads and stores; a `strlen` that
+writes no memory, so that a value loaded before the call is used after it, and
+`strlen(s) == 0` computed as `s[0] == 0`): calls to these are compared as
+library calls first and as calls to the program's code second.
 Whether the program's definition is the library function is settled once per
-program: each of the three is verified, like any function against its code,
+program: each of them is verified, like any function against its code,
 against a plain implementation of the library function that cverif carries
 (a byte loop; for `memcpy` a forward copy or a `memmove`).
 
@@ -519,11 +521,11 @@ against a plain implementation of the library function that cverif carries
   not pair with the byte loop): a result that took the library's meaning
   says `(assuming the library's meaning for a function the program
   defines)`.
-- Refuted (`memset` or `memmove` return or store something else for some
-  arguments): the summary says `library: the program's memset differs from
-  the library's (...)`, and every result that relied on it carries the same
-  sentence. No difference is ever claimed for `memcpy`, which may do what it
-  likes with overlapping blocks.
+- Refuted (`memset`, `memmove` or `strlen` return or store something else
+  for some arguments): the summary says `library: the program's memset
+  differs from the library's (...)`, and every result that relied on it
+  carries the same sentence. No difference is ever claimed for `memcpy`,
+  which may do what it likes with overlapping blocks.
 
 ## Volatile bit-fields
 

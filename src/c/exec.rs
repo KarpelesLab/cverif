@@ -146,12 +146,23 @@ impl CEnv<'_> {
     /// the function (clang turns a call to the program's `memcpy` into `__aeabi_memcpy`, or
     /// into loads and stores).  Such a call is therefore the library call on the source side
     /// as well; the definition is verified against its own code like any function.
+    ///
+    /// `strlen` likewise: C11 7.1.3 reserves the name, and a hosted compiler gives the
+    /// program's `strlen` the library's meaning (GCC keeps a value loaded before the call in a
+    /// register across it, the call being `pure`: MicroPython's `decompress_error_text_maybe`
+    /// passes the pointer it stored before `strlen` where the source reads it back).  Such a
+    /// call is then a call of the pure library function (`PURE_LIBRARY`), with all that says.
+    /// What that assumes of the definition is what the result names, unless the definition is
+    /// proved to be the library's (`verify::library_contract`).
     pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
         self.hosted
             && f.body.is_some()
             && !f.is_static
-            && f.ty.params.len() == 3
-            && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+            && match f.ty.params.len() {
+                3 => matches!(&*f.name, "memcpy" | "memmove" | "memset"),
+                1 => &*f.name == "strlen",
+                _ => false,
+            }
     }
 
     /// Everything the environment holds besides the program, written to `out` in an order
@@ -2728,7 +2739,10 @@ fn access_offset(e: &Expr) -> Option<u32> {
 /// result also depends on the locale, which only a call can change): two calls between
 /// which none of their inputs can have changed return the same value.  The first call is
 /// still compared as a call; only the program's own definition of one of these names is not
-/// the library's, and its calls are always compared one for one.  (The binary that does call
+/// the library's, and its calls are always compared one for one, but for a `strlen` that
+/// callers compiled for a hosted program take for the library's (`CEnv::is_library`, an
+/// assumption the result names unless the definition is proved to be the library's).  (The
+/// binary that does call
 /// twice is given the first value for the second call on the same terms: see
 /// `verify::pure_repeat`.)
 pub const PURE_LIBRARY: &[(&str, &str)] = &[
@@ -2821,7 +2835,8 @@ pub const FLEXIBLE_FENCE: &str = "asm:dmb~";
 /// bytes they read, and write nothing), and GCC and clang declare them so (`pure`).  The call
 /// is still compared as a call, with its arguments; a function the program defines itself
 /// under one of these names is a call to that code, which may write anything, and is never
-/// read this way (`as_library`).
+/// read this way (`as_library`), but for one its callers take for the library's
+/// (`CEnv::is_library`).
 pub(crate) const PURE_WRITES_NOTHING: &[(&str, &str)] = &[
     ("strlen", "strlen writes no memory"),
     ("strnlen", "strnlen writes no memory"),
@@ -6540,8 +6555,9 @@ impl<'a> CExec<'a> {
         }
         // A pure function of the C library called again with the same arguments, nothing
         // stored and nothing else called since: the value of the first call (see
-        // `PURE_LIBRARY`).
-        let pure = (self.env.hosted && f.body.is_none() && as_library && !noreturn)
+        // `PURE_LIBRARY`).  (Also the program's own `strlen`, which callers compiled for a
+        // hosted program take for the library's: see `CEnv::is_library`.)
+        let pure = (self.env.hosted && (f.body.is_none() || library) && as_library && !noreturn)
             .then(|| PURE_LIBRARY.iter().find(|x| x.0 == &*f.name))
             .flatten();
         let again = pure.and_then(|_| self.pure_again(ctx, &f.name, &vals));

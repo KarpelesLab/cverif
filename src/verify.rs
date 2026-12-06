@@ -3615,11 +3615,13 @@ struct PureSeen {
 }
 
 /// One of the C library's pure functions (`c::exec::PURE_LIBRARY`), in a hosted program that
-/// does not define it.
+/// does not define it, or defines it as one its callers take for the library's
+/// (`CEnv::is_library`).
 fn pure_library(job: &Job, name: &str) -> bool {
     job.env.hosted
         && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == name)
-        && !job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some())
+        && !(job.prog.funcs.iter().enumerate())
+            .any(|(i, f)| &*f.name == name && f.body.is_some() && !job.env.library.get(i).copied().unwrap_or(false))
 }
 
 /// The binary calls a pure library function again with the same arguments where the source,
@@ -8220,9 +8222,10 @@ fn library_routines(
 }
 
 /// Plain implementations of the library functions a program may define itself, as Thumb code
-/// for any core: what the C library promises of `memset` and `memmove` for every argument,
-/// and of `memcpy` for blocks that do not overlap (copying forwards, or as `memmove` does).
-const LIBRARY_REFERENCE: [(&str, &[u16]); 4] = [
+/// for any core: what the C library promises of `memset`, `memmove` and `strlen` for every
+/// argument, and of `memcpy` for blocks that do not overlap (copying forwards, or as
+/// `memmove` does).
+const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
     // r3 = 0; while (r3 != n) { d[r3] = c; r3++; } return d;
     ("memset", &[0x2300, 0x4293, 0xd100, 0x4770, 0x54c1, 0x3301, 0xe7f9]),
     // r3 = 0; while (r3 != n) { d[r3] = s[r3]; r3++; } return d;
@@ -8240,9 +8243,14 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 4] = [
     ),
     // (`memcpy` may also be a `memmove`.)
     ("memcpy", &[]),
+    // r3 = s; while (*r3) r3++; return r3 - s;
+    (
+        "strlen",
+        &[0x0003, 0x781a, 0x2a00, 0xd001, 0x3301, 0xe7fa, 0x1a18, 0x4770],
+    ),
 ];
 
-/// Does the program's own `memcpy`, `memmove` or `memset` do what the C library's does?
+/// Does the program's own `memcpy`, `memmove`, `memset` or `strlen` do what the C library's does?
 ///
 /// Callers of these names were compiled for the library's meaning (see `CEnv::is_library`),
 /// and their calls are compared as the library's.  That is an assumption about the program's
@@ -8373,7 +8381,7 @@ fn library_contract(
         let r = verify_function(prog, &reference, &renv, fid, &o).report;
         match r.status {
             Status::Proved if r.assumes.is_empty() => return (true, Vec::new()),
-            Status::Mismatch(why) if name != "memcpy" && i < 3 => {
+            Status::Mismatch(why) if name != "memcpy" && !LIBRARY_REFERENCE[i].1.is_empty() => {
                 differs.push(format!("the program's {name} differs from the library's ({why})"));
             }
             _ => {}

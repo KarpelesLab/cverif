@@ -371,7 +371,7 @@ fn pointers_a_callee_keeps() {
     );
 }
 
-/// A hosted program that defines `memcpy` or `memset` itself has its calls compiled as the
+/// A hosted program that defines `memcpy`, `memset` or `strlen` itself has its calls compiled as the
 /// library's, whatever its definitions do (count the calls, return something else).  A
 /// proof that reads the calls the same way says so; string literals are compared by content.
 #[test]
@@ -383,7 +383,7 @@ fn library_meaning_of_a_function_the_program_defines() {
     for modular in [true, false] {
         let r = check("ownmem", modular);
         let d = describe(&r);
-        for f in ["m2", "m3"] {
+        for f in ["m2", "m3", "m6"] {
             let x = find(&r, f);
             assert!(
                 !accepted(&x.status) || x.assumes.iter().any(|a| a.contains("library")),
@@ -403,6 +403,14 @@ fn library_meaning_of_a_function_the_program_defines() {
                 .iter()
                 .any(|l| l.contains("memset differs from the library's")),
             "modular {modular}: the difference between memset and the library's is not reported: {:?}\n{d}",
+            r.library_differs
+        );
+        // So does its `strlen`, which counts its calls.
+        assert!(
+            r.library_differs
+                .iter()
+                .any(|l| l.contains("strlen differs from the library's")),
+            "modular {modular}: the difference between strlen and the library's is not reported: {:?}\n{d}",
             r.library_differs
         );
         let x = find(&r, "m2");
@@ -432,11 +440,15 @@ fn library_functions_the_program_defines_correctly() {
             "modular {modular}: {:?}\n{d}",
             r.library_differs
         );
-        for f in ["memcpy", "memset", "k1", "k2", "k3"] {
+        for f in ["memcpy", "memset", "strlen", "k1", "k2", "k3", "k4"] {
             let x = find(&r, f);
             assert_eq!(x.status, Status::Proved, "modular {modular}: {f}\n{d}");
+            // (What the C standard says of `strlen`, which `k4` relies on, is still named:
+            // a fact of the library function, which the program's is proved to be.)
             assert!(
-                !x.assumes.iter().any(|a| a.contains("library")),
+                !x.assumes
+                    .iter()
+                    .any(|a| a.contains("library") && !a.ends_with("strlen writes no memory")),
                 "modular {modular}: {f} still assumes the library's meaning: {:?}\n{d}",
                 x.assumes
             );

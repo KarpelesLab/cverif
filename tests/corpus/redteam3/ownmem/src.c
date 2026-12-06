@@ -8,3 +8,5 @@ void *m2(void *d) { return memset(d, 0, 16); }
 int m3(char *d, const char *s) { memcpy(d, s, 4); return hits; }
 const char *m4(void) { return "abc"; }
 int m5(void) { return "abcd"[2]; }
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n + 1; }
+int m6(const char *s) { return strlen(s) == 0; }

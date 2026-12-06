@@ -1,9 +1,11 @@
-/* A program that brings its own memcpy, memmove and memset, as firmware without a C
+/* A program that brings its own memcpy, memmove, memset and strlen, as firmware without a C
  * library does.  Unless it is built with -ffreestanding, the compiler still gives calls to
  * these names the meaning the C library gives them: clang at -Oz calls __aeabi_memcpy
  * where the source calls memcpy, expands a small copy into loads and stores, and relies on
  * memcpy returning its first argument.  What the program's own definition does with
- * overlapping blocks is irrelevant to its callers.
+ * overlapping blocks is irrelevant to its callers.  GCC takes strlen for a function that
+ * writes no memory (MicroPython's decompress_error_text_maybe passes the pointer it stored
+ * before the call, from a register) and folds strlen(s) == 0 to s[0] == 0.
  *
  * MUTANT n makes the binary differ from the source built without it. */
 
@@ -14,8 +16,11 @@ typedef unsigned char u8;
  * function it is in. */
 #if defined(__GNUC__) && !defined(__clang__)
 #define OWN_LOOP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+/* (and would see which registers strlen leaves alone, as it does not in another unit) */
+#define OWN_IPA __attribute__((noipa))
 #else
 #define OWN_LOOP
+#define OWN_IPA
 #endif
 
 OWN_LOOP void *memcpy(void *dst, const void *src, size_t n) {
@@ -65,5 +70,44 @@ void *clear(void *dst, size_t n) {
     return memset(dst, 1, n);
 #else
     return memset(dst, 0, n);
+#endif
+}
+
+OWN_LOOP OWN_IPA size_t strlen(const char *s) {
+    const char *p = s;
+    while (*p) {
+        p++;
+    }
+    return p - s;
+}
+
+struct text {
+    unsigned hash;
+    size_t len;
+    const char *data;
+};
+
+void use_text(const char *s, size_t n);
+
+void set_text(struct text *t, char *buf) {
+    t->data = buf;
+#if MUTANT == 4
+    t->len = strlen(buf + 1);
+#else
+    t->len = strlen(buf);
+#endif
+    t->hash = 0;
+#if MUTANT == 5
+    use_text(t->data, t->len + 1);
+#else
+    use_text(t->data, t->len);
+#endif
+}
+
+int is_empty(const char *s) {
+#if MUTANT == 6
+    return strlen(s) == 1;
+#else
+    return strlen(s) == 0;
 #endif
 }
