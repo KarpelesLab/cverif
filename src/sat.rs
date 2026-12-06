@@ -100,12 +100,16 @@ struct Watcher {
 }
 
 /// Watchers a watch list holds without a heap allocation of its own.
-const INLINE_WATCHERS: usize = 4;
+const INLINE_WATCHERS: usize = 3;
 
 /// The watchers of one literal, in the order they were added.  Most literals are watched by a
 /// few clauses only: those lists live inside the list itself, so that the millions of them a
 /// large circuit has cost no allocation each (to build, and to free with the solver).
+///
+/// (Three watchers inline make a list 32 bytes, aligned to 32: the list of a literal, which
+/// propagation reads first of all, never straddles two cache lines.)
 #[derive(Clone)]
+#[repr(align(32))]
 enum WatchList {
     Inline(u8, [Watcher; INLINE_WATCHERS]),
     Heap(Vec<Watcher>),
@@ -145,20 +149,28 @@ impl std::ops::DerefMut for WatchList {
 }
 
 impl WatchList {
-    #[inline]
-    fn push(&mut self, w: Watcher) {
+    /// Add `w` at the end.  A list that outgrows its inline room moves to a buffer of
+    /// `spare` (empty buffers of earlier lists, see `Solver::recycled`) if there is one.
+    #[inline(always)]
+    fn push(&mut self, w: Watcher, spare: &mut Vec<Vec<Watcher>>) {
         match self {
             WatchList::Inline(n, a) if (*n as usize) < INLINE_WATCHERS => {
                 a[*n as usize] = w;
                 *n += 1;
             }
-            WatchList::Inline(_, a) => {
-                let mut v = Vec::with_capacity(2 * INLINE_WATCHERS);
-                v.extend_from_slice(a);
-                v.push(w);
-                *self = WatchList::Heap(v);
-            }
             WatchList::Heap(v) => v.push(w),
+            WatchList::Inline(..) => self.spill(w, spare),
+        }
+    }
+
+    /// `push` to a full inline list.
+    #[inline(never)]
+    fn spill(&mut self, w: Watcher, spare: &mut Vec<Vec<Watcher>>) {
+        if let WatchList::Inline(_, a) = self {
+            let mut v = spare.pop().unwrap_or_else(|| Vec::with_capacity(2 * INLINE_WATCHERS));
+            v.extend_from_slice(a);
+            v.push(w);
+            *self = WatchList::Heap(v);
         }
     }
 
@@ -342,6 +354,9 @@ pub struct Solver {
     learnt_buf: Vec<Lit>,
     stack: Vec<Lit>,
     toclear: Vec<Lit>,
+    /// Empty buffers of watch lists, kept from an earlier solver (see `recycled`) for the
+    /// lists that outgrow their inline room.
+    spare_lists: Vec<Vec<Watcher>>,
     /// Watchers that `propagate` moves to the list of another literal, while it walks the
     /// list of the literal being propagated (pushed once that walk is over).
     moved: Vec<(u32, Watcher)>,
@@ -403,6 +418,7 @@ impl Solver {
             stack: Vec::new(),
             toclear: Vec::new(),
             moved: Vec::new(),
+            spare_lists: Vec::new(),
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
             model: Vec::new(),
@@ -444,9 +460,21 @@ impl Solver {
                 s.$f = v;
             })*};
         }
+        // (The buffers of the watch lists are kept for the lists of the new solver: emptied,
+        // they hold nothing a list of the new solver would see.)
+        let mut spare = old.spare_lists;
+        let mut watches = old.watches;
+        for list in watches.drain(..) {
+            if let WatchList::Heap(mut v) = list {
+                v.clear();
+                spare.push(v);
+            }
+        }
+        s.watches = watches;
+        s.spare_lists = spare;
         keep!(
-            arena, clauses, learnts, watches, assigns, level, reason, phase_neg, activity, trail, trail_lim, seen,
-            learnt_buf, stack, toclear, moved, lbd_stamp, model, model_open, allow, unit_id
+            arena, clauses, learnts, assigns, level, reason, phase_neg, activity, trail, trail_lim, seen, learnt_buf,
+            stack, toclear, moved, lbd_stamp, model, model_open, allow, unit_id
         );
         for (new, old) in [(&mut s.heap, old.heap), (&mut s.focus, old.focus)] {
             let VarHeap { mut heap, mut pos } = old;
@@ -635,8 +663,9 @@ impl Solver {
         let l0 = Lit(self.arena[c + HDR]);
         let l1 = Lit(self.arena[c + HDR + 1]);
         let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
-        self.watches[(!l0).0 as usize].push(Watcher { cref: tag, blocker: l1 });
-        self.watches[(!l1).0 as usize].push(Watcher { cref: tag, blocker: l0 });
+        let spare = &mut self.spare_lists;
+        self.watches[(!l0).0 as usize].push(Watcher { cref: tag, blocker: l1 }, spare);
+        self.watches[(!l1).0 as usize].push(Watcher { cref: tag, blocker: l0 }, spare);
     }
 
     #[inline]
@@ -683,6 +712,7 @@ impl Solver {
             qhead,
             propagations,
             moved,
+            spare_lists,
             focused,
             allow,
             ..
@@ -783,7 +813,7 @@ impl Solver {
             list.truncate(j);
             for (q, w) in moved.drain(..) {
                 debug_assert_ne!(q, p.0);
-                watches[q as usize].push(w);
+                watches[q as usize].push(w, spare_lists);
             }
         }
         confl
@@ -847,7 +877,7 @@ impl Solver {
                     let lk = Lit(lits[k]);
                     if lit_val(&self.assigns, lk) != V_FALSE {
                         lits.swap(1, k);
-                        self.watches[(!lk).0 as usize].push(nw);
+                        self.watches[(!lk).0 as usize].push(nw, &mut self.spare_lists);
                         moved = true;
                         break;
                     }
