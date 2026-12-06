@@ -943,7 +943,18 @@ impl Solver {
         let mut p: Option<Lit> = None;
         let mut index = self.trail.len();
         loop {
-            debug_assert!(confl != NO_REF);
+            // (Checked in release builds as well, as is the count of literals of the
+            // current level below: either failing means the solver's state is not one CDCL
+            // can reach, and the message says which state, where an index out of bounds
+            // would say nothing.  Both cost a predictable branch per resolution step.)
+            assert!(
+                confl != NO_REF,
+                "sat: conflict analysis reached a literal of the current level that has no reason \
+                 before the first UIP (level {dl}, {path_c} literal(s) of the level left, trail \
+                 position {index} of {}, focused {})",
+                self.trail.len(),
+                self.focused
+            );
             let c = confl as usize;
             let len = self.arena[c] as usize;
             if self.arena[c + 1] & F_LEARNT != 0 {
@@ -968,6 +979,14 @@ impl Solver {
                     }
                 }
             }
+            assert!(
+                path_c > 0,
+                "sat: a clause in conflict analysis has no literal of the current level left to \
+                 resolve on (level {dl}, clause of {len} literal(s), trail position {index} of {}, \
+                 focused {})",
+                self.trail.len(),
+                self.focused
+            );
             loop {
                 index -= 1;
                 if self.seen[self.trail[index].var() as usize] != 0 {
@@ -2555,5 +2574,109 @@ mod tests {
             t.elapsed(),
             c.s.stats()
         );
+    }
+
+    /// Is there an assignment satisfying everything?  (Exhaustively up to 16 variables,
+    /// otherwise by a fresh solver.)
+    fn oracle(nvars: u32, clauses: &[Vec<Lit>], assumptions: &[Lit]) -> bool {
+        if nvars <= 16 {
+            return brute_force(nvars, clauses, assumptions);
+        }
+        let mut f = Solver::new();
+        for c in clauses {
+            f.add_clause(c);
+        }
+        f.solve(assumptions, NO_LIMIT) == SatResult::Sat
+    }
+
+    /// The ways the prover drives a solver, interleaved at random on one solver and on
+    /// solvers made from the memory of the previous one (`recycled`): clauses added between
+    /// calls, pinned variables, focused and ordinary solves under assumptions (on variables
+    /// inside or outside the focus), stopped by a conflict budget, by the propagation limit,
+    /// or by a deadline already past (as on a loaded machine, at the conflict where it is
+    /// checked), with aggressive clause-database reduction and compaction.  No call may
+    /// panic (in particular conflict analysis, see #56), an `Unsat` answer must be right,
+    /// an ordinary `Sat` answer must come with a model, and an unbounded solve afterwards
+    /// must still answer correctly.
+    #[test]
+    fn random_interleavings_of_budgets_focus_and_reuse() {
+        for (seed, iters, big) in [
+            (0x1234_5678_9abc_def1u64, 1500, false),
+            (0x5eed_0056_0056_0056, 300, true),
+        ] {
+            let mut rng = Rng(seed);
+            let mut spare: Option<Solver> = None;
+            for iter in 0..iters {
+                let nvars = if big {
+                    20 + rng.below(60) as u32
+                } else {
+                    4 + rng.below(11) as u32
+                };
+                let mut s = match spare.take() {
+                    Some(old) if rng.below(2) == 0 => Solver::recycled(old),
+                    _ => Solver::new(),
+                };
+                if rng.below(3) == 0 {
+                    s.reduce_first = 1 + rng.below(3);
+                    s.reduce_inc = rng.below(2);
+                    s.next_reduce = s.reduce_first;
+                    s.always_gc = rng.below(2) == 0;
+                }
+                let mut clauses: Vec<Vec<Lit>> = Vec::new();
+                let mixed = rng.below(2) == 0;
+                for step in 0..30 {
+                    let what = format!("seed {seed:#x} iter {iter} step {step}");
+                    let op = rng.below(8);
+                    match op {
+                        0..=2 => {
+                            for _ in 0..1 + rng.below(nvars as u64) {
+                                let c = random_clause(&mut rng, nvars, mixed);
+                                s.add_clause(&c);
+                                clauses.push(c);
+                            }
+                            continue;
+                        }
+                        3 => {
+                            s.pin(rng.below(nvars as u64) as u32);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let vars: Vec<u32> = (0..nvars).filter(|_| rng.below(3) != 0).collect();
+                    let assumptions: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
+                    let budget = if rng.below(2) == 0 { 1 + rng.below(20) } else { NO_LIMIT };
+                    if rng.below(3) == 0 {
+                        s.prop_limit = s.propagations + rng.below(40);
+                    }
+                    if rng.below(4) == 0 {
+                        // The deadline is looked at when the count of conflicts is a multiple
+                        // of 256: one of the next few.
+                        s.deadline = Some(Instant::now());
+                        s.conflicts = (s.conflicts | 0xff) - rng.below(3);
+                    }
+                    let focused = op < 6;
+                    let r = if focused {
+                        s.solve_focused(&assumptions, budget, &vars)
+                    } else {
+                        s.solve(&assumptions, budget)
+                    };
+                    s.prop_limit = u64::MAX;
+                    s.deadline = None;
+                    assert_eq!(s.decision_level(), 0, "{what}");
+                    match r {
+                        SatResult::Unsat => assert!(!oracle(nvars, &clauses, &assumptions), "{what}"),
+                        SatResult::Sat if !focused => assert!(model_ok(&s, &clauses, &assumptions), "{what}"),
+                        _ => {}
+                    }
+                }
+                let what = format!("seed {seed:#x} iter {iter} at the end");
+                let expect = oracle(nvars, &clauses, &[]);
+                match s.solve(&[], NO_LIMIT) {
+                    SatResult::Sat => assert!(expect && model_ok(&s, &clauses, &[]), "{what}"),
+                    r => assert!(r == SatResult::Unsat && !expect, "{what}"),
+                }
+                spare = Some(s);
+            }
+        }
     }
 }
