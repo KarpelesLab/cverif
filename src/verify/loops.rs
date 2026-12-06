@@ -7493,7 +7493,13 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
                     };
                     // (A place the path passed once is not shown to be in the loop's
                     // every iteration: an arm of a dispatch loop the path took on its
-                    // way out.)
+                    // way out.  Nor are relations that move guessed from a single arrival:
+                    // `i - 1` in a register is the constant 0 there, so a pairing with one
+                    // comes after one with two arrivals even where that is not a target of
+                    // a backward jump.  gcc 14 at -O2 enters `dotted_join`'s second loop
+                    // past its store of `'.'`, the target of its backward jump being the
+                    // store: only the block after the store in the source, with the address
+                    // the entry jumps to, is reached twice on the short path explored.)
                     // (A pairing that puts a store into an object of dynamic size on one side
                     // of the arrival in the source and on the other in the binary is likely
                     // the wrong block of the loop, see `dyn_store_gap`.)
@@ -7501,7 +7507,7 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
                         + 8 * dyn_store_gap(ctx, ex, block, pc, lead)
                         + order
                         + 3 * usize::from(!is_back)
-                        + 4 * usize::from(nc < 2 || nm < 2);
+                        + 8 * usize::from(nc < 2 || nm < 2);
                     // On the long path (no short one went round the loop: the binary is
                     // unrolled), a block boundary that is not a loop head comes after the
                     // unrolled pairings.

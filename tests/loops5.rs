@@ -360,7 +360,8 @@ fn dotted_join_mutants_are_rejected() {
 /// `dotted_join` with the C library's `memcpy` (`tests/corpus/dotted_join_memcpy.c`, as
 /// MicroPython's `do_import_name` has it): the length `name_data` stored in a local is kept in
 /// a register across the `memcpy` into the `alloca` block, which writes nothing outside that
-/// block (`CExec::copy_range`).
+/// block (`CExec::copy_range`).  gcc 14 at -O2 enters the second loop past its store of the
+/// `'.'`, which only a pairing with two arrivals on the path explored relates (`loop_pairs`).
 #[test]
 fn dotted_join_memcpy_is_proved() {
     let src = corpus("dotted_join_memcpy.c");
