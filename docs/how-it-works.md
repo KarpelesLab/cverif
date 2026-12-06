@@ -661,6 +661,17 @@ loop tested or assumed of the function's inputs alone (that the pointer it store
 through before the loop is apart from the fields of a global the loop reads,
 or from the constants the loop looks up: without that, every read of the
 loop could be that store's bytes).
+World memory is the same on both sides at the loop head, except in cells the
+binary stores late: where the source stores a member at every iteration and
+the binary keeps it in a register and stores it after the loop (gcc -O2's
+store sinking, `p->total += x[i]`), or drops a store before the loop that the
+loop overwrites before reading, the relation leaves the binary's cell free and
+relates the register to the source's cell. Each such cell is a guess made where
+an arrival finds the memories different, at an address that means the same at
+every arrival (built from the function's inputs and from what calls before
+the loop returned); every call, return and trap still compares all of memory,
+so the binary must have stored the right value before anything outside the
+function can read it, and a read of its own before that reads an unknown.
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the

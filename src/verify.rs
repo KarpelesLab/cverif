@@ -1794,6 +1794,32 @@ fn compare_world(
     what: &str,
     eq: &mut dyn FnMut(&mut Ctx, T, T, &str) -> R<()>,
 ) -> R<()> {
+    compare_world_besides(ctx, job, c_log, c_epoch, exposed, m, (&[], &mut None), what, eq)
+}
+
+/// A cell of memory: its address and its size in bytes.
+type Cell = (T, u8);
+
+/// `compare_world`, except that the binary's bytes in the cells `held` (address, size) are
+/// not compared: a relation at a loop head that leaves them free (see `loops::Cut::held`).
+/// Every other byte either side wrote is compared, those of a cell that may partly overlap a
+/// held one included: an entry that may overlap a held cell without being it is compared
+/// where it is apart from every held cell, and it is proved that it is either one of them or
+/// apart from all (else the comparison fails).  Only a loop head may pass held cells: every
+/// event that external code can observe (a call, a return, a trap) compares all of memory.
+/// The cell whose values differ, when they do, is left in `failed`.
+#[allow(clippy::too_many_arguments)]
+fn compare_world_besides(
+    ctx: &mut Ctx,
+    job: &Job,
+    c_log: &[Write],
+    c_epoch: u32,
+    exposed: &[Exposed],
+    m: &Machine,
+    (held, failed): (&[Cell], &mut Option<Cell>),
+    what: &str,
+    eq: &mut dyn FnMut(&mut Ctx, T, T, &str) -> R<()>,
+) -> R<()> {
     let mut seen: HashSet<(T, u8)> = HashSet::new();
     let entries: Vec<(T, u8)> = c_log
         .iter()
@@ -1803,6 +1829,37 @@ fn compare_world(
     for (addr, size) in entries {
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
+        }
+        if held.contains(&(addr, size)) {
+            continue;
+        }
+        // Under `besides`, the entry is apart from every held cell (and is compared); where
+        // it is not, it is exactly one of them (and is not).
+        let mut besides = ctx.tm.tru();
+        let mut is_held = ctx.tm.fals();
+        for &(a, s) in held {
+            let apart = held_apart(ctx, addr, size, a, s);
+            if ctx.tm.is_true(apart) {
+                continue;
+            }
+            besides = ctx.tm.and(besides, apart);
+            if s == size {
+                let same = ctx.tm.eq(addr, a);
+                is_held = ctx.tm.or(is_held, same);
+            }
+        }
+        if !ctx.tm.is_true(besides) {
+            let either = ctx.tm.or(besides, is_held);
+            if !(ctx.tm.is_true(either) || ctx.implied(either)) {
+                crate::explain::report::note_addr(addr);
+                let at = ctx.tm.show(addr);
+                return Err(Stop::Inconclusive(format!(
+                    "{what}: a {size}-byte value stored at {at} may overlap a cell the binary keeps elsewhere"
+                )));
+            }
+            if ctx.tm.is_false(besides) {
+                continue;
+            }
         }
         // (Where each side's stores through pointers of unknown target land, if they may
         // land here: see `Ctx::alias_split`.)
@@ -1846,18 +1903,49 @@ fn compare_world(
                 elsewhere = ctx.tm.or(elsewhere, inside);
             }
         }
-        if ctx.tm.is_false(elsewhere) {
-            eq(ctx, cv, bv, &what)?;
+        // (Not a held cell: see above.)
+        let apart = !ctx.tm.is_true(besides);
+        if apart {
+            ctx.pc.push(besides);
+        }
+        let r = if ctx.tm.is_false(elsewhere) {
+            eq(ctx, cv, bv, &what)
         } else if cv != bv {
             // Only required when the store did not land in an exposed local.
             let outside = ctx.tm.not(elsewhere);
             ctx.pc.push(outside);
             let r = eq(ctx, cv, bv, &what);
             ctx.pc.pop();
-            r?;
+            r
+        } else {
+            Ok(())
+        };
+        if apart {
+            ctx.pc.pop();
         }
+        if r.is_err() {
+            *failed = Some((addr, size));
+        }
+        r?;
     }
     Ok(())
+}
+
+/// The `size`-byte cell at `addr` and the `s`-byte cell at `a` share no byte (addresses wrap).
+fn held_apart(ctx: &mut Ctx, addr: T, size: u8, a: T, s: u8) -> T {
+    if let Some(d) = ctx.tm.const_diff(addr, a) {
+        let d = d as u32;
+        let apart = d >= s as u32 && d.wrapping_neg() >= size as u32;
+        return if apart { ctx.tm.tru() } else { ctx.tm.fals() };
+    }
+    let w = ctx.tm.width(addr);
+    let d1 = ctx.tm.sub(addr, a);
+    let d2 = ctx.tm.sub(a, addr);
+    let s1 = ctx.tm.konst(w, s as u64);
+    let s2 = ctx.tm.konst(w, size as u64);
+    let x = ctx.tm.ule(s1, d1);
+    let y = ctx.tm.ule(s2, d2);
+    ctx.tm.and(x, y)
 }
 
 /// World memory where both sides enter a loop that never ends and does nothing.

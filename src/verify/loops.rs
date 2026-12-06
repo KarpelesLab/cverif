@@ -209,6 +209,55 @@
 //! once it has a copy; where it fails, it is made again from the same cut points with the
 //! copies' arrivals counted by their ways in alone (`attempt`).
 //!
+//! # Cells the binary stores late
+//!
+//! A compiler may keep a variable of memory in a register across a loop and store it only
+//! later (gcc -O2's store sinking, or a store before the loop dropped because the loop
+//! stores the cell again before anything reads it), where the source stores it at every
+//! iteration.  At the loop head the source's cell then holds a value the binary has in a
+//! register while its own cell still holds an older one: world memory differs there.  The
+//! relation may therefore leave some cells of world memory free on the binary's side
+//! (`Cut::held`): at an arrival, every byte either side wrote is compared but those of the
+//! held cells (`compare_world_besides`), and the step starts with the binary's held cells
+//! holding fresh unknowns, the source's holding what world memory holds.  What the binary
+//! keeps in their place (the register) is related to the source's cell by the facts
+//! guessed as always: a machine location holding the value of an expression of the source
+//! that reads the cell (`Cand::Val`), proved by the base case and the step like any other.
+//!
+//! This is sound because it only weakens the relation, and the comparisons that matter are
+//! untouched.  The relation now says "world memory is the same on both sides except, perhaps,
+//! in the binary's held cells": every arrival of the base case and of the step is checked
+//! for exactly that, and the step starts from every state that satisfies it, since a fresh
+//! unknown stands for any contents of the binary's cell.  The induction is then the usual
+//! one.  What external code can see is compared at its events, none of which knows of held
+//! cells: a call (whose callee may read the cell), a return, a trap compare all of world
+//! memory (`compare_world`), so the binary has to have stored the right value by then, on
+//! every path of the step.  A read of the cell by the binary itself before it stores it
+//! (directly, or through a pointer that may point there) reads the unknown, from which it
+//! cannot compute what the source does: the step fails, or the read value is one the
+//! relation says nothing about, which needs nothing.  A store of either side that may
+//! overlap a held cell without being exactly it is compared where it is apart from every
+//! held cell, after proving that it is apart or exactly one of them.
+//!
+//! A held cell is named by its address, a term, that must mean the same address at every
+//! arrival of an execution: it is built from the function's inputs (the registers it was
+//! entered with, loads of world memory as it was at entry at addresses of those) and from
+//! the values calls returned on the path from the entry (`ret…`, without the suffix of a
+//! step's segment: the step's own calls name theirs apart, `Ctx::event_sym`).  A symbol of a
+//! call is then a constant of the execution, the same at every arrival: of one execution, the
+//! base case shows that its first arrival satisfies the relation for the value the call
+//! returned there, and the step, proved for every value of the symbol, that the relation
+//! with that value is kept.  (On a path of the base case that made no such call, the symbol
+//! is free and the arrival is checked for all its values, which is no weaker.)  The cells are
+//! guessed where an arrival finds world memory different, the binary's cell not stored in
+//! the segment and a register of the binary holding the source's value or one computed
+//! from the cell (`may_hold`; in a step, only while the round has refuted nothing), at most
+//! `HELD_MAX` of them, the round being run again with them as with every relation that
+//! grows.  These conditions only choose where to weaken; they carry no part of the
+//! argument above.  Never in an attempt
+//! that keeps world memory as it was (`Cut::world_same`), nor for constant time (where the
+//! binary's cell would have to be known public or secret).
+//!
 //! # What is assumed rather than guessed
 //!
 //! Every fact of the relation is a guess that the base case and the step must prove, so a
@@ -660,6 +709,9 @@ struct Cut {
     c_epoch: u32,
     m_world: Vec<Write>,
     m_epoch: u32,
+    /// Cells of world memory (address, size) whose bytes in the binary's memory the relation
+    /// leaves free: see `Cells the binary stores late` in the module comment.
+    held: Vec<(T, u8)>,
     // Facts refuted in the current round.
     // (location, which of its candidates)
     fail_c: BTreeSet<(usize, usize)>,
@@ -4102,11 +4154,19 @@ fn build_cut_in(
         // memory at every iteration, kept by the binary as read once (`items + rest->len`,
         // `parser->top - 1`, `parser->top - i - 1`; see `Cand::LinE`).  Found by term at the
         // first arrival, the expression's value a term of the location's; at the second
-        // compared as terms, or failing that on the path explored.
+        // compared as terms, or failing that on the path explored.  A location that holds
+        // such a value read from memory as it is (`parser->top` read once before a loop
+        // that pops with `i` counting down, and the top stored only after it: `parser->top
+        // - i + n` at every arrival) is one term of a sum, with a base.
+        let terms = match ctx.tm.node(mv1[i]).clone() {
+            Node::Sum(ts, _) => Some((ts, true)),
+            Node::Load(..) => Some((vec![(mv1[i], 1)].into_boxed_slice(), false)),
+            _ => None,
+        };
         if w == 32
             && ctx.tm.as_const(mv1[i]).is_none()
             && !l.cands.iter().any(|c| matches!(c, Cand::LinE(..)))
-            && let Node::Sum(ts, _) = ctx.tm.node(mv1[i]).clone()
+            && let Some((ts, sum)) = terms
         {
             let mut more: Vec<Cand> = Vec::new();
             let pinned = |ctx: &mut Ctx, t: T| ctx.tm.as_const(t).is_some() || entry_only(ctx, t);
@@ -4120,7 +4180,8 @@ fn build_cut_in(
                 let scaled = ctx.tm.scale(t, a);
                 let rest = ctx.tm.sub(mv1[i], scaled);
                 let mut found: Vec<Cand> = Vec::new();
-                if pinned(ctx, rest) {
+                // (without a base, the value itself is `Cand::Val`)
+                if sum && pinned(ctx, rest) {
                     found.push(Cand::LinE(k, a, None, rest));
                 }
                 for (j, &cj) in cv1.iter().enumerate() {
@@ -4397,6 +4458,7 @@ fn build_cut_in(
         c_epoch: c1.mem.epoch,
         m_world: m1.mem.world.clone(),
         m_epoch: m1.mem.epoch,
+        held: Vec::new(),
         fail_c: BTreeSet::new(),
         fail_m: BTreeSet::new(),
         fail_pred: false,
@@ -5228,6 +5290,119 @@ fn holds(ctx: &mut Ctx, a: T, b: T) -> bool {
     ctx.implied(e)
 }
 
+/// The most cells of world memory a cut point's relation leaves free on the binary's side.
+const HELD_MAX: usize = 4;
+
+/// May the relation of `cut` leave the binary's `s` bytes at `a` free (see `Cells the binary
+/// stores late` in the module comment), where an arrival found the two sides' differ?  The
+/// address must mean the same at every arrival of an execution (`held_addr`), and the cell
+/// be world memory that no local visible to external code may be, apart from every cell
+/// held already.  The binary must not have stored the cell in the segment, and a location
+/// (`mvals`: the machine locations' values) must hold what the source's cell does, or a
+/// value computed from what the binary read there: the value it has yet to store.  (Only a
+/// choice of where to weaken the relation: elsewhere the weaker relation would merely cost
+/// the attempt more work before it fails.)
+fn may_hold(ctx: &mut Ctx, job: &Job, cut: &Cut, end: &SegEnd, mvals: &[T], a: T, s: u8) -> bool {
+    if cut.world_same || job.ct.is_some() || cut.held.len() >= HELD_MAX || cut.held.contains(&(a, s)) {
+        return false;
+    }
+    if ctx.region(a).is_some() || !held_addr(ctx, job, a) {
+        return false;
+    }
+    if end.cx.mem.exposed.iter().any(|e| ctx.may_point_into(a, e)) {
+        return false;
+    }
+    // The binary's cell holds what it held at the start of the segment (it has not stored
+    // there since): the store it has yet to make.  (A cell it did store is no store made
+    // late: the two sides arrived at different points of their iterations.)
+    let mut b_init = super::image_init(job.image, end.m.mem.epoch, None);
+    let bv = ctx.read_world(&end.m.mem.world, a, s, &mut b_init);
+    let mut b_init = super::image_init(job.image, end.m.mem.epoch, None);
+    let before = ctx.read_world(&[], a, s, &mut b_init);
+    let fresh = match ctx.tm.node(bv) {
+        Node::Sym(id) => ctx.tm.sym_name(*id).contains(".held"),
+        _ => false,
+    };
+    if bv != before && !fresh {
+        return false;
+    }
+    let (env, epoch) = (job.env, end.cx.mem.epoch);
+    let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+    let cv = ctx.read_world(&end.cx.mem.world, a, s, &mut c_init);
+    let low = |ctx: &mut Ctx, v: T| {
+        let w = ctx.tm.width(v);
+        if w > s * 8 {
+            Some(ctx.tm.extract(v, 0, s * 8))
+        } else {
+            (w == s * 8).then_some(v)
+        }
+    };
+    let mut kept = false;
+    for &v in mvals {
+        if low(ctx, v) == Some(cv) {
+            kept = true;
+            break;
+        }
+    }
+    // (or a register found equal to it by the prover, a value computed another way; or one
+    // computed from what the binary read from the cell, the top of a stack it keeps as it
+    // was before the loop, to subtract the count popped when it stores it)
+    if !kept && ctx.tm.as_const(cv).is_none() {
+        for (i, l) in cut.m_locs.iter().enumerate() {
+            if let (Place::Reg(_), Some(v)) = (l.place, low(ctx, mvals[i]))
+                && ctx.tm.as_const(v).is_none()
+                && (load_addrs(ctx, v).contains(&a) || holds(ctx, cv, v))
+            {
+                kept = true;
+                break;
+            }
+        }
+    }
+    if !kept {
+        return false;
+    }
+    cut.held.iter().all(|&(b, n)| {
+        let apart = super::held_apart(ctx, a, s, b, n);
+        ctx.tm.is_true(apart) || ctx.implied(apart)
+    })
+}
+
+/// Is `t` an address that means the same at every arrival of an execution at a cut point:
+/// built from constants, the function's inputs (the registers and stack arguments it was
+/// entered with), loads of world memory as it was at entry (snapshot 0) at addresses built of
+/// those without a load, and the values calls on the path from the entry returned (`ret…`
+/// of the base case: a step's own calls have names of their own, see `Ctx::event_sym`)?
+fn held_addr(ctx: &Ctx, job: &Job, t: T) -> bool {
+    let mut entry: HashSet<T> = job.regs.iter().chain(job.fregs.iter()).copied().collect();
+    entry.extend(job.args.iter().copied());
+    entry.extend(job.stack_args.iter().map(|a| a.1));
+    entry.insert(job.lr0);
+    let mut seen: HashSet<T> = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        match ctx.tm.node(x) {
+            Node::Sym(id) if !entry.contains(&x) => {
+                let n = ctx.tm.sym_name(*id);
+                let call = n
+                    .strip_prefix("ret")
+                    .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && !r.contains('~'));
+                if !call {
+                    return false;
+                }
+            }
+            Node::Load(m, a) if *m != 0 || (ctx.tm.as_const(*a).is_none() && has_load(ctx, *a)) => {
+                return false;
+            }
+            _ => {}
+        }
+        crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+    }
+    true
+}
+
 /// Both sides arrived at the cut point: check every fact of the relation in the state reached.
 fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     let dyns = arrive_dyns(ctx, job, cut, end)?;
@@ -5647,16 +5822,40 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.fail_world = true;
         }
     } else {
-        compare_world(
+        let held = cut.held.clone();
+        let mut failed = None;
+        let r = compare_world_besides(
             ctx,
             job,
             &end.cx.mem.world,
             end.cx.mem.epoch,
             &end.cx.mem.exposed,
             &end.m,
+            (&held, &mut failed),
             "memory at a loop head",
             &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-        )?;
+        );
+        if let Err(e) = r {
+            // A cell the binary may store late: one more held cell, and the round again
+            // (see `Cells the binary stores late`).
+            // (Not where the prover ran out of budget: that is no difference.  And in a step
+            // only while the round has refuted nothing of the relation: a step starts from
+            // the relation as it stands, and a difference may come from a candidate the round
+            // is refuting, where weakening the relation for good would cost proofs.  The
+            // base case's paths are executions from the entry.)
+            let differ = matches!(e, Stop::Mismatch(..) | Stop::Inconclusive(_)) && (ctx.seg == 0 || !cut.refuted());
+            match failed {
+                Some((a, s)) if differ && may_hold(ctx, job, cut, end, &mvals, a, s) => {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("    held: {s} bytes at {}", ctx.tm.show(a));
+                    }
+                    cut.held.push((a, s));
+                    cut.grew = true;
+                    return Ok(());
+                }
+                _ => return Err(e),
+            }
+        }
     }
     ct_arrive(ctx, job, cut, end, &cvals);
     Ok(())
@@ -5951,6 +6150,18 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     }
     // With locals visible to external code, an unknown value may be the address of one.
     let open = !cut.exposed.is_empty() || cut.dyns.iter().any(|d| d.exposed);
+    // The binary's held cells hold anything (see `Cells the binary stores late`), written
+    // before anything else so that whatever else the relation says of the binary's memory
+    // stands where it overlaps them.
+    if !cut.world_same {
+        for (k, &(a, s)) in cut.held.iter().enumerate() {
+            let v = ctx.named_sym(&format!("{tag}.held{k}.{}", s * 8), s * 8);
+            if open {
+                ctx.mark_young(v);
+            }
+            ctx.mem_write(&mut m_mem, a, s, v);
+        }
+    }
     // Objects of dynamic size: the source's object is that of the explored arrival, the
     // binary's block is where the relation says or at an unknown place of the frame.
     let sp0 = job.regs[13];
