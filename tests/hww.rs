@@ -1266,3 +1266,51 @@ fn comparisons_as_values() {
         }
     }
 }
+
+/// A string literal passed where another unit has a longer literal beginning with the same
+/// bytes up to its terminator (KeepKey's `zx_isZxApproveLiquid`, issue #31): the source's
+/// copy is not taken inside the longer one, and the binary's own copy is the literal.  Two
+/// equal literals compared are one object, as GCC folds them.  The shorter literal passed
+/// where the source passes the longer one is a difference.
+#[test]
+fn literal_copies() {
+    for cc in [&GCC_M3, &GCC_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os"] {
+            let build = |m: &str| {
+                let d = format!("-DMUTANT={m}");
+                let units: [(&Cc, &str, &[&str]); 3] = [
+                    (cc, "literals_a.c", &[opt, &d]),
+                    (cc, "literals_b.c", &[opt]),
+                    (cc, "literals_rt.c", &["-Os"]),
+                ];
+                let image = link(&units);
+                let srcs = [corpus("literals_a.c"), corpus("literals_b.c")];
+                let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                let mut opts = Options::default();
+                opts.work_limit = 30_000;
+                opts.jobs = 2;
+                verify(&prog, &image, &opts)
+            };
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = build("0");
+            for name in ["approve_all", "approve_some", "is_approve", "same"] {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {what}\n{}",
+                    describe(&r)
+                );
+            }
+            let r = build("1");
+            assert!(
+                matches!(func(&r, "approve_all").status, Status::Mismatch(_)),
+                "{what} mutant 1\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

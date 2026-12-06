@@ -295,6 +295,22 @@ callee could reach keep their values on both sides. trezor-crypto's
 `sha256_Raw` keeps the bit count it knows across the `memcpy` of the
 left-over bytes into the buffer that follows it.
 
+### String literals
+
+A string literal of the source is located in the image: where an initialised
+pointer of the binary's data points, or else by its bytes, outside the named
+objects. Equal literals may be one object or several (C11 6.4.5p7) and the
+linker merges them, so a pointer to a literal that the source hands over (an
+argument, a result, a byte of memory a callee reads) matches any read-only
+copy of the literal's bytes, terminator included. A copy is not taken inside
+another literal's unless the two end together (one is the other's tail, as
+the linker merges strings): `"\x09\x5e\xa7\xb3"` found at the start of a longer
+literal with an embedded null (KeepKey's `zx_isZxApproveLiquid`) would be
+compared as that longer one. Equal literals located by their bytes, or not
+found in the image at all, are one object (as GCC folds `"ab" == "ab"` to 1):
+a binary that keeps two of them apart and compares their addresses is a
+`MISMATCH`, never proved both ways.
+
 ### Stack protector
 
 Code built with `-fstack-protector`, `-strong` or `-all` (GCC or

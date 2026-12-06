@@ -2353,11 +2353,15 @@ fn dyn_agree(
 }
 
 /// The bytes of the string literal a constant C-side pointer points into, from that pointer on.
+/// Of several literals located there (one may be the tail of another, or a data pointer may
+/// have placed one inside another), the longest rest: a copy of it is a copy of each.
 fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
-    env.prog.strings.iter().zip(&env.str_addr).find_map(|(s, a)| {
-        let o = addr.checked_sub((*a)?)? as usize;
-        s.get(o..).filter(|r| !r.is_empty())
-    })
+    (env.prog.strings.iter().zip(&env.str_addr))
+        .filter_map(|(s, a)| {
+            let o = addr.checked_sub((*a)?)? as usize;
+            s.get(o..).filter(|r| !r.is_empty())
+        })
+        .max_by_key(|r| r.len())
 }
 
 /// Are `c` and `b` pointers to the same string literal?  The source's pointer is where cverif

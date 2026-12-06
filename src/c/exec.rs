@@ -1593,7 +1593,14 @@ impl<'a> CEnv<'a> {
         // the binary's copy of that object points, provided the source's bytes are there.  Any
         // other literal is looked up by content, outside the named objects (an object may hold
         // the same bytes without being the literal); the comparison of pointer values later
-        // accepts any read-only copy of the same bytes, so the choice among copies is immaterial.
+        // accepts any read-only copy of the same bytes (equal literals may be one object or
+        // several, C11 6.4.5p7, and the linker merges them), so the choice among copies is
+        // immaterial, but for one thing: a copy is not taken inside another literal's copy
+        // unless the two end together (the shorter is the longer's tail, as the linker
+        // merges strings).  Inside, the address would hold two literals that differ after
+        // the shorter one's terminator (`"\x09\x5e\xa7\xb3"` at the start of a longer literal
+        // with the same first bytes, KeepKey's `zx_isZxApproveLiquid`), and a pointer there
+        // could only be compared as the longer.  (So the longer literals are placed first.)
         let mut str_addr: Vec<Option<u32>> = vec![None; prog.strings.len()];
         let mut data_notes: Vec<String> = Vec::new();
         for (i, g) in prog.globals.iter().enumerate() {
@@ -1631,7 +1638,21 @@ impl<'a> CEnv<'a> {
         };
         // (The same literal occurs once per translation unit that includes its header.)
         let mut placed: HashMap<&[u8], Option<u32>> = HashMap::new();
-        for (i, lit) in prog.strings.iter().enumerate() {
+        // The copies taken so far, by start: their ends.
+        let mut spans: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+        for (i, a) in str_addr.iter().enumerate() {
+            if let Some(a) = *a {
+                spans
+                    .entry(a)
+                    .or_default()
+                    .push(a.saturating_add(prog.strings[i].len() as u32));
+            }
+        }
+        let longest = prog.strings.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
+        let mut order: Vec<usize> = (0..prog.strings.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(prog.strings[i].len()));
+        for i in order {
+            let lit = &prog.strings[i];
             if str_addr[i].is_some() || lit.is_empty() {
                 continue;
             }
@@ -1639,17 +1660,27 @@ impl<'a> CEnv<'a> {
                 str_addr[i] = *a;
                 continue;
             }
+            let n = lit.len() as u32;
+            // [a, a + n) overlaps no copy taken but one that ends with it.
+            let apart = |a: u32| {
+                let end = a.saturating_add(n);
+                (spans.range(a.saturating_sub(longest)..end))
+                    .all(|(&s, ends)| ends.iter().all(|&e| e <= a || s >= end || e == end))
+            };
             str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
                 let mut from = 0;
                 while let Some(o) = find_bytes(&seg.data[from..], lit) {
                     let a = seg.addr + (from + o) as u32;
-                    if !in_object(a) {
+                    if !in_object(a) && apart(a) {
                         return Some(a);
                     }
                     from += o + 1;
                 }
                 None
             });
+            if let Some(a) = str_addr[i] {
+                spans.entry(a).or_default().push(a + n);
+            }
             placed.insert(&lit[..], str_addr[i]);
         }
         crate::timing::mark("environment: string literals");
@@ -4491,7 +4522,14 @@ impl<'a> CExec<'a> {
         if let Some(a) = self.env.str_addr[s as usize] {
             return ctx.tm.konst(32, a as u64);
         }
-        // Not found in the image: a private object holding the literal's bytes.
+        // Not found in the image: a private object holding the literal's bytes, the same for
+        // every literal with the same bytes (equal literals may be one object, C11 6.4.5p7,
+        // and are taken to be, as those found in the image are: GCC folds `"ab" == "ab"` to 1).
+        let strings = &self.prog().strings;
+        let s = strings
+            .iter()
+            .position(|x| *x == strings[s as usize])
+            .map_or(s, |c| c as u32);
         let base = ctx.private_base(&format!("&str#{s}"));
         self.str_bases.insert(base, s);
         if self.strs_ready.insert(s) {
