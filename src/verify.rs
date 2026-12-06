@@ -99,6 +99,9 @@ pub struct Options {
     /// (`sym::CONTRACT_*`): a difference found without contraction is reported only if no
     /// plan proves the function (see `verify_function`).
     contract: u8,
+    /// (Set by the verifier.)  The entry stack pointer is a multiple of `2^bits` plus
+    /// `phase` (see `verify_function`): (bits, phase).
+    sp_phase: Option<(u8, u32)>,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -139,6 +142,7 @@ impl Default for Options {
             ct_spec: None,
             defer_library: false,
             contract: crate::sym::CONTRACT_NONE,
+            sp_phase: None,
         }
     }
 }
@@ -5645,6 +5649,150 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
     format!("floating-point contraction allowed ({})", mode.flag())
 }
 
+/// Verify a function: see `verify_contracted`, and below for the stack pointer's low bits.
+fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let first = verify_contracted(prog, image, env, fid, opts);
+    if !matches!(
+        first.report.status,
+        Status::Mismatch(_) | Status::Inconclusive(_) | Status::Unsupported(_)
+    ) || opts.sp_phase.is_some()
+        || opts.dump != 0
+    {
+        return first;
+    }
+    let Some(bits) = realigns(image, env, fid, opts) else {
+        return first;
+    };
+    // The procedure call standard keeps the stack pointer a multiple of 8 at a public
+    // interface, no more: a local aligned on 16 bytes or more is placed by rounding a
+    // stack address down at run time (`bic rN, rN, #15`), and where it lands relative to
+    // the entry stack pointer depends on the bits of that pointer above bit 2.  So the
+    // function is verified once for each value those bits can have, the stack pointer being
+    // a multiple of `2^bits` plus 0, 8, ..., `2^bits - 8`: in each case the local is at a
+    // fixed place in the frame.  The cases together are every stack pointer the
+    // convention allows, so the function is proved if each case is, and a difference in
+    // one is a difference.
+    let cases = 1u32 << (bits - 3);
+    let mut out: Option<FuncOutcome> = None;
+    let mut assumes: Vec<String> = Vec::new();
+    let mut cost = (
+        first.report.millis,
+        first.report.sat_calls,
+        first.report.conflicts,
+        first.report.work,
+    );
+    for k in 0..cases {
+        let o = verify_contracted(
+            prog,
+            image,
+            env,
+            fid,
+            &Options {
+                sp_phase: Some((bits, 8 * k)),
+                ..opts.clone()
+            },
+        );
+        cost = (
+            cost.0 + o.report.millis,
+            cost.1 + o.report.sat_calls,
+            cost.2 + o.report.conflicts,
+            cost.3 + o.report.work,
+        );
+        let proved = o.report.status == Status::Proved;
+        for a in &o.report.assumes {
+            if !assumes.contains(a) {
+                assumes.push(a.clone());
+            }
+        }
+        if !proved {
+            // (A case not proved gives the verdict: a difference, or an open question,
+            // which the first verdict, found without the cases, does not settle either.)
+            out = Some(o);
+            break;
+        }
+        out.get_or_insert(o);
+    }
+    let mut out = out.unwrap_or(first);
+    if out.report.status == Status::Proved {
+        out.report.assumes = assumes;
+    }
+    (
+        out.report.millis,
+        out.report.sat_calls,
+        out.report.conflicts,
+        out.report.work,
+    ) = cost;
+    out
+}
+
+/// The number of low bits of the stack pointer the function rounds a stack address down
+/// to (4 to 6: a local aligned on 16 to 64 bytes), if its code does that: a `bic` of the
+/// low bits, an `and` with their complement, a `bfc` of them, or a logical shift right
+/// followed by a shift left by the same amount.  (It only chooses the functions the
+/// verifier splits on the bits of the stack pointer, which is sound whatever it says: see
+/// `verify_function`.)
+fn realigns(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Option<u8> {
+    use crate::thumb::decode::{DpOp, Op, Operand, Shift, decode};
+    let sym = (opts.at.or(env.func_addr[fid as usize])).and_then(|a| image.func_at(a))?;
+    let start = sym.addr & !1;
+    let end = start.saturating_add(sym.size.min(1 << 16));
+    let mut best = 0u8;
+    let mut shifted = Vec::new();
+    let mut pc = start;
+    while pc < end {
+        let Some(bytes) = image.read(pc, 4).or_else(|| image.read(pc, 2)) else {
+            break;
+        };
+        let Some(insn) = decode(bytes, pc, false) else {
+            pc += 2;
+            continue;
+        };
+        if let Op::Bfc { lsb: 0, width, .. } = insn.op
+            && (4..=6).contains(&width)
+        {
+            best = best.max(width);
+        }
+        if let Op::Dp { op, src, rd, .. } = insn.op {
+            let k = match (op, src) {
+                (DpOp::Bic, Operand::Imm { value, .. }) if value.wrapping_add(1).is_power_of_two() => {
+                    value.trailing_ones() as u8
+                }
+                (DpOp::And, Operand::Imm { value, .. }) if (!value).wrapping_add(1).is_power_of_two() => {
+                    (!value).trailing_ones() as u8
+                }
+                // (The register a shift right by `amount` wrote, shifted back left.)
+                (
+                    DpOp::Mov,
+                    Operand::Reg {
+                        shift: Shift::Lsr,
+                        amount,
+                        ..
+                    },
+                ) => {
+                    if let Some(rd) = rd {
+                        shifted.push((rd, amount));
+                    }
+                    0
+                }
+                (
+                    DpOp::Mov,
+                    Operand::Reg {
+                        shift: Shift::Lsl,
+                        amount,
+                        rm,
+                    },
+                ) if shifted.contains(&(rm, amount)) => amount,
+                _ => 0,
+            };
+            if (4..=6).contains(&k) {
+                best = best.max(k);
+            }
+        }
+        pc += insn.len as u32;
+    }
+    (best >= 4).then_some(best)
+}
+
 /// Verify a function; where the source run as written (every product rounded on its own)
 /// differs from the binary and the source has expressions the build lets the compiler
 /// contract (C11 6.5p8), run it again with the products fused (see `CExec::contraction`):
@@ -5654,8 +5802,9 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
 /// infinite, which the prover cannot see through functions it knows nothing about.)  As for
 /// the orders of evaluation, a difference is one under every plan, and a plan under which
 /// nothing could be decided leaves the question open.
-fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+fn verify_contracted(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let outer = CONTRACT_SEEN.with(|m| m.replace(0));
+
     let mut first = verify_orders(prog, image, env, fid, opts);
     let seen = CONTRACT_SEEN.with(|m| m.replace(outer));
     if !matches!(first.report.status, Status::Mismatch(_) | Status::Inconclusive(_))
@@ -6510,6 +6659,15 @@ fn verify_attempt(
         regs[9] = ctx.tm.konst(32, sb as u64);
     }
     regs[13] = ctx.private_base("SP0");
+    // (One case of the low bits of the stack pointer: see `verify_function`.)
+    let sp_bits = match opts.sp_phase {
+        Some((bits, phase)) => {
+            ctx.tm.set_aligned(regs[13], bits);
+            regs[13] = ctx.tm.add_const(regs[13], phase as u64);
+            bits
+        }
+        None => 3,
+    };
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
     let fregs: [T; 32] = std::array::from_fn(|i| ctx.named_sym(&format!("s{i}"), 32));
@@ -6542,7 +6700,9 @@ fn verify_attempt(
         };
         pre.push(ctx.tm.and(c1, c2));
     }
-    ctx.tm.set_aligned(regs[13], 3);
+    if sp_bits == 3 {
+        ctx.tm.set_aligned(regs[13], 3);
+    }
     // Nor is it in read-only memory of the image (code, constants): the frame is written.
     // (A pointer into a table of constants is then not a pointer into a local: see
     // `Ctx::stack_facts`.)

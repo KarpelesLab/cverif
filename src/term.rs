@@ -921,6 +921,19 @@ impl Terms {
 
     pub fn scale(&mut self, a: T, c: u64) -> T {
         let w = self.width(a);
+        // `(x >> k) << k` is `x & ~(2^k - 1)`: rounded down as `and` rounds it down (a
+        // multiple plus a constant), so that the two ways a machine clears low bits meet.
+        if c.is_power_of_two()
+            && c > 1
+            && let Node::ZExt(e) = *self.node(a)
+            && let Node::Extract(x, k) = *self.node(e)
+            && 1u64 << k == c
+            && self.width(x) == w
+            && k as u32 + self.width(e) as u32 == w as u32
+            && let Some(r) = self.round_down(x, mask(k))
+        {
+            return r;
+        }
         let (ta, ka) = self.linear(a);
         let ta = ta.into_iter().map(|(t, x)| (t, x.wrapping_mul(c))).collect();
         self.mk_sum(w, ta, ka.wrapping_mul(c))
@@ -1872,18 +1885,8 @@ impl Terms {
             // High mask: clearing the low k bits is (x >> k) << k.
             let inv = !c & mask(w);
             if inv & inv.wrapping_add(1) == 0 {
-                // Rounding down a known multiple plus a constant: `(x + k) & ~m` is
-                // `x + (k & ~m)` when the low bits of `x` are zero.
-                if self.known_zero(a, 0) & inv == inv {
-                    return a;
-                }
-                if let Node::Sum(_, k0) = *self.node(a)
-                    && k0 & inv != 0
-                {
-                    let rest = self.add_const(a, (k0 & inv).wrapping_neg());
-                    if self.known_zero(rest, 0) & inv == inv {
-                        return rest;
-                    }
+                if let Some(r) = self.round_down(a, inv) {
+                    return r;
                 }
                 let k = inv.count_ones() as u8;
                 let hi = self.extract(a, k, w - k);
@@ -1903,6 +1906,24 @@ impl Terms {
         }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         self.intern(Node::And(a, b), w)
+    }
+
+    /// `a & !low` for a mask `low` of the low bits, where that is `a` itself or `a` less the
+    /// low bits of its constant: rounding down a known multiple plus a constant,
+    /// `(x + k) & ~m` is `x + (k & ~m)` when the low bits of `x` are zero.
+    fn round_down(&mut self, a: T, low: u64) -> Option<T> {
+        if self.known_zero(a, 0) & low == low {
+            return Some(a);
+        }
+        if let Node::Sum(_, k0) = *self.node(a)
+            && k0 & low != 0
+        {
+            let rest = self.add_const(a, (k0 & low).wrapping_neg());
+            if self.known_zero(rest, 0) & low == low {
+                return Some(rest);
+            }
+        }
+        None
     }
 
     #[track_caller]
@@ -2732,6 +2753,15 @@ impl Terms {
             if h == 0 {
                 return self.zext(lo, w);
             }
+        }
+        // `x[w-1:k] :: 0` is `x & ~(2^k - 1)`: rounded down as in `scale`.
+        if self.as_const(lo) == Some(0)
+            && let Node::Extract(x, k) = *self.node(hi)
+            && k == wl
+            && self.width(x) == w
+            && let Some(r) = self.round_down(x, mask(k))
+        {
+            return r;
         }
         match (self.node(hi).clone(), self.node(lo).clone()) {
             (Node::Extract(x, l1), Node::Extract(y, l0)) if x == y && l1 == l0 + wl => {

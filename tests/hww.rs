@@ -1453,6 +1453,34 @@ fn copies_miss_what_no_pointer_reaches() {
     }
 }
 
+/// Locals aligned on 16 or 32 bytes, more than the 8 the procedure call standard keeps the
+/// stack pointer to (ed25519-donna's `ALIGN(16)`), which the compilers place by rounding a
+/// stack address down at run time (`bic`, `bfc`, or shifts right and left): proved, the
+/// function being verified for each value of the stack pointer's low bits; a wrong fill is
+/// a difference.
+#[test]
+fn locals_realigned_at_run_time() {
+    let src = corpus("realign.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=1"]), &src);
+            assert!(
+                matches!(func(&r, "sign").status, Status::Mismatch(_)),
+                "{what} mutant\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// No object wraps around the end of the address space or ends with its last byte:
 /// `memcpy` and `memset` written as loops that compare the pointer with the end of the
 /// block, checked against the C library's contract, are not given a block at 0xffffffff

@@ -38,7 +38,11 @@ and at every call to an external function — cverif proves that:
 
 The stack the function runs on is 8-byte aligned at entry, more than a
 megabyte away from both ends of the address space, and not in read-only
-memory of the image (code and constants).
+memory of the image (code and constants). A function whose code rounds a stack
+address down to place a local aligned on 16 to 64 bytes (`bic rN, rN, #15`,
+`bfc`, or a shift right and left) and is not proved as it is, is verified once
+for each value the stack pointer's bits above bit 2 can have up to that
+alignment; it is proved if every case is.
 
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
