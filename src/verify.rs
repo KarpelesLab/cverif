@@ -5952,15 +5952,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                                 ));
                             }
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
-                            {
-                                // Two inputs that take this path and give the binary different
-                                // results: the prover tries the inputs it has seen before
-                                // anything else, and a wrong result often shows on one of them.
-                                // A probe on a small budget; its answer is not used.
-                                let full = std::mem::replace(&mut ctx.prover.budget, 2_000);
-                                let _ = ctx.unique_value(m.regs[0]);
-                                ctx.prover.budget = full;
-                            }
                             if float {
                                 prove_eq_as(ctx, expect, m.regs[0], "return value", true)?;
                             } else {
