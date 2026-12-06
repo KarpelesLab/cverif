@@ -24,9 +24,12 @@ Supported: labels, numeric local labels, `.` (the location counter: `b .`,
 `bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
 `.equ`/`.set`, absolute expressions as GNU as evaluates them (`#~7`,
 `#(1 << 4) | 3`: numbers and `.equ` names with unary `- + ~`, parentheses and
-`* / % << >> | & ^ ! + -` by GNU as's precedence), the data directives
-(`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii .asciz
-.string`), `.align .balign .p2align`, `.pool .ltorg`, the directives that
+`* / % << >> | & ^ ! + -` by GNU as's precedence; an immediate the written
+instruction cannot encode is the opposite instruction's, as GNU as makes it:
+`and r0, r0, #~7` is `bic r0, r0, #7`, `add r0, r0, #-4` is `sub r0, r0, #4`,
+likewise `orr`/`orn`, `mov`/`mvn`, `adc`/`sbc` and `cmp`/`cmn`), the data
+directives (`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii
+.asciz .string`, and `. = . + n`, n zero bytes), `.align .balign .p2align`, `.pool .ltorg`, the directives that
 emit nothing (`.thumb_set` among them), GNU macros (`.macro name params` /
 `.endm` with `p:req`, `p:vararg` and `p=default` parameters, positional and
 keyword arguments, `\p`, `\()` and `\@` in the body, `.exitm`, `.purgem`,

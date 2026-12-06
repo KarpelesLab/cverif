@@ -498,3 +498,75 @@ table:
         describe(&r)
     );
 }
+
+/// An immediate GNU as cannot encode in the instruction written is encoded in the opposite
+/// one (`and r0, r0, #~7` is `bic r0, r0, #7`; `add r0, r0, #-4` is `sub r0, r0, #4`), as in
+/// libsecp256k1's field arithmetic and Trezor's header (issue #21); `. = . + n` is n zero
+/// bytes.  The opposite instruction where as keeps the written one (both immediates
+/// encodable), another value, or non-zero bytes are differences.
+#[test]
+fn immediates_as_substitutes_and_location_assignments() {
+    if !have_gcc() {
+        return;
+    }
+    let ops = [
+        "and r0, r0, #~7",
+        "ands r0, r0, #~7",
+        "orr r0, r0, #~7",
+        "bic r0, r0, #~7",
+        "mov r0, #~7",
+        "mvn r0, #~7",
+        "add r0, r0, #-4",
+        "adds r0, #-4",
+        "sub r0, r0, #-4",
+        "subs r0, #-4",
+        "cmp r0, #-4",
+        "cmn r0, #-4",
+        "adc r0, r0, #~7",
+        "sbc r0, r0, #~7",
+        "add r0, r0, #-0xfff",
+        "sub sp, sp, #-8",
+        "ldr r0, [r1, #2*4]",
+        "and r0, r0, #0x00ff00ff",
+    ];
+    let mut text = String::from(".syntax unified\n.thumb\n.text\n");
+    for (i, op) in ops.iter().enumerate() {
+        text.push_str(&format!(
+            "  .global f{i}\n  .type f{i}, %function\nf{i}:\n  {op}\n  bx lr\n  . = . + 2\n  .size f{i}, . - f{i}\n"
+        ));
+    }
+    let image = build(&text, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("subst.s", &text)]);
+    for (i, op) in ops.iter().enumerate() {
+        assert_eq!(*status(&r, &format!("f{i}")), Status::Proved, "{op}\n{}", describe(&r));
+    }
+    assert_eq!(r.bin.0, r.bin.1, "every byte is accounted for\n{}", describe(&r));
+    for (from, to, f) in [
+        ("and r0, r0, #~7", "bic r0, r0, #3", "f0"),
+        ("and r0, r0, #~7", "and r0, r0, #7", "f0"),
+        ("ands r0, r0, #~7", "bic r0, r0, #7", "f1"),
+        ("orr r0, r0, #~7", "orn r0, r0, #6", "f2"),
+        ("mov r0, #~7", "mov r0, #7", "f4"),
+        ("add r0, r0, #-4", "sub r0, r0, #-4", "f6"),
+        ("cmp r0, #-4", "cmp r0, #4", "f10"),
+        ("adc r0, r0, #~7", "sbc r0, r0, #6", "f12"),
+        ("adc r0, r0, #~7", "adc r0, r0, #7", "f12"),
+        ("sub sp, sp, #-8", "sub sp, sp, #8", "f15"),
+        ("ldr r0, [r1, #2*4]", "ldr r0, [r1, #4]", "f16"),
+        // (Both encodable: as keeps the `and`, a `bic` is not what it makes of the source.)
+        ("and r0, r0, #0x00ff00ff", "bic r0, r0, #0xff00ff00", "f17"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "`{from}`");
+        let image = build(&text.replacen(from, to, 1), "s", &["-mcpu=cortex-m3"]);
+        let r = check(&image, &no_c(), &[("subst.s", &text)]);
+        assert!(
+            matches!(status(&r, f), Status::Mismatch(_)),
+            "`{from}` -> `{to}`: {f}\n{}",
+            describe(&r)
+        );
+    }
+    // Bytes other than zeros where the location counter moves on.
+    let image = build(&text.replacen(". = . + 2", ".byte 0, 1", 1), "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("subst.s", &text)]);
+    assert!(matches!(status(&r, "f0"), Status::Mismatch(_)), "{}", describe(&r));
+}

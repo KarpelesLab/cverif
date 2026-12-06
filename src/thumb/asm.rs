@@ -1616,6 +1616,28 @@ pub fn parse(text: &str) -> Result<Source, String> {
                 p.equs.insert(name.trim().to_string(), v);
                 continue;
             }
+            // `. = . + n` moves the location counter on by n bytes, which GNU as fills with
+            // zeros (as `.space n`; `.org` and `. = absolute` are a place, not handled here).
+            if let Some((name, v)) = s.split_once('=')
+                && name.trim() == "."
+            {
+                let Some(n) = v
+                    .trim()
+                    .strip_prefix('.')
+                    .and_then(|x| x.trim_start().strip_prefix('+'))
+                else {
+                    push(Item::Section);
+                    continue;
+                };
+                let n = p.imm(n).map_err(&fail)?;
+                if n > 4096 {
+                    return Err(fail("too large".into()));
+                }
+                for _ in 0..n {
+                    push(Item::Data(1, Val::Imm(0)));
+                }
+                continue;
+            }
             if let Some(d) = lower.strip_prefix('.') {
                 match d {
                     "syntax" => out.unified |= rest.eq_ignore_ascii_case("unified"),
@@ -1863,6 +1885,69 @@ fn canon(op: Op) -> Op {
         },
         o => o,
     }
+}
+
+/// Whether `v` is a Thumb-2 modified immediate (ThumbExpandImm: `0x000000XY`, `0x00XY00XY`,
+/// `0xXY00XY00`, `0xXYXYXYXY`, or `1bcdefgh` rotated right by 8 to 31).
+fn modified_imm(v: u32) -> bool {
+    let b = v & 0xff;
+    v < 0x100
+        || v == (b << 16 | b)
+        || v == (v >> 8 & 0xff) * 0x0100_0100
+        || v == b * 0x0101_0101
+        || (8..32).any(|r| (0x80..0x100).contains(&v.rotate_left(r)))
+}
+
+/// The instruction GNU as emits in place of `op` when `op`'s immediate has no encoding:
+/// `and`↔`bic`, `orr`↔`orn`, `mov`↔`mvn`, `adc`↔`sbc` with the complement of the immediate,
+/// `add`↔`sub` and `cmp`↔`cmn` with its negation (tc-arm.c, `thumb32_negate_data_op` and the
+/// Thumb `add`/`sub` fix-ups).
+///
+/// Why accepting it keeps the comparison exact: a statement of an assembly source means the
+/// instruction GNU as makes of it, and as makes this one only when the written immediate fits
+/// no encoding of the written instruction (a modified immediate; for `add`/`sub` without `s`
+/// also the 12 bits of `addw`/`subw`; for `mov` without `s` the 16 bits of `movw`), so the
+/// substitute is never accepted where as would have kept the written instruction.  The two
+/// compute the same result in every case (x & v = x & ~~v; x + v = x - (-v); x + v + C =
+/// x - ~v - !C; with the same flags apart from the carry of the logical ones, which as takes
+/// from the immediate it encodes).  `tst`, `teq`, `eor` and `rsb` have no substitute.
+fn as_substitute(op: Op) -> Option<Op> {
+    let Op::Dp {
+        op: dp,
+        s,
+        rd,
+        rn,
+        src: Operand::Imm { value: v, .. },
+    } = op
+    else {
+        return None;
+    };
+    let fits = modified_imm(v)
+        || (!s && matches!(dp, DpOp::Add | DpOp::Sub) && v <= 0xfff)
+        || (!s && dp == DpOp::Mov && v <= 0xffff);
+    if fits {
+        return None;
+    }
+    let (alt, w) = match dp {
+        DpOp::And if rd.is_some() => (DpOp::Bic, !v),
+        DpOp::Bic => (DpOp::And, !v),
+        DpOp::Orr => (DpOp::Orn, !v),
+        DpOp::Orn => (DpOp::Orr, !v),
+        DpOp::Mov => (DpOp::Mvn, !v),
+        DpOp::Mvn => (DpOp::Mov, !v),
+        DpOp::Adc => (DpOp::Sbc, !v),
+        DpOp::Sbc => (DpOp::Adc, !v),
+        DpOp::Add => (DpOp::Sub, v.wrapping_neg()),
+        DpOp::Sub => (DpOp::Add, v.wrapping_neg()),
+        _ => return None,
+    };
+    Some(Op::Dp {
+        op: alt,
+        s,
+        rd,
+        rn,
+        src: Operand::Imm { value: w, carry: None },
+    })
 }
 
 /// The instruction without its target or literal address, and that address.
@@ -2113,6 +2198,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                     _ => None,
                 };
                 let same = have == want
+                    || (target.is_none() && sym.is_none() && as_substitute(want).map(canon) == Some(have))
                     || (lenient_s && insn.len == 2 && it_left == 0 && (have == with_s(want) || Some(have) == low_mov));
                 if !same || target.is_some() != sym.is_some() {
                     return Err(Fail::Differs(format!(
@@ -2423,6 +2509,34 @@ mod tests {
             ".macro m x:frob\n .endm\n".into(),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `modified_imm` is exactly the set of values ThumbExpandImm makes.
+    #[test]
+    fn modified_immediates() {
+        let all: std::collections::HashSet<u32> = (0..4096u32)
+            .map(|imm12| {
+                let b = imm12 & 0xff;
+                match imm12 >> 8 {
+                    0 => b,
+                    1 => b << 16 | b,
+                    2 => b << 24 | b << 8,
+                    3 => b * 0x0101_0101,
+                    _ => (0x80 | (imm12 & 0x7f)).rotate_right(imm12 >> 7),
+                }
+            })
+            .collect();
+        let mut x = 0x1234_5678u32;
+        for i in 0..200_000u32 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // (random values, values of the set, and values one bit away from them)
+            let v = match i % 3 {
+                0 => x,
+                1 => *all.iter().nth((x % 4096) as usize).unwrap_or(&0),
+                _ => all.iter().nth((x % 4096) as usize).unwrap_or(&0) ^ (1 << (x >> 27)),
+            };
+            assert_eq!(modified_imm(v), all.contains(&v), "{v:#x}");
         }
     }
 }
