@@ -705,10 +705,26 @@ fn callee_heads_mutants_are_rejected() {
         let Some(obj) = c.compile_src(&src, n) else {
             return Vec::new();
         };
-        let r = check_src(&obj, &src, Some(name));
+        // Mutant 4 is checked on the whole file (see below), the others on their function.
+        let r = check_src(&obj, &src, if n == 4 { None } else { Some(name) });
         let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
         match &f.status {
             Status::Mismatch(_) => Vec::new(),
+            // Mutant 4 changes `strchr`, which a build may call from `strstr` instead of having
+            // it inline: `strstr` is then proved only modulo `strchr`, whose own verdict is
+            // the mismatch.  Checked on the whole file: the caller must not be proved
+            // unconditionally, and some function must be a mismatch.
+            Status::Proved if n == 4 => {
+                let mismatch = r.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_)));
+                if f.unconditional || !mismatch {
+                    vec![format!(
+                        "mutant 4 ({name}) {}: proved, unconditional {}, a mismatch found {}",
+                        c.name, f.unconditional, mismatch
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
             s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
         }
     });
