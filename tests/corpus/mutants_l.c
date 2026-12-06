@@ -218,3 +218,20 @@ unsigned ml_deep_count(unsigned x) {
     }
     return steps;
 }
+
+/* 25: an inner loop that differs from its third round on, in late rounds of the outer loop:
+   a path of the outer loop's induction that stops at its third arrival at the inner loop,
+   before the inner loop has a cut point, is not a path explored to its end */
+unsigned ml_deep_nested(const unsigned char *const *rows, unsigned n) {
+    unsigned s = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned char *r = rows[i];
+        for (unsigned j = 0; r[j] != 0; j++)
+#if MUTANT == 25
+            s += i >= 100 && j >= 2 ? r[j] + 1u : r[j];
+#else
+            s += r[j];
+#endif
+    }
+    return s;
+}

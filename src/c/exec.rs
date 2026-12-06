@@ -2477,6 +2477,10 @@ pub struct Site {
 /// are identified as `block | chain << CHAIN_SHIFT`, where `chain` indexes `CExec::cut_chains`.
 pub const CHAIN_SHIFT: u32 = 20;
 
+/// Why a path that went round a loop without a cut point a third time was stopped (see
+/// `CExec::revisited`).
+pub const UNROLLED: &str = "a loop without a cut point gone round again";
+
 /// The call stack (index into `CExec::cut_chains`) of cut point `at`: 0 for a point of the
 /// outermost function.  (A point inside a block, `point`, has its statement above the block
 /// and the call stack.)
@@ -8716,6 +8720,23 @@ impl<'a> CExec<'a> {
                 _ => None,
             };
             if let Some(id) = here {
+                // A third arrival at the loop recorded in `revisited`, with a branch decided
+                // since the second: the path goes round a loop whose exit test forks, which
+                // unrolling ends only at the depth limit, and each further round costs more
+                // than the one before (its terms and the conditions of its accesses grow).
+                // The path stops here as it would at that limit, and `loops::attempt` does
+                // with it what it does there (a cut point for the loop, from the second
+                // arrival).  Only the search is cut short: a path stopped is never one
+                // explored to its end (every consumer handles it as one out of depth, see
+                // `loops::out_of_depth`), so the stop saves work and nothing else: what it
+                // lets be proved within the budget, a larger budget proves without it.
+                if !skip_cut
+                    && let Some((r, at)) = self.revisited
+                    && r == id
+                    && ctx.pos > at
+                {
+                    return Err(Stop::Truncated(UNROLLED.into()));
+                }
                 if !skip_cut && self.revisited.is_none() && self.revisit_watch.contains(&id) {
                     if self.revisit_seen.contains(&id) {
                         self.revisited = Some((id, ctx.pos));

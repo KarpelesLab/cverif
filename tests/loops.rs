@@ -258,6 +258,7 @@ const DEEP_MUTANTS: &[(u32, &str)] = &[
     (22, "ml_deep_strlen"),
     (23, "ml_deep_calls"),
     (24, "ml_deep_count"),
+    (25, "ml_deep_nested"),
 ];
 
 fn run_mutants(mutants: &[(u32, &str)], judge: impl Fn(&Status) -> bool + Sync, what: &str) {

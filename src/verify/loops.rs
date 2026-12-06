@@ -144,7 +144,7 @@
 
 use super::*;
 use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
-use crate::c::exec::{CHAIN_SHIFT, CutSnap, Site, cut_chain};
+use crate::c::exec::{CHAIN_SHIFT, CutSnap, Site, UNROLLED, cut_chain};
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
@@ -206,7 +206,9 @@ impl Failure {
             Stop::Truncated(w) if w.contains("did not stabilise") => {
                 Failure::new("no-relation", format!("{w} ({place})"), rank)
             }
-            Stop::Truncated(w) if w.contains("branch depth") || w.contains("too many paths") => {
+            // (A path stopped going round a loop without a cut point again stands for one
+            // that would have run out of depth there: see `CExec::revisited`.)
+            Stop::Truncated(w) if out_of_depth(w) || w.contains("too many paths") => {
                 Failure::new("body-too-large", format!("{w} ({place})"), rank)
             }
             Stop::Truncated(w) => Failure::new("budget", format!("{w} ({place})"), rank),
@@ -5405,6 +5407,14 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
 /// Most branch decisions a path of an attempt may make (see `attempt_in`).
 const DEPTH_MAX: usize = 48;
 
+/// Did a path stop because it ran out of depth: at the branch depth limit, or at its third
+/// arrival at a loop without a cut point (`c::exec::UNROLLED`), which stands for a path that
+/// would have gone round that loop until the limit?  Every consumer in this module treats
+/// the two alike.  Neither is a path explored to its end: no proof is ever taken from it.
+fn out_of_depth(w: &str) -> bool {
+    w.contains("branch depth") || w == UNROLLED
+}
+
 /// Most cut points an attempt may have, those added to it included (see `Lazy`).
 const LAZY_MAX: usize = 96;
 
@@ -5857,7 +5867,7 @@ fn attempt(
     let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
-        && (w.contains("branch depth") || w.contains("too many paths"))
+        && (out_of_depth(w) || w.contains("too many paths"))
         && chains.crowded.borrow().len() < 2
     {
         chains.crowded.borrow_mut().push((fresh.clone(), cuts.clone()));
@@ -6168,7 +6178,7 @@ fn attempt_in(
                 // only chooses where a cut point is guessed: the cut point added is checked as
                 // every other, see `Lazy`.)
                 let returned = matches!(&r, Err(Stop::Unsupported(w)) if w.ends_with("the binary returns where the source reaches a loop head"));
-                if (returned || matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit"))
+                if (returned || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)))
                     && !eager
                     && lazy_ok(job, chains)
                     && let Some((block, at, pc, back_at)) = job.copy_miss.get()
@@ -6191,7 +6201,7 @@ fn attempt_in(
                 // a long body (an interpreter's exception handler), explored again with more
                 // depth, up to a bound.  (The depth only bounds the work: every path still
                 // has to arrive or leave correctly.)
-                if matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit")
+                if matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w))
                     && job.revisited.get().is_none()
                     && depth < DEPTH_MAX
                     && ctx.check_deadline().is_ok()
