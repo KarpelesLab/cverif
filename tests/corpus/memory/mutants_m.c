@@ -698,3 +698,81 @@ void *mm_escaped_slot(const struct mm_cls *c) {
     return v;
 #endif
 }
+
+/* 54-57: a structure reached through a pointer obtained after a local's address was given
+ * away.  The local is that structure's object only if its declared type can hold the
+ * structure: a structure local (54) or a union with a member of that type (55) may be, so a
+ * binary that does not read the member again after storing to the local is wrong where the
+ * pointer points at the local, and so is one that does not read an element again where the
+ * local is an array of the structures (57); an array of two pointers (56) cannot hold the
+ * structure, and a binary that reads the wrong member is wrong anyway. */
+struct mm_box {
+    int n;
+    int a[3];
+};
+extern struct mm_box *ext_box(void *);
+
+/* 54: the member is not read again after the local (a structure) is changed. */
+int mm_box_back(void) {
+    struct mm_box b = {0, {0, 0, 0}};
+    struct mm_box *p = ext_box(&b);
+    b.a[1] = 5;
+    int v = p->a[1];
+    b.a[1] = 6;
+#if MUTANT == 54
+    return v + v;
+#else
+    return v + p->a[1];
+#endif
+}
+
+/* 55: the same with a union holding the structure for the local. */
+union mm_box_u {
+    struct mm_box b;
+    int raw[4];
+};
+int mm_box_union(void) {
+    union mm_box_u u = {{0, {0, 0, 0}}};
+    struct mm_box *p = ext_box(&u);
+    u.raw[2] = 5;
+    int v = p->a[1];
+    u.raw[2] = 6;
+#if MUTANT == 55
+    return v + v;
+#else
+    return v + p->a[1];
+#endif
+}
+
+/* 56: the local cannot be the structure; the binary reads another member. */
+struct mm_ins {
+    void *base;
+    void *map[2];
+    void *sub[2];
+};
+extern struct mm_ins *ext_ins(void **);
+void *mm_ins_sub(void) {
+    void *fn[2] = {0, 0};
+    struct mm_ins *o = ext_ins(fn);
+    fn[1] = o;
+#if MUTANT == 56
+    return o->sub[1];
+#else
+    return o->sub[0];
+#endif
+}
+
+/* 57: an element of the structure is not read again after the local (an array of two of the
+ * structures, which the pointer may point into) is changed. */
+int mm_box_pair(unsigned i) {
+    struct mm_box bb[2] = {{0, {0, 0, 0}}, {0, {0, 0, 0}}};
+    struct mm_box *p = ext_box(bb);
+    bb[1].a[1] = 5;
+    int v = p->a[i & 1];
+    bb[1].a[1] = 6;
+#if MUTANT == 57
+    return v + v;
+#else
+    return v + p->a[i & 1];
+#endif
+}

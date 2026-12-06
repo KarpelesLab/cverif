@@ -229,3 +229,22 @@ struct ag_big {
     int a[6];
 };
 void ag_copy(struct ag_big *d, const struct ag_big *s) { *d = *s; }
+
+/* ---- a local whose address was given away, and a structure reached after ---- */
+/* A member at offset 12 or 16 of a pointer obtained after an 8-byte local's address was given
+ * away is not in the local: the bytes from the pointer to the member are in one object, more
+ * than the local holds.  GCC and clang keep the member in a register across the store to the
+ * local, with or without strict aliasing. */
+struct ag_ins {
+    void *base;
+    void *map[2];
+    void *sub[2];
+};
+extern struct ag_ins *ag_ext_ins(void **);
+void *ag_ins_keep(unsigned i) {
+    void *fn[2] = {0, 0};
+    struct ag_ins *o = ag_ext_ins(fn);
+    void *v = o->sub[i & 1];
+    fn[i & 1] = o;
+    return (char *)v + (o->sub[i & 1] == v);
+}

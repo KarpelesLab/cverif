@@ -260,6 +260,10 @@ const MUTANTS: &[(u32, &str)] = &[
     (51, "mm_blit_union"),
     (52, "mm_local_back"),
     (53, "mm_escaped_slot"),
+    (54, "mm_box_back"),
+    (55, "mm_box_union"),
+    (56, "mm_ins_sub"),
+    (57, "mm_box_pair"),
 ];
 
 fn all(tc: Toolchain) {

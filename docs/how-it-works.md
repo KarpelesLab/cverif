@@ -47,7 +47,10 @@ alignment; it is proved if every case is.
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
 passed to an external function or stored where one can find it, any pointer
-obtained afterwards may point into it. The source gives a local's address no
+obtained afterwards may point into it, except through an access that lies
+further from that pointer than the local is long (`o->sub[i]` at offset 12, the
+local 8 bytes) or, unless strict aliasing is off, through a pointer to a
+structure the local's type cannot hold or that is larger than the local. The source gives a local's address no
 value of its own; it is fixed where the binary shows where it keeps the local
 (passed to a callee, stored in memory compared at a call or the return). Where
 the two sides part ways (one calls or returns where the other does not) on a

@@ -4047,9 +4047,46 @@ impl<'a> CExec<'a> {
             if !ctx.may_point_into(addr, &e) {
                 continue;
             }
+            // How far past the root the access begins, at least (a constant, or a term
+            // whose bounds put it that far, `o->sub[i & 1]`); None where it may begin before
+            // the root.  From there on the bytes from the root to the end of the access are
+            // in one object (see `no_wrap`), the root's first byte included.
+            let ahead = |ctx: &mut Ctx, r: T| {
+                let d = ctx.tm.sub(addr, r);
+                let (lo, _) = ctx.tm.srange(d, 0);
+                (lo >= 0).then_some(lo)
+            };
+            // Where those bytes are more than the local holds, that object is not the local,
+            // and the access does not touch it.  (So compilers keep a member `o->sub[i]` at
+            // offset 12 of a pointer the program obtained after giving away an 8-byte local
+            // in a register across a store to the local, strict aliasing or not.)
+            let past = |ctx: &mut Ctx, r: T| {
+                e.dyn_size.is_none() && ahead(ctx, r).is_some_and(|lo| lo + size as i64 > e.size as i64)
+            };
+            // A root through which a structure was accessed on this path (`r->m`) points at
+            // an object of that structure type (see `lvalue`), which lies in the object that
+            // holds the root's first byte, as the access does.  A local whose declared type
+            // cannot hold that structure, or that is smaller than it, is not that object (a
+            // declared object has its declared type, C11 6.5p6-7: the same tier as
+            // `not_inside_global`), and the access does not touch it.
+            let foreign = |x: &Self, ctx: &mut Ctx, r: T| {
+                let p = x.prog();
+                let Some(&decl) = x.obj_types.get(&e.base) else {
+                    return false;
+                };
+                e.dyn_size.is_none()
+                    && x.env.aliasing != Aliasing::Off
+                    && !p.may_alias
+                    && (x.claims.iter()).any(|&(a, ty)| {
+                        a == r
+                            && p.size_of(ty).is_some_and(|n| n > 0)
+                            && !(e.size >= p.size_of(ty).unwrap_or(0) && may_contain(p, decl, p.unqual(ty)))
+                    })
+                    && ahead(ctx, r).is_some()
+            };
             if let Some(r) = root
                 && ctx.region(r).is_none()
-                && !ctx.may_point_into(r, &e)
+                && (!ctx.may_point_into(r, &e) || past(ctx, r) || foreign(self, ctx, r))
             {
                 let off = ctx.tm.sub(addr, e.base);
                 let osize = match e.dyn_size {
@@ -5179,10 +5216,18 @@ impl<'a> CExec<'a> {
                 // Taking an address does not access the object.
                 let n = self.deref_roots.len();
                 self.forming = true;
+                self.access_root = None;
                 let r = self.lvalue(ctx, lv);
                 self.forming = false;
                 self.deref_roots.truncate(n);
-                (self.ptr_root, self.access_root) = (None, None);
+                // The address of a member of `*p` (an array member decays to it: `p->a[i]`)
+                // is in the object `p` points into, and so is what pointer arithmetic on it
+                // reaches (C11 6.5.6p8): `p` is its root, as for the member itself.
+                let root = match (&r, self.access_root) {
+                    (Ok((a, _)), Some((x, root))) if *a == x => Some(root),
+                    _ => None,
+                };
+                (self.ptr_root, self.access_root) = (root, None);
                 r
             }
             EK::PtrAdd(ptr, idx, es) => {
