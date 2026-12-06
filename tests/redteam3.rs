@@ -585,3 +585,16 @@ fn cache_is_not_reused_across_whole_program_facts() {
         describe(&arg)
     );
 }
+
+/// A shift by a computed amount is a shift by the amount's low byte where it is defined (the
+/// machine's shift by a register takes no more), and a mask of a sign-extended byte that keeps
+/// none of the sign's copies is a mask of the zero-extended byte.  Another amount, or a mask
+/// that keeps a copy of the sign, is still a difference.
+#[test]
+fn shift_amounts_and_masks_of_extended_bytes() {
+    case(
+        "shiftmask",
+        &["sh", "shr", "frame", "low", "sign"],
+        &["sh_ok", "frame_ok", "low_ok"],
+    );
+}

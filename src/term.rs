@@ -1899,6 +1899,15 @@ impl Terms {
             if c == mask(w) {
                 return a;
             }
+            // A mask that keeps only bits of the extended value itself: the sign copies are
+            // all cleared, so the sign extension is the zero extension (`(signed char)b & 2`
+            // is `(unsigned char)b & 2`, whichever load the compiler used).
+            if let Node::SExt(x) = *self.node(a)
+                && c >> self.width(x) == 0
+            {
+                let z = self.zext(x, w);
+                return self.and(z, b);
+            }
             // Low mask: express as zero-extension of the low bits.
             if c & c.wrapping_add(1) == 0 {
                 let k = c.trailing_ones() as u8;
@@ -3953,6 +3962,32 @@ impl Env {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mask of a sign-extended value that keeps none of the sign's copies is the same mask
+    /// of the zero-extended value, by evaluation on every byte; one that keeps a copy is not
+    /// rewritten.
+    #[test]
+    fn masks_of_sign_extensions() {
+        let mut tm = Terms::new();
+        let b = tm.sym("b", 8);
+        let (s, z) = (tm.sext(b, 32), tm.zext(b, 32));
+        for m in [2u64, 0x30, 0x7e, 0xff, 0x80, 0x100, 0x180, 0xffff_ff00] {
+            let k = tm.konst(32, m);
+            let (sm, zm) = (tm.and(s, k), tm.and(z, k));
+            assert_eq!(sm == zm, m >> 8 == 0, "mask {m:#x}");
+            for v in 0..256u64 {
+                let mut env = Env::default();
+                let Node::Sym(id) = *tm.node(b) else { unreachable!() };
+                env.syms.insert(id, v);
+                let want = (sext64(v, 8) as u64 & mask(32)) & m;
+                assert_eq!(
+                    tm.eval(sm, &env, &mut Default::default()),
+                    want,
+                    "mask {m:#x} byte {v:#x}"
+                );
+            }
+        }
+    }
 
     /// `const_diff` agrees with building the difference, on sums of plain atoms, extensions,
     /// extractions, concatenations and complements.

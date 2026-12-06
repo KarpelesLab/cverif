@@ -6216,7 +6216,17 @@ impl<'a> CExec<'a> {
                 let ok = tm.ult(b, lim);
                 ctx.assume(ok)?;
                 let tm = &mut ctx.tm;
-                let amt = tm.resize(b, w, false);
+                // The amount is below the width (at most 64), so it is its low byte: the
+                // amount taken as the machine's shift by a register takes it (`LSL r0, r1`
+                // shifts by `r1[7:0]`), and the two sides' shifts are the same term.  (Equal
+                // wherever the shift is defined, which is assumed just above; where it is
+                // not, any value is the source's.)
+                let amt = if tm.width(b) > 8 {
+                    let low = tm.extract(b, 0, 8);
+                    tm.zext(low, w)
+                } else {
+                    tm.resize(b, w, false)
+                };
                 match (op, signed) {
                     (BinOp::Shl, _) => tm.shl(a, amt),
                     (_, true) => tm.ashr(a, amt),
