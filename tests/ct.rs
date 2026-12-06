@@ -1065,6 +1065,10 @@ const CALLEE_LEAKS: &[(&str, &str)] = &[
     ("leak_via_global", "gives secrets to h_read_index, "),
     ("leak_store_ext", "the call to ext_log may read secrets from memory"),
     ("leak_local_index", "gives secrets to h_first_index, "),
+    // The value a helper returns depends on the secrets it is given (directly, or through a
+    // helper of its own).
+    ("leak_ret_index", "the address of a 1-byte load depends on secrets"),
+    ("leak_ret_chain", "the address of a 1-byte load depends on secrets"),
 ];
 
 /// Helpers that are violations for what their callers give them.
@@ -1108,8 +1112,10 @@ fn callees(cc: Cc) {
                     note(format!("  expected proved constant time: {line}"));
                 }
             } else if n.starts_with("h_") {
-                // Every helper is given secrets by some caller, and checked for it.
-                if ct.is_none_or(|c| c.checked_for.is_empty()) {
+                // Every helper is given secrets by some caller, and checked for it (but the
+                // equivalence proof of ct_status may follow the code of h_status, built by
+                // clang, in place of the call).
+                if ct.is_none_or(|c| c.checked_for.is_empty()) && !(n == "h_status" && cc.name == "clang") {
                     note(format!("  expected a helper checked for its callers: {line}"));
                 } else if LEAKY_HELPERS.contains(&n) != matches!(f.status, Status::CtViolation(_)) {
                     note(format!("  helper: {line}"));
@@ -1141,7 +1147,8 @@ fn callees(cc: Cc) {
             .try_compile_with(&src, "cortex-m3", level, &["CALLEES_MUTANT"])
             .unwrap();
         let r = check_source(&obj, &src, "cortex-m3", &[], &["CALLEES_MUTANT"], options());
-        for n in ["h_pat", "leak_pat_i", "ct_pat_a"] {
+        // (And h_status returns a value that depends on the secrets: ct_status indexes with it.)
+        for n in ["h_pat", "leak_pat_i", "ct_pat_a", "ct_status"] {
             let f = func(&r, n);
             if !matches!(f.status, Status::CtViolation(_)) {
                 note(format!(

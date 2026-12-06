@@ -407,6 +407,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 let list: Vec<String> = ct.assumed_public.iter().map(|c| json_str(c)).collect();
                 let _ = write!(o, ",\"assuming_public\":[{}]", list.join(","));
             }
+            if !ct.assumed_public_return.is_empty() {
+                let list: Vec<String> = ct.assumed_public_return.iter().map(|c| json_str(c)).collect();
+                let _ = write!(o, ",\"public_return_of\":[{}]", list.join(","));
+            }
             if let Some(v) = &ct.violation {
                 let _ = write!(
                     o,

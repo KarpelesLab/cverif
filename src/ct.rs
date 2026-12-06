@@ -269,6 +269,10 @@ pub struct Spec {
     /// Functions with code in the image that store secrets only into memory behind some of
     /// their pointer parameters marked secret (by position; see [`Checker::dirty_params`]).
     dirty_params: HashMap<String, BTreeSet<usize>>,
+    /// Functions with code in the image whose return value may depend on the secrets they are
+    /// given (see [`Checker::returned`]); the others are taken to return a public value until
+    /// their check says otherwise (see [`Spec::returns_public`]).
+    secret_ret: HashSet<String>,
     /// Functions with code in the image that a call giving them secrets has checked as constant
     /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
     /// `--no-ct-callees`.
@@ -716,6 +720,7 @@ impl Spec {
             memory: HashSet::new(),
             dirty: HashSet::new(),
             dirty_params: HashMap::new(),
+            secret_ret: HashSet::new(),
             bodies: None,
             objects,
             public,
@@ -773,6 +778,22 @@ impl Spec {
     pub fn with_dirty(&self, dirty: &HashSet<String>) -> Spec {
         let mut s = self.clone();
         s.dirty.extend(dirty.iter().cloned());
+        s
+    }
+
+    /// Is the value a call to `name` returns independent of the secrets the call gives it, as
+    /// far as the checks so far say?  Only for a function whose code is checked here (see
+    /// [`Checker::returned`]); taken so until its check says otherwise, which the driver
+    /// settles (`verify::ct_hooks::ct_auto`).
+    pub fn returns_public(&self, name: &str) -> bool {
+        self.body(name).is_some() && !self.secret_ret.contains(name)
+    }
+
+    /// The same, with the functions of `names` taken to return a value that may depend on the
+    /// secrets they are given.
+    pub fn with_secret_ret(&self, names: &HashSet<String>) -> Spec {
+        let mut s = self.clone();
+        s.secret_ret.extend(names.iter().cloned());
         s
     }
 
@@ -900,6 +921,8 @@ impl Spec {
             ptr_params: HashMap::new(),
             param_pub: Vec::new(),
             assumed_public: BTreeSet::new(),
+            ret_secret: false,
+            assumed_public_return: BTreeSet::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -1116,6 +1139,12 @@ pub struct Checker {
     /// The declarations of public memory a load relied on (see [`Checker::public_at`]): the
     /// claim rests on them.
     pub assumed_public: BTreeSet<String>,
+    /// On some path the function returns a value that may depend on the secrets (see
+    /// [`Checker::returned`]).
+    pub ret_secret: bool,
+    /// Callees given secrets whose return value was taken as public: the result rests on
+    /// their checks saying so (see [`Spec::returns_public`]).
+    pub assumed_public_return: BTreeSet<String>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -1590,6 +1619,47 @@ impl Checker {
         let r = ctx.check(goal);
         ctx.pc.truncate(n);
         r.map_err(|e| e.map(|env| (env, s)))
+    }
+
+    /// The function returns `v` (the bits of its return value, as the binary holds them where
+    /// the caller reads them) on this path: is it independent of the secrets?  If not (or the
+    /// prover gives up), `ret_secret`.
+    ///
+    /// Soundness.  A caller that gives the function secrets takes the value the call returns
+    /// as public only if the function's check found it independent on every path that
+    /// returns (`Spec::returns_public`, settled by `verify::ct_hooks::ct_auto`: a caller
+    /// that relied on it is checked again when it turns out otherwise), for (a superset of)
+    /// the secrets the call gives it.  Independence is proved as for any obligation: two
+    /// runs with the same public inputs (to the callee: what the caller treats as public,
+    /// since the callee's secrets include all the call gives it) that reach this return
+    /// along the same path return the same value; every branch being independent, two such
+    /// runs of the callee follow the same path.  The hypotheses of the values the callee
+    /// declassifies are left out: two runs of the caller need not release the same values
+    /// in the callee (its releases are its own).  Paths that end in a function declared not
+    /// to return have no return value.  The equivalence proof shows that the bits checked
+    /// are the source's return value as the caller reads it.  The caller's claim rests on
+    /// the callee's (it is among the callees given secrets), so a callee whose claim is
+    /// bounded, or a violation, weakens the caller's in turn, as for any call given secrets.
+    pub fn returned(&mut self, ctx: &mut Ctx, v: Option<T>) {
+        if self.ret_secret || self.failing || self.violation.is_some() {
+            return;
+        }
+        let Some(v) = v else {
+            self.ret_secret = true;
+            return;
+        };
+        let released = std::mem::take(&mut self.released);
+        let ok = self.indep(ctx, v).is_ok();
+        self.released = released;
+        if !ok {
+            self.ret_secret = true;
+        }
+    }
+
+    /// A call to `callee`, given secrets, returns a value taken as public (see
+    /// [`Checker::returned`]): the result rests on its check saying so.
+    pub fn public_return(&mut self, callee: &str) {
+        self.assumed_public_return.insert(callee.to_string());
     }
 
     /// Quietly: is `t` independent of the secrets?  (False when the prover gives up.)
@@ -2360,6 +2430,12 @@ pub struct Outcome {
     pub fatal: Vec<String>,
     /// Callees taken not to leave secrets in memory (see [`Checker::assumed_clean`]).
     pub assumed_clean: Vec<String>,
+    /// The value the function returns is independent of the secrets it is given, on every
+    /// path checked (see [`Checker::returned`]).
+    pub public_return: bool,
+    /// Callees whose return value was taken as public (see
+    /// [`Checker::assumed_public_return`]).
+    pub assumed_public_return: Vec<String>,
     /// Declarations of public memory the claim rests on (see [`Checker::assumed_public`]),
     /// its callees' included.
     pub assumed_public: Vec<String>,

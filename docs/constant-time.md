@@ -153,8 +153,9 @@ What is secret: the value of a secret parameter that is not a pointer; every byt
 through an address computed from a secret pointer (the whole object is unknown, so any load
 based on the pointer reads secret memory); the contents of a secret object; anything computed
 from these, including values stored to memory and loaded back; after a call that was given
-secrets, its results, and all of memory unless the callee is checked here and stores nothing
-that depends on its secrets outside its own frame (see below).
+secrets, its results (but the value it returns, when the callee's own check finds that value
+independent of its secrets), and all of memory unless the callee is checked here and stores
+nothing that depends on its secrets outside its own frame (see below).
 
 **Error paths.**  Firmware checks its secrets and stops on a failure: `ensure(ok)` calls a
 handler declared `_Noreturn` / `__attribute__((noreturn))` (`__fatal_error`, which then drives
@@ -199,9 +200,10 @@ verdict:         CT-VIOLATION - a function marked constant time is not
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
-  "checked_for": [callers], "violation": {"reason", "address", "symbol", "symbol_offset",
-  "file", "line", "witness"}}` (`"checked_for"` only for a function checked for the secrets
-  its callers give it, see below).
+  "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
+  "symbol", "symbol_offset", "file", "line", "witness"}}` (`"checked_for"` only for a function
+  checked for the secrets its callers give it, `"public_return_of"` only for one that took
+  the value a callee returns as public; see below).
 
 A function given secrets by a marked caller that is itself a violation makes the caller one
 ("gives secrets to f, which is not constant time"); one that is only bounded or not established
@@ -260,6 +262,21 @@ it loaded, a function whose code is not here, `memcpy` copying secret bytes into
 object) makes all of memory secret from then on.  Which callees store secrets, and where, is
 what their own checks say; a caller verified on the assumption that a callee does not is
 verified again if it does.
+
+**What a helper returns.**  The value a call given secrets returns is secret, unless the
+callee's own check finds it independent of the secrets it is given: on every path that
+returns, two runs with the same public inputs return the same value (a status code, a
+comparison of public bytes such as the algorithm tag `nonce_function_bip340` compares with
+`secp256k1_memcmp_var`, given `PUBLIC` on what it compares).  The caller may then use that
+value as public; its claim rests on the callee's, as for any call given secrets (a callee
+that is only bounded makes the caller bounded), and the JSON names such callees
+(`"public_return_of"`).  The registers the call clobbers and what it leaves in memory are
+as before.  Each callee is first taken to return a public value; one whose check finds
+otherwise makes every caller that relied on it be checked again, so a helper whose return
+value depends on a secret, directly or through a helper of its own, still makes the
+caller's use of it a violation.  The values a callee declassifies are not taken as released
+for this (they are released in the callee's runs, not the caller's), a structure returned
+counts as secret, and so does a value none of the callers uses.
 
 Not checked: functions whose code is not in the image (external functions, the C library, the
 compiler's run-time routines such as `__aeabi_lmul`), routines written in assembly, functions

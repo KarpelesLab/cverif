@@ -5647,6 +5647,9 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         }
                     }
                 }
+                if let Some(ct) = &job.ct {
+                    ct_hooks::ct_return(ctx, job, &mut ct.borrow_mut(), &m, ret);
+                }
                 compare_world(
                     ctx,
                     job,

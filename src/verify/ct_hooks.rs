@@ -177,11 +177,17 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     // What the callee returns or leaves behind is secret from now on.
     let mut results = Vec::new();
     // (Except what a memory routine returns: its destination, as `memcpy`, `memmove` and
-    // `memset` do, or what its public sizes decide, as `memset_s` does; never the bytes.)
+    // `memset` do, or what its public sizes decide, as `memset_s` does; never the bytes.
+    // And the value returned by a function whose check finds it independent of the secrets
+    // it is given: see `ct::Checker::returned`.)
     if let Some((r, _)) = ev.ret
         && write.is_none()
     {
-        results.push(r);
+        if body.is_some() && spec.returns_public(name) {
+            ct.public_return(name);
+        } else {
+            results.push(r);
+        }
     }
     for what in ["r0", "r1", "r2", "r3", "r12", "lr"] {
         results.push(ctx.event_sym(&format!("clob{k}.{what}"), 32));
@@ -251,6 +257,33 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     }
 }
 
+/// The function returns on this path, the source's return value being `ret` (proved equal to
+/// what the binary returns): whether the bits its callers read are independent of the
+/// secrets (see `ct::Checker::returned`).  A structure (in memory or in registers) is not
+/// checked and counts as secret, and so does a result none of the callers uses (the binary
+/// need not compute it, and it is not compared).
+pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine, ret: Option<T>) {
+    let p = job.prog;
+    let f = &p.funcs[job.fid as usize];
+    let Some(v) = ret else { return };
+    let got = if job.result_unused || matches!(p.ty(f.ty.ret), Type::Record(_)) {
+        None
+    } else if job.hard && p.is_float(f.ty.ret) {
+        Some(if ctx.tm.width(v) == 64 {
+            ctx.tm.concat(m.fregs[1], m.fregs[0])
+        } else {
+            m.fregs[0]
+        })
+    } else if ctx.tm.width(v) == 64 {
+        Some(ctx.tm.concat(m.regs[1], m.regs[0]))
+    } else {
+        // (The caller reads the value extended from its width: see `Machine::finish_call`.)
+        let w = ctx.tm.width(v);
+        Some(ctx.tm.trunc(m.regs[0], w))
+    };
+    ct.returned(ctx, got);
+}
+
 /// The checker for an attempt at function `fid`, if it is marked constant time.
 pub(super) fn ct_setup(
     ctx: &mut Ctx,
@@ -283,6 +316,8 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         dirty_params: c.dirty_params.iter().copied().collect(),
         fatal: c.fatal.iter().cloned().collect(),
         assumed_clean: c.assumed_clean.iter().cloned().collect(),
+        public_return: !c.ret_secret,
+        assumed_public_return: c.assumed_public_return.iter().cloned().collect(),
         assumed_public: c.assumed_public.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
     };
@@ -610,6 +645,16 @@ pub(super) fn ct_bodies(prog: &Program, env: &CEnv) -> HashMap<String, usize> {
 /// to leave secrets has a check saying so.  (Bounded all the same: past `ROUNDS`, a result
 /// that rests on an assumption not settled is not established.)
 ///
+/// Which functions return a value that may depend on the secrets they are given (see
+/// `ct::Checker::returned`) is settled the same way: every function with code here is first
+/// taken to return a public value, one whose check finds otherwise (or that could not be
+/// checked) joins the set `secret_ret`, and every result that took a member's value as
+/// public (`assumed_public_return`) is checked again.  At the end, every callee whose return
+/// value a result took as public has a check, for (a superset of) what its callers give it,
+/// that finds it independent of the secrets.  A function that calls itself may take its own
+/// return value as public: by induction on the depth of the calls, the inner call returning
+/// the same value in two runs that give it the same public inputs.
+///
 /// `outs[i]` is the result for function `fids[i]`, at address `ats[i]` for a further copy; new
 /// results replace the old ones or are added (a callee that was not verified, under `--only`).
 pub(super) fn ct_auto(
@@ -628,6 +673,7 @@ pub(super) fn ct_auto(
     let mut extra: HashMap<String, crate::ct::Need> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    let mut secret_ret: HashSet<String> = HashSet::new();
     let mut tried: HashSet<String> = HashSet::new();
     let mut cur = spec.clone();
     let mut rounds = 0;
@@ -653,6 +699,14 @@ pub(super) fn ct_auto(
             }
         }
         more.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        // The functions whose return value may depend on the secrets: likewise.
+        let mut more_ret = secret_ret.clone();
+        for o in outs.iter() {
+            if o.report.constant_time.as_ref().is_some_and(|c| !c.public_return) {
+                more_ret.insert(base(&o.report.name).to_string());
+            }
+        }
+        more_ret.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
         // Where the others store secrets behind their pointer parameters: a caller that took
         // one of them not to leave secrets in memory with fewer such parameters is checked
         // again too (the sets only grow).
@@ -670,12 +724,13 @@ pub(super) fn ct_auto(
         // Results that took one of them not to: checked again.
         let again: Vec<usize> = (0..outs.len())
             .filter(|&i| {
-                (outs[i].report.constant_time.iter())
-                    .flat_map(|c| &c.assumed_clean)
-                    .any(|n| more.contains(n) || changed.contains(n))
+                (outs[i].report.constant_time.iter()).any(|c| {
+                    (c.assumed_clean.iter()).any(|n| more.contains(n) || changed.contains(n))
+                        || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
+                })
             })
             .collect();
-        if grow.is_empty() && again.is_empty() && more == dirty && changed.is_empty() {
+        if grow.is_empty() && again.is_empty() && more == dirty && changed.is_empty() && more_ret == secret_ret {
             break;
         }
         rounds += 1;
@@ -683,6 +738,7 @@ pub(super) fn ct_auto(
             for o in outs.iter_mut() {
                 let Some(c) = &mut o.report.constant_time else { continue };
                 let open = c.assumed_clean.iter().any(|n| more.contains(n))
+                    || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
                     || (c.needs.iter()).any(|(n, d)| !cur.marked(n).is_some_and(|h| h.covers(d)));
                 if open && !matches!(o.report.status, Status::Mismatch(_) | Status::CtViolation(_)) {
                     c.claim = "inconclusive";
@@ -694,11 +750,14 @@ pub(super) fn ct_auto(
         }
         dirty = more;
         dparams = more_params;
+        secret_ret = more_ret;
         for n in &grow {
             extra.entry(n.clone()).or_default().union(&want[n]);
             tried.insert(n.clone());
         }
-        cur = std::sync::Arc::new(spec.with_callees(&extra).with_dirty(&dirty).with_dirty_params(&dparams));
+        cur = std::sync::Arc::new(
+            (spec.with_callees(&extra).with_dirty(&dirty).with_dirty_params(&dparams)).with_secret_ret(&secret_ret),
+        );
         let with = Options {
             ct_spec: Some(cur.clone()),
             ..opts.clone()

@@ -7,7 +7,8 @@
  *   h_*     helpers, not marked; checked for their callers.
  *
  * With CALLEES_MUTANT defined (for cverif and the compiler alike) a second caller gives h_pat
- * a secret in its other parameter, for which h_pat is not constant time. */
+ * a secret in its other parameter, for which h_pat is not constant time, and h_status returns
+ * a value that depends on the secrets it is given. */
 #include <stddef.h>
 #include <stdint.h>
 #include "cverif.h"
@@ -238,4 +239,44 @@ CT uint32_t ct_local_sum(SECRET uint32_t k)
 {
     uint32_t b[4] = {k, 1, 2, 3};
     return h_sum(b, 4);
+}
+
+/* ---- what a helper returns ------------------------------------------------------------------- */
+
+/* A status that does not depend on the secrets the helper is given: the caller may index
+ * with it, the claim resting on the helper's (with CALLEES_MUTANT it does depend on them). */
+NI int h_status(const uint8_t *k, uint8_t *out, uint32_t n)
+{
+    out[0] = k[0] ^ 0x5a;
+#ifdef CALLEES_MUTANT
+    return (k[1] & 1) | (n > 4);
+#else
+    return n > 4;
+#endif
+}
+
+CT uint32_t ct_status(const uint8_t *SECRET k, uint8_t *SECRET out, uint32_t n)
+{
+    return tbl[h_status(k, out, n) & 15];
+}
+
+/* A value that depends on the secrets, returned directly or through another helper. */
+NI uint32_t h_ret_secret(const uint8_t *k)
+{
+    return k[0] & 3;
+}
+
+CT uint32_t leak_ret_index(const uint8_t *SECRET k)
+{
+    return tbl[h_ret_secret(k) & 15];
+}
+
+NI uint32_t h_ret_chain(const uint8_t *k, uint32_t n)
+{
+    return h_ret_secret(k) + n;
+}
+
+CT uint32_t leak_ret_chain(const uint8_t *SECRET k, uint32_t n)
+{
+    return tbl[h_ret_chain(k, n) & 15];
 }
