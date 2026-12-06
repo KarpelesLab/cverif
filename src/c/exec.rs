@@ -2394,6 +2394,39 @@ fn clz64(ctx: &mut Ctx, v: T) -> T {
 /// The operands that stand beside the old value (`EK::Prev`) in the new value of a compound
 /// assignment, from left to right.  False if the old value is not reached through
 /// conversions, unary and binary operators only (nothing is then evaluated ahead).
+/// In the assignment `lv = rv`: the object `rv` reads, where `rv` reads a scalar through a
+/// pointer that is itself read from memory (`q->t[i].v`), and finding the object `lv`
+/// assigned to calls a function (`f(...)->v`); None otherwise.
+///
+/// The call may then come between the reads that find the object `rv` reads and the read
+/// of it: the compilers read `q->t` before the call, to keep it across the call in a
+/// register, and `v` after.  C allows that order (C11 6.5.2.2p10: every evaluation in the
+/// caller that is not otherwise sequenced with the call is indeterminately sequenced with
+/// the execution of its body, each evaluation on its own; 6.5.16p3: the operands of an
+/// assignment are unsequenced, the store comes after both), so the source runs either
+/// way (`sym::ORDER_SPLIT`): one of the source's behaviours, as each order of `Ctx::order_point`.
+fn split_read<'e>(p: &Program, lv: &Expr, rv: &'e Expr) -> Option<&'e Expr> {
+    fn has(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
+        f(e) || e.children().into_iter().any(|c| has(c, f))
+    }
+    fn through_pointer(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Deref(ptr) => has(ptr, &|x| matches!(x.kind, EK::Load(_))),
+            EK::Member(b, _) => through_pointer(b),
+            _ => false,
+        }
+    }
+    let EK::Load(rlv) = &rv.kind else { return None };
+    let scalar = |e: &Expr| p.is_scalar(e.ty) && !p.is_volatile(e.ty);
+    (scalar(lv)
+        && scalar(rlv)
+        && !matches!(lv.kind, EK::BitField(..))
+        && through_pointer(rlv)
+        && has(lv, &|x| matches!(x.kind, EK::Call(..)))
+        && !has(rv, &|x| matches!(x.kind, EK::Call(..))))
+    .then_some(&**rlv)
+}
+
 fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     fn has_prev(e: &Expr) -> bool {
         matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
@@ -5804,6 +5837,37 @@ impl<'a> CExec<'a> {
                     crate::sym::ORDER_ASSIGN,
                     ctx.order_point(crate::sym::ORDER_ASSIGN, e as *const Expr as usize),
                 );
+                // A read through a pointer on the right and a call on the left: the call may
+                // come between finding where to read and reading (see `split_read`).
+                let split = split_read(p, whole, rv).map(|rlv| {
+                    let (other, at) = ctx.order_point(crate::sym::ORDER_SPLIT, e as *const Expr as usize);
+                    (rlv, other, at)
+                });
+                if let Some((rlv, true, at)) = split {
+                    // (As `EK::Load` reads, and as below the store is made, with the left
+                    // side found in between.)
+                    let (raddr, rbounds) = self.lvalue(ctx, rlv)?;
+                    let t1 = self.activity();
+                    let (addr, bounds) = self.lvalue(ctx, whole)?;
+                    self.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1);
+                    let v = if self.observable(ctx, rlv, raddr) {
+                        self.volatile_read(ctx, rlv, raddr)?
+                    } else {
+                        self.note_rt_volatile(rlv, false);
+                        self.note_lvalue(ctx, rlv, raddr, false)?;
+                        self.load(ctx, raddr, rv.ty, rbounds)?
+                    };
+                    if self.observable(ctx, lv, addr) {
+                        self.volatile_write(ctx, lv, addr, v)?;
+                        return Ok(v);
+                    }
+                    self.note_rt_volatile(lv, true);
+                    self.note_rt_write(lv);
+                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
+                    self.note_lvalue(ctx, lv, addr, true)?;
+                    self.store(ctx, addr, lv.ty, bounds, v)?;
+                    return Ok(v);
+                }
                 let first = point.1.0.then(|| self.lvalue(ctx, whole)).transpose()?;
                 let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
@@ -5814,6 +5878,9 @@ impl<'a> CExec<'a> {
                         None => s.lvalue(ctx, whole)?,
                     };
                     s.note_order(ctx, (point.0, point.1.1), t0, t1);
+                    if let Some((_, _, at)) = split {
+                        s.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1);
+                    }
                     Ok(r)
                 };
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {

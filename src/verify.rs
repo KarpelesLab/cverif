@@ -6683,7 +6683,7 @@ fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opt
     // that differs from the source run in one order is the source's all the same if it is
     // the source run in another.  The other orders are tried where they could be told apart.
     if matches!(first.report.status, Status::Mismatch(_)) && seen != 0 && opts.order == 0 && opts.dump == 0 {
-        let mut orders: Vec<u8> = (1..16u8).filter(|o| o & !seen == 0).collect();
+        let mut orders: Vec<u8> = (1..32u8).filter(|o| o & !seen == 0).collect();
         orders.sort_by_key(|o| (o.count_ones(), *o));
         // A difference is one in every order: an order in which nothing could be decided
         // leaves the question open, and that is then the verdict.
