@@ -3480,7 +3480,8 @@ pub const AT_CUT: &str = "stopped at a loop cut point";
 /// from (see `CExec::resume_at`): a direct call of a function the source defines, returning an
 /// integer, a pointer or nothing, whose value the operation only converts, negates, compares
 /// with or combines with constants, passes to a direct call whose other arguments are
-/// constants, or stores in a non-volatile local variable, or adds to one (`len +=
+/// constants, or stores in a non-volatile local variable or in an object whose address the
+/// call cannot change (`t->len = f(...)`, see `fixed_place`), or adds to a local (`len +=
 /// f(...)`) whose address the function never takes.  Returns the call and the callee.
 pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr, u32)> {
     // (Does the body take the address of local `v`, or of a part of it, anywhere?)
@@ -3498,6 +3499,34 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
         body.blocks
             .iter()
             .any(|b| (0..=b.ops.len()).any(|op| op_exprs(b, op).into_iter().any(|e| walk(e, v))))
+    }
+    // Is `l` an lvalue whose address the call cannot change: a local or global object, a
+    // member of one, or what a pointer computed from constants and from locals whose address
+    // the function never takes points to (`t->len`, `buf[i]`)?  Nothing of the address reads
+    // memory the callee could write (each local read is a non-volatile one no other code can
+    // reach), so it is the same whether it is computed before the call or after it (the order
+    // is open, C11 6.5p3), and storing the call's value there in the resumed operation is the
+    // store the source makes (which comes after the call either way).
+    fn fixed_place(p: &Program, body: &Body, l: &Expr) -> bool {
+        fn stable(p: &Program, body: &Body, e: &Expr) -> bool {
+            match &e.kind {
+                EK::Const(_) => true,
+                EK::Load(x) => matches!(x.kind, EK::Local(v) if !addressed(body, v)) && !p.is_volatile(x.ty),
+                EK::Cast(x) => stable(p, body, x),
+                EK::Addr(x) => fixed_place(p, body, x),
+                EK::PtrAdd(a, i, _) => stable(p, body, a) && stable(p, body, i),
+                EK::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl, a, b) => {
+                    stable(p, body, a) && stable(p, body, b)
+                }
+                _ => false,
+            }
+        }
+        match &l.kind {
+            EK::Local(_) | EK::Global(_) => true,
+            EK::Member(x, _) => fixed_place(p, body, x),
+            EK::Deref(a) => stable(p, body, a),
+            _ => false,
+        }
     }
     // `within`, where the old value of the operand of a compound assignment counts as a
     // constant (`EK::Prev`).
@@ -3530,7 +3559,11 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
             // right one is, before the call was made; a resumed operation takes it as it was
             // (see `resumed_operand`).
             EK::LogAnd(_, b) | EK::LogOr(_, b) => within(p, body, b, call),
-            EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, body, r, call),
+            EK::Assign(l, r) => {
+                (matches!(l.kind, EK::Local(_)) || fixed_place(p, body, l))
+                    && !p.is_volatile(l.ty)
+                    && within(p, body, r, call)
+            }
             // `len += f(...)` into a local whose address the function never takes: the old
             // value is read before the call or after it (the order is open), and the call
             // cannot change it either way, so the resumed operation reads what the source

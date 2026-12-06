@@ -677,6 +677,12 @@ a copy whose relation loses every tie to the source is retired.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).
+A cut point inside a callee needs a call whose operation the step can finish
+once the callee returns: its value converted, compared or combined with
+constants, passed to a call with constant arguments besides, added to a
+local, or stored in a local or in an object whose address reads only
+constants and locals no other code can reach (`t->len = strlen(buf)`, with
+the program's own `strlen` inline).
 
 Loops unrolled with a remainder are proved too
 (clang's unroll-by-N with the remainder after the loop, gcc

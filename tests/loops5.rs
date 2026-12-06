@@ -624,3 +624,54 @@ fn callee_heads_mutants_are_rejected() {
         }
     });
 }
+
+/// `tests/corpus/stored_callee.c`: functions without a loop of their own that store the value
+/// of a helper the binary has inline, whose loop is cut, through a pointer (`t->len =
+/// name_len(buf)`, `slots[k] = digits(s)`).  The step from the cut point inside the helper
+/// resumes the store (`c::exec::resumable`).
+#[test]
+fn stored_callee_is_proved() {
+    let src = corpus("stored_callee.c");
+    for_each(CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, None);
+        let mut bad = Vec::new();
+        for name in ["set_name", "set_slot"] {
+            match r.funcs.iter().find(|f| f.name == name) {
+                Some(f) if matches!(f.status, Status::Proved) => {}
+                Some(f) => bad.push(format!(
+                    "{}: {name} is {} {}",
+                    c.name,
+                    f.status.label(),
+                    f.status.detail()
+                )),
+                None => bad.push(format!("{}: {name} not verified", c.name)),
+            }
+        }
+        bad
+    });
+}
+
+/// A store of the helper's value at the wrong address or of the value for the wrong string,
+/// a wrong value passed on, a helper that stops at the wrong character.
+#[test]
+fn stored_callee_mutants_are_rejected() {
+    const MUTANTS: &[(u32, &str)] = &[(1, "set_name"), (2, "set_name"), (3, "set_name"), (4, "set_slot")];
+    let src = corpus("stored_callee.c");
+    let items: Vec<(Config, u32, &str)> = (CONFIGS.iter())
+        .flat_map(|&c| MUTANTS.iter().map(move |&(n, f)| (c, n, f)))
+        .collect();
+    for_each(&items, |&(c, n, name)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some(name));
+        let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
+        }
+    });
+}
