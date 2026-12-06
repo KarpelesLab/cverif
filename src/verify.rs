@@ -523,6 +523,11 @@ struct Job<'a> {
     /// first backward jump the binary took after the source's last event, with the branch
     /// decisions made when it took it (see `loops::Lazy`).
     copy_miss: std::cell::Cell<Option<(usize, usize, u32, usize)>>,
+    /// The proof by induction of a modular attempt is under way (`watch`), and a path of it
+    /// from the function's entry met a call of the binary where the source calls another
+    /// function, on an input that takes the path (`found`): see `run_seg`.
+    watch: std::cell::Cell<bool>,
+    found: std::cell::Cell<bool>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -4501,6 +4506,38 @@ fn cut_error(what: &str) -> Stop {
 }
 
 fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
+    let r = run_seg_body(ctx, job, ctl);
+    // Under a proof by induction of a modular attempt: a path from the function's entry on
+    // which the binary calls a function where the source calls another one, and which some
+    // input takes.  It is a path of the function as it is (a segment from the entry runs
+    // both sides as the exploration path by path does, until a cut point), and the two
+    // sides differ on it: no proof by induction of the attempt can be had, and the
+    // exploration path by path that follows a failed one meets such a path and names the
+    // callee to follow.  The induction is abandoned at once (`Ctx::abandon`) instead of
+    // running to the end of its budget.  This only ends a search early: no verdict is
+    // concluded from the path, and the attempt goes on as after any failed induction.
+    // (Only a source that is calling: one stopped at a cut point while the binary calls
+    // is the cut's doing, not the function's.)
+    if job.watch.get()
+        && ctl.init.is_none()
+        && let Err(Stop::Mismatch(why, model)) = &r
+        && why.starts_with("binary calls ")
+        && why.contains(" where the source is calling ")
+        && job.culprit(ctx).is_some()
+    {
+        let feasible = model.is_some() || {
+            let never = ctx.tm.fals();
+            matches!(ctx.check(never), Err(Some(_)))
+        };
+        if feasible {
+            job.found.set(true);
+            ctx.abandon = true;
+        }
+    }
+    r
+}
+
+fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     use crate::c::exec::BodyEnd;
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
@@ -7293,6 +7330,8 @@ fn verify_attempt(
         cut_miss: Default::default(),
         revisited: Default::default(),
         copy_miss: Default::default(),
+        watch: Default::default(),
+        found: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;
@@ -7548,7 +7587,10 @@ fn verify_attempt(
             }
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
+            job.watch.set(job.modular);
             let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+            job.watch.set(false);
+            ctx.abandon = false;
             ctx.prof_exit();
             marks.push(("after-induction".into(), ctx.work()));
             if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -7558,6 +7600,14 @@ fn verify_attempt(
             // `loops::prove`: what it used beyond the half is not taken from the rest.)
             let over = ctx.work().saturating_sub(half_work);
             ctx.set_budget(saved.0.saturating_add(over), saved.1, saved.2);
+            let mut proof = proof;
+            if job.found.take() && proof.is_err() {
+                proof = Err(loops::Failure::calls_differ());
+                // An abandoned induction leaves the exploration that goes on after it what
+                // it would have had after one that ran to the end of its half: no more.
+                let left = saved.0.saturating_sub(half_work);
+                ctx.set_budget(saved.0.min(ctx.work().saturating_add(left)), saved.1, saved.2);
+            }
             if let Some(ct) = &job.ct {
                 ct.borrow_mut().end_steps(&mut ctx);
             }

@@ -181,6 +181,16 @@ impl Failure {
         }
     }
 
+    /// The induction was abandoned for a path from the entry on which the two sides call
+    /// different functions (see `verify::run_seg`).
+    pub(super) fn calls_differ() -> Failure {
+        Failure::new(
+            "base-failed",
+            "the binary calls a function where the source calls another, on a path from the entry",
+            4,
+        )
+    }
+
     /// A proof cut at joins that went through a call that may return twice (not claimed).
     pub(super) fn returns_twice() -> Failure {
         Failure::new("returns-twice", "a segment calls a function that may return twice", 0)

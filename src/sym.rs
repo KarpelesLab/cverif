@@ -380,6 +380,9 @@ pub struct Ctx {
     /// The points of the current path where the language leaves the order of evaluation
     /// open, in the order they were evaluated (see `Ctx::order_point`).
     pub(crate) order_trail: Vec<OrderPoint>,
+    /// The stage under way is to end at once (see `verify::Job::found`): every check of the
+    /// budget fails while this is set.
+    pub(crate) abandon: bool,
     /// The points evaluated in the other order than `order` says: (the segment's start, see
     /// `order_scope`; the branch decisions made before the point; its place among the
     /// points of the path).
@@ -476,6 +479,7 @@ impl Ctx {
             contract_used: None,
             order_seen: 0,
             order_trail: Vec::new(),
+            abandon: false,
             order_flips: HashSet::new(),
             order_prefs: Vec::new(),
             order_scope: 0,
@@ -829,6 +833,9 @@ impl Ctx {
     }
 
     pub fn check_deadline(&self) -> R<()> {
+        if self.abandon {
+            return Err(Stop::Truncated("abandoned".into()));
+        }
         if self.tm.len() > self.max_terms {
             return Err(Stop::Truncated("term limit".into()));
         }
