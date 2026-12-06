@@ -940,12 +940,21 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
             && m.mem.world.is_empty()
             && stores.iter().all(|w| below(&mut ctx, w))
             && let Some(t) = target.get()
-            && image.segment_at(t & !1).is_some_and(|s| s.exec)
+            && (image.segment_at(t & !1).is_some_and(|s| s.exec) || abs_func(image, t & !1))
         {
             out.insert(lo, t & !1);
         }
     }
     out
+}
+
+/// Whether `addr` is a function of another image that an absolute symbol of this linked
+/// image names (see `Image::externals`): a stub may jump there, as the linker's long-branch
+/// veneer to a secure gateway of a separately linked image does (`ldr.w pc, [pc]` and the
+/// gateway's address).  The address is checked, not the name: the stub's literal is the
+/// address the symbol gives.
+fn abs_func(image: &Image, addr: u32) -> bool {
+    !image.relocatable && image.segment_at(addr).is_none() && image.externals.contains_key(&addr)
 }
 
 /// The name a call to `called` goes by, where the classifier named it `target` after where

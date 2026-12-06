@@ -2188,3 +2188,92 @@ fn cmse_nonsecure_calls() {
         }
     }
 }
+
+/// A non-secure image linked at `text` against the import library of a secure image (whose
+/// gateways are at 0x0c05ee80): the calls to the gateways go through the linker's long-branch
+/// veneers when they are far away.
+fn link_nonsecure(text: &str) -> Image {
+    let (sobj, selfie, implib, nobj, nelf) = (unique("o"), unique("elf"), unique("o"), unique("o"), unique("elf"));
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let gcc = || {
+        let mut c = Command::new("arm-none-eabi-gcc");
+        c.args(GCC_M33.flags).args(["-Os", "-g"]);
+        c
+    };
+    run(gcc()
+        .args(["-mcmse", "-c"])
+        .arg(corpus("cmse_secure.c"))
+        .arg("-o")
+        .arg(&sobj));
+    run(gcc()
+        .args(["-nostdlib", "-Wl,-e,_start", "-Wl,-Ttext=0x0c000000"])
+        .args(["-Wl,--section-start=.gnu.sgstubs=0x0c05ee80", "-Wl,--cmse-implib"])
+        .arg(format!("-Wl,--out-implib={}", implib.display()))
+        .arg(&sobj)
+        .arg("-o")
+        .arg(&selfie));
+    run(gcc().arg("-c").arg(corpus("cmse_ns.c")).arg("-o").arg(&nobj));
+    run(gcc()
+        .args(["-nostdlib", "-Wl,-e,_start"])
+        .arg(format!("-Wl,-Ttext={text}"))
+        .arg(&nobj)
+        .arg(&implib)
+        .arg("-o")
+        .arg(&nelf));
+    let image = Image::from_elf(&std::fs::read(&nelf).unwrap()).expect("load ELF");
+    for f in [&sobj, &selfie, &implib, &nobj, &nelf] {
+        let _ = std::fs::remove_file(f);
+    }
+    image
+}
+
+/// Calls through the linker's long-branch veneer to a secure gateway of another image, whose
+/// address only the import library's absolute symbol gives, are calls to the gateway's
+/// function; so are direct calls where it is in reach.  A veneer that goes to another
+/// gateway, or to an address no symbol names, is a difference.
+#[test]
+fn cmse_gateway_veneers() {
+    if !have(&GCC_M33) {
+        return;
+    }
+    let src = corpus("cmse_ns.c");
+    let far = link_nonsecure("0x08040000");
+    let r = check(&far, &src);
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "\n{}", describe(&r));
+    }
+    assert_eq!(r.veneers, 2, "\n{}", describe(&r));
+    let near = link_nonsecure("0x0c050000");
+    let r = check(&near, &src);
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "\n{}", describe(&r));
+    }
+    // The veneer's literal changed: to the other gateway, to an address nothing names.
+    let at = far.func("__smcall_invoke_veneer").expect("veneer").addr + 4;
+    let other = far
+        .externals
+        .iter()
+        .find(|e| e.1 == "other_entry")
+        .map(|e| *e.0)
+        .expect("other_entry");
+    for (what, word) in [("other gateway", other | 1), ("nothing", other + 0x41)] {
+        let mut image = far.clone();
+        let seg = (image.segments.iter_mut())
+            .find(|s| (s.addr..s.addr + s.data.len() as u32).contains(&at))
+            .unwrap();
+        let o = (at - seg.addr) as usize;
+        seg.data[o..o + 4].copy_from_slice(&word.to_le_bytes());
+        let r = check(&image, &src);
+        for victim in ["invoke0", "invoke2"] {
+            assert!(
+                matches!(func(&r, victim).status, Status::Mismatch(_)),
+                "{what}\n{}",
+                describe(&r)
+            );
+        }
+        assert_eq!(func(&r, "other").status, Status::Proved, "{what}\n{}", describe(&r));
+    }
+}

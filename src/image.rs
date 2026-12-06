@@ -43,7 +43,9 @@ pub struct Segment {
 pub struct Image {
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,
-    /// Fake addresses assigned to undefined symbols (calls to them are external calls).
+    /// Functions outside the image (calls to them are external calls): fake addresses
+    /// assigned to undefined symbols, and the addresses absolute function symbols of a linked
+    /// image give to functions of another image (an import library's secure gateways).
     pub externals: HashMap<u32, String>,
     /// Data-in-code ranges inside executable segments (literal pools), from `$d` mapping symbols.
     pub data_ranges: Vec<(u32, u32)>,
@@ -542,6 +544,21 @@ impl Image {
                     img.externals.insert(addr, name.clone());
                     if ty == 2 || ty == 0 {
                         addr |= 1;
+                    }
+                } else if shndx == 0xfff1 && !relocatable && ty == 2 && !local && !name.is_empty() {
+                    // An absolute function symbol of a linked image: a function of another
+                    // image at that address, as an import library declares the entry points
+                    // of a separately linked secure image (`--out-implib`, `--just-symbols`).
+                    // Code at that address is not this image's: a call there is a call to
+                    // the function the symbol names, like a call to an undefined symbol of an
+                    // object file.  (One inside the image is left alone: the image's own
+                    // symbols name its code.)
+                    if !img
+                        .segments
+                        .iter()
+                        .any(|s| (s.addr..s.addr + s.data.len() as u32).contains(&(addr & !1)))
+                    {
+                        img.externals.entry(addr & !1).or_insert_with(|| name.clone());
                     }
                 } else if shndx == 0xfff1 && !relocatable && ty == 0 && !name.is_empty() {
                     // An absolute symbol of a linked image: defined by the linker script.

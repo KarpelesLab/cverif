@@ -1029,6 +1029,15 @@ nothing but `ip` (which the procedure call standard reserves for exactly this) a
 scratch slot below the stack pointer.  Stubs proved to be that are followed through at
 every call, counted (`linker stubs: 3`), and their bytes are proved bytes.
 
+The fixed address is normally code of the image. It may also be a function of another
+image that an absolute function symbol of this one names: a non-secure image linked against
+the import library of a separately linked secure image (`--cmse-implib`, `--out-implib`)
+has a symbol for each secure gateway (`smcall_invoke` at `0x0c05ee89`), and calls the
+gateways out of reach through veneers (`__smcall_invoke_veneer: ldr.w pc, [pc]; .word
+0x0c05ee89`). Such a call is a call to the function the symbol names, as is a direct call
+to that address; the match is by address, never by the veneer's name, and a veneer whose
+address no symbol names is no stub.
+
 Code of the same shape is also a function of its own when the symbol at its address has
 external linkage: in an image linked with Rust, `memcpy` and `memset` are weak wrappers
 that jump to compiler_builtins' `_RNv...3mem6memcpy` and `...6memset`, and newlib's
