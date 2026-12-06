@@ -1017,7 +1017,8 @@ fn pure_conditions(p: &Program, e: &Expr, want: bool, out: &mut Vec<(Expr, bool)
 }
 
 /// Both polarities of every comparison between local variables and constants that the
-/// function branches on.  Evaluating one reads only local variables and cannot be undefined.
+/// function branches on (also with an operand that is the sum or difference of two of them
+/// in an unsigned type).  Evaluating one reads only local variables and cannot be undefined.
 fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     fn leaf(p: &Program, e: &Expr) -> bool {
         match &e.kind {
@@ -1025,6 +1026,17 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             EK::Load(x) => matches!(x.kind, EK::Local(_)) && !p.is_volatile(x.ty) && !p.is_float(e.ty),
             EK::Cast(x) => !p.is_float(e.ty) && leaf(p, x),
             _ => false,
+        }
+    }
+    // A bound computed from two variables (`i < n - skipped`), in an unsigned type, where the
+    // sum or difference wraps and is defined whatever the values.
+    fn operand(p: &Program, e: &Expr) -> bool {
+        use crate::c::ast::BinOp::*;
+        match &e.kind {
+            EK::Bin(Add | Sub, x, y) => {
+                !p.is_float(e.ty) && !p.is_signed(e.ty) && p.is_scalar(e.ty) && leaf(p, x) && leaf(p, y)
+            }
+            _ => leaf(p, e),
         }
     }
     fn atoms<'e>(p: &Program, e: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -1036,7 +1048,7 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                 atoms(p, b, out);
             }
             EK::Cast(x) if !leaf(p, e) => atoms(p, x, out),
-            EK::Bin(Eq | Ne | Lt | Le, a, b) if leaf(p, a) && leaf(p, b) => out.push(e),
+            EK::Bin(Eq | Ne | Lt | Le, a, b) if operand(p, a) && operand(p, b) => out.push(e),
             // A bit of a flag word tested (`flags & 16`, `(flags & 16) != 0`).
             EK::Bin(And, a, k) if leaf(p, a) && matches!(k.kind, EK::Const(_)) && !p.is_float(e.ty) => out.push(e),
             EK::Bin(Eq | Ne, a, z) if matches!(z.kind, EK::Const(0)) && matches!(a.kind, EK::Bin(And, ..)) => {

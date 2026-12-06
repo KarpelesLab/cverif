@@ -411,6 +411,63 @@ fn dotted_join_memcpy_mutants_are_rejected() {
     });
 }
 
+/// `decorated` (`tests/corpus/decorators.c`, MicroPython's `compile_decorated`): its last loop
+/// counts up to `n - builtins`, which the binary tests by `!=` at the loop's head, so that a cut
+/// point there needs `i <= n - builtins` among its facts (`simple_facts`, a bound computed from
+/// two unsigned variables).  Without it gcc -Os was bounded: the pairing at the head failed and
+/// the one in the body came too late for the budget.
+#[test]
+fn decorators_is_proved() {
+    let src = corpus("decorators.c");
+    for_each(CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("decorated"));
+        match r.funcs.iter().find(|f| f.name == "decorated") {
+            Some(f) if matches!(f.status, Status::Proved) => Vec::new(),
+            Some(f) => vec![format!(
+                "{}: decorated is {} {}",
+                c.name,
+                f.status.label(),
+                f.status.detail()
+            )],
+            None => vec![format!("{}: decorated not verified", c.name)],
+        }
+    });
+}
+
+/// A built-in decorator counted twice, the last loop going one round more, one fewer, or up to
+/// `n + builtins`: each a difference.  One round more only when there are 40 built-ins, or a
+/// call with another argument in the 51st round: never proved (out of reach of the paths
+/// explored, so bounded, not a mismatch).
+#[test]
+fn decorators_mutants_are_rejected() {
+    let src = corpus("decorators.c");
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=6).map(move |n| (c, n))).collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("decorated"));
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == "decorated")
+            .expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            Status::Bounded(_) if n >= 5 => Vec::new(),
+            s => vec![format!(
+                "mutant {n} (decorated) {}: {} {}",
+                c.name,
+                s.label(),
+                s.detail()
+            )],
+        }
+    });
+}
+
 /// `tests/corpus/jump_threaded.c`: loops whose test gcc -O2 makes again at the end of some arms
 /// of the body, going on into the next iteration from there.  `depth` (a `switch` inside a
 /// loop, with a flag toggled by `q = !q`) is proved by every build; `skip_ws` (MicroPython's

@@ -609,7 +609,9 @@ pointer that walks an array backwards down to its base, `base + 4 * (n - i)`
 with `n` a parameter), the value of an expression of the source (a byte of a
 table of bit fields at `block / 4`, which the binary read for the loop's test
 and keeps for the next iteration), or a
-fact the binary relies on: the tag a rotated loop tested before its head
+fact the binary relies on: a counter that stays at most its bound where the
+binary tests it by `!=` at the loop's head (`i <= n - skipped`, the bound
+computed from two unsigned variables), the tag a rotated loop tested before its head
 where the source tests it after (`x & 3 == 0` of a pointer it follows), a
 signed bound that is not negative where the binary halves it by a shift,
 a state variable that stays within the constants it is given or compared
