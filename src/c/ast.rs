@@ -191,6 +191,12 @@ pub struct Global {
     pub defined: bool,
     pub init: Option<Init>,
     pub loc: Loc,
+    /// A compound literal outside any function (C11 6.5.2.5p5: an object of static storage
+    /// duration without a name), numbered in its unit as GCC numbers them: the binary's
+    /// `__compound_literal.N` (GCC) or `.compoundliteral.N` (clang), if it has a symbol at
+    /// all.  It is placed where the binary's copy of an object pointing to it points, else by
+    /// GCC's name (see `exec::bind_symbols`).
+    pub(crate) literal: bool,
 }
 
 #[derive(Clone, Debug)]

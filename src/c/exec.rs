@@ -624,6 +624,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         };
         out.globals.push(a);
     }
+    bind_literals(prog, image, &mut out.globals, &unit_of);
     // No object of the binary is two of the source's: one bound by what its function
     // accesses that another one is also bound to stays unbound.
     // (All of them are found before any is unbound, so that two that are one object both go.)
@@ -634,6 +635,140 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         out.globals[i] = None;
     }
     out
+}
+
+/// Place the compound literals outside functions (`Global::literal`), which the source does
+/// not name.  Which object of the binary each one is matters only in two ways: no object of
+/// the binary is two of the source's (distinct objects do not share storage; only `const`
+/// compound literals may, C11 6.5.2.5p7), and each holds the source's initial contents,
+/// which `verify::check_data` compares as it does every placed object's.  Under any placement
+/// that keeps both, a function proved to behave as its source does so: nothing in C tells
+/// two such objects apart but their contents and that they are distinct.  A placement that is
+/// not the compiler's shows up as a difference (the contents, or a pointer to the literal the
+/// binary's code or data does not hold), never as an equivalence that does not hold.
+///
+/// In order of preference:
+/// 1. where the binary's copy of a placed object whose initializer points into the literal
+///    points (as string literals are found), if the literal's bytes are there; repeated for a
+///    literal a literal points to;
+/// 2. GCC's name `__compound_literal.N`, which the rule for every static object has already
+///    looked for;
+/// 3. clang's names `.compoundliteral` and `.compoundliteral.N` (numbered in the order clang
+///    emits them, not the source's): the one such object of the literal's size and bytes,
+///    if no other literal of the program has those bytes.
+///
+/// Then a literal that shares storage with another placed object is not placed after all
+/// (unless both are `const` literals): what uses it is reported as not verified.
+fn bind_literals(
+    prog: &Program,
+    image: &Image,
+    globals: &mut [Option<u32>],
+    unit_of: &dyn Fn(&crate::image::Symbol) -> Option<Option<usize>>,
+) {
+    let lits: Vec<usize> = (0..prog.globals.len()).filter(|&i| prog.globals[i].literal).collect();
+    if lits.is_empty() {
+        return;
+    }
+    // Literal `i`'s bytes are at `at`, but for the words that hold an address (compared once
+    // everything is placed).
+    let holds = |i: usize, at: u32| -> bool {
+        let g = &prog.globals[i];
+        let (Some(size), Some(init)) = (prog.size_of(g.ty), &g.init) else {
+            return false;
+        };
+        let mut want = init.bytes.clone();
+        want.resize(want.len().max(size as usize), 0);
+        let Some(have) = image.read(at, want.len() as u32) else {
+            return false;
+        };
+        let mut skip = vec![false; want.len()];
+        for (off, _, _) in &init.relocs {
+            let o = *off as usize;
+            if let Some(s) = skip.get_mut(o..o + 4) {
+                s.fill(true);
+            }
+        }
+        (0..want.len()).all(|k| skip[k] || want[k] == have[k])
+    };
+    let clang_name = |n: &str| {
+        n == ".compoundliteral"
+            || n.strip_prefix(".compoundliteral.")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()))
+    };
+    // (Each placement may allow more of the other kind: a literal placed by its name points
+    // to another.)
+    let mut derived = vec![false; prog.globals.len()];
+    loop {
+        let mut changed = false;
+        // 1.
+        for (h, g) in prog.globals.iter().enumerate() {
+            let (Some(base), true) = (globals[h], g.defined) else {
+                continue;
+            };
+            for (off, t, add) in g.init.iter().flat_map(|i| &i.relocs) {
+                let SymRef::Global(c) = t else { continue };
+                let c = *c as usize;
+                if !prog.globals[c].literal || derived[c] {
+                    continue;
+                }
+                let Some(w) = image.read(base.wrapping_add(*off), 4) else {
+                    continue;
+                };
+                let at = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).wrapping_sub(*add as u32);
+                if holds(c, at) {
+                    globals[c] = Some(at);
+                    derived[c] = true;
+                    changed = true;
+                }
+            }
+        }
+        // 3.
+        for &i in &lits {
+            if globals[i].is_some() {
+                continue;
+            }
+            let g = &prog.globals[i];
+            let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
+            let Some(size) = prog.size_of(g.ty).filter(|&s| s > 0) else {
+                continue;
+            };
+            let mut cands: Vec<u32> = (image.symbols.iter())
+                .filter(|s| s.kind != SymKind::Func && s.size == size && clang_name(&s.name))
+                .filter(|s| unit_of(s).is_none_or(|u| u == Some(unit)))
+                .map(|s| s.addr)
+                .filter(|&a| holds(i, a))
+                .collect();
+            cands.sort_unstable();
+            cands.dedup();
+            if let [a] = cands[..]
+                && !lits.iter().any(|&j| j != i && holds(j, a))
+            {
+                globals[i] = Some(a);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // No storage shared.
+    let span = |i: usize| -> Option<(u32, u32)> {
+        let a = globals[i]?;
+        let size = prog.size_of(prog.globals[i].ty).filter(|&s| s > 0)?;
+        Some((a, a.wrapping_add(size)))
+    };
+    let shared: Vec<usize> = (lits.iter().copied())
+        .filter(|&i| {
+            let Some((lo, hi)) = span(i) else { return false };
+            (0..prog.globals.len()).any(|j| {
+                let both_const = prog.globals[j].literal && prog.globals[i].is_const && prog.globals[j].is_const;
+                j != i && !both_const && span(j).is_some_and(|(l, h)| l < hi && lo < h)
+            })
+        })
+        .collect();
+    for i in shared {
+        globals[i] = None;
+    }
 }
 
 /// The addresses a function's code loads from or stores to through a base register that

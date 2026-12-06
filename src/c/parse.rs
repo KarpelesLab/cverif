@@ -90,6 +90,14 @@ pub struct Parser<'a> {
     /// Reads of `const` objects with a constant initializer fold to their value (see
     /// `fold_const_object`): set while the initializer of a static object is evaluated.
     init_fold: bool,
+    /// The compound literals outside functions so far, by the position of their `{`: the
+    /// same tokens read again (the parser backs up to try another reading) are the same
+    /// object.
+    file_literals: HashMap<usize, u32>,
+    /// How many compound literals outside functions GCC has numbered so far in this unit:
+    /// each one, in the order their initializers end (an inner one before the one holding
+    /// it), also those only an operand of `sizeof` and those that initialize an object.
+    literal_count: u32,
     /// The function whose body is being parsed.
     cur_fn: u32,
     /// The initializer of a static object of function `cur_fn` is being parsed: `&&label`
@@ -497,6 +505,8 @@ pub(crate) fn parse_unit_filling(
         gnu_inline_seen: false,
         weak_seen: false,
         init_fold: false,
+        file_literals: HashMap::new(),
+        literal_count: 0,
         cur_fn: 0,
         label_init: false,
         local_inlines: HashMap::new(),
@@ -1457,7 +1467,8 @@ impl<'a> Parser<'a> {
                         }
                         None
                     }
-                    Err(_) if !self.cur_fn_name.is_empty() || self.scopes.len() > 1 => {
+                    // (Inside a function: the name of the last one stays set after its body.)
+                    Err(_) if self.scopes.len() > 1 => {
                         if !self.vla_ok {
                             return err(
                                 at,
@@ -1915,6 +1926,7 @@ impl<'a> Parser<'a> {
                     defined: false,
                     init: None,
                     loc: d.loc,
+                    literal: false,
                 });
                 id
             }
@@ -1947,6 +1959,13 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         let mut items = Vec::new();
         let ty = self.initializer(ty, 0, &mut items, true)?;
+        self.static_init(id, ty, items, loc)?;
+        Ok(ty)
+    }
+
+    /// Set the initial contents of static object `id` of (complete) type `ty` from its
+    /// initializer `items`.
+    fn static_init(&mut self, id: u32, ty: TypeId, items: Vec<(u32, Expr)>, loc: Loc) -> Res<()> {
         let Some(size) = self.prog.size_of(ty) else {
             return err(loc, "initializer for incomplete type");
         };
@@ -1965,7 +1984,7 @@ impl<'a> Parser<'a> {
         self.init_fold = false;
         r?;
         self.prog.globals[id as usize].init = Some(init);
-        Ok(ty)
+        Ok(())
     }
 
     /// The bytes and relocations of a static object's initializer `items`.
@@ -1984,6 +2003,25 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if let Type::Record(_) = self.prog.ty(e.ty) {
+                // A compound literal outside functions as the initializer of a structure (GNU
+                // C: `static const T x = (const T){...};`, Trezor's `OPTIGA_META_VALUE`): the
+                // literal's contents, as GCC initializes the object with them.  Its own
+                // initializer is constant: it is a static object's.
+                if let EK::Load(l) = &e.kind
+                    && let EK::Global(g) = l.kind
+                    && let Some(lit) = (self.prog.globals.get(g as usize)).filter(|g| g.literal)
+                    && let Some(li) = &lit.init
+                {
+                    let size = self.prog.size_of(e.ty).unwrap_or(0) as usize;
+                    let (o, end) = (off as usize, (off as usize + size).min(init.bytes.len()));
+                    let src = &li.bytes[..li.bytes.len().min(end - o)];
+                    init.bytes[o..o + src.len()].copy_from_slice(src);
+                    init.bytes[o + src.len()..end].fill(0);
+                    init.relocs.retain(|r| r.0 as usize + 4 <= o || r.0 as usize >= end);
+                    let moved: Vec<_> = (li.relocs.iter()).map(|(ro, t, a)| (ro + off, t.clone(), *a)).collect();
+                    init.relocs.extend(moved);
+                    continue;
+                }
                 return err(e.loc, "initializer element is not a compile-time constant");
             }
             let sz = self.prog.size_of(e.ty).unwrap_or(4) as usize;
@@ -2626,6 +2664,7 @@ impl<'a> Parser<'a> {
                     defined: true,
                     init: None,
                     loc: d.loc,
+                    literal: false,
                 });
                 self.declare(name, Sym::Global(id));
                 if self.eat("=") {
@@ -3664,11 +3703,26 @@ impl<'a> Parser<'a> {
         if self.is("(") && self.is_typename_at(1) {
             let loc = self.loc();
             self.pos += 1;
-            let ty = self.type_name()?;
+            let (ty, is_const, is_volatile) = if self.scopes.len() < 2 {
+                // (Outside functions the qualifiers matter: a compound literal there is an
+                // object of its own, `const` or not, as a declared one is.)
+                let saved = self.last_const;
+                let (base, spec) = self.declspec()?;
+                self.last_const = spec.is_const;
+                let d = self.declarator(base)?;
+                self.last_const = saved;
+                if d.name.is_some() {
+                    return err(d.loc, "unexpected identifier in type name");
+                }
+                (d.ty, d.is_const, spec.is_volatile)
+            } else {
+                (self.type_name()?, false, false)
+            };
             self.expect(")")?;
             if self.is("{") {
                 if self.scopes.len() < 2 {
-                    return err(loc, "compound literals outside functions are not supported yet");
+                    let e = self.file_literal(ty, is_const, is_volatile, loc)?;
+                    return self.postfix_ops(e);
                 }
                 let var = self.locals.len() as u32;
                 self.locals.push(Local { name: "".into(), ty });
@@ -3705,6 +3759,46 @@ impl<'a> Parser<'a> {
             });
         }
         self.unary()
+    }
+
+    /// A compound literal outside any function, at its `{`: an unnamed object of static
+    /// storage duration (C11 6.5.2.5p5) whose initializer is constant (6.5.2.5p3), as an
+    /// lvalue.  It is a static object of the unit like a declared one: its initial contents
+    /// are compared with the binary's copy, and code is verified against that copy (see
+    /// `Global::literal` for where it is looked for).
+    fn file_literal(&mut self, ty: TypeId, is_const: bool, is_volatile: bool, loc: Loc) -> Res<Expr> {
+        let key = self.pos;
+        let mut items = Vec::new();
+        let ty = self.initializer(ty, 0, &mut items, true)?;
+        let id = match self.file_literals.get(&key) {
+            Some(&id) => id,
+            None => {
+                // (GCC numbers it when its initializer ends.)
+                let n = self.literal_count;
+                self.literal_count += 1;
+                let id = self.prog.globals.len() as u32;
+                self.prog.globals.push(Global {
+                    name: format!("__compound_literal.{n}").into(),
+                    ty,
+                    is_static: true,
+                    is_local_static: false,
+                    is_const,
+                    is_volatile,
+                    defined: true,
+                    init: None,
+                    loc,
+                    literal: true,
+                });
+                self.file_literals.insert(key, id);
+                self.static_init(id, ty, items, loc)?;
+                id
+            }
+        };
+        Ok(Expr {
+            kind: EK::Global(id),
+            ty,
+            loc,
+        })
     }
 
     fn unary(&mut self) -> Res<Expr> {
@@ -3800,7 +3894,7 @@ impl<'a> Parser<'a> {
                 // and the result is `n * sizeof(T)`.  Nothing is assumed about `n`: a bound
                 // that is not positive is undefined, but the model does not lean on that.
                 let saved = (self.vla_ok, self.vla_dim.take());
-                self.vla_ok = !align && (!self.cur_fn_name.is_empty() || self.scopes.len() > 1);
+                self.vla_ok = !align && self.scopes.len() > 1;
                 let t = self.type_name();
                 let dim = self.vla_dim.take();
                 (self.vla_ok, self.vla_dim) = saved;

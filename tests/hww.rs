@@ -1931,3 +1931,84 @@ fn volatile_bitfield_narrow_store() {
         );
     }
 }
+
+/// Compound literals outside functions (#49) are unnamed static objects: placed where the
+/// binary's copy of the object pointing to them points, or by the compiler's name for them,
+/// and compared like every other initialised object.  One inside a declaration's array bound
+/// (Trezor's `scm_revision.h`, #50) is only an operand of `sizeof`.  A literal with other
+/// contents, a pointer to another literal, or code reading another element is a difference.
+#[test]
+fn file_scope_compound_literals() {
+    let src = corpus("file_literals.c");
+    for cc in [&GCC_M0, &GCC_M4, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert!(
+                r.data_issues.is_empty(),
+                "{what}: {:?}\n{}",
+                r.data_issues,
+                describe(&r)
+            );
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for n in [1, 2] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, "first").status, Status::Mismatch(_)),
+                    "{what} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [(&str, &str, Edit); 3] = [
+        (
+            "a structure points to another literal of the same size",
+            "first",
+            Box::new(|t| {
+                let at = t.find("ACCESS_FIRST:\n").unwrap();
+                let (head, tail) = t.split_at(at);
+                format!(
+                    "{head}{}",
+                    tail.replacen("\t.word\t__compound_literal.2", "\t.word\t__compound_literal.6", 1)
+                )
+            }),
+        ),
+        (
+            "a literal inside a literal holds another byte",
+            "blob_byte",
+            Box::new(|t| {
+                let at = t.find("__compound_literal.6:\n").unwrap();
+                let (head, tail) = t.split_at(at);
+                format!("{head}{}", tail.replacen("\t.byte\t9", "\t.byte\t10", 1))
+            }),
+        ),
+        (
+            "a literal the program writes starts with another value",
+            "count",
+            Box::new(|t| {
+                let at = t.find("__compound_literal.8:\n").unwrap();
+                let (head, tail) = t.split_at(at);
+                format!("{head}{}", tail.replacen("\t.word\t6", "\t.word\t7", 1))
+            }),
+        ),
+    ];
+    for (what, victim, edit) in mutants {
+        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], edit), &src);
+        assert!(
+            !r.data_issues.is_empty() || matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+}
