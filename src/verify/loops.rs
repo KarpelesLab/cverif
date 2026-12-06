@@ -2003,6 +2003,41 @@ pub(super) fn may_point_private(ctx: &Ctx, t: T) -> bool {
     may_point_private_besides(ctx, t, &[])
 }
 
+/// Could the value of `t` be the address of (part of) a private object, judged only by the
+/// subterms whose value can become part of `t`'s: like `may_point_private`, but a private
+/// address that only decides something does not count.
+///
+/// Sound: the value of an if-then-else is that of one of its arms, whatever its condition
+/// mentions; a comparison is 0 or 1, never an address; and a load from memory whose contents
+/// are not known (`Node::Load`) yields what the memory holds, not its address, so its
+/// address does not count either.  (What unknown contents may hold is the memory model's
+/// concern, as anywhere else: they are values of unknown origin, which may point only into
+/// the objects visible to external code, and a fresh value in a state a step starts from
+/// counts as such, see `start_state`.)  Every other operation is walked into as before, so
+/// a value computed from a private address in any other way (a sum, a mask, a shift) still
+/// counts.
+fn may_hold_private(ctx: &Ctx, t: T) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if ctx.private_bases.contains(&x) {
+            return true;
+        }
+        match ctx.tm.node(x) {
+            Node::Load(..) | Node::Eq(..) | Node::Ult(..) | Node::Slt(..) => {}
+            &Node::Ite(_, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            n => crate::bv::Prover::push_children(n, &mut stack),
+        }
+    }
+    false
+}
+
 /// The same, for private objects other than those listed.
 fn may_point_private_besides(ctx: &Ctx, t: T, allowed: &[T]) -> bool {
     let mut seen = HashSet::new();
@@ -5829,7 +5864,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         match l.cands.first() {
             Some(_) => {}
             None => {
-                if may_point_private(ctx, got) {
+                if may_hold_private(ctx, got) {
                     // A stack address left in a register is harmless as long as the code
                     // overwrites the register before it or a callee reads it: the step is
                     // checked for that.
