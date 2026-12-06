@@ -376,6 +376,18 @@ enum VFact {
     /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
     /// scaled, so that the scaled value is zero exactly where the count is.
     AtMost(VRef, u64),
+    /// `a + b == c`: a total the binary keeps in two parts that it adds after the loop, where
+    /// the source adds them before (`total += pad; while (pad > 0) ...; return total;`, with
+    /// the binary keeping the old total and the pad as it was).  Neither part need be related
+    /// to anything on its own: arrivals from different paths into the loop split the total
+    /// differently.
+    Sum(VRef, VRef, VRef),
+    /// `(a, b) == (x, y)` or `(a, b) == (y, x)`, with `x` and `y` terms the loop does not move
+    /// (the values the two locations had at the first arrival): two variables that the source
+    /// swaps on some paths into the loop and not on others (`if (op == LESS) SWAP(len1,
+    /// len2)`), where the binary keeps them unswapped and compares them only in ways that do
+    /// not depend on their order (`len1 != len2`).
+    Swap(VRef, VRef, T, T),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3767,6 +3779,13 @@ fn build_cut_in(
         }
     }
     vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
+    vfacts.extend(guess_sums(
+        ctx,
+        job,
+        &m_locs,
+        (&cv1, cv2.as_deref()),
+        (&mv1, mv2.as_deref()),
+    ));
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
             .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
@@ -3948,6 +3967,28 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let x = ctx.tm.and(d, m);
             let k = ctx.tm.konst(32, c);
             ctx.tm.eq(x, k)
+        }
+        VFact::Sum(a, b, c) => {
+            let (a, b, c) = (val(a), val(b), val(c));
+            if ctx.tm.width(a) != 32 || ctx.tm.width(b) != 32 || ctx.tm.width(c) != 32 {
+                return ctx.tm.fals();
+            }
+            let s = ctx.tm.add(a, b);
+            ctx.tm.eq(s, c)
+        }
+        VFact::Swap(a, b, x, y) => {
+            let (a, b) = (val(a), val(b));
+            if ctx.tm.width(a) != ctx.tm.width(x)
+                || ctx.tm.width(b) != ctx.tm.width(y)
+                || ctx.tm.width(x) != ctx.tm.width(y)
+            {
+                return ctx.tm.fals();
+            }
+            let (ax, by) = (ctx.tm.eq(a, x), ctx.tm.eq(b, y));
+            let same = ctx.tm.and(ax, by);
+            let (ay, bx) = (ctx.tm.eq(a, y), ctx.tm.eq(b, x));
+            let swapped = ctx.tm.and(ay, bx);
+            ctx.tm.or(same, swapped)
         }
     }
 }
@@ -4188,6 +4229,67 @@ fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T]
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("tags: {out:?}");
+    }
+    out
+}
+
+/// Most `VFact::Sum` guesses a cut point starts with.
+const SUMS: usize = 4;
+
+/// Pairs of 32-bit machine locations whose values add up, as terms, to the value of a source
+/// location at the explored path's arrivals (see `VFact::Sum`).  Only a guess, which the base
+/// case and the step check like every fact; kept few, as each is a question at every arrival.
+fn guess_sums(
+    ctx: &mut Ctx,
+    job: &Job,
+    m_locs: &[Loc],
+    (cv1, cv2): (&[T], Option<&[T]>),
+    (mv1, mv2): (&[T], Option<&[T]>),
+) -> Vec<VFact> {
+    let mut out = Vec::new();
+    // (sums that are a source value which is not a constant, and where each location holds
+    // what it held at both arrivals if the path made two: a split total does not move)
+    let mut target: HashMap<T, usize> = HashMap::new();
+    for (j, &v) in cv1.iter().enumerate() {
+        if ctx.tm.width(v) == 32 && ctx.tm.as_const(v).is_none() && cv2.is_none_or(|c| c[j] == v) {
+            target.entry(v).or_insert(j);
+        }
+    }
+    if target.is_empty() {
+        return out;
+    }
+    let idx: Vec<usize> = (0..m_locs.len())
+        .filter(|&i| {
+            let v = mv1[i];
+            ctx.tm.width(v) == 32
+                && ctx.tm.as_const(v).is_none()
+                && mv2.is_none_or(|m| m[i] == v)
+                && match m_locs[i].place {
+                    Place::Mem { size: 4, .. } => true,
+                    // (registers that keep the caller's value say nothing about the loop)
+                    Place::Reg(r @ 0..=12) => v != job.regs[r as usize],
+                    _ => false,
+                }
+        })
+        .take(32)
+        .collect();
+    for (n, &a) in idx.iter().enumerate() {
+        for &b in &idx[n + 1..] {
+            let (x, y) = (mv1[a], mv1[b]);
+            let s = ctx.tm.add(x, y);
+            if s == x || s == y || ctx.tm.as_const(s).is_some() {
+                continue;
+            }
+            if let Some(&j) = target.get(&s)
+                && cv1[j] != x
+                && cv1[j] != y
+            {
+                out.push(VFact::Sum(VRef::M(a), VRef::M(b), VRef::C(j)));
+                if out.len() >= SUMS {
+                    return out;
+                }
+            }
+        }
     }
     out
 }
@@ -4580,6 +4682,8 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     // Locations thought constant that moved by a constant instead: (location, old value, change).
     let mut c_moved: Vec<(usize, T, i64)> = Vec::new();
     let mut m_moved: Vec<(usize, T, i64)> = Vec::new();
+    // Invariants refuted here: (location, the value they gave, the value it holds).
+    let mut lost: Vec<(VRef, T, T)> = Vec::new();
     for (i, l) in cut.c_locs.iter().enumerate() {
         // Every candidate still standing is part of the relation (see `start_state`).
         // (One that an arrival of this round refuted already is not asked again: it is
@@ -4604,6 +4708,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             };
             if !ok {
                 cut.fail_c.insert((i, n));
+                if let Cand::Inv(v) = cand {
+                    lost.push((VRef::C(i), *v, cvals[i]));
+                }
                 if let Cand::Inv(v) = cand
                     && let Some(d) = ctx.tm.const_diff(cvals[i], *v)
                     && d != 0
@@ -4719,6 +4826,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     );
                 }
                 cut.fail_m.insert((i, n));
+                if let Cand::Inv(v) = cand {
+                    lost.push((VRef::M(i), *v, got));
+                }
                 if let Cand::Inv(v) = cand
                     && l.width() == 32
                     && let Some(d) = ctx.tm.const_diff(got, *v)
@@ -4796,6 +4906,29 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             let scaled = ctx.tm.scale(cv, a);
             let b = ctx.tm.sub(v, scaled);
             cut.c_locs[i].cands.push(Cand::Lin(j, View::Same, a, b));
+        }
+    }
+    // Two locations that each hold what the other held at the first arrival: swapped on the
+    // way here (see `VFact::Swap`).  Guessed once, at the arrival that refutes their
+    // invariants (gone from the next round on), and checked from this arrival on: the round
+    // is repeated with it, as with every location that grows the relation.
+    for (n, &(a, va, ga)) in lost.iter().enumerate() {
+        for &(b, vb, gb) in &lost[n + 1..] {
+            if matches!((a, b), (VRef::C(_), VRef::C(_)) | (VRef::M(_), VRef::M(_)))
+                && va != vb
+                && ga == vb
+                && gb == va
+                && ctx.tm.width(va) == ctx.tm.width(vb)
+            {
+                let f = VFact::Swap(a, b, va, vb);
+                if !cut.vfacts.contains(&f) && cut.vfacts.iter().filter(|f| matches!(f, VFact::Swap(..))).count() < 2 {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("    swapped: {f:?}");
+                    }
+                    cut.vfacts.push(f);
+                    cut.grew = true;
+                }
+            }
         }
     }
     // (Values the step takes for older than the locals visible to external code: see

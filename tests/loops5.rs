@@ -469,3 +469,56 @@ fn jump_threaded_mutants_are_rejected() {
         }
     });
 }
+
+/// `tests/corpus/loop_relations.c`: loops whose relation needs a fact between several
+/// locations, `print_padded` (MicroPython's `mp_print_strn`: a total clang keeps in two parts
+/// through the last loop) and `seq_cmp` (MicroPython's `mp_seq_cmp_objs`: lengths the source
+/// swaps on some paths into the loop, which clang keeps unswapped).
+#[test]
+fn loop_relations_are_proved() {
+    let src = corpus("loop_relations.c");
+    for_each(CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, None);
+        let mut bad = Vec::new();
+        for name in ["print_padded", "seq_cmp"] {
+            let Some(f) = r.funcs.iter().find(|f| f.name == name) else {
+                bad.push(format!("{}: {name} not verified", c.name));
+                continue;
+            };
+            if !matches!(f.status, Status::Proved) {
+                bad.push(format!(
+                    "{}: {name} is {} {}",
+                    c.name,
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+        bad
+    });
+}
+
+/// The right pad counted as the whole pad, the total one less for every full run of padding
+/// printed, one more space on the right when centred; the lengths compared the other way
+/// round after the loop, the lengths left unswapped with the items (`VFact::Sum` and
+/// `VFact::Swap` are only facts of the relation like the others).
+#[test]
+fn loop_relations_mutants_are_rejected() {
+    let src = corpus("loop_relations.c");
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=5).map(move |n| (c, n))).collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let name = if n <= 3 { "print_padded" } else { "seq_cmp" };
+        let r = check_src(&obj, &src, Some(name));
+        let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
+        }
+    });
+}

@@ -616,7 +616,12 @@ a state variable that stays within the constants it is given or compared
 with (also one toggled or reflected about a constant, `q = 3 - q`, as a
 scanner's quote state is, or given truth values, `q = !q`), a pointer the source dereferenced before the loop
 and keeps through it that is not null (the compiler drops a later test of it
-for null, in an inline helper inside the loop), or what the code before the
+for null, in an inline helper inside the loop), a total the binary keeps in
+two parts it adds after the loop where the source added them before it (the
+old total and the pad as it was, where the source counts the pad in before
+printing it), two variables the source swaps on some paths into the loop
+that the binary keeps unswapped (equal to the two values of the first
+arrival, in one order or the other), or what the code before the
 loop tested or assumed of the function's inputs alone (that the pointer it stored
 through before the loop is apart from the fields of a global the loop reads,
 or from the constants the loop looks up: without that, every read of the
