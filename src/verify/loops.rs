@@ -1669,6 +1669,10 @@ struct BlindAt {
     over: bool,
 }
 
+/// The part of what is left of the budget the blind search of `explore` has before the
+/// steered paths are tried: one in this many.
+const BLIND_SHARE: u64 = 8;
+
 /// One complete path of the function on which the loops iterate, with the state of both sides
 /// at every arrival at a candidate cut point.
 #[allow(clippy::too_many_arguments)]
@@ -1849,16 +1853,19 @@ fn explore_paths(
         out
     };
     let budget = |why: String| Failure::new("budget", format!("{why} while looking for a path through the loop"), 1);
-    // The blind search first, with half of what is left: where the path wanted is near the
-    // entry it finds the one that has always been found.  Then paths steered round the loops
-    // (`search::steered`): a handful of paths where the blind search may run hundreds.  Then,
-    // if neither found a path round a loop, the blind search goes on with all that is left
-    // (from the path it stopped at: one it has run is not run again).
+    // The blind search first, with an eighth of what is left: where the path wanted is near
+    // the entry it finds it in a few hundred units of work.  Then paths steered round the
+    // loops (`search::steered`): a handful of paths where the blind search may run hundreds.
+    // Then, if neither found a path round a loop, the blind search goes on with all that is
+    // left (from the path it stopped at: one it has run is not run again).  (With half, a
+    // blind search that went down the wrong subtree, round a loop of a callee where the
+    // function's own goes round on the other branch, took a quarter of the budget of the
+    // whole induction before the steered paths found in a thousand what it was looking for.)
     let left = |ctx: &Ctx| whole.saturating_sub(ctx.work());
-    let half = left(ctx) / 2;
+    let share = left(ctx) / BLIND_SHARE;
     let w0 = ctx.work();
     ctx.prof_enter(|| "blind".into());
-    let done = blind(ctx, &mut consider, half, &mut at).map_err(budget);
+    let done = blind(ctx, &mut consider, share, &mut at).map_err(budget);
     ctx.prof_exit();
     let done = done?;
     let w1 = ctx.work();
@@ -1903,7 +1910,7 @@ fn explore_paths(
                 None => "none".to_string(),
                 Some(b) => format!("{}{}", if b.4.is_some() { "S" } else { "B" }, b.0),
             },
-            if half > 0 { format!("/h{half}") } else { String::new() }
+            if share > 0 { format!("/h{share}") } else { String::new() }
         )
     });
     let Some((_, decisions, back, mut targets, seed)) = best else {
