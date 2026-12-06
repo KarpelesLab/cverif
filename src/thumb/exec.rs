@@ -174,14 +174,30 @@ pub struct Machine {
     /// `first_back` (the path goes on).
     pub watch_back: Option<u32>,
     pub first_back: Option<u32>,
-    /// A condition of the source, the last one it branched on before it stopped at a cut
-    /// point (see `verify::loops::Lazy::add_copy`): the first conditional branch of the binary
-    /// on the same condition (the same term, either way round) is noted in `cond_hit` as (the
-    /// branch, where it went, the branch decisions made then).
-    pub watch_cond: Option<T>,
-    pub cond_hit: Option<(u32, u32, usize)>,
-    /// The branch decisions of the path made when that jump was taken (`Ctx::pos`).
+    /// The jump that took `first_back`, and the branch decisions of the path made when it
+    /// was taken (`Ctx::pos`).
+    pub first_back_from: u32,
     pub(crate) first_back_pos: usize,
+    /// A condition of the source, the last new one it branched on before it stopped at a cut
+    /// point (see `verify::loops::Lazy::add_copy`), and the other new ones it branched on in
+    /// that iteration (`watch_also`).  Once the binary has made a conditional branch on the
+    /// first (the same term, either way round, or a test that decides it: `x == 39` taken
+    /// says `x != 0`), and each time after that it makes one on another of them it had not
+    /// made, `cond_hit` notes (the branch, where it went, the branch decisions made then);
+    /// then it follows the binary's jumps, and its branches on what the path had decided,
+    /// up to its first branch on something new (`hit_wait`): where the binary has made the
+    /// source's decisions of the iteration and is about to test what the next one tests.
+    pub watch_cond: Option<T>,
+    pub watch_also: Vec<T>,
+    pub cond_hit: Option<(u32, u32, usize)>,
+    /// Which of `watch_cond` (first) and `watch_also` the binary has made.
+    cond_seen: Vec<bool>,
+    /// Since `cond_hit` was noted, the binary has made no conditional branch on a condition
+    /// the path had not decided: what it does is still the rest of the source's iteration.
+    hit_wait: bool,
+    /// Since `cond_hit` was last noted, the binary jumped back, and then made a conditional
+    /// branch (not on a constant): it went round a loop of its own past that place.
+    pub round_after_hit: (bool, bool),
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// The address and size a load-exclusive marked for a store-exclusive (the local
@@ -503,8 +519,13 @@ impl Machine {
             halt_avoid: Vec::new(),
             watch_back: None,
             first_back: None,
+            first_back_from: 0,
             watch_cond: None,
+            watch_also: Vec::new(),
             cond_hit: None,
+            cond_seen: Vec::new(),
+            hit_wait: false,
+            round_after_hit: (false, false),
             first_back_pos: 0,
             sp_store: false,
             monitor: None,
@@ -2193,9 +2214,10 @@ impl Machine {
                 };
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
+                let fresh = self.watch_cond.is_some() && undecided(ctx, c);
                 let taken = ctx.branch(c)?;
                 self.ct_took(ctx, fatal, taken);
-                self.note_cond(ctx, c, if taken { target } else { next });
+                self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -2226,9 +2248,10 @@ impl Machine {
                 });
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
+                let fresh = self.watch_cond.is_some() && undecided(ctx, c);
                 let taken = ctx.branch(c)?;
                 self.ct_took(ctx, fatal, taken);
-                self.note_cond(ctx, c, if taken { target } else { next });
+                self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -2704,7 +2727,14 @@ impl Machine {
                 let back = addr <= self.pc && ret_to.is_none();
                 if back && self.first_back.is_none() && self.watch_back == Some(self.nev) {
                     self.first_back = Some(addr);
+                    self.first_back_from = self.pc;
                     self.first_back_pos = ctx.pos;
+                }
+                if back && self.cond_hit.is_some() {
+                    self.round_after_hit.0 = true;
+                }
+                if self.hit_wait && ret_to.is_none() {
+                    self.cond_hit = Some((self.pc, addr, ctx.pos));
                 }
                 self.pc = addr;
                 if back && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {
@@ -2994,6 +3024,11 @@ impl Machine {
         true
     }
 
+    /// The instruction executed last on this path (see `via`).
+    pub fn via(&self) -> Option<u32> {
+        self.via
+    }
+
     /// Does an arrival at cut address `pc` count, by the instruction just executed (see
     /// `cut_from`)?
     fn counts_at(&self, pc: u32) -> bool {
@@ -3003,13 +3038,43 @@ impl Machine {
         }
     }
 
-    /// The conditional branch being executed, on `c`, goes to `to`: noted if `c` is
-    /// `watch_cond`, either way round.
-    fn note_cond(&mut self, ctx: &mut Ctx, c: T, to: u32) {
-        if let Some(w) = self.watch_cond
-            && self.cond_hit.is_none()
-            && (c == w || ctx.tm.not(c) == w)
-        {
+    /// The conditional branch being executed, on `c` (`fresh`: which the path had not decided
+    /// before), goes to `to` (`taken` or not): noted as `watch_cond` says.
+    fn note_cond(&mut self, ctx: &mut Ctx, c: T, fresh: bool, taken: bool, to: u32) {
+        let Some(w) = self.watch_cond else {
+            return;
+        };
+        if self.cond_seen.len() != self.watch_also.len() + 1 {
+            self.cond_seen = vec![false; self.watch_also.len() + 1];
+        }
+        let n = ctx.tm.not(c);
+        let lit = if taken { c } else { n };
+        let mut new = false;
+        for (k, &x) in std::iter::once(&w).chain(&self.watch_also).enumerate() {
+            if !self.cond_seen[k] && (x == c || x == n || (k == 0 && decides_nonzero(ctx, lit, x))) {
+                self.cond_seen[k] = true;
+                new = true;
+            }
+        }
+        if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
+            eprintln!(
+                "    cond at {:#x}: {} (watching {}, seen {:?})",
+                self.pc,
+                ctx.tm.show(c),
+                ctx.tm.show(w),
+                self.cond_seen
+            );
+        }
+        if new && self.cond_seen[0] {
+            self.cond_hit = Some((self.pc, to, ctx.pos));
+            self.hit_wait = true;
+            self.round_after_hit = (false, false);
+        } else if fresh {
+            self.hit_wait = false;
+            if self.round_after_hit.0 {
+                self.round_after_hit.1 = true;
+            }
+        } else if self.hit_wait {
             self.cond_hit = Some((self.pc, to, ctx.pos));
         }
     }
@@ -3221,6 +3286,34 @@ impl Machine {
             }
         }
     }
+}
+
+/// Does `lit` holding say that `x` holds, where `x` is `!(v == 0)` and `lit` is `v == k` for a
+/// constant `k` other than 0 (a byte tested against a character, which says that it is not
+/// the terminating 0 a string loop tests for)?
+fn decides_nonzero(ctx: &Ctx, lit: T, x: T) -> bool {
+    let Node::Not(e) = *ctx.tm.node(x) else {
+        return false;
+    };
+    let Node::Eq(v, z) = *ctx.tm.node(e) else {
+        return false;
+    };
+    let v = match (ctx.tm.as_const(z), ctx.tm.as_const(v)) {
+        (Some(0), _) => v,
+        (_, Some(0)) => z,
+        _ => return false,
+    };
+    let Node::Eq(a, b) = *ctx.tm.node(lit) else {
+        return false;
+    };
+    (a == v && ctx.tm.as_const(b).is_some_and(|k| k != 0)) || (b == v && ctx.tm.as_const(a).is_some_and(|k| k != 0))
+}
+
+/// Is `c` a condition the path has not decided (not a constant, not one of the path's
+/// conditions either way round)?
+fn undecided(ctx: &mut Ctx, c: T) -> bool {
+    let n = ctx.tm.not(c);
+    !ctx.tm.is_true(c) && !ctx.tm.is_true(n) && !ctx.pc.contains(&c) && !ctx.pc.contains(&n)
 }
 
 #[cfg(test)]

@@ -537,11 +537,13 @@ struct CopyMiss {
     block: usize,
     at: usize,
     /// The target of the first backward jump the binary took after the source's last event,
-    /// with the branch decisions made when it took it.
-    back: Option<(u32, usize)>,
+    /// with the branch decisions made when it took it, and the jump.
+    back: Option<(u32, usize, u32)>,
     /// Where the binary went on after its own branch on the condition of the source's last
     /// branch, the branch decisions made by then, and that branch.
     test: Option<(u32, usize, u32)>,
+    /// After that branch, the binary went round a loop of its own (`Machine::round_after_hit`).
+    went_round: bool,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -5066,6 +5068,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         if c_cut.is_some() && k == cx.events.len() && m.watch_back.is_none() {
             m.watch_back = Some(k as u32);
             m.watch_cond = cx.last_br.and(cx.last_cond);
+            m.watch_also = cx.iter_conds.clone();
             stop_pos = ctx.pos;
         }
         let run = m.run(ctx, job.image, job.lr0, &classify);
@@ -5075,8 +5078,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             job.copy_miss.set(Some(CopyMiss {
                 block,
                 at: stop_pos,
-                back: m.first_back.map(|pc| (pc, m.first_back_pos)),
+                back: m.first_back.map(|pc| (pc, m.first_back_pos, m.first_back_from)),
                 test: m.cond_hit.map(|(via, pc, at)| (pc, at, via)),
+                went_round: m.round_after_hit == (true, true),
             }));
         }
         let exit = match run {
@@ -5738,6 +5742,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             }
             Exit::Cut(pc) => {
                 let Some(mut b) = c_cut else {
+                    if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
+                        let mut trail: Vec<u32> = Vec::new();
+                        let mut next = None;
+                        for &(a, l) in &m.covered {
+                            if next != Some(a) {
+                                trail.push(a);
+                            }
+                            next = Some(a + l as u32);
+                        }
+                        eprintln!("    binary at {pc:#x}, source returned; binary went {trail:x?}");
+                    }
                     job.cut_miss.set((None, Some(pc)));
                     return Err(cut_error(
                         "the binary reaches a loop head where the source leaves the function",

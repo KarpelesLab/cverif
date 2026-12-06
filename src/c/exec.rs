@@ -3297,11 +3297,22 @@ pub struct CExec<'a> {
     pub machine_model: Option<(u32, MachineModel<'a>)>,
     /// The depth of the activation that branched there.
     last_br_depth: usize,
-    /// The condition of the last conditional branch of the source (as a term, whichever way
-    /// it went), where the path had not decided it before (where it had, the binary may well
-    /// have made its own test of it at that earlier place: see `verify::loops::Lazy::add_copy`).
+    /// The condition of the last conditional branch of the source since its last arrival at
+    /// a cut point (as a term, whichever way it went) that the path had not decided before
+    /// (a branch on a condition it had decided may well have its test in the binary at that
+    /// earlier place: see `verify::loops::Lazy::add_copy`).  A branch the path had decided
+    /// leaves it as it was: after the last test the source made of something new, what is
+    /// left of its iteration (`q = 1 - q` under `q == 0 || q == 1`, with `q == 0` known) is
+    /// decided, and the binary's own test of the same thing is where it has made the
+    /// source's decisions for the iteration.
     pub last_cond: Option<T>,
+    /// The other conditions of that kind the source branched on since its last arrival at a
+    /// cut point (at most `ITER_CONDS`).
+    pub iter_conds: Vec<T>,
 }
+
+/// Most conditions kept in `CExec::iter_conds`.
+const ITER_CONDS: usize = 16;
 
 /// The value the binary's code for a function returns, on the given argument registers.
 pub type MachineModel<'a> = std::rc::Rc<dyn Fn(&mut Ctx, &[T]) -> R<T> + 'a>;
@@ -3887,6 +3898,7 @@ impl<'a> CExec<'a> {
             machine_model: None,
             last_br_depth: 0,
             last_cond: None,
+            iter_conds: Vec::new(),
         }
     }
 
@@ -8896,6 +8908,9 @@ impl<'a> CExec<'a> {
             self.last_br = last_br;
             return Ok(Some(BodyEnd::Cut(at)));
         }
+        // (a new iteration: see `last_cond`)
+        self.last_cond = None;
+        self.iter_conds.clear();
         Ok(None)
     }
 
@@ -9095,7 +9110,12 @@ impl<'a> CExec<'a> {
                     if !self.cut_blocks.is_empty() {
                         self.last_br = Some((b, taken));
                         self.last_br_depth = self.frames.len();
-                        self.last_cond = fresh.then_some(nz);
+                        if fresh
+                            && let Some(c) = self.last_cond.replace(nz)
+                            && self.iter_conds.len() < ITER_CONDS
+                        {
+                            self.iter_conds.push(c);
+                        }
                     }
                     b = if taken { *t } else { *f };
                 }

@@ -143,11 +143,32 @@
 //! Such copies are found while an attempt runs (`Lazy::add_copy`): where the source stopped
 //! at a cut point and the binary went on, the first conditional branch of the binary on the
 //! condition of the source's last branch (the same term: the loop test reads the same byte on
-//! both sides) is where the binary made its own loop test, and where it went on from there,
-//! by that branch, is the copy.  (A condition the source had decided before on the path is
-//! not used: the binary may have made its test of it at that earlier place.)  Another branch
-//! found later that leads to the same copy is another way into it.  As every cut point added,
-//! it is only a guess with a relation of its own, checked like the others.
+//! both sides; or a test that decides it, `c == 39` taken for `c != 0`) is where the binary
+//! made its own loop test.  (Of the source's branches only those on conditions it had not
+//! decided before on the path count: the binary may have made its test of one it had at that
+//! earlier place.)  The binary may make the other tests of the source's iteration after it
+//! (gcc tests the loop's next character before the look-ahead of a `'''`): the copy follows
+//! its branches on the other conditions of the iteration, then its jumps and its branches on
+//! what the path had decided, up to its first branch on something new, the next iteration's
+//! (`Machine::watch_cond`).  Where it went on from there, by that way, is the copy, and only
+//! the arrivals by that way count there (an address a jump enters at an iteration's end may
+//! be one another iteration reaches half-way); failing that, the target of its first
+//! backward jump, where every arrival counts.  Each way into an address has a cut point of
+//! its own, with its own relation (the arms of a state machine each jump to the loop's test
+//! with the state kept their own way).  The relation is guessed from one arrival, with what the
+//! binary may know of the next characters (`deref_facts`) among the guesses.  As every cut
+//! point added, it is only a guess, checked like the others.
+//!
+//! Where a copy is missing, the binary passes it without the arrival counting and arrives an
+//! iteration or more after the source, which refutes relations that hold: an arrival that
+//! refutes something after the binary went round a loop of its own past its loop test gets
+//! the copy added instead, and in a round that added a copy what the arrivals refuted is
+//! forgotten, the next round checking the relation again.  A copy that is no boundary after
+//! all (where the binary went, the source may be at one place or another, as the binary has
+//! yet to test what decides it) loses every tie to the source and poisons the steps from it:
+//! it is retired, one per round, and may come back, twice at most, guessed from another path.
+//! None of this is more than a choice of cut points: only a round that
+//! changes nothing proves anything, every path of it arriving with the relation holding.
 //!
 //! # What is assumed rather than guessed
 //!
@@ -680,6 +701,20 @@ impl Cut {
         }
     }
 
+    /// Did an arrival refute anything since `refutations` returned `r`?
+    fn refuted_since(&self, r: &Refutations) -> bool {
+        self.fail_c.len() > r.c.len()
+            || self.fail_m.len() > r.m.len()
+            || self.fail_facts.len() > r.facts.len()
+            || self.fail_vfacts.len() > r.vfacts.len()
+            || self.fail_inputs.len() > r.inputs.len()
+            || self.fail_pred != r.pred
+            || self.fail_world != r.world
+            || self.ct_fail_c.len() > r.ct_c.len()
+            || self.ct_fail_m.len() > r.ct_m.len()
+            || self.ct_fail_world != r.ct_world
+    }
+
     /// Forget what was refuted since `refutations` returned `r`.  (Only ever less is refuted:
     /// the relation stays at least as weak as the arrivals kept say.)
     fn restore_refutations(&mut self, r: Refutations) {
@@ -697,6 +732,7 @@ impl Cut {
 }
 
 /// The refutations of a round recorded in a `Cut`.
+#[derive(Default)]
 struct Refutations {
     c: BTreeSet<(usize, usize)>,
     m: BTreeSet<(usize, usize)>,
@@ -1104,6 +1140,85 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                 out.push((weak.clone(), true));
                 out.push((weak, false));
             }
+        }
+    }
+    out
+}
+
+/// Both polarities of every comparison with a constant of what a local pointer points to
+/// (`*p == '\''`, `p[1] == '"'`, a case of `switch (*p)`) that the function branches on: the
+/// facts a copy of a loop head entered by jumps needs (see `Copies of a loop head entered by
+/// jumps` in the module comment), where the binary goes on knowing what it tested of the next
+/// character before its jump.  Evaluating one reads memory: an arrival at which that is not
+/// defined already, with nothing more to assume, refutes it (see `arrive`).
+fn deref_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
+    fn pointed(p: &Program, e: &Expr) -> bool {
+        match &e.kind {
+            EK::Cast(x) => !p.is_float(e.ty) && pointed(p, x),
+            EK::Load(x) if !p.is_volatile(x.ty) && !p.is_float(e.ty) => match &x.kind {
+                EK::Deref(a) => match &a.kind {
+                    EK::Load(l) => matches!(l.kind, EK::Local(_)),
+                    EK::PtrAdd(b, k, _) => {
+                        matches!(&b.kind, EK::Load(l) if matches!(l.kind, EK::Local(_)))
+                            && matches!(k.kind, EK::Const(_))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn konst(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) => true,
+            EK::Cast(x) => konst(x),
+            _ => false,
+        }
+    }
+    fn atoms(p: &Program, e: &Expr, out: &mut Vec<Expr>) {
+        match &e.kind {
+            EK::LogNot(x) | EK::Cast(x) => atoms(p, x, out),
+            EK::LogAnd(a, b) | EK::LogOr(a, b) => {
+                atoms(p, a, out);
+                atoms(p, b, out);
+            }
+            EK::Bin(BinOp::Eq | BinOp::Ne, a, b) if (pointed(p, a) && konst(b)) || (pointed(p, b) && konst(a)) => {
+                out.push(e.clone())
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for b in &body.blocks {
+        match &b.term {
+            Term::Br(e, ..) => atoms(p, e, &mut found),
+            Term::Switch(e, cases, _) if pointed(p, e) && !p.is_float(e.ty) => {
+                for &(lo, _, _) in cases.iter().filter(|c| c.0 == c.1) {
+                    found.push(Expr {
+                        kind: EK::Bin(
+                            BinOp::Eq,
+                            Box::new(e.clone()),
+                            Box::new(Expr {
+                                kind: EK::Const(lo),
+                                ty: e.ty,
+                                loc: e.loc,
+                            }),
+                        ),
+                        ty: crate::c::ast::INT,
+                        loc: e.loc,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in found {
+        if seen.insert(format!("{:?}", e.kind)) && out.len() < 32 {
+            out.push((e.clone(), true));
+            out.push((e, false));
         }
     }
     out
@@ -3537,6 +3652,22 @@ fn build_cut_in(
             let more = two_term(ctx, mv1[i], crate::term::sext64(dm, 32), &cv1, &dc, cv1.len());
             l.cands.extend(more);
         }
+        // Guessed from one arrival only (a copy of a loop head, see `Lazy::add_copy`): a
+        // source variable plus a small constant, as a pointer the binary has not moved yet
+        // where the source has (`s += 2; s++` done by one add at the next copy's top).
+        if cv2.is_none() && w == 32 && ctx.tm.as_const(mv1[i]).is_none() {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) != 32 || ctx.tm.as_const(c).is_some() {
+                    continue;
+                }
+                if let Some(d) = ctx.tm.const_diff(mv1[i], c)
+                    && d != 0
+                    && crate::term::sext64(d, 32).unsigned_abs() <= 16
+                {
+                    l.cands.push(Cand::Lin(j, View::Same, 1, ctx.tm.konst(32, d)));
+                }
+            }
+        }
         // Moving in step with a source variable: m = a * c + b.
         if let (Some(c2), Some(m2), 32) = (&cv2, &mv2, w)
             && let Some(dm) = ctx.tm.const_diff(m2[i], mv1[i])
@@ -5730,16 +5861,25 @@ struct Lazy {
     cuts: Vec<Cut>,
     /// The blocks the cut points added in this round are at.
     blocks: Vec<usize>,
-    /// The copies of loop heads added in this round, and those tried in vain.
-    copies: Vec<(usize, u32)>,
+    /// The copies of loop heads added in this round, and those tried in vain: (block,
+    /// address, the way in).
+    copies: Vec<(usize, u32, u32)>,
     /// Cut points replaced by a copy added in this round (see `Cut::retired`).
     retire: Vec<usize>,
-    /// Further ways into copies entered by given ways, found in this round: (cut point, the
-    /// instruction), see `Cut::m_from`.
-    edges: Vec<(usize, u32)>,
+    /// A copy of a loop head entered by given ways was added, or one retired for want of a
+    /// relation, in this round.
+    copied: bool,
+    /// Copies retired in an earlier round for want of a relation (see `attempt_in`), which
+    /// may be added again, with a relation guessed afresh.
+    revive: Vec<(usize, u32, u32)>,
 }
 
 impl Lazy {
+    /// Has this round found a change to the cut points (which makes it prove nothing)?
+    fn pending(&self) -> bool {
+        !self.cuts.is_empty() || !self.retire.is_empty()
+    }
+
     /// The source arrived at cut block `block` after `at` branch decisions of the path
     /// `ctx.decisions` of a segment, and the binary, which had made the same calls, did not
     /// arrive at a cut address of that block but jumped back to `pc` and went round until the
@@ -5757,10 +5897,11 @@ impl Lazy {
     /// True if one was added (now or before, in this round).
     ///
     /// Or the binary went on past its own test of the condition of the source's last branch
-    /// (`CopyMiss::test`): the copy is where it went on from that test, and only arrivals by
-    /// that branch count there (see `Copies of a loop head entered by jumps` in the module
-    /// comment), unless it replaces a cut point as above.  Of the two places, the one the
-    /// binary reached first is tried first.
+    /// (`CopyMiss::test`): the copy is where it went on from that test, and only the arrivals
+    /// by that way count there (see `Copies of a loop head entered by jumps` in the module
+    /// comment), unless it replaces a cut point as above: the address may well be one that an
+    /// iteration started elsewhere reaches half-way.  Of the two places, the binary's own test
+    /// is tried first.
     #[allow(clippy::too_many_arguments)]
     fn add_copy(
         &mut self,
@@ -5773,23 +5914,24 @@ impl Lazy {
         cuts: &[Cut],
     ) -> bool {
         let block = miss.block;
-        let back = miss.back.map(|(pc, at)| (block, at.max(miss.at), pc, None));
-        let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, Some(via)));
-        // (The binary's own loop test first where it jumped back only after it: the jump is
-        // then one of the next iteration's.)
-        let order = match (back, test) {
-            (Some(b), Some(t)) if b.1 > t.1 => [test, back],
-            _ => [back, test],
-        };
-        order
+        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            eprintln!("  copy miss {miss:x?}");
+        }
+        let back = miss.back.map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
+        let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, via, false));
+        // (The binary's own loop test first: a jump back after it is one of the next
+        // iteration's, and one before it may be one inside the iteration, from the code of
+        // one arm to the tests another shares, where the binary has yet to make the source's
+        // decisions.)
+        [test, back]
             .into_iter()
             .flatten()
             .any(|w| self.add_copy_at(ctx, job, chains, pre, (init, assume), w, cuts))
     }
 
     /// `add_copy` at `pc`, the binary's arrival there after `at` branch decisions of the path,
-    /// by `via` (the binary's branch on the source's last condition) or by its first backward
-    /// jump after the source's last event (None).
+    /// by `via` (the binary's branch on the source's last condition, or its first backward
+    /// jump after the source's last event, where `every` arrival there counts).
     #[allow(clippy::too_many_arguments)]
     fn add_copy_at(
         &mut self,
@@ -5798,40 +5940,27 @@ impl Lazy {
         chains: &Chains,
         pre: &[T],
         (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
-        (block, at, pc, via): (usize, usize, u32, Option<u32>),
+        (block, at, pc, via, every): (usize, usize, u32, u32, bool),
         cuts: &[Cut],
     ) -> bool {
-        // (A copy entered by given ways: one more way in after which the binary is where the
-        // source stopped, as at the first, is another way into it.)
-        if let Some(c) = self.cuts.iter_mut().find(|c| c.c_block == block && c.m_pc == pc) {
-            if let Some(via) = via
-                && !c.m_from.is_empty()
-                && !c.m_from.contains(&via)
-            {
-                c.m_from.push(via);
-            }
+        // (Each way into a copy has a cut point of its own, with its own relation: the
+        // binary may keep the source's state in another way on each, as where the arms of a
+        // state machine each jump to the loop's test with the state in a register of their
+        // own choosing.)
+        let takes = |c: &Cut| c.c_block == block && c.m_pc == pc && (c.m_from.is_empty() || c.m_from.contains(&via));
+        if self.cuts.iter().any(takes) {
             return true;
         }
-        if let Some(via) = via
-            && let Some(j) = cuts
+        if self.copies.contains(&(block, pc, via))
+            || cuts
                 .iter()
-                .position(|c| c.c_block == block && c.m_pc == pc && !c.retired)
-            && !cuts[j].m_from.is_empty()
-        {
-            if cuts[j].m_from.contains(&via) || self.edges.contains(&(j, via)) {
-                return false;
-            }
-            self.edges.push((j, via));
-            return true;
-        }
-        if self.copies.contains(&(block, pc))
-            || cuts.iter().any(|c| c.c_block == block && c.m_pc == pc)
+                .any(|c| takes(c) && (!c.retired || !self.revive.contains(&(block, pc, via))))
             || cuts.len() + self.cuts.len() >= LAZY_MAX
             || at > ctx.decisions.len()
         {
             return false;
         }
-        self.copies.push((block, pc));
+        self.copies.push((block, pc, via));
         // The path again up to the source's arrival, with the binary up to its jump back to
         // `pc`: the two arrivals the relation is guessed from.
         let saved = std::mem::take(&mut ctx.decisions);
@@ -5844,11 +5973,11 @@ impl Lazy {
             assume: assume.to_vec(),
             c_cuts: &[block],
             m_cuts: &[pc],
-            m_from: &[(pc, via.into_iter().collect())],
+            m_from: &[(pc, vec![via])],
             stop: 1,
-            m_stop: usize::from(via.is_some()),
+            m_stop: 1,
             prefix: Some(block),
-            to_cut: via.is_some(),
+            to_cut: true,
             ..Default::default()
         };
         let end = run_seg(ctx, job, &ctl);
@@ -5904,18 +6033,27 @@ impl Lazy {
             return false;
         };
         // (A copy that replaces a cut point running straight into it counts every arrival, as
-        // that cut point did.)
-        if let Some(via) = via
-            && old.is_empty()
-        {
+        // that cut point did; so does the target of a jump back, a loop head of the binary's.)
+        if old.is_empty() && !every {
             cut.m_from = vec![via];
         }
+        // (What the binary knows of the next characters at the copy, as guesses: see
+        // `deref_facts`.)
+        if let Some((_, body)) = chains.body(job.prog, block) {
+            let inner = cut.frames.len() - 1;
+            for (e, w) in deref_facts(job.prog, body) {
+                cut.facts.push((e, w, inner));
+            }
+        }
         if debug {
-            eprintln!("  cut point {id} to add at ({block:x}, {pc:#x}) by {via:x?}, a copy of the loop head");
+            eprintln!("  cut point {id} to add at ({block:x}, {pc:#x}) by {via:#x}, a copy of the loop head");
             show_cut(ctx, &cut);
         }
         self.cuts.push(cut);
         self.retire.extend(old);
+        // (A jump back's target counts every arrival, as a loop head found by exploring
+        // does: no arrival passed it.)
+        self.copied |= !every;
         true
     }
 
@@ -6052,6 +6190,28 @@ impl Lazy {
         self.cuts.push(cut);
         true
     }
+}
+
+/// Does candidate `c` of a location of the binary read source location `j`?
+fn cand_reads(c: &Cand, j: usize) -> bool {
+    match c {
+        Cand::Rel(k, _) | Cand::Lin(k, ..) => *k == j,
+        Cand::Lin2(k, _, _, base, _) => *k == j || matches!(base, Base::Loc(b) if *b == j),
+        Cand::Two(a, _, b, _, c, _) => *a == j || *b == j || *c == Some(j),
+        Cand::DynPtr(_, k, _) => *k == j,
+        _ => false,
+    }
+}
+
+/// The cut point an arrival of the source at block `b` and of the binary at `pc`, by `via`,
+/// is an arrival at: the one entered by that way if there is one, else the one at the address
+/// that every arrival enters (see `Cut::m_from`).
+fn cut_at(cuts: &[Cut], b: usize, pc: u32, via: Option<u32>) -> Option<usize> {
+    let at = |c: &Cut| !c.retired && c.c_block == b && c.m_pc == pc;
+    (cuts
+        .iter()
+        .position(|c| at(c) && via.is_some_and(|v| c.m_from.contains(&v))))
+    .or_else(|| cuts.iter().position(|c| at(c) && c.m_from.is_empty()))
 }
 
 /// The cut addresses at which only arrivals by some instructions count (`Cut::m_from`), with
@@ -6350,6 +6510,8 @@ fn attempt_in(
     // condition that multiplies): such a failure ends the attempt at once, so that the budget
     // is left for the other pairings.  (Failing sooner never proves more.)
     let eager = cuts.iter().any(|c| c.ratio > 1 || c.sync);
+    // Copies retired for want of a relation, which may be added again (see `Lazy::revive`).
+    let mut revive: Vec<(usize, u32, u32)> = Vec::new();
     for _round in 0..60 {
         let blocks: Vec<usize> = cuts.iter().filter(|c| !c.retired).map(|c| c.c_block).collect();
         let pcs: Vec<u32> = cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc).collect();
@@ -6361,7 +6523,17 @@ fn attempt_in(
             uncut_loops(job, chains, cuts)
         };
         let watch_blocks: Vec<usize> = watch.iter().map(|l| l.cands[0]).collect();
-        let mut lazy = Lazy::default();
+        if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
+            eprintln!("  round {_round} starts with:");
+            for c in cuts.iter().filter(|c| !c.retired) {
+                eprintln!("  from {:x?}", c.m_from);
+                show_cut(ctx, c);
+            }
+        }
+        let mut lazy = Lazy {
+            revive: revive.clone(),
+            ..Lazy::default()
+        };
         let mut proof = Proof {
             object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
             ..Proof::default()
@@ -6373,6 +6545,8 @@ fn attempt_in(
         let mut pending: Option<Stop> = None;
         // Arrivals after a call that may have returned a second time on the path.
         let mut rt_arrivals: Vec<(usize, Vec<RtReader>)> = Vec::new();
+        // The starts (`Ctx::seg`) whose arrivals refuted something at each cut point.
+        let mut refuted_by: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
         if let Some(ct) = &job.ct {
             ct.borrow_mut().begin_round();
         }
@@ -6474,6 +6648,13 @@ fn attempt_in(
                     steer: None,
                 };
                 let mut r = run_seg(ctx, job, &ctl);
+                if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
+                    eprintln!(
+                        "    path from {start:?} {:?}: {:?}",
+                        &ctx.decisions[..ctx.pos.min(ctx.decisions.len())],
+                        r.as_ref().map(|e| e.cut)
+                    );
+                }
                 // A path that went round a loop without a cut point until it ran out of depth:
                 // the loop gets one (see `Lazy`), and the rest of the path is not explored.
                 // (The round then changes the cut points, so that no proof is taken from it,
@@ -6534,6 +6715,23 @@ fn attempt_in(
                         r = Err(Stop::Undefined);
                     }
                 }
+                // A path that ran out of depth while this round has already found cut points
+                // to add (or ways into copies of the loop head): it may well go round one of
+                // the loops those cut, as where gcc's specialised inner loops of a scanner go
+                // round between copies of its head.  The rest of the paths from this start are
+                // not explored in this round; the next, with the new cut points, explores them
+                // again.  (Sound: the round changes the cut points, so that no proof is taken
+                // from it; every path of the last round, which changes nothing, still has to
+                // arrive at a cut point with its relation holding, or leave correctly.)
+                if matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)) && lazy.pending() {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!(
+                            "    path from cut {start:?} {:?}: out of depth, left to the next round",
+                            &ctx.decisions[..ctx.pos.min(ctx.decisions.len())]
+                        );
+                    }
+                    break;
+                }
                 // A path that ran out of depth without going round a loop without a cut point:
                 // a long body (an interpreter's exception handler), explored again with more
                 // depth, up to a bound.  (The depth only bounds the work: every path still
@@ -6578,7 +6776,7 @@ fn attempt_in(
                             // them, the one of the address the binary arrived at.)
                             // (In the step, from a state a guess not refuted yet allows, as any
                             // other failure of a path of the step: see `pending`.)
-                            match cuts.iter().position(|c| c.c_block == b && c.m_pc == pc && !c.retired) {
+                            match cut_at(cuts, b, pc, end.m.via()) {
                                 None if start.is_some() => {
                                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && pending.is_none() {
                                         eprintln!(
@@ -6593,6 +6791,21 @@ fn attempt_in(
                                     let readers = std::mem::take(&mut end.rt_readers);
                                     let before = cuts[j].refutations();
                                     let r = arrive(ctx, job, &mut cuts[j], &mut end);
+                                    if cuts[j].refuted_since(&before) {
+                                        refuted_by.entry(j).or_default().insert(ctx.seg);
+                                    }
+                                    if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
+                                        let c = &cuts[j];
+                                        eprintln!(
+                                            "    arrival at ({b:x}, {pc:#x}) from {:x?} via {:x?} by start {start:?} miss {:x?}: refuted c {:?} m {:?} facts {:?}",
+                                            c.m_from,
+                                            end.m.via(),
+                                            job.copy_miss.get(),
+                                            c.fail_c.difference(&before.c).collect::<Vec<_>>(),
+                                            c.fail_m.difference(&before.m).collect::<Vec<_>>(),
+                                            c.fail_facts.difference(&before.facts).collect::<Vec<_>>(),
+                                        );
+                                    }
                                     // A difference at the arrival on a path where the order of
                                     // evaluation the language leaves open could be told apart
                                     // (`f()->x = a[i]`, with the call able to write `a[i]` as
@@ -6605,6 +6818,44 @@ fn attempt_in(
                                     if matches!(r, Err(Stop::Mismatch(..))) && ctx.flip_order() {
                                         cuts[j].restore_refutations(before);
                                         continue;
+                                    }
+                                    // An arrival that refutes part of the relation, where the
+                                    // binary had made the source's decisions of its iteration on
+                                    // the way, then went round a loop of its own: it went on
+                                    // past a copy of the loop head the cut points miss (gcc's
+                                    // jump threading) and arrived an iteration or more later
+                                    // than the source.  The copy gets a cut point instead (see
+                                    // `Lazy::add_copy`), and the arrival is forgotten with what
+                                    // it refuted: the round then changes the cut points and
+                                    // proves nothing, and the path is explored again in the
+                                    // next.  (Forgetting what an arrival refuted only leaves the
+                                    // relation as strong as before, to be checked again by every
+                                    // arrival of the rounds to come.)
+                                    if !eager
+                                        && cuts[j].refuted_since(&before)
+                                        && lazy_ok(job, chains)
+                                        && let Some(miss) = job.copy_miss.get()
+                                        && miss.went_round
+                                        && miss.block == b
+                                        && let Some((_, test_at, _)) = miss.test
+                                        && ctx.check_deadline().is_ok()
+                                    {
+                                        let at = test_at.max(miss.at);
+                                        let assume: Vec<(usize, &Expr, bool)> =
+                                            exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
+                                        let miss = super::CopyMiss { back: None, ..miss };
+                                        let added =
+                                            lazy.add_copy(ctx, job, chains, pre, (init.as_ref(), &assume), miss, cuts);
+                                        ctx.limits.max_depth = depth;
+                                        if added {
+                                            cuts[j].restore_refutations(before);
+                                            ctx.decisions.truncate(at);
+                                            n += 1;
+                                            if !ctx.next_path() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
                                     }
                                     if !readers.is_empty() {
                                         rt_arrivals.push((j, readers));
@@ -6660,6 +6911,87 @@ fn attempt_in(
                 }
             }
         }
+        // A copy entered by given ways (`Cut::m_from`) at which the round refuted every
+        // candidate that tied a location of the binary to the source: the way in may not be
+        // a boundary of the source's iterations after all (where the binary went, the source
+        // may be at one place or another, as the binary has yet to test what decides it).
+        // The steps from such a copy start from states nothing ties to the source, and their
+        // arrivals refute the relations of the others: of the copies left with nothing, the
+        // one whose steps refuted the relations of the most others (then the one refuted from
+        // the most starts) is taken for the wrong one.  Its arrivals no longer count
+        // (`Cut::retired`), and what the round refuted, from segments cut there, is forgotten
+        // as below.  It may be added again, with a relation guessed afresh from another path,
+        // twice at most (`Lazy::revive`).  (Sound as any choice of cut points; one per round,
+        // of which there are at most 60.)  Only in a round that added no cut point: in one
+        // that did, the arrivals may have come late, and what they refuted is forgotten
+        // anyway.
+        if !eager && lazy_ok(job, chains) && !lazy.pending() {
+            // (a source location the round leaves no value for, which no location of the
+            // binary is tied to any more)
+            let untied = |c: &Cut| {
+                let moving = |j: usize| {
+                    (0..c.c_locs[j].cands.len()).all(|n| c.fail_c.contains(&(j, n)))
+                        && c.m_locs.iter().enumerate().any(|(i, l)| {
+                            l.cands
+                                .iter()
+                                .enumerate()
+                                .any(|(n, k)| cand_reads(k, j) && c.fail_m.contains(&(i, n)))
+                        })
+                };
+                let held = |j: usize| {
+                    c.m_locs.iter().enumerate().any(|(i, l)| {
+                        l.cands
+                            .iter()
+                            .enumerate()
+                            .any(|(n, k)| cand_reads(k, j) && !c.fail_m.contains(&(i, n)))
+                    })
+                };
+                (0..c.c_locs.len()).any(|j| moving(j) && !held(j))
+            };
+            let worst = (0..cuts.len())
+                .filter(|&j| !cuts[j].retired && !cuts[j].m_from.is_empty() && !lazy.retire.contains(&j))
+                .filter(|&j| untied(&cuts[j]))
+                .max_by_key(|&j| {
+                    let seg = j as u32 + 1;
+                    let damage = refuted_by
+                        .iter()
+                        .filter(|(k, by)| **k != j && by.contains(&seg))
+                        .count();
+                    (damage, refuted_by.get(&j).map_or(0, |s| s.len()), j)
+                });
+            if let Some(j) = worst {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!(
+                        "  cut point {j} at {:#x}: nothing ties the binary to the source (refuted from {:?}), retired",
+                        cuts[j].m_pc,
+                        refuted_by.get(&j)
+                    );
+                }
+                lazy.retire.push(j);
+                lazy.copied = true;
+                // (at most twice for the same copy)
+                let (b, pc, from) = (cuts[j].c_block, cuts[j].m_pc, cuts[j].m_from.clone());
+                if cuts
+                    .iter()
+                    .filter(|c| (c.c_block, c.m_pc) == (b, pc) && c.m_from == from)
+                    .count()
+                    < 3
+                {
+                    revive.extend(from.iter().map(|&v| (b, pc, v)));
+                }
+            }
+        }
+        // A round that found a copy of a loop head the cut points missed (or retired one):
+        // its arrivals may have come an iteration or more late, past that copy (gcc's jump
+        // threading), and what they refuted is no evidence against the relation.  It is
+        // forgotten, and the next round, with the copy cut, checks the relation again.
+        // (Refuting less only keeps the relation as strong as it was; every arrival of the
+        // rounds to come checks it, and only a round that changes nothing proves anything.)
+        if lazy.copied {
+            for cut in cuts.iter_mut() {
+                cut.restore_refutations(Refutations::default());
+            }
+        }
         // Drop what was refuted; done when nothing was.
         let mut changed = !lazy.cuts.is_empty();
         if changed && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -6671,11 +7003,12 @@ fn attempt_in(
             cuts[j].retired = true;
             changed = true;
         }
-        for (j, via) in std::mem::take(&mut lazy.edges) {
-            cuts[j].m_from.push(via);
-            changed = true;
-        }
         cuts.append(&mut lazy.cuts);
+        revive.retain(|&(b, pc, v)| {
+            !cuts
+                .iter()
+                .any(|c| !c.retired && c.c_block == b && c.m_pc == pc && c.m_from.contains(&v))
+        });
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             for cut in cuts.iter() {
                 eprintln!(

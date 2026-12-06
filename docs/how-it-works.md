@@ -668,8 +668,12 @@ at the end of a loop's arms into a copy of the loop's test and goes on from
 there into code that other iterations reach half-way through, the copy is
 the way in rather than the address: the cut point counts only the arrivals
 by the binary's own test of the condition the source tests at its loop head
-(found as the binary's branch on the same condition), and every other
-arrival there is not a segment's end.
+(found as the binary's branch on the same condition, followed on to where
+it has made the iteration's other tests and is about to test the next
+character), and every other arrival there is not a segment's end. Each way
+in has a cut point and a relation of its own. A copy found late makes the
+round's refutations void (its arrivals may have come an iteration late), and
+a copy whose relation loses every tie to the source is retired.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).
