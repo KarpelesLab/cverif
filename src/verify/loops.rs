@@ -2976,9 +2976,52 @@ fn build_cut_in(
             ctx.tm.const_diff(c2[i], cv1[i]).map(|d| crate::term::sext64(d, 32))
         })
         .collect();
+    // (Source locations that do not move, with a value that is not a constant: candidates for
+    // the sums and differences of two of them below.)
+    let fixed: Vec<usize> = (0..c_locs.len())
+        .filter(|&j| {
+            ctx.tm.width(cv1[j]) == 32
+                && ctx.tm.as_const(cv1[j]).is_none()
+                && cv2.as_ref().is_none_or(|v| v[j] == cv1[j])
+                && !ctx.mentions_uninit(cv1[j])
+        })
+        .collect();
+    let negs: Vec<T> = fixed.iter().map(|&k| ctx.tm.neg(cv1[k])).collect();
     for i in 0..c_locs.len() {
         if cv2.as_ref().is_none_or(|v| v[i] == cv1[i]) {
             c_locs[i].cands.push(Cand::Inv(cv1[i]));
+            // The sum or the difference of two other variables that do not move either (and a
+            // constant): the bound of a loop of a function the binary has inline, computed
+            // from its arguments, `str_index_end = hlen - nlen`, where the arguments are not
+            // the same on every way into the loop.  (Found by term, among the variables before
+            // this one, as the other relations between source variables.)
+            if fixed.contains(&i) && matches!(ctx.tm.node(cv1[i]), Node::Sum(..)) {
+                let mut more = Vec::new();
+                for (x, &j) in fixed.iter().enumerate() {
+                    if j >= i || more.len() >= 2 {
+                        continue;
+                    }
+                    let r = ctx.tm.sub(cv1[i], cv1[j]);
+                    for (y, &k) in fixed.iter().enumerate() {
+                        if k >= i || y == x || cv1[k] == cv1[j] {
+                            continue;
+                        }
+                        // (a sum once, with the two in order; a difference either way round)
+                        let ways: &[(bool, T)] = if y > x {
+                            &[(false, cv1[k]), (true, negs[y])]
+                        } else {
+                            &[(true, negs[y])]
+                        };
+                        for &(neg, t) in ways {
+                            if let Some(d) = ctx.tm.const_diff(r, t) {
+                                more.push(Cand::Two(j, 1, k, neg, None, d));
+                            }
+                        }
+                    }
+                }
+                more.truncate(2);
+                c_locs[i].cands.extend(more);
+            }
             continue;
         }
         // Moving in step with an earlier source variable: c_i = a * c_j + b.
@@ -3116,10 +3159,23 @@ fn build_cut_in(
                         continue;
                     };
                     let t2 = (cv2.as_ref()).and_then(|c2| apply_view(ctx, c2[j], view, w));
+                    // (A constant of the source and a term of the binary that does not move,
+                    // which the path pins to that constant: a length the source stored as
+                    // zero on the branch the path took, which the binary computed as a
+                    // clamped difference and keeps in a callee-saved register.  Not asked where
+                    // the model of the path, if there is one, gives the term another value.)
+                    let pinned = ctx.tm.as_const(t1).is_some()
+                        && steady
+                        && t2.is_none_or(|t2| t2 == t1)
+                        && matches!(l.place, Place::Reg(4..=11))
+                        && ex.env.as_ref().is_none_or(|env| {
+                            Some(ctx.tm.eval(mv1[i], env, &mut HashMap::new())) == ctx.tm.as_const(t1)
+                        });
                     if ctx.mentions_uninit(c)
                         || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
                         || (ctx.tm.as_const(t1).is_some()
                             && !single
+                            && !pinned
                             && view == View::Same
                             && !matches!((t2, &mv2), (Some(t2), Some(m2)) if t2 == m2[i] && t2 != t1))
                         || asks >= 64
@@ -3241,6 +3297,35 @@ fn build_cut_in(
                     {
                         let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, View::Same, a, Base::Expr(k), d));
+                    }
+                }
+            }
+            more.truncate(4);
+            l.cands.extend(more);
+        }
+        // The sum of two source variables (and a constant), none of which moves: the end of a
+        // byte range kept as a pointer (`haystack + str_index_end`, each a variable of a
+        // function the binary has inline), where neither is the same on every entry to the
+        // loop.  (Found by term: the difference with one variable is the other.)
+        if w == 32
+            && steady
+            && !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)))
+            && matches!(ctx.tm.node(mv1[i]), Node::Sum(..))
+        {
+            let still = |j: usize, c: T| {
+                ctx.tm.width(c) == 32 && ctx.tm.as_const(c).is_none() && cv2.as_ref().is_none_or(|c2| c2[j] == c)
+            };
+            let fixed: Vec<usize> = (0..cv1.len()).filter(|&j| still(j, cv1[j])).collect();
+            let mut more = Vec::new();
+            for &j in &fixed {
+                let b = ctx.tm.sub(mv1[i], cv1[j]);
+                for &k in &fixed {
+                    if k > j
+                        && cv1[k] != cv1[j]
+                        && let Some(d) = ctx.tm.const_diff(b, cv1[k])
+                    {
+                        let d = ctx.tm.konst(32, d);
+                        more.push(Cand::Lin2(j, View::Same, 1, Base::Loc(k), d));
                     }
                 }
             }
@@ -3424,6 +3509,34 @@ fn build_cut_in(
         }
         _ => Vec::new(),
     };
+    // (Elsewhere, the low bits of a source variable that goes up or down by a multiple of a
+    // power of two, the same at both arrivals: an index going two at a time, `for (i = 1; i
+    // + 1 < n; i += 2)`, which the binary compares for equality with the last value it takes,
+    // the same test only for an index of that parity.  A guess like the rest.)
+    if let (Some(cv2), false) = (&cv2, plan.ratio > 1 || plan.sync) {
+        for x in 0..c_locs.len() {
+            if ctx.tm.width(cv1[x]) != 32 || ctx.tm.width(cv2[x]) != 32 {
+                continue;
+            }
+            let Some(d) = ctx.tm.const_diff(cv2[x], cv1[x]).map(|d| d & 0xffff_ffff) else {
+                continue;
+            };
+            if d == 0 || d.trailing_zeros() == 0 {
+                continue;
+            }
+            let mask = (1u64 << d.trailing_zeros().min(16)) - 1;
+            let low = match (ctx.tm.as_const(cv1[x]), &ex.env) {
+                (Some(k), _) => Some(k),
+                (None, Some(env)) => Some(ctx.tm.eval(cv1[x], env, &mut HashMap::new())),
+                _ => None,
+            };
+            if let Some(k) = low
+                && !vfacts.contains(&VFact::Low(VRef::C(x), mask, k & mask))
+            {
+                vfacts.push(VFact::Low(VRef::C(x), mask, k & mask));
+            }
+        }
+    }
     // A source variable the binary keeps scaled by `a` (a count kept as the distance between
     // two pointers) is related to it only while `a` times it does not wrap round: without
     // that bound the scaled value is zero for counts other than zero, and the two sides part
@@ -6856,8 +6969,15 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                     }
                 })
                 .collect();
-            eprintln!("  {side} {i} {:?}: {}", l.place, cands.join(" | "));
+            let place = match l.place {
+                Place::Mem { base, off, size } => format!("{}+{off}:{size}", ctx.tm.show(base)),
+                p => format!("{p:?}"),
+            };
+            eprintln!("  {side} {i} {place}: {}", cands.join(" | "));
         }
+    }
+    for v in &cut.vfacts {
+        eprintln!("  vfact {v:?}");
     }
     for &(f, model) in &cut.inputs {
         eprintln!("  input{} {}", if model { " (model)" } else { "" }, ctx.tm.show(f));
