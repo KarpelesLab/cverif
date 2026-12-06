@@ -1356,8 +1356,9 @@ fn stack_protector_clang() {
 /// secrets anywhere, the memory a pointer parameter points to (or a record as a whole), what
 /// a pointer loaded from a member or an object points to, the claim naming the declarations
 /// it rests on; and the value a helper returns where its check finds it public given them.  A
-/// secret stored into a member declared public, or where a pointer declared so points, and
-/// secret memory given for a parameter declared public are violations; and without the declarations (`-DNO_PUBLIC`)
+/// secret stored into a member declared public (by the function, or by a helper it gives
+/// that memory to), or where a pointer declared so points, and secret memory given for a
+/// parameter declared public are violations; and without the declarations (`-DNO_PUBLIC`)
 /// the functions that rest on them are violations.
 fn declared_public(cc: Cc) {
     if !cc.available() {
@@ -1377,6 +1378,7 @@ fn declared_public(cc: Cc) {
         "*g_curve",
         "h_memcmp_var:*s1",
         "h_memcmp_var:*1",
+        "leak_put_public:*d",
     ];
     for (how, defines, public) in [
         ("source", &[][..], &[][..]),

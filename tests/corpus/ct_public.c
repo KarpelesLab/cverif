@@ -213,3 +213,15 @@ CT uint32_t ct_algo_tag(const uint8_t *SECRET k, const uint8_t *algo)
     h_sink(k);
     return tbl[h_memcmp_var(algo, tag, 4) & 15] ^ k[1];
 }
+
+/* A helper storing a secret through a pointer to memory its caller declares public. */
+NI void h_put(uint32_t *d, const uint8_t *k)
+{
+    d[0] = k[0];
+}
+
+CT uint32_t leak_put_public(const uint8_t *SECRET k, uint32_t *PUBLIC d)
+{
+    h_put(d, k);
+    return tbl[d[0] & 15];
+}

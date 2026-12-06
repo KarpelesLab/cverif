@@ -345,8 +345,9 @@ This is an assumption, and the claim is made for the programs of which it is tru
 that relies on it says so, `[constant time, assuming public: SHA256_CTX.bitcount]`
 (`"assuming_public"` in the JSON), and so do the functions whose claims rest on it.  Where
 the code shows it false it is a violation: a value that depends on the secrets stored into
-memory declared public, or a call that gives secret memory for a parameter whose memory is
-declared public.  What is recognised as declared public is told by the address
+memory declared public, a call that gives secret memory for a parameter whose memory is
+declared public, or a call to a helper that stores such values through a pointer parameter
+given memory declared public.  What is recognised as declared public is told by the address
 of an access: a fixed address within an object, or within a member declared public of an
 object of a structure type; an address computed from a pointer parameter declared public (or
 of a type declared public as a whole) and from no other pointer parameter; a fixed offset

@@ -224,6 +224,13 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     // memory is secret (see `ct::Checker::secret_store_to`).  It stored them through those
     // arguments itself, as far as its own callers are concerned.
     let behind = spec.dirty_params(name);
+    // (Into memory this function declares public, such a store is a violation, as a store of
+    // its own there is: see `ct::Checker::store_declared_public`.)
+    for &i in &behind {
+        if let Some(&v) = vals.get(i) {
+            ct.copy_into_declared_public(ctx, v, m.at, name);
+        }
+    }
     let mut world = memory;
     let clean = body.is_some()
         && !spec.is_dirty(name)

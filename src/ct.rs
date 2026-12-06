@@ -1511,7 +1511,8 @@ impl Checker {
     /// hold no load and no pointer parameter, are an offset within it.  The function itself
     /// storing a value that depends on the secrets there is a violation (see
     /// [`Checker::store_declared_public`]), and so is a call that gives secret memory for a
-    /// parameter declared public.
+    /// parameter declared public, or one that stores secrets through a parameter given such
+    /// memory.
     fn public_at(&self, ctx: &Ctx, a: T, size: u32) -> Option<String> {
         if !self.declares_public() {
             return None;
@@ -1664,7 +1665,9 @@ impl Checker {
     }
 
     /// A memory routine called at `at` stores bytes that may depend on the secrets from
-    /// `dest` on: into memory declared public, a violation.
+    /// `dest` on, or a function called there stores values that depend on them through its
+    /// pointer parameter given `dest` (see [`Checker::dirty_params`]): into memory declared
+    /// public, a violation.
     pub fn copy_into_declared_public(&mut self, ctx: &mut Ctx, dest: T, at: u32, callee: &str) {
         if self.done() {
             return;
