@@ -6606,20 +6606,9 @@ impl<'a> CExec<'a> {
             // The program's own `strcmp` applied to two string literals, followed because the
             // binary makes no such call: a compiler for a hosted implementation evaluates the
             // library function itself.
-            if self.env.hosted
-                && &*f.name == "strcmp"
-                && vals.len() == 2
-                && let (Some(a), Some(b)) = (self.literal(ctx, vals[0]), self.literal(ctx, vals[1]))
-                && let (Some(na), Some(nb)) = (a.iter().position(|&c| c == 0), b.iter().position(|&c| c == 0))
+            if &*f.name == "strcmp"
+                && let Some(r) = self.literal_strcmp(ctx, &vals)
             {
-                ctx.library_used.insert(u32::MAX);
-                let (a, b) = (&a[..na], &b[..nb]);
-                if a == b {
-                    return Ok(void);
-                }
-                // Any value of the right sign is a correct result; the proof accepts one of
-                // them (the one compilers produce), which can only make it stricter.
-                let r = ctx.tm.konst(32, if a < b { u32::MAX as u64 } else { 1 });
                 return Ok(r);
             }
             // (Where the segment has cut points inside followed functions: which call this is.)
@@ -6644,6 +6633,19 @@ impl<'a> CExec<'a> {
             };
         }
         let vals = self.event_args(ctx, args)?;
+        // The same for the program's own `strcmp` where this attempt compares its calls as
+        // calls (MP_ERROR_TEXT's chain of comparisons with string literals inside a loop):
+        // the value does not depend on whether the body would have been followed, and the
+        // compiler of a hosted program makes no call there.  A binary that does call it
+        // with the two literals is then a call the source does not make: rejected, not
+        // proved.
+        if opaque
+            && &*f.name == "strcmp"
+            && vals.len() == 2
+            && let Some(r) = self.literal_strcmp(ctx, &[vals[0].0, vals[1].0])
+        {
+            return Ok(r);
+        }
         // Built-ins with known semantics (a function the source defines is what its body says).
         // (A function of one of these names declared with other types than the library's,
         // such as an `abs` of the program's own on bytes, is not the library function: its
@@ -7823,6 +7825,25 @@ impl<'a> CExec<'a> {
             (false, true) => Some(false),
             _ => None,
         }
+    }
+
+    /// The value of a call of the program's own `strcmp` (assumed to be the library's, under
+    /// the assumption recorded in `library_used`) on two string literals, which a compiler
+    /// for a hosted implementation computes itself.  Any value of the right sign is a correct
+    /// result; the proof accepts one of them (the one compilers produce), which can only make
+    /// it stricter.
+    fn literal_strcmp(&self, ctx: &mut Ctx, vals: &[T]) -> Option<T> {
+        if !self.env.hosted || vals.len() != 2 {
+            return None;
+        }
+        let (a, b) = (self.literal(ctx, vals[0])?, self.literal(ctx, vals[1])?);
+        let (a, b) = (c_str(a)?, c_str(b)?);
+        ctx.library_used.insert(u32::MAX);
+        Some(match a.cmp(b) {
+            std::cmp::Ordering::Equal => ctx.tm.konst(32, 0),
+            std::cmp::Ordering::Less => ctx.tm.konst(32, u32::MAX as u64),
+            std::cmp::Ordering::Greater => ctx.tm.konst(32, 1),
+        })
     }
 
     pub(crate) fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {

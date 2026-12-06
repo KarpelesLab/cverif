@@ -729,7 +729,11 @@ than inlining the callee. A callee the source calls (or calls from what it
 follows) and the binary's code never calls is followed from the start: where
 the function's code, followed from its entry, calls only named functions
 directly, that callee is inline or folded away (the program's own `strcmp` on
-constant strings), and comparing its calls could only fail. Recursion is proved by
+constant strings), and comparing its calls could only fail. The program's own
+`strcmp` on two string literals is given its value also where an attempt
+compares its calls as calls (reached through a callee the binary has a copy of
+as well as inline, MP_ERROR_TEXT's chain of comparisons inside a loop): a
+hosted compiler makes no call there. Recursion is proved by
 assuming that the recursive calls compute what the source function computes
 (induction over the depth of recursion); a tail-recursive function, also one
 accumulating with `+`, `*` or a bitwise operation on an unsigned value, is
