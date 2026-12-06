@@ -132,6 +132,12 @@ fn cond(s: &str) -> Option<Cond> {
 const BASES: &[(&str, bool)] = &[
     ("cpsid", false),
     ("cpsie", false),
+    ("umull", false),
+    ("ubfx", false),
+    ("sbfx", false),
+    ("umlal", false),
+    ("smull", false),
+    ("smlal", false),
     ("ldrsb", false),
     ("ldrsh", false),
     ("ldmia", false),
@@ -158,6 +164,8 @@ const BASES: &[(&str, bool)] = &[
     ("udiv", false),
     ("sdiv", false),
     ("rbit", false),
+    ("bfi", false),
+    ("bfc", false),
     ("mov", true),
     ("mvn", true),
     ("add", true),
@@ -864,6 +872,41 @@ impl Parser {
                 rn: r(1)?,
                 rm: r(2)?,
                 ra: r(3)?,
+            }),
+            "umull" | "umlal" | "smull" | "smlal" if a.len() != 4 => bad("operands"),
+            "ubfx" | "sbfx" | "bfi" if a.len() != 4 => bad("operands"),
+            "bfc" if a.len() != 3 => bad("operands"),
+            "ubfx" | "sbfx" | "bfi" | "bfc" => {
+                let n = a.len();
+                let (lsb, width) = (self.imm(a[n - 2])?, self.imm(a[n - 1])?);
+                if lsb > 31 || width == 0 || lsb + width > 32 {
+                    return bad("bit field");
+                }
+                let (rd, lsb, width) = (r(0)?, lsb as u8, width as u8);
+                plain(match base {
+                    "bfc" => Op::Bfc { rd, lsb, width },
+                    "bfi" => Op::Bfi {
+                        rd,
+                        rn: r(1)?,
+                        lsb,
+                        width,
+                    },
+                    _ => Op::Bfx {
+                        signed: base == "sbfx",
+                        rd,
+                        rn: r(1)?,
+                        lsb,
+                        width,
+                    },
+                })
+            }
+            "umull" | "umlal" | "smull" | "smlal" => plain(Op::MulLong {
+                signed: base.starts_with('s'),
+                accumulate: base.ends_with("al"),
+                rdlo: r(0)?,
+                rdhi: r(1)?,
+                rn: r(2)?,
+                rm: r(3)?,
             }),
             "udiv" | "sdiv" => {
                 let (rd, rn, rm) = if a.len() == 2 {

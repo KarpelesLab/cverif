@@ -570,3 +570,38 @@ fn immediates_as_substitutes_and_location_assignments() {
     let r = check(&image, &no_c(), &[("subst.s", &text)]);
     assert!(matches!(status(&r, "f0"), Status::Mismatch(_)), "{}", describe(&r));
 }
+
+/// Long multiplies and bit-field instructions (libsecp256k1's `field_10x26_arm.s`, issue
+/// #21): compared operand by operand.
+#[test]
+fn long_multiplies_and_bit_fields() {
+    if !have_gcc() {
+        return;
+    }
+    let text = ".syntax unified\n.thumb\n.text\n  .global mulf\n  .type mulf, %function\nmulf:\n\
+                \x20 umull r2, r3, r0, r1\n  umlal r2, r3, r0, r1\n  smull r0, r1, r2, r3\n  smlal r0, r1, r2, r3\n\
+                \x20 ubfx r2, r3, #0, #22\n  sbfx r2, r3, #4, #8\n  bfi r0, r1, #3, #5\n  bfc r0, #8, #24\n  bx lr\n";
+    let image = build(text, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("mul.s", text)]);
+    assert_eq!(*status(&r, "mulf"), Status::Proved, "{}", describe(&r));
+    assert_eq!(r.bin.0, r.bin.1, "every byte is accounted for\n{}", describe(&r));
+    for (from, to) in [
+        ("umull r2, r3, r0, r1", "umull r3, r2, r0, r1"),
+        ("umlal r2, r3, r0, r1", "umull r2, r3, r0, r1"),
+        ("smull r0, r1, r2, r3", "umull r0, r1, r2, r3"),
+        ("smlal r0, r1, r2, r3", "smlal r0, r1, r2, r4"),
+        ("ubfx r2, r3, #0, #22", "ubfx r2, r3, #0, #21"),
+        ("sbfx r2, r3, #4, #8", "ubfx r2, r3, #4, #8"),
+        ("bfi r0, r1, #3, #5", "bfi r0, r1, #4, #5"),
+        ("bfc r0, #8, #24", "bfc r0, #8, #23"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "`{from}`");
+        let image = build(&text.replacen(from, to, 1), "s", &["-mcpu=cortex-m3"]);
+        let r = check(&image, &no_c(), &[("mul.s", text)]);
+        assert!(
+            matches!(status(&r, "mulf"), Status::Mismatch(_)),
+            "`{from}` -> `{to}`\n{}",
+            describe(&r)
+        );
+    }
+}
