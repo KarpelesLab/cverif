@@ -917,6 +917,91 @@ fn results_never_zero() {
     }
 }
 
+/// A callee whose source returns one of a few values: a caller's compiler that sees it fits
+/// its tests of the result to those values (GCC turns `r >= 0` into `r != -1`, clang and GCC
+/// `ret & 0x100` into `ret == 0x100`), and so does the comparison of the call.  A binary
+/// built from a callee that returns fewer values than its source is not proved.
+#[test]
+fn results_among_values() {
+    let src = corpus("result_ranges.c");
+    let prog = cverif::c::parse_files(&[src], &Default::default()).unwrap();
+    let sets = cverif::c::results::result_ranges(&prog, &[], &[], &[]);
+    let of = |name: &str| sets[prog.funcs.iter().position(|f| &*f.name == name).unwrap()].clone();
+    for (name, want) in [
+        ("step", vec![(-1, 5)]),
+        ("step_wide", vec![(-2, 5), (9, 9)]),
+        ("run_one", vec![(0, 1), (256, 256)]),
+        ("r_consts", vec![(-1, -1), (7, 7)]),
+        ("r_tested", vec![(0, 0), (3, 9), (20, 20)]),
+        ("r_loop_kept", vec![(1, 3)]),
+        ("r_widened", vec![(4, 4), (200, 200)]),
+        ("r_converted", vec![(-3, 3), (9, 9)]),
+    ] {
+        assert_eq!(of(name), want, "{name}");
+    }
+    for name in [
+        "r_param",
+        "r_and_false",
+        "r_assigned_in_test",
+        "r_retested",
+        "r_addressed",
+        "r_loop",
+        "r_twice",
+        "r_narrowed",
+        "r_unsigned_compare",
+        "r_unset",
+    ] {
+        assert_eq!(of(name), vec![], "{name}");
+    }
+    for tc in PROFILES.iter().filter(|tc| tc.available()) {
+        for level in LEVELS {
+            let ctx = format!("result_ranges.c {} {level}", tc.name);
+            let r = check(&tc.compile("result_ranges.c", level), &["result_ranges.c"], budget());
+            for name in [
+                "step",
+                "pump",
+                "step_wide",
+                "pump_wide",
+                "run_one",
+                "repl",
+                "run_wide",
+                "repl_wide",
+            ] {
+                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+            }
+            // The binary's caller relies on a callee that never returns -2; the source's
+            // callee may.  (clang does not fit this caller to its callee's results: its
+            // binary is the source's caller then.)
+            if tc.cc == GCC {
+                let r = check(
+                    &tc.compile_with("result_ranges.c", level, "MUTANT=1"),
+                    &["result_ranges.c"],
+                    budget(),
+                );
+                assert_ne!(
+                    *status(&r, "pump_wide"),
+                    Status::Proved,
+                    "{ctx}: mutant 1\n{}",
+                    describe(&r)
+                );
+            }
+            // The binary's caller relies on a callee that returns no value with 0x100 set
+            // but 0x100; the source's callee may return 0x101.
+            let r = check(
+                &tc.compile_with("result_ranges.c", level, "MUTANT=2"),
+                &["result_ranges.c"],
+                budget(),
+            );
+            assert_ne!(
+                *status(&r, "repl_wide"),
+                Status::Proved,
+                "{ctx}: mutant 2\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// A function of another translation unit is a possible target of a call through a
 /// pointer even though that unit has a type of its own for the structure in its signature.
 #[test]

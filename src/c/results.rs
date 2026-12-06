@@ -1,4 +1,4 @@
-//! Functions whose result is never zero.
+//! Functions whose result is never zero, or is one of a few values.
 //!
 //! A compiler that sees a callee (same translation unit) may work out that it never returns
 //! zero, and drop a test of the result in the caller: clang, seeing that
@@ -17,6 +17,8 @@
 //! constant or such a local.  (Falling off the end of the function gives no value the caller
 //! may use, C11 6.9.1p12.)  The claim is about the source; a caller relying on it is
 //! correct if the callee is, which is what comparing calls as events assumes in any case.
+//!
+//! `result_ranges` does the same with sets of values (see the comment above it).
 
 use super::ast::*;
 use std::collections::HashSet;
@@ -340,5 +342,433 @@ fn direct(e: &Expr) -> Option<u32> {
         EK::Func(f) => Some(*f),
         EK::Addr(f) | EK::Cast(f) => direct(f),
         _ => None,
+    }
+}
+
+// ----- the values a function may return -----------------------------------------------------
+//
+// The same reasoning, with sets of values in place of "nonzero".  A compiler that sees a
+// callee may work out the few values it can return and fit the caller's tests to them: GCC
+// at `-Os` turns `if (r >= 0) return r;` after `r = readline_process_char(c)` into
+// `r != -1`, the callee returning -1, 0 or one of the control characters 1 to 5; and
+// `if (ret & 0x100) return ret;` after `ret = parse_compile_execute(...)` into `return
+// 0x100`, the callee giving `ret` no other value with that bit.
+//
+// The facts are, for a plain local of integer type, a set of values it is known to hold
+// one of (a must-analysis again: at a block the union of what holds on every edge in, a
+// local known on only some of them is not known).  A constant assigned gives a set of one
+// value, a plain local copied gives its set, a conversion keeps a set whose values the new
+// type holds; a branch that compares a local with a constant (`c <= 5`, `c == 3`, `c`
+// alone, through conversions that keep every value, and the operands of `&&` on its true
+// side, of `||` on its false side) narrows the local's set on each side, and a side on
+// which it is empty is not reached.  A local assigned anywhere in the condition is not
+// narrowed by it.  The function's result is the union of the sets of the values its
+// `return`s give from blocks reached; it is known when every `return` with a value gives a
+// constant or a plain local with a set.
+//
+// A call of a function that may return twice (`setjmp`, `nlr_push`) forgets every fact: on
+// its second return the locals changed since the first hold indeterminate values (C11
+// 7.13.2.1p3), and the facts after it must hold of that arrival too.  Every fact the
+// analysis keeps is then one that holds on every way to the point, both returns included.
+
+/// A set of values: sorted, disjoint, non-adjacent inclusive ranges of mathematical values.
+pub type ValueSet = Vec<(i128, i128)>;
+
+/// At most this many ranges in a set; more are joined into the range that spans them.
+const MAX_RANGES: usize = 8;
+
+/// For every function of integer result type: the values it may return (empty: not known,
+/// or the whole range of its type).  Nothing is said of the functions marked in `unknown`,
+/// of those that do not return, nor of those the front end could not read in full.
+pub fn result_ranges(prog: &Program, unknown: &[bool], noreturn_lib: &[&str], twice_lib: &[&str]) -> Vec<ValueSet> {
+    (0..prog.funcs.len())
+        .map(|fid| {
+            if unknown.get(fid).copied().unwrap_or(false) {
+                return Vec::new();
+            }
+            let f = &prog.funcs[fid];
+            if noreturn_lib.contains(&&*f.name) || prog.noreturn.contains(&*f.name) {
+                return Vec::new();
+            }
+            let set = returned_values(prog, fid as u32, noreturn_lib, twice_lib).unwrap_or_default();
+            match type_range(prog, f.ty.ret) {
+                Some(all) if set != vec![all] => set,
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The range of values of an integer type.
+fn type_range(prog: &Program, t: TypeId) -> Option<(i128, i128)> {
+    match prog.ty(prog.unqual(t)) {
+        Type::Bool => Some((0, 1)),
+        Type::Int { .. } if prog.bits(t) <= 64 => {
+            let b = prog.bits(t) as u32;
+            Some(if prog.is_signed(t) {
+                (-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1)
+            } else {
+                (0, (1i128 << b) - 1)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Sorts and merges ranges into a set, joining them into one past `MAX_RANGES`.
+fn normalize(mut v: Vec<(i128, i128)>) -> ValueSet {
+    v.retain(|&(lo, hi)| lo <= hi);
+    v.sort_unstable();
+    let mut out: ValueSet = Vec::with_capacity(v.len());
+    for (lo, hi) in v {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    if out.len() > MAX_RANGES {
+        let (lo, hi) = (out[0].0, out[out.len() - 1].1);
+        out = vec![(lo, hi)];
+    }
+    out
+}
+
+fn union(a: &ValueSet, b: &ValueSet) -> ValueSet {
+    normalize(a.iter().chain(b).copied().collect())
+}
+
+fn intersect(a: &ValueSet, b: &ValueSet) -> ValueSet {
+    let mut out = Vec::new();
+    for &(alo, ahi) in a {
+        for &(blo, bhi) in b {
+            let (lo, hi) = (alo.max(blo), ahi.min(bhi));
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+        }
+    }
+    normalize(out)
+}
+
+/// The value of the constant `c` of type `t`.
+fn const_value(prog: &Program, c: u64, t: TypeId) -> Option<i128> {
+    let (lo, _) = type_range(prog, t)?;
+    let b = prog.bits(t) as u32;
+    let v = (c as u128 & ((1u128 << b) - 1)) as i128;
+    Some(if lo < 0 && v >= 1i128 << (b - 1) {
+        v - (1i128 << b)
+    } else {
+        v
+    })
+}
+
+/// Facts: for some plain locals, the set of values each holds one of.
+type Facts = std::collections::HashMap<u32, ValueSet>;
+
+/// The set of values `e` takes, given the facts (None: not known).
+fn values(prog: &Program, e: &Expr, facts: &Facts) -> Option<ValueSet> {
+    let all = type_range(prog, e.ty)?;
+    match &e.kind {
+        EK::Const(c) => const_value(prog, *c, e.ty).map(|v| vec![(v, v)]),
+        EK::Load(x) => match x.kind {
+            EK::Local(l) => facts.get(&l).cloned(),
+            _ => None,
+        },
+        EK::Cast(x) => {
+            let s = values(prog, x, facts)?;
+            if matches!(prog.ty(prog.unqual(e.ty)), Type::Bool) {
+                let zero = s.iter().any(|&(lo, hi)| lo <= 0 && 0 <= hi);
+                let other = s.iter().any(|&(lo, hi)| lo != 0 || hi != 0);
+                return Some(normalize(
+                    [(zero, (0, 0)), (other, (1, 1))]
+                        .into_iter()
+                        .filter(|x| x.0)
+                        .map(|x| x.1)
+                        .collect(),
+                ));
+            }
+            // A conversion that keeps every value of the set keeps the set.
+            (s.iter().all(|&(lo, hi)| all.0 <= lo && hi <= all.1)).then_some(s)
+        }
+        EK::Cond(_, a, b) => Some(union(&values(prog, a, facts)?, &values(prog, b, facts)?)),
+        // (Of a value of the same type, the negation if the type holds it.)
+        EK::Neg(x) if x.ty == e.ty => {
+            let s: ValueSet = values(prog, x, facts)?
+                .iter()
+                .rev()
+                .map(|&(lo, hi)| (-hi, -lo))
+                .collect();
+            (s.iter().all(|&(lo, hi)| all.0 <= lo && hi <= all.1)).then_some(s)
+        }
+        _ => None,
+    }
+}
+
+/// The plain local whose value `e` is, through conversions that keep every value of the
+/// local's type.  `range`: for each local, the range of its type if it is plain.
+fn local_through(prog: &Program, e: &Expr, range: &[Option<(i128, i128)>]) -> Option<u32> {
+    match &e.kind {
+        EK::Load(x) => match x.kind {
+            EK::Local(l) if range[l as usize].is_some() => Some(l),
+            _ => None,
+        },
+        EK::Cast(x) => {
+            let (to, from) = (type_range(prog, e.ty)?, type_range(prog, x.ty)?);
+            (to.0 <= from.0 && from.1 <= to.1).then_some(())?;
+            local_through(prog, x, range)
+        }
+        _ => None,
+    }
+}
+
+/// Every local `e` assigns.
+fn assigned(e: &Expr, out: &mut Vec<u32>) {
+    if let EK::Assign(a, _) | EK::AssignOp(a, _, _) = &e.kind
+        && let EK::Local(l) = a.kind
+    {
+        out.push(l);
+    }
+    e.children().into_iter().for_each(|c| assigned(c, out));
+}
+
+/// Narrows the facts by the condition `c` having the truth value `truth`; false if that
+/// cannot happen.  `skip`: locals assigned in the condition, which are not narrowed.
+fn narrow(
+    prog: &Program,
+    c: &Expr,
+    truth: bool,
+    range: &[Option<(i128, i128)>],
+    skip: &[u32],
+    facts: &mut Facts,
+) -> bool {
+    // The local `l` holds a value of `allowed`.
+    let restrict = |l: u32, allowed: ValueSet, facts: &mut Facts| {
+        if skip.contains(&l) {
+            return true;
+        }
+        let Some(all) = range[l as usize] else { return true };
+        let now = facts.get(&l).cloned().unwrap_or_else(|| vec![all]);
+        let new = intersect(&now, &allowed);
+        if new.is_empty() {
+            return false;
+        }
+        facts.insert(l, new);
+        true
+    };
+    match &c.kind {
+        EK::LogNot(a) => narrow(prog, a, !truth, range, skip, facts),
+        EK::LogAnd(a, b) if truth => {
+            narrow(prog, a, true, range, skip, facts) && narrow(prog, b, true, range, skip, facts)
+        }
+        EK::LogOr(a, b) if !truth => {
+            narrow(prog, a, false, range, skip, facts) && narrow(prog, b, false, range, skip, facts)
+        }
+        EK::Bin(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le), a, b) => {
+            // The local on the left, the constant on the right, `flip` if they were the
+            // other way round.
+            let konst = |e: &Expr| match values(prog, e, &Facts::new()).as_deref() {
+                Some(&[(lo, hi)]) if lo == hi => Some(lo),
+                _ => None,
+            };
+            let (l, k, flip) = match (local_through(prog, a, range), local_through(prog, b, range)) {
+                (Some(l), _) if let Some(k) = konst(b) => (l, k, false),
+                (_, Some(l)) if let Some(k) = konst(a) => (l, k, true),
+                _ => return true,
+            };
+            // (The comparison is of values of the operands' common type, which holds every
+            // value of the local's type and the constant's value.)
+            let (min, max) = (i128::MIN / 2, i128::MAX / 2);
+            let allowed: ValueSet = match (op, truth, flip) {
+                (BinOp::Eq, true, _) | (BinOp::Ne, false, _) => vec![(k, k)],
+                (BinOp::Eq, false, _) | (BinOp::Ne, true, _) => vec![(min, k - 1), (k + 1, max)],
+                // l < k, or not k < l
+                (BinOp::Lt, true, false) | (BinOp::Le, false, true) => vec![(min, k - 1)],
+                // l <= k, or not k <= l... is l < k: no; not (k <= l) is l < k
+                (BinOp::Le, true, false) | (BinOp::Lt, false, true) => vec![(min, k)],
+                // not l < k, or k <= l
+                (BinOp::Lt, false, false) | (BinOp::Le, true, true) => vec![(k, max)],
+                // not l <= k, or k < l
+                (BinOp::Le, false, false) | (BinOp::Lt, true, true) => vec![(k + 1, max)],
+                _ => return true,
+            };
+            restrict(l, allowed, facts)
+        }
+        _ => match local_through(prog, c, range) {
+            Some(l) if truth => restrict(l, vec![(i128::MIN / 2, -1), (1, i128::MAX / 2)], facts),
+            Some(l) => restrict(l, vec![(0, 0)], facts),
+            None => true,
+        },
+    }
+}
+
+/// The values the function's `return`s give (see above); None if not known.
+fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &[&str]) -> Option<ValueSet> {
+    let f = &prog.funcs[fid as usize];
+    type_range(prog, f.ty.ret)?;
+    let body = f.body.as_ref()?;
+    if f.opaque
+        || f.unsupported.is_some()
+        || f.asm.is_some()
+        || !f.asm_blocks.is_empty()
+        || f.variadic_def
+        || body.blocks.is_empty()
+    {
+        return None;
+    }
+    let twice = |name: &str| twice_lib.contains(&name) || prog.returns_twice.contains(name);
+    let noreturn = |name: &str| noreturn_lib.contains(&name) || prog.noreturn.contains(name);
+    // The locals only ever read or assigned as a whole, of integer type, with the range
+    // of their type.
+    let mut plain: Vec<bool> = f
+        .locals
+        .iter()
+        .map(|l| prog.is_integer(l.ty) && !prog.is_volatile(l.ty))
+        .collect();
+    for e in body.exprs() {
+        disqualify(e, &mut plain);
+    }
+    for b in &body.blocks {
+        for op in &b.ops {
+            if let OpKind::Init { var, zero, items } = &op.kind
+                && (*zero || items.len() != 1 || items[0].0 != 0)
+            {
+                plain[*var as usize] = false;
+            }
+        }
+    }
+    let range: Vec<Option<(i128, i128)>> = (f.locals.iter().zip(&plain))
+        .map(|(l, &p)| if p { type_range(prog, l.ty) } else { None })
+        .collect();
+    // Evaluating `e`: forget what it assigns, everything after a call that may return twice.
+    let forget = |e: &Expr, facts: &mut Facts| {
+        if calls_any(e, &twice, prog) {
+            facts.clear();
+        } else {
+            let mut a = Vec::new();
+            assigned(e, &mut a);
+            for l in a {
+                facts.remove(&l);
+            }
+        }
+    };
+    // The effect of one operation; false if it does not return.
+    let op_step = |op: &Op, facts: &mut Facts| match &op.kind {
+        OpKind::Eval(e) => {
+            let before = facts.clone();
+            forget(e, facts);
+            // A chain of plain assignments `a = b = 1` stores the same value in each.
+            let mut x = e;
+            loop {
+                match &x.kind {
+                    EK::Cast(y) if x.ty == VOID => x = y,
+                    EK::Assign(a, v) => {
+                        if let EK::Local(l) = a.kind
+                            && range[l as usize].is_some()
+                            && only_reads(v)
+                            && let Some(s) = values(prog, v, &before)
+                        {
+                            facts.insert(l, s);
+                        }
+                        x = v;
+                    }
+                    _ => break,
+                }
+            }
+            !stops(e, &noreturn, prog)
+        }
+        OpKind::Init { var, items, .. } => {
+            for it in items {
+                forget(&it.1, facts);
+            }
+            facts.remove(var);
+            if range[*var as usize].is_some()
+                && items.len() == 1
+                && only_reads(&items[0].1)
+                && let Some(s) = values(prog, &items[0].1, facts)
+            {
+                facts.insert(*var, s);
+            }
+            true
+        }
+    };
+    // Facts at the entry of each block; None: not reached yet (every fact holds).
+    let mut at: Vec<Option<Facts>> = vec![None; body.blocks.len()];
+    at[0] = Some(Facts::new());
+    let mut work = vec![0usize];
+    let mut budget = 200 * body.blocks.len() + 1000;
+    while let Some(b) = work.pop() {
+        budget = budget.checked_sub(1)?;
+        let Some(mut facts) = at[b].clone() else { continue };
+        let blk = &body.blocks[b];
+        if !blk.ops.iter().all(|op| op_step(op, &mut facts)) {
+            continue;
+        }
+        let mut flow = |to: usize, facts: Facts, work: &mut Vec<usize>| {
+            let new = match &at[to] {
+                None => facts,
+                Some(old) => (old.iter())
+                    .filter_map(|(l, s)| facts.get(l).map(|t| (*l, union(s, t))))
+                    .collect(),
+            };
+            if at[to].as_ref() != Some(&new) {
+                at[to] = Some(new);
+                work.push(to);
+            }
+        };
+        match &blk.term {
+            Term::Jump(t) => flow(*t, facts, &mut work),
+            Term::Br(c, t, e) => {
+                forget(c, &mut facts);
+                let mut skip = Vec::new();
+                assigned(c, &mut skip);
+                let (mut yes, mut no) = (facts.clone(), facts);
+                if narrow(prog, c, true, &range, &skip, &mut yes) {
+                    flow(*t, yes, &mut work);
+                }
+                if narrow(prog, c, false, &range, &skip, &mut no) {
+                    flow(*e, no, &mut work);
+                }
+            }
+            Term::Switch(c, cases, d) => {
+                forget(c, &mut facts);
+                for &(_, _, t) in cases {
+                    flow(t, facts.clone(), &mut work);
+                }
+                flow(*d, facts, &mut work);
+            }
+            Term::Ret(_) | Term::Unreachable => {}
+        }
+    }
+    // The values of the returns from the blocks reached.
+    let mut out: Option<ValueSet> = None;
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let Some(mut facts) = at[b].clone() else { continue };
+        if !blk.ops.iter().all(|op| op_step(op, &mut facts)) {
+            continue;
+        }
+        if let Term::Ret(Some(e)) = &blk.term {
+            if !only_reads(e) {
+                return None;
+            }
+            let s = values(prog, e, &facts)?;
+            out = Some(match out {
+                None => s,
+                Some(o) => union(&o, &s),
+            });
+        }
+    }
+    out
+}
+
+/// `e` reads constants and locals only, and assigns nothing: its value is the same read
+/// from the facts before it as after.
+fn only_reads(e: &Expr) -> bool {
+    match &e.kind {
+        EK::Const(_) => true,
+        EK::Load(x) => matches!(x.kind, EK::Local(_)),
+        EK::Cast(x) | EK::Neg(x) | EK::LogNot(x) => only_reads(x),
+        EK::Bin(_, a, b) | EK::LogAnd(a, b) | EK::LogOr(a, b) => only_reads(a) && only_reads(b),
+        EK::Cond(c, a, b) => only_reads(c) && only_reads(a) && only_reads(b),
+        _ => false,
     }
 }

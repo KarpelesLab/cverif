@@ -87,6 +87,9 @@ pub struct CEnv<'a> {
     /// For each function: it never returns zero (see `results::nonzero_results`; filled in
     /// by the verifier, empty means none).
     pub nonzero_result: Vec<bool>,
+    /// For each function: the values it may return (see `results::result_ranges`; filled in
+    /// by the verifier, empty means none known).
+    pub result_range: Vec<crate::c::results::ValueSet>,
     /// Functions whose code in this binary callers may not rely on: an object file defines
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
@@ -204,6 +207,7 @@ impl CEnv<'_> {
             canon,
             borrowed,
             nonzero_result,
+            result_range,
             replaceable,
             same_code,
             follow_code,
@@ -243,7 +247,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{borrowed:?};{nonzero_result:?};{replaceable:?};{same_code:?};{follow_code:?};"
+            "{borrowed:?};{nonzero_result:?};{result_range:?};{replaceable:?};{same_code:?};{follow_code:?};"
         )?;
         write!(
             out,
@@ -1971,6 +1975,7 @@ impl<'a> CEnv<'a> {
             canon: HashMap::new(),
             borrowed: Vec::new(),
             nonzero_result: Vec::new(),
+            result_range: Vec::new(),
             replaceable: Vec::new(),
             same_code: Vec::new(),
             follow_code: false,
@@ -7162,6 +7167,32 @@ impl<'a> CExec<'a> {
             // sources in any case).
             let nz = ctx.tm.nonzero(r);
             ctx.assume(nz)?;
+        }
+        if had
+            && opaque
+            && !library
+            && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            && p.is_integer(ret_ty)
+            && let Some(set) = self.env.result_range.get(fid as usize)
+            && !set.is_empty()
+        {
+            // The callee's own source returns one of these values (see
+            // `results::result_ranges`); the caller's compiler may have relied on that, as
+            // above.  (`set` holds values of the result type, which `r` has the width of.)
+            let w = ctx.tm.width(r);
+            let signed = p.is_signed(ret_ty);
+            let mut any = ctx.tm.konst(1, 0);
+            for &(lo, hi) in set {
+                let (lo, hi) = (ctx.tm.konst(w, lo as u64), ctx.tm.konst(w, hi as u64));
+                let (a, b) = if signed {
+                    (ctx.tm.sle(lo, r), ctx.tm.sle(r, hi))
+                } else {
+                    (ctx.tm.ule(lo, r), ctx.tm.ule(r, hi))
+                };
+                let both = ctx.tm.and(a, b);
+                any = ctx.tm.or(any, both);
+            }
+            ctx.assume(any)?;
         }
         if had && p.unqual(ret_ty) == BOOL {
             // A `_Bool` comes back as 0 or 1 (AAPCS 7.1.1), which the caller's code relies on

@@ -9510,6 +9510,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             crate::c::exec::NORETURN,
             crate::c::exec::RETURNS_TWICE,
         );
+        env.result_range = crate::c::results::result_ranges(
+            prog,
+            &env.replaceable,
+            crate::c::exec::NORETURN,
+            crate::c::exec::RETURNS_TWICE,
+        );
     }
     crate::timing::mark("callable");
     if opts.modular {

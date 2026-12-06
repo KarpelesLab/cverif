@@ -234,6 +234,18 @@ or of a library function taken for its standard meaning. Like every call
 compared as a call, the caller's proof then rests on the callee being its
 source (`modulo` in the report).
 
+The same goes for a callee that returns one of a few values: GCC turns
+`if (r >= 0) return r;` after `r = readline_process_char(c)` into `r != -1`,
+the callee returning -1, 0 or one of 1 to 5, and `if (ret & 0x100) return
+ret;` into `return 0x100` where the callee gives `ret` no other value with
+that bit. The result of such a call is assumed to be among the values the
+callee's source can return: every `return` gives a constant, or a local
+(integer, whose address is never taken) whose values on every way to the
+`return` are known from the constants assigned to it, the locals copied into
+it and the branches that compared it with a constant (`1 <= c && c <= 5`).
+A call to a function that may return twice forgets what is known of every
+local, so a value read after the second return is not assumed.
+
 ### Internal functions fitted to their callers
 
 A `static` function whose
