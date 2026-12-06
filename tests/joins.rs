@@ -295,7 +295,11 @@ fn cuts_do_not_hide_differences_clang_m0plus_ropi_o2() {
 fn a_local_exposed_after_refutations_is_no_internal_error() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/joins_expose");
     let src = dir.join("src.c");
-    let text = std::fs::read_to_string(dir.join("sign-gcc13.s")).unwrap();
+    // Line endings as checked out (CRLF on Windows) don't matter to the assembler, but the
+    // mutants below span a line break.
+    let text = std::fs::read_to_string(dir.join("sign-gcc13.s"))
+        .unwrap()
+        .replace("\r\n", "\n");
     // (text, replacement): each must be a MISMATCH.
     let mutants: &[(&str, &str)] = &[
         // Signing is taken to have failed when it succeeded, and the other way round.
