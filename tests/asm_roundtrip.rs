@@ -315,6 +315,13 @@ const LABELS: &[&str] = &[
     " ldr r0, =0x12345678",
     " ldr r1, =5",
     " ldr r1, =0xff00ff00",
+    // A table branch over entries given by expressions over labels, and the address of a
+    // label of the text in a literal (random_delays.c of the Trezor firmware, issue #45).
+    " tbb [r1, r0]\nt: .byte (a - t)/2, (b - t)/2\na: nop\nb: nop",
+    " ldr r0, [r2];loop:subs r0, $3;bhs loop;add r0, $3;and r0, r0, $3;ldr r1, =table;tbb [r1, r0];\
+     base:table:.byte (wait_0 - base)/2;.byte (wait_1 - base)/2;.byte (wait_2 - base)/2;\
+     .byte (wait_2 - base)/2;wait_2:add r0, $1;wait_1:add r0, $1;wait_0:",
+    " .short (2f - 1f) * 3 + 1\n1: nop\n2: nop",
 ];
 
 fn ours(text: &str, t: Target) -> Result<Vec<Vec<u8>>, String> {

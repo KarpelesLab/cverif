@@ -180,6 +180,9 @@ pub struct Machine {
     /// The machine runs the text of an `asm` statement for the source side: an access to a
     /// peripheral register there has no meaning (rather than being a difference).
     pub asm_text: bool,
+    /// With `asm_text`: the text, `start..=end` (its end is where it falls through).  A table
+    /// branch, whose target is only known as it runs, must stay in it.
+    pub asm_range: (u32, u32),
     /// How often each instruction was executed, when counted.
     pub visits: Option<std::collections::HashMap<u32, u32>>,
     /// Address of the instruction being executed (of the call, at an `Exit::Call`).
@@ -474,6 +477,7 @@ impl Machine {
         );
         Machine {
             asm_text: false,
+            asm_range: (0, 0),
             regs,
             fregs,
             fpflags,
@@ -2206,7 +2210,14 @@ impl Machine {
                     self.data_covered
                         .push(((base as u32).wrapping_add(esize * i), esize as u8));
                 }
-                Flow::Jump(ctx.tm.konst(32, self.pc.wrapping_add(4).wrapping_add(2 * entry) as u64))
+                let target = self.pc.wrapping_add(4).wrapping_add(2 * entry);
+                if self.asm_text && !(self.asm_range.0..=self.asm_range.1).contains(&target) {
+                    return Err(Stop::Unsupported(format!(
+                        "table branch at {:#x} leaves the asm text",
+                        self.pc
+                    )));
+                }
+                Flow::Jump(ctx.tm.konst(32, target as u64))
             }
             Op::It { cond, mask } => {
                 self.itstate = (cond as u8) << 4 | (mask & 0xf);

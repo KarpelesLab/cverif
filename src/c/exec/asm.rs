@@ -166,6 +166,9 @@ pub fn check_insn(op: &Op, base: u32, end: u32) -> Result<Kind, String> {
             };
         }
         Op::It { .. } => return Ok(Kind::Ordinary),
+        // Where a table branch goes is only known when it runs: the executor refuses a target
+        // outside the text then (see `Machine::asm_range`).
+        Op::TableBranch { rn, rm, .. } if rn < 13 && rm < 13 => return Ok(Kind::Ordinary),
         Op::Udf => return Ok(Kind::System),
         Op::Load {
             addr: Addr::Lit(a), rt, ..
@@ -383,6 +386,7 @@ impl<'a> CExec<'a> {
         // Tied inputs start in the output's register.
         let mut m = Machine::new(ctx, ASM_BASE, regs);
         m.asm_text = true;
+        m.asm_range = (ASM_BASE, end);
         // The text runs on the binary's core: what that core lacks traps there too.
         m.profile = self.env.profile;
         // The flags hold whatever the code before the statement left: unknown.
@@ -390,6 +394,8 @@ impl<'a> CExec<'a> {
         m.cuts = vec![end];
         m.cut_stop = 1;
         m.mmio = crate::verify::DEFAULT_MMIO.to_vec();
+        // (The text itself, placed among them, is not one: its literals and tables are read.)
+        m.plain.push((ASM_BASE, img.segments[0].data.len() as u32));
         m.mem = std::mem::take(&mut self.mem);
         let lr0 = regs[14];
         let classify = |_: u32| Callee::Internal;

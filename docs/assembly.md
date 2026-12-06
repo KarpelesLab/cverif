@@ -105,7 +105,13 @@ each operand replaced by a register cverif chooses, is assembled and executed by
 symbolic executor that runs the binary, on a machine whose operand registers hold the C values
 and whose other registers and flags hold unknowns; outputs are read back from it. The binary
 is compared on what it computes, so the registers the compiler picked, and the moves it placed
-around the statement, do not matter. A template that relies on a register it was not given
+around the statement, do not matter. The text may load the address of one of its own labels
+(`ldr r1, =table`), branch through a table of its own (`tbb` / `tbh`: a target outside the
+text, known only as it runs, makes the path `UNSUPPORTED`) and hold data given by an
+expression over its labels (`.byte (wait_1 - base)/2`, whose value must not depend on where
+the text is placed, as GNU as requires). A static function whose body is such a statement is
+executed where the compiler inlined it, like any other; a loop in the text whose count
+nothing bounds makes the function `BOUNDED`. A template that relies on a register it was not given
 shows up as a difference. The text is assembled the way the compiler had it assembled: GCC
 writes inline assembly for Thumb-1 targets (Cortex-M0) in the old *divided* syntax, where
 `add r0, r1` sets the flags; clang, and GCC for Thumb-2, use unified syntax; `.syntax`

@@ -129,6 +129,10 @@ pub enum Stmt {
     Align(u32),
     /// Data of the given size per item.
     Data(u8, Vec<Val>),
+    /// Data of the given size per item, each an expression over labels of the text whose value
+    /// does not depend on where the text is placed (`(l1 - l0) / 2`): GNU `as` only accepts such
+    /// an expression when it is absolute, which the difference of two labels of one section is.
+    DataExpr(u8, Vec<String>),
     /// Literal pool here.
     Ltorg,
     /// `.syntax unified` / `.syntax divided` from here on.
@@ -255,9 +259,16 @@ pub fn reg_of(s: &str) -> Option<Reg> {
 
 /// Evaluate a constant expression: integers, character constants, `+ - * / % << >> & | ^ ~ ( )`.
 pub fn eval_const(s: &str) -> Option<i64> {
+    eval_with(s, &|_| None)
+}
+
+/// An expression as GNU `as` evaluates it, the names in it given values by `name` (a name it
+/// has no value for makes the expression unknown).
+fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
     struct P<'a> {
         b: &'a [u8],
         i: usize,
+        name: &'a dyn Fn(&str) -> Option<i64>,
     }
     impl P<'_> {
         fn ws(&mut self) {
@@ -295,6 +306,18 @@ pub fn eval_const(s: &str) -> Option<i64> {
                 return self.eat("'").then_some(c);
             }
             let start = self.i;
+            if self
+                .b
+                .get(self.i)
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'.' | b'$'))
+            {
+                while self.i < self.b.len()
+                    && (self.b[self.i].is_ascii_alphanumeric() || b"_.$".contains(&self.b[self.i]))
+                {
+                    self.i += 1;
+                }
+                return (self.name)(std::str::from_utf8(&self.b[start..self.i]).ok()?);
+            }
             while self.i < self.b.len() && (self.b[self.i].is_ascii_alphanumeric() || self.b[self.i] == b'_') {
                 self.i += 1;
             }
@@ -372,7 +395,11 @@ pub fn eval_const(s: &str) -> Option<i64> {
             Some(v)
         }
     }
-    let mut p = P { b: s.as_bytes(), i: 0 };
+    let mut p = P {
+        b: s.as_bytes(),
+        i: 0,
+        name,
+    };
     let v = p.or()?;
     p.ws();
     (p.i == p.b.len()).then_some(v)
@@ -411,6 +438,36 @@ fn parse_val(s: &str) -> Option<Val> {
         sym: Some(name.to_string()),
         add,
     })
+}
+
+/// The expression with each reference to a numeric local label (`1b`, `2f`) replaced by the
+/// label's name (`resolve`), or None for one that names no label.
+fn local_refs_in(s: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let b = s.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || b"_.$".contains(&c);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if word(b[i]) {
+            let start = i;
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            let w = &s[start..i];
+            let numeric = w.len() > 1
+                && w[..w.len() - 1].bytes().all(|c| c.is_ascii_digit())
+                && matches!(w.as_bytes()[w.len() - 1], b'b' | b'f' | b'B' | b'F');
+            if numeric {
+                out.push_str(&resolve(w)?);
+            } else {
+                out.push_str(w);
+            }
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 fn split_top(s: &str) -> Vec<String> {
@@ -694,8 +751,13 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
                         _ => 1,
                     };
                     let mut vals = Vec::new();
-                    for v in split_top(rest) {
-                        let mut val = parse_val(&v).ok_or(format!("bad value in `{st}`"))?;
+                    let items = split_top(rest);
+                    for v in &items {
+                        let Some(mut val) = parse_val(v) else {
+                            // An expression over labels (evaluated when the text is laid out).
+                            vals.clear();
+                            break;
+                        };
                         if let Some(s) = &val.sym
                             && let Some(l) = local_ref(s, &defs)
                         {
@@ -703,7 +765,15 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
                         }
                         vals.push(val);
                     }
-                    out.push(Stmt::Data(size, vals));
+                    if vals.len() == items.len() {
+                        out.push(Stmt::Data(size, vals));
+                    } else {
+                        let items = (items.iter())
+                            .map(|x| local_refs_in(x, &|n: &str| local_ref(n, &defs)))
+                            .collect::<Option<Vec<String>>>()
+                            .ok_or(format!("bad value in `{st}`"))?;
+                        out.push(Stmt::DataExpr(size, items));
+                    }
                 }
                 "ltorg" | "pool" => out.push(Stmt::Ltorg),
                 "syntax" => match rest.trim() {
@@ -2149,6 +2219,7 @@ pub fn assemble(stmts: &[Stmt], base: u32, t: Target, sym: &dyn Fn(&str) -> Opti
                 }
                 Stmt::Align(a) => pc = pc.next_multiple_of(*a),
                 Stmt::Data(sz, vals) => pc += *sz as u32 * vals.len() as u32,
+                Stmt::DataExpr(sz, vals) => pc += *sz as u32 * vals.len() as u32,
                 Stmt::Ltorg | Stmt::Syntax(_) => {}
                 Stmt::Insn(_) => pc += sizes[k],
             }
@@ -2242,6 +2313,23 @@ pub fn assemble(stmts: &[Stmt], base: u32, t: Target, sym: &dyn Fn(&str) -> Opti
                         bytes.extend_from_slice(&val.to_le_bytes()[..*sz as usize]);
                     }
                 }
+                Stmt::DataExpr(sz, vals) => {
+                    // Only labels of the text have values, and the value must be the same
+                    // wherever the text is placed (laid out once more 64 KiB further on): an
+                    // expression GNU `as` accepts is absolute, so this is no restriction on the
+                    // texts that assemble, only a refusal of those that would not.
+                    for v in vals {
+                        let at = |shift: i64| eval_with(v, &|n: &str| new_labels.get(n).map(|&a| a as i64 + shift));
+                        let val = match (at(0), at(0x1_0000)) {
+                            (Some(a), Some(b)) if a == b => a as u32,
+                            (Some(_), Some(_)) => {
+                                return Err(format!("`{v}`: the value depends on where the text is placed"));
+                            }
+                            _ => return Err(format!("bad value `{v}`")),
+                        };
+                        bytes.extend_from_slice(&val.to_le_bytes()[..*sz as usize]);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2329,6 +2417,7 @@ pub fn match_identity(
                 }
             }
             Stmt::Align(a) => pc = skip_padding(pc, pc.next_multiple_of(*a), read, "alignment padding expected")?,
+            Stmt::DataExpr(..) => return Err(format!("{pc:#x}: data given by an expression is not compared")),
             Stmt::Data(sz, vals) => {
                 for v in vals {
                     let b = read(pc, *sz as u32).ok_or("text runs past the image")?;

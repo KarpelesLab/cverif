@@ -31,6 +31,10 @@ const GCC_M4: Cc = Cc {
     name: "arm-none-eabi-gcc",
     flags: &["-mthumb", "-mcpu=cortex-m4"],
 };
+const GCC_M7: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m7"],
+};
 const GCC_M33: Cc = Cc {
     name: "arm-none-eabi-gcc",
     flags: &["-mthumb", "-mcpu=cortex-m33"],
@@ -1718,5 +1722,44 @@ fn character_arguments_compare_their_byte() {
                 );
             }
         }
+    }
+}
+
+/// A static function whose body is inline assembly with a meaning (a loop, a literal load of a
+/// label of its own text, a table branch over `.byte (l1 - l0)/2` entries), inlined by GCC into
+/// its caller, is executed as assembly where the binary has it, not expected as a call.  Its
+/// loop runs for as long as the value it is given says, which nothing bounds: `BOUNDED`.
+/// Assembly the binary changed is still a difference.  (Issue #45.)
+#[test]
+fn inlined_asm_function() {
+    let src = corpus("rdi.c");
+    for cc in [&GCC_M3, &GCC_M7] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert!(
+                    matches!(f.status, Status::Proved | Status::Bounded(_)),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        // The inlined text stores where the source's does not.
+        let r = check(
+            &build_edited(cc, &src, &["-Os"], |t| {
+                replace_nth(t, "wait_1:add r0, $1;", "wait_1:str r0, [r4];", 0)
+            }),
+            &src,
+        );
+        assert!(
+            matches!(func(&r, "rdi_handler").status, Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
     }
 }
