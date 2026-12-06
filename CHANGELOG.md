@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/KarpelesLab/cverif/compare/v0.1.5...v0.1.6) - 2026-12-06
+
+### Added
+
+- *(loops)* what the code before a loop tested or assumed of the inputs holds in every round
+- *(loops)* a register may hold a value the source computes with a division or shift by a constant
+- *(loops)* a store through a parameter indexed by a loop's counter is in the parameter's object, and a pointer stepping down to an array's base is related to the counter
+- *(float)* a product fused with the sum it is an operand of is one of the source's evaluations where the build allows contraction
+- *(calls)* a call of a function folded into one with the same definition is the call the source makes
+- *(library)* a call of a pure library function leaves memory as it was, so a value loaded before strlen may be used after it
+- *(asm)* immediates written as expressions are evaluated as GNU as does
+- *(thumb)* ARMv8-M load-acquire / store-release and the stack limit registers are decoded and executed
+
+### Documentation
+
+- *(limits)* a library memcpy or memset into a local no longer changes global memory
+
+### Fixed
+
+- *(thumb)* the ARMv8-M requirement is the last variant of Need, so the others keep their discriminants
+- *(library)* a call matched with the source's call of the same name no longer asks the solver for its length
+- *(loops)* the start state of a step is built without the facts of the last path explored
+- *(memory)* a store through a pointer may land in a writable section between two read-only ones
+- *(ct)* stores into memory the caller treats as secret, constants in flash and error paths into a noreturn handler are no longer violations
+- *(volatile)* a register whose address a comparison on the path fixed is the source's access where the binary uses the constant
+- *(inputs)* a static function is never bound to a symbol the image records for another file
+- *(library)* initialisers and short copies are matched whether the compiler made library calls of them or not
+- *(frontend)* a strong definition of a function takes the place of a weak one, as the linker's choice does
+- *(frontend)* a static initializer may read a const object or a string literal, as GCC folds them
+- *(frontend)* an enumeration with a value that doesn't fit 32 bits is a 64-bit type, as in GCC
+
+### Performance
+
+- *(sat)* the tracing switches of the prover are read from the environment once, not at every query
+- *(sat)* two bytes read from memory are tied by clauses that equal addresses force, about a third of the circuit they had
+- *(sat)* a scratch prover reuses the memory of the previous one instead of growing new buffers for every query
+
+### Testing
+
+- ARMv8-M-only encodings are not compared with the ARMv7-M reference, and the edited DMA path is skipped where GCC does not make one
+
 ## [0.1.5](https://github.com/KarpelesLab/cverif/compare/v0.1.4...v0.1.5) - 2026-12-05
 
 ### Added
