@@ -91,3 +91,28 @@ CT int leak_fill_into_secret(uint8_t *SECRET d, const uint8_t *SECRET k)
     memset(d, k[0], 16);
     return tbl[d[3] & 15];
 }
+
+/* ---- copies into a local object or a parameter's memory ------------------------------------- */
+
+/* Secret bytes copied into a local array: public memory stays public. */
+CT uint32_t ct_copy_local_then_global(const uint8_t *SECRET k, unsigned n)
+{
+    uint8_t t[16] = {0};
+    memcpy(t, k, n & 15);
+    return tbl[g_rounds & 15] + t[3];
+}
+
+/* ... and the array is secret. */
+CT int leak_copy_local_index(const uint8_t *SECRET k, unsigned n)
+{
+    uint8_t t[16] = {0};
+    memcpy(t, k, n & 15);
+    return tbl[t[3] & 15];
+}
+
+/* After secret bytes are copied behind out, another pointer may alias it. */
+CT int leak_copy_param_alias(const uint8_t *SECRET k, uint8_t *out, const uint8_t *pub, unsigned n)
+{
+    memcpy(out, k, n & 15);
+    return tbl[pub[0] & 15];
+}

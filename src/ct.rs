@@ -980,6 +980,22 @@ fn sym_leaves(ctx: &Ctx, t: T) -> Vec<T> {
     out
 }
 
+/// Where a store outside the frame lands, as far as its address shows (see
+/// [`Checker::dest_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Dest {
+    /// A local object of the function (its frame).
+    Frame,
+    /// Secret memory: a secret object (`None`) or the memory of a pointer parameter marked
+    /// secret (its position).
+    Secret(Option<usize>),
+    /// The memory of a pointer parameter not marked secret (its position).
+    Param(usize),
+    /// Anywhere else.
+    Other,
+}
+
 /// A failed obligation with the two runs that show it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -1051,9 +1067,9 @@ pub struct Checker {
     /// may (see [`Checker::stored`]).
     pub dirty: bool,
     /// Where the function stores values that depend on the secrets only behind pointer
-    /// parameters whose memory is secret (and not `dirty`): their positions.  A caller that
-    /// marks the memory of each of them secret has no new secret in its memory after the
-    /// call (see [`Checker::secret_store_to`]).
+    /// parameters (and not `dirty`): their positions.  A caller that passes memory it marks
+    /// secret, or a local object, for each of them has no new secret in the memory it treats
+    /// as public after the call (see [`Checker::secret_store_to`]).
     pub dirty_params: BTreeSet<usize>,
     /// The parameter (position) each symbol of `bases` stands for.
     base_params: HashMap<T, usize>,
@@ -1775,31 +1791,53 @@ impl Checker {
 
     /// A value that depends on the secrets is stored at `addr`, outside the function's frame.
     /// Into a secret object: nothing more is secret than was (every caller treats the object
-    /// as secret).  Through a pointer parameter whose memory is secret (the address is
-    /// computed from it and from nothing else secret): that parameter joins `dirty_params`.
-    /// Anywhere else: the function is `dirty`.
+    /// as secret).  Through a pointer parameter (the address is computed from it and from
+    /// nothing else secret or pointing to secret memory): that parameter joins
+    /// `dirty_params`.  Anywhere else: the function is `dirty`.
     ///
-    /// Soundness.  A caller takes the call to leave memory as it found it only if it marked
-    /// the memory of every parameter in the callee's `dirty_params` secret for this call (see
-    /// `verify::ct_hooks::ct_event`): the bytes the callee changed are then in memory the
-    /// caller already treats as secret, told by its address (the argument points into it,
-    /// as the term shows, and an access through the parameter stays within the object it
-    /// points to, the source having defined behaviour), and nothing the caller treats as
-    /// public changed.  A caller that did not mark one of them, because the callee was
-    /// checked for the union of what its callers give it, takes the callee as `dirty`: all of
-    /// memory secret after the call, as before.  The caller itself then stored secrets
-    /// through its argument: the same rule applies to it, with that argument as the address.
+    /// Soundness.  A caller takes the call to leave the memory it treats as public as it
+    /// found it only if, for every parameter in the callee's `dirty_params`, it passes memory
+    /// it marked secret for this call, a local object of its own, or memory behind a pointer
+    /// parameter of its own (see `verify::ct_hooks::ct_event`).  The bytes the callee changed
+    /// are within the object the argument points into (an access through the parameter stays
+    /// within the object it points to, the source having defined behaviour).  Memory the
+    /// caller marked secret is told by its address, and so already secret; the contents of
+    /// a local object passed to a call are taken as secret after it (the call's results);
+    /// memory behind a parameter of the caller is the caller's own store through that
+    /// parameter (the same rule applies to it), and the caller takes all of memory as secret
+    /// after the call, as after a store of its own through a pointer it does not know to
+    /// point to secret memory (an alias of that memory may be read through another pointer).
+    /// Anything else (an argument pointing to an object of the image, a pointer loaded from
+    /// memory) makes the callee `dirty` for that caller: all of memory secret after the call.
     pub fn secret_store_to(&mut self, ctx: &mut Ctx, addr: T) {
-        if self.dirty || ctx.region(addr).is_some() {
+        if self.dirty {
             return;
         }
-        match self.secret_target(ctx, addr) {
-            Some(Some(p)) => {
+        match self.dest_kind(ctx, addr) {
+            Dest::Frame | Dest::Secret(None) => {}
+            Dest::Secret(Some(p)) | Dest::Param(p) => {
                 self.dirty_params.insert(p);
             }
-            Some(None) => {}
-            None => self.dirty = true,
+            Dest::Other => self.dirty = true,
         }
+    }
+
+    /// Where a store at `addr` lands (see [`Dest`]).
+    pub fn dest_kind(&mut self, ctx: &mut Ctx, addr: T) -> Dest {
+        if ctx.region(addr).is_some() {
+            return Dest::Frame;
+        }
+        if let Some(p) = self.secret_target(ctx, addr) {
+            return Dest::Secret(p);
+        }
+        // The memory of a pointer parameter not marked secret: the address built of it and
+        // of public values that point to no secret memory.
+        let leaves = sym_leaves(ctx, addr);
+        let params: BTreeSet<usize> = leaves.iter().filter_map(|l| self.ptr_params.get(l)).copied().collect();
+        if params.len() != 1 || leaves.iter().any(|l| self.secret.contains(l) || self.bases.contains(l)) {
+            return Dest::Other;
+        }
+        params.into_iter().next().map_or(Dest::Other, Dest::Param)
     }
 
     /// Where a store at `addr` (outside the frame) lands, if in secret memory: `Some(None)`, a
@@ -1827,12 +1865,6 @@ impl Checker {
             return None;
         }
         params.into_iter().next().map(Some)
-    }
-
-    /// Does a memory routine that writes from `dest` on write only into secret memory (see
-    /// [`Checker::copied_into_secret`])?
-    pub fn into_secret(&mut self, ctx: &mut Ctx, dest: T) -> bool {
-        ctx.region(dest).is_none() && self.secret_target(ctx, dest).is_some()
     }
 
     /// What the last call given secrets marked, per argument, as pointing to secret memory.
@@ -1901,22 +1933,36 @@ impl Checker {
         self.refresh(ctx);
     }
 
-    /// A memory routine stored values that depend on the secrets only from `dest` on, which
-    /// points into secret memory ([`Checker::into_secret`]): what it returns or leaves in
-    /// registers (`results`) is secret, memory is as secret as it was, and the function
-    /// stored those values at `dest` itself (see [`Checker::secret_store_to`]).
+    /// A memory routine stored values that depend on the secrets from `dest` on (and on
+    /// nothing else): what it returns or leaves in registers (`results`) is secret, and so
+    /// are the local objects it may have written (`havoc`, and their contents among the
+    /// results).  Memory stays as secret as it was where `dest` points into secret memory or
+    /// to a local object; where it points into the memory of a pointer parameter, the
+    /// function stored there itself (see [`Checker::secret_store_to`]) and all of memory is
+    /// secret from snapshot `epoch` on; anywhere else, the function is `dirty` as well.
     ///
     /// Soundness.  The routine (`mem_write`) writes nothing but the bytes from `dest` on, as
     /// many as its length says, and the source having defined behaviour they lie within the
-    /// object `dest` points into: a secret object (a fixed offset into it), or the memory of
-    /// a pointer parameter marked secret, every access through which is secret (told by its
+    /// object `dest` points into: a secret object (a fixed offset into it) or the memory of a
+    /// pointer parameter marked secret, every access to which is secret (told by its
     /// address, as for the function's own stores; a public pointer is taken not to point
-    /// into secret memory).  Memory that was public before the call is unchanged, so public
-    /// after it; what the routine read and may hold in registers is taken as secret.
-    pub fn copied_into_secret(&mut self, ctx: &mut Ctx, dest: T, results: &[T]) {
+    /// into secret memory); a local object, whose contents after the call are secret; or the
+    /// memory of a parameter, as a store of the function's own there.  Memory that was
+    /// public before the call is unchanged elsewhere; what the routine read and may hold in
+    /// registers is taken as secret.
+    pub fn copied_to(&mut self, ctx: &mut Ctx, dest: T, results: &[T], havoc: &[u32], epoch: u32) {
+        let kind = self.dest_kind(ctx, dest);
+        if kind == Dest::Other {
+            self.secret_results(ctx, results, epoch, havoc);
+            return;
+        }
         self.secret_store_to(ctx, dest);
         for &r in results {
             self.secret.extend(sym_leaves(ctx, r));
+        }
+        self.epochs.extend(havoc.iter().copied());
+        if let Dest::Param(_) = kind {
+            self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
         }
         self.refresh(ctx);
     }

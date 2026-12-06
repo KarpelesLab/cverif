@@ -162,7 +162,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             if let Some(&d) = vals.get(dest) {
                 ct.copy_into_declared_public(ctx, d, m.at, name);
             }
-            secret_dest = vals.get(dest).copied().filter(|&d| ct.into_secret(ctx, d));
+            secret_dest = vals.get(dest).copied();
         } else if !passed && !memory {
             return;
         }
@@ -199,15 +199,33 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
     if let Some(dest) = secret_dest {
-        ct.copied_into_secret(ctx, dest, &results);
+        ct.copied_to(ctx, dest, &results, &havoc, ev.epoch + 1);
         return;
     }
-    // A callee that stores secrets only behind pointer parameters whose memory this call
-    // marks secret leaves nothing new in memory this function treats as public; it stored
-    // them through those arguments itself, as far as its own callers are concerned.
+    // A callee that stores secrets only behind pointer parameters leaves nothing new in
+    // memory this function treats as public, where this call passes for each of them memory
+    // it marks secret or a local object (whose contents are among the results); memory
+    // behind a parameter of this function is a store of its own there, after which all of
+    // memory is secret (see `ct::Checker::secret_store_to`).  It stored them through those
+    // arguments itself, as far as its own callers are concerned.
     let behind = spec.dirty_params(name);
-    let clean =
-        body.is_some() && !spec.is_dirty(name) && behind.iter().all(|&i| pointees.get(i).copied().unwrap_or(false));
+    let mut world = memory;
+    let clean = body.is_some()
+        && !spec.is_dirty(name)
+        && behind.iter().all(|&i| {
+            let Some(&v) = vals.get(i) else { return false };
+            if pointees.get(i).copied().unwrap_or(false) {
+                return true;
+            }
+            match ct.dest_kind(ctx, v) {
+                crate::ct::Dest::Frame => true,
+                crate::ct::Dest::Param(_) => {
+                    world = true;
+                    true
+                }
+                _ => false,
+            }
+        });
     if clean {
         for &i in &behind {
             if let Some(&v) = vals.get(i) {
@@ -215,7 +233,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             }
         }
         ct.clean_results(ctx, name, &results, &havoc);
-        if memory {
+        if world {
             // (What was secret in memory before the call still is.)
             ct.world_secret_from(ctx, ev.epoch + 1);
         }

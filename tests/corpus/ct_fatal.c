@@ -139,3 +139,42 @@ CT uint32_t leak_soft_check(const uint8_t *SECRET key)
         soft_error("zero", __LINE__);
     return d + 1;
 }
+
+/* ---- stores through a pointer to a local object, or to a parameter's memory ----------------- */
+
+/* The secret sum goes to a local object: memory the function treats as public is unchanged. */
+CT uint32_t ct_store_local(const bn *SECRET k)
+{
+    bn t = {{0}};
+    h_add(&t, k);
+    return tbl[g_rounds & 15] + t.v[1];
+}
+
+/* ... and the local object is secret. */
+CT uint32_t leak_store_local_index(const bn *SECRET k)
+{
+    bn t = {{0}};
+    h_add(&t, k);
+    return tbl[t.v[0] & 15];
+}
+
+/* The secret sum goes to the caller's output: a store of its own there. */
+CT void ct_store_param(const bn *SECRET k, bn *out)
+{
+    h_add(out, k);
+}
+
+/* Which its caller gives a local object. */
+CT uint32_t ct_store_chain(const bn *SECRET k)
+{
+    bn t = {{0}};
+    ct_store_param(k, &t);
+    return tbl[g_rounds & 15] + t.v[2];
+}
+
+/* After a store of secrets behind out, another pointer may alias it. */
+CT uint32_t leak_store_param_alias(const bn *SECRET k, bn *out, const uint32_t *pub)
+{
+    h_add(out, k);
+    return tbl[*pub & 15];
+}

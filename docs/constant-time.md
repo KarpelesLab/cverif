@@ -238,23 +238,28 @@ it secrets a violation, a false alarm for the others but never a wrong proof.
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;
 its results are secret.  So does a callee that stores such values only into a secret object or
-through pointer parameters whose memory it was checked as secret (a field routine writing its
-result into a secret big number), for a call that marks the memory of each of those arguments
-secret: the bytes it changed are in memory the caller already treats as secret, and a public
-global read after the call (a clock, a round count) stays public.  A call that passes public
-memory for such a parameter (the helper being checked for the union of what its callers give
-it) takes it as storing secrets anywhere, as below.  Bytes at a fixed address in a part of the
+through its pointer parameters (a field routine writing its result into a big number, a hash
+updating its context), for a call that passes for each of those parameters memory it marks
+secret or a local object of the caller: the bytes it changed are in memory the caller already
+treats as secret, or in the local object, whose contents are secret after the call, and a
+public global read after the call (a clock, a round count) stays public.  A call that passes
+the memory of one of the caller's own pointer parameters is a store of the caller's through
+that parameter, as far as its own callers are concerned; the caller itself then takes all of
+memory as secret, since another pointer may alias that memory.  A call that passes anything
+else for such a parameter (an object of the image, a pointer loaded from memory) takes the
+callee as storing secrets anywhere, as below.  Bytes at a fixed address in a part of the
 image that is not writable (constants in flash) are never secret.  A memory routine stores
 nothing but the bytes from its destination on: zeros, a public fill byte or bytes copied from
 public memory leave memory as it was (and what `memcpy` or `memset` returns is the
-destination, a public pointer); secret bytes stored into secret memory (behind a pointer marked
-secret, in a secret object) leave the rest public.  Bytes copied from memory that may hold
-secrets (secret memory, or memory this function or a call it gave secrets to stored secrets
-in, its local objects included) count as secret.  Any other call given secrets (a callee that stores one in a public
-object or through a pointer it is given, a function whose code is not here, `memcpy` copying
-secret bytes into public memory) makes all of memory secret from then on.  Which callees store secrets is what
-their own checks say; a caller verified on the assumption that a callee does not is verified
-again if it does.
+destination, a public pointer); secret bytes stored into secret memory or a local object leave
+the rest public, and into the memory of a pointer parameter count as the function's own store
+there.  Bytes copied from memory that may hold secrets (secret memory, or memory this function
+or a call it gave secrets to stored secrets in, its local objects included) count as secret.
+Any other call given secrets (a callee that stores one in a public object or through a pointer
+it loaded, a function whose code is not here, `memcpy` copying secret bytes into a public
+object) makes all of memory secret from then on.  Which callees store secrets, and where, is
+what their own checks say; a caller verified on the assumption that a callee does not is
+verified again if it does.
 
 Not checked: functions whose code is not in the image (external functions, the C library, the
 compiler's run-time routines such as `__aeabi_lmul`), routines written in assembly, functions
