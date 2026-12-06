@@ -614,7 +614,10 @@ where the source tests it after (`x & 3 == 0` of a pointer it follows), a
 signed bound that is not negative where the binary halves it by a shift,
 a state variable that stays within the constants it is given or compared
 with (also one toggled or reflected about a constant, `q = 3 - q`, as a
-scanner's quote state is, or given truth values, `q = !q`), a pointer the source dereferenced before the loop
+scanner's quote state is, or given truth values, `q = !q`), and does not take
+the values of that range it is neither given nor reflected to (a quote state
+given 0 and 3 and toggled by `q = 1 - q` is never 2, and gcc may toggle it by
+`q ^ 1`), a pointer the source dereferenced before the loop
 and keeps through it that is not null (the compiler drops a later test of it
 for null, in an inline helper inside the loop), a total the binary keeps in
 two parts it adds after the loop where the source added them before it (the

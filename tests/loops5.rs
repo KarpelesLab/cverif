@@ -454,11 +454,13 @@ fn jump_threaded_is_proved() {
 /// for `\` before a carriage return; the quote flag set rather than toggled, a `[` counted
 /// three, a `(` before a `"` counted two (the arm whose end gcc threads into the test of the
 /// next character); in `quotes`, a triple quote that opens a single one, a `#` counted two,
-/// the single quote set rather than toggled.
+/// the single quote set rather than toggled, a closing triple quote that leaves the state at 2
+/// (which the source never gives it: gcc 14 toggles the single quote by `q ^ 1`, with no test of
+/// 2, and the relation has `q != 2` among its guesses).
 #[test]
 fn jump_threaded_mutants_are_rejected() {
     let src = corpus("jump_threaded.c");
-    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=9).map(move |n| (c, n))).collect();
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=10).map(move |n| (c, n))).collect();
     for_each(&items, |&(c, n)| {
         let Some(obj) = c.compile_src(&src, n) else {
             return Vec::new();

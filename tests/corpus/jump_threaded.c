@@ -100,7 +100,11 @@ int quotes(const char *s) {
 #endif
             } else if (q == 3 && s[1] == '\'' && s[2] == '\'') {
                 s += 2;
+#if MUTANT == 10
+                q = 2;
+#else
                 q = 0;
+#endif
             } else if (q == 0 || q == 1) {
 #if MUTANT == 9
                 q = 1;

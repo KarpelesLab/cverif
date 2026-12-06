@@ -1235,6 +1235,13 @@ fn deref_facts(p: &Program, body: &Body) -> Vec<(Expr, bool)> {
 /// or toggled by one (`q ^= 1`): it may stay between the least and the greatest of the
 /// constants it is given or compared with for equality.  Whether it does depends on the tests
 /// around those updates, which nothing here looks at: it is only a guess like the others.
+///
+/// Within a small range, the values the local can take neither given nor reached from them by
+/// its reflections (staying in the range) are each guessed not to be its value: a quote state
+/// given 0 and 3 and toggled by `q = 1 - q` between 0 and 1 is never 2, which gcc knows and
+/// makes the toggle a `q ^ 1` that takes no account of 2 (where the source leaves a 2 alone).
+/// Like the range, each is a fact of the relation, which the base case and every step must
+/// prove; nothing is assumed of the tests that keep the reflections in the range.
 fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     fn op_loc(items: &[(u32, Expr)]) -> crate::c::lex::Loc {
         items.first().map(|i| i.1.loc).unwrap_or_default()
@@ -1243,7 +1250,7 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     let mut vars: BTreeMap<u32, Option<(Expr, Vec<u64>)>> = BTreeMap::new();
     // Variables updated from their own value (see above), and the constants each is tested
     // for equality with.
-    let mut moved: BTreeSet<u32> = BTreeSet::new();
+    let mut moved: BTreeMap<u32, Vec<Refl>> = BTreeMap::new();
     let mut tested: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     fn constant(e: &Expr) -> Option<u64> {
         match &e.kind {
@@ -1264,15 +1271,18 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     }
     // `K - v` (K not zero: a negated variable has no range of that kind) or `v ^ K`, `K ^ v`
     // of the local `v`.
-    fn reflected(e: &Expr, v: u32) -> bool {
+    fn reflected(e: &Expr, v: u32) -> Option<Refl> {
         match &e.kind {
             EK::Cast(x) => reflected(x, v),
-            EK::Bin(BinOp::Sub, a, b) => constant(a).is_some_and(|k| k != 0) && local_read(b) == Some(v),
-            EK::Bin(BinOp::Xor, a, b) => {
-                (constant(a).is_some() && local_read(b) == Some(v))
-                    || (constant(b).is_some() && local_read(a) == Some(v))
-            }
-            _ => false,
+            EK::Bin(BinOp::Sub, a, b) => constant(a)
+                .filter(|&k| k != 0 && local_read(b) == Some(v))
+                .map(Refl::Sub),
+            EK::Bin(BinOp::Xor, a, b) => match (constant(a), constant(b)) {
+                (Some(k), _) if local_read(b) == Some(v) => Some(Refl::Xor(k)),
+                (_, Some(k)) if local_read(a) == Some(v) => Some(Refl::Xor(k)),
+                _ => None,
+            },
+            _ => None,
         }
     }
     // A truth value (`!x`, a comparison, `&&`, `||`): 0 or 1, as a flag toggled by `q = !q`
@@ -1286,7 +1296,7 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
         }
     }
     type Vars = BTreeMap<u32, Option<(Expr, Vec<u64>)>>;
-    fn walk(e: &Expr, vars: &mut Vars, moved: &mut BTreeSet<u32>, tested: &mut BTreeMap<u32, Vec<u64>>) {
+    fn walk(e: &Expr, vars: &mut Vars, moved: &mut BTreeMap<u32, Vec<Refl>>, tested: &mut BTreeMap<u32, Vec<u64>>) {
         match &e.kind {
             EK::Assign(l, r) if matches!(l.kind, EK::Local(_)) => {
                 let EK::Local(v) = l.kind else { unreachable!() };
@@ -1296,8 +1306,8 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                 ) {
                     (Some(k), Some((_, ks))) => ks.push(k),
                     (None, Some((_, ks))) if truth(r) => ks.extend([0, 1]),
-                    (None, Some(_)) if reflected(r, v) => {
-                        moved.insert(v);
+                    (None, Some(_)) if let Some(f) = reflected(r, v) => {
+                        moved.entry(v).or_default().push(f);
                     }
                     (_, slot) => *slot = None,
                 }
@@ -1355,7 +1365,9 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     let mut out = Vec::new();
     for (v, slot) in vars {
         let Some((lv, mut ks)) = slot else { continue };
-        if moved.contains(&v) {
+        let refls = moved.get(&v).cloned().unwrap_or_default();
+        let given = ks.clone();
+        if !refls.is_empty() {
             ks.extend(tested.get(&v).into_iter().flatten());
         }
         let w = p.size_of(lv.ty).unwrap_or(0) * 8;
@@ -1397,8 +1409,44 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
         };
         out.push((cmp(BinOp::Le, hi), true));
         out.push((cmp(BinOp::Lt, lo), false));
+        // (the values of a small range it never takes, see above)
+        let (klo, khi) = (key(lo), key(hi));
+        if khi - klo < 16 {
+            let m = crate::term::mask(w as u8);
+            let mut vals: BTreeSet<i128> = given.iter().map(|&k| key(k)).collect();
+            loop {
+                let next: Vec<i128> = (vals.iter())
+                    .flat_map(|&x| refls.iter().map(move |f| f.apply(x as u64)))
+                    .map(|y| key(y & m))
+                    .filter(|y| (klo..=khi).contains(y) && !vals.contains(y))
+                    .collect();
+                if next.is_empty() {
+                    break;
+                }
+                vals.extend(next);
+            }
+            for k in (klo..=khi).filter(|k| !vals.contains(k)).take(4) {
+                out.push((cmp(BinOp::Eq, k as u64 & m), false));
+            }
+        }
     }
     out
+}
+
+/// A local updated from its own value, as `constant_ranges` looks for: `v = K - v`, `v = v ^ K`.
+#[derive(Clone, Copy)]
+enum Refl {
+    Sub(u64),
+    Xor(u64),
+}
+
+impl Refl {
+    fn apply(self, x: u64) -> u64 {
+        match self {
+            Refl::Sub(k) => k.wrapping_sub(x),
+            Refl::Xor(k) => k ^ x,
+        }
+    }
 }
 
 /// The value of a side-effect-free expression of the source in a given state of its memory.
