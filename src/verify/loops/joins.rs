@@ -1942,6 +1942,8 @@ fn attempt_dirty(
                 probe: false,
                 sample: false,
                 steer: None,
+                pass_on_return: false,
+                dyn_copies: false,
             };
             match run_seg(ctx, job, &ctl) {
                 Ok(mut end) => {

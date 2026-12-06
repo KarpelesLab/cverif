@@ -3309,7 +3309,19 @@ pub struct CExec<'a> {
     /// The other conditions of that kind the source branched on since its last arrival at a
     /// cut point (at most `ITER_CONDS`).
     pub iter_conds: Vec<T>,
+    /// The literals that hold of the conditions the source decided since its last arrival at
+    /// a cut point, where the path had not decided them before (as the prover tells: a
+    /// condition the relation implies is no decision): its branches, the left operands of
+    /// `&&` and `||`, `?:`, and of a `switch` the case taken (`v == k`) or for the default
+    /// that the value is none of the cases' (`v != k` for each), not the places where the
+    /// cases were halved, which the binary need not test.  At most `ITER_LITS` (see
+    /// `thumb::exec::Machine::need` and `verify::loops`, "Segments that end where the
+    /// binary has made the source's decisions").
+    pub iter_lits: Vec<T>,
 }
+
+/// Most literals kept in `CExec::iter_lits`.
+const ITER_LITS: usize = 32;
 
 /// Most conditions kept in `CExec::iter_conds`.
 const ITER_CONDS: usize = 16;
@@ -3932,6 +3944,7 @@ impl<'a> CExec<'a> {
             last_br_depth: 0,
             last_cond: None,
             iter_conds: Vec::new(),
+            iter_lits: Vec::new(),
         }
     }
 
@@ -5614,7 +5627,9 @@ impl<'a> CExec<'a> {
                 }
                 ctx.steer = left;
                 let p0 = ctx.pos;
+                let known = ctx.pc.len();
                 let go_on = ctx.branch(nz)?;
+                self.note_lit(ctx, nz, go_on, ctx.pc.len() > known);
                 if let Some(st) = &mut self.steer {
                     // (either operand would do: the decision is open)
                     let open = want.is_some() && !both && st.next < st.goals.len();
@@ -5645,11 +5660,10 @@ impl<'a> CExec<'a> {
                 if !ctx.merge && mergeable(a) && mergeable(b) && p.is_scalar(e.ty) {
                     ctx.fork_why = Some(MERGEABLE);
                 }
-                if ctx.branch(nz)? {
-                    self.eval(ctx, a)
-                } else {
-                    self.eval(ctx, b)
-                }
+                let known = ctx.pc.len();
+                let taken = ctx.branch(nz)?;
+                self.note_lit(ctx, nz, taken, ctx.pc.len() > known);
+                if taken { self.eval(ctx, a) } else { self.eval(ctx, b) }
             }
             EK::Comma(a, b) => {
                 self.eval(ctx, a)?;
@@ -8944,7 +8958,16 @@ impl<'a> CExec<'a> {
         // (a new iteration: see `last_cond`)
         self.last_cond = None;
         self.iter_conds.clear();
+        self.iter_lits.clear();
         Ok(None)
+    }
+
+    /// The source branched on `c`, `taken` or not, a condition the path had not decided
+    /// before if `decided`: noted in `iter_lits` where segments end at cut points.
+    fn note_lit(&mut self, ctx: &mut Ctx, c: T, taken: bool, decided: bool) {
+        if decided && !self.cut_blocks.is_empty() && self.iter_lits.len() < ITER_LITS {
+            self.iter_lits.push(if taken { c } else { ctx.tm.not(c) });
+        }
     }
 
     fn run_body(
@@ -9136,13 +9159,18 @@ impl<'a> CExec<'a> {
                         let n = ctx.tm.not(nz);
                         !ctx.tm.is_true(nz) && !ctx.tm.is_true(n) && !ctx.pc.contains(&nz) && !ctx.pc.contains(&n)
                     };
+                    let known = ctx.pc.len();
                     let taken = ctx.branch(nz)?;
+                    // (decided by the path only where the prover could not tell, see
+                    // `iter_lits`)
+                    let decided = ctx.pc.len() > known;
                     if let Some(st) = &mut self.steer {
                         st.note_open(open, p0, ctx.pos, b);
                     }
                     if !self.cut_blocks.is_empty() {
                         self.last_br = Some((b, taken));
                         self.last_br_depth = self.frames.len();
+                        self.note_lit(ctx, nz, taken, decided);
                         if fresh
                             && let Some(c) = self.last_cond.replace(nz)
                             && self.iter_conds.len() < ITER_CONDS
@@ -9180,6 +9208,7 @@ impl<'a> CExec<'a> {
                         _ => None,
                     };
                     let in_case = |r: &[(u64, u64, usize)]| want.map(|w| r.iter().any(|c| c.2 == w));
+                    let known = ctx.pc.len();
                     while ordered && rest.len() > 2 {
                         let mid = rest.len() / 2;
                         let k = ctx.tm.konst(w, rest[mid].0);
@@ -9207,6 +9236,18 @@ impl<'a> CExec<'a> {
                         if ctx.branch(c)? {
                             target = *blk;
                             break;
+                        }
+                    }
+                    // (What the path decided: the case taken, or for the default that the value
+                    // is none of the cases'; not where the cases were halved, which the binary
+                    // need not do at the same places, see `iter_lits`.)
+                    if ctx.pc.len() > known {
+                        for &(lo, hi, blk) in &sorted {
+                            if lo == hi && (blk == target || target == *default) {
+                                let k = ctx.tm.konst(w, lo);
+                                let c = ctx.tm.eq(v, k);
+                                self.note_lit(ctx, c, blk == target, true);
+                            }
                         }
                     }
                     b = target;

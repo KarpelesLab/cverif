@@ -198,6 +198,21 @@ pub struct Machine {
     /// Since `cond_hit` was last noted, the binary jumped back, and then made a conditional
     /// branch (not on a constant): it went round a loop of its own past that place.
     pub round_after_hit: (bool, bool),
+    /// The conditions the source decided in the segment that the path had not decided before
+    /// (as the literals that hold, see `c::exec::CExec::iter_lits`): an arrival at a cut
+    /// address entered by given ways (`cut_from`) counts only once the binary has made a
+    /// conditional branch on each (`need_made`), see `verify::loops`, "Copies of a loop
+    /// head entered by jumps".
+    pub need: Vec<T>,
+    need_made: Vec<bool>,
+    /// The literals of the binary's conditional branches in the segment, once `need` is set.
+    bin_lits: Vec<T>,
+    /// The segment ends at the first block the binary enters (by a branch or a jump) once it
+    /// has made each of the source's decisions (`need`): an arrival at a copy of the loop
+    /// head, by that way (see `verify::loops`, "Copies of a loop head entered by jumps").
+    pub dyn_end: bool,
+    /// The instruction executed last was a branch or a jump.
+    entered: bool,
     /// The store being executed also moves the stack pointer (a push).
     sp_store: bool,
     /// The address and size a load-exclusive marked for a store-exclusive (the local
@@ -526,6 +541,11 @@ impl Machine {
             cond_seen: Vec::new(),
             hit_wait: false,
             round_after_hit: (false, false),
+            need: Vec::new(),
+            need_made: Vec::new(),
+            bin_lits: Vec::new(),
+            dyn_end: false,
+            entered: false,
             first_back_pos: 0,
             sp_store: false,
             monitor: None,
@@ -2204,6 +2224,7 @@ impl Machine {
             }
             Op::B { cond: Cond::Al, target } if target == self.pc && self.itstate == 0 => Flow::Exit(Exit::Hang),
             Op::B { cond, target } => {
+                self.entered = true;
                 let c = self.cond_term(ctx, cond);
                 let fatal = if cond != Cond::Al {
                     self.ct_branch(ctx, image, c, target, next, &|| {
@@ -2218,6 +2239,7 @@ impl Machine {
                 let taken = ctx.branch(c)?;
                 let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
                 self.ct_took(ctx, fatal, taken);
+                self.note_made(ctx, c, taken);
                 self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
@@ -2240,6 +2262,7 @@ impl Machine {
                 Flow::CallTo(t)
             }
             Op::Cbz { nonzero, rn, target } => {
+                self.entered = true;
                 let v = self.reg(ctx, rn);
                 let zero = ctx.tm.konst(32, 0);
                 let z = ctx.tm.eq(v, zero);
@@ -2253,6 +2276,7 @@ impl Machine {
                 let taken = ctx.branch(c)?;
                 let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
                 self.ct_took(ctx, fatal, taken);
+                self.note_made(ctx, c, taken);
                 self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
@@ -3040,6 +3064,63 @@ impl Machine {
         }
     }
 
+    /// Has the binary made each of the source's decisions (`need`)?
+    fn made_all(&self) -> bool {
+        self.need.is_empty() || (self.need_made.len() == self.need.len() && self.need_made.iter().all(|&m| m))
+    }
+
+    /// The binary made a conditional branch on `c`, `taken` or not: of the source's decisions
+    /// (`need`), those it makes are made: the same condition, or one the binary's decisions
+    /// on the same value decide (`c == 39` taken says `c != 0`; `c == 93` says `c < 94`, the
+    /// binary halving the cases of a `switch` at other places than the source).
+    fn note_made(&mut self, ctx: &mut Ctx, c: T, taken: bool) {
+        if self.need.is_empty() {
+            return;
+        }
+        if self.need_made.len() != self.need.len() {
+            self.need_made = vec![false; self.need.len()];
+        }
+        let n = ctx.tm.not(c);
+        let lit = if taken { c } else { n };
+        self.bin_lits.push(lit);
+        let new = lit_set(ctx, lit);
+        for k in 0..self.need.len() {
+            let x = self.need[k];
+            if self.need_made[k] {
+                continue;
+            }
+            if x == c || x == n {
+                self.need_made[k] = true;
+                continue;
+            }
+            let (Some((v, w, _)), Some((xv, _, want))) = (new.as_ref(), lit_set(ctx, x)) else {
+                continue;
+            };
+            if *v != xv {
+                continue;
+            }
+            // (what the binary's decisions on that value leave of it)
+            let mut have = vec![(0, mask(*w))];
+            for &b in &self.bin_lits {
+                if let Some((bv, _, set)) = lit_set(ctx, b)
+                    && bv == xv
+                {
+                    have = intersect(&have, &set);
+                }
+            }
+            if subset(&have, &want) {
+                self.need_made[k] = true;
+            }
+        }
+        if std::env::var_os("CVERIF_DEBUG_NEED").is_some() {
+            let left: Vec<String> = (self.need.iter().zip(&self.need_made))
+                .filter(|p| !*p.1)
+                .map(|p| ctx.tm.show(*p.0))
+                .collect();
+            eprintln!("    need at {:#x}: {} left {left:?}", self.pc, ctx.tm.show(lit));
+        }
+    }
+
     /// The conditional branch being executed, on `c` (`fresh`: which the path had not decided
     /// before, so that `Ctx::branch` recorded a decision; a test the path implies, if not in
     /// the same words, as the binary's test of a bound the source has already tested, is not
@@ -3132,6 +3213,17 @@ impl Machine {
                 }
                 self.at_start = false;
             }
+            if self.dyn_end && self.entered && !in_it && !resumed && self.made_all() {
+                self.cut_snaps.push(MachSnap {
+                    pc,
+                    regs: self.regs,
+                    fregs: self.fregs,
+                    mem: self.mem.clone(),
+                    nev: self.nev,
+                });
+                return Ok(Exit::Cut(pc));
+            }
+            self.entered = false;
             let bytes = image.read(pc, 4).or_else(|| image.read(pc, 2));
             let Some(insn) = bytes.and_then(|b| decode(b, pc, in_it)) else {
                 return Err(Stop::Unsupported(format!("truncated instruction at {pc:#x}")));
@@ -3211,6 +3303,7 @@ impl Machine {
                     ctx.fork_why = Some(crate::c::exec::MERGEABLE);
                 }
                 let taken = ctx.branch(c)?;
+                self.note_made(ctx, c, taken);
                 self.ct_took(ctx, fatal.map(|_| false), taken);
                 if !taken {
                     self.pc = next;
@@ -3290,6 +3383,86 @@ impl Machine {
             }
         }
     }
+}
+
+/// Sets of unsigned values: intervals `lo..=hi`, in order and apart.
+type Intervals = Vec<(u64, u64)>;
+
+/// The values (as unsigned, intervals of `lo..=hi` in order) that a comparison of a value with
+/// a constant (`v == k`, `v < k`, `k < v`, unsigned, or the negation of one) leaves the value:
+/// (the value, its width, the intervals).
+fn lit_set(ctx: &Ctx, lit: T) -> Option<(T, u8, Intervals)> {
+    let (neg, e) = match *ctx.tm.node(lit) {
+        Node::Not(e) => (true, e),
+        _ => (false, lit),
+    };
+    let (v, set) = match *ctx.tm.node(e) {
+        Node::Eq(a, b) => match (ctx.tm.as_const(a), ctx.tm.as_const(b)) {
+            (None, Some(k)) => (a, vec![(k, k)]),
+            (Some(k), None) => (b, vec![(k, k)]),
+            _ => return None,
+        },
+        Node::Ult(a, b) => match (ctx.tm.as_const(a), ctx.tm.as_const(b)) {
+            (None, Some(0)) => (a, Vec::new()),
+            (None, Some(k)) => (a, vec![(0, k - 1)]),
+            (Some(k), None) if k == mask(ctx.tm.width(b)) => (b, Vec::new()),
+            (Some(k), None) => (b, vec![(k + 1, mask(ctx.tm.width(b)))]),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let w = ctx.tm.width(v);
+    if w > 64 {
+        return None;
+    }
+    let set = if neg { complement(&set, mask(w)) } else { set };
+    Some((v, w, set))
+}
+
+/// All ones in the low `w` bits.
+fn mask(w: u8) -> u64 {
+    if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
+}
+
+/// The values up to `max` outside the intervals `set` (in order).
+fn complement(set: &[(u64, u64)], max: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut next = Some(0u64);
+    for &(lo, hi) in set {
+        if let Some(n) = next
+            && n < lo
+        {
+            out.push((n, lo - 1));
+        }
+        next = hi.checked_add(1).filter(|&h| h <= max);
+    }
+    if let Some(n) = next {
+        out.push((n, max));
+    }
+    out
+}
+
+/// The values in both `a` and `b` (intervals in order).
+fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(alo, ahi) in a {
+        for &(blo, bhi) in b {
+            let (lo, hi) = (alo.max(blo), ahi.min(bhi));
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Is every value of `a` one of `b`?
+fn subset(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().all(|&(lo, hi)| {
+        // (`b`'s intervals are in order and apart: the one that holds `lo` must reach `hi`)
+        b.iter().any(|&(blo, bhi)| blo <= lo && hi <= bhi)
+    })
 }
 
 /// Does `lit` holding say that `x` holds, where `x` is `!(v == 0)` and `lit` is `v == k` for a

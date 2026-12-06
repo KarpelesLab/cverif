@@ -119,10 +119,91 @@ int quotes(const char *s) {
         } else if (q == 0 && *s == '#') {
 #if MUTANT == 8
             k += 2;
+#elif MUTANT == 11
+            k += k == 1000 ? 2 : 1;
 #else
             k++;
 #endif
         }
     }
     return q * 16 + k;
+}
+
+_Bool str_startswith_word(const char *str, const char *head);
+
+/* MicroPython's `mp_repl_continue_with_input` (py/repl.c): two
+   kinds of quote, each single or tripled, an escape, and three kinds of bracket counted
+   outside quotes.  gcc -O2 makes a copy of the scan for each quote state and threads the
+   jumps between them half-way through iterations. */
+_Bool repl_continue(const char *input) {
+    if (input[0] == '\0') {
+        return 0;
+    }
+    _Bool starts_with_compound_keyword =
+        input[0] == '@'
+        || str_startswith_word(input, "if")
+        || str_startswith_word(input, "while")
+        || str_startswith_word(input, "for")
+        || str_startswith_word(input, "try")
+        || str_startswith_word(input, "with")
+        || str_startswith_word(input, "def")
+        || str_startswith_word(input, "class")
+        || str_startswith_word(input, "async");
+    int n_paren = 0;
+    int n_brack = 0;
+    int n_brace = 0;
+    int in_quote = 0;
+    const char *i;
+    for (i = input; *i; i++) {
+        if (*i == '\'') {
+            if ((in_quote == 0 || in_quote == 3) && i[1] == '\'' && i[2] == '\'') {
+                i += 2;
+                in_quote = 3 - in_quote;
+            } else if (in_quote == 0 || in_quote == 1) {
+                in_quote = 1 - in_quote;
+            }
+        } else if (*i == '"') {
+            if ((in_quote == 0 || in_quote == 4) && i[1] == '"' && i[2] == '"') {
+                i += 2;
+#if MUTANT == 13
+                in_quote = i - input == 1000 ? 2 : 4 - in_quote;
+#else
+                in_quote = 4 - in_quote;
+#endif
+            } else if (in_quote == 0 || in_quote == 2) {
+                in_quote = 2 - in_quote;
+            }
+        } else if (*i == '\\' && (i[1] == '\'' || i[1] == '"' || i[1] == '\\')) {
+            if (in_quote != 0) {
+                i++;
+            }
+        } else if (in_quote == 0) {
+            switch (*i) {
+#if MUTANT == 12
+                case '(': n_paren += n_paren == 1000 ? 2 : 1; break;
+#else
+                case '(': n_paren += 1; break;
+#endif
+                case ')': n_paren -= 1; break;
+                case '[': n_brack += 1; break;
+                case ']': n_brack -= 1; break;
+                case '{': n_brace += 1; break;
+                case '}': n_brace -= 1; break;
+                default: break;
+            }
+        }
+    }
+    if (in_quote == 3 || in_quote == 4) {
+        return 1;
+    }
+    if ((n_paren > 0 || n_brack > 0 || n_brace > 0) && in_quote == 0) {
+        return 1;
+    }
+    if (i[-1] == '\\') {
+        return 1;
+    }
+    if (starts_with_compound_keyword && i[-1] != '\n') {
+        return 1;
+    }
+    return 0;
 }

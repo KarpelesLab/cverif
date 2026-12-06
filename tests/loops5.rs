@@ -470,10 +470,13 @@ fn decorators_mutants_are_rejected() {
 
 /// `tests/corpus/jump_threaded.c`: loops whose test gcc -O2 makes again at the end of some arms
 /// of the body, going on into the next iteration from there.  `depth` (a `switch` inside a
-/// loop, with a flag toggled by `q = !q`) is proved by every build; `skip_ws` (MicroPython's
-/// `skip_whitespace`) and `quotes` (the scan of `mp_repl_continue_with_input`) are not by gcc
-/// -O2, but none of their mutants is (copies of the loop head entered by jumps,
-/// `loops::Lazy::add_copy`, are only cut points like the others).
+/// loop, with a flag toggled by `q = !q`) and `quotes` (the scan of
+/// `mp_repl_continue_with_input`, reduced) are proved by every build, `repl_continue`
+/// (MicroPython's `mp_repl_continue_with_input`) by all but gcc -O2 for Cortex-M0+, which runs
+/// out of budget; `skip_ws` (MicroPython's `skip_whitespace`) is not by gcc -O2.  At -O2 the
+/// segments of the scans end where the binary has made the source's decisions of the
+/// iteration (`verify::loops`, "Segments that end where the binary has made the source's
+/// decisions"); none of their mutants is proved.
 #[test]
 fn jump_threaded_is_proved() {
     let src = corpus("jump_threaded.c");
@@ -483,8 +486,12 @@ fn jump_threaded_is_proved() {
         };
         let r = check_src(&obj, &src, None);
         let mut bad = Vec::new();
-        for name in ["depth", "skip_ws", "quotes"] {
-            let must = name == "depth" || c.name.ends_with("Os");
+        for name in ["depth", "skip_ws", "quotes", "repl_continue"] {
+            let must = match name {
+                "depth" | "quotes" => true,
+                "repl_continue" => c.name != "gcc-m0-O2",
+                _ => c.name.ends_with("Os"),
+            };
             let Some(f) = r.funcs.iter().find(|f| f.name == name) else {
                 bad.push(format!("{}: {name} not verified", c.name));
                 continue;
@@ -532,6 +539,28 @@ fn jump_threaded_mutants_are_rejected() {
         match &f.status {
             Status::Mismatch(_) => Vec::new(),
             s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
+        }
+    });
+}
+
+/// Mutants that differ only deep into the input, where no path the exploration runs reaches:
+/// a `#` counted two when 1000 have been (`quotes`), a `(` counted two when 1000 are open and
+/// a closing `"""` that leaves the state at 2 when it ends at the 1000th character
+/// (`repl_continue`).  Only the induction could tell them from their sources; none is proved.
+#[test]
+fn jump_threaded_deep_mutants_are_not_proved() {
+    let src = corpus("jump_threaded.c");
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (11..=13).map(move |n| (c, n))).collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let name = if n == 11 { "quotes" } else { "repl_continue" };
+        let r = check_src(&obj, &src, Some(name));
+        let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
+        match &f.status {
+            Status::Proved => vec![format!("deep mutant {n} ({name}) {}: PROVED", c.name)],
+            _ => Vec::new(),
         }
     });
 }

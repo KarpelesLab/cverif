@@ -678,7 +678,17 @@ it has made the iteration's other tests and is about to test the next
 character), and every other arrival there is not a segment's end. Each way
 in has a cut point and a relation of its own. A copy found late makes the
 round's refutations void (its arrivals may have come an iteration late), and
-a copy whose relation loses every tie to the source is retired.
+a copy whose relation loses every tie to the source is retired. Once a loop
+has such a copy, every segment of the attempt ends where the binary has made
+each decision the source made in its iteration (a branch on the same
+condition, or tests of the same value that settle it: `c == 93` says
+`c < 94`, wherever gcc halves the cases of a `switch`), at the first block it
+enters after that: the copy is that block, by that way in, and gets its cut
+point and relation when a path first ends there. So the binary's iterations
+are cut where the source's end, whether gcc runs two of them in one stretch
+of code (`''` in a quote scanner) or splits one over several. Where the source
+returns, no arrival of the binary at a cut point counts: it has to return too.
+Where that attempt fails, it is made again with the copies alone.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).

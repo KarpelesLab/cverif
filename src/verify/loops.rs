@@ -170,6 +170,45 @@
 //! None of this is more than a choice of cut points: only a round that
 //! changes nothing proves anything, every path of it arriving with the relation holding.
 //!
+//! # Segments that end where the binary has made the source's decisions
+//!
+//! Copies placed that way still land where the binary has yet to test what decides where
+//! the source is (a quote skipped or not, depending on a state the copy's path knew), or one
+//! iteration too far (a look-ahead read that the next iteration makes again).  So once an
+//! attempt at the function's own loops, whose bodies branch on more than their tests (the
+//! arms of a scanner), has a copy entered by given ways, its segments end by a rule of their
+//! own
+//! (`SegCtl::dyn_copies`): the source runs to its cut point as always, noting the literals
+//! of the conditions it decided on the way that the path had not decided before
+//! (`CExec::iter_lits`: its branches, the left operands of `&&` and `||`, `?:`, and of a
+//! `switch` the case taken, or for the default that the value is none of the cases');
+//! the binary then runs until it has made each of them (`Machine::need`): a conditional
+//! branch on the same condition, or branches on the same value with constants whose
+//! outcomes together leave only values that satisfy it (`c == 39` says `c != 0`; `c != 93`
+//! and `c < 94` say `c < 93`).  Its segment ends at the first block it enters after that,
+//! by a branch or a jump: the arrival is at the copy (the source's block, that address,
+//! that way in), whose cut point is added with a relation guessed from that arrival
+//! (`Lazy::add_dyn`) when there is none yet.  No other arrival at a cut address counts.
+//!
+//! This is sound as every choice of where segments end is: the rule is a function of what
+//! the path did in the segment (the source runs its segment first, then the binary), so it
+//! cuts every execution into segments, each covered by a path of the base case or of a
+//! step, and every path still has to end at an arrival whose cut point's relation holds,
+//! or leave the function as the source does.  The step from a copy starts from every state
+//! of the binary at its address that the relation admits (the way in is not part of the
+//! state: an arrival is never inside an IT block, which a branch ends), and the binary
+//! executes at least one instruction before its segment can end there.  A binary that never
+//! makes a decision the source made runs on until the path runs out of depth, which fails
+//! the attempt.
+//!
+//! In such an attempt, where the source leaves the function in a segment, no arrival of the
+//! binary at a cut address counts either (`SegCtl::pass_on_return`): it has to leave as
+//! well, with the same result.  A choice of where segments end like the others.
+//!
+//! An attempt is made this way first, with at most two thirds of what is left of the budget
+//! once it has a copy; where it fails, it is made again from the same cut points with the
+//! copies' arrivals counted by their ways in alone (`attempt`).
+//!
 //! # What is assumed rather than guessed
 //!
 //! Every fact of the relation is a guess that the base case and the step must prove, so a
@@ -492,6 +531,10 @@ struct Chains {
     /// a loop head was given a copy of the loop head (see `attempt_in`): the attempt is also
     /// one to try again with the source running on (`retry_finishing`).
     returned: std::cell::Cell<bool>,
+    /// Segments may end where the binary has made the source's decisions, once an attempt
+    /// has a copy entered by given ways (see `attempt`), and an attempt's did.
+    dyn_ok: std::cell::Cell<bool>,
+    saw_copy: std::cell::Cell<bool>,
     /// A cut point was not set up because the budget ran out while its values were read
     /// (see `build_cut_in`): the attempt that wanted it ran out of budget.
     cut_short: std::cell::Cell<bool>,
@@ -519,6 +562,8 @@ impl Chains {
             crowded: Default::default(),
             alternates: Default::default(),
             returned: Default::default(),
+            dyn_ok: Default::default(),
+            saw_copy: Default::default(),
             cut_short: Default::default(),
         }
     }
@@ -3667,10 +3712,20 @@ fn build_cut_in(
             more.truncate(4);
             l.cands.extend(more);
         }
-        // Equal to the value of an expression of the source at every arrival seen.
+        // Equal to the value of an expression of the source at every arrival seen (at most
+        // three, in the order of the expressions; and one of the same term besides, where
+        // those are only equal on the path explored: `input[0]` equal to `*i` there must
+        // not take the place of `*i`).
         if matches!(l.place, Place::Reg(_)) || w == 32 {
-            for (k, v1) in ev1.iter().enumerate() {
+            let mut exact = false;
+            for (extra, (k, v1)) in [false, true]
+                .into_iter()
+                .flat_map(|extra| ev1.iter().enumerate().map(move |kv| (extra, kv)))
+            {
                 let Some(v1) = *v1 else { continue };
+                if extra && exact {
+                    break;
+                }
                 for view in views(ctx.tm.width(v1), w) {
                     if !matches!(view, View::Same | View::Zext | View::Sext) {
                         continue;
@@ -3691,23 +3746,33 @@ fn build_cut_in(
                             }
                             _ => false,
                         };
-                        if moved && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
+                        if !extra && moved && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
                             l.cands.push(Cand::Val(k, view));
                         }
                         continue;
                     }
+                    if extra
+                        && (exact
+                            || l.cands
+                                .iter()
+                                .any(|c| matches!(c, Cand::Val(j, v) if *j == k && *v == view)))
+                    {
+                        continue;
+                    }
                     // (Or not the same term: the binary computed the address another way, a
                     // byte index as `x >> 6` where the source has `x / 16 / 4`.)
-                    match apply_view(ctx, v1, view, w) {
-                        Some(t1) if t1 == mv1[i] => {}
+                    let same = match apply_view(ctx, v1, view, w) {
+                        Some(t1) if t1 == mv1[i] => true,
+                        _ if extra => continue,
                         Some(t1) if val_asks < 32 && ctx.tm.as_const(t1).is_none() => {
                             val_asks += 1;
                             if !same_on_path(ctx, ex, t1, mv1[i]) {
                                 continue;
                             }
+                            false
                         }
                         _ => continue,
-                    }
+                    };
                     let also = match (&ev2, &mv2) {
                         (Some(e2), Some(m2)) => match e2[k].and_then(|v| apply_view(ctx, v, view, w)) {
                             Some(t2) => same_on_path(ctx, ex, t2, m2[i]),
@@ -3715,8 +3780,9 @@ fn build_cut_in(
                         },
                         _ => true,
                     };
-                    if also && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
+                    if also && (extra || l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3) {
                         l.cands.push(Cand::Val(k, view));
+                        exact |= same;
                     }
                 }
             }
@@ -4295,7 +4361,9 @@ fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, boo
                 continue;
             }
             match ctx.tm.node(x) {
-                Node::Sym(_) if !entry.contains(&x) => return false,
+                // (or the value a call returned, in the segment the relation was guessed
+                // from: an unknown the relation may mention, see `Lazy`; a `bool` is 0 or 1)
+                Node::Sym(id) if !entry.contains(&x) && !ctx.tm.sym_name(*id).starts_with("ret") => return false,
                 // (a load through a pointer loaded in turn is mostly a step of a walk the
                 // path made, along a list, say, which other paths make further)
                 Node::Load(m, a) if *m != 0 || ctx.tm.as_const(*a).is_none() => return false,
@@ -4310,13 +4378,29 @@ fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, boo
     let ub = ex.pc_len..ex.known.len();
     let arrived = (ex.known.iter().take(pcs.min(ex.pc_len))).chain(ex.known[ub].iter().take(ubs));
     let mut out: Vec<(T, bool)> = Vec::new();
-    for &f in arrived {
-        if out.len() >= INPUT_FACTS {
-            break;
+    // (Those about the values calls returned have a quota of their own: a `_Bool` is 0 or 1.)
+    let returned = |t: T| {
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if let Node::Sym(id) = ctx.tm.node(x)
+                && !entry.contains(&x)
+            {
+                return ctx.tm.sym_name(*id).starts_with("ret");
+            }
+            crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
         }
+        false
+    };
+    let (mut plain, mut rets) = (0, 0);
+    for &f in arrived {
         if ctx.tm.width(f) != 1 || ctx.tm.as_const(f).is_some() || out.iter().any(|o| o.0 == f) || !only_inputs(f) {
             continue;
         }
+        let quota = if returned(f) { &mut rets } else { &mut plain };
+        if *quota >= INPUT_FACTS {
+            continue;
+        }
+        *quota += 1;
         out.push((f, ex.model.contains(&f)));
     }
     out
@@ -6135,6 +6219,77 @@ impl Lazy {
         true
     }
 
+    /// In a round whose segments end where the binary has made the source's decisions
+    /// (`SegCtl::dyn_copies`), the binary's arrival at `pc` by `via` with the source at
+    /// `block`, where no cut point is: the copy (block, pc, via) gets one, its relation
+    /// guessed from that arrival (`end`), with what the binary may know of the next
+    /// characters (`deref_facts`) among the guesses.  As every cut point added (see `Lazy`),
+    /// only a guess, with the unknowns of its own number.  True if one was added (now or
+    /// before, in this round).
+    #[allow(clippy::too_many_arguments)]
+    fn add_dyn(
+        &mut self,
+        ctx: &mut Ctx,
+        job: &Job,
+        chains: &Chains,
+        end: SegEnd,
+        (block, pc, via): (usize, u32, u32),
+        cuts: &[Cut],
+    ) -> bool {
+        let takes = |c: &Cut| c.c_block == block && c.m_pc == pc && c.m_from.contains(&via);
+        if self.cuts.iter().any(takes) {
+            return true;
+        }
+        if cuts.len() + self.cuts.len() >= LAZY_MAX {
+            return false;
+        }
+        let mut known = ctx.pc.clone();
+        let pc_len = known.len();
+        known.extend_from_slice(&ctx.ub);
+        let ex = Explored {
+            c: end.cx.cut_snaps.into_iter().rev().take(1).collect(),
+            m: end.m.cut_snaps.into_iter().rev().take(1).collect(),
+            env: None,
+            back: vec![pc],
+            pc_len,
+            known,
+            bound: end.bound,
+            bound_dyn: end.bound_dyn,
+            model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
+            asked: Default::default(),
+        };
+        let pair = Pair {
+            block,
+            pc,
+            lead: 1,
+            ratio: 1,
+            sync: false,
+        };
+        let id = cuts.len() + self.cuts.len();
+        let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+        let Some(mut cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]) else {
+            if debug {
+                eprintln!("  no copy of the loop head at ({block:x}, {pc:#x}) by {via:#x}: no relation");
+            }
+            return false;
+        };
+        cut.m_from = vec![via];
+        if let Some((_, body)) = chains.body(job.prog, block) {
+            let inner = cut.frames.len() - 1;
+            for (e, w) in deref_facts(job.prog, body) {
+                cut.facts.push((e, w, inner));
+            }
+        }
+        if debug {
+            eprintln!(
+                "  cut point {id} to add at ({block:x}, {pc:#x}) by {via:#x}, where the binary made the decisions"
+            );
+            show_cut(ctx, &cut);
+        }
+        self.cuts.push(cut);
+        true
+    }
+
     /// The source arrived a second time at the first block of loop `l`, which has no cut point,
     /// after `at` branch decisions of the path `ctx.decisions` of a segment started from `init`
     /// (the base case if None) with `assume`.  True if the loop has a cut point added in this
@@ -6268,6 +6423,22 @@ impl Lazy {
         self.cuts.push(cut);
         true
     }
+}
+
+/// Is cut block `block` in a loop of the source whose blocks make two decisions or more (its
+/// test and the arms of its body)?
+fn branchy(job: &Job, chains: &Chains, block: usize) -> bool {
+    let Some((_, body)) = chains.body(job.prog, block) else {
+        return false;
+    };
+    let b = block & BLOCK_MASK;
+    c_loops(body).iter().any(|l| {
+        (l.cands.contains(&b) || l.inside.contains(&b))
+            && (l.inside.iter().chain([&l.head]))
+                .filter(|&&k| matches!(body.blocks[k].term, Term::Br(..) | Term::Switch(..)))
+                .count()
+                >= 3
+    })
 }
 
 /// Does candidate `c` of a location of the binary read source location `j`?
@@ -6433,7 +6604,27 @@ fn attempt(
     let fresh = cuts.clone();
     ctx.prof_enter(|| "attempt".into());
     chains.alternates.borrow_mut().clear();
-    let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
+    chains.saw_copy.set(false);
+    // (First with the segments ending where the binary has made the source's decisions once
+    // the attempt has a copy of a loop head entered by given ways, see the module comment;
+    // where that fails, once more without: only two choices of where segments end.)
+    chains.dyn_ok.set(true);
+    let limit = ctx.work_limit;
+    let mut r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
+    ctx.work_limit = limit;
+    chains.dyn_ok.set(false);
+    if r.is_err() && chains.saw_copy.get() && ctx.check_deadline().is_ok() {
+        let mut again = fresh.clone();
+        let mut step2 = false;
+        let alts = std::mem::take(&mut *chains.alternates.borrow_mut());
+        let r2 = attempt_in(ctx, job, chains, pre, &mut again, depth, &mut step2);
+        // (the other pairings of both attempts, those of this one first)
+        chains.alternates.borrow_mut().extend(alts);
+        if r2.is_ok() {
+            (r, step) = (r2, step2);
+            *cuts = again;
+        }
+    }
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
         && (out_of_depth(w) || w.contains("too many paths"))
@@ -6590,7 +6781,29 @@ fn attempt_in(
     let eager = cuts.iter().any(|c| c.ratio > 1 || c.sync);
     // Copies retired for want of a relation, which may be added again (see `Lazy::revive`).
     let mut revive: Vec<(usize, u32, u32)> = Vec::new();
+    // Segments end where the binary has made the source's decisions, once the attempt has a
+    // copy of a loop head entered by given ways (see "Segments that end where the binary has
+    // made the source's decisions" in the module comment).
+    let mut dyn_mode = false;
     for _round in 0..60 {
+        let copy = !eager && cuts.iter().any(|c| !c.retired && !c.m_from.is_empty());
+        // (Only for the function's own loops: a callee's loop the binary has inline is
+        // left to the copies alone.)
+        // (And loops whose body branches on more than its test, the arms of a scanner: in a
+        // plain loop a copy is a rotation or an unrolling, which the copies handle.)
+        let own = cuts
+            .iter()
+            .all(|c| cut_chain(c.c_block) == 0 && branchy(job, chains, c.c_block));
+        if copy && own && chains.dyn_ok.get() && !dyn_mode {
+            dyn_mode = true;
+            chains.saw_copy.set(true);
+            // (Leaving a third of what is left of the budget to the attempt without, see
+            // `attempt`: a cap on the work, which only ever proves less.)
+            let (work, limit) = (ctx.work(), ctx.work_limit);
+            if limit != u64::MAX && limit > work {
+                ctx.work_limit = work + (limit - work) * 2 / 3;
+            }
+        }
         let blocks: Vec<usize> = cuts.iter().filter(|c| !c.retired).map(|c| c.c_block).collect();
         let pcs: Vec<u32> = cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc).collect();
         let from = cut_edges(cuts);
@@ -6724,6 +6937,8 @@ fn attempt_in(
                     probe: false,
                     sample: false,
                     steer: None,
+                    pass_on_return: dyn_mode,
+                    dyn_copies: dyn_mode,
                 };
                 let mut r = run_seg(ctx, job, &ctl);
                 if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
@@ -6771,8 +6986,11 @@ fn attempt_in(
                 // only chooses where a cut point is guessed: the cut point added is checked as
                 // every other, see `Lazy`.)
                 let returned = matches!(&r, Err(Stop::Unsupported(w)) if w.ends_with("the binary returns where the source reaches a loop head"));
+                // (Not where segments end at the source's decisions: there an arrival is never
+                // late, and the copies are found where the paths end, see `Lazy::add_dyn`.)
                 if (returned || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)))
                     && !eager
+                    && !dyn_mode
                     && lazy_ok(job, chains)
                     && let Some(miss) = job.copy_miss.get()
                     && let Some(at) = (miss.back.map(|b| b.1).into_iter())
@@ -6847,6 +7065,28 @@ fn attempt_in(
                                 "a stack address changes in the loop in a way that is not understood",
                             ));
                         }
+                        // (An arrival at a copy that has no cut point yet: it gets one, see
+                        // `Lazy::add_dyn`, and the round proves nothing.)
+                        if dyn_mode
+                            && let Some((b, pc)) = end.cut
+                            && let Some(via) = end.m.via()
+                            && cut_at(cuts, b, pc, Some(via)).is_none()
+                            && ctx.check_deadline().is_ok()
+                        {
+                            if lazy.add_dyn(ctx, job, chains, end, (b, pc, via), cuts) {
+                                n += 1;
+                                if !ctx.next_path() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            pending.get_or_insert(fail("no relation at a copy of the loop head"));
+                            n += 1;
+                            if !ctx.next_path() {
+                                break;
+                            }
+                            continue;
+                        }
                         if let Some((b, pc)) = end.cut {
                             // (A block of the source may have several cut points, one per copy
                             // of the loop head in the binary: the relation there is the
@@ -6910,6 +7150,7 @@ fn attempt_in(
                                     // relation as strong as before, to be checked again by every
                                     // arrival of the rounds to come.)
                                     if !eager
+                                        && !dyn_mode
                                         && cuts[j].refuted_since(&before)
                                         && lazy_ok(job, chains)
                                         && let Some(miss) = job.copy_miss.get()
@@ -7003,7 +7244,7 @@ fn attempt_in(
         // of which there are at most 60.)  Only in a round that added no cut point: in one
         // that did, the arrivals may have come late, and what they refuted is forgotten
         // anyway.
-        if !eager && lazy_ok(job, chains) && !lazy.pending() {
+        if !eager && !dyn_mode && lazy_ok(job, chains) && !lazy.pending() {
             // (a source location the round leaves no value for, which no location of the
             // binary is tied to any more)
             let untied = |c: &Cut| {
@@ -7946,6 +8187,23 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
     }
     for v in &cut.vfacts {
         eprintln!("  vfact {v:?}");
+    }
+    if std::env::var_os("CVERIF_DEBUG_FACTS").is_some() {
+        for (k, (e, w, _)) in cut.facts.iter().enumerate() {
+            fn b(e: &Expr) -> String {
+                match &e.kind {
+                    EK::Const(k) => format!("{k}"),
+                    EK::Local(v) => format!("v{v}"),
+                    EK::Load(x) | EK::Cast(x) => b(x),
+                    EK::Deref(x) => format!("*({})", b(x)),
+                    EK::PtrAdd(x, i, _) => format!("{}+{}", b(x), b(i)),
+                    EK::Bin(op, x, y) => format!("({} {op:?} {})", b(x), b(y)),
+                    EK::LogNot(x) => format!("!{}", b(x)),
+                    _ => "?".into(),
+                }
+            }
+            eprintln!("  fact {k} {w} {}", b(e));
+        }
     }
     for &(f, model) in &cut.inputs {
         eprintln!("  input{} {}", if model { " (model)" } else { "" }, ctx.tm.show(f));

@@ -4694,6 +4694,13 @@ struct SegCtl<'s> {
     sample: bool,
     /// A sample directed to cut points of the source (`c::exec::Steer`).
     steer: Option<crate::c::exec::Steer>,
+    /// Where the source leaves the function, no arrival of the binary at a cut address
+    /// counts: the binary has to leave it as well (see `verify::loops`, "Copies of a loop
+    /// head entered by jumps").
+    pass_on_return: bool,
+    /// The binary's segment ends at the first block it enters once it has made the source's
+    /// decisions of the segment, wherever that is (`Machine::dyn_end`), and nowhere else.
+    dyn_copies: bool,
 }
 
 /// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
@@ -4932,8 +4939,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
     };
     m.set_profile(job.image);
-    m.cuts = ctl.m_cuts.to_vec();
+    m.cuts = if ctl.dyn_copies || (ctl.pass_on_return && c_cut.is_none() && !halted) {
+        Vec::new()
+    } else {
+        ctl.m_cuts.to_vec()
+    };
     m.cut_from = ctl.m_from.to_vec();
+    if ctl.dyn_copies {
+        m.need = cx.iter_lits.clone();
+    }
     if ctl.visits {
         m.visits = Some(HashMap::new());
     }
@@ -5070,6 +5084,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             m.watch_back = Some(k as u32);
             m.watch_cond = cx.last_br.and(cx.last_cond);
             m.watch_also = cx.iter_conds.clone();
+            m.dyn_end = ctl.dyn_copies;
             stop_pos = ctx.pos;
         }
         let run = m.run(ctx, job.image, job.lr0, &classify);
