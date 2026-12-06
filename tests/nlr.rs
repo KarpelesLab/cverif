@@ -65,10 +65,15 @@ fn check(image: &Image, src: &Path) -> Report {
 
 /// [`check`] of the functions named only (all when empty).
 fn check_only(image: &Image, src: &Path, only: &[&str]) -> Report {
+    check_only_with(image, src, only, 30_000)
+}
+
+/// [`check_only`] with another work limit.
+fn check_only_with(image: &Image, src: &Path, only: &[&str], work_limit: u64) -> Report {
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
-        built.work_limit = 30_000;
+        built.work_limit = work_limit;
         built.jobs = 2;
         built.only = only.iter().map(|n| n.to_string()).collect();
         built
@@ -378,4 +383,52 @@ fn interpreter_with_exception_blocks_clang_m0plus_os() {
 #[test]
 fn interpreter_with_exception_blocks_clang_m3_o2() {
     interpreter_with_exception_blocks(CONFIGS[3]);
+}
+
+/// The handler stack pointer of `vmloop.c`'s interpreter kept in a register (mutant 1) is not
+/// proved whatever the budget: with ten times the usual one the loop proof completes, and
+/// only reading the source's `int *volatile hp` as volatile keeps it from being proved.
+/// (gcc keeps the pointer in the frame either way: its binaries are right.)
+#[test]
+fn protected_loops_register_pointer_with_a_large_budget() {
+    let src = corpus("vmloop.c");
+    for config in CONFIGS {
+        if config[0] != "clang" || !have(config[0]) {
+            continue;
+        }
+        let r = check_only_with(&build(&src, config, 1), &src, &["interp"], 300_000);
+        assert!(
+            !matches!(status(&r, "interp"), Status::Proved),
+            "{config:?}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// `int *volatile p` (the qualifier after the `*`) is a volatile local: after the jump back
+/// it holds the value last stored.  A binary that keeps the pointer in a register the jump
+/// restores to its value at the push (clang does, for mutants 1 and 2) is not proved,
+/// whatever the budget.  (gcc keeps the pointer in the frame either way: its binaries are
+/// right, and proved.)
+#[test]
+fn volatile_pointer_local() {
+    let src = corpus("volptr.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        assert_eq!(*status(&r, "walk"), Status::Proved, "{config:?}\n{}", describe(&r));
+        if config[0] != "clang" {
+            continue;
+        }
+        for mutant in [1, 2] {
+            let r = check_only_with(&build(&src, config, mutant), &src, &["walk"], 300_000);
+            assert!(
+                !matches!(status(&r, "walk"), Status::Proved),
+                "{config:?} mutant {mutant}\n{}",
+                describe(&r)
+            );
+        }
+    }
 }

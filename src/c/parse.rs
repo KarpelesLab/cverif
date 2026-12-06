@@ -1264,7 +1264,11 @@ impl<'a> Parser<'a> {
                     self.last_const = true;
                 } else if self.eat_kw("restrict") {
                     self.last_restrict = true;
-                } else if !(self.eat_kw("volatile") || self.eat_kw("_Atomic")) {
+                } else if self.eat_kw("volatile") {
+                    // `int *volatile p`: the pointer itself is volatile (C11 6.7.6.1), as a
+                    // local after a call that may return twice (C11 7.13.2.1p3).
+                    ty = self.prog.volatile_of(ty);
+                } else if !self.eat_kw("_Atomic") {
                     break;
                 }
             }
