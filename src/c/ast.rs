@@ -14,6 +14,10 @@ pub struct FuncType {
     pub variadic: bool,
     /// Declared with a prototype (`f(void)` or `f(int)`, as opposed to `f()`).
     pub proto: bool,
+    /// `__attribute__((cmse_nonsecure_call))`: a call through a pointer to this type is a
+    /// call into the non-secure state of an ARMv8-M core (the security extension), to the
+    /// pointer's address with bit 0 cleared.
+    pub nonsecure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

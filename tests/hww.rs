@@ -2097,3 +2097,94 @@ fn cmse_feature_macro() {
         }
     }
 }
+
+const NS_HELPER: &str = "libgcc's __gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state with r0-r3 and returns its r0-r1, keeping r5-r11, the stack pointer and the callee-saved floating-point registers; the non-secure callee keeps r4, as the calling convention requires";
+
+/// Verify `image` against `src` read with the macros `defs`.
+fn check_with(image: &Image, src: &Path, defs: &[&str]) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts
+        .defines
+        .extend(defs.iter().map(|d| (d.to_string(), "1".to_string())));
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// A call through a `cmse_nonsecure_call` pointer, which GCC makes through libgcc's
+/// `__gnu_cmse_nonsecure_call` with the target in r4, is the source's call, under the named
+/// assumption about the helper.  Wrong binaries differ: the target's bit 0 left set (a call
+/// that stays in the secure state), an ordinary call where the source makes a non-secure one
+/// and the reverse, and an unused argument register left holding the caller's data.
+#[test]
+fn cmse_nonsecure_calls() {
+    let src = corpus("cmse_nscall.c");
+    for cc in [&GCC_M33, &GCC_M23] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{:?} {opt}", cc.flags);
+            let flags = [opt, "-mcmse"];
+            let r = check(&build(cc, &src, &flags), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                // (`ignored` makes an ordinary call: the attribute applies to nothing there.)
+                let ns = f.name != "ignored";
+                assert_eq!(f.assumes.iter().any(|a| a == NS_HELPER), ns, "{what}\n{}", describe(&r));
+            }
+            let mutants: [(&str, Edit); 3] = [
+                (
+                    "bit 0 of the target kept",
+                    Box::new(|t| {
+                        in_function(t, "call_ns", |f| {
+                            replace_nth(
+                                &replace_nth(f, "\tlsrs\tr4, r4, #1\n", "", 0),
+                                "\tlsls\tr4, r4, #1\n",
+                                "",
+                                0,
+                            )
+                        })
+                    }),
+                ),
+                (
+                    "an ordinary call",
+                    Box::new(|t| in_function(t, "call_ns", |f| f.replace("bl\t__gnu_cmse_nonsecure_call", "blx\tr4"))),
+                ),
+                (
+                    "r1 not cleared",
+                    Box::new(|t| {
+                        in_function(t, "call_ns", |f| {
+                            let f = f.replace("\tmovs\tr1, r4\n", "");
+                            f.replace("\tmov\tr1, r4\n", "")
+                        })
+                    }),
+                ),
+            ];
+            for (name, edit) in mutants {
+                let r = check(&build_edited(cc, &src, &flags, edit), &src);
+                assert!(
+                    matches!(func(&r, "call_ns").status, Status::Mismatch(_)),
+                    "{what} mutant {name}\n{}",
+                    describe(&r)
+                );
+            }
+            // The source and the binary disagree on which calls are non-secure.
+            let plain = build(cc, &src, &[opt, "-mcmse", "-DPLAIN"]);
+            let ns = build(cc, &src, &flags);
+            for (image, defs) in [(&plain, &[][..]), (&ns, &["PLAIN"][..])] {
+                let r = check_with(image, &src, defs);
+                for f in r.funcs.iter().filter(|f| f.name != "ignored") {
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{what} {defs:?}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}

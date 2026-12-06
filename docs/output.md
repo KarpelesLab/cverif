@@ -257,6 +257,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `the library's strlen writes no memory` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove`, `memset` and `strlen`](how-it-works.md#a-programs-own-memcpy-memmove-memset-and-strlen) |
 | `(assuming stack-protector: ...)` | [Stack protector](how-it-works.md#stack-protector) |
+| `(assuming libgcc's __gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state ...)` | [Calls into the non-secure state](how-it-works.md#calls-into-the-non-secure-state-cmse_nonsecure_call) |
 | `(assuming no exception between a load-exclusive and its store-exclusive)`, `the library's atomic routines: ...` | [Atomic built-ins](how-it-works.md#atomic-built-ins) |
 | `(assuming volatile bit-field: an access to the byte or halfword of its container that holds it is the access to it ...)` | [Volatile bit-fields](how-it-works.md#volatile-bit-fields) |
 | `(assuming nothing reads what the source stores before a loop that never ends)` | [Endless loops](how-it-works.md#endless-loops-and-functions-that-do-not-return) |

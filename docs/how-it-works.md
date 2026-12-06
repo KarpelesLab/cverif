@@ -1041,6 +1041,29 @@ call to another function than the source's, through a wrapper or not, is still a
 difference, and a wrapper that goes to a routine doing something else makes the library
 function under its name a `MISMATCH`.
 
+## Calls into the non-secure state (`cmse_nonsecure_call`)
+
+On an ARMv8-M core with the security extension, secure code calls the non-secure side
+through a pointer to a function type with `__attribute__((cmse_nonsecure_call))`. GCC
+makes such a call through libgcc's `__gnu_cmse_nonsecure_call`: the caller puts the target
+in r4 with bit 0 cleared (which `BLXNS` reads as "enter the non-secure state"), the
+arguments in r0-r3 and the target in each argument register it does not use; the helper
+saves r5-r11 and the floating-point state, clears the other registers and calls r4. That
+call is the source's call through the pointer: its target is compared with the pointer's
+value with bit 0 cleared, its arguments and result as for any call through a pointer. The
+helper's code is not executed (`BLXNS` and the lazy floating-point save are not modelled):
+its effect is taken from its name, and a result that rests on it says `(assuming libgcc's
+__gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state ...; the
+non-secure callee keeps r4, as the calling convention requires)` (GCC relies on that last
+part where it calls through the same pointer again); in a linked image the routine is also
+listed as trusted library code. A binary that makes an ordinary call where the source makes
+a non-secure one (or the reverse), keeps bit 0 of the target, or leaves an unused argument
+register holding anything but the target or a constant (the secure caller's data, handed
+to the non-secure side) differs. The attribute applies where GCC applies it: to the
+function type of a typedef, or inside the declarator of a pointer
+(`void (*__attribute__((cmse_nonsecure_call)) f)(void)`), not among the declaration
+specifiers of a pointer, where GCC ignores it.
+
 ## Start-up code: a loop in the source, a library call in the binary
 
 The reset handler copies `.data` from flash and clears `.bss`, as two loops over symbols of

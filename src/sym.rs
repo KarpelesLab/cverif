@@ -291,6 +291,9 @@ pub struct Ctx {
     /// A store-exclusive of the binary was taken to succeed: no exception came between it
     /// and its load-exclusive (see `thumb::exec`).
     pub exclusive_kept: bool,
+    /// The binary called into the non-secure state through libgcc's helper, taken to do
+    /// what its name says (see `verify::nonsecure_call`).
+    pub nonsecure_helper: bool,
     /// The binary stores to the guard itself.
     pub guard_stored: bool,
     /// A volatile bit-field was accessed by the binary through a narrower unit of its
@@ -488,6 +491,7 @@ impl Ctx {
             stack_guard: None,
             guard_kept: false,
             exclusive_kept: false,
+            nonsecure_helper: false,
             narrow_bitfield: false,
             guard_stored: false,
             model_sat: None,

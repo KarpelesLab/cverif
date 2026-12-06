@@ -3,9 +3,9 @@
 //! inputs and proves that every observable effect is identical.
 
 use crate::c::ast::{Program, Type, VOID};
-use crate::c::exec::INDIRECT;
 use crate::c::exec::asm::svc_regs;
 use crate::c::exec::{CEnv, CExec};
+use crate::c::exec::{INDIRECT, NONSECURE};
 use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
@@ -976,6 +976,62 @@ fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: Stri
         Some(ev) if own.clone().any(|s| s.name == ev.name) => ev.name.clone(),
         _ => own.find(|s| known(&s.name)).map_or(target, |s| s.name.clone()),
     }
+}
+
+/// libgcc's routine through which GCC makes a call into the non-secure state.
+const NS_HELPER: &str = "__gnu_cmse_nonsecure_call";
+
+/// What a function rests on where it calls into the non-secure state through [`NS_HELPER`].
+const NS_HELPER_ASSUMPTION: &str = "libgcc's __gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state with r0-r3 and returns its r0-r1, keeping r5-r11, the stack pointer and the callee-saved floating-point registers; the non-secure callee keeps r4, as the calling convention requires";
+
+/// A call of [`NS_HELPER`] where the source's next event is a call through a pointer to a
+/// `cmse_nonsecure_call` function type: GCC passes the target in r4, with bit 0 cleared, and
+/// the arguments in r0-r3 (it refuses a non-secure call with arguments on the stack); the
+/// routine saves r5-r11 (and the floating-point state), clears every other register, and
+/// calls r4 with `BLXNS`, which enters the non-secure state at that address.  The call is the
+/// source's: its target is r4 (compared with the pointer, bit 0 cleared, as the source's
+/// event holds it), its arguments r0-r3, its result r0-r1, as for any call through a pointer.
+///
+/// Sound under the named assumption that the routine is libgcc's (its code is not executed
+/// here: `BLXNS`, `VLSTM` and `VLLDM` are not modelled): the registers it keeps are those any
+/// callee keeps under the procedure call standard, r4 apart, which the routine does not save
+/// and the non-secure callee keeps only if it follows the standard.  GCC relies on that (a
+/// second call through the same pointer clears bit 0 of r4 again and calls it), as cverif
+/// relies on every callee keeping r4-r11; for a callee in the non-secure state, which the
+/// secure caller need not trust, the assumption is named.  What the callee may write is what
+/// an unknown callee may write; code in the non-secure state can reach less, not more.  A
+/// binary that calls through a pointer directly where the source makes a non-secure call, or
+/// the helper where the source calls through an ordinary pointer, calls something else: the
+/// event names differ and the call is a difference.
+///
+/// The argument registers the call does not use must not carry the secure caller's data into
+/// the non-secure state (the helper clears only the others): each holds the target, as GCC
+/// leaves them, or a constant; anything else is a difference.
+fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()> {
+    let mut used = 0u8;
+    for loc in call_locs(ctx, ev, None).into_iter().flatten() {
+        match loc {
+            ArgLoc::Reg(n) => used |= 1 << n,
+            ArgLoc::RegPair(n) => used |= 3 << n,
+            ArgLoc::Stack(_) | ArgLoc::Stack64(_) => {}
+        }
+    }
+    for i in (0..4).filter(|i| used >> i & 1 == 0) {
+        if m.regs[i] != m.regs[4] && ctx.tm.as_const(m.regs[i]).is_none() {
+            return Err(Stop::Mismatch(
+                format!(
+                    "binary leaves r{i} uncleared at a call into the non-secure state, where the source passes nothing in it"
+                ),
+                None,
+            ));
+        }
+    }
+    m.indirect = Some(m.regs[4]);
+    m.note_read(1 << 4);
+    if library_code(job.image, job.env, NS_HELPER) {
+        job.lib_used.borrow_mut().insert(NS_HELPER.to_string());
+    }
+    Ok(())
 }
 
 /// The caller-saved registers that the routine at `addr` leaves as it found them, as a bit
@@ -5047,6 +5103,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 };
                 let called = m.call_addr.take();
                 let name = stub_name(job, called, cx.events.get(k), name);
+                // A call into the non-secure state, made through libgcc's helper: the source's
+                // call through a `cmse_nonsecure_call` pointer (see `nonsecure_call`).
+                let nonsecure = name == NS_HELPER && cx.events.get(k).is_some_and(|ev| ev.name == NONSECURE);
+                let name = if nonsecure {
+                    nonsecure_call(ctx, job, &mut m, &cx.events[k])?;
+                    NONSECURE.to_string()
+                } else {
+                    name
+                };
                 // (The source's callee folded into one of the same definition: see
                 // `same_code_call`.)
                 let name = match cx.events.get(k).filter(|ev| ev.name != name && ev.asm.is_none()) {
@@ -5456,6 +5521,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     if keeps >> i & 1 == 1 && !result {
                         m.regs[i] = before[i];
                     }
+                }
+                if nonsecure {
+                    ctx.nonsecure_helper = true;
                 }
                 if let Some((sym, _)) = fp_ret {
                     let r = if ctx.tm.width(sym) == 64 {
@@ -7859,6 +7927,9 @@ fn verify_attempt(
     if ctx.narrow_bitfield && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(NARROW_BITFIELD.into());
     }
+    if ctx.nonsecure_helper && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(NS_HELPER_ASSUMPTION.into());
+    }
     if ctx.exclusive_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report
             .assumes
@@ -9092,7 +9163,7 @@ fn unify_call(job: &Job, wild: &str, ev: Option<&Event>) -> R<String> {
             None,
         ))
     };
-    let Some(ev) = ev.filter(|ev| ev.asm.is_none() && ev.name != INDIRECT) else {
+    let Some(ev) = ev.filter(|ev| ev.asm.is_none() && ev.name != INDIRECT && ev.name != NONSECURE) else {
         return fail();
     };
     let mut named = job

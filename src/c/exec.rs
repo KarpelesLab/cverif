@@ -3760,6 +3760,10 @@ pub const MERGEABLE: &str = "mergeable";
 /// Event name of a call through a pointer to unknown code.
 pub const INDIRECT: &str = "<indirect call>";
 
+/// Name of the event of a call through a pointer to a `cmse_nonsecure_call` function type: a
+/// call into the non-secure state (see `CExec::indirect_call`).
+pub const NONSECURE: &str = "<non-secure call>";
+
 pub(crate) const NORETURN: &[&str] = &[
     "abort",
     "exit",
@@ -6353,6 +6357,11 @@ impl<'a> CExec<'a> {
                     Some(Type::Func(ft)) => Some(&**ft),
                     _ => None,
                 };
+                // A call into the non-secure state reaches code of another image: never a
+                // function of this program (whose code is secure: it would fault there).
+                if ft.is_some_and(|ft| ft.nonsecure) {
+                    return self.indirect_call(ctx, e, callee, v, args);
+                }
                 // The address of a function the binary does not have under a symbol (the compiler
                 // saw where the pointer comes from and inlined the function): the pointer is that
                 // function, whatever address it would have had.
@@ -7533,8 +7542,18 @@ impl<'a> CExec<'a> {
         let vals = self.event_args(ctx, args)?;
         let ret = self.event_ret(e, ft.ret)?;
         self.fp_sig(&ft);
+        // A non-secure call (`cmse_nonsecure_call`) is an event of its own kind: the binary
+        // must make it as one (`verify::nonsecure_call`), to the address with bit 0 cleared,
+        // which is what the architecture's `BLXNS` takes to mean "switch to the non-secure
+        // state" (ACLE, the security extension's `cmse_nonsecure_call`).
+        let (name, target) = if ft.nonsecure {
+            let even = ctx.tm.konst(32, !1u32 as u64);
+            (NONSECURE, ctx.tm.and(target, even))
+        } else {
+            (INDIRECT, target)
+        };
         self.indirect.push((self.events.len(), target));
-        let r = self.event(ctx, INDIRECT, vals, ret, false);
+        let r = self.event(ctx, name, vals, ret, false);
         let had = r.is_some();
         let r = self.event_result(ctx, ft.ret, r)?;
         if had && self.prog().unqual(ft.ret) == BOOL {

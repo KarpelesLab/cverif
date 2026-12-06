@@ -87,6 +87,9 @@ pub struct Parser<'a> {
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
     noreturn_seen: bool,
+    /// `cmse_nonsecure_call` seen since the start of the declaration specifiers, not yet
+    /// given to a function type (see `type_suffix`).
+    nonsecure_seen: bool,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
     gnu_inline_seen: bool,
     /// `__attribute__((weak))` seen in the current external declaration.
@@ -508,6 +511,7 @@ pub(crate) fn parse_unit_filling(
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
+        nonsecure_seen: false,
         gnu_inline_seen: false,
         weak_seen: false,
         init_fold: false,
@@ -715,6 +719,8 @@ impl<'a> Parser<'a> {
                         self.naked_seen = true;
                     } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
                         self.returns_twice_seen = true;
+                    } else if self.is_kw("cmse_nonsecure_call") || self.is_kw("__cmse_nonsecure_call__") {
+                        self.nonsecure_seen = true;
                     } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
                         self.uninit_seen = true;
                     } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
@@ -735,6 +741,7 @@ impl<'a> Parser<'a> {
     // ----- types ----------------------------------------------------------
 
     fn declspec(&mut self) -> Res<(TypeId, Spec)> {
+        self.nonsecure_seen = false;
         let mut spec = Spec::default();
         let mut base: Option<TypeId> = None;
         let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) = (0, 0, false, false, 0, 0);
@@ -1313,6 +1320,12 @@ impl<'a> Parser<'a> {
                 }
                 self.pos += 1;
             }
+            // `void (*__attribute__((cmse_nonsecure_call)) f)(void)`: the attribute inside is
+            // read after the suffix's function type is built, and belongs to it.  One among
+            // the declaration specifiers does not (GCC ignores it there, with a warning, as
+            // it applies to the pointer).
+            let ns = |t: &Tok| matches!(t, Tok::Ident(n) if &**n == "cmse_nonsecure_call" || &**n == "__cmse_nonsecure_call__");
+            self.nonsecure_seen = self.toks[start..self.pos].iter().any(|t| ns(&t.tok));
             self.pos += 1;
             self.last_params = Vec::new();
             self.last_param_restrict = Vec::new();
@@ -1329,6 +1342,7 @@ impl<'a> Parser<'a> {
             let end = self.pos;
             self.pos = start;
             let mut d = self.declarator(ty)?;
+            self.nonsecure_seen = false;
             self.expect(")")?;
             self.pos = end;
             // A parenthesised name (`int (f)(int a) { ... }`, as macros that keep a function
@@ -1366,6 +1380,10 @@ impl<'a> Parser<'a> {
 
     fn type_suffix(&mut self, ty: TypeId) -> Res<TypeId> {
         if self.eat("(") {
+            // `cmse_nonsecure_call` seen in this declaration so far applies to this function
+            // type, the first one its declarator builds (not to the types of its parameters,
+            // whose own declarations come after).
+            let nonsecure = std::mem::take(&mut self.nonsecure_seen);
             let mut params = Vec::new();
             let mut names = Vec::new();
             let mut restricts = Vec::new();
@@ -1437,6 +1455,7 @@ impl<'a> Parser<'a> {
                 params,
                 variadic,
                 proto,
+                nonsecure,
             }))));
         }
         if self.eat("[") {
@@ -2456,6 +2475,7 @@ impl<'a> Parser<'a> {
             params: vec![vp, INT, UINT],
             variadic: false,
             proto: true,
+            nonsecure: false,
         });
         let name: Rc<str> = "memset".into();
         let id = match self.lookup(&name) {
@@ -4584,6 +4604,7 @@ impl<'a> Parser<'a> {
                                 params: params.to_vec(),
                                 variadic: false,
                                 proto: true,
+                                nonsecure: false,
                             });
                             let id = self.declare_func(&bn.into(), None, ft, &Spec::default(), loc);
                             Sym::Func(id)
@@ -4600,6 +4621,7 @@ impl<'a> Parser<'a> {
                                 params: Vec::new(),
                                 variadic: false,
                                 proto: false,
+                                nonsecure: false,
                             });
                             let id = self.declare_func(name, None, ft, &Spec::default(), loc);
                             Sym::Func(id)
