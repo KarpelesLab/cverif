@@ -1,0 +1,281 @@
+//! What memory holds when a function is entered, for images given as raw bytes with a
+//! symbol table (and as ELF files where the same applies):
+//!
+//! - a constant object at address 0 (a vector table) does not make the source read memory
+//!   through any pointer with a small constant offset as if it were that constant object
+//!   (issue #57: a false MISMATCH, and a wrong proof of code that keeps a value across a call
+//!   that may change it).
+//!
+//! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
+//! skipped without.
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const GCC: &str = "arm-none-eabi-gcc";
+const FLAGS: &[&str] = &["-mcpu=cortex-m0", "-mthumb", "-Os", "-ffreestanding", "-nostdlib"];
+
+fn have(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn toolchain() -> bool {
+    let ok = have(GCC) && have("arm-none-eabi-objcopy") && have("arm-none-eabi-nm");
+    if !ok {
+        eprintln!("skipping: no cross toolchain");
+    }
+    ok
+}
+
+fn dir(tag: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("raw-data").join(tag);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The assembly GCC makes of `src` (to be edited into a wrong binary).
+fn asm(dir: &Path, name: &str, src: &str) -> String {
+    let c = dir.join(format!("{name}.c"));
+    std::fs::write(&c, src).unwrap();
+    let s = dir.join(format!("{name}.s"));
+    run(Command::new(GCC).args(FLAGS).arg("-S").arg(&c).arg("-o").arg(&s));
+    std::fs::read_to_string(&s).unwrap()
+}
+
+struct Linked {
+    elf: Vec<u8>,
+    bin: Vec<u8>,
+    /// `nm -S`, absolute symbols left out
+    nm: String,
+}
+
+/// Link `units` (file name, text: C or assembly) with the linker script `ld`.
+fn link(dir: &Path, tag: &str, ld: &str, units: &[(&str, &str)]) -> Linked {
+    let script = dir.join(format!("{tag}.ld"));
+    std::fs::write(&script, ld).unwrap();
+    let mut files = Vec::new();
+    for (name, text) in units {
+        let f = dir.join(format!("{tag}-{name}"));
+        std::fs::write(&f, text).unwrap();
+        files.push(f);
+    }
+    let elf = dir.join(format!("{tag}.elf"));
+    run(Command::new(GCC)
+        .args(FLAGS)
+        .arg("-T")
+        .arg(&script)
+        .args(&files)
+        .arg("-o")
+        .arg(&elf));
+    let bin = dir.join(format!("{tag}.bin"));
+    run(Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&elf)
+        .arg(&bin));
+    let nm = run(Command::new("arm-none-eabi-nm").arg("-S").arg(&elf));
+    let nm = nm
+        .lines()
+        .filter(|l| !l.contains(" a ") && !l.contains(" A "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Linked {
+        elf: std::fs::read(&elf).unwrap(),
+        bin: std::fs::read(&bin).unwrap(),
+        nm,
+    }
+}
+
+/// The symbol table with the type of `name` replaced by `ty`.
+fn retype(nm: &str, name: &str, ty: &str) -> String {
+    nm.lines()
+        .map(|l| {
+            let mut w: Vec<&str> = l.split_whitespace().collect();
+            if w.last() == Some(&name) {
+                let n = w.len();
+                w[n - 2] = ty;
+            }
+            w.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn raw(l: &Linked, nm: &str) -> Image {
+    let mut image = Image::from_raw(&l.bin, 0, nm).expect("load raw image");
+    image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+    image
+}
+
+fn elf(l: &Linked) -> Image {
+    Image::from_elf(&l.elf).expect("load ELF")
+}
+
+fn check(image: Image, dir: &Path, sources: &[(&str, &str)]) -> Report {
+    let mut files = Vec::new();
+    for (name, text) in sources {
+        let sub = dir.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f = sub.join(name);
+        std::fs::write(&f, text).unwrap();
+        files.push(f);
+    }
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let mut opts = Options::default();
+            opts.work_limit = 30_000;
+            opts.jobs = 1;
+            verify(&prog, &image, &opts)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no result for {name}"))
+        .status
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| format!("  {} {}: {}\n", f.status.label(), f.name, f.status.detail()))
+        .collect()
+}
+
+const VECTORS: &str = "extern void reset(void);
+void (*const vectors[4])(void) __attribute__((section(\".vectors\"))) =
+    { (void (*)(void))0x20002000u, reset, reset, reset };
+";
+
+const LD_VECTORS: &str = "MEMORY { ROM (rx) : ORIGIN = 0, LENGTH = 16K  RAM (rw) : ORIGIN = 0x20000000, LENGTH = 8K }
+SECTIONS {
+  .text : { KEEP(*(.vectors)) *(.text*) *(.rodata*) } > ROM
+  .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
+}
+";
+
+/// Issue #57, as reported: a function that writes through a pointer held in memory across
+/// an indirect call, in a program with a constant table at address 0.
+const WRITE_WORDS: &str = "#include <stdint.h>
+struct state { uint32_t *dst; uint32_t pad; void (*wait)(void); };
+struct state st;
+void reset(void) { for (;;) ; }
+void commit(void) { }
+
+static inline uint32_t get_primask(void)
+{
+    uint32_t r;
+    __asm volatile (\"mrs %0, primask\" : \"=r\" (r));
+    return r;
+}
+
+void write_words(const uint32_t *src, uint32_t n)
+{
+    uint32_t region = (uint32_t)st.dst >> 28;
+
+    if (n == 0)
+        return;
+    if (region == 2) {
+        do {
+            *st.dst = *src++;
+            st.dst++;
+        } while (--n);
+    } else {
+        do {
+            uint32_t pm;
+            commit();
+            pm = get_primask() & 1;
+            *st.dst = *src++;
+            st.wait();
+            if (!pm)
+                st.dst++;
+            st.dst++;
+        } while (--n);
+    }
+}
+";
+
+#[test]
+fn constant_object_at_address_zero() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("vectors");
+    let l = link(&d, "fw", LD_VECTORS, &[("vec.c", VECTORS), ("work.c", WRITE_WORDS)]);
+    let sources = [("vec.c", VECTORS), ("work.c", WRITE_WORDS)];
+    for (what, image) in [
+        ("vectors typed R", raw(&l, &retype(&l.nm, "vectors", "R"))),
+        ("vectors typed T", raw(&l, &retype(&l.nm, "vectors", "T"))),
+        ("ELF", elf(&l)),
+    ] {
+        let r = check(image, &d, &sources);
+        assert_eq!(*status(&r, "write_words"), Status::Proved, "{what}:\n{}", describe(&r));
+    }
+}
+
+/// A value read through a pointer before a call that may change it must be read again
+/// after it.  The pointer's constant offset (4) lies in the constant table at address 0:
+/// that says nothing of where the pointer points.
+const TWICE: &str = "#include <stdint.h>
+struct hooks { void (*cb)(void); };
+struct hooks h;
+void reset(void) { for (;;) ; }
+
+uint32_t twice(const uint32_t *p)
+{
+    uint32_t a = p[1];
+    h.cb();
+    return a + p[1];
+}
+";
+
+#[test]
+fn constant_object_at_address_zero_mutants() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("vectors-mutants");
+    let good = asm(&d, "twice", TWICE);
+    let reload = "\tldr\tr0, [r5, #4]\n";
+    assert!(good.contains(reload), "GCC's code changed:\n{good}");
+    // The value from before the call, kept in a register.
+    let kept = good.replace(reload, "\tmovs\tr0, r4\n");
+    let sources = [("vec.c", VECTORS), ("m.c", TWICE)];
+    for (tag, text, want_proved) in [("good", &good, true), ("kept", &kept, false)] {
+        let l = link(&d, tag, LD_VECTORS, &[("vec.c", VECTORS), ("m.s", text)]);
+        for (what, image) in [("raw", raw(&l, &retype(&l.nm, "vectors", "R"))), ("ELF", elf(&l))] {
+            let r = check(image, &d, &sources);
+            let s = status(&r, "twice");
+            if want_proved {
+                assert_eq!(*s, Status::Proved, "{tag} {what}:\n{}", describe(&r));
+            } else {
+                assert!(
+                    matches!(s, Status::Mismatch(_)),
+                    "{tag} {what}: wrong binary not rejected:\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

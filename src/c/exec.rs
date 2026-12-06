@@ -26,7 +26,7 @@ pub struct CEnv<'a> {
     /// The address ranges `rom` covers, merged: [start, end).
     pub rom_ranges: Vec<(u32, u32)>,
     /// The bytes `rom` covers exactly (no gap closed), as sorted disjoint ranges [start, end):
-    /// what `in_rom` looks up, instead of walking every entry of `rom`.
+    /// what `rom_span` looks up, instead of walking every entry of `rom`.
     rom_cover: Vec<(u64, u64)>,
     /// Where a store through a pointer cannot land: the read-only segments of the image
     /// that hold constants (no object of the program that may be modified lives in one),
@@ -2279,11 +2279,39 @@ impl<'a> CEnv<'a> {
         None
     }
 
-    /// Is `addr` one of the bytes of an entry of `rom`?  (`rom_cover` is their union.)
-    fn in_rom(&self, addr: u32) -> bool {
+    /// The run of `rom` bytes (`rom_cover`, their union) that `addr` is one of, if any.
+    fn rom_span(&self, addr: u32) -> Option<(u64, u64)> {
         let addr = addr as u64;
         let i = self.rom_cover.partition_point(|r| r.0 <= addr);
-        i > 0 && addr < self.rom_cover[i - 1].1
+        (i > 0 && addr < self.rom_cover[i - 1].1).then(|| self.rom_cover[i - 1])
+    }
+
+    /// Do the `size` bytes at `addr` lie in [lo, hi) on this path (with the source's
+    /// no-undefined-behaviour conditions)?  Bounds of the terms of the address first, the
+    /// solver only when they do not settle it.
+    fn surely_in(&self, ctx: &mut Ctx, addr: T, size: u8, lo: u64, hi: u64) -> bool {
+        let size = size as u64;
+        if hi - lo < size {
+            return false;
+        }
+        let (terms, k) = ctx.tm.linear(addr);
+        // With non-negative multiples of terms of known bound, the address is in
+        // [k, k + their sum] when that does not wrap.
+        let mut top = k as u128;
+        for &(t, m) in terms.iter() {
+            if m > u32::MAX as u64 / 2 {
+                top = u128::MAX;
+                break;
+            }
+            top += ctx.tm.ubound(t, 0) as u128 * m as u128;
+        }
+        if k >= lo && top + size as u128 <= hi as u128 {
+            return true;
+        }
+        let off = ctx.tm.add_const(addr, lo.wrapping_neg() & 0xffff_ffff);
+        let room = ctx.tm.konst(32, hi - lo - size);
+        let inside = ctx.tm.ule(off, room);
+        ctx.implied(inside)
     }
 
     /// Value of never-written memory as seen by the C program.
@@ -2292,13 +2320,23 @@ impl<'a> CEnv<'a> {
             return ctx.tm.load(UNINIT_EPOCH, addr, size);
         }
         let k = ctx.tm.offset(addr);
-        if self.in_rom(k as u32) {
+        if let Some((lo, hi)) = self.rom_span(k as u32) {
             if let Some(a) = ctx.unique_value(addr)
                 && let Some(v) = self.rom_read(a as u32, size)
             {
                 return ctx.tm.konst(size * 8, v);
             }
-            return ctx.tm.load(0, addr, size);
+            // Memory that never changes reads the same at every epoch: the value before any
+            // call stands for it.  That needs the access to lie in that memory on this path,
+            // not only the constant part of its address: `src + 4` has the constant 4, and
+            // with a constant object at address 0 (a vector table) that falls in it while
+            // `src` points anywhere -- reading memory from before a call then ignores what
+            // the call may have stored there (a false difference with a binary that reads it
+            // again, and a wrong proof of one that kept the old value in a register).
+            // Before any call the two readings are the same term.
+            if epoch == 0 || self.surely_in(ctx, addr, size, lo, hi) {
+                return ctx.tm.load(0, addr, size);
+            }
         }
         // The stack protector's guard keeps its value while the function runs, for the source
         // as for the binary (see `thumb::exec::image_init`).
