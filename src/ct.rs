@@ -462,6 +462,8 @@ struct Public {
     params: HashMap<String, BTreeSet<usize>>,
     /// Pointer parameters to a record public as a whole: function -> positions.
     typed: HashMap<String, BTreeSet<usize>>,
+    /// Types of objects (a record, an array of records) with public parts: their record.
+    types: HashMap<u32, u32>,
 }
 
 /// At most this many byte ranges of public members per record (an array of structures with
@@ -535,6 +537,17 @@ impl Public {
             let ranges = p.ranges(prog, r, &cli_members, &label, &mut memo, 0);
             if !ranges.is_empty() {
                 p.members.insert(r, (prog.records[r as usize].size, ranges));
+            }
+        }
+        for (t, ty) in prog.types.iter().enumerate() {
+            let elem = match *ty {
+                crate::c::ast::Type::Array(e, _) => prog.ty(e),
+                _ => ty,
+            };
+            if let crate::c::ast::Type::Record(r) = *elem
+                && (p.members.contains_key(&r) || p.whole.contains_key(&r))
+            {
+                p.types.insert(t as u32, r);
             }
         }
         p
@@ -1305,6 +1318,42 @@ impl Checker {
             return None;
         }
         p.member(r, k, size).map(str::to_string)
+    }
+
+    /// Are the `size` bytes at offset `off` of a local object of type `ty` (a record, an array
+    /// of records) declared public (see [`Checker::public_at`])?  Then they do not depend on
+    /// the secrets, whatever a call did to them; the declaration is recorded as relied on.
+    pub fn public_in_object(&mut self, ty: Option<u32>, off: u32, size: u32) -> bool {
+        let Some(&r) = ty.and_then(|t| self.spec.declared.types.get(&t)) else {
+            return false;
+        };
+        match self.spec.declared.member(r, off, size) {
+            Some(l) => {
+                self.assumed_public.insert(l.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The contents `pre` (offset, size, value) of a local object of type `ty` that a call at
+    /// `at` may read: a value that depends on the secrets in a part declared public is a
+    /// violation (see [`Checker::store_declared_public`]).
+    pub fn object_declared_public(&mut self, ctx: &mut Ctx, ty: Option<u32>, pre: &[(u32, u8, Option<T>)], at: u32) {
+        let Some(&r) = ty.and_then(|t| self.spec.declared.types.get(&t)) else {
+            return;
+        };
+        for &(off, size, v) in pre {
+            let Some(v) = v else { continue };
+            if self.done() || !self.mentions(ctx, v) {
+                continue;
+            }
+            if let Some(label) = self.spec.declared.member(r, off, size as u32).map(str::to_string) {
+                self.require(ctx, v, at, Show::Value, &|| {
+                    format!("the value in {label}, declared public, depends on secrets")
+                });
+            }
+        }
     }
 
     /// Is anything declared public (see [`Checker::public_at`])?

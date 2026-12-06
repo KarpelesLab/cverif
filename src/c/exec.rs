@@ -7183,6 +7183,7 @@ impl<'a> CExec<'a> {
                     name,
                     pre: Vec::new(),
                     post: Vec::new(),
+                    ty: self.obj_types.get(&base).copied(),
                 });
                 continue;
             }
@@ -7216,6 +7217,7 @@ impl<'a> CExec<'a> {
                 name,
                 pre,
                 post: Vec::new(),
+                ty: self.obj_types.get(&base).copied(),
             });
         }
         // What the callee only borrowed is the caller's own again when it returns.

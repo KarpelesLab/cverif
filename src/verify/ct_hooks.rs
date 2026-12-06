@@ -120,6 +120,10 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         _ => false,
     };
     let memory = crate::ct::mem_policy(name).is_none() && secret_in_memory(ctx, ct, m, ev);
+    // What a local object holds where its type declares it public must be public.
+    for obj in &ev.escaped {
+        ct.object_declared_public(ctx, obj.ty, &obj.pre, m.at);
+    }
     // Memory a parameter of the callee declares public must not be secret memory.
     for i in spec.public_params(name) {
         if let Some(&v) = vals.get(i) {
@@ -194,8 +198,13 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     }
     let mut havoc = Vec::new();
     for obj in &ev.escaped {
-        // (Bytes the call did not write are what they were.)
-        results.extend(obj.post.iter().filter(|p| !obj.kept(p)).map(|p| p.2));
+        // (Bytes the call did not write are what they were; members declared public hold no
+        // secret, see `ct::Checker::public_at`.)
+        for p in obj.post.iter().filter(|p| !obj.kept(p)) {
+            if !ct.public_in_object(obj.ty, p.0, p.1 as u32) {
+                results.push(p.2);
+            }
+        }
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
     if let Some(dest) = secret_dest {

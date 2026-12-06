@@ -321,8 +321,11 @@ declared public.  What is recognised as declared public is told by the address o
 fixed address within an object; an address computed from a pointer parameter declared public
 (or of a type declared public as a whole) and from no other pointer parameter; and a fixed
 offset from a pointer parameter to a structure, which is the member at that offset (or in that
-element of an array of them).  Members of a union and bit-fields are not (their bytes are
-shared), and nor is an access through a pointer loaded from memory.  An object, member or
+element of an array of them); and the parts declared public of a local object a call was
+given (a hash context on the stack), which keep a public value after the call (a value that
+depends on the secrets there when the call is made is a violation).  Members of a union and
+bit-fields are not (their bytes are shared), and nor is an access through a pointer loaded
+from memory.  An object, member or
 parameter declared both secret and public is an error.
 
 ## Timing model

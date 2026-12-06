@@ -2832,6 +2832,8 @@ pub struct Escaped {
     pub pre: Vec<(u32, u8, Option<T>)>,
     /// Contents after the call: fresh symbols shared by both sides.  Empty if the call does not return.
     pub post: Vec<(u32, u8, T)>,
+    /// The object's type, where it has one (not an `alloca` block).
+    pub ty: Option<u32>,
 }
 
 impl Escaped {

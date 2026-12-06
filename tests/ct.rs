@@ -1377,7 +1377,13 @@ fn declared_public(cc: Cc) {
                 let proved = f.status == Status::Proved && claim(f) == "proved";
                 let violation = matches!(f.status, Status::CtViolation(_));
                 let want_proved = match how {
-                    "none" => n.starts_with("ct_plain") || matches!(n, "leak_store_count" | "h_compress" | "h_sink"),
+                    "none" => {
+                        n.starts_with("ct_plain")
+                            || matches!(
+                                n,
+                                "leak_store_count" | "leak_local_count" | "h_compress" | "h_sink" | "h_update"
+                            )
+                    }
                     _ => n.starts_with("ct_") || n.starts_with("h_"),
                 };
                 if want_proved != proved || (!want_proved && !violation) {
@@ -1388,7 +1394,7 @@ fn declared_public(cc: Cc) {
                 // The declarations each claim rests on.
                 let want: &[&str] = match (how, n) {
                     ("none", _) | (_, "ct_plain_xor" | "h_compress" | "h_sink") => &[],
-                    (_, "ct_final" | "ct_update") => &["hctx.count"],
+                    (_, "ct_final" | "ct_update" | "ct_local_ctx" | "h_update") => &["hctx.count"],
                     (_, "ct_clock_after_call") => &["g_clock"],
                     ("source", "ct_curve" | "h_curve") => &["h_curve:*cv"],
                     ("command line", "ct_curve" | "h_curve") => &["curve_t"],

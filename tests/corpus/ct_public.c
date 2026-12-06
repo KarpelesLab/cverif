@@ -72,6 +72,29 @@ CT uint32_t leak_branch_state(hctx *SECRET c)
     return c->count;
 }
 
+/* A local context: its count stays public after a call that updates it. */
+NI void h_update(hctx *c, const uint8_t *m)
+{
+    c->state[0] ^= m[0];
+    c->count += 1;
+}
+
+CT uint32_t ct_local_ctx(const uint8_t *SECRET m)
+{
+    hctx c = {{0}, 0, {0}};
+    h_update(&c, m);
+    return tbl[c.count & 15];
+}
+
+/* A secret put into the count of a local context. */
+CT uint32_t leak_local_count(const uint8_t *SECRET m)
+{
+    hctx c = {{0}, 0, {0}};
+    c.count = m[1];
+    h_update(&c, m);
+    return c.state[0];
+}
+
 /* ---- an object read after a call that may have left secrets anywhere ----------------------- */
 
 uint32_t g_sink;
