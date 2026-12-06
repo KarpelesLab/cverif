@@ -255,6 +255,9 @@ const MUTANTS: &[(u32, &str)] = &[
     (46, "mm_uchar_arg"),
     (47, "mm_heap_mark"),
     (48, "mm_heap_two"),
+    (49, "mm_blit_off"),
+    (50, "mm_blit_char"),
+    (51, "mm_blit_union"),
 ];
 
 fn all(tc: Toolchain) {

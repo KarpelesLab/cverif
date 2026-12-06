@@ -158,7 +158,12 @@ default, in two tiers:
 2. the rest of the compilers' model (store after load, store after store,
    structures of unrelated types are distinct objects, and members of two
    structure types are told apart by the structure types even when the
-   members themselves have the same type or a character type; a load and a
+   members themselves have the same type or a character type; a member
+   `p->c` of a character type is changed by a store of another scalar type
+   only where a member of that type (in a nested union, say) covers its
+   bytes, so `uint32_t` stores through another pointer leave a `uint8_t`
+   member as it was even when the structure has `uint32_t` members
+   elsewhere; a load and a
    store of two members of *one* structure type that share no byte, one of
    them of a character type, are apart too, since two
    structures of a type coincide or do not overlap, which is why

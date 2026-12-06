@@ -2772,9 +2772,26 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     // A member accessed through a structure (`p->c`) implies an object of that structure type,
     // also when the member is a character: an access of another scalar type overlaps it only if
     // the structure has a member of that type (GCC's alias sets and clang's TBAA agree).
+    //
+    // Where the member's place in the structure is known (a path of members only), the
+    // other access overlaps it only if a member of its type covers one of the member's bytes:
+    // an lvalue of a non-character scalar type designates an object of that type, an object
+    // that overlaps the structure object is one of its subobjects (two objects nest or are
+    // apart, which is what both compilers' type-based rules rest on), and the subobjects of
+    // that type are the structure's members of that type (or members of its nested structures
+    // and unions, and elements of its arrays).  So a `uint32_t` store does not change a
+    // `uint8_t` member that no `uint32_t` member of the structure covers, even where the
+    // structure has other `uint32_t` members.  GCC's access paths go further (a `uint32_t`
+    // access is apart from `p->c` unless `uint32_t` is one of the types on the path
+    // `p->c` takes) and clang's structure-path TBAA likewise looks only at the subobject at
+    // the member's offset, so a binary either compiler builds from a defined program agrees.
+    let place = |r: u32, off: Option<u32>, size: u32, c: Class| match off {
+        Some(o) => member_of_class_at(p, r, c, o, o + size.max(1), 0),
+        None => member_of_class(p, r, c, 0),
+    };
     match (record_of(p, x.base), record_of(p, y.base)) {
-        (Some(a), None) if rx == Class::Char && ry != Class::Char => return member_of_class(p, a, ry, 0),
-        (None, Some(b)) if ry == Class::Char && rx != Class::Char => return member_of_class(p, b, rx, 0),
+        (Some(a), None) if rx == Class::Char && ry != Class::Char => return place(a, x.off, x.size, ry),
+        (None, Some(b)) if ry == Class::Char && rx != Class::Char => return place(b, y.off, y.size, rx),
         _ => {}
     }
     if rx == Class::Char || ry == Class::Char {
@@ -2802,6 +2819,38 @@ fn member_of_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
             None => {
                 let fc = class(p, strip_arrays(p, f.ty));
                 fc == c || fc == Class::Other
+            }
+        })
+}
+
+/// Like `member_of_class`, for the members of record `r` that cover a byte of `lo..hi` (in
+/// bytes from the start of the record).  Unknown sizes and deep nesting count as covering.
+fn member_of_class_at(p: &Program, r: u32, c: Class, lo: u32, hi: u32, depth: u32) -> bool {
+    p.records[r as usize]
+        .fields
+        .iter()
+        .filter(|f| f.bits.is_none())
+        .any(|f| {
+            let end = match p.size_of(f.ty) {
+                Some(n) if n > 0 => f.offset.saturating_add(n),
+                // A flexible array member (or a size not known): to the end of everything.
+                _ => u32::MAX,
+            };
+            if end <= lo || f.offset >= hi {
+                return false;
+            }
+            let elem = strip_arrays(p, f.ty);
+            match record_of(p, elem) {
+                // A single nested record: look inside it at the bytes it shares with the range.
+                Some(inner) if elem == p.unqual(f.ty) && depth < 16 => {
+                    member_of_class_at(p, inner, c, lo.saturating_sub(f.offset), hi - f.offset, depth + 1)
+                }
+                // An array of records: any element may be the one overlapped.
+                Some(inner) => depth >= 16 || member_of_class(p, inner, c, depth + 1),
+                None => {
+                    let fc = class(p, elem);
+                    fc == c || fc == Class::Other
+                }
             }
         })
 }

@@ -595,3 +595,59 @@ unsigned mm_heap_two(unsigned i, unsigned j) {
 #endif
     return mm_heap.used;
 }
+
+/* 49-51: a `uint8_t` member of a structure read after stores through another pointer (issue
+ * #54).  A `uint32_t` store does not change it (no `uint32_t` member covers it) but a binary
+ * that is wrong where the two do not overlap is still wrong (49); a character store may
+ * change it (50); and so may a `uint32_t` store where a union puts a `uint32_t` member over
+ * it (51). */
+struct mm_blit {
+    void *row;
+    unsigned short width;
+    unsigned char shift;
+    unsigned char alpha;
+    unsigned fg;
+};
+void mm_blit_off(const struct mm_blit *b, unsigned *d, const unsigned *s) {
+#if MUTANT == 49
+    unsigned k = b->shift;
+    d[0] = s[k];
+    d[1] = s[k + 2];
+#else
+    d[0] = s[b->shift];
+    d[1] = s[b->shift + 1];
+#endif
+}
+unsigned mm_blit_char(const struct mm_blit *b, unsigned char *d) {
+#if MUTANT == 50
+    unsigned k = b->shift;
+    d[0] = 1;
+    d[1] = 2;
+    return k;
+#else
+    d[0] = 1;
+    d[1] = 2;
+    return b->shift;
+#endif
+}
+struct mm_ublit {
+    void *row;
+    union {
+        unsigned word;
+        struct {
+            unsigned char lo, shift, hi, top;
+        } bytes;
+    } u;
+};
+unsigned mm_blit_union(const struct mm_ublit *b, unsigned *d) {
+#if MUTANT == 51
+    unsigned k = b->u.bytes.shift;
+    d[0] = 1;
+    d[1] = 2;
+    return k;
+#else
+    d[0] = 1;
+    d[1] = 2;
+    return b->u.bytes.shift;
+#endif
+}

@@ -36,6 +36,22 @@ int tb_load_load(int *a, short *b) {
     *b = 7;
     return x + *a;
 }
+/* A `uint8_t` member of a structure that also has `uint32_t` members, and `uint32_t` stores
+ * through another pointer: the stores may only change the structure's `uint32_t` members
+ * (C11 6.5p7 as the compilers read it), never the byte, so the byte is read once (Trezor's
+ * gfx_rgba8888_copy_rgba8888, issue #54). */
+struct tb_blit {
+    void *row;
+    uint16_t width;
+    uint8_t shift;
+    uint8_t alpha;
+    uint32_t fg;
+};
+void tb_char_member(const struct tb_blit *b, uint32_t *d, const uint32_t *s) {
+    d[0] = s[b->shift];
+    d[1] = s[b->shift + 1];
+    d[2] = b->fg;
+}
 /* Same types and character types may alias: the reload is required. */
 int tb_same_type(int *a, int *b) {
     *a = 1;
