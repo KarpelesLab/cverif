@@ -798,7 +798,11 @@ like the rest. Which statement pairs with which address is a guess too (the
 two are reached on the same sampled paths after the same calls, and the
 binary keeps every variable the source still needs there); where the compiler
 duplicated the code after a join, one statement pairs with several addresses,
-each reached from its own way into the join. A wrong guess shows as a
+each reached from its own way into the join. In such a copy a flag word may
+be related on all its bits but one or two: GCC tests `prec > 1` once instead
+of storing `flags |= 16`, keeps the flags as they came in and sets the bit
+itself where it hands the word on; the segment then starts with those bits of
+the binary's word unknown, so it fails if the binary depends on them. A wrong guess shows as a
 segment in which the two sides stop at different cut points (once no
 candidate of the relation it started from is refuted any more): that pair is
 dropped and the attempt starts again, the binary's address rather than the

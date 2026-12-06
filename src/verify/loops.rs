@@ -246,6 +246,15 @@ enum View {
     /// again.  (Only a guess like the others: what the source does with the rest of its bits
     /// from the start state, which leaves them unknown, must still be what the binary does.)
     Low(u8),
+    /// The bits of this mask of the source value, in a 32-bit location of a 32-bit value: the
+    /// other bits of the machine location are not related to anything.  (A flag word the
+    /// binary keeps as it was where the source has set a bit in it on this path: the binary
+    /// branched on the condition already and sets the bit itself where it uses the word.)
+    /// The start state gives the other bits unknown values and an arrival compares only the
+    /// bits of the mask (see `masked_value`), so the step covers every value they may have:
+    /// if the binary depended on them, it fails.  Other uses of a view know nothing of it
+    /// (`apply_view` gives no value).
+    Masked(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -938,6 +947,11 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             }
             EK::Cast(x) if !leaf(p, e) => atoms(p, x, out),
             EK::Bin(Eq | Ne | Lt | Le, a, b) if leaf(p, a) && leaf(p, b) => out.push(e),
+            // A bit of a flag word tested (`flags & 16`, `(flags & 16) != 0`).
+            EK::Bin(And, a, k) if leaf(p, a) && matches!(k.kind, EK::Const(_)) && !p.is_float(e.ty) => out.push(e),
+            EK::Bin(Eq | Ne, a, z) if matches!(z.kind, EK::Const(0)) && matches!(a.kind, EK::Bin(And, ..)) => {
+                atoms(p, a, out)
+            }
             _ if leaf(p, e) && !matches!(e.kind, EK::Const(_)) => out.push(e),
             _ => {}
         }
@@ -1502,7 +1516,26 @@ fn apply_view(ctx: &mut Ctx, v: T, view: View, w: u8) -> Option<T> {
             let lo = ctx.tm.extract(v, 0, bits);
             ctx.tm.resize(lo, w, false)
         }),
+        View::Masked(_) => None,
     }
+}
+
+/// For a machine location related by `Cand::Rel(j, View::Masked(mask))`: the source value's
+/// bits of the mask, with the others taken from `rest` (what the location holds at an
+/// arrival, to compare the bits of the mask only; an unknown in the start state).
+fn masked_value(ctx: &mut Ctx, cand: &Cand, cvals: &[T], rest: T) -> Option<T> {
+    let &Cand::Rel(j, View::Masked(mask)) = cand else {
+        return None;
+    };
+    let v = *cvals.get(j)?;
+    if ctx.tm.width(v) != 32 || ctx.tm.width(rest) != 32 {
+        return None;
+    }
+    let keep = ctx.tm.konst(32, mask as u64);
+    let other = ctx.tm.konst(32, !mask as u64);
+    let a = ctx.tm.and(v, keep);
+    let b = ctx.tm.and(rest, other);
+    Some(ctx.tm.or(a, b))
 }
 
 fn views(vw: u8, w: u8) -> Vec<View> {
@@ -4591,7 +4624,11 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 }
                 continue;
             }
-            let ok = match expected(ctx, cand, &cvals, &evals, &dy, l.width()) {
+            let want = match cand {
+                Cand::Rel(_, View::Masked(_)) => masked_value(ctx, cand, &cvals, got),
+                _ => expected(ctx, cand, &cvals, &evals, &dy, l.width()),
+            };
+            let ok = match want {
                 // (A source object written in part: see `defined_bytes`.)
                 Some(want)
                     if let &Cand::Rel(j, view @ (View::Same | View::Part(_))) = cand
@@ -5200,9 +5237,20 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 c_read(ctx, job, &c_mem, Place::Mem { base, off, size })
             }
             Some(cand) if dy.is_empty() => {
-                let v = expected(ctx, cand, &cvals, &evals, &dy, w)?;
+                let v = match cand {
+                    Cand::Rel(_, View::Masked(_)) => {
+                        let rest = ctx.named_sym(&format!("{tag}.m{i}.{w}"), w);
+                        masked_value(ctx, cand, &cvals, rest)?
+                    }
+                    _ => expected(ctx, cand, &cvals, &evals, &dy, w)?,
+                };
                 for other in &l.cands[1..] {
-                    if let Some(x) = expected(ctx, other, &cvals, &evals, &dy, w) {
+                    // (A masked relation holds of the bits of its mask only.)
+                    let x = match other {
+                        Cand::Rel(_, View::Masked(_)) => masked_value(ctx, other, &cvals, v),
+                        _ => expected(ctx, other, &cvals, &evals, &dy, w),
+                    };
+                    if let Some(x) = x {
                         also.push(ctx.tm.eq(v, x));
                     }
                 }
@@ -5338,6 +5386,8 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
         .filter_map(|l| {
             let cand = l.cands.first()?;
             let j = match cand {
+                // (A location related on some bits only says nothing of the iteration.)
+                Cand::Rel(_, View::Masked(_)) => return None,
                 Cand::Rel(j, _) | Cand::Lin(j, ..) => *j,
                 _ => return None,
             };

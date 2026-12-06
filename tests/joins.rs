@@ -119,6 +119,7 @@ const FUNCS: &[&str] = &[
     "fmt_digits",
     "fill",
     "fmt_prefix",
+    "fmt_pad",
 ];
 
 /// What every profile proves; the loop is proved where the pairing finds a relation at every
@@ -133,7 +134,8 @@ const LOOP_PROVED: (&str, &str) = ("gcc-m0plus", "-Os");
 /// are only reached by paths that pass a `%`, its flags and a digit, which the pairing
 /// drives the source to on purpose; `fill` counts words down where the binary compares an
 /// end pointer, which the relation keeps with a bound on the count; `fmt_prefix` keeps a
-/// buffer the source writes in part and a character as its low byte.
+/// buffer the source writes in part and a character as its low byte; `fmt_pad` a flag word
+/// the binary has yet to set a bit in.
 const PROVED_IN: &[(&str, &[(&str, &str)])] = &[
     ("fmt_digits", &[("gcc-m4", "-Os")]),
     (
@@ -149,6 +151,8 @@ const PROVED_IN: &[(&str, &[(&str, &str)])] = &[
     // (a pointer reset to a local buffer, a buffer partly written, a character kept as its
     // low byte: proved where gcc keeps one copy of the code after each join)
     ("fmt_prefix", &[("gcc-m0plus", "-O2"), ("gcc-m4", "-O2")]),
+    // (a flag word kept on every bit but the one the source set on the way in)
+    ("fmt_pad", &[("gcc-m0plus", "-O2"), ("gcc-m4", "-O2")]),
 ];
 
 /// Every shape is proved with the cuts; without them the budget runs out on some.
@@ -233,6 +237,8 @@ fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
         (8, "fill"),
         (9, "fmt_prefix"),
         (10, "fmt_prefix"),
+        (11, "fmt_pad"),
+        (12, "fmt_pad"),
     ];
     for (mutant, name) in changed {
         let Some(obj) = build(tc, level, mutant) else {

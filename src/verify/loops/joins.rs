@@ -893,6 +893,42 @@ struct Locals {
     derived: BTreeSet<u32>,
     /// Blocks at the head of loops (see `CLoop::cands`).
     heads: HashSet<usize>,
+    /// Flag words: locals the function sets or clears bits of with a constant (`flags |=
+    /// 16`), which alone may be kept in part (`MASKED`).
+    flag_words: BTreeSet<u32>,
+}
+
+/// Locals given a bitwise operation with a constant (`x |= k`, `x &= ~k`, `x ^= k`).
+fn flag_words(body: &Body) -> BTreeSet<u32> {
+    use crate::c::ast::BinOp;
+    fn konst(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) => true,
+            EK::Cast(x) | EK::BitNot(x) => konst(x),
+            _ => false,
+        }
+    }
+    fn bitwise(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Cast(x) => bitwise(x),
+            EK::Bin(BinOp::Or | BinOp::And | BinOp::Xor, a, b) => konst(a) || konst(b),
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr, out: &mut BTreeSet<u32>) {
+        if let EK::AssignOp(l, r, _) = &e.kind
+            && let EK::Local(v) = l.kind
+            && bitwise(r)
+        {
+            out.insert(v);
+        }
+        e.children().into_iter().for_each(|c| walk(c, out));
+    }
+    let mut out = BTreeSet::new();
+    for e in body.exprs() {
+        walk(e, &mut out);
+    }
+    out
 }
 
 fn local_value(ctx: &mut Ctx, job: &Job, mem: &Mem, i: u32) -> T {
@@ -946,7 +982,15 @@ fn likeness(
 /// arrivals: a flag that is a constant on each path is equal on that path to any register the
 /// path pins to the same constant.)
 /// Where the binary keeps each live local found to be kept: (local, place, how: see `FORMS`).
-type Kept = Vec<(u32, Place, usize)>;
+/// (With the mask of a local kept in part, `MASKED`.)
+type Kept = Vec<(u32, Place, usize, u32)>;
+
+/// The form of a word that holds the bits of a mask of a 32-bit local, the others unrelated
+/// (`View::Masked`): a flag word where the source set a bit the binary has yet to set.
+const MASKED: usize = FORMS;
+
+/// Most bits a word that holds a local in part may differ in.
+const MASKED_BITS: u32 = 2;
 
 /// How a register or a word of the frame may hold a local: zero-extended (or as it is),
 /// sign-extended, or only its low byte or half-word, zero-extended (a `char` parameter kept
@@ -1003,6 +1047,15 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
         }
     }
     let Some(places) = places else { return Some(Vec::new()) };
+    // (Whether every arrival at `a` comes into the point the same way: a local the source
+    // changed on that way may be kept in part, see `MASKED`.)
+    let mut froms: BTreeSet<Option<usize>> = BTreeSet::new();
+    for (ex, _) in samples {
+        for (c, _) in aligned(ex, s, a).unwrap_or_default() {
+            froms.insert(c.from);
+        }
+    }
+    let one_way = froms.len() == 1;
     let mut found: Kept = Vec::new();
     let mut unkept = 0;
     for i in live {
@@ -1015,6 +1068,11 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
         // set back to the start of a local array: the relation keeps it as a value the
         // location has on every arrival, which the binary need not hold anywhere.)
         let mut fixed: Option<Option<T>> = None;
+        // (per place: the bits in which it differed from the local, on the samples of the
+        // inputs, where the local is a flag word: the same bits on every arrival where it
+        // differed at all)
+        let flag_word = info.flag_words.contains(&i);
+        let mut differs: Vec<Option<u64>> = vec![if flag_word { Some(0) } else { None }; places.len()];
         for relaxed in [false, true] {
             // (per place: held in each of the `FORMS`)
             let mut held_at: Vec<[bool; FORMS]> = vec![[true; FORMS]; places.len()];
@@ -1045,6 +1103,12 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
                         let got = m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, place);
                         let both_const = ctx.tm.as_const(got).is_some() && k.is_some();
                         let fg = fingerprint(ctx, got, model);
+                        if let Some(d) = differs[n] {
+                            let x = (fg ^ fingerprint(ctx, v, model)) & 0xffff_ffff;
+                            differs[n] = (ctx.tm.width(v) == 32 && ctx.tm.width(got) == 32)
+                                .then_some(if x == 0 || d == 0 || x == d { d | x } else { u64::MAX })
+                                .filter(|&d| d != u64::MAX);
+                        }
                         for (form, want) in wants.iter().enumerate() {
                             let slot = &mut held_at[n][form];
                             if !*slot {
@@ -1063,7 +1127,7 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
             held = held_at.iter().any(|h| h.contains(&true));
             if let Some(n) = held_at.iter().position(|h| h.contains(&true)) {
                 let form = held_at[n].iter().position(|&x| x).unwrap_or(0);
-                found.push((i, places[n], form));
+                found.push((i, places[n], form, 0));
             }
             if held || matches!(konst, Some(Some(_)) | None) || matches!(fixed, Some(Some(_))) {
                 break;
@@ -1075,6 +1139,21 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
                 point_parts(s),
                 job.prog.funcs[job.fid as usize].locals[i as usize].name
             );
+        }
+        // A register that differs from a flag word in the same bit or two on every arrival
+        // where it differs on the samples: kept in part (a guess like the others, which the
+        // relation checks on the bits of the mask only).
+        if !held
+            && one_way
+            && !matches!(konst, Some(Some(_)) | None)
+            && let Some(n) = (0..places.len()).find(|&n| {
+                differs[n].is_some_and(|d| d != 0 && d.count_ones() <= MASKED_BITS)
+                    && matches!(places[n], Place::Reg(_))
+            })
+        {
+            let mask = !(differs[n].unwrap_or(0) as u32);
+            found.push((i, places[n], MASKED, mask));
+            held = true;
         }
         if !held && !matches!(konst, Some(Some(_)) | None) && !matches!(fixed, Some(Some(_))) {
             // (At a loop's head one variable may be kept as a function of others: a count as
@@ -1192,19 +1271,25 @@ fn pairs(
         };
         let mut chosen: Vec<(u32, Kept)> = Vec::new();
         let mut left = visits.clone();
-        let mut tried = 0;
+        // (Tries of addresses reached from every way into the point, and of those reached from
+        // some only: the copies of the code after a join that the compiler duplicated come
+        // after all the others in the order of `cheap`, and get tries of their own.)
+        let mut tried = [0; 2];
         for (_, a, covered) in &cheap {
-            if left.iter().all(|&l| l == 0) || tried >= 8 || chosen.len() >= 4 {
+            if left.iter().all(|&l| l == 0) || tried.iter().all(|&t| t >= 8) || chosen.len() >= 4 {
                 break;
             }
             if covered.iter().zip(&left).any(|(c, l)| c > l) || covered.iter().all(|&c| c == 0) {
                 continue;
             }
-            match froms(*a) {
-                Some((here, elsewhere)) if here.is_disjoint(&elsewhere) => {}
+            let class = match froms(*a) {
+                Some((here, elsewhere)) if here.is_disjoint(&elsewhere) => usize::from(!elsewhere.is_empty()),
                 _ => continue,
+            };
+            if tried[class] >= 8 {
+                continue;
             }
-            tried += 1;
+            tried[class] += 1;
             let Some(places) = kept(ctx, job, info, samples, s, *a) else {
                 continue;
             };
@@ -1258,7 +1343,7 @@ fn pairs(
 fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, defs: &[(u32, Expr)]) {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
-    for &(i, place, form) in places {
+    for &(i, place, form, mask) in places {
         let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, f.locals[i as usize].name));
         let Some(j) = cut
             .c_locs
@@ -1272,6 +1357,8 @@ fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, 
         };
         let w = l.width();
         let view = match (cut.c_locs[j].width(), form) {
+            (32, MASKED) if w == 32 => View::Masked(mask),
+            (_, MASKED) => continue,
             (_, 2) => View::Low(8),
             (_, 3) => View::Low(16),
             (cw, _) if cw == w => View::Same,
@@ -1537,6 +1624,7 @@ pub(super) fn join_cuts(
         plain,
         derived: defs.iter().map(|d| d.0).collect(),
         heads: loops.iter().flat_map(|l| l.cands.iter().copied()).collect(),
+        flag_words: flag_words(body),
     };
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {

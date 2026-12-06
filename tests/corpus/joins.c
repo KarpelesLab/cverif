@@ -415,3 +415,93 @@ int fmt_prefix(int flags, int base, int base_char, int width) {
 #endif
     return n + len;
 }
+
+/* A flag word the source sets a bit in on one way through (`flags |= 16` where `prec > 1`,
+ * as MicroPython's mp_print_mp_int): gcc -O2 tests `prec > 1` once and keeps two copies of
+ * the code after the join, in the one where the bit is set holding the flags as they came in
+ * and setting the bit itself where it hands the word on.  The relation there keeps the word
+ * on every bit but that one.  (Conditionals with calls after it: too many paths to take one
+ * by one.)  MUTANT 11 does not set the bit (the binary then tests the caller's); MUTANT 12
+ * hands the word on with the bit clear. */
+int fmt_pad(int flags, char fill, int width, int prec, int v) {
+    char sign = 0;
+    int n;
+    if ((flags & 3) == 0 && fill == '0') {
+        if (prec > width) {
+            width = prec;
+        }
+        prec = 0;
+    }
+#if MUTANT != 11
+    if (prec > 1) {
+        flags |= 16;
+    }
+#endif
+    if (flags & 16) {
+        n = ext(v);
+        if (n < 0) {
+            sign = '-';
+            n = -n;
+        }
+    } else {
+        n = ext(v + 1);
+    }
+    int before = 0, after = 0;
+    if (prec > 1) {
+        int w = n;
+        if (w < prec) {
+            w = prec;
+        }
+        if ((flags & 16) && sign) {
+            w++;
+        }
+        if (w < width) {
+            if (flags & 1) {
+                after = width - w;
+            } else {
+                before = width - w;
+            }
+        }
+        fill = '0';
+        flags &= ~1;
+    }
+    int len = 0;
+    if (before) {
+        len += ext(before);
+    }
+    if ((flags & 16) && sign) {
+        note(sign, 1);
+        width--;
+    }
+    if (prec > 1) {
+        width = prec;
+    }
+#if MUTANT == 12
+    note(flags & ~16, fill);
+#else
+    note(flags, fill);
+#endif
+    len += ext(width);
+    if (after) {
+        len += ext(after);
+    }
+    if (v & 0x100) {
+        len += ext(1);
+    }
+    if (v & 0x200) {
+        len += ext(2);
+    }
+    if (v & 0x400) {
+        len += ext(3);
+    }
+    if (v & 0x800) {
+        len += ext(4);
+    }
+    if (v & 0x1000) {
+        len += ext(5);
+    }
+    if (v & 0x2000) {
+        len += ext(6);
+    }
+    return len + n;
+}
