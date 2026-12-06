@@ -331,3 +331,72 @@ void heap_free(void *ptr) {
     } while (KIND(block) == 2);
 #endif
 }
+
+/* mp_obj_str_binary_op's `in`: the value of a helper with a loop that the binary has inline
+   is the argument of another inline call (`as_bool(find_bytes(...) != NULL)`), and an error
+   path before it passes a string literal through a chain of string comparisons
+   (MP_ERROR_TEXT), whose loops are not where a cut point belongs. */
+void raise_msg(const char *msg);
+
+static int text_cmp(const char *a, const char *b) {
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+#define MATCH(s, r) if (text_cmp(msg, s) == 0) { return r; } else
+static inline __attribute__((always_inline)) const char *error_text(const char *msg) {
+    MATCH("e0", "\x80") MATCH("e1", "\x81") MATCH("e2", "\x82") MATCH("e3", "\x83")
+    MATCH("e4", "\x84") MATCH("e5", "\x85") MATCH("e6", "\x86") MATCH("e7", "\x87")
+    MATCH("e8", "\x88") MATCH("e9", "\x89") MATCH("ea", "\x8a") MATCH("eb", "\x8b")
+    MATCH("ec", "\x8c") MATCH("ed", "\x8d") MATCH("ee", "\x8e") MATCH("ef", "\x8f")
+    MATCH("f0", "\x90") MATCH("f1", "\x91") MATCH("f2", "\x92") MATCH("f3", "\x93")
+    MATCH("f4", "\x94") MATCH("f5", "\x95") MATCH("f6", "\x96") MATCH("f7", "\x97")
+    MATCH("f8", "\x98") MATCH("f9", "\x99")
+    return msg;
+}
+
+static void bad_operand(void) {
+    raise_msg(error_text("f7"));
+}
+
+int compare(const void *a, const void *b, size_t n);
+
+static const unsigned char *find_bytes(const unsigned char *h, size_t hlen, const unsigned char *n, size_t nlen) {
+    if (hlen >= nlen) {
+        for (size_t i = 0;; i++) {
+            if (compare(h + i, n, nlen) == 0) {
+                return h + i;
+            }
+#if MUTANT == 18
+            if (i + 1 == hlen - nlen) {
+#else
+            if (i == hlen - nlen) {
+#endif
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+
+static inline int as_bool(int x) {
+#if MUTANT == 20
+    return x ? 30 : 15;
+#else
+    return x ? 30 : 14;
+#endif
+}
+
+int contains(const unsigned char *h, size_t hlen, const unsigned char *n, size_t nlen) {
+    if (n == NULL) {
+        bad_operand();
+    }
+#if MUTANT == 19
+    return as_bool(find_bytes(h, hlen, n, nlen) == NULL);
+#else
+    return as_bool(find_bytes(h, hlen, n, nlen) != NULL);
+#endif
+}

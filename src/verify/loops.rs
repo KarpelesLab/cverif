@@ -6043,7 +6043,29 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
 /// stack `k` (calls it makes that the binary does not make: it has them inline), each with
 /// its cut blocks named by the call stack (see `Chains`), at most three calls deep.  Only
 /// calls an activation can stop inside of and be resumed from are followed (`resumable`).
+/// Calls whose arguments are all constants come last, after every other call of the
+/// function and what it leads to: what such a callee does is most often settled without a
+/// branch (`MP_ERROR_TEXT("...")` is a chain of `strcmp` with a string literal, folded by
+/// the compiler), and its loops would otherwise take the places of call stacks (at most 24)
+/// before the calls whose loops the binary has inline are reached.  (Which loops are
+/// candidates decides only what can be proved: every cut is proved as it is.)
 fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) {
+    callee_loops_in(job, chains, k, out, false);
+    callee_loops_in(job, chains, k, out, true);
+}
+
+/// One pass of `callee_loops`: without the calls whose arguments are all constants, or
+/// (`last`) with them, going through the call stacks the first pass registered again.
+fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>, last: bool) {
+    fn constant(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) | EK::FConst(_) => true,
+            EK::Addr(x) => matches!(x.kind, EK::Str(_) | EK::Func(_)),
+            EK::Cast(x) | EK::Neg(x) | EK::BitNot(x) | EK::LogNot(x) => constant(x),
+            EK::Bin(_, a, b) => constant(a) && constant(b),
+            _ => false,
+        }
+    }
     let p = job.prog;
     let fid = chains.frames[k].last().expect("an activation").fid;
     let Some(body) = &p.funcs[fid as usize].body else {
@@ -6053,8 +6075,8 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
         for op in 0..=blk.ops.len() {
             for call in 0..crate::c::exec::site_calls(blk, op).len() {
                 let site = Site { block: b, op, call };
-                let Some((_, g)) = crate::c::exec::resumable(p, fid, &site) else {
-                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                let Some((e, g)) = crate::c::exec::resumable(p, fid, &site) else {
+                    if !last && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!(
                             "callee loops: the call at {site:?} of {} cannot be resumed: {:?}",
                             p.funcs[fid as usize].name,
@@ -6063,6 +6085,18 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
                     }
                     continue;
                 };
+                let mut sites = chains.sites[k].clone();
+                sites.push(site);
+                if last && let Some(kk) = chains.sites.iter().position(|s| *s == sites) {
+                    // (registered by the first pass)
+                    if chains.sites[kk].len() < 3 {
+                        callee_loops_in(job, chains, kk, out, last);
+                    }
+                    continue;
+                }
+                if !last && matches!(&e.kind, EK::Call(_, args) if args.iter().all(constant)) {
+                    continue;
+                }
                 let g = (job.env.alias_of.get(g as usize).copied().flatten()).unwrap_or(g);
                 let gf = &p.funcs[g as usize];
                 let Some(gbody) = &gf.body else { continue };
@@ -6076,8 +6110,6 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
                     continue;
                 }
                 let kk = chains.sites.len();
-                let mut sites = chains.sites[k].clone();
-                sites.push(site);
                 chains.sites.push(sites);
                 let mut frames = (*chains.frames[k]).clone();
                 frames.push(Frame {
@@ -6094,7 +6126,7 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
                     out.push(l);
                 }
                 if chains.sites[kk].len() < 3 {
-                    callee_loops(job, chains, kk, out);
+                    callee_loops_in(job, chains, kk, out, last);
                 }
                 if out.len() == had {
                     // (a call stack that leads to no loop)

@@ -3239,8 +3239,8 @@ pub const AT_CUT: &str = "stopped at a loop cut point";
 /// The call `site` of function `fid` as a cut point inside the callee may stop at and resume
 /// from (see `CExec::resume_at`): a direct call of a function the source defines, returning an
 /// integer, a pointer or nothing, whose value the operation only converts, negates, compares
-/// with or combines with constants, or stores in a non-volatile local variable.  Returns the
-/// call and the callee.
+/// with or combines with constants, passes to a direct call whose other arguments are
+/// constants, or stores in a non-volatile local variable.  Returns the call and the callee.
 pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr, u32)> {
     fn within(p: &Program, e: &Expr, call: &Expr) -> bool {
         if std::ptr::eq(e, call) {
@@ -3264,6 +3264,15 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
             // (see `resumed_operand`).
             EK::LogAnd(_, b) | EK::LogOr(_, b) => within(p, b, call),
             EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, r, call),
+            // An argument of a direct call whose other arguments are constants
+            // (`mp_obj_new_bool(find(...) != NULL)`): the outer call is made after the inner
+            // one returns, as the source makes it, with arguments that evaluating again
+            // changes nothing of.
+            EK::Call(f, args) => {
+                matches!(&f.kind, EK::Addr(g) if matches!(g.kind, EK::Func(_)))
+                    && args.iter().filter(|a| !konst(a)).count() == 1
+                    && args.iter().any(|a| within(p, a, call))
+            }
             _ => false,
         }
     }
@@ -7777,9 +7786,10 @@ impl<'a> CExec<'a> {
     /// innermost, in the memory already in `self.mem`.  When an activation returns, its caller
     /// goes on with the operation of the call, which is made again with the call's value in
     /// place of the call: what the cut points allow there (`resumable`) is a call whose value
-    /// is only converted, compared with a constant, or stored in a local variable, so that
-    /// nothing of that operation but the call has been done before it, and doing the rest
-    /// afterwards is what the source does.
+    /// is only converted, compared with a constant, passed to another call with constant
+    /// arguments besides, or stored in a local variable, so that nothing of that operation
+    /// but the call has been done before it, and doing the rest afterwards is what the source
+    /// does.
     fn resume_at(&mut self, ctx: &mut Ctx, fid: u32, start: usize, assume: &[(usize, &Expr, bool)]) -> R<BodyEnd> {
         let p = self.prog();
         let k = cut_chain(start);
