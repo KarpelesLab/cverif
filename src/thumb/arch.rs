@@ -152,15 +152,16 @@ pub enum Need {
     V6M,
     /// ARMv8-M Baseline or Mainline, or ARMv7-M (CBZ, MOVW, B.W, SDIV, the exclusives, ...).
     V8MBase,
-    /// ARMv8-M, Baseline or Mainline (not ARMv7-M): load-acquire / store-release, the stack
-    /// limit registers.
-    V8M,
     /// Thumb-2: ARMv7-M or ARMv8-M Mainline.
     Main,
     /// The DSP extension.
     Dsp,
     /// The floating-point unit (coprocessors 10 and 11).
     Fp,
+    /// ARMv8-M, Baseline or Mainline (not ARMv7-M): load-acquire / store-release, the stack
+    /// limit registers. Last, so that the variants before it
+    /// keep the discriminants they had before it was added.
+    V8M,
 }
 
 impl Need {
