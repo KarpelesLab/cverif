@@ -115,9 +115,11 @@ OPTIONS:
     --public <NAME>        Memory that never holds a value that depends on the secrets, which a
                            constant-time claim may then rest on (an assumption the results
                            name): an object, TYPE.MEMBER (a member of a structure, by tag or
-                           type name), TYPE (a structure or union as a whole) or FUNC:*PARAM
-                           (the memory a pointer parameter points to): what the PUBLIC
-                           annotation of include/cverif.h says in the source; may be repeated
+                           type name), TYPE (a structure or union as a whole), FUNC:*PARAM
+                           (the memory a pointer parameter points to), *TYPE.MEMBER or
+                           *OBJECT (the memory a pointer member or object points to): what the
+                           PUBLIC annotation of include/cverif.h says in the source; may be
+                           repeated
     --no-ct-callees        Do not check the functions a constant-time function gives secrets
                            to as constant time for them: such a call is a violation unless
                            the callee is marked constant time

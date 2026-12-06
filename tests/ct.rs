@@ -1353,10 +1353,12 @@ fn stack_protector_clang() {
 
 /// What `PUBLIC` (or `--public`) declares is public where the analysis would take it as
 /// secret: a member behind a secret pointer, an object read after a call that may have left
-/// secrets anywhere, the memory a pointer parameter points to (or a record as a whole), the
-/// claim naming the declarations it rests on.  A secret stored into a member declared public
-/// and secret memory given for a parameter declared public are violations; and without the
-/// declarations (`-DNO_PUBLIC`) the functions that rest on them are violations.
+/// secrets anywhere, the memory a pointer parameter points to (or a record as a whole), what
+/// a pointer loaded from a member or an object points to, the claim naming the declarations
+/// it rests on; and the value a helper returns where its check finds it public given them.  A
+/// secret stored into a member declared public, or where a pointer declared so points, and
+/// secret memory given for a parameter declared public are violations; and without the declarations (`-DNO_PUBLIC`)
+/// the functions that rest on them are violations.
 fn declared_public(cc: Cc) {
     if !cc.available() {
         return;
@@ -1365,7 +1367,17 @@ fn declared_public(cc: Cc) {
     let mut bad = Vec::new();
     // (Declared in the source; nothing declared; declared on the command line, the curve as a
     // type.)
-    let cli = ["hctx.count", "g_clock", "curve_t"];
+    let cli = [
+        "hctx.count",
+        "g_clock",
+        "curve_t",
+        "*info_t.curve",
+        "h_info:*inf",
+        "g_curve",
+        "*g_curve",
+        "h_memcmp_var:*s1",
+        "h_memcmp_var:*1",
+    ];
     for (how, defines, public) in [
         ("source", &[][..], &[][..]),
         ("none", &["NO_PUBLIC"][..], &[][..]),
@@ -1388,7 +1400,13 @@ fn declared_public(cc: Cc) {
                         n.starts_with("ct_plain")
                             || matches!(
                                 n,
-                                "leak_store_count" | "leak_local_count" | "h_compress" | "h_sink" | "h_update"
+                                "leak_store_count"
+                                    | "leak_local_count"
+                                    | "leak_store_info"
+                                    | "h_compress"
+                                    | "h_sink"
+                                    | "h_update"
+                                    | "h_put"
                             )
                     }
                     _ => n.starts_with("ct_") || n.starts_with("h_"),
@@ -1405,6 +1423,9 @@ fn declared_public(cc: Cc) {
                     (_, "ct_clock_after_call") => &["g_clock"],
                     ("source", "ct_curve" | "h_curve") => &["h_curve:*cv"],
                     ("command line", "ct_curve" | "h_curve") => &["curve_t"],
+                    (_, "ct_info" | "h_info") => &["*info_t.curve", "h_info:*inf"],
+                    (_, "ct_global_curve") => &["*g_curve", "g_curve"],
+                    (_, "ct_algo_tag" | "h_memcmp_var") => &["h_memcmp_var:*s1", "h_memcmp_var:*s2"],
                     _ => continue,
                 };
                 if proved && assumed != want {

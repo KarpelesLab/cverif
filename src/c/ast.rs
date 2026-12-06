@@ -64,6 +64,9 @@ pub struct Field {
     /// Declared `__attribute__((cverif_public))`: the member never holds a value that
     /// depends on the secrets (see `crate::ct`).
     pub public: bool,
+    /// A pointer member declared with `__attribute__((cverif_public))` after its `*`: the
+    /// memory it points to never holds a value that depends on the secrets.
+    pub pointee_public: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -728,6 +731,9 @@ pub struct Program {
     pub public_params: HashMap<Rc<str>, std::collections::BTreeSet<usize>>,
     /// Objects declared `__attribute__((cverif_public))`: they never hold a secret.
     pub public_globals: std::collections::HashSet<Rc<str>>,
+    /// Pointer objects declared `__attribute__((cverif_public))` after their `*`: the memory
+    /// they point to never holds a secret.
+    pub public_pointee_globals: std::collections::HashSet<Rc<str>>,
     /// File-scope type names (`typedef`) of every unit, with the types they name.
     pub typedefs: HashMap<Rc<str>, std::collections::BTreeSet<TypeId>>,
     /// The program was declared freestanding (`Some(false)`) or hosted by the user

@@ -172,9 +172,12 @@ const TYPE_KEYWORDS: &[&str] = &[
 /// Tag of the structure behind `va_list`.
 pub const VA_LIST: &str = "__va_list";
 
-/// What `secret_seen` and the parameter marks hold: `cverif_secret`, `cverif_public`.
+/// What `secret_seen` and the parameter marks hold: `cverif_secret`, `cverif_public`, and
+/// `cverif_public` after a `*` of the declarator (`T *PUBLIC p`: the memory the pointer points
+/// to, for an object or a member; for a parameter, `MARK_PUBLIC` means that already).
 const MARK_SECRET: u8 = 1;
 const MARK_PUBLIC: u8 = 2;
+const MARK_PTR_PUBLIC: u8 = 4;
 
 const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     // `DECLASSIFY` of `cverif.h` (see `crate::ct`): the value of its operand.
@@ -863,7 +866,7 @@ impl<'a> Parser<'a> {
         let mut anon: Vec<Anon> = Vec::new();
         // (name, type, bit-field width)
         #[allow(clippy::type_complexity)]
-        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, bool)> = Vec::new();
+        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, u8)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
         // (`cverif_public` on a member: see `Field::public`.)
         let outer_marks = std::mem::take(&mut self.secret_seen);
@@ -882,7 +885,7 @@ impl<'a> Parser<'a> {
             let (base, _) = self.declspec()?;
             if self.eat(";") {
                 // anonymous struct/union member
-                raw.push((None, base, None, self.aligned, self.secret_seen & MARK_PUBLIC != 0));
+                raw.push((None, base, None, self.aligned, self.secret_seen));
                 continue;
             }
             let base_aligned = self.aligned;
@@ -914,7 +917,7 @@ impl<'a> Parser<'a> {
                 };
                 self.attrs()?;
                 if width.is_some() || name.is_some() {
-                    raw.push((name, fty, width, self.aligned, self.secret_seen & MARK_PUBLIC != 0));
+                    raw.push((name, fty, width, self.aligned, self.secret_seen));
                 }
                 self.aligned = base_aligned;
                 if !self.eat(",") {
@@ -929,7 +932,9 @@ impl<'a> Parser<'a> {
         rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
         let (mut bits, mut size, mut align) = (0u64, 0u32, rec_aligned.max(1));
-        for (name, fty, width, faligned, public) in raw {
+        for (name, fty, width, faligned, marks) in raw {
+            let public = marks & MARK_PUBLIC != 0;
+            let pointee_public = marks & MARK_PTR_PUBLIC != 0 && matches!(self.prog.ty(fty), Type::Ptr(_));
             if let Some(w) = width {
                 let unit = self.prog.size_of(fty).unwrap_or(4) as u64 * 8;
                 let start = if is_union { 0 } else { bits };
@@ -962,6 +967,7 @@ impl<'a> Parser<'a> {
                         offset: (start / 8) as u32,
                         bits: Some(((start % 8) as u8, w as u8)),
                         public,
+                        pointee_public: false,
                     });
                 }
                 continue;
@@ -983,6 +989,7 @@ impl<'a> Parser<'a> {
                     offset: off,
                     bits: None,
                     public,
+                    pointee_public,
                 }),
                 None => {
                     // Flatten anonymous members.
@@ -1042,6 +1049,7 @@ impl<'a> Parser<'a> {
             offset: 0,
             bits: None,
             public: false,
+            pointee_public: false,
         };
         self.prog.records.push(Record {
             name: Some(VA_LIST.into()),
@@ -1212,8 +1220,15 @@ impl<'a> Parser<'a> {
             self.last_const = false;
             self.last_restrict = false;
             loop {
-                // (Attributes may sit among the qualifiers: `int * __attribute__((x)) const p`.)
+                // (Attributes may sit among the qualifiers: `int * __attribute__((x)) const p`.
+                // `cverif_public` there is about the memory the pointer points to.)
+                let before = self.secret_seen & MARK_PUBLIC;
+                self.secret_seen &= !MARK_PUBLIC;
                 self.attrs()?;
+                if self.secret_seen & MARK_PUBLIC != 0 {
+                    self.secret_seen = (self.secret_seen & !MARK_PUBLIC) | MARK_PTR_PUBLIC;
+                }
+                self.secret_seen |= before;
                 if self.eat_kw("const") {
                     self.last_const = true;
                 } else if self.eat_kw("restrict") {
@@ -1339,7 +1354,11 @@ impl<'a> Parser<'a> {
                     self.last_restrict = false;
                     let d = spec.and_then(|(base, _)| self.declarator(base));
                     self.in_params -= 1;
-                    secrets.push(std::mem::replace(&mut self.secret_seen, outer_secret));
+                    let mut marks = std::mem::replace(&mut self.secret_seen, outer_secret);
+                    if marks & MARK_PTR_PUBLIC != 0 {
+                        marks |= MARK_PUBLIC;
+                    }
+                    secrets.push(marks);
                     let d = d?;
                     restricts.push(self.last_restrict && d.params.is_empty());
                     (self.last_params, self.last_const) = saved;
@@ -1670,7 +1689,10 @@ impl<'a> Parser<'a> {
                     self.prog.secret_globals.insert(label.clone().unwrap_or(name.clone()));
                 }
                 if self.secret_seen & MARK_PUBLIC != 0 {
-                    self.prog.public_globals.insert(label.unwrap_or(name));
+                    self.prog.public_globals.insert(label.clone().unwrap_or(name.clone()));
+                }
+                if self.secret_seen & MARK_PTR_PUBLIC != 0 && matches!(self.prog.ty(d.ty), Type::Ptr(_)) {
+                    self.prog.public_pointee_globals.insert(label.unwrap_or(name));
                 }
             }
             if !self.eat(",") {

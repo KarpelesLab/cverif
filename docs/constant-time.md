@@ -321,29 +321,48 @@ PUBLIC uint32_t SystemCoreClock;         /* an object */
 
 int point_add(const ecdsa_curve *PUBLIC curve, const curve_point *x, curve_point *y);
                                          /* the memory a pointer parameter points to */
+typedef struct {
+    const ecdsa_curve *PUBLIC params;    /* the memory a pointer member points to */
+    const char *bip32_name;
+} curve_info;
+
+const curve_info *PUBLIC current;        /* the memory a pointer object points to */
 ```
+
+`PUBLIC` after the `*` of a member or an object is about the memory it points to; before the
+type, about the member or object itself (both may be given: `PUBLIC const T *PUBLIC p`).  On
+a parameter it is about the memory it points to wherever it is written, as before.
 
 For code that cannot be edited, `--public NAME` says the same: `--public SHA256_CTX.bitcount`
 (a member, by structure tag or type name), `--public SystemCoreClock` (an object; `public`
 after its name in a symbol table, see above), `--public point_add:*curve` (the memory a pointer
 parameter points to, by name or position), `--public ecdsa_curve` (a structure or union as a
-whole: the memory any pointer parameter of that type points to).
+whole: the memory any pointer of that type points to), `--public '*curve_info.params'` (the
+memory a pointer member points to), `--public '*current'` (the memory a pointer object, or
+each pointer of an array of them, points to).
 
 This is an assumption, and the claim is made for the programs of which it is true: a function
 that relies on it says so, `[constant time, assuming public: SHA256_CTX.bitcount]`
 (`"assuming_public"` in the JSON), and so do the functions whose claims rest on it.  Where
 the code shows it false it is a violation: a value that depends on the secrets stored into
 memory declared public, or a call that gives secret memory for a parameter whose memory is
-declared public.  What is recognised as declared public is told by the address of an access: a
-fixed address within an object; an address computed from a pointer parameter declared public
-(or of a type declared public as a whole) and from no other pointer parameter; and a fixed
-offset from a pointer parameter to a structure, which is the member at that offset (or in that
-element of an array of them); and the parts declared public of a local object a call was
-given (a hash context on the stack), which keep a public value after the call (a value that
-depends on the secrets there when the call is made is a violation).  Members of a union and
-bit-fields are not (their bytes are shared), and nor is an access through a pointer loaded
-from memory.  An object, member or
-parameter declared both secret and public is an error.
+declared public.  What is recognised as declared public is told by the address
+of an access: a fixed address within an object, or within a member declared public of an
+object of a structure type; an address computed from a pointer parameter declared public (or
+of a type declared public as a whole) and from no other pointer parameter; a fixed offset
+from a pointer parameter to a structure, which is the member at that offset (or in that
+element of an array of them); the same from a pointer loaded from memory instead of the
+parameter, where the declarations tell what it points to: a pointer member at a fixed offset
+from such a pointer (`inf->curve->a`, followed to a depth of 8) or a pointer object, the
+memory it points to being public if the member or object is declared so, a structure of its
+type otherwise (the rest of the address then holds no load and no pointer parameter); and the
+parts declared public of a local object a call was given (a hash context on the stack), which
+keep a public value after the call (a value that depends on the secrets there when the call
+is made is a violation).  Members of a union and bit-fields are not (their bytes are shared),
+nor is what a pointer held in a union points to, and nor is an access through a pointer
+loaded from memory that the declarations say nothing of (a local variable, an element
+indexed by a variable).  An object, member or parameter declared both secret and public is
+an error.
 
 ## Timing model
 

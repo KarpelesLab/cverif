@@ -365,7 +365,10 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
                     return Err(format!("--public {p}: the memory it points to is also declared secret"));
                 }
             }
-            PublicName::Member(..) | PublicName::Type(..) => {}
+            PublicName::Member(..)
+            | PublicName::Type(..)
+            | PublicName::PointeeMember(..)
+            | PublicName::PointeeObject(..) => {}
         }
     }
     for g in &prog.public_globals {
@@ -393,6 +396,10 @@ enum PublicName {
     Type(Vec<u32>),
     /// A pointer parameter of a function: (function index, position).
     Param(usize, usize),
+    /// What a pointer member of the records named so points to (record ids, member name).
+    PointeeMember(Vec<u32>, String),
+    /// What a pointer object (or each element of an array of them) points to (index).
+    PointeeObject(usize),
 }
 
 /// The records a type name names: a structure or union tag, or a type name (`typedef`), in
@@ -427,6 +434,35 @@ fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
             )),
             None => bad(format!("{func} has no parameter {param}")),
         };
+    }
+    if let Some(target) = name.strip_prefix('*') {
+        // What a pointer member, or a pointer object, points to.
+        let pointer = |t: u32| match *prog.ty(t) {
+            crate::c::ast::Type::Array(e, _) => prog.is_ptr(e),
+            _ => prog.is_ptr(t),
+        };
+        if let Some((ty, member)) = target.split_once('.') {
+            let recs = records_named(prog, ty);
+            if recs.is_empty() {
+                return bad(format!("no structure or union {ty} in the sources"));
+            }
+            let fields =
+                || (recs.iter()).flat_map(|&r| prog.records[r as usize].fields.iter().filter(|f| *f.name == *member));
+            if fields().next().is_none() {
+                return bad(format!("{ty} has no member {member}"));
+            }
+            if !fields().any(|f| prog.is_ptr(f.ty)) {
+                return bad(format!("member {member} of {ty} is not a pointer"));
+            }
+            return Ok(PublicName::PointeeMember(recs, member.to_string()));
+        }
+        let Some(g) = prog.globals.iter().position(|g| *g.name == *target) else {
+            return bad(format!("no object {target} in the sources"));
+        };
+        if !pointer(prog.globals[g].ty) {
+            return bad(format!("object {target} is not a pointer"));
+        }
+        return Ok(PublicName::PointeeObject(g));
     }
     if let Some((ty, member)) = name.split_once('.') {
         let recs = records_named(prog, ty);
@@ -468,7 +504,23 @@ struct Public {
     typed: HashMap<String, BTreeSet<usize>>,
     /// Types of objects (a record, an array of records) with public parts: their record.
     types: HashMap<u32, u32>,
+    /// Per record with pointer members: (offset, what the pointer there points to), nested
+    /// records and arrays included (see [`Public::slots`]).
+    slots: HashMap<u32, (u32, Slots)>,
+    /// Global objects that hold pointers: (start, end, what the pointers in them point to).
+    object_slots: Vec<(u32, u32, Slots)>,
+    /// Global objects of a type of `types`: (start, end, record).
+    typed_objects: Vec<(u32, u32, u32)>,
+    /// Some pointer member or object is declared to point to public memory.
+    pointees: bool,
 }
+
+/// What a pointer points to, as far as declarations tell: the label of the declaration that
+/// the memory it points to is public, and the record it points to (by its type).
+type Pointee = (Option<String>, Option<u32>);
+
+/// Pointers within an object, by offset: what each points to.
+type Slots = Vec<(u32, Pointee)>;
 
 /// At most this many byte ranges of public members per record (an array of structures with
 /// public members counts each element): past it, the record is taken to have none.
@@ -483,6 +535,11 @@ impl Public {
             .collect();
         // (Labelled as the command line names them.)
         let mut cli_members: HashMap<(u32, String), String> = HashMap::new();
+        let mut cli_pointees: HashMap<(u32, String), String> = HashMap::new();
+        let mut pointee_objects: HashMap<usize, String> = (prog.globals.iter().enumerate())
+            .filter(|(_, g)| prog.public_pointee_globals.contains(&g.name))
+            .map(|(i, g)| (i, format!("*{}", g.name)))
+            .collect();
         for (f, set) in &prog.public_params {
             p.params.entry(f.to_string()).or_default().extend(set.iter().copied());
         }
@@ -501,6 +558,12 @@ impl Public {
                 }
                 Ok(PublicName::Param(fid, i)) => {
                     p.params.entry(prog.funcs[fid].name.to_string()).or_default().insert(i);
+                }
+                Ok(PublicName::PointeeMember(recs, m)) => {
+                    cli_pointees.extend(recs.into_iter().map(|r| ((r, m.clone()), n.clone())));
+                }
+                Ok(PublicName::PointeeObject(g)) => {
+                    pointee_objects.insert(g, n.clone());
                 }
                 Err(_) => {}
             }
@@ -554,7 +617,127 @@ impl Public {
                 p.types.insert(t as u32, r);
             }
         }
+        // Pointers in records and objects, for what is reached through pointers loaded from
+        // memory (see `Checker::pointee_of`).
+        let mut memo: HashMap<u32, Slots> = HashMap::new();
+        for r in 0..prog.records.len() as u32 {
+            let slots = Public::record_slots(prog, r, &cli_pointees, &label, &mut memo, 0);
+            if !slots.is_empty() {
+                p.slots.insert(r, (prog.records[r as usize].size, slots));
+            }
+        }
+        for (i, g) in prog.globals.iter().enumerate() {
+            let (Some(addr), Some(size)) = (global_addr.get(i).copied().flatten(), prog.size_of(g.ty)) else {
+                continue;
+            };
+            let mut slots = Public::type_slots(prog, g.ty, &cli_pointees, &label, &mut memo, 0);
+            if let Some(l) = pointee_objects.get(&i) {
+                // (Each pointer the object is, or is an array of.)
+                let top = match *prog.ty(g.ty) {
+                    crate::c::ast::Type::Array(e, _) => e,
+                    _ => g.ty,
+                };
+                if prog.is_ptr(top) {
+                    for s in &mut slots {
+                        s.1.0 = Some(l.clone());
+                    }
+                }
+            }
+            if !slots.is_empty() {
+                p.object_slots.push((addr, addr.wrapping_add(size), slots));
+            }
+            let elem = match *prog.ty(g.ty) {
+                crate::c::ast::Type::Array(e, _) => e,
+                _ => g.ty,
+            };
+            if let Some(&r) = p.types.get(&g.ty).or_else(|| p.types.get(&elem)) {
+                p.typed_objects.push((addr, addr.wrapping_add(size), r));
+            }
+        }
+        let labelled = |s: &Slots| s.iter().any(|x| x.1.0.is_some());
+        p.pointees = p.slots.values().any(|s| labelled(&s.1)) || p.object_slots.iter().any(|o| labelled(&o.2));
         p
+    }
+
+    /// The pointers within an object of type `ty`, by offset (see [`Public::record_slots`]).
+    fn type_slots(
+        prog: &Program,
+        ty: u32,
+        cli: &HashMap<(u32, String), String>,
+        label: &dyn Fn(u32) -> String,
+        memo: &mut HashMap<u32, Slots>,
+        depth: u32,
+    ) -> Slots {
+        use crate::c::ast::Type;
+        match *prog.ty(ty) {
+            Type::Ptr(t) => {
+                let rec = match *prog.ty(t) {
+                    Type::Record(r) => Some(r),
+                    _ => None,
+                };
+                vec![(0, (None, rec))]
+            }
+            Type::Record(r) => Public::record_slots(prog, r, cli, label, memo, depth),
+            Type::Array(e, Some(n)) => {
+                let Some(esize) = prog.size_of(e).filter(|&s| s > 0) else {
+                    return Vec::new();
+                };
+                let sub = Public::type_slots(prog, e, cli, label, memo, depth + 1);
+                if sub.is_empty() || sub.len().saturating_mul(n as usize) > MAX_PUBLIC_RANGES {
+                    return Vec::new();
+                }
+                (0..n)
+                    .flat_map(|k| sub.iter().map(move |(o, x)| (k * esize + o, x.clone())))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The pointers within record `r`, by offset, with what each points to: the record its
+    /// type names, and whether it is declared to point to public memory (`T *PUBLIC m`, or
+    /// `--public *TYPE.MEMBER` in `cli`).  Nested records and arrays included; not within a
+    /// union (its bytes are every member's), nor past `MAX_PUBLIC_RANGES`.
+    fn record_slots(
+        prog: &Program,
+        r: u32,
+        cli: &HashMap<(u32, String), String>,
+        label: &dyn Fn(u32) -> String,
+        memo: &mut HashMap<u32, Slots>,
+        depth: u32,
+    ) -> Slots {
+        if let Some(v) = memo.get(&r) {
+            return v.clone();
+        }
+        let rec = &prog.records[r as usize];
+        let mut out: Slots = Vec::new();
+        if !rec.is_union && rec.complete && depth < 16 {
+            for f in rec.fields.iter().filter(|f| f.bits.is_none()) {
+                let mut sub = Public::type_slots(prog, f.ty, cli, label, memo, depth + 1);
+                if prog.is_ptr(f.ty) {
+                    let l = (cli.get(&(r, f.name.to_string())).cloned())
+                        .or_else(|| f.pointee_public.then(|| format!("*{}.{}", label(r), f.name)));
+                    if let Some(l) = l {
+                        for s in &mut sub {
+                            s.1.0 = Some(l.clone());
+                        }
+                    }
+                }
+                if sub.len() + out.len() > MAX_PUBLIC_RANGES {
+                    continue;
+                }
+                out.extend(sub.into_iter().map(|(o, x)| (f.offset + o, x)));
+            }
+        }
+        memo.insert(r, out.clone());
+        out
+    }
+
+    /// What the pointer at offset `off` of record `r` (or of one of an array of them) points to.
+    fn slot(&self, r: u32, off: u32) -> Option<&Pointee> {
+        let (size, slots) = self.slots.get(&r)?;
+        let off = off % (*size).max(1);
+        slots.iter().find(|s| s.0 == off).map(|s| &s.1)
     }
 
     /// The byte ranges of record `r` declared public: members marked so (in the source or by
@@ -998,6 +1181,22 @@ impl Spec {
     }
 }
 
+/// Does the term `t` read memory?
+fn has_load(ctx: &Ctx, t: T) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        match ctx.tm.node(x) {
+            Node::Load(..) => return true,
+            n => stack.extend(crate::bv::Prover::children_of(n)),
+        }
+    }
+    false
+}
+
 /// Symbols in a term.
 fn sym_leaves(ctx: &Ctx, t: T) -> Vec<T> {
     let mut out = Vec::new();
@@ -1286,10 +1485,15 @@ impl Checker {
     }
 
     /// Is the memory of `size` bytes at `a` declared public: the name of the declaration.
-    /// An object declared public, at a fixed address within it; the memory of a pointer
-    /// parameter declared public, at an address computed from it (and from no other pointer
-    /// parameter); a member declared public (or within a record declared public as a whole)
-    /// of the structure a pointer parameter points to, at a fixed offset from it.
+    /// An object declared public, at a fixed address within it; a member declared public of
+    /// an object of a structure type (or an array of them), at a fixed address within it;
+    /// the memory of a pointer parameter declared public, at an address computed from it
+    /// (and from no other pointer parameter); a member declared public (or within a record
+    /// declared public as a whole) of the structure a pointer parameter points to, at a fixed
+    /// offset from it.  The same through a pointer loaded from memory in place of the
+    /// parameter, where the declarations tell what it points to (see
+    /// [`Checker::pointee_of`]), the rest of the address holding no load and no pointer
+    /// parameter.
     ///
     /// Soundness.  The declaration states that the memory never holds a value that depends on
     /// the secrets, in any run (an assumption the results name, as `assumed_public`; the
@@ -1297,10 +1501,15 @@ impl Checker {
     /// then the same in two runs that load it from the same address, which is what the
     /// second copy assumes of a load that is not secret (the address is still its own term,
     /// checked like any other).  Which memory a load reads is told by its address: an access
-    /// through a pointer parameter stays within the object it points to, the source having
-    /// defined behaviour, and a pointer to a structure points to one (or into an array of
-    /// them), so a fixed offset from it is the member at that offset (in its element).  The
-    /// function itself storing a value that depends on the secrets there is a violation (see
+    /// through a pointer stays within the object it points to, the source having defined
+    /// behaviour, and a pointer to a structure points to one (or into an array of them), so
+    /// a fixed offset from it is the member at that offset (in its element).  A pointer
+    /// loaded from a member (or an object) of pointer type is a value of that type, whatever
+    /// value it is: it points to what the declarations say every value of that member points
+    /// to (memory declared public, or a structure of its type), whichever object that is;
+    /// pointer arithmetic cannot leave that object, and the other terms of the address, which
+    /// hold no load and no pointer parameter, are an offset within it.  The function itself
+    /// storing a value that depends on the secrets there is a violation (see
     /// [`Checker::store_declared_public`]), and so is a call that gives secret memory for a
     /// parameter declared public.
     fn public_at(&self, ctx: &Ctx, a: T, size: u32) -> Option<String> {
@@ -1312,8 +1521,12 @@ impl Checker {
         let k = k as u32;
         if terms.is_empty() {
             let end = k.checked_add(size)?;
-            let o = (p.objects.iter()).find(|o| o.0 <= k && end <= o.1)?;
-            return (!self.spec.objects.iter().any(|s| k < s.1 && end > s.0)).then(|| o.2.clone());
+            if let Some(o) = (p.objects.iter()).find(|o| o.0 <= k && end <= o.1) {
+                return (!self.spec.objects.iter().any(|s| k < s.1 && end > s.0)).then(|| o.2.clone());
+            }
+            // A member of an object of a structure type.
+            let o = (p.typed_objects.iter()).find(|o| o.0 <= k && end <= o.1)?;
+            return p.member(o.2, k - o.0, size).map(str::to_string);
         }
         // One pointer parameter, added once; the other terms of the address mention none.
         let mut ptr = None;
@@ -1325,20 +1538,37 @@ impl Checker {
                 ptr = Some(i);
             }
         }
-        let i = ptr?;
         let exact = terms.len() == 1;
-        if !exact
-            && (terms.iter())
-                .filter(|(t, _)| !self.ptr_params.contains_key(t))
-                .any(|&(t, _)| sym_leaves(ctx, t).iter().any(|l| self.ptr_params.contains_key(l)))
-        {
-            return None;
-        }
-        let (all, rec) = self.param_pub.get(i)?;
+        let (all, rec) = match ptr {
+            Some(i) => {
+                if !exact
+                    && (terms.iter())
+                        .filter(|(t, _)| !self.ptr_params.contains_key(t))
+                        .any(|&(t, _)| sym_leaves(ctx, t).iter().any(|l| self.ptr_params.contains_key(l)))
+                {
+                    return None;
+                }
+                self.param_pub.get(i)?.clone()
+            }
+            None => {
+                // A pointer loaded from memory, added once; the other terms hold no load and
+                // mention no pointer parameter.
+                let (base, pointee) = (terms.iter())
+                    .filter(|&&(_, c)| c == 1)
+                    .find_map(|&(t, _)| Some((t, self.pointee_of(ctx, t, 0)?)))?;
+                if (terms.iter()).any(|&(t, _)| {
+                    t != base
+                        && (has_load(ctx, t) || sym_leaves(ctx, t).iter().any(|l| self.ptr_params.contains_key(l)))
+                }) {
+                    return None;
+                }
+                pointee
+            }
+        };
         if let Some(l) = all {
-            return Some(l.clone());
+            return Some(l);
         }
-        let r = (*rec)?;
+        let r = rec?;
         if let Some(n) = p.whole.get(&r) {
             return Some(n.clone());
         }
@@ -1347,6 +1577,34 @@ impl Checker {
             return None;
         }
         p.member(r, k, size).map(str::to_string)
+    }
+
+    /// What the pointer `t` points to, as far as the declarations tell (see [`Pointee`]): a
+    /// pointer parameter, or a pointer loaded from a member of pointer type of a structure
+    /// another such pointer points to (at a fixed offset from it), or from a global object at
+    /// a fixed address.  A chain of such loads (`a->b->c`) is followed to a small depth.
+    fn pointee_of(&self, ctx: &Ctx, t: T, depth: u32) -> Option<Pointee> {
+        if let Some(&i) = self.ptr_params.get(&t) {
+            return self.param_pub.get(i).cloned();
+        }
+        let Node::Load(_, pa) = *ctx.tm.node(t) else {
+            return None;
+        };
+        if depth >= 8 || ctx.tm.width(t) != 32 {
+            return None;
+        }
+        let p = &self.spec.declared;
+        let (terms, k) = ctx.tm.linear(pa);
+        let k = k as u32;
+        if terms.is_empty() {
+            let o = (p.object_slots.iter()).find(|o| o.0 <= k && k < o.1)?;
+            return o.2.iter().find(|s| s.0 == k - o.0).map(|s| s.1.clone());
+        }
+        if terms.len() != 1 || terms[0].1 != 1 || k >= 1 << 31 {
+            return None;
+        }
+        let (_, rec) = self.pointee_of(ctx, terms[0].0, depth + 1)?;
+        p.slot(rec?, k).cloned()
     }
 
     /// Are the `size` bytes at offset `off` of a local object of type `ty` (a record, an array
@@ -1388,7 +1646,7 @@ impl Checker {
     /// Is anything declared public (see [`Checker::public_at`])?
     pub fn declares_public(&self) -> bool {
         let p = &self.spec.declared;
-        !(p.objects.is_empty() && p.members.is_empty() && p.whole.is_empty() && p.params.is_empty())
+        !(p.objects.is_empty() && p.members.is_empty() && p.whole.is_empty() && p.params.is_empty() && !p.pointees)
     }
 
     /// The function stores `val` (`size` bytes) at `addr`, at the instruction at `at`: into

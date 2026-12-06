@@ -2,11 +2,13 @@
  * PUBLIC (cverif.h) where the analysis would otherwise take it as secret: a member of a
  * structure behind a secret pointer (a hash's length), an object read after a call that may
  * have left secrets anywhere (a clock), the memory a pointer parameter points to (a curve's
- * constants) when a helper is checked with all of memory secret.
+ * constants) when a helper is checked with all of memory secret, what a pointer loaded from
+ * a member or an object points to; and what a helper returns, public given those.
  *
  *   ct_*    PROVED constant time, assuming what is declared public (with -DNO_PUBLIC, where
  *           nothing is: CT-VIOLATION, except ct_plain_*).
- *   leak_*  CT-VIOLATION either way.
+ *   leak_*  CT-VIOLATION either way (except leak_store_count, leak_local_count and
+ *           leak_store_info, which store into memory only the declarations make public).
  *   h_*     helpers, not marked; checked for their callers. */
 #include <stddef.h>
 #include <stdint.h>
@@ -153,4 +155,61 @@ CT uint32_t leak_curve_secret(const uint32_t *SECRET x)
 CT uint32_t ct_plain_xor(const uint32_t *SECRET x)
 {
     return x[0] ^ x[1];
+}
+
+/* ---- data behind a pointer loaded from memory ------------------------------------------------ */
+
+typedef struct {
+    const curve_t *PUBLIC curve; /* what it points to */
+    uint32_t n;
+} info_t;
+
+/* Checked with all of memory secret: the curve the info points to is not. */
+NI uint32_t h_info(const info_t *PUBLIC inf, const uint32_t *x)
+{
+    if (inf->curve->a)
+        return x[0] + inf->curve->p[1];
+    return x[1] ^ inf->curve->p[2];
+}
+
+CT uint32_t ct_info(const uint32_t *SECRET x, const info_t *inf)
+{
+    h_sink((const uint8_t *)x);
+    return h_info(inf, x);
+}
+
+/* A secret stored where the curve pointer points. */
+CT void leak_store_info(const uint32_t *SECRET x, const info_t *inf)
+{
+    ((curve_t *)inf->curve)->p[0] = x[0];
+}
+
+/* A pointer object, and what it points to. */
+PUBLIC const curve_t *PUBLIC g_curve = &curve;
+
+CT uint32_t ct_global_curve(const uint32_t *SECRET x)
+{
+    h_sink((const uint8_t *)x);
+    return tbl[g_curve->p[3] & 15] ^ x[0];
+}
+
+/* ---- what a helper returns ------------------------------------------------------------------ */
+
+/* Compares public bytes (an algorithm tag) in memory that may hold secrets: what it returns
+ * is public, given what is declared. */
+NI int h_memcmp_var(const void *PUBLIC s1, const void *PUBLIC s2, size_t n)
+{
+    const uint8_t *a = s1, *b = s2;
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i])
+            return a[i] - b[i];
+    return 0;
+}
+
+static const uint8_t tag[4] = {'B', 'I', 'P', '3'};
+
+CT uint32_t ct_algo_tag(const uint8_t *SECRET k, const uint8_t *algo)
+{
+    h_sink(k);
+    return tbl[h_memcmp_var(algo, tag, 4) & 15] ^ k[1];
 }
