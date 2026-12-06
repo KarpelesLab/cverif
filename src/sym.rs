@@ -947,9 +947,26 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        if self.under_equalities(goal) {
+        let (equal, long) = self.equal_form(goal);
+        if self.tm.is_true(equal) {
             return Ok(());
         }
+        // The goal with those equalities put in is the question asked where an equality of a
+        // longer sum was used and it is the smaller term: an object's address the source
+        // names, put as the binary's frame gives it, makes the two sides' reads through it
+        // one read.  (Not for the other equalities: the solver is better asked about the
+        // terms it met while the path was explored, as in `under_path_facts`.)  Sound: the
+        // two have the same value wherever the path condition and the conditions for defined
+        // behaviour outside the compilers' model hold (`equal_form`), and every question
+        // below assumes all of those, so a proof of one is a proof of the other and a
+        // counterexample to one is a counterexample to the other.  Only `check_plain`, which
+        // drops the conditions for defined behaviour, is asked about the goal as it was.
+        let plain = goal;
+        let goal = if long && self.nodes(equal) < self.nodes(goal) {
+            equal
+        } else {
+            goal
+        };
         // (A sample's input, where it takes the path, satisfies the assumptions and not the
         // goal, is a counterexample without the solver.)
         if self.sample_model.is_some() && self.model_value(goal) == Some(false) {
@@ -976,7 +993,7 @@ impl Ctx {
             return match self.prover.prove(&mut self.tm, &all, goal) {
                 Verdict::Proved => Ok(()),
                 Verdict::Refuted(env) => Err(Some(env)),
-                Verdict::Unknown => self.check_plain(goal),
+                Verdict::Unknown => self.check_plain(plain),
             };
         }
         // First what the standard itself guarantees, then the compiler's model as well.
@@ -999,13 +1016,13 @@ impl Ctx {
             }
             return match strict {
                 Verdict::Refuted(env) => Err(Some(env)),
-                _ => self.check_plain(goal),
+                _ => self.check_plain(plain),
             };
         }
         let strict = match self.prover.prove(&mut self.tm, &all, goal) {
             Verdict::Proved => return Ok(()),
             Verdict::Refuted(env) => Err(Some(env)),
-            Verdict::Unknown => match self.check_plain(goal) {
+            Verdict::Unknown => match self.check_plain(plain) {
                 Ok(()) => return Ok(()),
                 e => e,
             },
@@ -1081,7 +1098,7 @@ impl Ctx {
         }
     }
 
-    /// Does the goal become true once what the assumed conditions say outright is put in?
+    /// The goal with what the assumed conditions say outright put in (often `true`).
     /// That is: a one-bit term they assert or deny (also as a part of a conjunction, or of a
     /// denied disjunction) is that constant, a term they equate with a constant is that
     /// constant, and a term they equate with another one is replaced by it.  (The library's
@@ -1098,9 +1115,15 @@ impl Ctx {
     /// there.  An equality `x - y == c` replaces the newer of the two terms (`x`, say: the
     /// higher index) by `y + c` when that is a symbol or a load (a larger term is better
     /// left to be simplified through its parts); a term is newer than everything it is made
-    /// of, so `y` does not contain `x`.  The replacements are applied at most a few times.
-    fn under_equalities(&mut self, goal: T) -> bool {
+    /// of, so `y` does not contain `x`.  Likewise an equality of a longer sum `x + rest == c`
+    /// replaces a symbol or load `x` taken once (or negated) that no other term of the sum
+    /// contains by `c - rest` (`rest - c`): an object's address in the source, `&buf`, where
+    /// the conditions say `SP0 - &buf - 8*n == 0x30`, is the binary's `SP0 - 8*n - 0x30`.  The
+    /// replacements are applied at most a few times.
+    /// (With whether an equality of a longer sum was used.)
+    fn equal_form(&mut self, goal: T) -> (T, bool) {
         let mut map: FxHashMap<T, T> = FxHashMap::default();
+        let mut long = false;
         let mut stack: Vec<(T, bool)> = self
             .pc
             .iter()
@@ -1139,6 +1162,36 @@ impl Ctx {
                 // x - y + k == c
                 let Node::Sum(ts, k) = self.tm.node(a) else { continue };
                 let m = crate::term::mask(self.tm.width(a));
+                if ts.len() > 2 {
+                    // x + Σ ci*ti + k == c, with x a symbol or a load taken once or negated
+                    // that none of the other terms contains: x == (c - k) - Σ ci*ti (times -1
+                    // for -x), a replacement that does not contain x.  (The newest such x.)
+                    let (ts, k) = (ts.to_vec(), *k);
+                    let Some(&(x, cx)) = ts.iter().rev().find(|&&(x, cx)| {
+                        (cx == 1 || cx == m)
+                            && self.is_leaf(x)
+                            && ts.iter().all(|&(t, _)| t == x || !self.mentions(t, x))
+                    }) else {
+                        continue;
+                    };
+                    // (Only for a goal that has x: the replacement is a new term.)
+                    if !self.mentions(goal, x) {
+                        continue;
+                    }
+                    long = true;
+                    let w = self.tm.width(a);
+                    let rest: Vec<(T, u64)> = ts.iter().copied().filter(|&(t, _)| t != x).collect();
+                    let neg: Vec<(T, u64)> = rest.iter().map(|&(t, ct)| (t, ct.wrapping_neg() & m)).collect();
+                    let d = c.wrapping_sub(k) & m;
+                    // x == d - rest; -x == d - rest gives x == rest - d.
+                    let to = if cx == 1 {
+                        self.tm.mk_sum(w, neg, d)
+                    } else {
+                        self.tm.mk_sum(w, rest, d.wrapping_neg() & m)
+                    };
+                    map.entry(x).or_insert(to);
+                    continue;
+                }
                 if ts.len() != 2 {
                     continue;
                 }
@@ -1170,7 +1223,7 @@ impl Ctx {
             }
         }
         if map.is_empty() {
-            return false;
+            return (goal, false);
         }
         let mut g = goal;
         for _ in 0..4 {
@@ -1180,16 +1233,37 @@ impl Ctx {
             }
             g = n;
             if self.tm.is_true(g) {
-                return true;
+                break;
             }
         }
-        false
+        (g, long && g != goal)
     }
 
-    /// A symbol or a read of memory: a term replaced as a whole (see `under_equalities`)
+    /// A symbol or a read of memory: a term replaced as a whole (see `equal_form`)
     /// rather than one whose parts may be.
     fn is_leaf(&self, t: T) -> bool {
         matches!(self.tm.node(t), Node::Sym(_) | Node::Load(..))
+    }
+
+    /// Does the goal become true once what the assumed conditions say outright is put in
+    /// (`equal_form`)?
+    #[cfg(test)]
+    fn under_equalities(&mut self, goal: T) -> bool {
+        let (g, _) = self.equal_form(goal);
+        self.tm.is_true(g)
+    }
+
+    /// Number of distinct subterms of a term (up to a few thousand).
+    fn nodes(&self, t: T) -> usize {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if seen.len() > 4096 || !seen.insert(x) {
+                continue;
+            }
+            Prover::push_children(self.tm.node(x), &mut stack);
+        }
+        seen.len()
     }
 
     /// Number of distinct reads of memory in a term (up to a few thousand nodes).
@@ -3063,6 +3137,56 @@ mod tests {
         let pick = ctx.tm.ite(wz, a, b);
         let g = ctx.tm.eq(pick, a);
         assert!(!ctx.under_equalities(g));
+    }
+
+    /// An equality of a sum of several terms puts in, for a symbol or read in it once that no
+    /// other term of the sum contains, the rest of the sum (an object's address as the
+    /// binary's frame gives it): a read there is the read at that address, and not the one
+    /// a byte off.  A symbol that another term of the sum reads through is not replaced.
+    #[test]
+    fn equalities_of_longer_sums() {
+        let mut ctx = Ctx::new(Limits::default());
+        let sp = ctx.tm.sym("sp", 32);
+        let n = ctx.tm.sym("n", 32);
+        let a = ctx.tm.sym("a", 32);
+        // sp - a - 8*n == 0x30
+        let m = crate::term::mask(32);
+        let eight = ctx.tm.konst(32, 8);
+        let n8 = ctx.tm.mul(n, eight);
+        let s = ctx.tm.mk_sum(32, vec![(sp, 1), (a, m), (n8, m)], 0);
+        let k = ctx.tm.konst(32, 0x30);
+        let rel = ctx.tm.eq(s, k);
+        ctx.pc.push(rel);
+        let reads = |ctx: &mut Ctx, off: u64| {
+            let pa = ctx.tm.add_const(a, 8);
+            let fr = ctx.tm.sub(sp, n8);
+            let pb = ctx.tm.add_const(fr, (0x28u64.wrapping_neg() + off) & m);
+            let la = ctx.tm.load(0, pa, 4);
+            let lb = ctx.tm.load(0, pb, 4);
+            ctx.tm.eq(la, lb)
+        };
+        let g = reads(&mut ctx, 0);
+        assert!(ctx.under_equalities(g));
+        assert!(ctx.check(g).is_ok());
+        let g = reads(&mut ctx, 1);
+        assert!(!ctx.under_equalities(g));
+        assert!(matches!(ctx.check(g), Err(Some(_))));
+        // b + mem[b] - c == 0: b is in another term, c is replaced by b + mem[b].
+        let mut ctx = Ctx::new(Limits::default());
+        let b = ctx.tm.sym("b", 32);
+        let c = ctx.tm.sym("c", 32);
+        let lbb = ctx.tm.load(0, b, 4);
+        let s = ctx.tm.mk_sum(32, vec![(b, 1), (lbb, 1), (c, m)], 0);
+        let zero = ctx.tm.konst(32, 0);
+        let rel = ctx.tm.eq(s, zero);
+        ctx.pc.push(rel);
+        let bl = ctx.tm.add(b, lbb);
+        let g = ctx.tm.eq(c, bl);
+        assert!(ctx.under_equalities(g));
+        let one = ctx.tm.add_const(bl, 1);
+        let g = ctx.tm.eq(c, one);
+        assert!(!ctx.under_equalities(g));
+        assert!(matches!(ctx.check(g), Err(Some(_))));
     }
 
     /// A read after stores through pointers of unknown target yields what a plain byte array
