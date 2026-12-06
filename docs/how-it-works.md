@@ -270,7 +270,16 @@ first test; its
 result is not compared when every call is an expression statement (the
 binary's callers then get an unknown value where the result would be); and
 when it still differs on its own it is verified again through its callers
-with its code followed on both sides (`as called from ...`). This is sound
+with its code followed on both sides (`as called from ...`), also where it
+is not proved within the budget after its calls, compared as calls, differed
+in an argument only (clang drops the parameters every caller passes the same
+constant to and passes the next argument in their place, so that compared
+under the source's signature it passes the wrong register on). A parameter
+the function never uses (but for discarding it, `(void)p;`) is not compared
+where a call to it is compared as a call, and the function is verified for
+any value of it; if it is passed on the stack after every parameter the
+function uses, the function must leave that stack word alone, and the
+caller's data there survives the call (clang does not pass such an argument). This is sound
 because each caller is itself verified to pass what the source passes, and
 nothing else can reach the function: the function's line therefore lists its
 callers among what it rests on (`modulo c: MISMATCH` when a caller is not

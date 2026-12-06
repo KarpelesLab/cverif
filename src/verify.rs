@@ -3121,6 +3121,41 @@ fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>
     }
 }
 
+/// Whether parameter `i` of function `f` is one its body never uses, in a function only
+/// its translation unit can call (`c::callers::Callers::unused_params`).
+///
+/// Such an argument is not compared where a call to the function is compared as a call,
+/// and the function is verified for any value of it.  Sound: the source function does the
+/// same whatever the argument is (it never reads it), and the proof of the binary's code
+/// of the function covers every value of the register or stack word that carries it,
+/// since nothing is assumed of the parameter (not even what the callers pass); so whatever
+/// the binary's caller leaves there, the call does what the source's call does.  (clang
+/// drops such an argument: `compile_scope_func_lambda_param`'s last parameter, read only
+/// by an `assert`, is never passed.)  A callee whose own result is "as called from its
+/// callers" is followed in them, not compared as a call, so nothing rests on this there.
+fn unused_param(env: &CEnv, f: u32, i: usize) -> bool {
+    (env.callers.unused_params.get(f as usize)).is_some_and(|u| u.get(i).copied().unwrap_or(false))
+}
+
+/// The function of the program the call event `ev` calls, when it is one with internal
+/// linkage that only its translation unit can call and the binary has it under its own
+/// name, as a local symbol: the one function of that name with a body.
+fn called_private(job: &Job, ev: &Event) -> Option<u32> {
+    if ev.asm.is_some() {
+        return None;
+    }
+    let p = job.prog;
+    let mut defs = (p.funcs.iter().enumerate()).filter(|(_, g)| g.body.is_some() && *g.name == *ev.name);
+    let (Some((f, _)), None) = (defs.next(), defs.next()) else {
+        return None;
+    };
+    let local = job.env.func_addr[f]
+        .and_then(|a| job.image.func_at(a))
+        .is_some_and(|s| !s.global);
+    (local && job.env.callers.private.get(f).copied().unwrap_or(false) && !job.env.clones.contains_key(&(f as u32)))
+        .then_some(f as u32)
+}
+
 fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let sp = m.regs[13];
     esc.sp = Some(sp);
@@ -3130,9 +3165,13 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
         Some(map) if map.pos.len() == ev.args.len() => map.pos.iter().map(|&p| p == DROPPED).collect(),
         _ => vec![false; ev.args.len()],
     };
+    let callee = called_private(job, ev);
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
         if dropped[i] {
             // (Checked where the entry point was chosen: see `CallMap::beyond_literal`.)
+            continue;
+        }
+        if callee.is_some_and(|f| unused_param(job.env, f, i)) {
             continue;
         }
         let Some(loc) = loc else {
@@ -3290,8 +3329,14 @@ fn after_call(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &mut Machine, ev: &Eve
             }));
         }
         None => {
-            for loc in call_locs(ctx, ev, job.call_map.borrow().as_ref()).into_iter().flatten() {
-                match loc {
+            let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
+            // (A function of the program that never uses its last parameters leaves the
+            // stack words that would carry them alone: see `verify_function`.)
+            let callee = called_private(job, ev);
+            let keep = |i: usize| callee.is_some_and(|f| unused_param(job.env, f, i));
+            let kept = (0..locs.len()).rev().take_while(|&i| keep(i)).count();
+            for loc in locs[..locs.len() - kept].iter().flatten() {
+                match *loc {
                     ArgLoc::Stack(off) => stack_words.push(off),
                     ArgLoc::Stack64(off) => stack_words.extend([off, off + 4]),
                     _ => {}
@@ -7156,9 +7201,20 @@ fn with_culprit(mut o: FuncOutcome, first: &Option<String>) -> FuncOutcome {
         // (the reason without its counterexample)
         let why = why.split(" for ").next().unwrap_or(why);
         let why: String = why.chars().take(200).collect();
-        d.push_str(&format!("; calls compared first: {why}"));
+        d.push_str(&format!("{CALLS_COMPARED}{why}"));
     }
     o
+}
+
+/// How the detail of a `BOUNDED` result introduces the failure of the attempt that compared
+/// calls as calls (see `with_culprit`).
+const CALLS_COMPARED: &str = "; calls compared first: ";
+
+/// Whether the attempt that compared calls as calls found the binary passing another value
+/// to a call than the source does (the calls themselves in step): what a function compiled
+/// for its callers with another calling convention shows (see `private_conventions`).
+fn argument_differed(status: &Status) -> bool {
+    matches!(status, Status::Bounded(d) if d.split(CALLS_COMPARED).nth(1).is_some_and(|w| w.starts_with("argument ")))
 }
 
 /// Callees followed one after the other before every callee is followed.
@@ -7427,6 +7483,8 @@ fn verify_attempt(
             .collect()
     };
     let mut places = all_locs.into_iter();
+    // (the parameter each word of `stack_args` carries)
+    let mut stack_owner: Vec<usize> = Vec::new();
     for (i, &ty) in f.ty.params.iter().enumerate() {
         if Some(i) == dropped {
             let w = prog.bits(ty);
@@ -7444,6 +7502,7 @@ fn verify_attempt(
                 Word::Stack(off) => {
                     let s = ctx.named_sym(&format!("stk{off}"), 32);
                     stack_args.push((off, s));
+                    stack_owner.push(i);
                     s
                 }
             })
@@ -7503,6 +7562,11 @@ fn verify_attempt(
     {
         let mut said = Vec::new();
         for (i, set) in given.iter().enumerate() {
+            // (A parameter the function never uses is verified for any value: a call
+            // compared as a call does not compare it, see `unused_param`.)
+            if unused_param(env, fid, i) {
+                continue;
+            }
             let name = || {
                 f.locals
                     .get(i)
@@ -7570,6 +7634,16 @@ fn verify_attempt(
                 stack_args.push((off, s));
                 args.push(s);
             }
+        }
+    }
+    // The stack words at the end of the incoming arguments that carry parameters the
+    // function never uses are not its own (see `unused_param`): a caller that does not pass
+    // them (clang) keeps its own data there, so the function is held to leave them alone,
+    // like the caller's frame above them, and a call to it compared as a call keeps them.
+    if !sym.global && dropped.is_none() && !f.variadic_def {
+        while stack_owner.last().is_some_and(|&i| unused_param(env, fid, i)) {
+            stack_owner.pop();
+            stack_args.pop();
         }
     }
     let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre);
@@ -10250,6 +10324,12 @@ pub(crate) fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
 /// * a caller differs: the difference stands;
 /// * otherwise the function is inconclusive, since a difference in the convention and a
 ///   wrong function cannot be told apart.
+///
+/// A function not proved within the budget whose calls, compared as calls, differed in an
+/// argument (`argument_differed`) is verified through its callers the same way, and only
+/// becomes proved: if a caller is not proved it keeps its own result.  (Whatever the trigger,
+/// the result comes from proofs of the callers with the function's code followed on both
+/// sides, which rest on nothing the function's own attempt found.)
 fn private_conventions(
     prog: &Program,
     image: &Image,
@@ -10262,10 +10342,18 @@ fn private_conventions(
     let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
     for i in 0..todo.len() {
         let fid = todo[i];
-        let Status::Mismatch(why) = &outs[i].report.status else {
-            continue;
+        // (A function not proved within the budget whose calls, compared as calls, differed
+        // only in an argument is looked at the same way: clang drops the parameters that
+        // every caller passes the same constant to and moves the others down, so that
+        // compared under the source's signature it passes the wrong register on, and
+        // following its callees instead runs out of budget.  Its result is replaced only if
+        // every caller is then proved; otherwise it stays what it was.)
+        let bounded = argument_differed(&outs[i].report.status);
+        let why = match &outs[i].report.status {
+            Status::Mismatch(why) => why.clone(),
+            _ if bounded => String::new(),
+            _ => continue,
         };
-        let why = why.clone();
         let local = env.func_addr[fid as usize]
             .and_then(|a| image.func_at(a))
             .is_some_and(|s| !s.global);
@@ -10305,6 +10393,9 @@ fn private_conventions(
         let again = run_jobs(&callers, opts.jobs, |c| {
             guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &follow))
         });
+        if bounded && !again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+            continue;
+        }
         if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
             continue;
         }

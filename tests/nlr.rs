@@ -227,6 +227,66 @@ fn internal_function_given_narrow_values() {
     }
 }
 
+/// Internal functions clang compiles with another calling convention (`convention.c`, in the
+/// shape of MicroPython's `emit_write_bytecode_byte_obj` and
+/// `compile_scope_func_lambda_param`).  `put_obj`, whose two constant parameters clang drops
+/// (its last argument is passed second), is proved as called from its callers also where
+/// following its callees on its own runs out of budget; `param`, whose last parameter is only
+/// discarded and not passed, is compared as a call in `params` without it, the stack word that
+/// would carry it left to the caller.  A caller passing another value, and a `param` that uses
+/// the parameter, are not proved.
+#[test]
+fn internal_function_with_another_convention() {
+    let src = corpus("convention.c");
+    let proved = |r: &Report, f: &str| r.funcs.iter().all(|x| x.name != f || x.status == Status::Proved);
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check_only_with(&build(&src, config, 0), &src, &[], 1_500);
+        for f in ["put_byte", "put_obj", "load_obj", "load_small", "param", "params"] {
+            assert!(proved(&r, f), "{config:?}: {f}\n{}", describe(&r));
+        }
+        if config[0] == "clang" {
+            let params = r.funcs.iter().find(|f| f.name == "params").unwrap();
+            assert!(
+                params.modulo.iter().any(|m| m.0 == "param"),
+                "{config:?}: the call is compared as a call: {:?}",
+                params.modulo
+            );
+            let param = r.funcs.iter().find(|f| f.name == "param").unwrap();
+            assert!(
+                param.given.as_deref().is_some_and(|g| !g.contains("last")),
+                "{config:?}: verified for any value of the unused parameter: {:?}",
+                param.given
+            );
+        }
+        let r = check_only_with(&build(&src, config, 1), &src, &[], 1_500);
+        assert!(
+            !proved(&r, "load_small")
+                && r.funcs
+                    .iter()
+                    .all(|x| x.name != "put_obj" || x.status != Status::Proved),
+            "{config:?} mutant 1\n{}",
+            describe(&r)
+        );
+        let r = check(&build(&src, config, 3), &src);
+        assert!(
+            matches!(status(&r, "param"), Status::Mismatch(_)),
+            "{config:?} mutant 3\n{}",
+            describe(&r)
+        );
+        // (Mutant 2 differs only for values no caller passes: proved as called from `params`.)
+        let r = check(&build(&src, config, 2), &src);
+        let param = r.funcs.iter().find(|f| f.name == "param").unwrap();
+        assert!(
+            param.status != Status::Proved || param.given.as_deref().is_some_and(|g| g.contains("as called from")),
+            "{config:?} mutant 2\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// Internal functions whose callers test the argument against zero on the way to the call
 /// (`nonzero.c`): verified for nonzero values, which a binary that differs only at zero
 /// passes; a difference at another value, or at zero where a caller assigns the local after

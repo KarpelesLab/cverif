@@ -65,6 +65,46 @@ pub struct Callers {
     /// removes it), so it is not compared, and the binary's callers are verified with an
     /// unknown value in the result register after the call.
     pub result_unused: Vec<bool>,
+    /// Per parameter of a `private` function: the body never mentions it, but for
+    /// discarding it (`(void)p;`).  Its value makes no difference to what the function does,
+    /// so the compiler need not pass it (clang drops such an argument, and a caller then
+    /// leaves whatever it had in that register or stack slot).  The function is verified
+    /// for any value of it (no caller's value is assumed), and a call to it compared as a
+    /// call does not compare the argument.
+    pub unused_params: Vec<Vec<bool>>,
+}
+
+/// Whether the expression mentions local `l` other than in `(void)l`.
+fn mentions(e: &Expr, l: u32) -> bool {
+    match &e.kind {
+        EK::Local(x) => *x == l,
+        EK::Cast(x) if e.ty == super::ast::VOID && matches!(&x.kind, EK::Load(y) if matches!(y.kind, EK::Local(_))) => {
+            false
+        }
+        EK::Compound { var, .. } | EK::Alloca(_, _, Some(var)) if *var == l => true,
+        _ => e.children().into_iter().any(|c| mentions(c, l)),
+    }
+}
+
+/// The parameters of function `f` that its body never mentions (see `Callers::unused_params`).
+fn unused_params(prog: &Program, f: usize) -> Vec<bool> {
+    let func = &prog.funcs[f];
+    let Some(body) = &func.body else {
+        return vec![false; func.nparams];
+    };
+    if !func.asm_blocks.is_empty() || func.variadic_def {
+        return vec![false; func.nparams];
+    }
+    (0..func.nparams as u32)
+        .map(|l| {
+            !body.exprs().any(|e| mentions(e, l))
+                && !body.blocks.iter().any(|b| {
+                    b.ops
+                        .iter()
+                        .any(|op| matches!(&op.kind, OpKind::Init { var, .. } if *var == l))
+                })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -600,6 +640,15 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         below,
         nonzero,
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
+        unused_params: (0..n)
+            .map(|i| {
+                if eligible[i] {
+                    unused_params(prog, i)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect(),
         private: eligible,
         callers,
     }
