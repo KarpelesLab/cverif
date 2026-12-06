@@ -1064,7 +1064,13 @@ impl Ctx {
         // the plain facts now begin with stays settled; the others are looked at again.)
         if plain != self.settled_for {
             if plain.starts_with(&self.settled_for) {
-                self.settled.retain(|_, v| v.is_some());
+                // (Copied out rather than thinned in place: a table thinned again and again
+                // fills with the marks of removed entries, and then rehashes at every few
+                // insertions.)
+                self.settled = std::mem::take(&mut self.settled)
+                    .into_iter()
+                    .filter(|(_, v)| v.is_some())
+                    .collect();
             } else {
                 self.settled.clear();
             }
@@ -1166,7 +1172,7 @@ impl Ctx {
                 Verdict::Unknown => Err(None),
             };
         }
-        let mut all = self.pc.clone();
+        let mut all = self.pc_and_room();
         let has_model = self.ub.iter().any(|u| self.model.contains(u));
         if !has_model {
             all.extend_from_slice(&self.ub);
@@ -1183,7 +1189,7 @@ impl Ctx {
         // standard's conditions alone are only given a short try before the model is used.
         // (Same answers as below, except that the model may be relied on where the
         // standard's conditions would have needed a long search to suffice.)
-        let mut every = self.pc.clone();
+        let mut every = self.pc_and_room();
         every.extend_from_slice(&self.ub);
         if !self.prover.ranges_imply(&self.tm, &all, goal) && self.prover.ranges_imply(&self.tm, &every, goal) {
             let strict = self.prover.prove_capped(&mut self.tm, &all, goal, MODEL_SHORT_TRY);
@@ -1210,7 +1216,7 @@ impl Ctx {
         if !self.model_consistent() {
             return strict;
         }
-        let mut all = self.pc.clone();
+        let mut all = self.pc_and_room();
         all.extend_from_slice(&self.ub);
         match self.prover.prove(&mut self.tm, &all, goal) {
             Verdict::Proved => {
@@ -1485,7 +1491,7 @@ impl Ctx {
         {
             return ok;
         }
-        let mut all = self.pc.clone();
+        let mut all = self.pc_and_room();
         all.extend_from_slice(&self.ub);
         let f = self.tm.fals();
         let ok = matches!(self.prove_in("model_consistent", &all, f), Verdict::Refuted(_));
@@ -1874,7 +1880,7 @@ impl Ctx {
                     // no-undefined-behaviour assumptions that do not multiply or divide, kept
                     // if the others hold for it too.  Those are as costly to the prover as
                     // their products, and most inputs satisfy them.)
-                    let mut cheap = self.pc.clone();
+                    let mut cheap = self.pc_and_room();
                     cheap.extend(self.ub.iter().copied().filter(|&u| !self.arithmetic(u)));
                     match self.prove_in("follow_model", &cheap, other) {
                         Verdict::Refuted(env) => {
@@ -2855,8 +2861,16 @@ impl Ctx {
     /// How an access of `na` bytes at `a` relates to one of `nb` bytes at `b`, as far as ranges
     /// of linear terms under what the path and the standard's conditions say show it (see
     /// `ranges::overlap`): no term is built and the solver is not asked.
+    /// A copy of the path condition with room for the conditions for defined behaviour (that
+    /// most questions add to it).
+    fn pc_and_room(&self) -> Vec<T> {
+        let mut v = Vec::with_capacity(self.pc.len() + self.ub.len());
+        v.extend_from_slice(&self.pc);
+        v
+    }
+
     fn layout(&mut self, (a, na): (T, u32), (b, nb): (T, u32)) -> crate::ranges::Overlap {
-        let mut facts = self.pc.clone();
+        let mut facts = self.pc_and_room();
         facts.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
         self.prover.ranges_overlap(&self.tm, &facts, (a, na), (b, nb))
     }

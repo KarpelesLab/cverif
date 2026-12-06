@@ -25,6 +25,9 @@ pub struct CEnv<'a> {
     pub rom: Vec<(u32, Vec<u8>)>,
     /// The address ranges `rom` covers, merged: [start, end).
     pub rom_ranges: Vec<(u32, u32)>,
+    /// The bytes `rom` covers exactly (no gap closed), as sorted disjoint ranges [start, end):
+    /// what `in_rom` looks up, instead of walking every entry of `rom`.
+    rom_cover: Vec<(u64, u64)>,
     /// Where a store through a pointer cannot land: the read-only segments of the image
     /// that hold constants (no object of the program that may be modified lives in one),
     /// and the constants elsewhere.
@@ -190,6 +193,7 @@ impl CEnv<'_> {
             str_addr,
             rom,
             rom_ranges,
+            rom_cover: _,
             no_store,
             ro_segments,
             rw_segments,
@@ -1958,6 +1962,7 @@ impl<'a> CEnv<'a> {
             str_addr,
             rom: Vec::new(),
             rom_ranges: Vec::new(),
+            rom_cover: Vec::new(),
             no_store: Vec::new(),
             ro_segments: Vec::new(),
             rw_segments: Vec::new(),
@@ -2052,6 +2057,18 @@ impl<'a> CEnv<'a> {
             .map(|(a, b)| (*a, a + b.len() as u32))
             .collect();
         ranges.sort_unstable();
+        let mut cover: Vec<(u64, u64)> = (self.rom.iter())
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(a, b)| (*a as u64, *a as u64 + b.len() as u64))
+            .collect();
+        cover.sort_unstable();
+        self.rom_cover.clear();
+        for (lo, hi) in cover {
+            match self.rom_cover.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => self.rom_cover.push((lo, hi)),
+            }
+        }
         self.rom_ranges.clear();
         // (A gap that a writable segment meets may hold an object the program stores to: an
         // object file with a section per object can place a small one between two constants.)
@@ -2262,10 +2279,11 @@ impl<'a> CEnv<'a> {
         None
     }
 
+    /// Is `addr` one of the bytes of an entry of `rom`?  (`rom_cover` is their union.)
     fn in_rom(&self, addr: u32) -> bool {
-        self.rom
-            .iter()
-            .any(|(b, d)| addr >= *b && ((addr - b) as usize) < d.len())
+        let addr = addr as u64;
+        let i = self.rom_cover.partition_point(|r| r.0 <= addr);
+        i > 0 && addr < self.rom_cover[i - 1].1
     }
 
     /// Value of never-written memory as seen by the C program.

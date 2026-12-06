@@ -486,6 +486,13 @@ struct Job<'a> {
     used_at: std::cell::RefCell<BTreeSet<u32>>,
     /// Names given to several addresses (see `CEnv::one_name`) under which a call was compared.
     one_name_used: std::cell::RefCell<BTreeSet<String>>,
+    /// By name of a called function: the one function of the program of that name with a
+    /// body, if there is exactly one (see `called_private`), as found the first time.
+    body_by_name: std::cell::RefCell<HashMap<String, Option<usize>>>,
+    /// `frame_depth(image, entry)`, once computed (it reads the function's code).
+    frame_depth: std::cell::OnceCell<i64>,
+    /// By name: whether the program has a function of that name (as found the first time).
+    has_func: std::cell::RefCell<HashMap<String, bool>>,
     /// Library routines the image has code for and no source, whose meaning some path relied
     /// on (see `library`).
     lib_used: std::cell::RefCell<BTreeSet<String>>,
@@ -2103,7 +2110,7 @@ fn bind_dangling(
         let name = name.trim_start_matches('&');
         let sp0 = job.regs[13];
         let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
-        let depth = frame_depth(job.image, job.entry);
+        let depth = *job.frame_depth.get_or_init(|| frame_depth(job.image, job.entry));
         let fits = |ctx: &mut Ctx, d: i64| -> Option<T> {
             if d + size as i64 > top
                 || d < -depth
@@ -2826,7 +2833,7 @@ fn bind_from_bits(
         // stack pointer, when the one at the call is not a known distance from the entry's.
         let depth = match esc.sp.and_then(|sp| ctx.tm.const_diff(sp, sp0)) {
             Some(d) => -(d as u32 as i32 as i64),
-            None => frame_depth(job.image, job.entry),
+            None => *job.frame_depth.get_or_init(|| frame_depth(job.image, job.entry)),
         }
         .min(FRAME_SPAN as i64);
         if top - (obj.size as i64) < -depth {
@@ -3234,10 +3241,21 @@ fn called_private(job: &Job, ev: &Event) -> Option<u32> {
         return None;
     }
     let p = job.prog;
-    let mut defs = (p.funcs.iter().enumerate()).filter(|(_, g)| g.body.is_some() && *g.name == *ev.name);
-    let (Some((f, _)), None) = (defs.next(), defs.next()) else {
-        return None;
-    };
+    // (The program does not change while the function is verified: the walk over every
+    // function of the program is made once per name.)
+    let known = job.body_by_name.borrow().get(&ev.name).copied();
+    let f = match known {
+        Some(f) => f,
+        None => {
+            let mut defs = (p.funcs.iter().enumerate()).filter(|(_, g)| g.body.is_some() && *g.name == *ev.name);
+            let f = match (defs.next(), defs.next()) {
+                (Some((f, _)), None) => Some(f),
+                _ => None,
+            };
+            job.body_by_name.borrow_mut().insert(ev.name.clone(), f);
+            f
+        }
+    }?;
     let local = job.env.func_addr[f]
         .and_then(|a| job.image.func_at(a))
         .is_some_and(|s| !s.global);
@@ -5832,7 +5850,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // translation unit): its callers may rely on the registers its code does not
                 // touch.  (The code analysed is the code this call reaches: two routines may
                 // share a name.  A weak one may be replaced by another at link time.)
-                let keeps = match (p.funcs.iter().any(|f| *f.name == *base_name(&name)), called) {
+                let base = base_name(&name);
+                let known = job.has_func.borrow().get(base).copied();
+                let has = known.unwrap_or_else(|| {
+                    let has = p.funcs.iter().any(|f| *f.name == *base);
+                    job.has_func.borrow_mut().insert(base.to_string(), has);
+                    has
+                });
+                let keeps = match (has, called) {
                     (true, Some(addr)) if !job.image.meta.weak_funcs.contains(&name) => *job
                         .asm_keeps
                         .borrow_mut()
@@ -7767,6 +7792,9 @@ fn verify_attempt(
         used: Default::default(),
         used_at: Default::default(),
         one_name_used: Default::default(),
+        body_by_name: Default::default(),
+        frame_depth: Default::default(),
+        has_func: Default::default(),
         lib_used: Default::default(),
         call_map: Default::default(),
         result_unused,
