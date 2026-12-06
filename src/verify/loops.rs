@@ -3675,7 +3675,25 @@ fn build_cut_in(
                     if !matches!(view, View::Same | View::Zext | View::Sext) {
                         continue;
                     }
+                    // (A constant at the first arrival only where the second shows another
+                    // constant, each the expression's value there exactly: a load of constant
+                    // data, a character of a string the path read from a table, which no
+                    // fact holding the same value at every arrival can describe.  One
+                    // constant alone matches any expression of that value on the path.  Only
+                    // a guess, checked at every arrival like any other.)
                     if ctx.tm.as_const(mv1[i]).is_some() {
+                        let moved = match (&ev2, &mv2) {
+                            (Some(e2), Some(m2)) => {
+                                ctx.tm.as_const(m2[i]).is_some()
+                                    && m2[i] != mv1[i]
+                                    && apply_view(ctx, v1, view, w) == Some(mv1[i])
+                                    && e2[k].and_then(|v| apply_view(ctx, v, view, w)) == Some(m2[i])
+                            }
+                            _ => false,
+                        };
+                        if moved && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
+                            l.cands.push(Cand::Val(k, view));
+                        }
                         continue;
                     }
                     // (Or not the same term: the binary computed the address another way, a
