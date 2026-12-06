@@ -120,6 +120,11 @@ fn unchanged_rerun_is_served_from_the_cache() {
         "{:?}",
         content(&first)
     );
+    // How long each function took is recorded, for the next run to start the long ones first.
+    let costs = std::fs::read_to_string(d.join("cache").join("costs")).expect("costs recorded");
+    for f in ALL {
+        assert!(costs.lines().any(|l| l.starts_with(&format!("{f}\t"))), "{f}: {costs}");
+    }
     let second = check(&image, &[], &opts);
     assert_eq!(cached(&second), ALL);
     assert_eq!(content(&first), content(&second));

@@ -466,6 +466,41 @@ impl<'a> Cache<'a> {
         self.dir.join(format!("{key}.result"))
     }
 
+    /// How long each function took, by name, in the last run that recorded it
+    /// (`record_costs`): an estimate for scheduling, never part of a result.
+    pub(crate) fn costs(&self) -> std::collections::HashMap<String, u64> {
+        let text = std::fs::read_to_string(self.dir.join("costs")).unwrap_or_default();
+        let mut lines = text.lines();
+        if lines.next() != Some("cverif-costs 1") {
+            return Default::default();
+        }
+        lines
+            .filter_map(|l| {
+                let (name, ms) = l.rsplit_once('\t')?;
+                Some((unesc(name), ms.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// Record how long the functions took (in milliseconds; a result reused from the cache
+    /// carries the time it took when it was made), keeping what is recorded of the others.
+    pub(crate) fn record_costs<'n>(&self, took: impl Iterator<Item = (&'n str, u64)>) {
+        let mut costs = self.costs();
+        for (name, ms) in took {
+            costs.insert(name.to_string(), ms);
+        }
+        let mut costs: Vec<_> = costs.into_iter().collect();
+        costs.sort();
+        let mut o = String::from("cverif-costs 1\n");
+        for (name, ms) in costs {
+            let _ = writeln!(o, "{}\t{ms}", esc(&name));
+        }
+        let tmp = self.dir.join(format!("costs.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, o).is_ok() {
+            let _ = std::fs::rename(&tmp, self.dir.join("costs"));
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<Entry> {
         let text = std::fs::read_to_string(self.path(key)).ok()?;
         parse(&text)

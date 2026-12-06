@@ -9447,7 +9447,7 @@ fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl 
 fn run_largest_first<R: Send>(
     items: &[u32],
     jobs: usize,
-    size: impl Fn(u32) -> u32,
+    size: impl Fn(u32) -> u64,
     work: impl Fn(u32) -> R + Sync,
 ) -> Vec<R> {
     let mut order: Vec<u32> = (0..items.len() as u32).collect();
@@ -9887,12 +9887,33 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
         o
     };
+    // The time each function is expected to take, so that the long ones are started first:
+    // what it took in the last run that kept its results in the cache, or else in proportion
+    // to its size.  (Only the order changes: each function is verified on its own.)
+    let costs = cache.as_ref().map(|c| c.costs()).unwrap_or_default();
+    let known = |fid: u32| costs.get(&*prog.funcs[fid as usize].name).copied();
+    let (millis, size) = (todo.iter())
+        .filter_map(|&f| Some((known(f)?, code_size(image, &env, f) as u64)))
+        .fold((0, 0), |(m, s), (fm, fs)| (m + fm, s + fs));
+    let estimate = |fid: u32| match known(fid) {
+        // (In thousandths of a millisecond, for the sizes to be told apart.)
+        Some(ms) => ms * 1000,
+        None if millis > 0 && size > 0 => code_size(image, &env, fid) as u64 * millis * 1000 / size,
+        None => code_size(image, &env, fid) as u64,
+    };
     let (mut outs, contracts) = std::thread::scope(|s| {
         let contracts = concurrent.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
-        let outs = run_largest_first(&todo, opts.jobs, |fid| code_size(image, &env, fid), one);
+        let outs = run_largest_first(&todo, opts.jobs, estimate, one);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts.or(first))
     });
+    if let Some(c) = &cache {
+        c.record_costs(
+            todo.iter()
+                .zip(&outs)
+                .map(|(&f, o)| (&*prog.funcs[f as usize].name, o.report.millis as u64)),
+        );
+    }
     if let Some(outcomes) = contracts {
         record_library(prog, &mut env, &library, outcomes);
         for o in &mut outs {

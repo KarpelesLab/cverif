@@ -253,9 +253,18 @@ result cut short by the time limit, a `MISMATCH` or an `INCONCLUSIVE`. A reused 
 marked `(cached)` in the report and `"cached": true` in the JSON. `--explain` and `--dump`
 bypass the cache.
 
-On the [MicroPython firmware](micropython.md), a second run takes 8 s instead of 57 s (`-j 4`). The key
-errs on the side of proving again: a change to any type, or to any data byte of the image,
-invalidates every entry, and code that moves is proved again. `tests/cache.rs` checks that a
+The outcomes of the library contracts (whether the program's own `memcpy`, `memmove`,
+`memset` or `strlen` is the library's) are kept as well, under a key that covers the tool,
+the options and the whole source. The cache also records how long each function took
+(`DIR/costs`, by name): the next run starts the functions expected to take longest first,
+so that one started last does not keep the others waiting. This changes only the order.
+
+On the [MicroPython firmware](micropython.md) (`-Os`, `-j 8`), a second run takes 1.6 s instead of 18 s. The key
+errs on the side of proving again: a change to any type, to any data byte of the image, or to
+where any line of the source is (a line added anywhere, even a comment) invalidates every entry,
+a change to a function invalidates every function that may reach it (on MicroPython, a
+one-token change leaves about a fifth of the results reusable, since most functions call
+through pointers and so depend on the whole program), and code that moves is proved again. `tests/cache.rs` checks that a
 changed code byte, source token, callee, initialiser or option invalidates exactly the entries
 it should, and that a damaged entry is not taken for a result.
 
