@@ -282,3 +282,70 @@ fn cuts_do_not_hide_differences_clang_m0plus_ropi_os() {
 fn cuts_do_not_hide_differences_clang_m0plus_ropi_o2() {
     cuts_do_not_hide_differences(&CLANG_M0PLUS_ROPI, "-O2");
 }
+
+/// A retry loop that hands the address of a local (`recid`) to external code on some of its
+/// paths only: GCC 13.3's code of Trezor One 1.14.3's `zkp_ecdsa_sign_digest`, checked in as
+/// assembly (tests/corpus/joins_expose).  With cut points at its joins, an arrival found the
+/// local visible to external code after earlier arrivals of the same round had refuted
+/// candidates of the stack cell that holds it; the cell's candidates were replaced, and the
+/// refutations, applied to the new list by their old indices, removed candidates that were not
+/// there (#41: "removal index (is 5) should be < len (is 1)", an internal error).  The function
+/// must get a verdict of its own, and mutants must still be rejected.
+#[test]
+fn a_local_exposed_after_refutations_is_no_internal_error() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/joins_expose");
+    let src = dir.join("src.c");
+    let text = std::fs::read_to_string(dir.join("sign-gcc13.s")).unwrap();
+    // (text, replacement): each must be a MISMATCH.
+    let mutants: &[(&str, &str)] = &[
+        // Signing is taken to have failed when it succeeded, and the other way round.
+        (
+            "cmp     r0, #1\n        beq     .L_signed",
+            "cmp     r0, #0\n        beq     .L_signed",
+        ),
+        // The byte of the recovery id passed to the check is the next one.
+        ("ldrb    r0, [sp, #20]", "ldrb    r0, [sp, #21]"),
+        // The recovery id is stored through `pby` as two bytes.
+        ("strb    r3, [r10]", "strh    r3, [r10]"),
+    ];
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("joins_expose");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut items = vec![(None, text.clone())];
+    for (k, &(from, to)) in mutants.iter().enumerate() {
+        assert_eq!(text.matches(from).count(), 1, "mutant {k} ({from:?})");
+        items.push((Some(k), text.replace(from, to)));
+    }
+    let mut bad = Vec::new();
+    for (mutant, text) in items {
+        let tag = mutant.map_or("orig".to_string(), |k| format!("m{k}"));
+        let asm = out.join(format!("sign-{tag}-{}.s", std::process::id()));
+        let obj = asm.with_extension("o");
+        std::fs::write(&asm, text).unwrap();
+        let built = toolchain::run_or_skip(
+            Command::new("arm-none-eabi-gcc").args(["-c", "-o"]).arg(&obj).arg(&asm),
+            "arm-none-eabi-gcc",
+        );
+        if built.is_none() {
+            return;
+        }
+        let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        opts.joins = true;
+        opts.only = vec!["sign_digest".to_string()];
+        let r = verify(&prog, &image, &opts);
+        let f = func(&r, "sign_digest");
+        let detail = f.status.detail();
+        let ok = match mutant {
+            None => matches!(f.status, Status::Proved | Status::Bounded(..)),
+            Some(_) => matches!(f.status, Status::Mismatch(..)),
+        };
+        if !ok || detail.contains("internal error") {
+            bad.push(format!("{tag}: sign_digest is {} {detail}", f.status.label()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

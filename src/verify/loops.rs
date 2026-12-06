@@ -2554,9 +2554,11 @@ fn two_term(ctx: &mut Ctx, t: T, dt: i64, cv: &[T], dc: &[Option<i64>], n: usize
 }
 
 /// Cover the binary's cells of an exposed local with locations that hold the object's bytes.
-fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) {
+/// Returns the locations whose candidates were replaced.
+fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) -> Vec<usize> {
     m_cover.add(m_locs, sp0, e.at, e.size);
-    for l in m_locs.iter_mut() {
+    let mut replaced = Vec::new();
+    for (i, l) in m_locs.iter_mut().enumerate() {
         if let Place::Mem { base, off, size } = l.place
             && base == sp0
             && off >= e.at
@@ -2564,8 +2566,32 @@ fn expose(m_locs: &mut Vec<Loc>, m_cover: &mut Cover, sp0: T, e: &ExposedLocal) 
         {
             l.cands = vec![Cand::Obj(e.base, off - e.at)];
             l.active = 0;
+            replaced.push(i);
         }
     }
+    replaced
+}
+
+/// Carry one more local object across the cut point as visible to external code, found at an
+/// arrival (`expose`): the relation grows, so every segment is explored again.
+///
+/// The refutations this round recorded for the binary's locations whose candidates `expose`
+/// replaced are dropped: they name candidates by their index in the list that was replaced, and
+/// applied to the new list they would remove the wrong ones or ones that do not exist (#41: an
+/// internal error).  Sound: what the dropped refutations said was about candidates that are
+/// gone; the new candidate was not checked at the arrivals before this one, but a relation that
+/// grew has every segment explored again from it (`grew`), and each arrival there checks it.
+fn expose_at_arrival(cut: &mut Cut, sp0: T, e: ExposedLocal) {
+    let mut m_cover = Cover::default();
+    for l in &cut.m_locs {
+        if let Place::Mem { base, off, size } = l.place {
+            m_cover.0.entry(base).or_default().extend(off..off + size as i64);
+        }
+    }
+    let replaced = expose(&mut cut.m_locs, &mut m_cover, sp0, &e);
+    cut.fail_m.retain(|(i, _)| !replaced.contains(i));
+    cut.exposed.push(e);
+    cut.grew = true;
 }
 
 /// A location of the source that holds the address of a local no external code has seen yet
@@ -2797,7 +2823,7 @@ fn build_cut_in(
         }
     }
     for e in &exposed {
-        expose(&mut m_locs, &mut m_cover, job.regs[13], e);
+        let _ = expose(&mut m_locs, &mut m_cover, job.regs[13], e);
     }
     // Values at the first and second arrival.
     let cv1: Vec<T> = c_locs.iter().map(|l| c_read(ctx, job, &c1.mem, l.place)).collect();
@@ -4016,15 +4042,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             align,
             name,
         };
-        let mut m_cover = Cover::default();
-        for l in &cut.m_locs {
-            if let Place::Mem { base, off, size } = l.place {
-                m_cover.0.entry(base).or_default().extend(off..off + size as i64);
-            }
-        }
-        expose(&mut cut.m_locs, &mut m_cover, job.regs[13], &e);
-        cut.exposed.push(e);
-        cut.grew = true;
+        expose_at_arrival(cut, job.regs[13], e);
     }
     // An object the relation carries as visible to external code that this path has not
     // handed out yet (it is at a loop head before the first call that sees it): bound here to
@@ -4135,15 +4153,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     {
                         cut.m_locs[mi].cands.push(rel);
                     }
-                    let mut m_cover = Cover::default();
-                    for l in &cut.m_locs {
-                        if let Place::Mem { base, off, size } = l.place {
-                            m_cover.0.entry(base).or_default().extend(off..off + size as i64);
-                        }
-                    }
-                    expose(&mut cut.m_locs, &mut m_cover, job.regs[13], &e);
-                    cut.exposed.push(e);
-                    cut.grew = true;
+                    expose_at_arrival(cut, job.regs[13], e);
                     return Ok(());
                 }
                 if may_point_private_besides(ctx, cvals[i], &exposed) {
