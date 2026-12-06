@@ -38,6 +38,104 @@ struct LoadByte {
     val: Vec<Lit>,
 }
 
+/// A set of term ids for one walk over a cone at a time: a stamp per term instead of a hash
+/// set (the walks of `try_candidates` and `focus_vars` visit up to hundreds of thousands of
+/// terms per query).  `start` empties it in constant time.
+#[derive(Default)]
+struct Marks {
+    stamp: Vec<u32>,
+    epoch: u32,
+}
+
+impl Marks {
+    /// An empty set, for term ids below `n`.
+    fn start(&mut self, n: usize) {
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Add `t`; false if it was there already.
+    #[inline]
+    fn insert(&mut self, t: T) -> bool {
+        let s = &mut self.stamp[t as usize];
+        if *s == self.epoch {
+            return false;
+        }
+        *s = self.epoch;
+        true
+    }
+}
+
+/// Where the bytes of read-only memory are (`Prover::rom`), for looking up one byte without
+/// walking every entry: an image made of an object file has a section per function and per
+/// constant, and candidates read memory a byte at a time.
+#[derive(Default)]
+struct RomIndex {
+    /// (address, length) of each entry of the list the index was made for.
+    sig: Vec<(u32, usize)>,
+    /// Disjoint address ranges [start, end), in order, each with the position in the list of
+    /// the first entry that holds all of it (where entries overlap, the first one is read).
+    spans: Vec<(u64, u64, u32)>,
+}
+
+impl RomIndex {
+    /// Make the index describe `rom` (unless it already does).
+    fn refresh(&mut self, rom: &[(u32, Vec<u8>)]) {
+        if self.sig.len() == rom.len() && self.sig.iter().zip(rom).all(|(s, r)| s.0 == r.0 && s.1 == r.1.len()) {
+            return;
+        }
+        self.sig.clear();
+        self.sig.extend(rom.iter().map(|r| (r.0, r.1.len())));
+        self.spans.clear();
+        // A sweep over the ends of the entries: between two consecutive ends, the entries
+        // that hold an address are the same for every address, and the first of them is read.
+        let mut ends: Vec<(u64, bool, u32)> = Vec::with_capacity(2 * rom.len());
+        for (i, (base, d)) in rom.iter().enumerate() {
+            if !d.is_empty() {
+                ends.push((*base as u64, true, i as u32));
+                ends.push((*base as u64 + d.len() as u64, false, i as u32));
+            }
+        }
+        ends.sort_unstable();
+        let mut open: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for k in 0..ends.len() {
+            let (at, starts, i) = ends[k];
+            if starts {
+                open.insert(i);
+            } else {
+                open.remove(&i);
+            }
+            let next = ends.get(k + 1).map_or(at, |e| e.0);
+            if let Some(&first) = open.first()
+                && next > at
+            {
+                match self.spans.last_mut() {
+                    Some(last) if last.1 == at && last.2 == first => last.1 = next,
+                    _ => self.spans.push((at, next, first)),
+                }
+            }
+        }
+    }
+
+    /// The byte at `addr` of the first entry of `rom` that holds it: what walking the list
+    /// finds.  `rom` must be the list of the last `refresh`.
+    fn byte(&self, rom: &[(u32, Vec<u8>)], addr: u64) -> Option<u8> {
+        let i = self.spans.partition_point(|s| s.0 <= addr);
+        let &(_, end, at) = self.spans.get(i.checked_sub(1)?)?;
+        if addr >= end {
+            return None;
+        }
+        let (base, d) = &rom[at as usize];
+        Some(d[(addr - *base as u64) as usize])
+    }
+}
+
 /// Solvers with fewer variables decide every query on all of them (see `focus_vars`).
 const FOCUS_MIN_VARS: usize = 2_000;
 
@@ -138,6 +236,10 @@ pub struct Prover {
     extra_props: u64,
     /// The last scratch prover, kept for its memory (see `Prover::rebuilt`).
     spare: Option<Box<Prover>>,
+    /// The terms visited by the walk in progress (see `Marks`).
+    marks: Marks,
+    /// Where the bytes of `rom` are (see `RomIndex`).
+    rom_index: RomIndex,
 }
 
 /// What certification of UNSAT answers has done so far (see `Prover::certified`).
@@ -263,6 +365,8 @@ impl Prover {
         keep!(
             bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache, ne_cache
         );
+        // (Its stamps are kept: a new epoch empties the set.)
+        p.marks = old.marks;
         let (mut vars, mut terms) = old.rec_spare;
         vars.clear();
         terms.clear();
@@ -326,6 +430,8 @@ impl Prover {
             extra_props: 0,
             sat_calls: 0,
             spare: None,
+            marks: Marks::default(),
+            rom_index: RomIndex::default(),
         }
     }
 
@@ -874,6 +980,23 @@ impl Prover {
     }
 
     pub fn blast(&mut self, tm: &mut Terms, root: T) -> Vec<Lit> {
+        self.blast_lit(tm, root);
+        self.bits[&root].clone()
+    }
+
+    /// `blast(tm, root)[0]`, without copying the bits out.
+    fn blast_lit(&mut self, tm: &mut Terms, root: T) -> Lit {
+        if !self.bits.contains_key(&root) {
+            self.blast_new(tm, root);
+        }
+        if let Some(r) = self.rec.last_mut() {
+            r.1.push(root);
+        }
+        self.bits[&root][0]
+    }
+
+    /// The translation of `blast` for a term not translated yet.
+    fn blast_new(&mut self, tm: &mut Terms, root: T) {
         let mut stack = vec![root];
         let mut missing = Vec::new();
         while let Some(&t) = stack.last() {
@@ -914,10 +1037,6 @@ impl Prover {
             self.bits.insert(t, b);
             stack.pop();
         }
-        if let Some(r) = self.rec.last_mut() {
-            r.1.push(root);
-        }
-        self.bits[&root].clone()
     }
 
     fn load_byte(&mut self, tm: &mut Terms, mem: u32, addr: T) -> Vec<Lit> {
@@ -1653,9 +1772,9 @@ impl Prover {
         }
         let mut lits = Vec::with_capacity(key.len() + 1);
         for &a in &key {
-            lits.push(self.blast(tm, a)[0]);
+            lits.push(self.blast_lit(tm, a));
         }
-        let g = self.blast(tm, goal)[0];
+        let g = self.blast_lit(tm, goal);
         lits.push(!g);
         let trace = env_flag(&TRACE, "CVERIF_TRACE");
         if env_flag(&TRACE_ASSUME, "CVERIF_TRACE_ASSUME") {
@@ -1759,17 +1878,17 @@ impl Prover {
     /// The solver variables of the query's cone: those of the circuit of every term it is
     /// made of (see `circ`).  None when they are most of the solver's (deciding on every
     /// variable then costs about the same), or the solver is small.
-    fn focus_vars(&self, tm: &Terms, key: &[T], goal: T) -> Option<Vec<u32>> {
+    fn focus_vars(&mut self, tm: &Terms, key: &[T], goal: T) -> Option<Vec<u32>> {
         let total = self.sat.num_vars() as usize;
         if total < FOCUS_MIN_VARS {
             return None;
         }
-        let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
+        self.marks.start(tm.len());
         let mut stack: Vec<T> = key.to_vec();
         stack.push(goal);
         let mut vars = Vec::new();
         while let Some(t) = stack.pop() {
-            if !seen.insert(t) {
+            if !self.marks.insert(t) {
                 continue;
             }
             if let Some((vs, ts)) = self.circ.get(&t) {
@@ -1881,7 +2000,8 @@ impl Prover {
     /// bytes read from read-only memory are forced to the image's contents.
     fn try_candidates(&mut self, tm: &Terms, assumptions: &[T], goal: T, cone: &mut usize) -> Option<Env> {
         // Symbols and loads in the cone of the query.
-        let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
+        self.marks.start(tm.len());
+        let mut seen = 0usize;
         let mut stack: Vec<T> = assumptions.to_vec();
         stack.push(goal);
         let mut syms: Vec<(u32, u8)> = Vec::new();
@@ -1889,9 +2009,10 @@ impl Prover {
         let mut size = 0usize;
         let mut hard = 0usize;
         while let Some(t) = stack.pop() {
-            if !seen.insert(t) {
+            if !self.marks.insert(t) {
                 continue;
             }
+            seen += 1;
             let w = tm.width(t) as usize;
             match tm.node(t) {
                 Node::Sym(id) => syms.push((*id, tm.width(t))),
@@ -1910,18 +2031,16 @@ impl Prover {
                 _ => w,
             };
             Self::push_children(tm.node(t), &mut stack);
-            if seen.len() > 200_000 {
+            if seen > 200_000 {
                 *cone = usize::MAX;
                 return None;
             }
         }
         *cone = size;
         let rom = std::mem::take(&mut self.rom);
-        let rom_byte = |addr: u64| -> Option<u8> {
-            let addr = u32::try_from(addr).ok()?;
-            rom.iter()
-                .find_map(|(base, d)| d.get(addr.checked_sub(*base)? as usize).copied())
-        };
+        self.rom_index.refresh(&rom);
+        let index = &self.rom_index;
+        let rom_byte = |addr: u64| -> Option<u8> { index.byte(&rom, addr) };
         let mut found = None;
         'cands: for (ci, c) in self.cands.iter_mut().enumerate() {
             if let Some(seed) = c.seed {
@@ -2014,7 +2133,7 @@ impl Prover {
         if found.is_none() && !syms.is_empty() && hard > 0 && self.probe_now() {
             // Multiplications and divisions are where the solver struggles to find models and
             // where evaluating is cheapest by comparison; elsewhere the solver is as quick.
-            let probes = (200_000 / seen.len().max(1)).min(256) as u32;
+            let probes = (200_000 / seen.max(1)).min(256) as u32;
             self.probe_tries += 1;
             self.probe_round = self.probe_round.wrapping_add(1);
             'probes: for k in 0..probes {
@@ -2305,6 +2424,57 @@ impl Prover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index of read-only memory reads every byte as walking the list does (the first
+    /// entry that holds it), with entries apart, adjacent, empty, overlapping, at the top of
+    /// the address space, and after the list changed.
+    #[test]
+    fn rom_index_reads_as_the_list() {
+        let walk = |rom: &[(u32, Vec<u8>)], a: u64| {
+            let a = u32::try_from(a).ok()?;
+            rom.iter()
+                .find_map(|(base, d)| d.get(a.checked_sub(*base)? as usize).copied())
+        };
+        let lists: Vec<Vec<(u32, Vec<u8>)>> = vec![
+            vec![],
+            vec![
+                (0x100, vec![1, 2, 3]),
+                (0x103, vec![4]),
+                (0x200, vec![]),
+                (0x80, vec![5, 6]),
+            ],
+            vec![(0x100, vec![1, 2, 3, 4]), (0x102, vec![7, 8, 9])],
+            vec![(u32::MAX - 1, vec![1, 2]), (0, vec![3])],
+            vec![(0x10, vec![9; 8]), (0x10, vec![8; 2])],
+        ];
+        // And lists of entries placed at random, many overlapping.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut random: Vec<Vec<(u32, Vec<u8>)>> = Vec::new();
+        for _ in 0..200 {
+            let n = next(12) as usize;
+            random.push(
+                (0..n)
+                    .map(|_| {
+                        let len = next(40) as usize;
+                        (next(0x200) as u32, (0..len).map(|_| next(256) as u8).collect())
+                    })
+                    .collect(),
+            );
+        }
+        let mut index = RomIndex::default();
+        for rom in lists.iter().chain(lists.iter().rev()).chain(&random) {
+            index.refresh(rom);
+            for a in (0..0x210u64).chain(u32::MAX as u64 - 3..u32::MAX as u64 + 3) {
+                assert_eq!(index.byte(rom, a), walk(rom, a), "{rom:?} at {a:#x}");
+            }
+        }
+    }
 
     fn valid(tm: &mut Terms, p: &mut Prover, g: T) -> bool {
         matches!(p.prove(tm, &[], g), Verdict::Proved)
