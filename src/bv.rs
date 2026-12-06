@@ -1972,6 +1972,44 @@ impl Prover {
                 break;
             }
         }
+        // A goal that two values differ (`!(x - y == c)`, as when an object of the source is
+        // about to be identified with a place in the binary's frame, see `can_bind`): a model
+        // whose symbol `x` is moved to where the equality holds may still satisfy every
+        // assumption.  Such an assignment is checked as every candidate is (the read-only
+        // bytes forced, every assumption and the goal evaluated exactly), so whether it is
+        // a counterexample does not depend on how it was made.
+        if found.is_none()
+            && let Some((lhs, wants, targets)) = Self::rebind_targets(tm, goal)
+        {
+            let w = tm.width(lhs);
+            let m = crate::term::mask(w);
+            for ci in 0..self.cands.len() {
+                for (&(x, id, cx), &c) in targets.iter().flat_map(|t| wants.iter().map(move |c| (t, c))) {
+                    let base = &mut self.cands[ci];
+                    let now = tm.eval_in(x, &base.env, &mut base.memo);
+                    let lv = tm.eval_in(lhs, &base.env, &mut base.memo);
+                    // lhs = cx*x + rest, and cx is its own inverse (1 or -1).
+                    let rest = lv.wrapping_sub(cx.wrapping_mul(now)) & m;
+                    let want = cx.wrapping_mul(c.wrapping_sub(rest)) & m;
+                    if want == now {
+                        continue;
+                    }
+                    let mut env = base.env.clone();
+                    env.syms.insert(id, want);
+                    let mut memo = FxHashMap::default();
+                    if !rom.is_empty() && !Self::fix_rom(tm, &loads, &mut env, &mut memo, &rom_byte) {
+                        continue;
+                    }
+                    if assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) & 1 == 1)
+                        && tm.eval_in(goal, &env, &mut memo) & 1 == 0
+                    {
+                        self.rom = rom;
+                        self.remember_with(env.clone(), memo);
+                        return Some(env);
+                    }
+                }
+            }
+        }
         // Nothing known fits: probe a few more pseudo-random assignments, sized by the cone.
         if found.is_none() && !syms.is_empty() && hard > 0 && self.probe_now() {
             // Multiplications and divisions are where the solver struggles to find models and
@@ -2049,6 +2087,100 @@ impl Prover {
         let c = self.cands.remove(ci);
         self.cands.insert(0, c);
         Some(env)
+    }
+
+    /// For a goal on a linear term and a constant (`lhs == c`, `lhs <u c`, `c <u lhs`, or the
+    /// negation of one): `lhs`, values of it for which the goal is false, and the symbols `x`
+    /// of `lhs` taken once or negated (`lhs = cx*x + rest`, `cx` 1 or -1), newest first, at
+    /// most two: the ones a candidate may be moved along to make the goal false (see
+    /// `try_candidates`).
+    #[allow(clippy::type_complexity)]
+    fn rebind_targets(tm: &Terms, goal: T) -> Option<(T, Vec<u64>, Vec<(T, u32, u64)>)> {
+        let (atom, pos) = match *tm.node(goal) {
+            Node::Not(e) => (e, false),
+            _ => (goal, true),
+        };
+        let (lhs, wants) = match *tm.node(atom) {
+            Node::Eq(l, r) => {
+                let c = tm.as_const(r)?;
+                let m = crate::term::mask(tm.width(l));
+                // Equal is false one off; unequal is false at c.
+                (l, if pos { vec![c.wrapping_add(1) & m] } else { vec![c] })
+            }
+            Node::Ult(l, r) if tm.as_const(r).is_some() => {
+                let c = tm.as_const(r)?;
+                // l < c is false at c; l >= c is false below c.
+                if !pos && c == 0 {
+                    return None;
+                }
+                (l, if pos { vec![c] } else { vec![c - 1, 0] })
+            }
+            Node::Ult(l, r) if tm.as_const(l).is_some() => {
+                let c = tm.as_const(l)?;
+                let m = crate::term::mask(tm.width(r));
+                // c < r is false at c; r <= c is false above c.
+                if !pos && c >= m {
+                    return None;
+                }
+                (r, if pos { vec![c] } else { vec![c + 1, m] })
+            }
+            _ => return None,
+        };
+        let w = tm.width(lhs);
+        if w > 64 {
+            return None;
+        }
+        let m = crate::term::mask(w);
+        let mut out: Vec<(T, u32, u64)> = match tm.node(lhs) {
+            Node::Sym(id) => vec![(lhs, *id, 1)],
+            Node::Sum(ts, _) => ts
+                .iter()
+                .filter(|&&(_, k)| k == 1 || k == m)
+                .filter_map(|&(t, k)| match tm.node(t) {
+                    Node::Sym(id) => Some((t, *id, k)),
+                    _ => None,
+                })
+                .collect(),
+            _ => return None,
+        };
+        out.sort_by_key(|p| std::cmp::Reverse(p.0));
+        out.truncate(2);
+        (!out.is_empty()).then_some((lhs, wants, out))
+    }
+
+    /// Make the bytes the loads read agree with read-only memory under `env` (changing a byte
+    /// can move the address of another load, so a few rounds): false if it does not settle.
+    fn fix_rom(
+        tm: &Terms,
+        loads: &[(T, u32, T)],
+        env: &mut Env,
+        memo: &mut FxHashMap<T, u64>,
+        rom_byte: &dyn Fn(u64) -> Option<u8>,
+    ) -> bool {
+        for _ in 0..4 {
+            let mut changed = false;
+            for &(t, m, a) in loads {
+                if m >= crate::sym::UNINIT_EPOCH {
+                    continue;
+                }
+                let base = tm.eval_in(a, env, memo);
+                let amask = crate::term::mask(tm.width(a));
+                for i in 0..(tm.width(t) / 8) as u64 {
+                    let addr = base.wrapping_add(i) & amask;
+                    if let Some(actual) = rom_byte(addr)
+                        && env.mem.get(&(m, addr)).copied().unwrap_or(0) != actual
+                    {
+                        env.mem.insert((m, addr), actual);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return true;
+            }
+            memo.clear();
+        }
+        false
     }
 
     /// Does range reasoning alone (see `ranges`) show that the assumptions imply the goal?
@@ -2189,6 +2321,103 @@ mod tests {
         let rhs = tm.add(x, y);
         let g = tm.eq(lhs, rhs);
         p.prove(tm, &[], g)
+    }
+
+    /// A model moved along a symbol to where two values meet (see `rebind_targets`) is a
+    /// counterexample only where it satisfies every assumption: an object that can sit at the
+    /// place is shown to, and one whose alignment or distance from another pointer rules the
+    /// place out is still proved apart.
+    #[test]
+    fn rebound_candidates() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let sp = tm.sym("SP0", 32);
+        let x = tm.sym("&f.buf", 32);
+        let q = tm.sym("q", 32);
+        let low = |tm: &mut Terms, t: T, v: u64| {
+            let l = tm.extract(t, 0, 2);
+            let k = tm.konst(2, v);
+            tm.eq(l, k)
+        };
+        let (xa, spa) = (low(&mut tm, x, 0), low(&mut tm, sp, 0));
+        // x is 64 bytes or more away from q.
+        let d = tm.sub(x, q);
+        let d = tm.add_const(d, 63);
+        let k127 = tm.konst(32, 127);
+        let near = tm.ult(d, k127);
+        let far = tm.not(near);
+        let at = tm.add_const(sp, (-8i64) as u64);
+        let goal = tm.ne(x, at);
+        // A model of the assumptions for the candidates to start from.
+        let f = tm.fals();
+        assert!(matches!(p.prove(&mut tm, &[xa, spa, far], f), Verdict::Refuted(_)));
+        let calls = p.sat_calls;
+        match p.prove(&mut tm, &[xa, spa, far], goal) {
+            Verdict::Refuted(env) => {
+                let mut memo = FxHashMap::default();
+                for a in [xa, spa, far] {
+                    assert_eq!(tm.eval_in(a, &env, &mut memo), 1);
+                }
+                assert_eq!(tm.eval_in(goal, &env, &mut memo), 0);
+            }
+            v => panic!("{v:?}"),
+        }
+        assert_eq!(p.sat_calls, calls, "found among the candidates");
+        // Misaligned for the object, or too close to q: proved apart.
+        let spm = low(&mut tm, sp, 2);
+        assert!(matches!(p.prove(&mut tm, &[xa, spm], goal), Verdict::Proved));
+        let atq = tm.add_const(q, 8);
+        let here = tm.eq(sp, atq);
+        assert!(matches!(p.prove(&mut tm, &[xa, spa, far, here], goal), Verdict::Proved));
+    }
+
+    /// The values `rebind_targets` offers make each form of goal false, and the goals that
+    /// hold whatever the symbol is are still proved.
+    #[test]
+    fn rebind_values_falsify() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let y = tm.sym("y", 32);
+        let lhs = tm.sub(x, y);
+        let mut goals = Vec::new();
+        for c in [0u64, 1, 7, 0xffff_ffff] {
+            let k = tm.konst(32, c);
+            let (e, lt, gt) = (tm.eq(lhs, k), tm.ult(lhs, k), tm.ult(k, lhs));
+            for g in [e, lt, gt] {
+                goals.push(g);
+                goals.push(tm.not(g));
+            }
+        }
+        let mut shapes = 0;
+        for g in goals {
+            let Some((l, wants, targets)) = Prover::rebind_targets(&tm, g) else {
+                continue;
+            };
+            shapes += 1;
+            assert!(!targets.is_empty());
+            for v in wants {
+                // l is x - y (or its negation): y = 0, x = v (or -v) gives l == v.
+                let mut env = Env::default();
+                let Node::Sym(xi) = *tm.node(x) else { unreachable!() };
+                let mut memo = FxHashMap::default();
+                env.syms.insert(xi, v);
+                if tm.eval_in(l, &env, &mut memo) != v {
+                    env.syms.insert(xi, v.wrapping_neg() & 0xffff_ffff);
+                    memo.clear();
+                }
+                assert_eq!(tm.eval_in(l, &env, &mut memo), v);
+                assert_eq!(tm.eval_in(g, &env, &mut memo), 0, "{} at {v:#x}", tm.show(g));
+            }
+        }
+        assert!(shapes >= 12, "{shapes}");
+        // Every value of x - y satisfies x - y <= 0xffffffff: nothing to move to, and proved.
+        let mut p = Prover::new();
+        let all = tm.konst(32, 0xffff_ffff);
+        let g = tm.ult(all, lhs);
+        let g = tm.not(g);
+        let f = tm.fals();
+        let _ = p.prove(&mut tm, &[], f);
+        assert!(matches!(p.prove(&mut tm, &[], g), Verdict::Proved));
     }
 
     /// A renewed solver keeps the answers already given (they are about terms, whatever the
