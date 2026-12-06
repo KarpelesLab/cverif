@@ -3620,6 +3620,71 @@ fn skip_pure(job: &Job, events: &[Event], k: usize, name: &str, repeat: bool, ex
     }
 }
 
+/// Where the binary calls `name`, the source's next event `k` is a call of the same pure
+/// library function it may leave out (see `skippable`) with arguments other than the
+/// binary's, and a later one `j` of such calls, all of them so up to it, is one with the
+/// binary's arguments: `j`, which `CExec::commute_pure` may make come first.  GCC at -O2
+/// makes the two `strlen` calls of `nem_mosaicCompare` in the other order (Trezor One,
+/// OneKey).
+///
+/// Which event is taken decides only which comparisons are made, never that they hold: the
+/// binary's call is still matched with that event as with any other (its arguments, and the
+/// memory the callee sees, against the source's at that call, see `match_call`), and the
+/// result it returns is then the value of that call, a function of nothing else.  The
+/// events passed over stay, to be matched with the binary's later calls or left out as any
+/// other such call may be; that the order of these calls is not observable is
+/// `CExec::commute_pure`'s to establish.  (The arguments are asked of the solver only where
+/// they are not the same terms.)
+fn commute_target(ctx: &mut Ctx, job: &Job, m: &Machine, events: &[Event], k: usize, name: &str) -> Option<usize> {
+    if ctx.no_compare {
+        return None;
+    }
+    // (Arguments in r0 to r3, each a word.)
+    let plain = |ctx: &Ctx, ev: &Event| {
+        ev.args.len() <= 4
+            && ev.arg_masks.is_empty()
+            && !ev.fp.variadic
+            && ev.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
+    };
+    let usable =
+        |ctx: &Ctx, ev: &Event| ev.name == name && skippable(job, ev) && ev.escaped.is_empty() && plain(ctx, ev);
+    let first = events.get(k)?;
+    if !usable(ctx, first) {
+        return None;
+    }
+    let same_args = |ctx: &mut Ctx, ev: &Event, fast: bool| {
+        ev.args.iter().enumerate().all(|(i, &(v, signed))| {
+            let v = ctx.tm.resize(v, 32, signed);
+            v == m.regs[i]
+                || (!fast && {
+                    let e = ctx.tm.eq(v, m.regs[i]);
+                    ctx.check(e).is_ok()
+                })
+        })
+    };
+    if same_args(ctx, first, true) {
+        return None;
+    }
+    let mut run = k + 1;
+    while events
+        .get(run)
+        .is_some_and(|ev| skippable(job, ev) && ev.escaped.is_empty())
+    {
+        run += 1;
+    }
+    let cands: Vec<usize> = (k + 1..run).filter(|&j| usable(ctx, &events[j])).collect();
+    if cands.is_empty() {
+        return None;
+    }
+    if let Some(&j) = cands.iter().find(|&&j| same_args(ctx, &events[j], true)) {
+        return Some(j);
+    }
+    if same_args(ctx, first, false) {
+        return None;
+    }
+    cands.into_iter().find(|&j| same_args(ctx, &events[j], false))
+}
+
 /// The binary calls a library function whose value the source side computed itself (see
 /// `c::exec::library_value`): the call is that value.
 fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
@@ -4707,6 +4772,14 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         || name.starts_with("__")
                         || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
                     k = skip_pure(job, &cx.events, k, &name, repeat, expanded);
+                    // Calls of pure library functions the binary makes in another order (see
+                    // `commute_target`).
+                    if !repeat
+                        && !expanded
+                        && let Some(j) = commute_target(ctx, job, &m, &cx.events, k, &name)
+                    {
+                        cx.commute_pure(ctx, k, j);
+                    }
                 }
                 // (the callee reads its arguments: where it is the function the source calls
                 // here, those in the registers its words take, r0 to r3 otherwise)

@@ -6668,6 +6668,73 @@ impl<'a> CExec<'a> {
         None
     }
 
+    /// Make the event `j` come before the events `k..j`, which then each come one later:
+    /// the binary makes the calls of pure library functions in another order (GCC at -O2
+    /// computes `strlen(b)` before `strlen(a)`: Trezor One's `nem_mosaicCompare`).  Only where
+    /// every event of `k..=j` is a call of a pure library function made with nothing stored
+    /// between (the same counts of stores to world memory and to every private object when
+    /// each returned), reaching no local, and nothing else of the path is recorded between
+    /// them (no memory routine taken as an effect, volatile access, call that may return
+    /// twice or through a pointer, arrival at a loop head): then each was made over the same memory, and the order
+    /// in which such calls are made, which write nothing, is not observable.  (Whoever
+    /// matches the binary's calls with them still compares the arguments and the memory of
+    /// each: see `verify::commute_target`.)  Returns false, changing nothing, otherwise.
+    pub(crate) fn commute_pure(&mut self, ctx: &Ctx, k: usize, j: usize) -> bool {
+        if k >= j || j >= self.events.len() {
+            return false;
+        }
+        let range = k..=j;
+        let after = k + 1..=j;
+        let (Some(first), Some(last)) = (
+            self.pure_calls.iter().find(|c| c.0 == k),
+            self.pure_calls.iter().find(|c| c.0 == j),
+        ) else {
+            return false;
+        };
+        // What the calls can read, as `pure_again` takes it: world memory, and the private
+        // objects their arguments' addresses are computed from or that are exposed (none
+        // escaped).  Stores are counted, so none between the first's return and the last's
+        // is none between any two of them.
+        let mut regions: Vec<T> = Vec::new();
+        for e in &self.events[range.clone()] {
+            regions.extend(e.exposed.iter().filter_map(|x| ctx.region(x.base)));
+            for a in &e.args {
+                regions.extend(ctx.address_bases(a.0).into_iter().filter_map(|b| ctx.region(b)));
+            }
+        }
+        let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
+        if first.1 != last.1
+            || regions.iter().any(|r| count(&first.2, r) != count(&last.2, r))
+            || !range.clone().all(|i| self.pure_calls.iter().any(|c| c.0 == i))
+            || !self.events[range.clone()]
+                .iter()
+                .all(|e| e.escaped.is_empty() && e.asm.is_none())
+            || self.inline_mem.iter().any(|x| after.contains(&x.0))
+            || self.volatile.iter().any(|v| after.contains(&v.event))
+            || self.indirect.iter().any(|x| range.contains(&x.0))
+            || self.rt_snaps.iter().any(|x| range.contains(&x.0))
+            || self.rt_locals.iter().any(|x| range.contains(&x.0))
+            || self
+                .rt_ended
+                .iter()
+                .any(|x| range.contains(&x.0) || after.contains(&x.1))
+            || self.rt_open.iter().any(|x| range.contains(&x.0))
+            || self.cut_snaps.iter().any(|c| after.contains(&(c.nev as usize)))
+        {
+            return false;
+        }
+        self.events[range].rotate_right(1);
+        for c in &mut self.pure_calls {
+            c.0 = match c.0 {
+                i if i == j => k,
+                i if (k..j).contains(&i) => i + 1,
+                i => i,
+            };
+        }
+        self.pure_calls.sort_by_key(|c| c.0);
+        true
+    }
+
     /// What the C standard says of the result `r` of a call of the pure library function
     /// `name` (see `PURE_LIBRARY`) with arguments `args` (values `vals`), which the compiler of
     /// a hosted program folds the call with: `strlen(s) == 0` is `s[0] == 0`, `memcmp(p, "abcd",

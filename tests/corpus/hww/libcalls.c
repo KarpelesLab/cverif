@@ -231,3 +231,35 @@ int nem_mosaicCompare(const NEMMosaic *a, const NEMMosaic *b) {
   }
   return r;
 }
+
+/* Pure calls the binary makes in the other order, over memory nothing changed in between
+   (#39, as GCC at -O2 in nem_mosaicCompare); 12: the binary makes them so, which is the same
+   (proved); 13: it takes one result for the other; 14: it makes the second before a store
+   the source makes between them. */
+int lens(const char *a, const char *b) {
+#if MUTANT == 12 || MUTANT == 13
+  size_t lb = strlen(b);
+  size_t la = strlen(a);
+#else
+  size_t la = strlen(a);
+  size_t lb = strlen(b);
+#endif
+#if MUTANT == 13
+  return lb * 3 + la;
+#else
+  return la * 3 + lb;
+#endif
+}
+
+int lens_store(const char *a, const char *b, char *p) {
+#if MUTANT == 14
+  size_t lb = strlen(b);
+  size_t la = strlen(a);
+  *p = 0;
+#else
+  size_t la = strlen(a);
+  *p = 0;
+  size_t lb = strlen(b);
+#endif
+  return la * 3 + lb;
+}

@@ -1272,12 +1272,12 @@ fn comparisons_as_values() {
 /// terminator as `strcmp`, the length of a string in an array less than its size, `strnlen`
 /// at most its bound, `memcmp` of four bytes as a word, `memchr` writing nothing, `strncpy`
 /// and `memcpy` into a local writing their destination only, a `memcpy` of length 0 still
-/// called, and `strlen` called again by the loop GCC makes of a recursion on swapped
-/// arguments: proved, under the named assumptions where the library's choice matters.
-/// Comparing another byte, taking a non-empty string for a longer one, a bound within the
-/// literal, a bound of a trailing member, a `strnlen` taken below its bound, fewer bytes
-/// compared, a byte kept that the copy may write, a copy to another place and a recursion on
-/// other arguments are differences.
+/// called, `strlen` called again by the loop GCC makes of a recursion on swapped arguments,
+/// and (issue #39) pure calls made in the other order: proved, under the named assumptions
+/// where the library's choice matters.  Comparing another byte, taking a non-empty string for a longer one, a bound within the literal, a bound of a
+/// trailing member, a `strnlen` taken below its bound, fewer bytes compared, a byte kept that
+/// the copy may write, a copy to another place, a recursion on other arguments, results of
+/// pure calls exchanged or one made before a store are differences.
 #[test]
 fn library_calls_folded() {
     let src = corpus("libcalls.c");
@@ -1300,6 +1300,8 @@ fn library_calls_folded() {
         "verify_pin",
         "two_copies",
         "nem_mosaicCompare",
+        "lens",
+        "lens_store",
     ];
     let mutants = [
         (1, "cmp_empty"),
@@ -1313,6 +1315,8 @@ fn library_calls_folded() {
         (9, "verify_pin"),
         (10, "two_copies"),
         (11, "nem_mosaicCompare"),
+        (13, "lens"),
+        (14, "lens_store"),
     ];
     for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
         if !have(cc) {
@@ -1323,12 +1327,9 @@ fn library_calls_folded() {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = check(&build(cc, &src, &[opt]), &src);
             for name in good {
-                // (GCC at -O2 makes the two `strlen` calls of `nem_mosaicCompare` in the other
-                // order, which is not followed; clang's loop of `two_copies` calls
-                // `__aeabi_memcpy`, which the induction does not follow.)
-                if (name == "nem_mosaicCompare" && opt == "-O2" && cc.name != "clang")
-                    || (name == "two_copies" && cc.name == "clang")
-                {
+                // (clang's loop of `two_copies` calls `__aeabi_memcpy`, which the induction
+                // does not follow.)
+                if name == "two_copies" && cc.name == "clang" {
                     continue;
                 }
                 assert_eq!(
@@ -1362,6 +1363,14 @@ fn library_calls_folded() {
                     describe(&r)
                 );
             }
+            // Pure calls made in the other order: the same.
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=12"]), &src);
+            assert_eq!(
+                func(&r, "lens").status,
+                Status::Proved,
+                "{what} variant 12\n{}",
+                describe(&r)
+            );
         }
     }
 }

@@ -311,6 +311,16 @@ the result in any other way (`s[0] != 0` for `strlen(s) > 1`, three bytes
 compared for four, a test of another byte) is a `MISMATCH`; a trailing array
 member is not bounded, as compilers allow it to be used as a flexible one.
 
+Two such calls made with nothing stored in between, over the same memory, may
+be made in either order: GCC at `-O2` computes `strlen(b->namespace)` before
+`strlen(a->namespace)` in `nem_mosaicCompare`. Where the binary calls such a
+function with the arguments of a later one of these calls rather than the next,
+it is matched with that later call (its arguments and the memory it sees
+compared as for any call), and the calls it passed over wait for the binary's
+next calls. Not across a store the source makes between them, a call that
+reaches a local, or anything else the path records in between; a binary that
+takes one result for the other is a `MISMATCH`.
+
 None of these functions writes memory either, and the compiler relies on that
 too: a value it loaded before `strlen(url)` (the pointer `url` itself, read
 from a global) is used after the call, where the source reads it again. A call
