@@ -1854,6 +1854,9 @@ fn attempt_dirty(
                 break;
             }
         }
+        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            eprintln!("  segment {s} ran: {} paths, work {}", res.paths, ctx.work());
+        }
         results[s] = res;
         // Drop what was refuted, and explore again from the cut points whose relation changed.
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {

@@ -4291,7 +4291,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     let mut m_moved: Vec<(usize, T, i64)> = Vec::new();
     for (i, l) in cut.c_locs.iter().enumerate() {
         // Every candidate still standing is part of the relation (see `start_state`).
+        // (One that an arrival of this round refuted already is not asked again: it is
+        // dropped at the end of the round whatever the others say, and a round that drops
+        // something proves nothing.)
         for (n, cand) in l.cands.iter().enumerate() {
+            if cut.fail_c.contains(&(i, n)) {
+                continue;
+            }
             let ok = match (cand, expected(ctx, cand, &cvals, &evals, &dy, l.width())) {
                 (&Cand::Into(k, within), _) => match (ctx.private_split(cvals[i]), dyns.get(k)) {
                     (Some((b, off)), Some(&(d, _, size))) if b == d => {
@@ -4364,6 +4370,10 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         let got = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, l.place);
         mvals.push(got);
         for (n, cand) in l.cands.iter().enumerate() {
+            // (refuted already in this round, as above)
+            if cut.fail_m.contains(&(i, n)) {
+                continue;
+            }
             if let &Cand::Obj(base, off) = cand {
                 let Place::Mem { size, .. } = l.place else {
                     unreachable!("a cell of the frame")
@@ -4488,6 +4498,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         }
     }
     for (k, (e, want, at)) in cut.facts.iter().enumerate() {
+        if cut.fail_facts.contains(&k) {
+            continue;
+        }
         let (npc, nub) = (ctx.pc.len(), ctx.ub.len());
         let v = end.cx.eval_in(ctx, *at, e);
         let clean = ctx.pc.len() == npc && ctx.ub.len() == nub;
@@ -4512,6 +4525,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         }
     }
     for (k, &f) in cut.vfacts.iter().enumerate() {
+        if cut.fail_vfacts.contains(&k) {
+            continue;
+        }
         let c = vfact_cond(ctx, f, &cvals, &mvals);
         if !(ctx.tm.is_true(c) || ctx.implied(c)) {
             cut.fail_vfacts.insert(k);
@@ -6017,10 +6033,11 @@ fn attempt_in(
                     Err(e) => {
                         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                             eprintln!(
-                                "    {} path {:?}: {e:?} (revisited {:?}, watching {watch_blocks:x?})",
+                                "    {} path {:?}: {e:?} (revisited {:?}, watching {watch_blocks:x?}, copy miss {:x?})",
                                 if start.is_some() { "step" } else { "base case" },
                                 ctx.decisions,
-                                job.revisited.get()
+                                job.revisited.get(),
+                                job.copy_miss.get()
                             );
                         }
                         return Err(e);
