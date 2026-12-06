@@ -895,7 +895,7 @@ impl Ctx {
         let p0 = self.prover.counters().3;
         let r = self.check_inner(goal);
         let spent = self.prover.counters().3 - p0;
-        if spent > 1_000_000 {
+        if spent > crate::workprof::big_query() {
             let g = self.tm.show(goal);
             eprintln!(
                 "workprof: query at {}:{} took {} kprops ({:?}), {} path facts, {} ub; goal [{}] {}",

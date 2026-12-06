@@ -9,7 +9,8 @@
 //! Scopes: the phases (`induction`, `joins`), C expression evaluation (`c-eval`), machine
 //! instructions (`thumb-exec`), memory reads (`read@` the caller) and solver questions (`q@`
 //! the caller, with the answer).  Also printed: the number of new terms by scope and kind of
-//! node, each question that took more than a million propagations (with its assumptions under
+//! node, each question that took more than a million propagations (`CVERIF_WORKPROF_BIG`: another
+//! number) (with its assumptions under
 //! `CVERIF_WORKPROF_FACTS`, its goal in full under `CVERIF_WORKPROF_FULL`, as a list of shared
 //! nodes under `CVERIF_WORKPROF_DAG`), each read that built more than 200 terms, and under
 //! `CVERIF_WORKPROF_BT` (a build with debug information) where terms are made, sampled.
@@ -21,6 +22,17 @@ use std::sync::OnceLock;
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CVERIF_WORKPROF").is_some())
+}
+
+/// Propagations above which a question is printed (`CVERIF_WORKPROF_BIG`, default a million).
+pub fn big_query() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CVERIF_WORKPROF_BIG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000)
+    })
 }
 
 #[derive(Default)]
