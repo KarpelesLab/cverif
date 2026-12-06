@@ -83,3 +83,42 @@ int depth(const char *s) {
     }
     return q ? -1 : n;
 }
+
+/* Quotes of two kinds, one of them tripled, and comments outside them (the scan of
+   MicroPython's `mp_repl_continue_with_input`, reduced): gcc -O2 makes a copy of the loop
+   for each quote state and jumps between them half-way through iterations. */
+int quotes(const char *s) {
+    int q = 0, k = 0;
+    for (; *s; s++) {
+        if (*s == '\'') {
+            if (q == 0 && s[1] == '\'' && s[2] == '\'') {
+                s += 2;
+#if MUTANT == 7
+                q = 1;
+#else
+                q = 3;
+#endif
+            } else if (q == 3 && s[1] == '\'' && s[2] == '\'') {
+                s += 2;
+                q = 0;
+            } else if (q == 0 || q == 1) {
+#if MUTANT == 9
+                q = 1;
+#else
+                q = 1 - q;
+#endif
+            }
+        } else if (*s == '\\' && s[1] != 0) {
+            if (q != 0) {
+                s++;
+            }
+        } else if (q == 0 && *s == '#') {
+#if MUTANT == 8
+            k += 2;
+#else
+            k++;
+#endif
+        }
+    }
+    return q * 16 + k;
+}

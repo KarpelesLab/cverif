@@ -413,8 +413,9 @@ fn dotted_join_memcpy_mutants_are_rejected() {
 /// `tests/corpus/jump_threaded.c`: loops whose test gcc -O2 makes again at the end of some arms
 /// of the body, going on into the next iteration from there.  `depth` (a `switch` inside a
 /// loop, with a flag toggled by `q = !q`) is proved by every build; `skip_ws` (MicroPython's
-/// `skip_whitespace`) is not by gcc -O2, but none of their mutants is (copies of the loop head
-/// entered by jumps, `loops::Lazy::add_copy`, are only cut points like the others).
+/// `skip_whitespace`) and `quotes` (the scan of `mp_repl_continue_with_input`) are not by gcc
+/// -O2, but none of their mutants is (copies of the loop head entered by jumps,
+/// `loops::Lazy::add_copy`, are only cut points like the others).
 #[test]
 fn jump_threaded_is_proved() {
     let src = corpus("jump_threaded.c");
@@ -424,7 +425,7 @@ fn jump_threaded_is_proved() {
         };
         let r = check_src(&obj, &src, None);
         let mut bad = Vec::new();
-        for name in ["depth", "skip_ws"] {
+        for name in ["depth", "skip_ws", "quotes"] {
             let must = name == "depth" || c.name.ends_with("Os");
             let Some(f) = r.funcs.iter().find(|f| f.name == name) else {
                 bad.push(format!("{}: {name} not verified", c.name));
@@ -451,16 +452,21 @@ fn jump_threaded_is_proved() {
 /// The test of the newline arm reversed, a character skipped twice, a line continuation taken
 /// for `\` before a carriage return; the quote flag set rather than toggled, a `[` counted
 /// three, a `(` before a `"` counted two (the arm whose end gcc threads into the test of the
-/// next character).
+/// next character); in `quotes`, a triple quote that opens a single one, a `#` counted two,
+/// the single quote set rather than toggled.
 #[test]
 fn jump_threaded_mutants_are_rejected() {
     let src = corpus("jump_threaded.c");
-    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=6).map(move |n| (c, n))).collect();
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=9).map(move |n| (c, n))).collect();
     for_each(&items, |&(c, n)| {
         let Some(obj) = c.compile_src(&src, n) else {
             return Vec::new();
         };
-        let name = if n <= 3 { "skip_ws" } else { "depth" };
+        let name = match n {
+            1..=3 => "skip_ws",
+            4..=6 => "depth",
+            _ => "quotes",
+        };
         let r = check_src(&obj, &src, Some(name));
         let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
         match &f.status {
