@@ -110,6 +110,11 @@ database); what it changes is in
 So is `-ffp-contract=` (whether a floating-point `a * b + c` may be fused, with the
 compiler's default for the unit's language where nothing is recorded); see
 [floating-point.md](floating-point.md).
+`__ARM_FEATURE_CMSE` is 1 on an ARMv8-M core (Baseline, Mainline, v8.1-M, from the
+build attributes or `--cpu`), as GCC and clang define it, and 3 for a unit whose
+recorded options include `-mcmse` (the secure side of a TrustZone build); without
+recorded options (no `-g`) it is 1: give `-mcmse` to cverif (or have it in a
+compilation database) to read the sources as built with it.
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
@@ -276,7 +281,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--cpu`, `--fpu` | [The core](#the-core) |

@@ -2056,3 +2056,44 @@ fn compound_literal_lifetime() {
         }
     }
 }
+
+/// `__ARM_FEATURE_CMSE` is predefined as the compiler does: 1 on an ARMv8-M core, 3 when the
+/// unit records `-mcmse`, not at all on an older core.  A binary built with another value
+/// (the macro undefined or redefined on the command line) differs.
+#[test]
+fn cmse_feature_macro() {
+    let src = corpus("cmse_feature.c");
+    for cc in [&GCC_M33, &GCC_M23, &GCC_M4] {
+        if !have(cc) {
+            continue;
+        }
+        let v8m = cc.flags.iter().any(|f| f.ends_with("-m33") || f.ends_with("-m23"));
+        let mut builds: Vec<&[&str]> = vec![&["-Os", "-g"]];
+        if v8m {
+            builds.push(&["-Os", "-g", "-mcmse"]);
+        }
+        for flags in builds {
+            let what = format!("{:?} {flags:?}", cc.flags);
+            let r = check(&build(cc, &src, flags), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            if !v8m {
+                continue;
+            }
+            // The other value: what the record says is the value the source is read with.
+            let other = if flags.contains(&"-mcmse") {
+                "-D__ARM_FEATURE_CMSE=1"
+            } else {
+                "-D__ARM_FEATURE_CMSE=3"
+            };
+            for wrong in [&["-U__ARM_FEATURE_CMSE"][..], &["-U__ARM_FEATURE_CMSE", other][..]] {
+                let flags = [flags, wrong].concat();
+                let r = check(&build(cc, &src, &flags), &src);
+                let victim = if wrong.len() == 1 { "fault_pc" } else { "periph_read" };
+                let differs = matches!(func(&r, victim).status, Status::Mismatch(_));
+                assert!(differs, "{what} {wrong:?}\n{}", describe(&r));
+            }
+        }
+    }
+}

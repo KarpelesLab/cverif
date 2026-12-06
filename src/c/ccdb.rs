@@ -287,6 +287,10 @@ pub fn unit_options(args: &[String], dir: &Path) -> Result<UnitOptions, String> 
             u.hosted = Some(false);
         } else if a == "-fhosted" {
             u.hosted = Some(true);
+        } else if a == "-mcmse" {
+            // What the compiler predefines with it (it refuses `-mcmse` on any core but an
+            // ARMv8-M one), before every `-D` and `-U`, as a predefined macro is.
+            u.defines.insert(0, ("__ARM_FEATURE_CMSE".into(), Some("3".into())));
         } else if let Some(v) = a.strip_prefix("-ftrivial-auto-var-init=") {
             u.auto_var_init =
                 Some(super::AutoVarInit::parse(v).ok_or_else(|| format!("unknown -ftrivial-auto-var-init={v}"))?);

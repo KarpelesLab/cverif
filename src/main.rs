@@ -150,6 +150,9 @@ OPTIONS:
     -ffreestanding, -fhosted
                            Read the sources as a freestanding / hosted compilation
                            (__STDC_HOSTED__; default: what the image records, else hosted)
+    -mcmse                 Read the sources as built with -mcmse (__ARM_FEATURE_CMSE is 3).
+                           Default: what each unit's debug information records, else 1 on
+                           an ARMv8-M core (not defined on an older one)
     -ffp-contract=<off|on|fast>
                            Whether the compiler may contract a floating-point expression,
                            a * b + c into a fused multiply-add (within an expression only,
@@ -170,7 +173,7 @@ OPTIONS:
     --compile-commands <FILE>
                            A compilation database (compile_commands.json): each C file listed
                            is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
-                           -U, -include, -imacros, -std, -ffreestanding,
+                           -U, -include, -imacros, -std, -ffreestanding, -mcmse,
                            -ftrivial-auto-var-init, -ffp-contract and prefix maps of
                            its own command line (then the options above, which apply to
                            every file and come after them); .S and .s files listed are
@@ -477,6 +480,9 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .push(it.next().ok_or("--compile-commands needs a file")?.into()),
             "-ffreestanding" => a.copts.hosted = Some(false),
             "-fhosted" => a.copts.hosted = Some(true),
+            // Read every source as built with `-mcmse`: what the compiler then predefines,
+            // before every `-D` and `-U` (default: what each unit's debug information records).
+            "-mcmse" => a.copts.defines.insert(0, ("__ARM_FEATURE_CMSE".into(), "3".into())),
             s if s.starts_with("-ftrivial-auto-var-init=") => {
                 a.copts.auto_var_init = Some(
                     cverif::c::AutoVarInit::parse(&s["-ftrivial-auto-var-init=".len()..])

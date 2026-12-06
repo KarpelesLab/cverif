@@ -41,6 +41,10 @@ pub struct Target {
     pub auto_var_init: Option<super::AutoVarInit>,
     /// `-ffp-contract=` recorded (`-ffast-math` and `-Ofast` imply `fast`).
     pub fp_contract_flag: Option<super::FpContract>,
+    /// `-mcmse` recorded (the ARMv8-M security extension's secure-state code): `Some(true)`
+    /// when every unit that records its flags was built with it, `Some(false)` when they
+    /// record their flags and one was not, None when none records its flags.
+    pub cmse: Option<bool>,
 }
 
 impl Target {
@@ -76,7 +80,23 @@ impl Target {
         if self.hard_float {
             s.push_str(", hard float");
         }
+        if let Some(v) = self.feature_cmse() {
+            s.push_str(&format!(", __ARM_FEATURE_CMSE {v}"));
+        }
         s
+    }
+
+    /// The value of `__ARM_FEATURE_CMSE`, as GCC and clang predefine it: 1 for every ARMv8-M
+    /// core (Baseline, Mainline, v8.1-M), 3 when the unit was also built with `-mcmse`; not
+    /// defined for older cores.  Whether a unit was built with `-mcmse` is known only from its
+    /// recorded flags (the producer string of `-g`, or `-grecord-gcc-switches`): without them
+    /// it is read as built without, and `-D__ARM_FEATURE_CMSE=3` says otherwise.
+    pub fn feature_cmse(&self) -> Option<u32> {
+        let v8m = matches!(
+            self.arch.as_deref(),
+            Some("v8-M.baseline" | "v8-M.mainline" | "v8.1-M.mainline")
+        );
+        v8m.then_some(if self.cmse == Some(true) { 3 } else { 1 })
     }
 }
 
@@ -423,6 +443,11 @@ impl Target {
         if let Some(first) = inits.next() {
             self.auto_var_init = inits.all(|i| i == first).then_some(first);
         }
+        // `-mcmse`, as `-ffreestanding`: only if every unit that records its flags has it.
+        let mut recorded = producers.iter().filter(|p| p.contains(" -"));
+        if !flags.is_empty() {
+            self.cmse = Some(recorded.all(|p| p.split_whitespace().any(|f| f == "-mcmse")));
+        }
         // GCC names the language in the producer string even without -std: "GNU C99 ...".
         let std = std.or_else(|| {
             (producers.iter())
@@ -585,6 +610,9 @@ impl Target {
                 def("__ARM_ARCH_8M_MAIN__", &1);
             }
             _ => {}
+        }
+        if let Some(v) = self.feature_cmse() {
+            def("__ARM_FEATURE_CMSE", &v);
         }
         o
     }
