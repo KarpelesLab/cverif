@@ -91,9 +91,10 @@ pub struct Options {
     pub ct: crate::ct::Options,
     /// What the program and the command line mark, located in the image (set by `verify_with`).
     pub ct_spec: Option<std::sync::Arc<crate::ct::Spec>>,
-    /// (Set by the verifier.)  The library contracts (see `library_contracts`) are being
-    /// settled while the function is verified: the assumption about the program's library
-    /// functions is left to `settle_library`, once their outcome is known.
+    /// (Set by the verifier.)  The library contracts (see `library_contracts`) are settled
+    /// apart from the function (while it is verified, or for a result kept in the cache): the
+    /// assumption about the program's library functions is left to `settle_library`, once
+    /// their outcome is known.
     defer_library: bool,
     /// (Set by the verifier.)  The floating-point contraction plan the source is run with
     /// (`sym::CONTRACT_*`): a difference found without contraction is reported only if no
@@ -8930,8 +8931,25 @@ fn library_outcomes(
     // Each function is compared with the references in a fresh environment of its own,
     // so the functions are independent of each other: they are checked side by side and the
     // outcomes recorded in the order of the functions, as one after the other would.
+    // (Kept in the cache, under the same conditions as the results of functions, when there
+    // is one: see `cache::Contracts`.)
+    let store = match &opts.cache {
+        Some(dir) if opts.dump == 0 && !opts.certify && !opts.no_snan && opts.ct_spec.is_none() => {
+            crate::cache::Contracts::open(dir, prog, opts).ok()
+        }
+        _ => None,
+    };
     run_jobs_with(fids, opts.jobs, permits, |fid| {
-        library_contract(prog, fid, aliasing, opts)
+        if let Some(kept) = store.as_ref().and_then(|c| c.get(fid, aliasing)) {
+            return kept;
+        }
+        let (outcome, clocked) = library_contract(prog, fid, aliasing, opts);
+        if let Some(c) = &store
+            && !clocked
+        {
+            c.put(fid, aliasing, &outcome);
+        }
+        outcome
     })
 }
 
@@ -8975,14 +8993,16 @@ fn settle_library(r: &mut FuncReport, env: &CEnv) {
 }
 
 /// Whether the program's function `fid` is proved to be one of the library's reference
-/// routines of its name, and if not, how it differs from them.
+/// routines of its name, and if not, how it differs from them; and whether a time limit
+/// struck (the outcome then depends on the clock).
 fn library_contract(
     prog: &Program,
     fid: u32,
     aliasing: crate::c::exec::Aliasing,
     opts: &Options,
-) -> (bool, Vec<String>) {
+) -> ((bool, Vec<String>), bool) {
     let mut differs = Vec::new();
+    let mut clocked = false;
     let name = &*prog.funcs[fid as usize].name;
     for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
         if *which != name {
@@ -9025,15 +9045,16 @@ fn library_contract(
             ..opts.clone()
         };
         let r = verify_function(prog, &reference, &renv, fid, &o).report;
+        clocked |= r.status.detail().contains("time limit");
         match r.status {
-            Status::Proved if r.assumes.is_empty() => return (true, Vec::new()),
+            Status::Proved if r.assumes.is_empty() => return ((true, Vec::new()), clocked),
             Status::Mismatch(why) if name != "memcpy" && !LIBRARY_REFERENCE[i].1.is_empty() => {
                 differs.push(format!("the program's {name} differs from the library's ({why})"));
             }
             _ => {}
         }
     }
-    (false, differs)
+    ((false, differs), clocked)
 }
 
 /// A function GCC kept only as a clone with another interface (`f.isra.0`: a parameter
@@ -9623,16 +9644,20 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
         .collect();
     // The library contracts only bear on the assumptions results state (see
-    // `settle_library`), not on how a function is verified: without a cache, whose keys
-    // cover their outcome, they are checked while the functions are (on threads of their own,
-    // so that they are not queued behind the functions), and each result is completed once
-    // they are settled.  (Not with a single thread, which is asked for one thing at a time.)
+    // `settle_library`), not on how a function is verified: they are checked while the
+    // functions are (on threads of their own, so that they are not queued behind the
+    // functions), and each result is completed once they are settled.  (Not with a single
+    // thread, which is asked for one thing at a time: there they are checked first.)  With a
+    // cache, results are kept as they are before they are completed, and completed the same
+    // way when they are reused: whether a key fits does not depend on the contracts.
     let library = library_fids(prog, &env);
     let library_aliasing = env.aliasing;
-    let defer_library = opts.cache.is_none() && opts.jobs != 1 && !library.is_empty();
+    let defer_library = (opts.cache.is_some() || opts.jobs != 1) && !library.is_empty();
+    let concurrent = defer_library && opts.jobs != 1;
     if !defer_library {
         library_contracts(prog, &mut env, opts);
     }
+    let first = (defer_library && !concurrent).then(|| library_outcomes(prog, &library, library_aliasing, opts, true));
     crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
@@ -9863,11 +9888,10 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         o
     };
     let (mut outs, contracts) = std::thread::scope(|s| {
-        let contracts =
-            defer_library.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
+        let contracts = concurrent.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
         let outs = run_largest_first(&todo, opts.jobs, |fid| code_size(image, &env, fid), one);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-        (outs, contracts)
+        (outs, contracts.or(first))
     });
     if let Some(outcomes) = contracts {
         record_library(prog, &mut env, &library, outcomes);

@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 163;
+const FORMAT: u32 = 164;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -61,6 +61,14 @@ impl Digest {
 
     pub(crate) fn hex(&self) -> String {
         format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+    }
+
+    /// The digest as bytes.
+    fn sum(&self) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&self.0.finish().to_le_bytes());
+        out[8..].copy_from_slice(&self.1.finish().to_le_bytes());
+        out
     }
 }
 
@@ -95,9 +103,12 @@ pub struct Cache<'a> {
     reach: BTreeMap<u32, Option<BTreeSet<u32>>>,
     /// What each function of the source refers to directly.
     refs: Vec<crate::discover::matcher::SrcSig>,
-    /// Digests of the functions and objects of the source, each on its own.
-    func_digest: Vec<String>,
-    global_digest: Vec<String>,
+    /// What a key says about each function, object and string literal of the source: its
+    /// definition and where the environment places it, as a digest (computed once here,
+    /// since every key that reaches one says the same about it).
+    func_line: Vec<[u8; 16]>,
+    global_line: Vec<[u8; 16]>,
+    string_line: Vec<[u8; 16]>,
     /// Functions and objects of the source by name (one name may have several entries).
     funcs_named: std::collections::HashMap<&'a str, Vec<u32>>,
     globals_named: std::collections::HashMap<&'a str, Vec<u32>>,
@@ -118,37 +129,10 @@ impl<'a> Cache<'a> {
         opts: &Options,
     ) -> std::io::Result<Cache<'a>> {
         std::fs::create_dir_all(dir)?;
-        let mut base = Digest::new();
-        base.bytes(format!("cverif {} format {FORMAT}", env!("CARGO_PKG_VERSION")).as_bytes());
-        // The tool as built: a development build with the same version number is another tool.
-        base.bytes(&std::env::current_exe().and_then(std::fs::read)?);
-        // Options that bear on a result (not: which functions, how many threads).
-        base.debug(&(
-            &opts.limits,
-            opts.time_limit,
-            &opts.mmio,
-            opts.work_limit,
-            opts.max_terms,
-            opts.check_solver,
-            opts.modular,
-            opts.merge,
-            opts.merge_only,
-            opts.joins,
-            opts.aliasing,
-        ));
+        let mut base = tool(opts)?;
         // The core the code runs on and its calling convention.
         base.debug(&(image.profile, image.hard_float));
-        // The source as a whole: its types, and what is declared about functions by name.
-        base.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
-        // Whether each unit's floating-point expressions may be contracted.
-        base.debug(&prog.unit_fp_contract);
-        // Where each coverage point is: a result carries the points it reached by number.
-        base.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
-        let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();
-        names.extend(prog.returns_twice.iter().map(|x| format!("returns_twice {x}")));
-        names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
-        names.sort();
-        base.debug(&names);
+        source_as_a_whole(&mut base, prog);
         // The image as a whole: symbols and what the loader found out about it.
         let mut syms: Vec<String> = image.symbols.iter().map(|s| format!("{s:?}")).collect();
         syms.sort();
@@ -212,20 +196,7 @@ impl<'a> Cache<'a> {
                 c
             },
         ));
-        base.debug(&(
-            &env.replaceable,
-            &image.meta.weak_funcs,
-            // (The environment variables that change how the solver searches, and so possibly
-            // what it settles within a work limit: a result is reused only under the same.)
-            [
-                "CVERIF_CHECK_VACUOUS",
-                "CVERIF_NO_FOCUS",
-                "CVERIF_NO_RANGES",
-                "CVERIF_NO_CANDIDATES",
-                "CVERIF_CHECK_SAT",
-            ]
-            .map(std::env::var_os),
-        ));
+        base.debug(&(&env.replaceable, &image.meta.weak_funcs));
 
         let mut whole = Digest::new();
         whole.debug(&(&prog.funcs, &prog.globals, &prog.strings));
@@ -251,11 +222,46 @@ impl<'a> Cache<'a> {
             refs: (0..prog.funcs.len() as u32)
                 .map(|f| crate::discover::matcher::refs(prog, f))
                 .collect(),
-            func_digest: prog.funcs.iter().map(|f| digest_of(f)).collect(),
-            global_digest: prog.globals.iter().map(|g| digest_of(g)).collect(),
+            func_line: Vec::new(),
+            global_line: Vec::new(),
+            string_line: Vec::new(),
             funcs_named: Default::default(),
             globals_named: Default::default(),
         };
+        let line = |text: String| {
+            let mut d = Digest::new();
+            d.bytes(text.as_bytes());
+            d.sum()
+        };
+        c.func_line = (prog.funcs.iter().enumerate())
+            .map(|(f, func)| {
+                line(format!(
+                    "F{f} {} unit {:?} defined in {:?} at {:?} callable {:?};",
+                    digest_of(func),
+                    prog.func_unit.get(f),
+                    prog.func_def_unit.get(f),
+                    env.func_addr[f],
+                    env.callable.get(f)
+                ))
+            })
+            .collect();
+        let frozen = |a: u32| env.frozen.iter().any(|f| f.0 == a);
+        c.global_line = (prog.globals.iter().enumerate())
+            .map(|(g, global)| {
+                let at = env.global_addr[g];
+                let split = env.split.get(&(g as u32)).map(|parts| format!("split {parts:?};"));
+                line(format!(
+                    "{}G{g} {} unit {:?} at {at:?} frozen {:?};",
+                    split.unwrap_or_default(),
+                    digest_of(global),
+                    prog.global_unit.get(g),
+                    at.map(frozen)
+                ))
+            })
+            .collect();
+        c.string_line = (prog.strings.iter().enumerate())
+            .map(|(s, text)| line(format!("S{s} {text:?} at {:?};", env.str_addr[s])))
+            .collect();
         for (i, f) in prog.funcs.iter().enumerate() {
             c.funcs_named.entry(&*f.name).or_default().push(i as u32);
         }
@@ -365,9 +371,10 @@ impl<'a> Cache<'a> {
         let mut d = self.base.clone();
         let p = self.prog;
         // --- source closure ---
-        let mut funcs: BTreeSet<u32> = BTreeSet::new();
-        let mut globals: BTreeSet<u32> = BTreeSet::new();
-        let mut strings: BTreeSet<u32> = BTreeSet::new();
+        // (Sets as bitmaps: the closure of a function of a large program is most of it.)
+        let mut funcs = Bits::new(p.funcs.len());
+        let mut globals = Bits::new(p.globals.len());
+        let mut strings = Bits::new(p.strings.len());
         let mut indirect = false;
         let mut work: Vec<SymRef> = vec![SymRef::Func(fid)];
         while let Some(r) = work.pop() {
@@ -380,11 +387,13 @@ impl<'a> Cache<'a> {
                     indirect |= refs.indirect;
                     work.extend(refs.callees.iter().map(|c| SymRef::Func(*c)));
                     work.extend(refs.globals.iter().map(|g| SymRef::Global(*g)));
-                    strings.extend(refs.strings.iter().copied());
+                    for &s in &refs.strings {
+                        strings.insert(s);
+                    }
                     // Other definitions of the same name (a declaration in one unit, the
                     // body in another).
                     for i in &self.funcs_named[&*p.funcs[f as usize].name] {
-                        if !funcs.contains(i) {
+                        if !funcs.contains(*i) {
                             work.push(SymRef::Func(*i));
                         }
                     }
@@ -403,7 +412,7 @@ impl<'a> Cache<'a> {
                         }
                     }
                     for i in &self.globals_named[&*p.globals[g as usize].name] {
-                        if !globals.contains(i) {
+                        if !globals.contains(*i) {
                             work.push(SymRef::Global(*i));
                         }
                     }
@@ -415,38 +424,18 @@ impl<'a> Cache<'a> {
                 SymRef::Label(..) => {}
             }
         }
-        let frozen = |a: u32| self.env.frozen.iter().any(|f| f.0 == a);
         let _ = write!(d, "function {fid} at {entry:#x};");
-        for &f in &funcs {
-            let _ = write!(
-                d,
-                "F{f} {} unit {:?} defined in {:?} at {:?} callable {:?};",
-                self.func_digest[f as usize],
-                p.func_unit.get(f as usize),
-                p.func_def_unit.get(f as usize),
-                self.env.func_addr[f as usize],
-                self.env.callable.get(f as usize)
-            );
-        }
-        for &g in &globals {
-            let at = self.env.global_addr[g as usize];
-            if let Some(parts) = self.env.split.get(&g) {
-                let _ = write!(d, "split {parts:?};");
+        // Each member of the closure, in order, by the digest of what the key says about it
+        // (see `func_line`): its number, definition and placement.
+        for (kind, set, lines) in [
+            ("functions", &funcs, &self.func_line),
+            ("objects", &globals, &self.global_line),
+            ("strings", &strings, &self.string_line),
+        ] {
+            let _ = write!(d, "{kind} {};", set.len());
+            for i in set.iter() {
+                d.bytes(&lines[i as usize]);
             }
-            let _ = write!(
-                d,
-                "G{g} {} unit {:?} at {at:?} frozen {:?};",
-                self.global_digest[g as usize],
-                p.global_unit.get(g as usize),
-                at.map(frozen)
-            );
-        }
-        for &s in &strings {
-            let _ = write!(
-                d,
-                "S{s} {:?} at {:?};",
-                p.strings[s as usize], self.env.str_addr[s as usize]
-            );
         }
         if indirect {
             let _ = write!(d, "whole program {};", self.whole);
@@ -497,6 +486,171 @@ impl<'a> Cache<'a> {
     }
 }
 
+/// The part of every key that names the tool and the options that bear on a result (not:
+/// which functions, how many threads).
+fn tool(opts: &Options) -> std::io::Result<Digest> {
+    let mut base = Digest::new();
+    base.bytes(format!("cverif {} format {FORMAT}", env!("CARGO_PKG_VERSION")).as_bytes());
+    // The tool as built: a development build with the same version number is another tool.
+    base.bytes(&std::env::current_exe().and_then(std::fs::read)?);
+    base.debug(&(
+        &opts.limits,
+        opts.time_limit,
+        &opts.mmio,
+        opts.work_limit,
+        opts.max_terms,
+        opts.check_solver,
+        opts.modular,
+        opts.merge,
+        opts.merge_only,
+        opts.joins,
+        opts.aliasing,
+    ));
+    // (The environment variables that change how the solver searches, and so possibly what
+    // it settles within a work limit: a result is reused only under the same.)
+    base.debug(
+        &[
+            "CVERIF_CHECK_VACUOUS",
+            "CVERIF_NO_FOCUS",
+            "CVERIF_NO_RANGES",
+            "CVERIF_NO_CANDIDATES",
+            "CVERIF_CHECK_SAT",
+        ]
+        .map(std::env::var_os),
+    );
+    Ok(base)
+}
+
+/// What every key says about the source as a whole.
+fn source_as_a_whole(d: &mut Digest, prog: &Program) {
+    // Its types, and what is declared about functions by name.
+    d.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
+    // Whether each unit's floating-point expressions may be contracted.
+    d.debug(&prog.unit_fp_contract);
+    // Where each coverage point is: a result carries the points it reached by number.
+    d.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
+    let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();
+    names.extend(prog.returns_twice.iter().map(|x| format!("returns_twice {x}")));
+    names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
+    names.sort();
+    d.debug(&names);
+}
+
+/// The outcomes of the library contracts (`verify::library_contracts`: whether the
+/// program's own `memcpy`, `memmove`, `memset` or `strlen` is the library's), kept in the
+/// cache's directory.
+///
+/// A contract compares the source function with a fixed reference routine (part of the
+/// tool), in an environment made from the source alone: its outcome depends on nothing of
+/// the image.  The key covers the tool and the options (as every key does, see `tool`), the
+/// whole source (every function, object and string literal with its unit, and what every
+/// key says about the source as a whole), and the function and the aliasing rules it is
+/// checked under.  Outcomes that depend on the clock are not stored.
+pub(crate) struct Contracts {
+    dir: PathBuf,
+    base: Digest,
+}
+
+impl Contracts {
+    pub(crate) fn open(dir: &std::path::Path, prog: &Program, opts: &Options) -> std::io::Result<Contracts> {
+        std::fs::create_dir_all(dir)?;
+        let mut base = tool(opts)?;
+        base.bytes(b"library contract");
+        source_as_a_whole(&mut base, prog);
+        base.debug(&(&prog.funcs, &prog.globals, &prog.strings));
+        base.debug(&(&prog.func_unit, &prog.func_def_unit, &prog.global_unit));
+        Ok(Contracts {
+            dir: dir.to_path_buf(),
+            base,
+        })
+    }
+
+    fn path(&self, fid: u32, aliasing: crate::c::exec::Aliasing) -> PathBuf {
+        let mut d = self.base.clone();
+        d.debug(&(fid, aliasing));
+        self.dir.join(format!("{}.contract", d.hex()))
+    }
+
+    /// The outcome stored for function `fid` checked under `aliasing`: whether it is
+    /// proved, and how it differs.
+    pub(crate) fn get(&self, fid: u32, aliasing: crate::c::exec::Aliasing) -> Option<(bool, Vec<String>)> {
+        let text = std::fs::read_to_string(self.path(fid, aliasing)).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != format!("cverif-contract {FORMAT}") {
+            return None;
+        }
+        let proved = match lines.next()? {
+            "proved\t1" => true,
+            "proved\t0" => false,
+            _ => return None,
+        };
+        let mut differs = Vec::new();
+        for l in lines {
+            match l.split_once('\t') {
+                Some(("differs", why)) => differs.push(unesc(why)),
+                None if l == "end" => return Some((proved, differs)),
+                _ => return None,
+            }
+        }
+        // (A file cut short is no outcome.)
+        None
+    }
+
+    pub(crate) fn put(&self, fid: u32, aliasing: crate::c::exec::Aliasing, outcome: &(bool, Vec<String>)) {
+        let mut o = format!("cverif-contract {FORMAT}\nproved\t{}\n", outcome.0 as u8);
+        for why in &outcome.1 {
+            let _ = writeln!(o, "differs\t{}", esc(why));
+        }
+        o.push_str("end\n");
+        let path = self.path(fid, aliasing);
+        // (Written under another name first: another run may be reading.)
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, o).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// A set of small numbers.
+struct Bits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bits {
+    fn new(n: usize) -> Bits {
+        Bits {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, i: u32) -> bool {
+        self.words[i as usize / 64] >> (i % 64) & 1 != 0
+    }
+
+    /// Whether `i` was not in the set yet.
+    fn insert(&mut self, i: u32) -> bool {
+        let w = &mut self.words[i as usize / 64];
+        let new = *w >> (i % 64) & 1 == 0;
+        *w |= 1 << (i % 64);
+        self.len += new as usize;
+        new
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.words.iter().enumerate()).flat_map(|(k, &w)| {
+            (0..64)
+                .filter(move |b| w >> b & 1 != 0)
+                .map(move |b| (k * 64 + b) as u32)
+        })
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
 }
@@ -538,6 +692,12 @@ fn render(e: &Entry) -> String {
     }
     if let Some(g) = &r.given {
         let _ = writeln!(o, "given\t{}", esc(g));
+    }
+    // (Where the assumption about the program's library functions goes, once the library
+    // contracts are settled: see `verify::settle_library`.)
+    if let Some((at, used)) = &r.library_pending {
+        let used: Vec<String> = used.iter().map(|f| f.to_string()).collect();
+        let _ = writeln!(o, "library\t{at}\t{}", used.join(" "));
     }
     for h in &r.hazards {
         let _ = writeln!(o, "hazard\t{}\t{}\t{}", h.pc, h.size, h.write as u8);
@@ -607,6 +767,13 @@ fn parse(text: &str) -> Option<Entry> {
             }
             "assumes" => r.assumes.push(unesc(f.next()?)),
             "given" => r.given = Some(unesc(f.next()?)),
+            "library" => {
+                let at = f.next()?.parse().ok()?;
+                let used = (f.next()?.split_whitespace())
+                    .map(|x| x.parse::<u32>().ok())
+                    .collect::<Option<Vec<u32>>>()?;
+                r.library_pending = Some((at, used));
+            }
             "paths" => r.paths = f.next()?.parse().ok()?,
             "undefined" => r.undefined_paths = f.next()?.parse().ok()?,
             "hazard" => r.hazards.push(crate::sym::Hazard {

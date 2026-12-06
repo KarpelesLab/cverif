@@ -70,6 +70,18 @@ fn check_full(
     defs: &[(&str, &str)],
     cache: Option<PathBuf>,
 ) -> Report {
+    check_jobs(case, modular, aliasing, defs, cache, 2)
+}
+
+/// The same on `jobs` threads.
+fn check_jobs(
+    case: &str,
+    modular: bool,
+    aliasing: cverif::c::exec::Aliasing,
+    defs: &[(&str, &str)],
+    cache: Option<PathBuf>,
+    jobs: usize,
+) -> Report {
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("redteam3");
     std::fs::create_dir_all(&tmp).unwrap();
     let extra: Vec<String> = files(case, "FLAGS")
@@ -122,7 +134,7 @@ fn check_full(
             let opts = {
                 let mut built = Options::default();
                 built.work_limit = 30_000;
-                built.jobs = 2;
+                built.jobs = jobs;
                 built.modular = modular;
                 built.aliasing = aliasing;
                 built.cache = cache;
@@ -584,6 +596,47 @@ fn cache_is_not_reused_across_whole_program_facts() {
         "the binary passes 1, the source 3\n{}",
         describe(&arg)
     );
+}
+
+/// The outcomes of the library contracts are kept in the cache as well, and a result reused
+/// from it states the same assumptions about the program's library functions as one made
+/// afresh, on one thread or several, whether the program's functions are the library's or
+/// differ from them.
+#[test]
+fn cache_keeps_the_library_contracts() {
+    use cverif::c::exec::Aliasing;
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    let said = |r: &Report| {
+        let mut v: Vec<String> = (r.funcs.iter())
+            .map(|f| format!("{} {:?} {:?} {:?}", f.name, f.status, f.assumes, f.modulo))
+            .collect();
+        v.sort();
+        v.push(format!("{:?}", r.library_differs));
+        v
+    };
+    for case in ["ownmem", "libok"] {
+        let fresh = check(case, true);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("redteam3-contracts-{case}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (round, jobs) in [(0, 2), (1, 2), (2, 1)] {
+            let r = check_jobs(case, true, Aliasing::Compiler, &[], Some(dir.clone()), jobs);
+            assert_eq!(said(&fresh), said(&r), "{case}, round {round} on {jobs} threads");
+            assert_eq!(
+                r.funcs.iter().any(|f| f.cached),
+                round > 0,
+                "{case}, round {round}: {}",
+                describe(&r)
+            );
+        }
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "contract"))
+            .count();
+        assert!(kept > 0, "{case}: no contract kept");
+    }
 }
 
 /// A shift by a computed amount is a shift by the amount's low byte where it is defined (the
