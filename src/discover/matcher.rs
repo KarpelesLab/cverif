@@ -304,7 +304,13 @@ fn walk_expr(e: &Expr, sig: &mut SrcSig) {
         EK::Func(f) => {
             sig.callees.insert(*f);
         }
-        EK::FConst(_) | EK::Local(_) | EK::Prev | EK::VlaLive(_) | EK::ScopeEnd(_) | EK::RoundEnd(_) => {}
+        EK::FConst(_)
+        | EK::LabelAddr(_)
+        | EK::Local(_)
+        | EK::Prev
+        | EK::VlaLive(_)
+        | EK::ScopeEnd(_)
+        | EK::RoundEnd(_) => {}
         EK::Asm(a) => a.outputs.iter().chain(&a.inputs).for_each(|o| walk_expr(&o.expr, sig)),
         EK::AsmBlock(a) => a.input.iter().for_each(|x| walk_expr(x, sig)),
         EK::Alloca(a, ..) => walk_expr(a, sig),
@@ -1962,7 +1968,7 @@ fn by_data(
                             return None;
                         }
                     }
-                    SymRef::Str(_) => {}
+                    SymRef::Str(_) | SymRef::Label(..) => {}
                 }
             }
             let same = (0..size as usize).all(|i| covered[i] || init.bytes.get(i).copied().unwrap_or(0) == have[i]);

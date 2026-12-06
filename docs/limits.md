@@ -43,6 +43,9 @@ link back.
   whose container is wider than a word, are `UNSUPPORTED`; so is one in an
   anonymous structure inside a union with other members, which is not told apart
   from a field overlapping them.
+- Computed `goto` (GNU labels as values) is `UNSUPPORTED`. The label addresses a
+  static table holds are only checked to be in the code of their function (see
+  [output.md](output.md#what-the-output-means)) and are listed as not verified.
 - Inline assembly that cannot be given a meaning (see [assembly.md](assembly.md): sp/lr/pc
   outside naked functions, symbols, exclusive accesses, `asm goto`). What system
   instructions do is not modelled, only that both sides perform the same ones, and

@@ -90,6 +90,11 @@ pub struct Parser<'a> {
     /// Reads of `const` objects with a constant initializer fold to their value (see
     /// `fold_const_object`): set while the initializer of a static object is evaluated.
     init_fold: bool,
+    /// The function whose body is being parsed.
+    cur_fn: u32,
+    /// The initializer of a static object of function `cur_fn` is being parsed: `&&label`
+    /// is an address constant there (see `SymRef::Label`).
+    label_init: bool,
     /// Inline definitions of this unit standing in for an external function: function ->
     /// whether it is the GNU kind (`extern inline`), which a later definition replaces.
     local_inlines: HashMap<u32, bool>,
@@ -492,6 +497,8 @@ pub(crate) fn parse_unit_filling(
         gnu_inline_seen: false,
         weak_seen: false,
         init_fold: false,
+        cur_fn: 0,
+        label_init: false,
         local_inlines: HashMap::new(),
         decl_ty: HashMap::new(),
         gdecl_ty: HashMap::new(),
@@ -1952,6 +1959,10 @@ impl<'a> Parser<'a> {
                 return err(e.loc, "initializer element is not a compile-time constant");
             }
             let sz = self.prog.size_of(e.ty).unwrap_or(4) as usize;
+            // A later initializer of the same element overrides an earlier one
+            // (`{ [0 ... 3] = &&a, [1] = &&b }`): an address stored there before is gone.
+            init.relocs
+                .retain(|r| r.0 as usize + 4 <= off as usize || r.0 as usize >= off as usize + sz);
             if let Some(v) = self.fold(&e) {
                 let end = (off as usize + sz).min(init.bytes.len());
                 for (i, b) in init.bytes[off as usize..end].iter_mut().enumerate() {
@@ -2285,6 +2296,7 @@ impl<'a> Parser<'a> {
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
         self.local_regs.clear();
         self.cur_ret = ft.ret;
+        self.cur_fn = id;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
         for (i, &pty) in ft.params.iter().enumerate() {
@@ -2589,8 +2601,15 @@ impl<'a> Parser<'a> {
                 });
                 self.declare(name, Sym::Global(id));
                 if self.eat("=") {
-                    let ty = self.global_init(id, d.ty)?;
-                    self.prog.globals[id as usize].ty = ty;
+                    self.label_init = true;
+                    let ty = self.global_init(id, d.ty);
+                    self.label_init = false;
+                    if ty.is_err() {
+                        // The function is not verified (see `func_body`'s caller), and the
+                        // object's initial contents are unknown, not zero: nothing to compare.
+                        self.prog.globals[id as usize].defined = false;
+                    }
+                    self.prog.globals[id as usize].ty = ty?;
                 }
             } else {
                 let var = self.locals.len() as u32;
@@ -3649,7 +3668,16 @@ impl<'a> Parser<'a> {
         if let Tok::Punct(p) = self.tok().tok {
             match p {
                 "&&" if self.peek_at(1).ident().is_some() => {
-                    return err(loc, "computed goto (address of a label) is not modelled");
+                    if !self.label_init {
+                        return err(loc, "computed goto (address of a label) is not modelled");
+                    }
+                    self.pos += 1;
+                    let l = self.ident()?;
+                    return Ok(Expr {
+                        kind: EK::LabelAddr(l),
+                        ty: self.prog.ptr_to(VOID),
+                        loc,
+                    });
                 }
                 "+" | "-" | "~" => {
                     self.pos += 1;
@@ -4661,6 +4689,7 @@ impl<'a> Parser<'a> {
     fn fold_addr(&self, e: &Expr) -> Option<(SymRef, i64)> {
         match &e.kind {
             EK::Cast(x) => self.fold_addr(x),
+            EK::LabelAddr(l) if self.label_init => Some((SymRef::Label(self.cur_fn, l.clone()), 0)),
             EK::Addr(lv) => self.fold_lvalue(lv),
             EK::PtrAdd(p, i, es) => {
                 let (s, a) = self.fold_addr(p)?;

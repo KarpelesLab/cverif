@@ -97,6 +97,8 @@ impl Finder<'_> {
                     let lit = &self.prog.strings[*s as usize];
                     self.image.read_const(w, lit.len() as u32) == Some(&lit[..])
                 }
+                // (Where a label is in the code is not known: nothing to anchor on.)
+                SymRef::Label(..) => false,
             };
             if !ok {
                 return false;
@@ -235,6 +237,7 @@ pub fn anchor(prog: &Program, image: &Image, starts: &BTreeSet<u32>, code: &[(u3
                         1 + (prog.globals[*o as usize].defined && prog.globals[*o as usize].is_const) as u8
                     }
                     SymRef::Str(_) => 3,
+                    SymRef::Label(..) => 4,
                 };
                 (*off, kind, *add)
             })

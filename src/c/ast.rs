@@ -139,6 +139,11 @@ pub enum SymRef {
     Global(u32),
     Func(u32),
     Str(u32),
+    /// The address of a label of a function (GNU labels as values, `&&label`, in the
+    /// initializer of a static object of that function): (function, label).  Where the label
+    /// is in the function's machine code is not known (see `verify::check_data`), so an
+    /// object holding one has no known initial contents.
+    Label(u32, Rc<str>),
 }
 
 /// Initial contents of a global: raw bytes plus address relocations.
@@ -281,6 +286,8 @@ pub struct Expr {
 #[non_exhaustive]
 pub enum EK {
     Const(u64),
+    /// `&&label` in the initializer of a static object of the function the label is in.
+    LabelAddr(Rc<str>),
     FConst(f64),
     // --- lvalues ---
     Str(u32),
@@ -392,6 +399,7 @@ impl Expr {
         match &self.kind {
             EK::Const(_)
             | EK::FConst(_)
+            | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)
             | EK::Global(_)

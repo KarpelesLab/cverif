@@ -560,6 +560,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     for (i, d) in r.data_issues.iter().enumerate() {
         let _ = write!(o, "{}{}", if i > 0 { "," } else { "" }, json_str(d));
     }
+    o.push_str("], \"unverified\": [");
+    for (i, d) in r.data_unverified.iter().enumerate() {
+        let _ = write!(o, "{}{}", if i > 0 { "," } else { "" }, json_str(d));
+    }
     o.push_str("]},\n  \"unreached_binary_functions\": [");
     for (i, (name, size)) in r.unmatched.iter().enumerate() {
         let _ = write!(

@@ -59,7 +59,12 @@ Overall:
   pools, excluding alignment padding) that lie on a proved path. Bytes that no
   proof reaches are exactly the bytes nothing vouches for.
 - **Initialised data** — the initial contents of every object the source
-  defines are compared with the image.
+  defines are compared with the image. A word that holds the address of a label
+  (GNU `&&label`, the dispatch table of a threaded interpreter) cannot be tied to the
+  label, since the computed goto that jumps there is not modelled: it must be in the
+  code of the label's function, two words for one label must be equal, and the object
+  is listed on a `DATA-UNVERIF` line (JSON: `"data": {"unverified": [...]}`) instead
+  of being taken as equal; the summary line counts such objects.
 - **Score** — the mean of the two coverages, or 0 as soon as anything provably
   differs or a function marked constant time is not.
 - **Optimisation** — a best guess at the `-O` level from the shape of the

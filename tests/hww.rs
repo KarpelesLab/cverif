@@ -1725,6 +1725,82 @@ fn character_arguments_compare_their_byte() {
     }
 }
 
+/// The words of a static table that hold label addresses (GNU `&&label`, a threaded
+/// interpreter's dispatch table) are neither compared as 0 nor taken as equal: each must be in
+/// the code of the function the label is in, one label has one address, and they are listed
+/// as not verified.  A word outside that code, or two addresses for one label, is a difference.
+/// (Issue #44.)
+#[test]
+fn label_addresses_in_data() {
+    let src = corpus("labels.c");
+    for cc in [&GCC_M3, &GCC_M7, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert!(
+                r.data_issues.is_empty(),
+                "{what}: {:?}\n{}",
+                r.data_issues,
+                describe(&r)
+            );
+            assert_eq!(r.data_checked, 2, "{what}: {:?}", r.data_unverified);
+            let [note] = &r.data_unverified[..] else {
+                panic!("{what}: {:?}", r.data_unverified)
+            };
+            assert!(
+                note.starts_with("table") && note.contains("4 word(s)") && note.contains("&&op_inc at 4"),
+                "{what}: {note}"
+            );
+            assert!(
+                matches!(func(&r, "dispatch").status, Status::Unsupported(_)),
+                "{what}\n{}",
+                describe(&r)
+            );
+            assert_eq!(func(&r, "plain").status, Status::Proved, "{what}\n{}", describe(&r));
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [(&str, Edit); 3] = [
+        (
+            "a label word holds another function's address",
+            Box::new(|t| {
+                let at = t.find("table.0:\n").unwrap();
+                let first = t[at..].split('\n').nth(1).unwrap();
+                replace_nth(t, &format!("table.0:\n{first}"), "table.0:\n\t.word\tplain", 0)
+            }),
+        ),
+        (
+            "one label at two addresses",
+            Box::new(|t| {
+                // The last word (`&&op_default`, as the first) made the second's (`&&op_inc`).
+                let block: Vec<&str> = t[t.find("table.0:\n").unwrap()..].split('\n').take(5).collect();
+                assert_eq!(block[1], block[4]);
+                let to = [block[0], block[1], block[2], block[3], block[2]].join("\n");
+                t.replacen(&block.join("\n"), &to, 1)
+            }),
+        ),
+        (
+            "an ordinary word next to them differs",
+            Box::new(|t| replace_nth(t, "\t.word\t9", "\t.word\t10", 0)),
+        ),
+    ];
+    for (what, edit) in mutants {
+        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], edit), &src);
+        assert!(
+            !r.data_issues.is_empty(),
+            "{what}\n{:?}\n{}",
+            r.data_unverified,
+            describe(&r)
+        );
+    }
+}
+
 /// A static function whose body is inline assembly with a meaning (a loop, a literal load of a
 /// label of its own text, a table branch over `.byte (l1 - l0)/2` entries), inlined by GCC into
 /// its caller, is executed as assembly where the binary has it, not expected as a call.  Its

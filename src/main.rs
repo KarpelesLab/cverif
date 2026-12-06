@@ -995,6 +995,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     for d in &r.data_issues {
         println!("{:<12} {d}", "DATA");
     }
+    for d in &r.data_unverified {
+        println!("{:<12} {d}", "DATA-UNVERIF");
+    }
     for (file, why) in &r.skipped_sources {
         println!("{:<12} {file}: {why}", "SKIPPED");
     }
@@ -1186,9 +1189,17 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         }
     }
     println!(
-        "initialised data: {} objects compared, {} differ",
+        "initialised data: {} objects compared, {} differ{}",
         r.data_checked,
-        r.data_issues.len()
+        r.data_issues.len(),
+        if r.data_unverified.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {} with words not verified (label addresses)",
+                r.data_unverified.len()
+            )
+        }
     );
     if r.no_snan {
         let used: Vec<&str> = r.funcs.iter().filter(|f| f.no_snan).map(|f| f.name.as_str()).collect();

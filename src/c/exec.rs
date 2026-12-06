@@ -896,7 +896,7 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
                     match sym {
                         SymRef::Global(i) => full.push(*i),
                         SymRef::Func(i) => fs.push(*i),
-                        SymRef::Str(_) => {}
+                        SymRef::Str(_) | SymRef::Label(..) => {}
                     }
                 }
             }
@@ -1021,6 +1021,7 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 }
                 EK::Const(_)
                 | EK::FConst(_)
+                | EK::LabelAddr(_)
                 | EK::Str(_)
                 | EK::Func(_)
                 | EK::Prev
@@ -1182,6 +1183,7 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
         EK::Const(_)
         | EK::FConst(_)
+        | EK::LabelAddr(_)
         | EK::Str(_)
         | EK::Local(_)
         | EK::Global(_)
@@ -1427,6 +1429,7 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
             EK::Load(l) => lv(l, out, w),
             EK::Const(_)
             | EK::FConst(_)
+            | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)
             | EK::Func(_)
@@ -2036,6 +2039,8 @@ impl<'a> CEnv<'a> {
                 }
                 SymRef::Global(i) => self.global_addr[*i as usize] == Some(w),
                 SymRef::Func(i) => self.func_addr[*i as usize].map(|a| a | 1) == Some(w),
+                // (Somewhere in code: which place is not known, see `SymRef::Label`.)
+                SymRef::Label(..) => image.segment_at(w & !1).is_some_and(|s| s.exec),
             };
             if !ok {
                 return false;
@@ -2060,18 +2065,32 @@ impl<'a> CEnv<'a> {
 
     /// Initial bytes of a defined global with relocations resolved; None if a referenced address is unknown.
     pub fn init_bytes(&self, g: u32) -> Option<Vec<u8>> {
+        // (Where a label is in the code is not known: an object holding one has no known
+        // contents.)
+        self.init_bytes_but_labels(g).filter(|x| x.1.is_empty()).map(|x| x.0)
+    }
+
+    /// The initial contents of global `g` but for the words that hold the address of a label
+    /// (left 0): those are listed as (offset, function, label).
+    #[allow(clippy::type_complexity)]
+    pub fn init_bytes_but_labels(&self, g: u32) -> Option<(Vec<u8>, Vec<(u32, u32, std::sync::Arc<str>)>)> {
         let gl = &self.prog.globals[g as usize];
         let size = self.prog.size_of(gl.ty)? as usize;
         let Some(init) = &gl.init else {
-            return Some(vec![0; size]);
+            return Some((vec![0; size], Vec::new()));
         };
         // Longer than the type when a flexible array member is initialised.
         let mut bytes = init.bytes.clone();
         if bytes.len() < size {
             bytes.resize(size, 0);
         }
+        let mut labels = Vec::new();
         for (off, sym, add) in &init.relocs {
             let base = match sym {
+                SymRef::Label(f, l) => {
+                    labels.push((*off, *f, l.clone()));
+                    continue;
+                }
                 SymRef::Global(i) => self.global_addr[*i as usize]?,
                 SymRef::Func(i) => self.func_addr[*i as usize].or_else(|| self.ghost_funcs.get(i).copied())? | 1,
                 SymRef::Str(i) => self.str_addr[*i as usize]?,
@@ -2081,7 +2100,7 @@ impl<'a> CEnv<'a> {
                 .get_mut(*off as usize..*off as usize + 4)?
                 .copy_from_slice(&v.to_le_bytes());
         }
-        Some(bytes)
+        Some((bytes, labels))
     }
 
     fn rom_read(&self, addr: u32, size: u8) -> Option<u64> {
@@ -5051,6 +5070,8 @@ impl<'a> CExec<'a> {
             | EK::BitField(..)
             | EK::Compound { .. }
             | EK::Bits(..) => self.unsupported("unexpected lvalue", e),
+            // (Only in the initializer of a static object, never in code: see `SymRef::Label`.)
+            EK::LabelAddr(_) => self.unsupported("computed goto (address of a label) is not modelled", e),
             EK::Addr(lv) => {
                 let n = self.deref_roots.len();
                 let r = self.lvalue(ctx, lv);

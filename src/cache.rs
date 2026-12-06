@@ -409,6 +409,8 @@ impl<'a> Cache<'a> {
                 SymRef::Str(s) => {
                     strings.insert(s);
                 }
+                // (The function's code is not read through it: it is not modelled.)
+                SymRef::Label(..) => {}
             }
         }
         let frozen = |a: u32| self.env.frozen.iter().any(|f| f.0 == a);

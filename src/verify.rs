@@ -296,6 +296,11 @@ pub struct Report {
     pub data_issues: Vec<String>,
     /// Number of source-defined objects whose initial contents were compared.
     pub data_checked: usize,
+    /// Initialised data that was compared only in part: words of a compared object that hold
+    /// what cverif cannot tie to a value of the binary (the address of a label, GNU `&&label`),
+    /// each checked only for not being plainly wrong.  Not verified: listed, not counted as
+    /// differences.
+    pub data_unverified: Vec<String>,
     /// Source lines never reached by a proved path: (file, line).
     pub uncovered_lines: Vec<(String, u32)>,
     /// Every source coverage point (a statement or a branch condition), in source order.
@@ -8112,7 +8117,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         }
         let Some(addr) = env.global_addr[i] else { continue };
-        let Some(expect) = env.init_bytes(i as u32) else {
+        let Some((expect, labels)) = env.init_bytes_but_labels(i as u32) else {
             continue;
         };
         let Some(got) = image.read(addr, expect.len() as u32) else {
@@ -8130,13 +8135,100 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         };
         report.data_checked += 1;
-        if let Some(off) = expect.iter().zip(got).position(|(a, b)| a != b) {
+        // The words that hold the address of a label (GNU labels as values: `static const
+        // void *const table[] = { &&op_add, ... }`, the dispatch table of a threaded
+        // interpreter).  The address is the place in the binary's code where the compiler put
+        // the label's statement, and nothing ties a place to a label short of verifying the
+        // computed goto that jumps there, which is not modelled.  So such a word is not
+        // compared with anything: it must only be in the code of the function the label is in
+        // (GCC does not inline or clone a function whose label addresses a static object
+        // holds; a part split off as `f.cold` or `f.part.N` counts as its code), as an address
+        // with or without the Thumb bit, which rules out a word that cannot be the label's at
+        // all.  What remains is listed as not verified, never taken as equal.
+        let mut skip = vec![false; expect.len()];
+        let mut unverified: Vec<(u32, String)> = Vec::new();
+        // (offset, word, (function, label)) of the label words so far.
+        let mut seen: Vec<(u32, u32, (u32, &str))> = Vec::new();
+        for (off, f, label) in &labels {
+            let o = *off as usize;
+            let Some(w) = got.get(o..o + 4) else { continue };
+            skip[o..o + 4].fill(true);
+            let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & !1;
+            let fname = &*prog.funcs[*f as usize].name;
+            let code: Vec<(u32, u32)> = (image.symbols.iter())
+                .filter(|s| s.kind == SymKind::Func && base_name(&s.name) == fname)
+                .map(|s| (s.addr & !1, (s.addr & !1) + s.size))
+                .chain(
+                    env.func_addr[*f as usize]
+                        .and_then(|a| image.func_at(a))
+                        .map(|s| (s.addr & !1, (s.addr & !1) + s.size)),
+                )
+                .collect();
+            // (One label has one address: the compiler does not duplicate a statement whose
+            // address is taken.)
+            if let Some(&(o2, w2, _)) = seen.iter().find(|x| x.2 == (*f, &**label) && x.1 != w) {
+                report.data_issues.push(format!(
+                    "{}: the words at offsets {o2} and {off} differ ({w2:#x}, {w:#x}) where both hold \
+                     the address of label `{label}`",
+                    g.name
+                ));
+                continue;
+            }
+            seen.push((*off, w, (*f, &**label)));
+            if code.is_empty() {
+                unverified.push((*off, format!("&&{label} (no code of {fname} in the binary)")));
+            } else if code.iter().any(|&(lo, hi)| w >= lo && w <= hi) {
+                unverified.push((*off, format!("&&{label}")));
+            } else {
+                report.data_issues.push(format!(
+                    "{}: the word at offset {off} is {w:#x}, which is not in the code of {fname}, where its \
+                     initializer's label `{label}` is",
+                    g.name
+                ));
+            }
+        }
+        if !unverified.is_empty() {
+            unverified.sort();
+            report.data_unverified.push(format!(
+                "{}: {} word(s) hold label addresses of {}, each checked only to be in its code, not tied to its label: {}",
+                g.name,
+                unverified.len(),
+                prog.funcs[labels[0].1 as usize].name,
+                summarize_labels(&unverified)
+            ));
+        }
+        if let Some(off) = (expect.iter().zip(got).enumerate()).position(|(k, (a, b))| !skip[k] && a != b) {
             report.data_issues.push(format!(
                 "{}: initial value differs at offset {off}: source has {:#04x}, binary has {:#04x}",
                 g.name, expect[off], got[off]
             ));
         }
     }
+}
+
+/// The label words of an object, `&&a` at offsets, as a short list: runs of one label at
+/// consecutive words are given as a range of offsets, and the list stops after a few.
+fn summarize_labels(words: &[(u32, String)]) -> String {
+    let mut runs: Vec<(u32, u32, &str)> = Vec::new();
+    for (off, what) in words {
+        match runs.last_mut() {
+            Some(r) if r.2 == what && r.1 + 4 == *off => r.1 = *off,
+            _ => runs.push((*off, *off, what)),
+        }
+    }
+    let mut parts: Vec<String> = (runs.iter().take(6))
+        .map(|&(a, b, w)| {
+            if a == b {
+                format!("{w} at {a}")
+            } else {
+                format!("{w} at {a}..{}", b + 4)
+            }
+        })
+        .collect();
+    if runs.len() > 6 {
+        parts.push(format!("and {} more", runs.len() - 6));
+    }
+    parts.join(", ")
 }
 
 /// Work units spent on a library routine that was not asked for by name (see `library_routines`).
