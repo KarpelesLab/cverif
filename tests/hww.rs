@@ -1661,3 +1661,62 @@ fn memory_routines_return_their_destination() {
         }
     }
 }
+
+/// The int argument that memset, memchr, strchr and strrchr convert to a character is compared
+/// on that byte only (GitHub issue #43): clang passes memset `(unsigned char)c`, and both
+/// compilers pass `memset(p, 0x100, n)` as a fill of zero (through `__aeabi_memset4` and
+/// `__aeabi_memclr4` for clang).  A binary that passes another byte is still rejected.
+#[test]
+fn character_arguments_compare_their_byte() {
+    let src = corpus("fillbyte.c");
+    let good = [
+        "set_int",
+        "set_big",
+        "set_neg",
+        "set_plus",
+        "set_const",
+        "set_then_read",
+        "set_short",
+        "chr_plus",
+        "sc_plus",
+        "src_big",
+    ];
+    let mutants = [
+        (1, "set_int"),
+        (2, "set_big"),
+        (3, "set_neg"),
+        (4, "set_plus"),
+        (5, "set_then_read"),
+        (6, "set_short"),
+        (7, "chr_plus"),
+        (8, "sc_plus"),
+        (9, "src_big"),
+    ];
+    for cc in [&GCC_M0, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in good {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {what}\n{}",
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

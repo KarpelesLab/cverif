@@ -3831,10 +3831,7 @@ fn commute_target(ctx: &mut Ctx, job: &Job, m: &Machine, events: &[Event], k: us
     }
     // (Arguments in r0 to r3, each a word.)
     let plain = |ctx: &Ctx, ev: &Event| {
-        ev.args.len() <= 4
-            && ev.arg_masks.is_empty()
-            && !ev.fp.variadic
-            && ev.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
+        ev.args.len() <= 4 && !ev.fp.variadic && ev.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
     };
     let usable =
         |ctx: &Ctx, ev: &Event| ev.name == name && skippable(job, ev) && ev.escaped.is_empty() && plain(ctx, ev);
@@ -3845,9 +3842,18 @@ fn commute_target(ctx: &mut Ctx, job: &Job, m: &Machine, events: &[Event], k: us
     let same_args = |ctx: &mut Ctx, ev: &Event, fast: bool| {
         ev.args.iter().enumerate().all(|(i, &(v, signed))| {
             let v = ctx.tm.resize(v, 32, signed);
-            v == m.regs[i]
+            // (Of an argument of which only some bits are compared, those bits: what
+            // `match_call` compares.)
+            let (v, r) = match ev.arg_masks.iter().find(|x| x.0 == i) {
+                Some(&(_, mask)) => {
+                    let km = ctx.tm.konst(32, mask);
+                    (ctx.tm.and(v, km), ctx.tm.and(m.regs[i], km))
+                }
+                None => (v, m.regs[i]),
+            };
+            v == r
                 || (!fast && {
-                    let e = ctx.tm.eq(v, m.regs[i]);
+                    let e = ctx.tm.eq(v, r);
                     ctx.check(e).is_ok()
                 })
         })

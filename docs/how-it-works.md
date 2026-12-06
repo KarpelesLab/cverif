@@ -276,6 +276,16 @@ them of a freestanding environment too and rely on what they return there
 (GCC at `-Os -ffreestanding` does). The result then names it: `the library's
 memcpy returns its destination (freestanding)`.
 
+`memset`, `memchr`, `strchr` and `strrchr` (and `memset_s`, `__aeabi_memset`)
+convert their `int` character argument to a byte before they use it (C11
+7.24.6.1, 7.24.5.1, 7.24.5.2, 7.24.5.5), so in a hosted program that does not
+define them only that byte of the argument is compared at the call: clang
+passes `memset` `(unsigned char)c`, and both compilers pass `memset(p, 0x100,
+n)` as a fill of zero. A binary that passes another byte is a `MISMATCH`. A
+freestanding program's calls, and a function of one of these names the program
+defines (other than its own `memset`, which a hosted program's compiler treats
+as the library's), are compared on the whole argument.
+
 ### Pure library functions called again
 
 A hosted program's compiler knows that `strlen`, `strcmp`, `strncmp`,

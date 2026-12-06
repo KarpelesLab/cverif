@@ -2775,6 +2775,31 @@ const FREESTANDING_MEMCPY: &str = "memcpy returns its destination (freestanding)
 const FREESTANDING_MEMMOVE: &str = "memmove returns its destination (freestanding)";
 const FREESTANDING_MEMSET: &str = "memset returns its destination (freestanding)";
 
+/// The argument of a call of the C library's `name` with `n` arguments that the function
+/// converts to a character before it uses it, so that only its low byte makes a difference.
+///
+/// C11 7.24.6.1 (`memset`), 7.24.5.1 (`memchr`) and K.3.7.4.1 (`memset_s`) convert `c` to
+/// `unsigned char`; 7.24.5.2 and 7.24.5.5 (`strchr`, `strrchr`) convert it to `char`, an
+/// 8-bit type whose value the low byte decides (unsigned under the AAPCS, and GCC and clang
+/// convert to a signed one modulo 256 as well); the run-time ABI's `__aeabi_memset(dest, n,
+/// c)` is `memset` with its last two arguments swapped.  Two values with the same low byte are therefore the same argument
+/// to each of these functions: the call does the same thing and returns the same value for
+/// either, so comparing the low byte alone at the call (`Event::arg_masks`) proves no binary
+/// equal that a full comparison would reject for a reason the callee could observe.  Clang
+/// passes `(unsigned char)c` (`uxtb`) and GCC and clang fold `memset(p, 0x100, n)` to a fill
+/// of zero.  A binary that passes another byte is still compared on that byte and rejected.
+/// Only for the library function of a hosted program (C11 7.1.3: the names are reserved),
+/// never one the program defines (other than `CEnv::is_library`'s), whose code may read
+/// every bit; a freestanding compiler makes no such conversion (`-ffreestanding` implies
+/// `-fno-builtin`), so a freestanding call keeps the full comparison.
+pub(crate) fn byte_arg(name: &str, n: usize) -> Option<usize> {
+    match (name, n) {
+        ("memset" | "memchr", 3) | ("strchr" | "strrchr", 2) => Some(1),
+        ("memset_s", 4) | ("__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8", 3) => Some(2),
+        _ => None,
+    }
+}
+
 /// The barrier before the write of a compare-and-exchange (made only where it exchanges): the
 /// binary may make it there (clang) or before the read of the object (GCC, which then makes
 /// it whatever the comparison finds), see `verify`.
@@ -6541,6 +6566,16 @@ impl<'a> CExec<'a> {
                     // Into memory of the world: what it cannot reach keeps its value (see
                     // `world_copy`).
                     self.pending_world = Some((vals[0].0, vals[2].0));
+                }
+                // Of a character argument the C library converts, only the byte it is
+                // converted to is compared (see `byte_arg`).
+                if self.env.hosted
+                    && (f.body.is_none() || library)
+                    && as_library
+                    && let Some(i) = byte_arg(&f.name, vals.len())
+                    && !self.pending_masks.iter().any(|m| m.0 == i)
+                {
+                    self.pending_masks.push((i, 0xff));
                 }
                 // A pure function writes no memory at all (see `PURE_WRITES_NOTHING`).
                 if let Some(&(name, _)) = pure
