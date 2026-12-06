@@ -463,8 +463,9 @@ fn enumerations_wider_than_int() {
     }
 }
 
-/// Initializers GCC folds as constants (OneKey's `mipi_lcd.c`, `usbd_msc_storage.c`): a member
-/// of a `const` object with a constant initializer and a subscripted string literal.  The
+/// Initializers GCC folds as constants (OneKey's `mipi_lcd.c`, `usbd_msc_storage.c`, issue
+/// #27): a member of a `const` object with a constant initializer (also one declared `extern`
+/// first, read in a writable object's initializer) and a subscripted string literal.  The
 /// values are compared with the binary's data: other values are differences.  A read of an
 /// object that is not `const` is still no constant.
 #[test]
@@ -481,7 +482,14 @@ fn initializers_folded_from_const_objects() {
          const int pick = tbl[2 - MUTANT] * 2;\n\
          static const double scale = 1.5;\n\
          const float half = scale / 3;\n\
-         int width(void) { return full.end_x; }\n";
+         int width(void) { return full.end_x; }\n\
+         typedef struct { unsigned hres, vres; } dp_t;\n\
+         extern const dp_t dp;\n\
+         const dp_t dp = { .hres = 320, .vres = 240 };\n\
+         static struct win win2 = { .end_x = dp.hres - 1, .end_y = dp.vres - 1 + MUTANT };\n\
+         struct win *win2_at(void) { return &win2; }\n\
+         #define TO_CHAR(x) (TO_STR(x))[0]\n\
+         signed char inquiry[] = { 0x02, (36 - 5), 'O', TO_CHAR(VER), '.', TO_CHAR(MUTANT) };\n";
     let src = write("fw_const_fold.c", text);
     let Some(obj) = compile(GCC, &src, "c", &["-O1"]) else {
         return;
@@ -492,7 +500,7 @@ fn initializers_folded_from_const_objects() {
         return;
     };
     let r = check(&obj, std::slice::from_ref(&src), Default::default());
-    for name in ["full", "ver_char", "pick"] {
+    for name in ["full", "ver_char", "pick", "win2", "inquiry"] {
         assert!(
             r.data_issues.iter().any(|d| d.contains(name)),
             "{name}\n{}",
