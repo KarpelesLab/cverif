@@ -685,7 +685,12 @@ pointer by less than `PTRDIFF_MAX` bytes, read with a sign as the compilers
 do. A loop whose memory accesses the prover cannot tell apart
 within the budget is not proved, nor is one whose exit test the compiler
 replaced by a comparison of pointers that is only equivalent because no
-object is larger than half the address space. An attempt that runs out of
+object is larger than half the address space, except a loop `i < n` over
+unsigned counters in which every way round the body (which may branch, but
+not call, leave the loop or loop itself) increments `i` once and computes
+some `p + i`: the iteration with `i == n - 1` then forms a pointer that far
+into an object, so `n` is small enough, and the result says `(assuming no
+object larger than PTRDIFF_MAX)`. An attempt that runs out of
 budget is resumed once, with the prover's answers so far and as much again as
 the search for other cut points has, before that search (which keeps its whole
 allowance if the resumed attempt fails).

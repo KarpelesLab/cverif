@@ -3,8 +3,11 @@
 //! word only ever has the bits it is given: where the loop has tested one clear, gcc sets the
 //! other by storing it (`star_flags = 1` for `star_flags |= 1`), which the step of the
 //! induction shows only with the fact that the word has no other bit, guessed from its
-//! updates and proved like the rest of the relation.  Built by gcc and clang for the firmware
-//! targets: proved, and no mutant proved.
+//! updates and proved like the rest of the relation.  And a counted loop whose body branches
+//! (`compile_import_from`'s count of dots), whose exit test gcc makes by comparing a walking
+//! pointer with an end pointer: the same test only because no object is larger than
+//! `PTRDIFF_MAX` bytes, which every way round the body shows by reading `nodes[i]`.  Built by
+//! gcc and clang for the firmware targets: proved, and no mutant proved.
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -45,13 +48,19 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
-const FUNCTIONS: &[&str] = &["call_args"];
+const FUNCTIONS: &[&str] = &["call_args", "import_level"];
 
 /// `(function, config)`: not proved there within the budget.
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "call_args"), (2, "call_args"), (3, "call_args")];
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "call_args"),
+    (2, "call_args"),
+    (3, "call_args"),
+    (4, "import_level"),
+    (5, "import_level"),
+];
 
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/loops14.c")
@@ -154,7 +163,8 @@ fn loops_are_proved() {
 }
 
 /// No mutant is proved: the error for a single star after a double one taken on the wrong
-/// bit, a third bit set with the first, the double star setting its bit by a store.
+/// bit, a third bit set with the first, the double star setting its bit by a store; the
+/// eighth node counted as a dot whatever it is, an ellipsis counted as two dots.
 #[test]
 fn mutants_are_not_proved() {
     let items: Vec<(Config, u32, &str)> = (CONFIGS.iter())

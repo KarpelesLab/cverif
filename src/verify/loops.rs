@@ -8128,9 +8128,11 @@ fn attempt_in(
 /// state that holds at every point of the loop in an execution without undefined behaviour.
 ///
 /// The loop must be `while (i < n) { ... }` with `i` and `n` unsigned 32-bit locals, not volatile, whose
-/// address is never taken, a body that is a straight line of blocks without calls, in which
-/// `n` is not assigned, `i` is incremented by one exactly once, and some `p + i` with elements
-/// of `size` bytes is computed on every iteration.  Then, from any point of the loop where
+/// address is never taken, a body without calls in which `n` is not assigned and in which
+/// every way round (the body may branch, but no block of it leaves the loop and none goes round
+/// a loop of its own) increments `i` by one exactly once and computes some `p + i` with
+/// elements of `size` bytes (the least such size of all the ways is the one used).  Then,
+/// from any point of the loop where
 /// `i < n`, nothing can stop the loop before the iteration with `i == n - 1` has run (or it
 /// is running), and that iteration computes a pointer `(n - 1) * size` bytes or more into an
 /// object.  No object is larger than `PTRDIFF_MAX` bytes, so `(n - 1) * size < 2^31` or the
@@ -8229,11 +8231,13 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         steps: 0,
         size: None,
     };
+    // Per block of the loop: the increments of `i` and the element size of a `p + i` it
+    // computes every time it runs.
+    let mut per: BTreeMap<usize, (usize, Option<u32>)> = BTreeMap::new();
     for (k, b) in body.blocks.iter().enumerate() {
         let in_loop = l.inside.contains(&k);
-        if in_loop && k != l.head && !matches!(b.term, Term::Jump(_)) {
-            return None;
-        }
+        let (steps, size) = (s.steps, s.size);
+        (s.steps, s.size) = (0, None);
         for op in &b.ops {
             match &op.kind {
                 OpKind::Eval(e) => walk(p, e, true, in_loop, &mut s),
@@ -8247,14 +8251,61 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
             Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(p, e, true, in_loop, &mut s),
             _ => {}
         }
+        if in_loop {
+            per.insert(k, (s.steps, s.size));
+        }
+        (s.steps, s.size) = (steps + s.steps, size.max(s.size));
+    }
+    // The body may branch (an `if` in it), as long as every way round the loop, from the
+    // head back to it, increments `i` exactly once and computes some `p + i`, and nothing
+    // in it leaves the loop or goes round a loop of its own (which might never end): the
+    // ways round are the paths of an acyclic graph, followed with what each has seen so far.
+    // (A way that increments twice, or not at all, or computes no `p + i`, gives no bound.)
+    let head = l.head;
+    let mut sizes: Option<u32> = None;
+    // (block, increments so far, element size seen so far): every state is explored once
+    let mut seen: HashSet<(usize, usize, Option<u32>)> = HashSet::new();
+    let mut work = vec![(*t, per.get(&head).map_or(0, |x| x.0), per.get(&head).and_then(|x| x.1))];
+    while let Some((k, steps, size)) = work.pop() {
+        if k == head {
+            // (back at the head: one way round)
+            let z = size?;
+            if steps != 1 {
+                return None;
+            }
+            sizes = Some(sizes.map_or(z, |w| w.min(z)));
+            continue;
+        }
+        if !l.inside.contains(&k) {
+            return None;
+        }
+        if !seen.insert((k, steps, size)) {
+            continue;
+        }
+        if seen.len() > 4096 {
+            return None;
+        }
+        let (st, sz) = per.get(&k).copied().unwrap_or((0, None));
+        let (steps, size) = ((steps + st).min(2), size.max(sz));
+        let b = &body.blocks[k];
+        if matches!(b.term, Term::Ret(_) | Term::Unreachable) {
+            return None;
+        }
+        for next in successors(&b.term) {
+            work.push((next, steps, size));
+        }
+    }
+    // No cycle inside the body other than through the head.
+    if body_has_cycle(body, l, *t) {
+        return None;
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!(
             "counted loop at block {}: size {:?} bad {} steps {}",
-            l.head, s.size, s.bad, s.steps
+            l.head, sizes, s.bad, s.steps
         );
     }
-    let size = s.size.filter(|&z| z >= 2 && !s.bad && s.steps == 1)?;
+    let size = sizes.filter(|&z| z >= 2 && !s.bad)?;
     let with = |kind: EK| Expr {
         kind,
         ty: cond.ty,
@@ -8268,6 +8319,34 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     let done = with(EK::Bin(BinOp::Le, b.clone(), a.clone()));
     let small = with(EK::Bin(BinOp::Le, b.clone(), Box::new(limit)));
     Some((with(EK::Bin(BinOp::Or, Box::new(done), Box::new(small))), true))
+}
+
+/// Whether the blocks of loop `l` other than its head, entered at `from`, have a cycle of
+/// their own (a loop inside the body).
+fn body_has_cycle(body: &Body, l: &CLoop, from: usize) -> bool {
+    // (0 not seen, 1 on the current way, 2 done)
+    let mut state: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut stack: Vec<(usize, Vec<usize>)> = vec![(from, successors(&body.blocks[from].term))];
+    state.insert(from, 1);
+    while let Some((k, next)) = stack.last_mut() {
+        match next.pop() {
+            Some(x) if x == l.head || !l.inside.contains(&x) => {}
+            Some(x) => match state.get(&x).copied().unwrap_or(0) {
+                0 => {
+                    state.insert(x, 1);
+                    let succ = successors(&body.blocks[x].term);
+                    stack.push((x, succ));
+                }
+                1 => return true,
+                _ => {}
+            },
+            None => {
+                state.insert(*k, 2);
+                stack.pop();
+            }
+        }
+    }
+    false
 }
 
 /// The loops of the functions the source follows into from the innermost function of call

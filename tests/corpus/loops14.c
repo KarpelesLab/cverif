@@ -94,3 +94,32 @@ void call_args(void *comp, void *pn_arglist, int n_positional_extra) {
     }
     call(comp, n_positional, n_keyword, star_flags);
 }
+
+/* The number of dots before a relative import's name (modelled on MicroPython's
+ * `compile_import_from`): a counted loop whose body branches.  gcc tests a pointer that walks
+ * the list against its end, which is the source's `i < n` only because the list, an object,
+ * is not larger than half the address space; every way round the body reads `nodes[i]`. */
+extern size_t extract_nodes(void **pn, void ***nodes);
+extern void load_level(void *comp, uint level);
+
+void import_level(void *comp, void *pn) {
+    uint level = 0;
+    void **nodes;
+    size_t n = extract_nodes(&pn, &nodes);
+    for (size_t i = 0; i < n; i++) {
+#if MUTANT == 4
+        if (nodes[i] == (void *)0x59a || i == 7) {
+#else
+        if (nodes[i] == (void *)0x59a) {
+#endif
+            level++;
+        } else {
+#if MUTANT == 5
+            level += 2;
+#else
+            level += 3;
+#endif
+        }
+    }
+    load_level(comp, level);
+}
