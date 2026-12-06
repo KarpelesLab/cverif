@@ -343,3 +343,75 @@ void *fill(void *s, int c, unsigned n) {
     }
     return s;
 }
+
+/* 7. A prefix written into a local buffer a byte at a time through a moving pointer, from a
+ * character passed as an int (MicroPython's mp_print_mp_int): the binary keeps the buffer
+ * in its frame, partly written, and the character as its low byte only; conditionals with
+ * calls after it.  MUTANT 9 writes another letter on one way through; MUTANT 10 hands over
+ * the whole int where the source hands over its low byte. */
+extern void emit(const char *s, unsigned n);
+
+int fmt_prefix(int flags, int base, int base_char, int width) {
+    char buf[4];
+    char *p = buf;
+    int n = 0;
+    if (ext(flags) >= 0) {
+        if (flags & 1) {
+            *p++ = '+';
+        } else if (flags & 2) {
+            *p++ = ' ';
+        }
+    }
+    if (flags & 4) {
+        if (base == 2) {
+            *p++ = '0';
+            *p++ = base_char + 'b' - 'a';
+        } else if (base == 8) {
+            *p++ = '0';
+            if (flags & 8) {
+#if MUTANT == 9
+                *p++ = base_char + 'p' - 'a';
+#else
+                *p++ = base_char + 'o' - 'a';
+#endif
+            }
+        } else if (base == 16) {
+            *p++ = '0';
+            *p++ = base_char + 'x' - 'a';
+        }
+    }
+    *p = '\0';
+    int len = p - buf;
+    p = buf;
+    if (flags & 16) {
+        n += ext(width);
+    }
+    if (flags & 32) {
+        n += ext(width + 1);
+    }
+    if (flags & 64) {
+        n += ext(width + 2);
+    }
+    if (flags & 128) {
+        n += ext(width + 3);
+    }
+    if (flags & 256) {
+        n += ext(width + 4);
+    }
+    if (flags & 512) {
+        n += ext(width + 5);
+    }
+    if (flags & 1024) {
+        n += ext(width + 6);
+    }
+    if (flags & 2048) {
+        n += ext(width + 7);
+    }
+    emit(p, len);
+#if MUTANT == 10
+    note(n, base_char);
+#else
+    note(n, (unsigned char)base_char);
+#endif
+    return n + len;
+}

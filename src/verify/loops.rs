@@ -233,6 +233,11 @@ enum View {
     Sext,
     /// The bits starting at this position.
     Part(u8),
+    /// The low bits of the source value, this many, zero-extended: a `char` the binary keeps
+    /// as such in a register where the source has an `int` whose other bits it never uses
+    /// again.  (Only a guess like the others: what the source does with the rest of its bits
+    /// from the start state, which leaves them unknown, must still be what the binary does.)
+    Low(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -1481,6 +1486,10 @@ fn apply_view(ctx: &mut Ctx, v: T, view: View, w: u8) -> Option<T> {
         View::Zext => (vw < w).then(|| ctx.tm.resize(v, w, false)),
         View::Sext => (vw < w).then(|| ctx.tm.resize(v, w, true)),
         View::Part(lo) => (lo as u32 + w as u32 <= vw as u32 && vw > w).then(|| ctx.tm.extract(v, lo, w)),
+        View::Low(bits) => (vw > bits && w >= bits).then(|| {
+            let lo = ctx.tm.extract(v, 0, bits);
+            ctx.tm.resize(lo, w, false)
+        }),
     }
 }
 
@@ -4273,6 +4282,45 @@ fn never_written(ctx: &mut Ctx, place: Place, v: T) -> bool {
     m >= crate::sym::UNINIT_EPOCH && at == addr && ctx.tm.width(v) == size * 8
 }
 
+/// `want`, the bytes of memory at `addr` as the source has them, with each byte the source
+/// never wrote (`indeterminate`: the read of that byte, never written) replaced by the byte of
+/// `got`, the machine's: what the machine must hold there.  The argument of `never_written`,
+/// byte by byte: an indeterminate byte may have any value, the machine's among them, and
+/// the bytes the source did write are compared as they are (a buffer whose first bytes were
+/// filled, the rest not).
+fn defined_bytes(ctx: &mut Ctx, addr: T, want: T, got: T, indeterminate: fn(&mut Ctx, T, T) -> bool) -> T {
+    let w = ctx.tm.width(want);
+    if !w.is_multiple_of(8) || ctx.tm.width(got) != w || !ctx.mentions_uninit(want) {
+        return want;
+    }
+    let mut out: Option<T> = None;
+    for k in 0..w / 8 {
+        let at = ctx.tm.add_const(addr, k as u64);
+        let wb = ctx.tm.extract(want, 8 * k, 8);
+        let b = if indeterminate(ctx, wb, at) {
+            ctx.tm.extract(got, 8 * k, 8)
+        } else {
+            wb
+        };
+        out = Some(match out {
+            None => b,
+            Some(lo) => ctx.tm.concat(b, lo),
+        });
+    }
+    out.unwrap_or(want)
+}
+
+/// A byte read from memory at `at` never written (see `never_written`).
+fn own_unwritten(ctx: &mut Ctx, b: T, at: T) -> bool {
+    matches!(ctx.tm.node(b), Node::Load(m, a) if *m >= crate::sym::UNINIT_EPOCH && *a == at)
+}
+
+/// A byte computed from memory never written: what a cell of the frame that is the source's
+/// object (`Cand::Obj`) may hold anything for.
+fn from_unwritten(ctx: &mut Ctx, b: T, _at: T) -> bool {
+    ctx.mentions_uninit(b)
+}
+
 /// Is `t` built from constants and the registers the function was entered with alone (the
 /// same values in the base case and in every step)?
 fn entry_only(ctx: &Ctx, t: T) -> bool {
@@ -4497,7 +4545,10 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     unreachable!("a cell of the frame")
                 };
                 let want = c_read(ctx, job, &end.cx.mem, Place::Mem { base, off, size });
-                if !ctx.mentions_uninit(want) && !holds(ctx, got, want) {
+                // (Bytes the source never wrote may hold anything; those it wrote are compared.)
+                let addr = ctx.tm.add_const(base, off as u64);
+                let want = defined_bytes(ctx, addr, want, got, from_unwritten);
+                if !holds(ctx, got, want) {
                     cut.fail_m.insert((i, n));
                 }
                 continue;
@@ -4514,6 +4565,18 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 continue;
             }
             let ok = match expected(ctx, cand, &cvals, &evals, &dy, l.width()) {
+                // (A source object written in part: see `defined_bytes`.)
+                Some(want)
+                    if let &Cand::Rel(j, view @ (View::Same | View::Part(_))) = cand
+                        && let Place::Mem { base, off, .. } = cut.c_locs[j].place
+                        && matches!(l.place, Place::Mem { .. })
+                        && let lo = if let View::Part(lo) = view { lo } else { 0 }
+                        && lo % 8 == 0 =>
+                {
+                    let addr = ctx.tm.add_const(base, (off + lo as i64 / 8) as u64);
+                    let want = defined_bytes(ctx, addr, want, got, own_unwritten);
+                    holds(ctx, got, want)
+                }
                 Some(want) => holds(ctx, got, want),
                 None => false,
             };

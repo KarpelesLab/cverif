@@ -945,8 +945,29 @@ fn likeness(
 /// the same constant value at every arrival, or a definition fact.  (One register for all
 /// arrivals: a flag that is a constant on each path is equal on that path to any register the
 /// path pins to the same constant.)
-/// Where the binary keeps each live local found to be kept: (local, place, seen as sign-extended).
-type Kept = Vec<(u32, Place, bool)>;
+/// Where the binary keeps each live local found to be kept: (local, place, how: see `FORMS`).
+type Kept = Vec<(u32, Place, usize)>;
+
+/// How a register or a word of the frame may hold a local: zero-extended (or as it is),
+/// sign-extended, or only its low byte or half-word, zero-extended (a `char` parameter kept
+/// as `uxtb`: the rest of its bits are never used again).  As `View`s of the relation, in this
+/// order, with the zero-extension decided by the widths (see `widen`).
+const FORMS: usize = 4;
+
+fn form_value(ctx: &mut Ctx, v: T, form: usize) -> Option<T> {
+    let w = ctx.tm.width(v);
+    match form {
+        0 => Some(ctx.tm.resize(v, 32, false)),
+        1 => Some(ctx.tm.resize(v, 32, true)),
+        _ => {
+            let bits = if form == 2 { 8 } else { 16 };
+            (w > bits && w <= 32).then(|| {
+                let lo = ctx.tm.extract(v, 0, bits);
+                ctx.tm.zext(lo, 32)
+            })
+        }
+    }
+}
 
 /// The addresses paired with one source point, with what each keeps where.
 type Addresses = Vec<(u32, Kept)>;
@@ -990,54 +1011,72 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
         // path condition says little about memory read on it).
         let mut held = false;
         let mut konst: Option<Option<u64>> = None;
+        // (The same address of an object of the function at every arrival, such as a pointer
+        // set back to the start of a local array: the relation keeps it as a value the
+        // location has on every arrival, which the binary need not hold anywhere.)
+        let mut fixed: Option<Option<T>> = None;
         for relaxed in [false, true] {
-            // (per place: held as zero-extended, as sign-extended)
-            let mut held_at: Vec<(bool, bool)> = vec![(true, true); places.len()];
+            // (per place: held in each of the `FORMS`)
+            let mut held_at: Vec<[bool; FORMS]> = vec![[true; FORMS]; places.len()];
             konst = None;
+            fixed = None;
             for (ex, model) in samples {
                 for (c, m) in aligned(ex, s, a).unwrap_or_default() {
                     let v = local_value(ctx, job, &c.mem, i);
                     if ctx.mentions_uninit(v) {
                         continue;
                     }
+                    let addr = (ctx.private_split(v))
+                        .is_some_and(|(_, off)| ctx.tm.as_const(off).is_some())
+                        .then_some(v);
+                    fixed = Some(match fixed {
+                        None => addr,
+                        Some(prev) if prev == addr => addr,
+                        Some(_) => None,
+                    });
                     let k = ctx.tm.as_const(v);
                     konst = Some(match konst {
                         None => k,
                         Some(prev) if prev == k => k,
                         Some(_) => None,
                     });
-                    let z = ctx.tm.resize(v, 32, false);
-                    let sx = ctx.tm.resize(v, 32, true);
+                    let wants: Vec<Option<T>> = (0..FORMS).map(|f| form_value(ctx, v, f)).collect();
                     for (n, &place) in places.iter().enumerate() {
                         let got = m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, place);
                         let both_const = ctx.tm.as_const(got).is_some() && k.is_some();
                         let fg = fingerprint(ctx, got, model);
-                        for (want, sign) in [(z, false), (sx, true)] {
-                            let slot = if sign { &mut held_at[n].1 } else { &mut held_at[n].0 };
+                        for (form, want) in wants.iter().enumerate() {
+                            let slot = &mut held_at[n][form];
                             if !*slot {
                                 continue;
                             }
+                            let Some(want) = *want else {
+                                *slot = false;
+                                continue;
+                            };
                             let alike = relaxed || fg == fingerprint(ctx, want, model);
                             *slot = got == want || (!both_const && alike && same_on_path(ctx, ex, want, got));
                         }
                     }
                 }
             }
-            held = held_at.iter().any(|h| h.0 || h.1);
-            if let Some(n) = held_at.iter().position(|h| h.0 || h.1) {
-                found.push((i, places[n], !held_at[n].0));
+            held = held_at.iter().any(|h| h.contains(&true));
+            if let Some(n) = held_at.iter().position(|h| h.contains(&true)) {
+                let form = held_at[n].iter().position(|&x| x).unwrap_or(0);
+                found.push((i, places[n], form));
             }
-            if held || matches!(konst, Some(Some(_)) | None) {
+            if held || matches!(konst, Some(Some(_)) | None) || matches!(fixed, Some(Some(_))) {
                 break;
             }
         }
         if std::env::var_os("CVERIF_DEBUG_JOINS").is_some() {
             eprintln!(
-                "  kept {:?}@{a:#x} local {i}: held {held} konst {konst:?}",
-                point_parts(s)
+                "  kept {:?}@{a:#x} local {i} {}: held {held} konst {konst:?}",
+                point_parts(s),
+                job.prog.funcs[job.fid as usize].locals[i as usize].name
             );
         }
-        if !held && !matches!(konst, Some(Some(_)) | None) {
+        if !held && !matches!(konst, Some(Some(_)) | None) && !matches!(fixed, Some(Some(_))) {
             // (At a loop's head one variable may be kept as a function of others: a count as
             // the distance between two pointers.  The relation may find that, from two arrivals.)
             if !info.heads.contains(&s) || unkept >= 1 {
@@ -1219,7 +1258,7 @@ fn pairs(
 fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, defs: &[(u32, Expr)]) {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
-    for &(i, place, signed) in places {
+    for &(i, place, form) in places {
         let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, f.locals[i as usize].name));
         let Some(j) = cut
             .c_locs
@@ -1232,10 +1271,12 @@ fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, 
             continue;
         };
         let w = l.width();
-        let view = match cut.c_locs[j].width() {
-            cw if cw == w => View::Same,
-            cw if cw < w && signed => View::Sext,
-            cw if cw < w => View::Zext,
+        let view = match (cut.c_locs[j].width(), form) {
+            (_, 2) => View::Low(8),
+            (_, 3) => View::Low(16),
+            (cw, _) if cw == w => View::Same,
+            (cw, 1) if cw < w => View::Sext,
+            (cw, _) if cw < w => View::Zext,
             _ => continue,
         };
         if !l
@@ -1282,6 +1323,56 @@ fn cover_all(ctx: &mut Ctx, samples: &[Sample], cut: &mut Cut) {
                 m_cover.add(&mut cut.m_locs, base, off, size);
             }
         }
+    }
+}
+
+/// Frame cells that nothing relates to the source yet, next to cells that hold bytes of a
+/// source location: the bytes of that location at the same distance, as candidates.  (A
+/// local array the source fills a byte at a time and the binary keeps in its frame: the bytes
+/// not written yet on the paths sampled matched nothing, and with nothing relating them the
+/// step would start with the source's and the binary's differing there.  At an arrival a
+/// byte the source never wrote holds for any value, see `loops::defined_bytes`.)  Only a
+/// guess, checked with the rest of the relation.
+fn neighbours(cut: &mut Cut) {
+    let mut add: Vec<(usize, Cand)> = Vec::new();
+    for (i, l) in cut.m_locs.iter().enumerate() {
+        let Place::Mem { base, off, size } = l.place else {
+            continue;
+        };
+        if !l.cands.is_empty() {
+            continue;
+        }
+        let near = cut.m_locs.iter().find_map(|o| {
+            let Place::Mem {
+                base: b, off: o_off, ..
+            } = o.place
+            else {
+                return None;
+            };
+            if b != base {
+                return None;
+            }
+            o.cands.iter().find_map(|c| {
+                let (j, lo) = match *c {
+                    Cand::Rel(j, View::Part(lo)) => (j, lo as i64),
+                    Cand::Rel(j, View::Same) if cut.c_locs[j].width() > 8 => (j, 0),
+                    _ => return None,
+                };
+                let at = lo + 8 * (off - o_off);
+                let cw = cut.c_locs[j].width() as i64;
+                let w = size as i64 * 8;
+                (at >= 0 && at % 8 == 0 && at + w <= cw).then(|| {
+                    let view = if w == cw { View::Same } else { View::Part(at as u8) };
+                    Cand::Rel(j, view)
+                })
+            })
+        });
+        if let Some(c) = near {
+            add.push((i, c));
+        }
+    }
+    for (i, c) in add {
+        cut.m_locs[i].cands.push(c);
     }
 }
 
@@ -1550,6 +1641,7 @@ pub(super) fn join_cuts(
                 cover_all(ctx, &samples, &mut cut);
                 widen(ctx, job, &mut cut, &info, places, &defs);
                 machine_side(ctx, job, &samples, &mut cut);
+                neighbours(&mut cut);
                 if debug {
                     eprintln!(
                         "join cut {:?}@{:#x}: world_same {}",

@@ -111,7 +111,15 @@ fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
         .unwrap_or_else(|| panic!("{name} not verified"))
 }
 
-const FUNCS: &[&str] = &["steps", "em_label", "classify", "fmt_loop", "fmt_digits", "fill"];
+const FUNCS: &[&str] = &[
+    "steps",
+    "em_label",
+    "classify",
+    "fmt_loop",
+    "fmt_digits",
+    "fill",
+    "fmt_prefix",
+];
 
 /// What every profile proves; the loop is proved where the pairing finds a relation at every
 /// cut point (not yet for every compiler).
@@ -124,7 +132,8 @@ const LOOP_PROVED: (&str, &str) = ("gcc-m0plus", "-Os");
 /// Functions proved only in some builds, and those builds: the digit loops of `fmt_digits`
 /// are only reached by paths that pass a `%`, its flags and a digit, which the pairing
 /// drives the source to on purpose; `fill` counts words down where the binary compares an
-/// end pointer, which the relation keeps with a bound on the count.
+/// end pointer, which the relation keeps with a bound on the count; `fmt_prefix` keeps a
+/// buffer the source writes in part and a character as its low byte.
 const PROVED_IN: &[(&str, &[(&str, &str)])] = &[
     ("fmt_digits", &[("gcc-m4", "-Os")]),
     (
@@ -137,6 +146,9 @@ const PROVED_IN: &[(&str, &[(&str, &str)])] = &[
             ("clang-m0plus-ropi", "-Os"),
         ],
     ),
+    // (a pointer reset to a local buffer, a buffer partly written, a character kept as its
+    // low byte: proved where gcc keeps one copy of the code after each join)
+    ("fmt_prefix", &[("gcc-m0plus", "-O2"), ("gcc-m4", "-O2")]),
 ];
 
 /// Every shape is proved with the cuts; without them the budget runs out on some.
@@ -219,6 +231,8 @@ fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
         (6, "fmt_digits"),
         (7, "fill"),
         (8, "fill"),
+        (9, "fmt_prefix"),
+        (10, "fmt_prefix"),
     ];
     for (mutant, name) in changed {
         let Some(obj) = build(tc, level, mutant) else {
