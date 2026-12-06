@@ -48,6 +48,8 @@
 //! * **Ranges of state variables.**  A variable only ever given constants stays within them
 //!   (`constant_ranges`); compilers thread the jumps between the arms of a state machine and
 //!   keep in a register only the values the arms store.  As every fact, proved or dropped.
+//!   Likewise a flag word only given constants or having constant bits set has no other bit
+//!   (`flag_masks`).
 //!
 //! The source side decides a `switch` of more than four ordered cases by halving, so an arm is
 //! a path of depth log2(cases), not of depth cases.
@@ -1234,6 +1236,7 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
         }
     }
     out.extend(constant_ranges(p, fid, body));
+    out.extend(flag_masks(p, fid, body));
     for x in signed {
         if seen.insert(format!("sign {:?}", x.kind)) && out.len() < 56 {
             let zero = Expr {
@@ -1568,6 +1571,162 @@ impl Refl {
             Refl::Xor(k) => k ^ x,
         }
     }
+}
+
+/// Flag words: locals that are only ever given constants or have constant bits set in them
+/// (`v |= K`, `v = v | K`) or cleared (`v &= K`), and are set at least once that way.  Such a
+/// local has no bit outside those of the constants it is given or has set, once it has been
+/// given one: the fact `(v & ~M) == 0`.  gcc relies on it: where `flags & 2` was tested clear,
+/// only bit 0 may be set, so `flags |= 1` becomes `flags = 1` (`compile_trailer_paren_helper`'s
+/// `star_flags`).  As every fact this is a guess, proved by the base case and every step or
+/// dropped; a local that starts without a value fails the base case.
+fn flag_masks(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
+    fn constant(e: &Expr) -> Option<u64> {
+        match &e.kind {
+            EK::Const(k) => Some(*k),
+            EK::Cast(x) => constant(x),
+            _ => None,
+        }
+    }
+    fn is_prev(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Prev => true,
+            EK::Cast(x) => is_prev(x),
+            _ => false,
+        }
+    }
+    fn reads(e: &Expr, v: u32) -> bool {
+        match &e.kind {
+            EK::Load(x) => matches!(x.kind, EK::Local(u) if u == v),
+            EK::Cast(x) => reads(x, v),
+            _ => false,
+        }
+    }
+    // The constant `K` of `old | K` or `old & K` (`old` is `Prev`, or a read of `v`): Some((K,
+    // is an or)).
+    fn update(e: &Expr, v: Option<u32>) -> Option<(u64, bool)> {
+        let old = |x: &Expr| match v {
+            None => is_prev(x),
+            Some(v) => reads(x, v),
+        };
+        match &e.kind {
+            EK::Cast(x) => update(x, v),
+            EK::Bin(op @ (BinOp::Or | BinOp::And), a, b) => {
+                let k = match (constant(a), constant(b)) {
+                    (Some(k), _) if old(b) => k,
+                    (_, Some(k)) if old(a) => k,
+                    _ => return None,
+                };
+                Some((k, *op == BinOp::Or))
+            }
+            _ => None,
+        }
+    }
+    // variable -> (its lvalue, the bits it may be given, whether a bit is set in place), None
+    // once anything else is done to it
+    type Vars = BTreeMap<u32, Option<(Expr, u64, bool)>>;
+    fn walk(e: &Expr, vars: &mut Vars) {
+        match &e.kind {
+            EK::Assign(l, r) if matches!(l.kind, EK::Local(_)) => {
+                let EK::Local(v) = l.kind else { unreachable!() };
+                let slot = vars.entry(v).or_insert_with(|| Some(((**l).clone(), 0, false)));
+                match (constant(r), update(r, Some(v)), slot) {
+                    (Some(k), _, Some((_, m, _))) => *m |= k,
+                    (None, Some((k, or)), Some((_, m, set))) => {
+                        if or {
+                            *m |= k;
+                            *set = true;
+                        }
+                    }
+                    (_, _, slot) => *slot = None,
+                }
+                walk(r, vars);
+            }
+            EK::AssignOp(l, r, _) if matches!(l.kind, EK::Local(_)) => {
+                let EK::Local(v) = l.kind else { unreachable!() };
+                let slot = vars.entry(v).or_insert_with(|| Some(((**l).clone(), 0, false)));
+                match (update(r, None), slot) {
+                    (Some((k, or)), Some((_, m, set))) => {
+                        if or {
+                            *m |= k;
+                            *set = true;
+                        }
+                    }
+                    (_, slot) => *slot = None,
+                }
+                walk(r, vars);
+            }
+            // (read)
+            EK::Load(x) if matches!(x.kind, EK::Local(_)) => {}
+            // (anything else done with the variable: its address taken)
+            EK::Local(v) => {
+                vars.insert(*v, None);
+            }
+            _ => e.children().into_iter().for_each(|c| walk(c, vars)),
+        }
+    }
+    let mut vars: Vars = BTreeMap::new();
+    for b in &body.blocks {
+        for op in &b.ops {
+            match &op.kind {
+                crate::c::ast::OpKind::Eval(e) => walk(e, &mut vars),
+                crate::c::ast::OpKind::Init { var, items, zero } => {
+                    let local = &p.funcs[fid as usize].locals[*var as usize];
+                    let k = match &items[..] {
+                        [] if *zero => Some(0),
+                        [(0, e)] => constant(e),
+                        _ => None,
+                    };
+                    let lv = Expr {
+                        kind: EK::Local(*var),
+                        ty: local.ty,
+                        loc: items.first().map(|i| i.1.loc).unwrap_or_default(),
+                    };
+                    match (k, vars.entry(*var).or_insert_with(|| Some((lv, 0, false)))) {
+                        (Some(k), Some((_, m, _))) => *m |= k,
+                        (_, slot) => *slot = None,
+                    }
+                    items.iter().for_each(|i| walk(&i.1, &mut vars));
+                }
+            }
+        }
+        match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(e, &mut vars),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (_, slot) in vars {
+        let Some((lv, m, true)) = slot else { continue };
+        let w = p.size_of(lv.ty).unwrap_or(0) * 8;
+        if !(8..=32).contains(&w) || p.is_volatile(lv.ty) || p.is_float(lv.ty) || !p.is_scalar(lv.ty) {
+            continue;
+        }
+        let rest = !m & crate::term::mask(w as u8);
+        if rest == 0 || out.len() >= 4 {
+            continue;
+        }
+        let (ty, loc) = (lv.ty, lv.loc);
+        let load = Expr {
+            kind: EK::Load(Box::new(lv)),
+            ty,
+            loc,
+        };
+        let k = Expr {
+            kind: EK::Const(rest),
+            ty,
+            loc,
+        };
+        out.push((
+            Expr {
+                kind: EK::Bin(BinOp::And, Box::new(load), Box::new(k)),
+                ty,
+                loc,
+            },
+            false,
+        ));
+    }
+    out
 }
 
 /// The value of a side-effect-free expression of the source in a given state of its memory.
