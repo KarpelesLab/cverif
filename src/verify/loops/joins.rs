@@ -664,6 +664,7 @@ impl Sampling<'_> {
                             bound_dyn: end.bound_dyn,
                             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                             asked: Default::default(),
+                            others: Vec::new(),
                         },
                         model,
                     ));
@@ -1715,6 +1716,7 @@ pub(super) fn join_cuts(
                 bound_dyn: ex.bound_dyn.clone(),
                 model: ex.model.clone(),
                 asked: Default::default(),
+                others: Vec::new(),
             };
             let ex = &ex;
             let pair = Pair {
@@ -1939,6 +1941,7 @@ fn attempt_dirty(
                 sync: None,
                 visits: false,
                 revisit: &[],
+                pending: &[],
                 probe: false,
                 sample: false,
                 steer: None,

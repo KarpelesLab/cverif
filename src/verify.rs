@@ -4685,6 +4685,9 @@ struct SegCtl<'s> {
     /// Blocks of loops without a cut point: the first the source arrives at twice is left in
     /// `Job::revisited`, whether the path ends well or not (see `loops::attempt`).
     revisit: &'s [usize],
+    /// Blocks of loops given a cut point in the current round of an attempt: a path that
+    /// arrives at one a second time stops there (`c::exec::PENDING`, see `loops::attempt`).
+    pending: &'s [usize],
     /// The path only looks for where the binary keeps the source's locals at the first call
     /// that may return twice (see `rt_probe`), and stops there.
     probe: bool,
@@ -4806,6 +4809,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     }
     cx.cut_only = ctl.prefix;
     cx.revisit_watch = ctl.revisit.to_vec();
+    cx.pending_stop = ctl.pending.to_vec();
     cx.steer = ctl.steer.clone();
     // (The points where the order of evaluation is open are told apart by where the
     // segment starts, see `Ctx::order_point`.)

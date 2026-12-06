@@ -668,6 +668,17 @@ budget is resumed once, with the prover's answers so far and as much again as
 the search for other cut points has, before that search (which keeps its whole
 allowance if the resumed attempt fails).
 
+A function with loops of its own of which the first path explored never reaches one, and
+only that one (a table searched linearly when it is ordered and by hashing otherwise, the
+path going round the search) pairs that loop from a path found on the way that goes round
+it, so that the first plans cut every loop instead of unrolling that one until an attempt
+adds its cut point.  A round of an attempt
+that has added a cut point (see above) proves nothing: its paths stop at their second arrival
+at that loop, and the next round explores them with the cut point.  In the first rounds of an
+attempt a step stops at its first refutation as well: the round changes the relation, the next
+one runs the step again with it weakened, and only a round that refutes nothing, every path of
+every segment explored, proves anything.
+
 A dispatch loop (an interpreter's `switch` over opcodes, a scanner driven by
 a state variable) is the same proof with one path of the step per arm; every
 arm must be proved for the function to be `PROVED`, and a function with

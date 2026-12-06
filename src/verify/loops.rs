@@ -241,7 +241,7 @@
 
 use super::*;
 use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
-use crate::c::exec::{CHAIN_SHIFT, CutSnap, Site, UNROLLED, cut_chain};
+use crate::c::exec::{CHAIN_SHIFT, CutSnap, PENDING, Site, UNROLLED, cut_chain};
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
@@ -2017,6 +2017,12 @@ struct Explored {
     bound_dyn: Vec<(T, T, T)>,
     /// Equalities between values of that path already put to the prover.
     asked: std::cell::RefCell<HashMap<(T, T), bool>>,
+    /// For each loop (index in the loops explored) that this path does not go round twice,
+    /// a path found on the way that does, if any: its branch decisions, the targets of the
+    /// binary's backward jumps on it, the block boundaries it passed and the seed of a
+    /// steered path's input (see `explore_paths`, `replay`).
+    #[allow(clippy::type_complexity)]
+    others: Vec<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>,
 }
 
 /// Where the blind search of `explore` stopped: the index of its depth, the decisions of the
@@ -2078,6 +2084,8 @@ fn explore_paths(
     // of a steered path's input: see `search::sampled`)
     #[allow(clippy::type_complexity)]
     let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = None;
+    #[allow(clippy::type_complexity)]
+    let mut per_loop: Vec<Option<(Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>> = vec![None; loops.len()];
     // A path that went to its end: kept if it is the best so far; true once it is all that
     // is wanted.
     let any = std::cell::Cell::new(false);
@@ -2094,9 +2102,8 @@ fn explore_paths(
             kept.push((ctx.decisions[..ctx.pos].to_vec(), seed, round));
         }
         drop(kept);
-        let twice = loops
-            .iter()
-            .filter(|l| {
+        let round_l: Vec<usize> = (0..loops.len())
+            .filter(|&i| {
                 // (a loop whose head branches two ways inside the loop, as one
                 // made with `goto` does, need not pass the first of them)
                 // (counted in one stay in the loop: arrivals at the head of an inner loop
@@ -2104,6 +2111,7 @@ fn explore_paths(
                 // are three without a second round, and a binary that tests at the bottom
                 // jumps back in neither: the path pairs the loop with nothing.  A block of
                 // the loop's function outside the loop ends a stay; one of a callee does not)
+                let l = &loops[i];
                 let at = |b: usize| end.cx.cut_snaps.iter().filter(|s| s.block == b).count();
                 let stay = || {
                     let (mut n, mut most) = (0, 0);
@@ -2119,10 +2127,25 @@ fn explore_paths(
                 };
                 at(l.cands[0]) >= 2 || stay() >= 3
             })
-            .count();
+            .collect();
+        let twice = round_l.len();
         let within = |a: &u32| *a >= range.0 && *a < range.1;
         let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
         let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+        // (the first path that goes round each loop, kept for a loop the best path does not
+        // go round: see `Explored::others`)
+        if !targets.is_empty() {
+            for &i in &round_l {
+                if per_loop[i].is_none() {
+                    per_loop[i] = Some((
+                        ctx.decisions[..ctx.pos].to_vec(),
+                        targets.clone(),
+                        leaders.clone(),
+                        seed,
+                    ));
+                }
+            }
+        }
         // Prefer a path on which the machine code looped too (at a loop head other
         // than those of `avoid`, when looking for another copy of a loop).
         // (With loops inside callees, which are often inside the function's own,
@@ -2299,6 +2322,35 @@ fn explore_paths(
             0,
         ));
     };
+    #[allow(clippy::type_complexity)]
+    let others: Vec<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = (per_loop.into_iter().enumerate())
+        .filter_map(|(i, p)| {
+            let (d, back, leaders, seed) = p?;
+            (d != decisions).then_some((i, d, back, leaders, seed))
+        })
+        .collect();
+    let mut ex = replay(ctx, job, chains, pre, &watch, decisions, back, &mut targets, seed)?;
+    ex.others = others;
+    Ok(ex)
+}
+
+/// Run the path of branch `decisions` again (with the input of `seed` for a steered path),
+/// watching the source's arrivals at the cut blocks of `watch` and the binary's at `targets`
+/// (block boundaries it passed) and at `back` (the targets of its backward jumps, which are
+/// added to `targets`, with the places after a load of a next pointer just after them): the
+/// states of both sides at each, as `explore` returns them.
+#[allow(clippy::too_many_arguments)]
+fn replay(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    watch: &[usize],
+    decisions: Vec<bool>,
+    back: Vec<u32>,
+    targets: &mut Vec<u32>,
+    seed: Option<u64>,
+) -> Result<Explored, Failure> {
     if back.is_empty() {
         return Err(Failure::new(
             "no-looping-path",
@@ -2354,8 +2406,8 @@ fn explore_paths(
     ctx.restart(pre);
     let ctl = SegCtl {
         chains: &chains.sites,
-        c_cuts: &watch,
-        m_cuts: &targets,
+        c_cuts: watch,
+        m_cuts: targets,
         ..Default::default()
     };
     // (a steered path is run again as it was found, as a sample from the same input)
@@ -2398,6 +2450,7 @@ fn explore_paths(
         bound_dyn: end.bound_dyn,
         model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
         asked: Default::default(),
+        others: Vec::new(),
     })
 }
 
@@ -2601,6 +2654,7 @@ fn explore_prefix_paths(
             bound_dyn: end.bound_dyn,
             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
             asked: Default::default(),
+            others: Vec::new(),
         };
         if sample || best_pair(&ex, &loops[li].cands, 1, true, &|_, _| false).is_some_and(|b| b.0.0 >= 2) {
             return Some(ex);
@@ -6203,6 +6257,9 @@ fn out_of_depth(w: &str) -> bool {
     w.contains("branch depth") || w == UNROLLED
 }
 
+/// Rounds of an attempt whose steps stop at their first refutation (see `attempt_in`).
+const EARLY_ROUNDS: usize = 6;
+
 /// Most cut points an attempt may have, those added to it included (see `Lazy`).
 const LAZY_MAX: usize = 96;
 
@@ -6410,6 +6467,7 @@ impl Lazy {
                     bound_dyn: end.bound_dyn,
                     model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                     asked: Default::default(),
+                    others: Vec::new(),
                 }
             }
             e => {
@@ -6506,6 +6564,7 @@ impl Lazy {
             bound_dyn: end.bound_dyn,
             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
             asked: Default::default(),
+            others: Vec::new(),
         };
         let pair = Pair {
             block,
@@ -6819,6 +6878,7 @@ fn explore_from(
                 bound_dyn: end.bound_dyn,
                 model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                 asked: Default::default(),
+                others: Vec::new(),
             });
         }
         back = end.m.back_targets.iter().copied().filter(within).collect();
@@ -7150,6 +7210,8 @@ fn attempt_in(
                 if let Some(j) = start {
                     ct_step(ctx, job, &cuts[j]);
                 }
+                // (the loops this round has given cut points: see `c::exec::PENDING`)
+                let pending_blocks = lazy.blocks.clone();
                 let ctl = SegCtl {
                     chains: &chains.sites,
                     init: init.as_ref(),
@@ -7181,6 +7243,7 @@ fn attempt_in(
                     } else {
                         &[]
                     },
+                    pending: &pending_blocks,
                     prefix: None,
                     halt_avoid: &[],
                     to_cut: false,
@@ -7191,6 +7254,15 @@ fn attempt_in(
                     dyn_copies: dyn_mode,
                 };
                 let mut r = run_seg(ctx, job, &ctl);
+                // A path that arrived at a loop this round has given a cut point (`Lazy::add`):
+                // left to the next round, which has the cut point and explores it again from
+                // the start.  Sound: a round that adds a cut point proves nothing (it changes
+                // the cut points, see the end of the round), so leaving a path of it unexplored
+                // leaves no obligation unchecked; it only saves unrolling the loop once more.
+                if matches!(&r, Err(Stop::Truncated(w)) if w == PENDING) {
+                    debug_assert!(lazy.pending());
+                    r = Err(Stop::Undefined);
+                }
                 if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
                     eprintln!(
                         "    path from {start:?} {:?}: {:?}",
@@ -7467,6 +7539,18 @@ fn attempt_in(
                         }
                         return Err(e);
                     }
+                }
+                // A step that has refuted part of a relation, in one of the first rounds: the
+                // round changes the relation, so that it proves nothing, and the steps after
+                // this one are not run (see above); the rest of this one is not either.  The
+                // next round runs it from the start with the relation weakened, and its paths
+                // up to here ask what they asked, which the prover remembers.  (Sound as the
+                // steps not run: only a round that refutes nothing proves anything, every path
+                // of it explored.)  A relation that loses its wrong guesses one path at a time
+                // needs a round per path this way: after the first rounds every path of a step
+                // is explored, to refute all it can at once.
+                if _round < EARLY_ROUNDS && start.is_some() && cuts.iter().any(|c| c.refuted()) {
+                    break;
                 }
                 n += 1;
                 if n % 25 == 0 && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -8521,10 +8605,58 @@ fn prove_loops(
             // was reached about as often on the explored path.  (On the long path the ordinary
             // pairings come after the unrolled ones: a loop entered by a forward jump at its
             // test that the short path passed only once is gone round on the long one.)
-            let by_loop: Vec<Vec<Pair>> = loops
+            let mut by_loop: Vec<Vec<Pair>> = loops
                 .iter()
                 .map(|l| loop_pairs(ctx, job, &ex, l, true, stage))
                 .collect();
+            let by_loop0 = by_loop.clone();
+            // A loop the path explored does not reach (a hash table's probe loop, where the
+            // path went round the linear search of the ordered table instead): its pairings
+            // from a path found on the way that does go round it, and its cut points built
+            // from that path (`side`).  Without them the loop has no cut point
+            // in any plan and is only cut once an attempt has unrolled it (see `Lazy`), at the
+            // cost of every query of the unrolled iterations.  (Only where to cut: the plans
+            // are checked as every other.)  Only among the function's own loops: with loops of
+            // callees, which are mostly inside the function's own or the other way round,
+            // the plans with every loop cut come first already, and those with one more loop
+            // paired take the budget of the attempts that cut the others lazily.
+            let mut side: Vec<(usize, Explored)> = Vec::new();
+            let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+            let own_only = loops.iter().all(|l| l.head >> CHAIN_SHIFT == 0);
+            // (One such loop only, which the path never arrived at, outside every other loop
+            // and with none inside it: the other side of a branch the path took.  A loop the
+            // path arrived at without going round it twice, one after the loop it went round
+            // say, is cut by the attempts of the other plans when they get there, with the
+            // state the path leaves it in; paired from another path, its plans come first and
+            // take their budget.  Where several are missing, as the loops of a
+            // branch of their own one after the other, the plans with all of them paired come
+            // before those of the loops the path went round and take their budget; the
+            // attempts of those cut the others as they get there.  A loop inside one the path
+            // went round, or around it, is reached by the attempts of that loop's plans, which
+            // cut it there with the outer loop's state as the path leaves it.)
+            let missing: Vec<usize> = (0..loops.len()).filter(|&i| by_loop[i].is_empty()).collect();
+            let nested = |i: usize| {
+                (0..loops.len()).any(|k| {
+                    k != i && (loops[k].inside.contains(&loops[i].head) || loops[i].inside.contains(&loops[k].head))
+                })
+            };
+            for (i, d, back, leaders, seed) in ex.others.clone() {
+                let reached = ex.c.iter().any(|s| loops[i].cands.contains(&s.block));
+                if !own_only || missing != [i] || reached || nested(i) || ctx.check_deadline().is_err() {
+                    continue;
+                }
+                let mut targets = leaders;
+                ctx.no_compare = true;
+                let r = replay(ctx, job, chains, pre, &watch, d, back, &mut targets, seed);
+                ctx.no_compare = false;
+                if let Ok(e) = r {
+                    let pairs = loop_pairs(ctx, job, &e, &loops[i], true, stage);
+                    if !pairs.is_empty() {
+                        by_loop[i] = pairs;
+                        side.push((i, e));
+                    }
+                }
+            }
             let per_loop: Vec<Vec<Pair>> = by_loop.iter().filter(|p| !p.is_empty()).cloned().collect();
             // One loop at a time first, then all loops together.
             let mut plans: Vec<Vec<Pair>> = per_loop.iter().flatten().map(|&p| vec![p]).collect();
@@ -8596,9 +8728,12 @@ fn prove_loops(
                     combos = next;
                     combos.truncate(24);
                 }
-                if loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
+                if !side.is_empty() || loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
                     // (Loops of callees are mostly inside the function's own, or the other way
-                    // round: one loop alone is unrolled in the other, without end.)
+                    // round: one loop alone is unrolled in the other, without end.  A loop
+                    // paired from another path is one the path explored does not go round,
+                    // which a plan without it has to unroll, query by query, until it is cut
+                    // (see `Lazy`).)
                     let lone = plans.len() - usize::from(leading);
                     let tail: Vec<Vec<Pair>> = plans.drain(plans.len() - lone..).collect();
                     plans.extend(combos);
@@ -8633,7 +8768,11 @@ fn prove_loops(
                 let mut cuts = Vec::new();
                 for (id, &pair) in plan.iter().enumerate() {
                     let group: Vec<u32> = plan.iter().filter(|q| q.block == pair.block).map(|q| q.pc).collect();
-                    let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &group) else {
+                    // (a pairing taken from another path is built from that path)
+                    let from = (side.iter())
+                        .find(|(i, _)| by_loop[*i].contains(&pair))
+                        .map_or(&ex, |(_, e)| e);
+                    let Some(cut) = build_cut(ctx, job, chains, from, id, pair, &group) else {
                         break;
                     };
                     cuts.push(cut);
@@ -8721,7 +8860,7 @@ fn prove_loops(
                 }
             }
             if plain {
-                kept = Some((ex, by_loop));
+                kept = Some((ex, by_loop0));
             }
         }
         // A loop head of the source that the binary has in several places, of which the path

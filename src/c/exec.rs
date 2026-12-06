@@ -2621,6 +2621,10 @@ pub const CHAIN_SHIFT: u32 = 20;
 /// `CExec::revisited`).
 pub const UNROLLED: &str = "a loop without a cut point gone round again";
 
+/// Why a path that arrived at a loop given a cut point earlier in the same round was stopped
+/// (see `CExec::pending_stop`).
+pub const PENDING: &str = "a loop whose cut point the round has added";
+
 /// The call stack (index into `CExec::cut_chains`) of cut point `at`: 0 for a point of the
 /// outermost function.  (A point inside a block, `point`, has its statement above the block
 /// and the call stack.)
@@ -3287,6 +3291,10 @@ pub struct CExec<'a> {
     revisit_seen: Vec<usize>,
     /// (block, branch decisions made before that second arrival)
     pub revisited: Option<(usize, usize)>,
+    /// Blocks of loops given a cut point in the current round of `loops::attempt`, named as
+    /// `cut_blocks`: a path that arrives at one a second time stops there (`PENDING`).
+    pub pending_stop: Vec<usize>,
+    pending_seen: Vec<usize>,
     /// A directed sample: the cut points the path is steered to (see `Steer`).
     pub steer: Option<Steer>,
     /// The truth value a directed sample wants the condition being evaluated to have: what the
@@ -3941,6 +3949,8 @@ impl<'a> CExec<'a> {
             revisit_watch: Vec::new(),
             revisit_seen: Vec::new(),
             revisited: None,
+            pending_stop: Vec::new(),
+            pending_seen: Vec::new(),
             steer: None,
             want: None,
             last_br: None,
@@ -9130,6 +9140,19 @@ impl<'a> CExec<'a> {
                     && ctx.pos > at
                 {
                     return Err(Stop::Truncated(UNROLLED.into()));
+                }
+                // A loop the round has given a cut point to, gone round once: the rest of the
+                // path is left to the next round, which has the cut point (see
+                // `loops::attempt`, where such a path proves nothing and is not explored
+                // further).  Going round it again would only unroll it once more, until the
+                // third arrival above, at a cost that grows with each round.  (Not at the
+                // first arrival: a path that fails before it is back there fails this round,
+                // as it would have without the stop.)
+                if !skip_cut && self.pending_stop.contains(&id) {
+                    if self.pending_seen.contains(&id) {
+                        return Err(Stop::Truncated(PENDING.into()));
+                    }
+                    self.pending_seen.push(id);
                 }
                 if !skip_cut && self.revisited.is_none() && self.revisit_watch.contains(&id) {
                     if self.revisit_seen.contains(&id) {
