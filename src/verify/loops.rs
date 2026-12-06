@@ -3123,6 +3123,7 @@ fn build_cut_in(
         }
     }
     let mut asks = 0;
+    let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut val_asks = 0;
     for (i, l) in m_locs.iter_mut().enumerate() {
@@ -3214,7 +3215,18 @@ fn build_cut_in(
         // (Also either half of a 64-bit variable, in any register: a `long long` the code
         // keeps in two, as an accumulator shifted by a byte at a time.)
         let halves = mv2.is_some() && w == 32 && matches!(l.place, Place::Reg(0..=12));
-        if (kept || halves) && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
+        // (Not a location that holds what a callee-saved register or the return address held
+        // at the entry, as the registers themselves and the frame cells the prologue saved them
+        // in do: no source variable is computed from those, and the asks they would take, one
+        // per source variable, are the budget of the frame cells after them.  A guess not made,
+        // never a fact assumed.)
+        // (A location already equal to a source variable as a term asks from a budget of its
+        // own: the frame cells that keep a parameter come before the one that keeps a value
+        // the two sides computed in different ways.)
+        let saved = [4, 5, 6, 7, 8, 9, 10, 11, 14].iter().any(|&r| job.regs[r] == mv1[i]);
+        let related = l.cands.iter().any(|x| matches!(x, Cand::Rel(..)));
+        let n = if related { &mut rel_asks } else { &mut asks };
+        if (kept || halves) && !saved && ctx.tm.as_const(mv1[i]).is_none() && *n < 64 {
             for (j, &c) in cv1.iter().enumerate() {
                 let views: &[View] = if ctx.tm.width(c) == w && kept {
                     &[View::Same]
@@ -3249,11 +3261,11 @@ fn build_cut_in(
                             && !pinned
                             && view == View::Same
                             && !matches!((t2, &mv2), (Some(t2), Some(m2)) if t2 == m2[i] && t2 != t1))
-                        || asks >= 64
+                        || *n >= 64
                     {
                         continue;
                     }
-                    asks += 1;
+                    *n += 1;
                     if !same_on_path(ctx, ex, t1, mv1[i]) {
                         continue;
                     }
