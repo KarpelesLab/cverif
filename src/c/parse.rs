@@ -835,6 +835,7 @@ impl<'a> Parser<'a> {
                     align: 1,
                     complete: false,
                     zero_width: Vec::new(),
+                    anon: Vec::new(),
                 });
                 let t = self.prog.intern(Type::Record(idx));
                 if let Some(n) = &name {
@@ -851,6 +852,7 @@ impl<'a> Parser<'a> {
         };
         let mut fields: Vec<Field> = Vec::new();
         let mut zero_width: Vec<u64> = Vec::new();
+        let mut anon: Vec<Anon> = Vec::new();
         // (name, type, bit-field width)
         #[allow(clippy::type_complexity)]
         let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32)> = Vec::new();
@@ -971,6 +973,22 @@ impl<'a> Parser<'a> {
                     if let Type::Record(inner) = *self.prog.ty(fty) {
                         let inner = &self.prog.records[inner as usize];
                         zero_width.extend(inner.zero_width.iter().map(|z| z + off as u64 * 8));
+                        let (base, g) = (fields.len(), anon.len());
+                        anon.push(Anon {
+                            start: base,
+                            end: base + inner.fields.len(),
+                            ty: fty,
+                            offset: off,
+                            union: inner.is_union,
+                            parent: None,
+                        });
+                        anon.extend(inner.anon.iter().map(|a| Anon {
+                            start: base + a.start,
+                            end: base + a.end,
+                            offset: off + a.offset,
+                            parent: Some(a.parent.map_or(g, |p| g + 1 + p)),
+                            ..a.clone()
+                        }));
                         for f in inner.fields.clone() {
                             fields.push(Field {
                                 offset: off + f.offset,
@@ -984,6 +1002,7 @@ impl<'a> Parser<'a> {
         let r = &mut self.prog.records[idx as usize];
         r.fields = fields;
         r.zero_width = zero_width;
+        r.anon = anon;
         r.align = align;
         r.size = size.next_multiple_of(align);
         r.complete = true;
@@ -1014,6 +1033,7 @@ impl<'a> Parser<'a> {
             align: 4,
             complete: true,
             zero_width: Vec::new(),
+            anon: Vec::new(),
         });
         self.prog.intern(Type::Record(self.prog.records.len() as u32 - 1))
     }
@@ -2047,6 +2067,7 @@ impl<'a> Parser<'a> {
                     if braces && self.is("}") {
                         break;
                     }
+                    let mut designated = false;
                     if braces && self.is(".") {
                         self.pos += 1;
                         let name = self.ident()?;
@@ -2058,7 +2079,7 @@ impl<'a> Parser<'a> {
                             // Nested designator: `.a.b = x`, `.a[2] = x`.
                             let f = rec.fields[idx].clone();
                             self.designated_rest(f.ty, off + f.offset, items)?;
-                            idx += 1;
+                            idx = rec.after_field(idx);
                             if !self.is(",") {
                                 break;
                             }
@@ -2066,6 +2087,21 @@ impl<'a> Parser<'a> {
                             continue;
                         }
                         self.expect("=")?;
+                        designated = true;
+                    }
+                    // An anonymous structure or union member is one member of this one, its
+                    // members flattened into `fields`: without a designator it takes an
+                    // initializer of its own (braced, or by brace elision: one for each
+                    // member of a structure, one for the first of a union), as GCC does.
+                    if !designated && let Some(g) = rec.anon_at(idx) {
+                        let a = &rec.anon[g];
+                        self.initializer(a.ty, off + a.offset, items, false)?;
+                        idx = rec.after_anon(g);
+                        if (rec.is_union && !braces) || !self.is(",") || (!braces && idx >= rec.fields.len()) {
+                            break;
+                        }
+                        self.pos += 1;
+                        continue;
                     }
                     let Some(f) = rec.fields.get(idx) else {
                         if braces {
@@ -2096,7 +2132,7 @@ impl<'a> Parser<'a> {
                             self.initializer(f.ty, off + f.offset, items, false)?;
                         }
                     }
-                    idx += 1;
+                    idx = rec.after_field(idx);
                     if rec.is_union && !braces {
                         break;
                     }

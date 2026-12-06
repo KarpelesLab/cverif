@@ -75,6 +75,56 @@ pub struct Record {
     /// Positions (in bits from the start) of zero-width bit-fields, which end a sequence of
     /// bit-fields and so limit the containers of volatile bit-fields (AAPCS).
     pub zero_width: Vec<u64>,
+    /// The anonymous structure and union members, at every depth: their members are in
+    /// `fields` (flattened), and an initializer without designators takes them as units.
+    pub(crate) anon: Vec<Anon>,
+}
+
+/// An anonymous structure or union member of a [`Record`]: its members are
+/// `fields[start..end]` of the record.  A member nested in another comes after it, with
+/// `parent` its index.
+#[derive(Clone, Debug)]
+pub(crate) struct Anon {
+    pub start: usize,
+    pub end: usize,
+    pub ty: TypeId,
+    pub offset: u32,
+    pub union: bool,
+    pub parent: Option<usize>,
+}
+
+impl Record {
+    /// The innermost anonymous member holding field `i`.  (Nested members come after the
+    /// ones holding them, and members at one depth don't overlap.)
+    fn anon_of(&self, i: usize) -> Option<usize> {
+        self.anon.iter().rposition(|a| a.start <= i && i < a.end)
+    }
+
+    /// The field a positional initializer goes to after one for field `i` (C11 6.7.9p17, as
+    /// GCC reads it): the next member of the structure holding it; after a member of a union,
+    /// what follows the union.
+    pub(crate) fn after_field(&self, i: usize) -> usize {
+        match self.anon_of(i) {
+            None => i + 1,
+            Some(g) if !self.anon[g].union && i + 1 < self.anon[g].end => i + 1,
+            Some(g) => self.after_anon(g),
+        }
+    }
+
+    /// The field a positional initializer goes to after one for anonymous member `g`.
+    pub(crate) fn after_anon(&self, g: usize) -> usize {
+        let a = &self.anon[g];
+        match a.parent {
+            None => a.end,
+            Some(p) if !self.anon[p].union && a.end < self.anon[p].end => a.end,
+            Some(p) => self.after_anon(p),
+        }
+    }
+
+    /// The outermost anonymous member (with members) that starts at field `i`.
+    pub(crate) fn anon_at(&self, i: usize) -> Option<usize> {
+        self.anon.iter().position(|a| a.start == i && a.end > i)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

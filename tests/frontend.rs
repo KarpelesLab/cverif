@@ -651,6 +651,57 @@ fn enumerations_of_64_bit_long_constants() {
     }
 }
 
+/// An anonymous structure or union member is one member of the structure holding it
+/// (OneKey's `menu_list.c`, issue #36): without designators it takes one initializer, braced
+/// or by brace elision (one per member of a structure, one for the first of a union), and
+/// after a designated member of an anonymous union the next initializer goes to what follows
+/// the union, as GCC does.  A binary built with the values shifted by one (the reading that
+/// gives every member of the union an initializer) is a data difference.
+#[test]
+fn anonymous_members_in_positional_initializers() {
+    let text = |shifted: bool| {
+        let items = if shifted {
+            "{ .name = \"Enable\", .is_function = 1, .func = f, .sub_menu = 0, .para = (void *)1, .go_prev = 0 }"
+        } else {
+            "{\"Enable\", 0, 1, f, 0, 1, 0}"
+        };
+        format!(
+            "#include <stdbool.h>\n#include <stddef.h>\n\
+             struct menu;\n\
+             struct menu_item {{ const char *name; const char *name2; bool is_function;\n\
+               union {{ void (*func)(void *); const struct menu *sub_menu; }};\n\
+               void *para; bool go_prev; const char *(*para_func)(void); }};\n\
+             static void f(void *p) {{ (void)p; }}\n\
+             struct menu_item items[] = {{ {items}, {{\"Disable\", \"x\", false, NULL, (void *)4, false, NULL}} }};\n\
+             void set_items(void) {{ struct menu_item l = {{\"A\", NULL, true, f, NULL, true, NULL}}; items[1] = l; }}\n\
+             struct m {{ int a; union {{ int u1; short u2; }}; int b; int c; }};\n\
+             struct m x1 = {{ .u1 = 5, 6, 7 }}, x2 = {{ 1, {{2}}, 3, 4 }}, x3 = {{ .u2 = 5, 6 }}, x4 = {{ 1, 2, 3, 4 }};\n\
+             struct n {{ int a; struct {{ int s1, s2; }}; int b; }};\n\
+             struct n y1 = {{ 1, {{2, 3}}, 4 }}, y2 = {{ .s1 = 1, 2, 3 }}, y3 = {{ 1, 2, 3, 4 }};\n\
+             struct z {{ int a; struct {{ int s; union {{ int u1; short u2; }}; int t; }}; int b; }};\n\
+             struct z z1 = {{ 1, 2, 3, 4, 5 }}, z2 = {{ .u2 = 7, 8, 9 }}, z3 = {{ 1, {{ 2, {{ 3 }}, 4 }}, 5 }}, z4 = {{ .s = 1, 2, 3, 4 }};\n\
+             struct w {{ union {{ struct {{ short p, q; }}; int all; }}; int e; }};\n\
+             struct w w1 = {{ 1, 2, 3 }}, w2 = {{ .all = 5, 6 }}, w3 = {{ .p = 1, 2, 3 }}, w4 = {{ .q = 1, 2 }};\n\
+             struct w wa[] = {{ 1, 2, 3, 4, 5, 6 }};\n\
+             int locals(struct z *p) {{ struct z l = {{ 1, 2, 3, 4, 5 }}; struct w k = {{ .p = 1, 2, 3 }}; *p = l; return k.e + k.q; }}\n"
+        )
+    };
+    let src = write("fw_anon_init.c", &text(false));
+    for (tag, extra) in [("Os", &["-Os"][..]), ("O2", &["-O2"][..])] {
+        let Some(obj) = compile(GCC, &src, tag, extra) else {
+            return;
+        };
+        let r = check(&obj, std::slice::from_ref(&src), Default::default());
+        all_proved(&r, &format!("fw_anon_init.c {tag}"));
+    }
+    let shifted = write("fw_anon_init_shifted.c", &text(true));
+    let Some(obj) = compile(GCC, &shifted, "shifted", &["-Os"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    assert!(r.data_issues.iter().any(|d| d.contains("items")), "{}", describe(&r));
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.
