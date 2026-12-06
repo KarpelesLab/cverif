@@ -400,3 +400,28 @@ int contains(const unsigned char *h, size_t hlen, const unsigned char *n, size_t
     return as_bool(find_bytes(h, hlen, n, nlen) != NULL);
 #endif
 }
+
+/* mp_print_mp_int's `len += mp_print_strn(...)`: a helper with a loop that the binary has
+   inline, whose value is added to a local whose address is never taken. */
+static inline __attribute__((always_inline)) int span_to(const char *s, int n) {
+    int k = 0;
+#if MUTANT == 22
+    while (k + 1 < n && s[k] != 0) {
+#else
+    while (k < n && s[k] != 0) {
+#endif
+        k++;
+    }
+    return k;
+}
+
+int total_span(const char *a, int na, const char *b, int nb) {
+    int len = 0;
+    len += span_to(a, na);
+#if MUTANT == 21
+    len -= span_to(b, nb);
+#else
+    len += span_to(b, nb);
+#endif
+    return len;
+}

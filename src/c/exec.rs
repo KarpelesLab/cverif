@@ -3259,9 +3259,36 @@ pub const AT_CUT: &str = "stopped at a loop cut point";
 /// from (see `CExec::resume_at`): a direct call of a function the source defines, returning an
 /// integer, a pointer or nothing, whose value the operation only converts, negates, compares
 /// with or combines with constants, passes to a direct call whose other arguments are
-/// constants, or stores in a non-volatile local variable.  Returns the call and the callee.
+/// constants, or stores in a non-volatile local variable, or adds to one (`len +=
+/// f(...)`) whose address the function never takes.  Returns the call and the callee.
 pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr, u32)> {
-    fn within(p: &Program, e: &Expr, call: &Expr) -> bool {
+    // (Does the body take the address of local `v`, or of a part of it, anywhere?)
+    fn addressed(body: &Body, v: u32) -> bool {
+        fn mentions(e: &Expr, v: u32) -> bool {
+            matches!(e.kind, EK::Local(x) if x == v) || e.children().into_iter().any(|c| mentions(c, v))
+        }
+        fn walk(e: &Expr, v: u32) -> bool {
+            match &e.kind {
+                EK::Addr(x) if mentions(x, v) => true,
+                EK::Asm(_) => true,
+                _ => e.children().into_iter().any(|c| walk(c, v)),
+            }
+        }
+        body.blocks
+            .iter()
+            .any(|b| (0..=b.ops.len()).any(|op| op_exprs(b, op).into_iter().any(|e| walk(e, v))))
+    }
+    // `within`, where the old value of the operand of a compound assignment counts as a
+    // constant (`EK::Prev`).
+    fn within_prev(p: &Program, body: &Body, e: &Expr, call: &Expr) -> bool {
+        match &e.kind {
+            EK::Bin(_, a, b) if matches!(b.kind, EK::Prev) => within(p, body, a, call),
+            EK::Bin(_, a, b) if matches!(a.kind, EK::Prev) => within(p, body, b, call),
+            EK::Cast(x) => within_prev(p, body, x, call),
+            _ => false,
+        }
+    }
+    fn within(p: &Program, body: &Body, e: &Expr, call: &Expr) -> bool {
         if std::ptr::eq(e, call) {
             return true;
         }
@@ -3275,14 +3302,23 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
             }
         }
         match &e.kind {
-            EK::Cast(x) | EK::LogNot(x) | EK::Neg(x) | EK::BitNot(x) => within(p, x, call),
-            EK::Bin(_, a, b) if konst(b) => within(p, a, call),
-            EK::Bin(_, a, b) if konst(a) => within(p, b, call),
+            EK::Cast(x) | EK::LogNot(x) | EK::Neg(x) | EK::BitNot(x) => within(p, body, x, call),
+            EK::Bin(_, a, b) if konst(b) => within(p, body, a, call),
+            EK::Bin(_, a, b) if konst(a) => within(p, body, b, call),
             // The right operand of `&&` or `||`: the left one was evaluated, and decided that the
             // right one is, before the call was made; a resumed operation takes it as it was
             // (see `resumed_operand`).
-            EK::LogAnd(_, b) | EK::LogOr(_, b) => within(p, b, call),
-            EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, r, call),
+            EK::LogAnd(_, b) | EK::LogOr(_, b) => within(p, body, b, call),
+            EK::Assign(l, r) => matches!(l.kind, EK::Local(_)) && !p.is_volatile(l.ty) && within(p, body, r, call),
+            // `len += f(...)` into a local whose address the function never takes: the old
+            // value is read before the call or after it (the order is open), and the call
+            // cannot change it either way, so the resumed operation reads what the source
+            // read (`EK::Prev`, see `stable`).
+            EK::AssignOp(l, r, _) => {
+                matches!(l.kind, EK::Local(v) if !addressed(body, v))
+                    && !p.is_volatile(l.ty)
+                    && within_prev(p, body, r, call)
+            }
             // An argument of a direct call whose other arguments are constants
             // (`mp_obj_new_bool(find(...) != NULL)`): the outer call is made after the inner
             // one returns, as the source makes it, with arguments that evaluating again
@@ -3290,7 +3326,7 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
             EK::Call(f, args) => {
                 matches!(&f.kind, EK::Addr(g) if matches!(g.kind, EK::Func(_)))
                     && args.iter().filter(|a| !konst(a)).count() == 1
-                    && args.iter().any(|a| within(p, a, call))
+                    && args.iter().any(|a| within(p, body, a, call))
             }
             _ => false,
         }
@@ -3315,10 +3351,10 @@ pub fn resumable<'p>(p: &'p Program, fid: u32, site: &Site) -> Option<(&'p Expr,
             items.len() == 1
                 && p.is_scalar(p.funcs[fid as usize].locals[*var as usize].ty)
                 && !p.is_volatile(p.funcs[fid as usize].locals[*var as usize].ty)
-                && within(p, &items[0].1, call)
+                && within(p, body, &items[0].1, call)
         }
         Some(OpKind::Init { .. }) => false,
-        _ => roots.len() == 1 && within(p, roots[0], call),
+        _ => roots.len() == 1 && within(p, body, roots[0], call),
     };
     ok.then_some((call, g))
 }

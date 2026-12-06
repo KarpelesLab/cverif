@@ -57,6 +57,7 @@ const FUNCTIONS: &[&str] = &[
     "unpack",
     "heap_free",
     "contains",
+    "total_span",
 ];
 
 /// `(function, config)`: not proved there (gcc -O2 has `find_char` inline as clang does, with
@@ -100,6 +101,8 @@ const MUTANTS: &[(u32, &str)] = &[
     (18, "contains"),
     (19, "contains"),
     (20, "contains"),
+    (21, "total_span"),
+    (22, "total_span"),
 ];
 
 fn src() -> PathBuf {
