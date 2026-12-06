@@ -521,7 +521,8 @@ struct Job<'a> {
 struct CallMap {
     /// For each argument of the source's call, its position among the binary's arguments
     /// (which are all single words); `GONE` for an argument the entry point does not take
-    /// because it stands for one value of it, zero (`__aeabi_memclr`).
+    /// because it stands for one value of it, zero (`__aeabi_memclr`); `DROPPED` for one it
+    /// does not take because it makes no difference (see `beyond_literal`).
     pos: Vec<usize>,
     /// The entry point returns nothing: the binary cannot use the function's result.
     void: bool,
@@ -530,10 +531,19 @@ struct CallMap {
     /// `memchr` for `strchr` in a string constant: the third register holds the length of
     /// the string in the first, with its terminator.
     whole_string: bool,
+    /// `strcmp` for `strncmp(s, t, n)` where one of the strings is a string literal and `n`
+    /// reaches beyond its terminator: the comparison stops at the terminator or before it
+    /// either way (C11 7.24.4.4), so the bound makes no difference to what is compared.
+    beyond_literal: bool,
 }
 
 /// See `CallMap::pos`.
 const GONE: usize = usize::MAX;
+const DROPPED: usize = usize::MAX - 1;
+
+/// What a result that relies on `strncmp` being `strcmp` (see `CallMap::beyond_literal`)
+/// says it assumes: the magnitude of either result is the library's to choose.
+const STRNCMP_AS_STRCMP: &str = "strncmp with a bound beyond the end of a string literal returns what strcmp returns";
 
 impl CallMap {
     /// The entry point `name` when the source calls `plain` with `n` arguments.
@@ -558,6 +568,16 @@ impl CallMap {
                     void: false,
                     flag: None,
                     whole_string: true,
+                    beyond_literal: false,
+                });
+            }
+            "strncmp" if n == 3 && name == "strcmp" => {
+                return Some(CallMap {
+                    pos: vec![0, 1, DROPPED],
+                    void: false,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: true,
                 });
             }
             _ => {
@@ -575,6 +595,7 @@ impl CallMap {
             void,
             flag,
             whole_string: false,
+            beyond_literal: false,
         })
     }
 }
@@ -2823,15 +2844,15 @@ fn call_locs(ctx: &Ctx, ev: &Event, map: Option<&CallMap>) -> Vec<Option<ArgLoc>
     let widths: Vec<u8> = ev.args.iter().map(|a| ctx.tm.width(a.0).max(32)).collect();
     match map {
         Some(map) if map.pos.len() == widths.len() => {
-            let n = map.pos.iter().filter(|&&p| p != GONE).max().map_or(0, |m| m + 1);
+            let n = (map.pos.iter()).filter(|&&p| p < DROPPED).max().map_or(0, |m| m + 1);
             let mut theirs = vec![32u8; n];
             for (&p, &w) in map.pos.iter().zip(&widths) {
-                if p != GONE {
+                if p < DROPPED {
                     theirs[p] = w;
                 }
             }
             let locs = arg_locs(&theirs);
-            map.pos.iter().map(|&p| (p != GONE).then(|| locs[p])).collect()
+            map.pos.iter().map(|&p| (p < DROPPED).then(|| locs[p])).collect()
         }
         _ => arg_locs(&widths).into_iter().map(Some).collect(),
     }
@@ -2842,7 +2863,15 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     esc.sp = Some(sp);
     let hard = hard_call_words(ctx, job, ev)?;
     let locs = call_locs(ctx, ev, job.call_map.borrow().as_ref());
+    let dropped: Vec<bool> = match job.call_map.borrow().as_ref() {
+        Some(map) if map.pos.len() == ev.args.len() => map.pos.iter().map(|&p| p == DROPPED).collect(),
+        _ => vec![false; ev.args.len()],
+    };
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
+        if dropped[i] {
+            // (Checked where the entry point was chosen: see `CallMap::beyond_literal`.)
+            continue;
+        }
         let Some(loc) = loc else {
             // The entry point the binary calls stands for a zero here: a fill byte.
             let byte = ctx.tm.trunc(val, 8);
@@ -3431,7 +3460,7 @@ struct PureSeen {
     ret: T,
     /// The source event the binary was at after it.
     next: usize,
-    /// Library routines modelled so far.
+    /// Library routines modelled so far, but for calls taken as the value of an earlier one.
     helpers: usize,
     /// The machine's counts of stores to memory when it returned.
     stores: u64,
@@ -3448,10 +3477,18 @@ fn pure_library(job: &Job, name: &str) -> bool {
 
 /// The binary calls a pure library function again with the same arguments where the source,
 /// having read the second call as the value of the first (see `c::exec::PURE_LIBRARY`), makes
-/// no call: the call is that value.  Only where the binary has stored nothing at all since
-/// the first call returned (to any memory, its own frame included), modelled no other routine
-/// and the source made no other call in between: the same argument registers over the same
-/// memory, which the library function only reads, give the same result.
+/// no call: the call is that value.  Only where the binary has stored nothing since the first
+/// call returned to memory the function can read, modelled no other routine and the source
+/// made no other call in between: the same argument registers over the same memory, which
+/// the library function only reads, give the same result.  What it can read: world memory
+/// (any store there counts), and of the binary's private memory (its frame) the objects an
+/// argument's address is computed from or that are exposed (a pointer of unknown origin may
+/// point into them): these functions read the bytes their arguments point to and nothing
+/// else, so a store to a slot of the frame no argument can reach (a register spilled between
+/// the calls: GCC for Cortex-M0+) changes nothing they read.  (Another call taken
+/// as such a value is no other routine: it changes nothing, and GCC, having turned a recursion
+/// on swapped arguments into a loop, calls `strlen` again on both: `nem_mosaicCompare`.)
+/// `repeats` counts the calls taken so, among the routines `count` counts.
 fn pure_repeat(
     ctx: &mut Ctx,
     job: &Job,
@@ -3459,25 +3496,9 @@ fn pure_repeat(
     name: &str,
     (k, events): (usize, &[Event]),
     seen: &[PureSeen],
-    count: &mut usize,
+    (count, repeats): (&mut usize, &mut usize),
 ) -> bool {
-    if !pure_library(job, name) {
-        return false;
-    }
-    // (The source's events since are calls of pure library functions too, which change
-    // nothing.)
-    let only_pure = |from: usize| {
-        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_library(job, &e.name)))
-    };
-    let Some(s) = seen.iter().rev().find(|s| {
-        s.name == name
-            && s.next <= k
-            && only_pure(s.next)
-            && s.helpers == *count
-            && s.stores == m.mem.stores
-            && s.private == m.mem.private_stores
-            && s.args.iter().enumerate().all(|(i, &a)| m.regs[i] == a)
-    }) else {
+    let Some(s) = pure_repeat_of(ctx, job, m, name, (k, events), seen, *count - *repeats) else {
         return false;
     };
     let what = (crate::c::exec::PURE_LIBRARY.iter())
@@ -3487,9 +3508,99 @@ fn pure_repeat(
     ctx.library_values.insert(what);
     let r = s.ret;
     *count += 1;
+    *repeats += 1;
     m.finish_call(ctx, 1000 + *count, Some(r), None);
     // (Not a routine that changes the record: the next repeat compares with the same call.)
     true
+}
+
+/// The earlier call whose value a call of `name` the binary makes now is (see `pure_repeat`),
+/// with `helpers` routines modelled so far that were no such call.
+fn pure_repeat_of<'s>(
+    ctx: &Ctx,
+    job: &Job,
+    m: &Machine,
+    name: &str,
+    (k, events): (usize, &[Event]),
+    seen: &'s [PureSeen],
+    helpers: usize,
+) -> Option<&'s PureSeen> {
+    if !pure_library(job, name) {
+        return None;
+    }
+    // (The source's events since are calls of pure library functions too, which change
+    // nothing.)
+    let only_pure = |from: usize| {
+        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_library(job, &e.name)))
+    };
+    // (The private objects the call can read.)
+    let reach = |n: usize| {
+        let mut r: Vec<T> = (m.mem.exposed.iter()).filter_map(|e| ctx.region(e.base)).collect();
+        for &a in &m.regs[..n] {
+            r.extend(ctx.address_bases(a).into_iter().filter_map(|b| ctx.region(b)));
+        }
+        r
+    };
+    let unchanged = |s: &PureSeen| {
+        let reach = reach(s.args.len());
+        let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
+        (s.private.keys().chain(m.mem.private_stores.keys()))
+            .all(|r| !reach.contains(r) || count(&s.private, r) == count(&m.mem.private_stores, r))
+    };
+    seen.iter().rev().find(|s| {
+        s.name == name
+            && s.next <= k
+            && only_pure(s.next)
+            && s.helpers == helpers
+            && s.stores == m.mem.stores
+            && s.args.iter().enumerate().all(|(i, &a)| m.regs[i] == a)
+            && unchanged(s)
+    })
+}
+
+/// Can the binary leave out the source's event `ev`?  A call of one of the C library's pure
+/// functions that writes no memory (`c::exec::PURE_WRITES_NOTHING`, an assumption the source
+/// named when it made the call: world memory and the locals it reaches are as they were
+/// after it, on the source's side) has no effect but its result, which the source names
+/// with a symbol of its own (`ret<k>:<name>`).  Where the binary makes no such call, nothing
+/// binds that symbol: every comparison that follows must hold for every value it may take,
+/// constrained only by what the C standard says of the function's result
+/// (`CExec::pure_facts`), all of which the real call's value satisfies.  So the binary that
+/// computes the same outputs without the call computes them for the value the call would have
+/// returned too: GCC computes `strlen(s) == 0` as `s[0] == 0` (Trezor One, KeepKey, OneKey).
+/// A binary whose outputs depend on the result in any other way is found to differ for some
+/// value the facts allow.  (A call that does not return, may return twice, or is an `asm`
+/// statement is never left out.)
+fn skippable(job: &Job, ev: &Event) -> bool {
+    ev.asm.is_none()
+        && ev.keeps_world
+        && !ev.noreturn
+        && !ev.returns_twice
+        && pure_library(job, &ev.name)
+        && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name)
+}
+
+/// Where the binary calls `name` and the source's next events, from `k`, are calls of pure
+/// library functions it may leave out (see `skippable`) followed by a call of `name`: the
+/// event of that call.  `k` itself if there is none, or if the call is something else the
+/// binary may do here: the value of an earlier pure call it makes again (`repeat`), or one of
+/// the memory routines the source may have expanded (`expanded`).
+fn skip_pure(job: &Job, events: &[Event], k: usize, name: &str, repeat: bool, expanded: bool) -> usize {
+    if repeat || expanded || name.starts_with('?') {
+        return k;
+    }
+    let mut j = k;
+    while let Some(ev) = events.get(j)
+        && ev.name != name
+        && CallMap::of(name, &ev.name, ev.args.len()).is_none()
+        && skippable(job, ev)
+    {
+        j += 1;
+    }
+    match events.get(j) {
+        Some(ev) if j > k && (ev.name == name || CallMap::of(name, &ev.name, ev.args.len()).is_some()) => j,
+        _ => k,
+    }
 }
 
 /// The binary calls a library function whose value the source side computed itself (see
@@ -3508,6 +3619,31 @@ fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count
             ctx.library_values
                 .insert("memcmp of one byte returns the difference of the two bytes");
             crate::c::exec::byte_difference(ctx, a, b)
+        }
+        // A string compared with the empty string (a constant one), which the source
+        // computes itself (see `c::exec::STRCMP_EMPTY`).
+        "strcmp" => {
+            // (A constant address of a null byte in read-only memory is an empty string.)
+            let empty = |ctx: &mut Ctx, t: T| {
+                ctx.unique_value(t)
+                    .is_some_and(|a| job.image.read_const(a as u32, 1) == Some(&[0][..]))
+            };
+            let (e0, e1) = (empty(ctx, r0), empty(ctx, r1));
+            if e0 == e1 {
+                return false;
+            }
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            let other = if e0 { r1 } else { r0 };
+            let c = ctx.mem_read(&m.mem, other, 1, &mut init);
+            let z = ctx.tm.konst(8, 0);
+            ctx.library_values.insert(crate::c::exec::STRCMP_EMPTY);
+            // (The call is no event: nothing it could write is made unknown.)
+            ctx.library_values.insert("strcmp writes no memory");
+            if e0 {
+                crate::c::exec::byte_difference(ctx, z, c)
+            } else {
+                crate::c::exec::byte_difference(ctx, c, z)
+            }
         }
         _ => {
             let Some(v) = crate::c::exec::library_value(ctx, name, r0) else {
@@ -4264,6 +4400,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
     let mut k = 0usize;
     let mut helper_calls = 0usize;
+    // Of those, calls taken as the value of an earlier pure library call (see `pure_repeat`).
+    let mut pure_repeats = 0usize;
     // Calls of the C library's pure functions the binary made, as matched with the source's
     // (see `pure_repeat`).
     let mut pure_seen: Vec<PureSeen> = Vec::new();
@@ -4534,6 +4672,25 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
             }
             Exit::Call { name } => {
+                // Calls of pure library functions the binary leaves out (see `skip_pure`).
+                {
+                    let repeat = pure_repeat_of(
+                        ctx,
+                        job,
+                        &m,
+                        &name,
+                        (k, &cx.events),
+                        &pure_seen,
+                        helper_calls - pure_repeats,
+                    )
+                    .is_some();
+                    // (A memory routine or a run-time helper may stand for what the source
+                    // does inline.)
+                    let expanded = cx.inline_mem.iter().any(|x| x.0 == k)
+                        || name.starts_with("__")
+                        || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
+                    k = skip_pure(job, &cx.events, k, &name, repeat, expanded);
+                }
                 // (the callee reads its arguments: where it is the function the source calls
                 // here, those in the registers its words take, r0 to r3 otherwise)
                 let words = cx.events.get(k).filter(|ev| ev.name == name).and_then(|ev| {
@@ -4617,6 +4774,23 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         ));
                     }
                 }
+                if map.as_ref().is_some_and(|m| m.beyond_literal) {
+                    let ev = &cx.events[k];
+                    let beyond = |ctx: &mut Ctx, s: T| {
+                        let n = ctx.tm.as_const(ev.args[2].0)?;
+                        let lit = literal_at(job.env, ctx.tm.as_const(s)? as u32)?;
+                        let len = crate::c::exec::c_str(lit)?.len() as u64;
+                        Some(n > len)
+                    };
+                    if beyond(ctx, ev.args[1].0).or_else(|| beyond(ctx, ev.args[0].0)) != Some(true) {
+                        return Err(Stop::Mismatch(
+                            "binary calls strcmp where the source calls strncmp, with a bound that may stop the comparison"
+                                .to_string(),
+                            None,
+                        ));
+                    }
+                    ctx.library_values.insert(STRNCMP_AS_STRCMP);
+                }
                 let void = map.as_ref().is_some_and(|m| m.void);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
@@ -4646,7 +4820,15 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     continue;
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
-                    && pure_repeat(ctx, job, &mut m, &name, (k, &cx.events), &pure_seen, &mut helper_calls)
+                    && pure_repeat(
+                        ctx,
+                        job,
+                        &mut m,
+                        &name,
+                        (k, &cx.events),
+                        &pure_seen,
+                        (&mut helper_calls, &mut pure_repeats),
+                    )
                 {
                     continue;
                 }
@@ -4902,7 +5084,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         args,
                         ret: r,
                         next: k,
-                        helpers: helper_calls,
+                        helpers: helper_calls - pure_repeats,
                         stores: m.mem.stores,
                         private: m.mem.private_stores.clone(),
                     });
@@ -5054,6 +5236,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if c_cut.is_some() {
                     job.cut_miss.set((c_cut, None));
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
+                }
+                // (Calls of pure library functions the binary leaves out: see `skippable`.)
+                while cx.events.get(k).is_some_and(|ev| skippable(job, ev)) {
+                    k += 1;
                 }
                 if let Some(ev) = cx.events.get(k) {
                     return Err(Stop::Mismatch(format!("binary returns without {}", doing(ev)), None));

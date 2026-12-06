@@ -243,13 +243,19 @@ emits code for it, or calls another function: `isdigit`, `isascii` and
 `toascii` become a comparison or a mask, `ffs` a bit count, `memcmp` of one
 byte the difference of the two bytes, `strchr` in a string constant with a
 known character its result, and `strchr(s, c)` for a string constant `s`
-becomes `memchr(s, c, strlen(s) + 1)`. The source is read with the same
+becomes `memchr(s, c, strlen(s) + 1)`, `strcmp(s, "")` the first byte of `s`
+(negated for `strcmp("", s)`), and `strncmp(s, "name", n)` with `n` beyond the
+literal's terminator a call of `strcmp`. The source is read with the same
 meaning, for a hosted program only and only where the program does not define
 the function itself; a binary that calls the function is compared with that
 value, and the result then says what it rests on (`the library's isdigit`
-among the assumptions). An expansion that computes something else (`x - '0' <
-9`, the wrong byte, a `memchr` over less than the whole string) is a
-`MISMATCH`.
+among the assumptions; the magnitude of a comparison's result being the
+library's to choose, `the library's strcmp with an empty string returns the
+first byte of the other ...` and `the library's strncmp with a bound beyond the
+end of a string literal returns what strcmp returns`). An expansion that
+computes something else (`x - '0' < 9`, the wrong byte, a `memchr` over less
+than the whole string, `strcmp` for a `strncmp` whose bound may stop the
+comparison) is a `MISMATCH`.
 
 ### Pure library functions called again
 
@@ -264,7 +270,11 @@ the first when its arguments are the same values, nothing has been stored
 since to world memory or to a local the call can reach (one an argument
 points into, or one handed to outside code), and every call since is such a
 call too. A binary that calls again anyway is given the first value on the
-same terms (nothing stored at all since). The first call is compared as a call
+same terms (nothing stored since to world memory or to the part of its frame
+an argument points into or that it handed out; a register spilled between the
+calls does not count), as often as it calls again: GCC turns
+`nem_mosaicCompare`'s recursion on swapped arguments into a loop that calls
+`strlen` again on both. The first call is compared as a call
 as always; the result then says `the library's strlen: the same length for
 the same unchanged string` among what it rests on. Nothing of the kind is done
 for a function the program defines itself, nor where a store or another call
@@ -272,6 +282,23 @@ lies between: a value reused there, or calls made in another order, are
 differences. A string is an object, and GCC and clang create no object larger
 than `PTRDIFF_MAX` bytes and compile on it (`(int)strlen(s) <= 8` becomes an
 unsigned comparison): the length `strlen` returns is taken to be below that.
+
+What the C standard says of these results is known to the compiler as well,
+and it computes with it: `strlen(s) == 0` is zero exactly when `s[0]` is, so
+GCC tests `s[0]` and makes no call; `memcmp(p, "abcd", 4) == 0` becomes a
+comparison of one word; the length of a string in an array (a variable, or a
+member of a structure that another member follows) is less than the array's
+size, and `strnlen(s, n)` at most `n` (POSIX), so a test that cannot fail
+disappears. The source's call keeps these facts with its result: zero exactly
+when the first byte is null (`strlen`; for `strnlen` also when `n` is zero),
+zero exactly when the bytes compared are equal (`memcmp` of up to 32 bytes,
+`strcmp` and `strncmp` with a string literal), and the bounds. A binary that
+makes no call for such a function is accepted when everything it computes is
+what the source computes for every result the facts allow: the call writes
+nothing (as above), so its result is all it contributes. A binary that uses
+the result in any other way (`s[0] != 0` for `strlen(s) > 1`, three bytes
+compared for four, a test of another byte) is a `MISMATCH`; a trailing array
+member is not bounded, as compilers allow it to be used as a flexible one.
 
 None of these functions writes memory either, and the compiler relies on that
 too: a value it loaded before `strlen(url)` (the pointer `url` itself, read
@@ -282,7 +309,8 @@ library's strlen writes no memory` among what it rests on. As above, a
 function the program defines under one of these names is its own code, which
 may write anything.
 
-`memcpy`, `memmove` and `memset` write their destination and nothing else:
+`memcpy`, `memmove`, `memset` and `strncpy` write their destination and
+nothing else (`strncpy` exactly its `n` bytes, the copy and then nulls):
 where the destination is a local of the function, world memory keeps its
 contents across a call to one of them (the local becomes the same unknown
 bytes on both sides, like any local a call is given), so a value the binary
@@ -291,9 +319,10 @@ can write become unknown: a call whose range does not lie inside the local has
 undefined behaviour (C11 7.24.1), so the bytes before the destination, the
 bytes from the greatest end the path allows (`if (len < 64) memcpy(ctx->buffer,
 data, len)` leaves what follows `buffer` alone), and the other locals the
-callee could reach keep their values on both sides. trezor-crypto's
-`sha256_Raw` keeps the bit count it knows across the `memcpy` of the
-left-over bytes into the buffer that follows it.
+callee could reach keep their values on both sides, byte by byte (OneKey's
+`se_verifyPin` keeps `pin_buf[0]` across `memcpy(pin_buf + 1, pin, len)`).
+trezor-crypto's `sha256_Raw` keeps the bit count it knows across the `memcpy`
+of the left-over bytes into the buffer that follows it.
 
 ### String literals
 

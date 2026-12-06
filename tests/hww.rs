@@ -1267,6 +1267,105 @@ fn comparisons_as_values() {
     }
 }
 
+/// Calls of the C library the compiler knows (issues #17, #35, #37): `strcmp(s, "")` as
+/// `s[0]`, `strlen(s) == 0` as `s[0] == 0`, `strncmp` with a bound beyond a literal's
+/// terminator as `strcmp`, the length of a string in an array less than its size, `strnlen`
+/// at most its bound, `memcmp` of four bytes as a word, `memchr` writing nothing, `strncpy`
+/// and `memcpy` into a local writing their destination only, a `memcpy` of length 0 still
+/// called, and `strlen` called again by the loop GCC makes of a recursion on swapped
+/// arguments: proved, under the named assumptions where the library's choice matters.
+/// Comparing another byte, taking a non-empty string for a longer one, a bound within the
+/// literal, a bound of a trailing member, a `strnlen` taken below its bound, fewer bytes
+/// compared, a byte kept that the copy may write, a copy to another place and a recursion on
+/// other arguments are differences.
+#[test]
+fn library_calls_folded() {
+    let src = corpus("libcalls.c");
+    let good = [
+        "cmp_empty",
+        "cmp_empty_first",
+        "len_zero",
+        "len_more",
+        "ncmp_lit",
+        "ncmp_short",
+        "len_member",
+        "len_local",
+        "len_trailing",
+        "nlen",
+        "nlen_less",
+        "selector",
+        "is_sorted",
+        "get_sn",
+        "ncpy_into",
+        "verify_pin",
+        "two_copies",
+        "nem_mosaicCompare",
+    ];
+    let mutants = [
+        (1, "cmp_empty"),
+        (2, "len_zero"),
+        (3, "len_more"),
+        (4, "ncmp_short"),
+        (5, "len_trailing"),
+        (6, "nlen_less"),
+        (7, "selector"),
+        (8, "ncpy_into"),
+        (9, "verify_pin"),
+        (10, "two_copies"),
+        (11, "nem_mosaicCompare"),
+    ];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in good {
+                // (GCC at -O2 makes the two `strlen` calls of `nem_mosaicCompare` in the other
+                // order, which is not followed; clang's loop of `two_copies` calls
+                // `__aeabi_memcpy`, which the induction does not follow.)
+                if (name == "nem_mosaicCompare" && opt == "-O2" && cc.name != "clang")
+                    || (name == "two_copies" && cc.name == "clang")
+                {
+                    continue;
+                }
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {what}\n{}",
+                    describe(&r)
+                );
+            }
+            if cc.name != "clang" {
+                let empty = "the library's strcmp with an empty string returns the first byte of the other, negated when the empty one comes first";
+                assert!(
+                    func(&r, "cmp_empty").assumes.iter().any(|a| a == empty),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+                let as_strcmp =
+                    "the library's strncmp with a bound beyond the end of a string literal returns what strcmp returns";
+                assert!(
+                    func(&r, "ncmp_lit").assumes.iter().any(|a| a == as_strcmp),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// A string literal passed where another unit has a longer literal beginning with the same
 /// bytes up to its terminator (KeepKey's `zx_isZxApproveLiquid`, issue #31): the source's
 /// copy is not taken inside the longer one, and the binary's own copy is the literal.  Two
@@ -1279,7 +1378,7 @@ fn literal_copies() {
             eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
             continue;
         }
-        for opt in ["-Os"] {
+        for opt in ["-Os", "-O2"] {
             let build = |m: &str| {
                 let d = format!("-DMUTANT={m}");
                 let units: [(&Cc, &str, &[&str]); 3] = [

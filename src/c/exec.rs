@@ -2764,6 +2764,11 @@ pub const PURE_LIBRARY: &[(&str, &str)] = &[
     ("toupper", "toupper: the same result for the same character"),
 ];
 
+/// What a result that relies on the library's `strcmp` with an empty string returning the
+/// difference of the first bytes says it assumes (see `CExec::call`'s `strcmp`).
+pub const STRCMP_EMPTY: &str =
+    "strcmp with an empty string returns the first byte of the other, negated when the empty one comes first";
+
 /// The barrier before the write of a compare-and-exchange (made only where it exchanges): the
 /// binary may make it there (clang) or before the read of the object (GCC, which then makes
 /// it whatever the comparison finds), see `verify`.
@@ -6237,6 +6242,27 @@ impl<'a> CExec<'a> {
                 {
                     return Ok(compare_result(ctx, a, b));
                 }
+                // A string compared with the empty string: what the compiler of a hosted program
+                // computes in place of the call, the first byte of the other (negated when the
+                // empty string is the first argument): `strcmp(s, "") != 0` is `s[0] != 0`.
+                // The magnitude of the result is the library's to choose (C11 7.24.4.2 gives
+                // only its sign), so the binary that makes the call is given the same value
+                // under the named assumption that the library computes it so, as GCC and
+                // LLVM do (see `verify::model_value_call`).
+                if self.env.hosted
+                    && f.body.is_none()
+                    && let Some(empty_first) = self.empty_operand(ctx, vals[0].0, vals[1].0)
+                {
+                    let other = if empty_first { vals[1].0 } else { vals[0].0 };
+                    let c = self.read(ctx, other, 1);
+                    let z = ctx.tm.konst(8, 0);
+                    ctx.library_values.insert(STRCMP_EMPTY);
+                    return Ok(if empty_first {
+                        byte_difference(ctx, z, c)
+                    } else {
+                        byte_difference(ctx, c, z)
+                    });
+                }
             }
             "memcmp" if vals.len() == 3 => {
                 if let Some(n) = ctx.tm.as_const(vals[2].0)
@@ -6385,15 +6411,19 @@ impl<'a> CExec<'a> {
             .then(|| PURE_LIBRARY.iter().find(|x| x.0 == &*f.name))
             .flatten();
         let again = pure.and_then(|_| self.pure_again(ctx, &f.name, &vals));
+        let pure_args: Vec<T> = vals.iter().map(|v| v.0).collect();
         let r = match again {
             Some(r) => {
                 ctx.library_values.insert(pure.expect("a pure function").1);
                 Some(r)
             }
             None => {
-                // `memcpy`, `memmove` and `memset` write their destination range and
-                // nothing else (C11 7.24.2.1, 7.24.2.2, 7.24.6.1): what a hosted program's
-                // compiler relies on (GCC keeps a value loaded before such a call).
+                // `memcpy`, `memmove`, `memset` and `strncpy` write their destination range
+                // and nothing else (C11 7.24.2.1, 7.24.2.2, 7.24.6.1, 7.24.2.4: `strncpy`
+                // writes exactly `n` characters, the copied ones and then null characters
+                // up to `n`): what a hosted program's compiler relies on (GCC keeps a value
+                // loaded before such a call: OneKey's `is_sorted` keeps `json->buffer` across
+                // `strncpy` into a local).
                 // (Only for a destination in a local, which `escapes` makes unknown: world
                 // memory is then not changed at all.  A range of world memory made unknown
                 // would be sound too, but every later read would have to be placed against
@@ -6401,7 +6431,7 @@ impl<'a> CExec<'a> {
                 if self.env.hosted
                     && (!opaque || library)
                     && vals.len() == 3
-                    && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+                    && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "strncpy")
                     && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
                     && ctx.region(vals[0].0).is_some()
                 {
@@ -6442,6 +6472,13 @@ impl<'a> CExec<'a> {
             let most = ctx.tm.konst(32, i32::MAX as u64 - 1);
             let ok = ctx.tm.ule(r, most);
             ctx.assume(ok)?;
+        }
+        if pure.is_some()
+            && let Some(r) = r
+            && ctx.tm.width(r) == 32
+            && pure_args.iter().all(|&v| ctx.tm.width(v) == 32)
+        {
+            self.pure_facts(ctx, &f.name, args, &pure_args, r)?;
         }
         if let (Some(n), Some(r)) = (at_least, r)
             && ctx.tm.width(r) == 32
@@ -6561,6 +6598,126 @@ impl<'a> CExec<'a> {
             }
         }
         None
+    }
+
+    /// What the C standard says of the result `r` of a call of the pure library function
+    /// `name` (see `PURE_LIBRARY`) with arguments `args` (values `vals`), which the compiler of
+    /// a hosted program folds the call with: `strlen(s) == 0` is `s[0] == 0`, `memcmp(p, "abcd",
+    /// 4) == 0` a comparison of one word, `strlen` of an array is less than its size.  Each is
+    /// a fact of the function's definition, true of the value the call returns whatever the
+    /// library is, so the binary that makes the call is given a value it holds of, and the one
+    /// that makes no call (see `verify::skip_pure`) must compute what the source does for
+    /// every value it holds of:
+    ///
+    /// * `strlen(s)` is the number of characters before the terminating null (C11 7.24.6.3):
+    ///   zero exactly when `s[0]` is null, and less than the size of the array `s` designates
+    ///   (accessing beyond the end of an array is undefined, 7.24.1p1; only for a whole
+    ///   variable or a member followed by another, not a trailing member that may be used as
+    ///   a flexible one).
+    /// * `strnlen(s, n)` is `strlen(s)` but at most `n` (POSIX), so at most `n`, and zero
+    ///   exactly when `n` is zero or `s[0]` is null.
+    /// * `memcmp(a, b, n)` is zero exactly when the first `n` bytes are equal (7.24.4.1), and
+    ///   `strcmp(s, t)` when the strings are (7.24.4.2): with a string literal `t`, the first
+    ///   `strlen(t) + 1` bytes; `strncmp(s, t, n)` likewise up to `n` (7.24.4.4).  (For a short
+    ///   constant length or literal only: the bytes are read here.)
+    ///
+    /// The bytes are read as memory is after the call, which these functions do not change.
+    fn pure_facts(&mut self, ctx: &mut Ctx, name: &str, args: &[Expr], vals: &[T], r: T) -> R<()> {
+        const MAX: usize = 32;
+        let loads = self.loads;
+        let zero32 = ctx.tm.konst(32, 0);
+        let is_zero = ctx.tm.eq(r, zero32);
+        // The bytes [0, n) at `a` and `b` are equal.
+        let equal = |this: &mut Self, ctx: &mut Ctx, a: T, b: T, n: usize| {
+            let mut all = ctx.tm.konst(1, 1);
+            for i in 0..n as u64 {
+                let pa = ctx.tm.add_const(a, i);
+                let pb = ctx.tm.add_const(b, i);
+                let x = this.read(ctx, pa, 1);
+                let y = this.read(ctx, pb, 1);
+                let e = ctx.tm.eq(x, y);
+                all = ctx.tm.and(all, e);
+            }
+            all
+        };
+        let fact = match (name, vals.len()) {
+            ("strlen", 1) => {
+                let b = self.read(ctx, vals[0], 1);
+                let z = ctx.tm.konst(8, 0);
+                let first = ctx.tm.eq(b, z);
+                let mut f = ctx.tm.eq(is_zero, first);
+                if let Some(n) = args.first().and_then(|a| self.array_extent(a)).filter(|&n| n > 0) {
+                    let most = ctx.tm.konst(32, n as u64 - 1);
+                    let le = ctx.tm.ule(r, most);
+                    f = ctx.tm.and(f, le);
+                }
+                Some(f)
+            }
+            ("strnlen", 2) => {
+                let le = ctx.tm.ule(r, vals[1]);
+                let b = self.read(ctx, vals[0], 1);
+                let z = ctx.tm.konst(8, 0);
+                let first = ctx.tm.eq(b, z);
+                let none = ctx.tm.eq(vals[1], zero32);
+                let empty = ctx.tm.or(none, first);
+                let iff = ctx.tm.eq(is_zero, empty);
+                Some(ctx.tm.and(le, iff))
+            }
+            ("memcmp" | "bcmp", 3) => match ctx.tm.as_const(vals[2]) {
+                Some(n) if n as usize <= MAX => {
+                    let e = equal(self, ctx, vals[0], vals[1], n as usize);
+                    Some(ctx.tm.eq(is_zero, e))
+                }
+                _ => None,
+            },
+            ("strcmp", 2) | ("strncmp", 3) => {
+                let lit = |this: &Self, ctx: &mut Ctx, v: T| this.literal(ctx, v).and_then(c_str).map(<[u8]>::len);
+                let len = lit(self, ctx, vals[1]).or_else(|| lit(self, ctx, vals[0]));
+                let bound = match vals.get(2) {
+                    Some(&n) => ctx.tm.as_const(n),
+                    None => Some(u64::MAX),
+                };
+                match (len, bound) {
+                    (Some(l), Some(n)) if l < MAX => {
+                        let n = (l as u64 + 1).min(n) as usize;
+                        let e = equal(self, ctx, vals[0], vals[1], n);
+                        Some(ctx.tm.eq(is_zero, e))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.loads = loads;
+        match fact {
+            Some(f) => ctx.assume(f),
+            None => Ok(()),
+        }
+    }
+
+    /// The size of the array the argument `e` of a string function designates, when it is a
+    /// whole array: a variable, or a member of a structure that another member follows (a
+    /// trailing array may be used as a flexible one, which GCC allows for).
+    fn array_extent(&self, e: &Expr) -> Option<u32> {
+        let p = self.prog();
+        let mut e = e;
+        while let EK::Cast(x) = &e.kind {
+            e = x;
+        }
+        let EK::Addr(lv) = &e.kind else { return None };
+        if !matches!(p.ty(lv.ty), Type::Array(..)) {
+            return None;
+        }
+        let n = p.size_of(lv.ty)?;
+        match &lv.kind {
+            EK::Local(_) | EK::Global(_) => Some(n),
+            EK::Member(outer, off) => {
+                let Type::Record(r) = p.ty(outer.ty) else { return None };
+                let rec = &p.records[*r as usize];
+                (!rec.is_union && rec.fields.iter().any(|f| f.offset >= off + n)).then_some(n)
+            }
+            _ => None,
+        }
     }
 
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
@@ -6805,6 +6962,18 @@ impl<'a> CExec<'a> {
         None
     }
 
+    /// Of two operands of `strcmp`, is one the empty string literal: `Some(true)` for the
+    /// first, `Some(false)` for the second (`None` for both: the call is a constant).
+    fn empty_operand(&self, ctx: &mut Ctx, a: T, b: T) -> Option<bool> {
+        let empty =
+            |this: &Self, ctx: &mut Ctx, v: T| this.literal(ctx, v).and_then(c_str).is_some_and(<[u8]>::is_empty);
+        match (empty(self, ctx, a), empty(self, ctx, b)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
     fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
         let p = self.prog();
         if let Some(a) = ctx.tm.as_const(ptr) {
@@ -6879,9 +7048,9 @@ impl<'a> CExec<'a> {
         for v in stored {
             self.note_escape(ctx, v);
         }
-        // A call of `memcpy`, `memmove` or `memset` writes only its destination range (see
-        // `copy_range`): every other byte of the objects it can reach keeps its value.  A
-        // pure library function writes none of them (`Some(None)`).
+        // A call of `memcpy`, `memmove`, `memset` or `strncpy` writes only its destination
+        // range (see `copy_range`): every other byte of the objects it can reach keeps its
+        // value.  A pure library function writes none of them (`Some(None)`).
         let range = match self.pending_range {
             Some((dst, n)) if !noreturn => self.copy_range(ctx, dst, n).map(Some),
             _ if self.pending_pure && !noreturn => Some(None),
@@ -6987,6 +7156,29 @@ impl<'a> CExec<'a> {
                     // the other objects, keep the value they had (the same value on both
                     // sides: the binary's was found equal to it at the call, see
                     // `Escaped::kept`).  Bytes the program left indeterminate stay unknown.
+                    // A word of the record that the range covers in part is recorded as its
+                    // bytes first: those outside the range keep their values too (OneKey's
+                    // `se_verifyPin`: `pin_buf[0]`, below `memcpy(pin_buf + 1, ...)`).  The
+                    // bytes of a word are the word (little-endian), so the comparison at the
+                    // call is the same.
+                    if let Some((dbase, lo, hi)) = written
+                        && e.base == dbase
+                    {
+                        let mut split = Vec::with_capacity(e.pre.len());
+                        for &(off, n, v) in &e.pre {
+                            let partly = off < lo && off + n as u32 > lo || off < hi && off + n as u32 > hi;
+                            match v {
+                                Some(v) if n > 1 && partly => {
+                                    for j in 0..n {
+                                        let b = ctx.tm.extract(v, 8 * j, 8);
+                                        split.push((off + j as u32, 1, Some(b)));
+                                    }
+                                }
+                                _ => split.push((off, n, v)),
+                            }
+                        }
+                        e.pre = split;
+                    }
                     for j in 0..e.pre.len() {
                         let (off, n, v) = e.pre[j];
                         let outside =
@@ -7017,12 +7209,15 @@ impl<'a> CExec<'a> {
         out
     }
 
-    /// The bytes a call of `memcpy`, `memmove` or `memset` with destination `dst` and length
-    /// `n` may write, when `dst` points into a local of known size: (the local's base, lo,
-    /// hi), the call writing nothing outside bytes [lo, hi) of it nor in any other object.
+    /// The bytes a call of `memcpy`, `memmove`, `memset` or `strncpy` with destination `dst`
+    /// and length `n` may write, when `dst` points into a local of known size: (the local's
+    /// base, lo, hi), the call writing nothing outside bytes [lo, hi) of it nor in any other
+    /// object.
     ///
     /// Sound because these functions write exactly the bytes [dst, dst + n) (C11 7.24.2.1,
-    /// 7.24.2.2, 7.24.6.1: "copies n characters ... into the object pointed to by s1", "copies
+    /// 7.24.2.2, 7.24.6.1, 7.24.2.4: "copies n characters ... into the object pointed to by
+    /// s1", "if the array pointed to by s2 is a string that is shorter than n characters,
+    /// null characters are appended ... until n characters in all have been written", "copies
     /// the value of c ... into each of the first n characters of the object pointed to by s"),
     /// and a call whose range does not lie inside the object `dst` points into has undefined
     /// behaviour (C11 7.24.1p1: "if an array is accessed beyond the end of an object, the
