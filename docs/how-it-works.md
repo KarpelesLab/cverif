@@ -234,7 +234,11 @@ functions), reported as `PROVED (for flags in 0..3: all callers)`; where the
 values are too many to list but every call passes a constant or a value of a
 narrower unsigned type (a `uint8_t` member, a `bool`), for the bound that
 gives, `PROVED (for n < 256: all callers)`: GCC tests such a parameter with
-`n != 0` where the source says `n > 0`; its
+`n != 0` where the source says `n > 0`; where every call passes a value
+other than zero (a nonzero constant, or a local the caller tested against zero on
+every way to the call and has not assigned since), for nonzero values,
+`PROVED (for level != 0: all callers)`: GCC then drops `level &&` from a loop's
+first test; its
 result is not compared when every call is an expression statement (the
 binary's callers then get an unknown value where the result would be); and
 when it still differs on its own it is verified again through its callers

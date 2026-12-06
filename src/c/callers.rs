@@ -11,6 +11,15 @@
 //! (one call with a computed argument, the address taken anywhere, a function of the unit
 //! the front end could not read) leaves the parameter unconstrained.
 //!
+//! A parameter is also known to be nonzero when every call passes a nonzero constant, a
+//! local of the caller known to be nonzero at the call by `results::nonzero_locals` (a test
+//! against zero on every way there, nothing assigning it since: the local is plain, its
+//! address never taken, and a caller that calls a function that may return twice is not
+//! followed), or a nonzero parameter of the caller passed on unchanged.  Locals the
+//! statement making the call assigns anywhere are not counted, whatever the order of
+//! evaluation.  The same argument as for the values applies: the caller's code is verified
+//! to pass what its source passes, which on that path is the tested value.
+//!
 //! Soundness.  The claim made for the function is "for these argument values" and is
 //! reported as such.  It is the whole truth because the binary's callers are verified
 //! against the same source calls: a caller's proof shows that the binary passes what the
@@ -19,7 +28,7 @@
 //! anyway.
 
 use super::ast::{EK, Expr, OpKind, Program, Term, Type};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Most distinct values a parameter may take and still be described by enumeration.
 const MAX_VALUES: usize = 16;
@@ -43,6 +52,12 @@ pub struct Callers {
     /// function is called is the compiler's business (it may drop an unused argument or a
     /// result nobody uses), so it is only meaningful together with its callers.
     pub private: Vec<bool>,
+    /// Per parameter: every call passes a value other than zero, a nonzero constant, a
+    /// local of the caller that a test on the way to the call told from zero (and nothing
+    /// assigned since: `if (level != 0) f(level)`, see `results::nonzero_locals`), or a
+    /// parameter of the caller that is itself nonzero.  Compilers use it like the listed
+    /// values (gcc drops `level &&` from a loop's test in the callee).
+    pub nonzero: Vec<Vec<bool>>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
     /// A `private` function none of whose calls uses the result: every call is an
@@ -66,8 +81,11 @@ struct Scan<'a> {
     prog: &'a Program,
     /// Functions referred to other than as the callee of a direct call.
     taken: Vec<bool>,
-    /// Direct calls: (caller, callee, arguments).
-    calls: Vec<(u32, u32, Vec<Arg>)>,
+    /// Direct calls: (caller, callee, arguments, which arguments are nonzero there).
+    calls: Vec<(u32, u32, Vec<Arg>, Vec<bool>)>,
+    /// The caller's locals known to be nonzero where the expression being visited is
+    /// evaluated, whatever it assigns (see `results::nonzero_locals`).
+    facts: HashSet<u32>,
     caller: u32,
     /// Parameters of the caller that it assigns to or takes the address of.
     dirty: Vec<BTreeSet<u32>>,
@@ -307,7 +325,20 @@ impl Scan<'_> {
                         let vals = (args.iter().enumerate())
                             .map(|(i, a)| params.get(i).map_or(Arg::Unknown, |&t| self.arg(a, t)))
                             .collect();
-                        self.calls.push((self.caller, callee, vals));
+                        let p = self.prog;
+                        // (A conversion to the parameter's type that keeps every bit, or
+                        // one to `_Bool`, keeps a value nonzero.)
+                        let nz = (args.iter().enumerate())
+                            .map(|(i, a)| {
+                                params.get(i).is_some_and(|&t| {
+                                    p.is_scalar(t)
+                                        && !p.is_float(t)
+                                        && (matches!(p.ty(p.unqual(t)), Type::Bool) || p.bits(t) >= p.bits(a.ty))
+                                        && super::results::nonzero(p, a, &self.facts)
+                                })
+                            })
+                            .collect();
+                        self.calls.push((self.caller, callee, vals, nz));
                     }
                     None => self.expr(f),
                 }
@@ -331,6 +362,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         prog,
         taken: (0..n).map(|i| exported.get(i).copied().unwrap_or(false)).collect(),
         calls: Vec::new(),
+        facts: HashSet::new(),
         caller: 0,
         dirty: vec![BTreeSet::new(); n],
         used: vec![false; n],
@@ -354,21 +386,40 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         }
         let Some(body) = &f.body else { continue };
         scan.caller = i as u32;
-        for b in &body.blocks {
-            for op in &b.ops {
+        let known = super::results::nonzero_locals(prog, i as u32, super::exec::NORETURN, super::exec::RETURNS_TWICE);
+        // What is known before point `k` of block `b`, less what the expression there assigns
+        // (it may do so before it makes a call).
+        let facts_at = |b: usize, k: usize, e: &Expr| {
+            let mut f = (known.as_ref()).and_then(|kn| kn[b][k].clone()).unwrap_or_default();
+            super::results::kill_assigned(e, &mut f);
+            f
+        };
+        for (bi, b) in body.blocks.iter().enumerate() {
+            for (k, op) in b.ops.iter().enumerate() {
                 match &op.kind {
                     OpKind::Eval(e) => {
+                        scan.facts = facts_at(bi, k, e);
                         scan.statement = true;
                         scan.expr(e);
                     }
-                    OpKind::Init { items, .. } => items.iter().for_each(|(_, e)| scan.expr(e)),
+                    OpKind::Init { var, items, .. } => items.iter().for_each(|(_, e)| {
+                        let mut f = facts_at(bi, k, e);
+                        f.remove(var);
+                        items.iter().for_each(|(_, x)| super::results::kill_assigned(x, &mut f));
+                        scan.facts = f;
+                        scan.expr(e)
+                    }),
                 }
             }
             match &b.term {
-                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => scan.expr(e),
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => {
+                    scan.facts = facts_at(bi, b.ops.len(), e);
+                    scan.expr(e)
+                }
                 Term::Jump(_) | Term::Ret(None) | Term::Unreachable => {}
             }
         }
+        scan.facts.clear();
     }
     // ... unless it cannot run at all: a function with internal linkage that no function
     // that was read calls or mentions, in a unit where the same holds for every unread
@@ -399,7 +450,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         .collect();
     loop {
         let mut changed = false;
-        for (caller, callee, args) in &scan.calls {
+        for (caller, callee, args, _) in &scan.calls {
             let (caller, callee) = (*caller as usize, *callee as usize);
             if !eligible[callee] {
                 continue;
@@ -444,7 +495,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         .collect();
     loop {
         let mut changed = false;
-        for (caller, callee, args) in &scan.calls {
+        for (caller, callee, args, _) in &scan.calls {
             let (caller, callee) = (*caller as usize, *callee as usize);
             if !eligible[callee] {
                 continue;
@@ -462,6 +513,39 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 let next = add.map(|a| a.max(cur));
                 if next != Some(cur) {
                     below[callee][k] = next;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Nonzero, from "every parameter is" down until nothing changes (a greatest fixpoint: by
+    // induction on the calls in the order they are made, every one passes a nonzero value,
+    // since a private function is only entered by these calls and a caller's parameter it
+    // passes on unchanged was nonzero on entry).
+    let mut nonzero: Vec<Vec<bool>> = (0..n)
+        .map(|i| vec![eligible[i]; prog.funcs[i].ty.params.len()])
+        .collect();
+    loop {
+        let mut changed = false;
+        for (caller, callee, args, nz) in &scan.calls {
+            let (caller, callee) = (*caller as usize, *callee as usize);
+            for k in 0..nonzero[callee].len() {
+                if !nonzero[callee][k] {
+                    continue;
+                }
+                let ok = nz.get(k).copied().unwrap_or(false)
+                    || match args.get(k) {
+                        Some(Arg::Const(c)) => *c != 0,
+                        Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
+                            nonzero[caller].get(*i as usize).copied().unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                if !ok {
+                    nonzero[callee][k] = false;
                     changed = true;
                 }
             }
@@ -505,7 +589,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         }
     }
     let mut callers = vec![Vec::new(); n];
-    for (caller, callee, _) in &scan.calls {
+    for (caller, callee, ..) in &scan.calls {
         if !callers[*callee as usize].contains(caller) {
             callers[*callee as usize].push(*caller);
         }
@@ -514,6 +598,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     Callers {
         given: sets,
         below,
+        nonzero,
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         private: eligible,
         callers,

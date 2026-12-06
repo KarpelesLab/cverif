@@ -7235,6 +7235,13 @@ fn verify_attempt(
                 pre.push(ctx.tm.ult(v, k));
                 said.push(format!("{} < {bound}", name()));
             }
+            let nonzero = (env.callers.nonzero.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
+            if let (None, true, Some(&v)) = (set, nonzero, args.get(i)) {
+                let z = ctx.tm.konst(ctx.tm.width(v), 0);
+                let eq = ctx.tm.eq(v, z);
+                pre.push(ctx.tm.not(eq));
+                said.push(format!("{} != 0", name()));
+            }
             let (Some(set), Some(&v)) = (set, args.get(i)) else {
                 continue;
             };

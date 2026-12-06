@@ -222,6 +222,49 @@ fn internal_function_given_narrow_values() {
     }
 }
 
+/// Internal functions whose callers test the argument against zero on the way to the call
+/// (`nonzero.c`): verified for nonzero values, which a binary that differs only at zero
+/// passes; a difference at another value, or at zero where a caller assigns the local after
+/// testing it, is still found.
+#[test]
+fn internal_function_given_nonzero_values() {
+    let src = corpus("nonzero.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in ["scale", "relay", "pick", "use_tested", "use_loop", "use_reassigned"] {
+            assert_eq!(*status(&r, f), Status::Proved, "{config:?}: {f}\n{}", describe(&r));
+        }
+        for (f, p) in [("scale", "n"), ("relay", "n")] {
+            let g = r.funcs.iter().find(|x| x.name == f).unwrap();
+            assert!(
+                g.given.as_deref().is_some_and(|g| g.contains(&format!("{p} != 0"))),
+                "{config:?}: {f}: {:?}",
+                g.given
+            );
+        }
+        let pick = r.funcs.iter().find(|f| f.name == "pick").unwrap();
+        assert!(pick.given.is_none(), "{config:?}: {:?}", pick.given);
+        let r = check(&build(&src, config, 1), &src);
+        assert_eq!(
+            *status(&r, "scale"),
+            Status::Proved,
+            "{config:?} mutant 1\n{}",
+            describe(&r)
+        );
+        for (mutant, f) in [(2, "scale"), (3, "pick")] {
+            let r = check(&build(&src, config, mutant), &src);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{config:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// Dispatch loops inside a region protected by a call that may return twice (`vmloop.c`, in
 /// the shape of MicroPython's `mp_execute_bytecode`): the outer loop re-arms the region after
 /// each jump back, and a volatile local read after the jump changes inside the loop.  Never
