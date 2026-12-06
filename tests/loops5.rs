@@ -128,6 +128,13 @@ impl Config {
             Command::new(self.cc)
                 .args(self.flags)
                 .args(["-ffreestanding", "-c"])
+                // (A `<string.h>` for clang, which ships no C library headers; gcc reads its
+                // C library's, whose `restrict` on `memcpy`'s parameters matters to it.)
+                .args(if self.cc == "clang" {
+                    vec![std::ffi::OsString::from("-I"), corpus("include").into()]
+                } else {
+                    Vec::new()
+                })
                 .arg(format!("-DMUTANT={mutant}"))
                 .arg(src)
                 .arg("-o")
@@ -342,6 +349,59 @@ fn dotted_join_mutants_are_rejected() {
             Status::Mismatch(_) => Vec::new(),
             s => vec![format!(
                 "mutant {n} (dotted_join) {}: {} {}",
+                c.name,
+                s.label(),
+                s.detail()
+            )],
+        }
+    });
+}
+
+/// `dotted_join` with the C library's `memcpy` (`tests/corpus/dotted_join_memcpy.c`, as
+/// MicroPython's `do_import_name` has it): the length `name_data` stored in a local is kept in
+/// a register across the `memcpy` into the `alloca` block, which writes nothing outside that
+/// block (`CExec::copy_range`).
+#[test]
+fn dotted_join_memcpy_is_proved() {
+    let src = corpus("dotted_join_memcpy.c");
+    for_each(CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("dotted_join"));
+        match r.funcs.iter().find(|f| f.name == "dotted_join") {
+            Some(f) if matches!(f.status, Status::Proved) => Vec::new(),
+            Some(f) => vec![format!(
+                "{}: dotted_join (memcpy) is {} {}",
+                c.name,
+                f.status.label(),
+                f.status.detail()
+            )],
+            None => vec![format!("{}: dotted_join (memcpy) not verified", c.name)],
+        }
+    });
+}
+
+/// A wrong separator, a short copy, and `dest` moved one byte short after the copy (the
+/// separator then lands on the last byte copied).
+#[test]
+fn dotted_join_memcpy_mutants_are_rejected() {
+    let src = corpus("dotted_join_memcpy.c");
+    let items: Vec<(Config, u32)> = (CONFIGS.iter()).flat_map(|&c| (1..=3).map(move |n| (c, n))).collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("dotted_join"));
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == "dotted_join")
+            .expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!(
+                "mutant {n} (dotted_join, memcpy) {}: {} {}",
                 c.name,
                 s.label(),
                 s.detail()

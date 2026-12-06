@@ -7836,15 +7836,25 @@ impl<'a> CExec<'a> {
             return None;
         }
         if let Some(&total) = self.dyn_objs.get(&base) {
-            // Inside the object, as for any other (below); what else it keeps is not tracked.
+            // Inside the object, as for any other (below).  Which of its own bytes it keeps is
+            // not tracked (the caller makes the whole object unknown, as at any call that can
+            // reach it), but every other object keeps all of its bytes, for the same reason as
+            // below: on every path the comparison covers the range lies inside this object.
+            // (`tests/corpus/dotted_join.c`: a length a callee stored in a local, then a
+            // `memcpy` of that length into an `alloca` block; gcc keeps the length it loaded
+            // before the call, which is right only if the call left the local alone.)  The
+            // range [0, u32::MAX) stands for the whole object.
             let within = ctx.tm.ule(off, total);
             let room = ctx.tm.sub(total, off);
             let fits = ctx.tm.ule(n, room);
             let ok = ctx.tm.and(within, fits);
+            if ctx.tm.as_const(ok) == Some(0) {
+                return None;
+            }
             if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                 ctx.ub.push(ok);
             }
-            return None;
+            return Some((base, 0, u32::MAX));
         }
         let size = self.objs.get(&base)?.0;
         let size_k = ctx.tm.konst(32, size as u64);
