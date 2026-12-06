@@ -507,6 +507,10 @@ struct Cut {
     fail_pred: bool,
     fail_world: bool,
     grew: bool,
+    /// Locations (of the machine code: `true`) whose value some arrival showed may point into
+    /// a local visible to external code (see `old_loc`).
+    not_old: BTreeSet<(bool, usize)>,
+    fail_old: BTreeSet<(bool, usize)>,
     /// Constant time: the locations whose unknown value at the start of a step stands for a
     /// secret (all others are assumed equal in the two runs, and proved so on every arrival),
     /// and whether world memory does.  Grown until the assumption is inductive.
@@ -664,6 +668,105 @@ impl CLoop {
     }
 }
 
+/// Does the jump from block `b` back to `head` never go on into the loop?  The block ends by
+/// setting a local to zero (a null pointer), the head tests nothing but that local against
+/// zero, and the test fails for zero: `for (p = first; p != NULL; p = NULL)`, a loop over a
+/// list of one element (MicroPython's heap areas without `MICROPY_GC_SPLIT_HEAP`).  The
+/// local's address is never taken, so nothing else writes it between the two.
+///
+/// Such an edge closes no cycle that an execution can follow, and the compiler makes no loop
+/// of it: it is not taken for a back edge, and the blocks are not a loop of the source to
+/// pair with one of the binary.  (Which loops are found only decides where cut points are
+/// tried: a cycle an execution does follow that is not found is gone round by the paths of
+/// the attempts until their depth runs out, which fails them; nothing is concluded from it.)
+fn dead_back(body: &Body, b: usize, head: usize) -> bool {
+    use crate::c::ast::OpKind;
+    let Term::Jump(t) = body.blocks[b].term else {
+        return false;
+    };
+    let head_block = &body.blocks[head];
+    let Term::Br(cond, ..) = &head_block.term else {
+        return false;
+    };
+    if t != head || !head_block.ops.is_empty() {
+        return false;
+    }
+    // (the local tested, without conversions, and the truth of the test when it is zero)
+    fn local_of(e: &Expr) -> Option<u32> {
+        match &e.kind {
+            EK::Load(x) => match &x.kind {
+                EK::Local(v) => Some(*v),
+                _ => None,
+            },
+            EK::Cast(x) => local_of(x),
+            _ => None,
+        }
+    }
+    fn zero(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(0) => true,
+            EK::Cast(x) => zero(x),
+            _ => false,
+        }
+    }
+    let (v, holds) = match &cond.kind {
+        EK::Bin(BinOp::Ne, a, z) if zero(z) => (local_of(a), false),
+        EK::Bin(BinOp::Eq, a, z) if zero(z) => (local_of(a), true),
+        _ => (local_of(cond), false),
+    };
+    let Some(v) = v else { return false };
+    if holds {
+        return false;
+    }
+    // The last write of the local in the block sets it to zero, and nothing after it uses it.
+    fn mentions(e: &Expr, v: u32) -> bool {
+        matches!(e.kind, EK::Local(w) if w == v) || e.children().into_iter().any(|c| mentions(c, v))
+    }
+    fn addr_taken(e: &Expr, v: u32) -> bool {
+        match &e.kind {
+            EK::Addr(a) if mentions(a, v) => true,
+            _ => e.children().into_iter().any(|c| addr_taken(c, v)),
+        }
+    }
+    fn sets_zero(e: &Expr, v: u32) -> bool {
+        match &e.kind {
+            EK::Assign(l, r) => matches!(l.kind, EK::Local(w) if w == v) && zero(r),
+            // (`area = NULL, i = 0`)
+            EK::Comma(a, c) => (sets_zero(a, v) && !mentions(c, v)) || (sets_zero(c, v) && !mentions(a, v)),
+            EK::Cast(x) => sets_zero(x, v),
+            _ => false,
+        }
+    }
+    let Some(last) = body.blocks[b].ops.iter().rposition(|op| match &op.kind {
+        OpKind::Eval(e) => mentions(e, v),
+        OpKind::Init { var, items, .. } => *var == v || items.iter().any(|x| mentions(&x.1, v)),
+    }) else {
+        return false;
+    };
+    let OpKind::Eval(e) = &body.blocks[b].ops[last].kind else {
+        return false;
+    };
+    if !sets_zero(e, v) {
+        return false;
+    }
+    // (its address never taken anywhere in the function)
+    let mut taken = false;
+    for blk in &body.blocks {
+        let mut look = |e: &Expr| taken |= addr_taken(e, v);
+        for op in &blk.ops {
+            match &op.kind {
+                OpKind::Eval(e) => look(e),
+                OpKind::Init { items, .. } => items.iter().for_each(|x| look(&x.1)),
+            }
+        }
+        match &blk.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => look(e),
+            _ => {}
+        }
+    }
+    !taken
+}
+
 /// Natural loops of the control-flow graph, by head.
 fn c_loops(body: &Body) -> Vec<CLoop> {
     let n = body.blocks.len();
@@ -685,7 +788,7 @@ fn c_loops(body: &Body) -> Vec<CLoop> {
                     state[s] = 1;
                     stack.push((s, 0));
                 }
-                1 => back.push((b, s)),
+                1 if !dead_back(body, b, s) => back.push((b, s)),
                 _ => {}
             }
         } else {
@@ -2935,6 +3038,20 @@ fn build_cut_in(
                 }
             }
         }
+        // A cell of the frame equal to a source variable at the second arrival seen, the
+        // variable not written yet at the first (see `never_written`).
+        if let (Place::Mem { .. }, Some(c2), Some(m2)) = (l.place, &cv2, &mv2) {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) == w
+                    && ctx.tm.width(c2[j]) == w
+                    && !ctx.mentions_uninit(c2[j])
+                    && c2[j] == m2[i]
+                    && never_written(ctx, c_locs[j].place, c)
+                {
+                    l.cands.push(Cand::Rel(j, View::Same));
+                }
+            }
+        }
         // Equal to a source variable at every arrival seen.
         for (j, &c) in cv1.iter().enumerate() {
             for view in views(ctx.tm.width(c), w) {
@@ -2971,37 +3088,61 @@ fn build_cut_in(
                 && matches!(l.place, Place::Reg(_))
                 && !may_point_private_besides(ctx, mv1[i], &[]))
             || single;
-        if kept && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
+        // (Also either half of a 64-bit variable, in any register: a `long long` the code
+        // keeps in two, as an accumulator shifted by a byte at a time.)
+        let halves = mv2.is_some() && w == 32 && matches!(l.place, Place::Reg(0..=12));
+        if (kept || halves) && ctx.tm.as_const(mv1[i]).is_none() && asks < 64 {
             for (j, &c) in cv1.iter().enumerate() {
-                // (a constant in the source at the first arrival may be an input in the
-                // binary that the path condition pins)
-                if ctx.tm.width(c) != w
-                    || ctx.mentions_uninit(c)
-                    || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
-                    || (ctx.tm.as_const(c).is_some()
-                        && !single
-                        && !matches!((&cv2, &mv2), (Some(c2), Some(m2)) if c2[j] == m2[i] && c2[j] != c))
-                {
-                    continue;
-                }
-                asks += 1;
-                if !same_on_path(ctx, ex, c, mv1[i]) {
-                    continue;
-                }
-                let also = match (&cv2, &mv2) {
-                    (Some(c2), Some(m2)) => same_on_path(ctx, ex, c2[j], m2[i]),
-                    _ => true,
+                let views: &[View] = if ctx.tm.width(c) == w && kept {
+                    &[View::Same]
+                } else if halves && ctx.tm.width(c) == 64 {
+                    &[View::Part(0), View::Part(32)]
+                } else {
+                    &[]
                 };
-                if also {
-                    l.cands.push(Cand::Rel(j, View::Same));
+                for &view in views {
+                    // (a constant in the source at the first arrival may be an input in the
+                    // binary that the path condition pins)
+                    let Some(t1) = apply_view(ctx, c, view, w) else {
+                        continue;
+                    };
+                    let t2 = (cv2.as_ref()).and_then(|c2| apply_view(ctx, c2[j], view, w));
+                    if ctx.mentions_uninit(c)
+                        || l.cands.iter().any(|x| matches!(x, Cand::Rel(k, _) if *k == j))
+                        || (ctx.tm.as_const(t1).is_some()
+                            && !single
+                            && view == View::Same
+                            && !matches!((t2, &mv2), (Some(t2), Some(m2)) if t2 == m2[i] && t2 != t1))
+                        || asks >= 64
+                    {
+                        continue;
+                    }
+                    asks += 1;
+                    if !same_on_path(ctx, ex, t1, mv1[i]) {
+                        continue;
+                    }
+                    let also = match (t2, &mv2) {
+                        (Some(t2), Some(m2)) => same_on_path(ctx, ex, t2, m2[i]),
+                        (None, Some(_)) => false,
+                        _ => true,
+                    };
+                    if also {
+                        l.cands.push(Cand::Rel(j, view));
+                    }
                 }
             }
         }
         // A frame cell that holds a constant at every arrival seen, which a variable (or an
         // expression) of the source has on the path explored only because the path's
         // conditions pin it: a flag the compiler spilled where the path had tested it, and
-        // that other paths into the loop store another value of.
-        if steady && matches!(l.place, Place::Mem { .. }) && ctx.tm.as_const(mv1[i]).is_some() && pinned_asks < 16 {
+        // that other paths into the loop store another value of.  (Or a register the code
+        // keeps across calls: the bound of a second loop, `n - k` with `k` 0 and `n` the count
+        // the first loop ran to on the path explored.)
+        if steady
+            && matches!(l.place, Place::Mem { .. } | Place::Reg(4..=11))
+            && ctx.tm.as_const(mv1[i]).is_some()
+            && pinned_asks < 16
+        {
             let vals: Vec<(bool, usize, T)> = (cv1.iter().enumerate().map(|(j, &c)| (true, j, c)))
                 .chain(ev1.iter().enumerate().filter_map(|(k, e)| e.map(|e| (false, k, e))))
                 .collect();
@@ -3200,6 +3341,8 @@ fn build_cut_in(
                         more.push(Cand::Lin2(j, view, a, Base::Expr(k), d));
                     }
                 }
+                // (kept apart from those, which are many where the bases are the inputs)
+                let mut asked = Vec::new();
                 if asks < 64 {
                     // (or not as terms: a bound computed another way than the source did,
                     // or equal to another variable on the path explored)
@@ -3218,12 +3361,14 @@ fn build_cut_in(
                         asks += 1;
                         if same_on_path(ctx, ex, b, ck) {
                             let zero = ctx.tm.konst(32, 0);
-                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), zero));
+                            asked.push(Cand::Lin2(j, view, a, Base::Loc(k), zero));
                         }
                     }
                 }
                 more.truncate(4);
+                asked.truncate(2);
                 l.cands.extend(more);
+                l.cands.extend(asked);
             }
         }
     }
@@ -3388,6 +3533,8 @@ fn build_cut_in(
         dyns,
         pointed: Vec::new(),
         stale: 0,
+        not_old: BTreeSet::new(),
+        fail_old: BTreeSet::new(),
         pred,
         pred_exprs,
         exprs,
@@ -3972,6 +4119,33 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
     }
 }
 
+/// Does source location `place` hold, in `v`, the bytes of memory the source never wrote
+/// (the indeterminate value of a local not assigned yet: `C11 6.2.4p6`, `6.7.9p10`)?  Only
+/// the read of the location's own never-written bytes counts, not a value computed from such
+/// a read nor one copied from another never-written object.
+///
+/// A machine location paired with the source location (`Cand::Rel`, same width) may hold
+/// anything at such an arrival: the step starts from the state in which the source's local
+/// holds what the machine location holds, which is one of the values an indeterminate one
+/// may be, so every execution through the arrival is one the step covers.  The source's
+/// behaviour from there is one the source may have (nothing it does can tell the value apart
+/// from any other it could have had), and nothing else about the location is assumed: its
+/// own candidates are checked at the arrival as always.  This is a local the loop hands to a
+/// callee before it first writes it itself (`f(&len)` where `len` is declared before the
+/// loop or in its body and the callee only borrows it, see `CExec::escapes`): the binary's
+/// cell for it holds whatever the frame held there before the first call, and the source's
+/// value counts at the call only where it was written (see `Escaped::pre`).
+fn never_written(ctx: &mut Ctx, place: Place, v: T) -> bool {
+    let Place::Mem { base, off, size } = place else {
+        return false;
+    };
+    let Node::Load(m, at) = ctx.tm.node(v).clone() else {
+        return false;
+    };
+    let addr = ctx.tm.add_const(base, off as u64);
+    m >= crate::sym::UNINIT_EPOCH && at == addr && ctx.tm.width(v) == size * 8
+}
+
 /// Is `t` built from constants and the registers the function was entered with alone (the
 /// same values in the base case and in every step)?
 fn entry_only(ctx: &Ctx, t: T) -> bool {
@@ -4191,6 +4365,17 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 }
                 continue;
             }
+            // (A local the source has not written yet: any value, see `never_written`.)
+            if let &Cand::Rel(j, View::Same) = cand
+                && matches!(l.place, Place::Mem { .. })
+                && ctx.tm.width(got) == ctx.tm.width(cvals[j])
+                && never_written(ctx, cut.c_locs[j].place, cvals[j])
+            {
+                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                    eprintln!("    machine {i}.{n}: source {j} not written yet");
+                }
+                continue;
+            }
             let ok = match expected(ctx, cand, &cvals, &evals, &dy, l.width()) {
                 Some(want) => holds(ctx, got, want),
                 None => false,
@@ -4282,6 +4467,15 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             let scaled = ctx.tm.scale(cv, a);
             let b = ctx.tm.sub(v, scaled);
             cut.c_locs[i].cands.push(Cand::Lin(j, View::Same, a, b));
+        }
+    }
+    // (Values the step takes for older than the locals visible to external code: see
+    // `old_loc`.)
+    for (m, vals) in [(false, &cvals), (true, &mvals)] {
+        for (i, &v) in vals.iter().enumerate() {
+            if old_loc(cut, m, i) && end.cx.mem.exposed.iter().any(|e| ctx.may_point_into(v, e)) {
+                cut.fail_old.insert((m, i));
+            }
         }
     }
     for (k, (e, want, at)) in cut.facts.iter().enumerate() {
@@ -4587,6 +4781,31 @@ fn ct_step(ctx: &mut Ctx, job: &Job, cut: &Cut) {
     ct.borrow_mut().begin_step(ctx, &fresh, world);
 }
 
+/// Is location `i` of the source (`m`: of the machine code) one whose value at the start of a
+/// step is taken for not being the address of any local visible to external code there,
+/// although those locals count as visible from the start of the step?
+///
+/// The step starts with every local of `Cut::exposed` visible to external code, at no
+/// particular moment (`Exposed::since` 0): any unknown of the start state could have been
+/// computed from its address (`Ctx::mark_young`).  On a path a value computed before external
+/// code could know the address cannot be it (`Ctx::may_point_into`), and a loop often keeps
+/// such a value across its head: a pointer to a stream's descriptor got before the loop hands
+/// the address of a local to the stream's functions.  That the location holds such a value
+/// is one more fact of the relation, for a location the relation leaves unknown or holds to a
+/// term (`Cand::Inv`): every arrival, of the base case and of the step, checks that the value
+/// it has there cannot point into any local visible there (by the same test as any value on a
+/// path, the values of the start state taken for not pointing into those visible from the
+/// start counting as such), or the fact is dropped (`Cut::not_old`) and the round is run
+/// again.  By induction no execution reaches the loop head with the location holding the
+/// address of a visible local, and the step may start from a value that is not one.  (A
+/// local first visible after the start of the step is visible after the value was computed.)
+/// Without this the binary reads through such a pointer as possibly into the frame cell of
+/// the local, where the source, whose types say the two do not overlap, does not.
+fn old_loc(cut: &Cut, m: bool, i: usize) -> bool {
+    let l = if m { &cut.m_locs[i] } else { &cut.c_locs[i] };
+    !cut.not_old.contains(&(m, i)) && matches!(l.cands.first(), None | Some(Cand::Inv(_)))
+}
+
 /// The world-memory snapshot a step from `cut` starts from when the loop changes memory.
 fn fresh_epoch(cut: &Cut) -> u32 {
     0x4000_0000 + ((cut.id as u32) << 16)
@@ -4632,15 +4851,8 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             (d.obj.base, at)
         })
         .collect();
-    for e in &cut.exposed {
-        c_mem.exposed.push(Exposed {
-            base: e.base,
-            size: e.size,
-            dyn_size: None,
-            since: 0,
-            alias: None,
-        });
-    }
+    // (values taken for not pointing into the locals visible from the start: see `old_loc`)
+    let mut old: Vec<T> = Vec::new();
     // A location with several candidates standing starts with the value the first gives it
     // and the others are assumed of that value: the start state satisfies them all, as the
     // arrivals are required to.  (Trying them one after the other instead would start the
@@ -4675,12 +4887,15 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             }
             None => {
                 let v = ctx.named_sym(&format!("{tag}.c{i}.{}", size * 8), size * 8);
-                if open {
+                if open && !old_loc(cut, false, i) {
                     ctx.mark_young(v);
                 }
                 v
             }
         };
+        if old_loc(cut, false, i) && ctx.tm.as_const(v).is_none() {
+            old.push(v);
+        }
         let a = ctx.tm.add_const(base, off as u64);
         ctx.mem_write(&mut c_mem, a, size, v);
         cvals.push(v);
@@ -4705,6 +4920,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 dyn_size: Some(size),
                 since: 0,
                 alias: None,
+                old: Vec::new(),
             });
         }
         if !d.at_inv {
@@ -4726,6 +4942,16 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     for (k, off) in into {
         let size = dyns.get(k)?.1;
         also.push(ctx.tm.ule(off, size));
+    }
+    for e in &cut.exposed {
+        c_mem.exposed.push(Exposed {
+            base: e.base,
+            size: e.size,
+            dyn_size: None,
+            since: 0,
+            alias: None,
+            old: old.clone(),
+        });
     }
     let evals = expr_values(ctx, job, cut, &c_mem);
     let mut regs = [ctx.tm.konst(32, 0); 16];
@@ -4773,12 +4999,15 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             }
             None => {
                 let v = ctx.named_sym(&format!("{tag}.m{i}.{w}"), w);
-                if open {
+                if open && !old_loc(cut, true, i) {
                     ctx.mark_young(v);
                 }
                 v
             }
         };
+        if old_loc(cut, true, i) && ctx.tm.as_const(v).is_none() {
+            old.push(v);
+        }
         mvals.push(v);
         match l.place {
             Place::Reg(r) => regs[r as usize] = v,
@@ -4815,6 +5044,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         model,
         tag,
         exposed: cut.exposed.clone(),
+        old,
         dyns: (cut.dyns.iter().zip(dyns))
             .map(|(d, (at, size))| {
                 let mut obj = d.obj.clone();
@@ -5868,6 +6098,11 @@ fn attempt_in(
             }
             if std::mem::take(&mut cut.fail_world) {
                 cut.world_same = false;
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_old);
+            if !dead.is_empty() {
+                cut.not_old.extend(dead);
                 changed = true;
             }
             changed |= std::mem::take(&mut cut.grew);

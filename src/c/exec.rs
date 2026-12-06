@@ -7445,6 +7445,7 @@ impl<'a> CExec<'a> {
                     // from it may be read again: from the snapshot it is in on.)
                     since: self.mem.epoch + u32::from(self.pending_range.is_none() && !self.pending_pure),
                     alias: None,
+                    old: Vec::new(),
                 });
             }
         }

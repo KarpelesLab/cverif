@@ -4380,6 +4380,9 @@ struct SegInit {
     /// Locals of the source that external code can reach at the start, and where the binary
     /// keeps them.
     exposed: Vec<ExposedLocal>,
+    /// Values of the start state that cannot be the address of any of those locals (see
+    /// `loops::old_loc`).
+    old: Vec<T>,
     /// Objects of dynamic size live at the start (see `loops::DynCut`).
     dyns: Vec<DynStart>,
 }
@@ -4707,6 +4710,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 dyn_size: None,
                 since: 0,
                 alias: Some(e.base),
+                old: init.old.clone(),
             });
         }
         // The objects of dynamic size live at the start are bound to the blocks the relation
@@ -4732,6 +4736,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     dyn_size: Some(size),
                     since: 0,
                     alias: None,
+                    old: Vec::new(),
                 });
             }
         }
@@ -4751,6 +4756,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         dyn_size: Some(size),
                         since: e.since,
                         alias: None,
+                        old: Vec::new(),
                     });
                 }
                 esc.map.get(&e.base).map(|&(bb, _, size)| Exposed {
@@ -4759,6 +4765,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     dyn_size: None,
                     since: e.since,
                     alias: Some(e.base),
+                    old: e.old.clone(),
                 })
             })
             .collect()
@@ -5465,9 +5472,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 if k != cx.events.len() {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!(
-                            "segment: binary at cut {pc:#x} after {k} events, source at {:?} after {}",
+                            "segment: binary at cut {pc:#x} after {k} events, source at {:?} after {} ({:?})",
                             c_cut.map(crate::c::exec::point_parts),
-                            cx.events.len()
+                            cx.events.len(),
+                            cx.events.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()
                         );
                     }
                     job.cut_miss.set((None, Some(pc)));
@@ -5545,6 +5553,15 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!(
+                            "segment: binary returns at {:#x} after {k} events, source at {:?} after {} events, {} arrivals",
+                            m.resume_pc(),
+                            c_cut.map(crate::c::exec::point_parts),
+                            cx.events.len(),
+                            cx.cut_snaps.len()
+                        );
+                    }
                     job.cut_miss.set((c_cut, None));
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }

@@ -78,6 +78,11 @@ pub struct Exposed {
     /// unknown target are then expressed relative to it, as the source's are, so that the
     /// two sides build the same terms where they read the same bytes.
     pub alias: Option<T>,
+    /// Values that cannot be the address of the object whatever `since` says of them: values
+    /// computed before any external code knew the address, which a loop carries unchanged
+    /// into the states its step starts from (where the object counts as visible from the
+    /// start, see `verify::loops`).
+    pub old: Vec<T>,
 }
 
 /// Memory of one side: a write log for "world" memory (anything reachable by the
@@ -574,10 +579,15 @@ impl Ctx {
     /// Could the value `t` have been computed from something that only became available in
     /// world snapshot `since` or later (so that it may be the address of an object exposed then)?
     pub fn young(&self, t: T, since: u32) -> bool {
+        self.young_besides(t, since, &[])
+    }
+
+    /// `young`, with the values in `old` (and what they are computed from) known not to be.
+    pub fn young_besides(&self, t: T, since: u32, old: &[T]) -> bool {
         let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
+            if !seen.insert(x) || old.contains(&x) {
                 continue;
             }
             match self.tm.node(x) {
@@ -597,7 +607,7 @@ impl Ctx {
     /// May a world address (one that is not syntactically inside a private object) point into
     /// the exposed object `e`?
     pub fn may_point_into(&self, addr: T, e: &Exposed) -> bool {
-        self.young(addr, e.since) || self.mentions_private(addr)
+        self.young_besides(addr, e.since, &e.old) || self.mentions_private(addr)
     }
 
     /// `addr` lies inside the exposed object.
