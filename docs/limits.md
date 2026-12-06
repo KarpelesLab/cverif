@@ -15,7 +15,14 @@ link back.
   GCC and clang create no larger object and compile the sum as a signed
   offset, and a step back by a constant (`--s`) does not pass address zero.
   clang tests the sign of `len` before `for (s = str + len; --s >= str;)`,
-  which is the source's loop only under these three.
+  which is the source's loop only under these three. A pointer formed with a
+  count of a signed type (an `int`, or a bit-field or `unsigned short`
+  promoted to one), as in `&table[used]`, lies above the pointer for a count
+  that is not negative and below it for one that is, within `PTRDIFF_MAX`
+  bytes: clang drops the test `e < top` at the entry of
+  `for (e = table, top = &table[used]; e < top; e++)` for `used != 0`.
+  `p + (int)u` with `u` above `INT_MAX` is a step back, as GCC and clang
+  convert it.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.

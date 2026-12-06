@@ -3549,10 +3549,27 @@ impl<'a> Parser<'a> {
         }
         let (lp, rp) = (self.prog.is_ptr(l.ty), self.prog.is_ptr(r.ty));
         let elem = |s: &Self, t: TypeId| s.prog.pointee(t).and_then(|p| s.prog.size_of(p)).unwrap_or(1).max(1);
+        // The count of `p + n` keeps the value of its type: an `unsigned int` is not read as
+        // an `int` (whose negative values step back), so that `p + u` stays apart from
+        // `p + (int)u` (see the count in `CExec::pointer`).
+        let count = |s: &mut Self, e: Expr| {
+            if matches!(
+                s.prog.ty(s.prog.unqual(e.ty)),
+                Type::Int {
+                    signed: false,
+                    size: 4,
+                    ..
+                }
+            ) {
+                e
+            } else {
+                s.conv(e, INT)
+            }
+        };
         match op {
             "+" | "-" if lp && !rp => {
                 let es = elem(self, l.ty);
-                let mut idx = self.conv(r, INT);
+                let mut idx = if op == "+" { count(self, r) } else { self.conv(r, INT) };
                 if op == "-" {
                     idx = Expr {
                         kind: EK::Neg(bx(idx)),
@@ -3569,7 +3586,7 @@ impl<'a> Parser<'a> {
             }
             "+" if rp && !lp => {
                 let es = elem(self, r.ty);
-                let idx = self.conv(l, INT);
+                let idx = count(self, l);
                 let ty = r.ty;
                 return Ok(Expr {
                     kind: EK::PtrAdd(bx(r), bx(idx), es),

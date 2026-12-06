@@ -3034,6 +3034,9 @@ pub struct CExec<'a> {
     /// The pointer that the last pointer-valued expression `pointer` evaluated was computed
     /// from by pointer arithmetic (its base operand, through casts and additions).
     ptr_root: Option<T>,
+    /// The pointer `pointer` evaluates next is formed as a value (`&a[i]`, `p + i`), not
+    /// only dereferenced: see the count with a sign in `pointer`.  Taken by `pointer`.
+    forming: bool,
     /// The address of the lvalue `*p` (or a member of it) evaluated last and the value `p` was
     /// computed from by pointer arithmetic: the access about to be made lies in the object that
     /// value points into (see `whole_object_access`).  Taken by the access.
@@ -3658,6 +3661,7 @@ impl<'a> CExec<'a> {
             unknown_derefs: Vec::new(),
             deref_roots: Vec::new(),
             ptr_root: None,
+            forming: false,
             access_root: None,
             accesses: Vec::new(),
             pending_masks: Vec::new(),
@@ -4913,17 +4917,23 @@ impl<'a> CExec<'a> {
 
     /// Evaluate a pointer-valued expression, tracking the object it points into when that is syntactically evident.
     fn pointer(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
+        let forming = std::mem::take(&mut self.forming);
         match &e.kind {
             EK::Addr(lv) => {
                 // Taking an address does not access the object.
                 let n = self.deref_roots.len();
+                self.forming = true;
                 let r = self.lvalue(ctx, lv);
+                self.forming = false;
                 self.deref_roots.truncate(n);
                 (self.ptr_root, self.access_root) = (None, None);
                 r
             }
             EK::PtrAdd(ptr, idx, es) => {
+                // (`(p + i) + j` forms `p + i` too.)
+                self.forming = forming;
                 let (pv, bounds) = self.pointer(ctx, ptr)?;
+                self.forming = false;
                 let root = self.ptr_root.take();
                 let iv = self.eval(ctx, idx)?;
                 // (The count may itself have evaluated pointers.)
@@ -4936,12 +4946,21 @@ impl<'a> CExec<'a> {
                 // does not give a lower address.
                 let p = self.prog();
                 let mut count = &**idx;
+                // Through conversions that keep the value: between types of one signedness,
+                // and of a bit-field narrower than `int` to `int`.  (`(int)u` with `u` above
+                // INT_MAX is negative, a step back: not a count that cannot be negative.)
                 while let EK::Cast(x) = &count.kind
                     && p.size_of(x.ty) == Some(4)
                     && p.size_of(count.ty) == Some(4)
+                    && (p.is_signed(x.ty) == p.is_signed(count.ty)
+                        || matches!(&x.kind, EK::Load(b) if matches!(b.kind, EK::BitField(.., w) if w < 32)))
                 {
                     count = x;
                 }
+                // (`p - n` is a step back by `n`, its count negated: left as it was, the
+                // condition below costing more there than it was seen to give.)
+                let signed = matches!(p.ty(p.unqual(count.ty)), Type::Int { signed: true, .. })
+                    && !matches!(count.kind, EK::Neg(_));
                 let counted = matches!(
                     p.ty(p.unqual(count.ty)),
                     Type::Int {
@@ -4982,6 +5001,38 @@ impl<'a> CExec<'a> {
                             ctx.ub.push(ok);
                         }
                     }
+                } else if signed && forming && ctx.region(pv).is_none() && ctx.tm.as_const(iv).is_none() {
+                    // A count with a sign, the pointer formed as a value (compared, stored,
+                    // passed on): `pv` and `pv + iv * es` are both in one object or one past
+                    // its end (C11 6.5.6p8), which does not wrap around the end of the
+                    // address space (see `no_wrap`), so the sum lies above `pv` for a count
+                    // that is not negative and below it for one that is; and the distance
+                    // between them, `es` times the count, is less than PTRDIFF_MAX bytes,
+                    // no object being that large (as above).  The count's value is that of
+                    // its type, read with its sign: a count of a wider type that is out of
+                    // the 32 bits leaves every object, so its low bits are as good.  (clang
+                    // compiles `for (e = &t[0], top = &t[n]; e < top; e++)` with `n` a
+                    // bit-field or an `unsigned short` as `if (n != 0) do ... while (e <
+                    // top)`, the test of `e < top` at the entry dropped.)  Said only of a
+                    // pointer formed as a value: one that is only dereferenced is in its
+                    // object by the access (`no_wrap`).
+                    let zero = ctx.tm.konst(32, 0);
+                    let neg = ctx.tm.slt(iv, zero);
+                    let down = ctx.tm.ule(sum, pv);
+                    let up = ctx.tm.ule(pv, sum);
+                    let ok = ctx.tm.ite(neg, down, up);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                    if *es >= 2 {
+                        let half = (1u64 << 31) / *es as u64;
+                        let shifted = ctx.tm.add_const(iv, half);
+                        let lim = ctx.tm.konst(32, 2 * half);
+                        let ok = ctx.tm.ult(shifted, lim);
+                        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                            ctx.ub.push(ok);
+                        }
+                    }
                 } else if let Some(c) = ctx.tm.as_const(iv)
                     && ctx.region(pv).is_none()
                     && (c as u32 as i32) < 0
@@ -4998,6 +5049,7 @@ impl<'a> CExec<'a> {
             }
             EK::Cast(x) if self.prog().is_ptr(x.ty) && self.prog().is_ptr(e.ty) => {
                 // A cast to another pointer type keeps the object but not the element type; keep the bounds.
+                self.forming = forming;
                 self.pointer(ctx, x)
             }
             _ => {
@@ -5103,7 +5155,9 @@ impl<'a> CExec<'a> {
             EK::LabelAddr(_) => self.unsupported("computed goto (address of a label) is not modelled", e),
             EK::Addr(lv) => {
                 let n = self.deref_roots.len();
+                self.forming = true;
                 let r = self.lvalue(ctx, lv);
+                self.forming = false;
                 self.deref_roots.truncate(n);
                 Ok(r?.0)
             }
@@ -5231,7 +5285,10 @@ impl<'a> CExec<'a> {
                 }
                 self.binop(ctx, *op, va, vb, p.is_signed(a.ty))
             }
-            EK::PtrAdd(..) => Ok(self.pointer(ctx, e)?.0),
+            EK::PtrAdd(..) => {
+                self.forming = true;
+                Ok(self.pointer(ctx, e)?.0)
+            }
             EK::PtrDiff(a, b, es) => {
                 let va = self.eval(ctx, a)?;
                 let vb = self.eval(ctx, b)?;
@@ -8459,6 +8516,7 @@ impl<'a> CExec<'a> {
             && a.escaped == b.escaped
             && a.temps == b.temps
             && a.deref_roots == b.deref_roots
+            && a.forming == b.forming
             && a.access_root == b.access_root
             && a.pending_masks == b.pending_masks
             && a.pending_borrow == b.pending_borrow
