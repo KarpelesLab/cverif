@@ -297,3 +297,55 @@ fn block_runs_mutants_are_rejected() {
         }
     });
 }
+
+/// `dotted_join` (`tests/corpus/dotted_join.c`, MicroPython's `do_import_name`) at gcc -Os:
+/// the binary stores the `'.'` of its second loop before jumping back to the loop's head, so
+/// that the head goes with the source's block after the store (`loops::dyn_store_gap`).
+#[test]
+fn dotted_join_is_proved() {
+    let src = corpus("dotted_join.c");
+    for_each(RUNS_CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("dotted_join"));
+        match r.funcs.iter().find(|f| f.name == "dotted_join") {
+            Some(f) if matches!(f.status, Status::Proved) => Vec::new(),
+            Some(f) => vec![format!(
+                "{}: dotted_join is {} {}",
+                c.name,
+                f.status.label(),
+                f.status.detail()
+            )],
+            None => vec![format!("{}: dotted_join not verified", c.name)],
+        }
+    });
+}
+
+#[test]
+fn dotted_join_mutants_are_rejected() {
+    let src = corpus("dotted_join.c");
+    let items: Vec<(Config, u32)> = (RUNS_CONFIGS.iter())
+        .flat_map(|&c| (1..=3).map(move |n| (c, n)))
+        .collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("dotted_join"));
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == "dotted_join")
+            .expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!(
+                "mutant {n} (dotted_join) {}: {} {}",
+                c.name,
+                s.label(),
+                s.detail()
+            )],
+        }
+    });
+}

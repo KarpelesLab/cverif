@@ -6762,7 +6762,11 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
                     // (A place the path passed once is not shown to be in the loop's
                     // every iteration: an arm of a dispatch loop the path took on its
                     // way out.)
+                    // (A pairing that puts a store into an object of dynamic size on one side
+                    // of the arrival in the source and on the other in the binary is likely
+                    // the wrong block of the loop, see `dyn_store_gap`.)
                     let mut score = (nc + 1 - lead).abs_diff(nm) * 4
+                        + 8 * dyn_store_gap(ctx, ex, block, pc, lead)
                         + order
                         + 3 * usize::from(!is_back)
                         + 4 * usize::from(nc < 2 || nm < 2);
@@ -6826,6 +6830,39 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
         eprintln!("loop head {} pairs {:x?}", l.head, pairs);
     }
     pairs.into_iter().map(|p| p.1).collect()
+}
+
+/// How far apart the stores into objects of dynamic size (`alloca` blocks, variable-length
+/// arrays) are at the second arrivals of the pairing of `block` with `pc` (with `lead`) on the
+/// path explored: the source's into those objects, against the binary's at offsets of its
+/// frame that it computes.  Where the binary moved such a store across its loop head (gcc
+/// -Os makes `if (i > 0) *p++ = '.';` a store at the end of each iteration but the last),
+/// the source's block after the store goes with the binary's loop head, not the loop's first
+/// block, though both are reached as often with the same calls made.  Zero where the
+/// function has no such object.  (Only the order in which pairings are tried: each is
+/// checked as every other.)
+fn dyn_store_gap(ctx: &mut Ctx, ex: &Explored, block: usize, pc: u32, lead: usize) -> usize {
+    let Some(c) = ex.c.iter().filter(|s| s.block == block).nth(lead) else {
+        return 0;
+    };
+    if c.dyns.is_empty() {
+        return 0;
+    }
+    let Some(m) = ex.m.iter().filter(|s| s.pc == pc).nth(1) else {
+        return 0;
+    };
+    let src: u64 = (c.dyns.iter())
+        .map(|d| c.mem.private_stores.get(&d.base).copied().unwrap_or(0))
+        .sum();
+    let mut bin = 0u64;
+    for (&base, writes) in &m.mem.private {
+        for w in writes {
+            if ctx.tm.const_diff(w.addr, base).is_none() {
+                bin += 1;
+            }
+        }
+    }
+    src.abs_diff(bin) as usize
 }
 
 /// Pairings of a cut block of loop `l` with two or three addresses of the binary together: the
