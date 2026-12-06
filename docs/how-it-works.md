@@ -47,7 +47,15 @@ alignment; it is proved if every case is.
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
 passed to an external function or stored where one can find it, any pointer
-obtained afterwards may point into it. On top of that the source side assumes
+obtained afterwards may point into it. The source gives a local's address no
+value of its own; it is fixed where the binary shows where it keeps the local
+(passed to a callee, stored in memory compared at a call or the return). Where
+the two sides part ways (one calls or returns where the other does not) on a
+path whose branches read such an address back, through a pointer that may point
+at the global the source stored it in, the local is placed where the binary's
+memory at that global says, if that is the only place in the frame that makes
+the two values agree, and the path is dropped if no input takes it with the
+local there (#55). On top of that the source side assumes
 what the C standard makes undefined otherwise: lvalues of incompatible types
 do not overlap (the character types excepted), an object modified while a
 `restrict` pointer to it is live is accessed only through that pointer, a

@@ -2582,7 +2582,7 @@ fn match_value(
         return Ok(());
     };
     if ctx.tm.width(c) != 32 {
-        bind_from_bits(ctx, job, esc, ev, (c, b), what)?;
+        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     }
     // Two different constant addresses of identical read-only string contents.
@@ -2595,7 +2595,7 @@ fn match_value(
         return Ok(());
     }
     let Some((base, off)) = ctx.private_split(c) else {
-        bind_from_bits(ctx, job, esc, ev, (c, b), what)?;
+        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     };
     if let Some(&sid) = cx.str_bases.get(&base) {
@@ -2637,7 +2637,7 @@ fn match_value(
                 )));
             };
             let d = d as u32 as i32 as i64;
-            bind_slot(ctx, job, esc, ev, obj, (bb, d), what)?
+            bind_slot(ctx, job, esc, &ev.escaped, obj, (bb, d), what)?
         }
     };
     let expect = ctx.tm.add(bb, off);
@@ -2699,9 +2699,9 @@ fn slot_candidates(ctx: &mut Ctx, job: &Job, b: T) -> Vec<i64> {
     out
 }
 
-/// The source's value `c` is computed from the address of a local the callee of `ev` can reach
-/// (some bits of it: one byte of a pointer written out a byte at a time, a pointer with a tag in
-/// its low bits) and the place of that local in the binary's frame is not fixed yet.  Look for
+/// The source's value `c` is computed from the address of a local in `escaped` (those the
+/// callee of the event being matched can reach; some bits of it: one byte of a pointer written
+/// out a byte at a time, a pointer with a tag in its low bits) and the place of that local in the binary's frame is not fixed yet.  Look for
 /// the place in the frame for which the binary's value `b` is the source's, and fix it there
 /// (see `bind_slot`, which checks that the place can hold the local).  When no place is found,
 /// or several would do (the value does not tell them apart, as a single byte of the address in
@@ -2712,9 +2712,16 @@ fn slot_candidates(ctx: &mut Ctx, job: &Job, b: T) -> Vec<i64> {
 /// the binary's slot are one memory, whose contents are compared wherever the outside world can
 /// see them.  Requiring the place to be the only one keeps a difference found afterwards a real
 /// one: no other choice of the binary's would have made the values agree.
-fn bind_from_bits(ctx: &mut Ctx, job: &Job, esc: &mut Escapes, ev: &Event, (c, b): (T, T), what: &str) -> R<()> {
+fn bind_from_bits(
+    ctx: &mut Ctx,
+    job: &Job,
+    esc: &mut Escapes,
+    escaped: &[crate::sym::Escaped],
+    (c, b): (T, T),
+    what: &str,
+) -> R<()> {
     for base in ctx.address_bases(c) {
-        let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
+        let Some(obj) = escaped.iter().find(|e| e.base == base) else {
             continue;
         };
         if obj.dynamic.is_some() || esc.map.contains_key(&base) || ctx.bound.contains(&base) {
@@ -2779,7 +2786,7 @@ fn bind_from_bits(ctx: &mut Ctx, job: &Job, esc: &mut Escapes, ev: &Event, (c, b
             if ctx.check(never).is_err() {
                 break;
             }
-            return match bind_slot(ctx, job, esc, ev, obj, (bb, d), what) {
+            return match bind_slot(ctx, job, esc, escaped, obj, (bb, d), what) {
                 Ok(_) => Ok(()),
                 Err(Stop::Mismatch(m, _)) => Err(Stop::Unsupported(format!(
                     "{m} (a place found from a value computed from the address of the local)"
@@ -2791,11 +2798,144 @@ fn bind_from_bits(ctx: &mut Ctx, job: &Job, esc: &mut Escapes, ev: &Event, (c, b
     Ok(())
 }
 
-/// Fix where the binary keeps the source's local `obj`, which the callee of event `ev` can
-/// reach: at `bb`, `d` bytes from the entry stack pointer.  The place must be inside the frame
-/// the function may use, apart from the other locals the callee can reach at the same time and
-/// aligned for the object's type; from then on the source's object and the binary's slot are
-/// the same memory (the path condition says the addresses are equal).
+/// The two sides part ways here: the binary calls, returns or stops where the source's next
+/// event is `ev` (or where the source has no event left, `ev` `None`), and the source's path
+/// condition depends on the address of a local whose place in the binary's frame is not fixed
+/// yet.  Such a path condition comes from reading the address back as data: the source stored
+/// it in world memory (`g = (const uint8_t[]){...}`) and then read bytes through a pointer of
+/// unknown origin that may point at that word (the operand of a `memcmp` the binary expands
+/// inline, #55).  The source run gives the address a free value, so for one input its branch
+/// may go either way, and the binary, which reads back the address it chose, seems to take the
+/// other branch.
+///
+/// Where the world memory the source holds at that point (at `ev`, or at the end of the path)
+/// has the local's address at a fixed location and the binary's world memory there holds a
+/// place in its frame, that place is fixed as the local's (see `bind_from_bits`: the only
+/// place in the frame for which the two values agree, inside the frame, aligned for the local,
+/// apart from the locals placed already, and one the source's assumptions about the address
+/// allow).  Sound for whichever place is chosen, as there: the standard leaves the address of a
+/// local open, and a binary matched with the source for one place it could have is matched
+/// with an execution of the program.  It is the place the binary's own world memory gives the
+/// local, the one the comparison of that location fixes (`bind_from_bits` at a call,
+/// `eq_at_return` at the return) on the paths of the binary that do not part ways here.
+///
+/// The checks that place the local are made under the source's path condition (the first
+/// `src_pc` facts) and the places fixed already (the equalities of `esc`), never under the
+/// binary's branch decisions: those are what is being decided, and under them the placement
+/// may be contradictory, which would make every check hold.  The caller then reports the
+/// difference as before (`Stop::Mismatch` without a witness), and the driver asks whether some
+/// input takes the path: if none does with the local at that place, no execution of the
+/// program with the local where the binary keeps it takes the two paths together, and the
+/// path is dropped (`Stop::Undefined`); otherwise the witness has the local at the binary's own
+/// place, the only one for which the two sides agree on the stored address, and the
+/// difference is a real one.
+///
+/// Where no such place is found, or the placement fails a check, nothing is fixed and the
+/// difference is reported as before: this only ever turns a difference into a dropped path
+/// where the binary's own placement rules the path out.
+#[allow(clippy::too_many_arguments)]
+fn bind_at_parting(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    m: &Machine,
+    ev: Option<&Event>,
+    src_pc: usize,
+) {
+    if ctx.no_compare || src_pc > ctx.pc.len() || !ctx.pc.iter().any(|&t| ctx.unbound_address_used(t)) {
+        return;
+    }
+    let (writes, epoch) = match ev {
+        Some(ev) => (&ev.writes[..], ev.epoch),
+        None => (&cx.mem.world[..], cx.mem.epoch),
+    };
+    // (Each fixed location the source wrote, once; the value it holds there.)
+    let mut seen: HashSet<(T, u8)> = HashSet::new();
+    let mut pairs: Vec<(T, T, T)> = Vec::new();
+    for w in writes {
+        if w.havoc.is_some() || w.float || ctx.tm.as_const(w.addr).is_none() || !seen.insert((w.addr, w.size)) {
+            continue;
+        }
+        let env = job.env;
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let cv = ctx.read_world(writes, w.addr, w.size, &mut c_init);
+        if !ctx.unbound_address_used(cv) {
+            continue;
+        }
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let bv = ctx.read_world(&m.mem.world, w.addr, w.size, &mut b_init);
+        pairs.push((w.addr, cv, bv));
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    // The locals that may be placed, and those the place must keep apart from: those the
+    // callee of `ev` can reach, every local placed already (whether or not it is still live)
+    // and the locals whose address the source left in world memory.  (Only `base`, `size`,
+    // `align`, `name` and `dynamic` are looked at.)
+    let mut escaped: Vec<crate::sym::Escaped> = ev.map(|ev| ev.escaped.clone()).unwrap_or_default();
+    let mut bases: Vec<T> = esc.map.keys().copied().collect();
+    for &(_, cv, _) in &pairs {
+        bases.extend(ctx.address_bases(cv));
+    }
+    for base in bases {
+        if escaped.iter().any(|e| e.base == base) {
+            continue;
+        }
+        match cx.local_shapes.get(&base).cloned() {
+            Some((size, align, name)) => escaped.push(crate::sym::Escaped {
+                base,
+                size,
+                align,
+                dynamic: None,
+                name,
+                pre: Vec::new(),
+                post: Vec::new(),
+                ty: None,
+            }),
+            // (A placed local of unknown shape: nothing is placed, as it could not be kept
+            // apart from it.)
+            None if esc.map.contains_key(&base) => return,
+            None => {}
+        }
+    }
+    // The source's path condition and the places fixed so far, without the binary's branches.
+    let rest = ctx.pc.split_off(src_pc);
+    let placed: Vec<T> = (esc.map.iter())
+        .map(|(&base, &(bb, _, _))| ctx.tm.eq(base, bb))
+        .filter(|t| rest.contains(t))
+        .collect();
+    let before = ctx.pc.len();
+    ctx.pc.extend(placed.iter().copied());
+    // (Not a call being matched: the whole frame the function's code can allocate.)
+    let sp = esc.sp.take();
+    let mut fixed = Vec::new();
+    for (addr, cv, bv) in pairs {
+        if !ctx.unbound_address_used(cv) {
+            continue;
+        }
+        let what = format!("where the two sides part: value stored at {}", ctx.tm.show(addr));
+        let n = ctx.pc.len();
+        let ok = bind_from_bits(ctx, job, esc, &escaped, (cv, bv), &what).is_ok();
+        // (What `bind_slot` added: the equalities that place the locals.)
+        fixed.extend(ctx.pc.drain(n..));
+        if !ok {
+            break;
+        }
+    }
+    esc.sp = sp;
+    ctx.pc.truncate(before);
+    ctx.pc.extend(rest);
+    ctx.pc.extend(fixed);
+}
+
+/// Fix where the binary keeps the source's local `obj`, one of `escaped` (the locals the callee
+/// of the event being matched can reach): at `bb`, `d` bytes from the entry stack pointer.  The
+/// place must be inside the frame the function may use, apart from the other locals the callee
+/// can reach at the same time and aligned for the object's type; from then on the source's
+/// object and the binary's slot are the same memory (the path condition says the addresses are
+/// equal).
 ///
 /// Any such place will do: the standard does not say where a local lives, only that it lives
 /// apart from every other object, and the comparisons made afterwards (the object's contents
@@ -2805,7 +2945,7 @@ fn bind_slot(
     ctx: &mut Ctx,
     job: &Job,
     esc: &mut Escapes,
-    ev: &Event,
+    escaped: &[crate::sym::Escaped],
     obj: &crate::sym::Escaped,
     (bb, d): (T, i64),
     what: &str,
@@ -2823,7 +2963,7 @@ fn bind_slot(
         ));
     }
     // Objects the callee can reach at the same time must not share storage.
-    let live = |b: &T| ev.escaped.iter().any(|e| e.base == *b);
+    let live = |b: &T| escaped.iter().any(|e| e.base == *b);
     if esc
         .map
         .iter()
@@ -4721,6 +4861,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     }
     // Arrivals of the source at cut points when it stopped.
     let stopped_at = cx.cut_snaps.len();
+    // (The source's path condition ends here: see `bind_at_parting`.)
+    let src_pc = ctx.pc.len();
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
@@ -5346,6 +5488,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
                 let Some(ev) = cx.events.get(k) else {
                     job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    if c_cut.is_none() {
+                        bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),
                         None,
@@ -5395,6 +5540,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             doing(ev)
                         );
                     }
+                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
@@ -5668,9 +5814,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     _ => does.to_string(),
                 };
                 let Some(ev) = cx.events.get(k) else {
+                    bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
                     return Err(Stop::Mismatch(format!("binary {does} where the source does not"), None));
                 };
                 if ev.name != name {
+                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
                     return Err(Stop::Mismatch(
                         format!("binary {does} where the source is {}", doing(ev)),
                         None,
@@ -5720,6 +5868,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     k += 1;
                 }
                 if let Some(ev) = cx.events.get(k) {
+                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
                     return Err(Stop::Mismatch(format!("binary returns without {}", doing(ev)), None));
                 }
                 if halted {

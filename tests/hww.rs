@@ -2030,20 +2030,17 @@ fn compound_literal_lifetime() {
         for opt in ["-Os", "-O2"] {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = check(&build(cc, &src, &[opt]), &src);
-            for f in ["a1", "a2", "m1", "m3"] {
+            for f in ["a1", "a2", "m1", "m2", "m3", "m4", "m5"] {
                 assert_eq!(func(&r, f).status, Status::Proved, "{what} {f}\n{}", describe(&r));
             }
         }
     }
     // (GCC at -Os for these cores frees the frame before the last call, where the source
-    // has the literal live: m2 at -O2 meets an unrelated limit of the comparison of an
-    // expanded `memcmp`.)
+    // has the literal live.)
     for cc in [&GCC_M4, &GCC_M33] {
         if !have(cc) {
             continue;
         }
-        let r = check(&build(cc, &src, &["-Os"]), &src);
-        assert_eq!(func(&r, "m2").status, Status::Proved, "{}", describe(&r));
         for (n, victim) in [(1, "m1"), (2, "m2"), (3, "m3")] {
             let d = format!("-DMUTANT={n}");
             let r = check(&build(cc, &src, &["-Os", &d]), &src);
@@ -2053,6 +2050,43 @@ fn compound_literal_lifetime() {
                 cc.flags,
                 describe(&r)
             );
+        }
+    }
+}
+
+/// The address of a compound literal stored in a global, and read back through a pointer that
+/// may point at that global: by an inline-expanded `memcmp(pos, g = (const uint8_t[]){...}, 4)`
+/// (GCC at -O2, clang) or by a plain byte read (#55).  The source gives the address no value,
+/// so its branch could go either way; the binary reads back the place in its frame it chose,
+/// which is then the literal's.  Binaries that compare with other bytes, or leave the global
+/// as it was, still differ.
+#[test]
+fn compound_literal_read_back() {
+    let src = corpus("block_literals.c");
+    for cc in [&GCC_M0, &GCC_M4, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let gcc = cc.name.contains("gcc");
+        for opt in ["-Os", "-O2"] {
+            // (4: m4 compares with another literal, 5: m4 leaves g as it was, 6: m5 leaves g
+            // as it was, 7: m5 reads another byte of the literal.)
+            for (n, victim) in [(4, "m4"), (5, "m4"), (6, "m5"), (7, "m5")] {
+                let what = format!("{} {:?} {opt} mutant {n}", cc.name, cc.flags);
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                let status = &func(&r, victim).status;
+                assert_ne!(*status, Status::Proved, "{what}\n{}", describe(&r));
+                // (Where the binary's g is left as it was, its old value could be the
+                // literal's address on some input, and where the literal's other byte is read
+                // the paths that call agree only for another place in the frame: GCC at -O2
+                // and clang meet these first, and cverif does not call them a difference.)
+                let firm = n == 4 || (n == 5 && !(gcc && opt == "-O2")) || (n == 6 && opt == "-Os" && gcc);
+                if firm {
+                    assert!(matches!(status, Status::Mismatch(_)), "{what}\n{}", describe(&r));
+                }
+            }
         }
     }
 }

@@ -61,6 +61,35 @@ void m2(const uint8_t *pos) {
   }
 }
 
+/* As m2 at -O2 and with clang, where the memcmp is expanded inline (#55): pos may point at g,
+ * which then holds the literal's address, and the binary reads back the address it gave the
+ * literal.  MUTANT=4 compares with another literal, MUTANT=5 leaves g as it was. */
+void m4(const uint8_t *pos) {
+  int m = mpu_reconfig(3);
+#if MUTANT == 4
+  if (memcmp(pos, g = (const uint8_t[]){'T', 'R', 'Z', 'D'}, 4))
+#elif MUTANT == 5
+  if (memcmp(pos, (const uint8_t[]){'T', 'R', 'Z', 'C'}, 4))
+#else
+  if (memcmp(pos, g = (const uint8_t[]){'T', 'R', 'Z', 'C'}, 4))
+#endif
+    mpu_restore(m);
+}
+
+/* The same without memcmp: a local array's address in g, a byte read through pos.  MUTANT=6
+ * leaves g as it was, MUTANT=7 reads another byte of the literal. */
+void m5(const uint8_t *pos) {
+  int m = mpu_reconfig(3);
+#if MUTANT == 6
+  if ((const uint8_t[]){'T', 'R', 'Z', 'C'}[1] == pos[0])
+#elif MUTANT == 7
+  if ((g = (const uint8_t[]){'T', 'R', 'Z', 'C'})[2] == pos[0])
+#else
+  if ((g = (const uint8_t[]){'T', 'R', 'Z', 'C'})[1] == pos[0])
+#endif
+    mpu_restore(m);
+}
+
 /* A literal of an expression statement lives until its block ends. */
 void m3(void) {
   const uint8_t *p;
