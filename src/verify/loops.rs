@@ -1061,6 +1061,8 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
 /// stays between the least and the greatest of them, once it has been given one.  As every
 /// fact these are guesses, proved or dropped with the rest of the relation.
 ///
+/// A truth value (`q = !q`, `q = a < b`) is one of the constants 0 and 1.
+///
 /// Also a local given constants and otherwise only reflected about a constant (`q = 3 - q`,
 /// a quote state toggled between "none" and one kind of quote under a test of its value)
 /// or toggled by one (`q ^= 1`): it may stay between the least and the greatest of the
@@ -1106,6 +1108,16 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             _ => false,
         }
     }
+    // A truth value (`!x`, a comparison, `&&`, `||`): 0 or 1, as a flag toggled by `q = !q`
+    // is.
+    fn truth(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Cast(x) => truth(x),
+            EK::LogNot(_) | EK::LogAnd(..) | EK::LogOr(..) => true,
+            EK::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le, ..) => true,
+            _ => false,
+        }
+    }
     type Vars = BTreeMap<u32, Option<(Expr, Vec<u64>)>>;
     fn walk(e: &Expr, vars: &mut Vars, moved: &mut BTreeSet<u32>, tested: &mut BTreeMap<u32, Vec<u64>>) {
         match &e.kind {
@@ -1116,6 +1128,7 @@ fn constant_ranges(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                     vars.entry(v).or_insert_with(|| Some(((**l).clone(), Vec::new()))),
                 ) {
                     (Some(k), Some((_, ks))) => ks.push(k),
+                    (None, Some((_, ks))) if truth(r) => ks.extend([0, 1]),
                     (None, Some(_)) if reflected(r, v) => {
                         moved.insert(v);
                     }

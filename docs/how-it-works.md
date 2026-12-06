@@ -606,7 +606,7 @@ where the source tests it after (`x & 3 == 0` of a pointer it follows), a
 signed bound that is not negative where the binary halves it by a shift,
 a state variable that stays within the constants it is given or compared
 with (also one toggled or reflected about a constant, `q = 3 - q`, as a
-scanner's quote state is), a pointer the source dereferenced before the loop
+scanner's quote state is, or given truth values, `q = !q`), a pointer the source dereferenced before the loop
 and keeps through it that is not null (the compiler drops a later test of it
 for null, in an inline helper inside the loop), or what the code before the
 loop tested or assumed of the function's inputs alone (that the pointer it stored
