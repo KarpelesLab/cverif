@@ -1273,11 +1273,14 @@ fn comparisons_as_values() {
 /// at most its bound, `memcmp` of four bytes as a word, `memchr` writing nothing, `strncpy`
 /// and `memcpy` into a local writing their destination only, a `memcpy` of length 0 still
 /// called, `strlen` called again by the loop GCC makes of a recursion on swapped arguments,
-/// and (issue #39) pure calls made in the other order: proved, under the named assumptions
-/// where the library's choice matters.  Comparing another byte, taking a non-empty string for a longer one, a bound within the literal, a bound of a
+/// and (issue #39) pure calls made in the other order and a store dropped before a copy that
+/// overwrites it:
+/// proved, under the named assumptions where the library's choice matters.  Comparing another
+/// byte, taking a non-empty string for a longer one, a bound within the literal, a bound of a
 /// trailing member, a `strnlen` taken below its bound, fewer bytes compared, a byte kept that
 /// the copy may write, a copy to another place, a recursion on other arguments, results of
-/// pure calls exchanged or one made before a store are differences.
+/// pure calls exchanged or one made before a store and a store dropped next to the copy are
+/// differences.
 #[test]
 fn library_calls_folded() {
     let src = corpus("libcalls.c");
@@ -1302,6 +1305,7 @@ fn library_calls_folded() {
         "nem_mosaicCompare",
         "lens",
         "lens_store",
+        "ncpy_over",
     ];
     let mutants = [
         (1, "cmp_empty"),
@@ -1317,6 +1321,8 @@ fn library_calls_folded() {
         (11, "nem_mosaicCompare"),
         (13, "lens"),
         (14, "lens_store"),
+        (19, "ncpy_over"),
+        (20, "ncpy_over"),
     ];
     for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
         if !have(cc) {

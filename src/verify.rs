@@ -2925,6 +2925,35 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     match_memory(ctx, job, cx, esc, m, ev, k)
 }
 
+/// The bytes of a local that the call `ev` writes without reading them: (the local's
+/// base, lo, hi), for a call of the C library's `memcpy`, `memset` or `strncpy` into bytes
+/// [lo, hi) of a local, a constant offset and length (one the source found to write
+/// nothing else, `Event::keeps_world`).  Such a call writes every byte of [dst, dst + n), and
+/// exactly those (C11 7.24.2.1, 7.24.6.1, 7.24.2.4: `strncpy` appends null characters until
+/// `n` are written), and reads none of them: `memset` reads no memory, and a `memcpy` or
+/// `strncpy` whose source overlaps its destination has undefined behaviour (7.24.2.1p2,
+/// 7.24.2.4p2), so on a path the source defines the bytes it copies lie elsewhere.  What
+/// those bytes held before the call is then seen by no one: the callee overwrites them before
+/// it returns, and both sides continue with the same contents (see `after_escaped`).  So
+/// they need not be the same at the call: GCC drops a store to them (`b[4] = 0` before
+/// `strncpy(b + 4, s, 8)`).  (Not `memmove`, which may read them.)
+fn overwritten(ctx: &mut Ctx, job: &Job, ev: &Event) -> Option<(T, u32, u32)> {
+    let copy = job.env.hosted
+        && ev.keeps_world
+        && ev.asm.is_none()
+        && !ev.noreturn
+        && !ev.returns_twice
+        && ev.args.len() == 3
+        && matches!(ev.name.as_str(), "memcpy" | "memset" | "strncpy");
+    if !copy {
+        return None;
+    }
+    let (base, off) = ctx.private_split(ev.args[0].0)?;
+    let lo = u32::try_from(ctx.tm.as_const(off)?).ok()?;
+    let n = u32::try_from(ctx.tm.as_const(ev.args[2].0)?).ok()?;
+    Some((base, lo, lo.checked_add(n)?))
+}
+
 /// Memory as the callee of event `k` sees it must be the same on both sides.
 fn match_memory(
     ctx: &mut Ctx,
@@ -2970,8 +2999,13 @@ fn match_memory(
                 None,
             ));
         }
+        let over = overwritten(ctx, job, ev).filter(|o| o.0 == obj.base);
         for &(off, size, v) in &obj.pre {
             let Some(v) = v else { continue };
+            if over.is_some_and(|(_, lo, hi)| lo <= off && off + size as u32 <= hi) {
+                // (Bytes the callee writes and never reads: see `overwritten`.)
+                continue;
+            }
             let a = ctx.tm.add_const(bb, off as u64);
             let mut init = image_init(job.image, m.mem.epoch, None);
             let bv = ctx.mem_read(&m.mem, a, size, &mut init);

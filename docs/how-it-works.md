@@ -345,6 +345,13 @@ callee could reach keep their values on both sides, byte by byte (OneKey's
 trezor-crypto's `sha256_Raw` keeps the bit count it knows across the `memcpy`
 of the left-over bytes into the buffer that follows it.
 
+The bytes inside the range of such a call into a local are not compared at the
+call: `memset` reads nothing, and a `memcpy` or `strncpy` whose source overlaps
+its destination has undefined behaviour, so the callee overwrites them unread.
+GCC drops a store to them (`b[4] = 0` before `strncpy(b + 4, s, 8)`); for a
+constant offset and length only, and not for `memmove`, which may read them. A
+byte next to the range is compared as before.
+
 ### String literals
 
 A string literal of the source is located in the image: where an initialised

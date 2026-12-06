@@ -263,3 +263,22 @@ int lens_store(const char *a, const char *b, char *p) {
 #endif
   return la * 3 + lb;
 }
+
+/* Stores to bytes a following copy overwrites, which GCC drops (#39: b[4], b[11]); 19: the
+   binary drops the store to the byte below the copy; 20: to the byte above it. */
+void ncpy_over(const char *s) {
+  char b[16];
+  b[0] = 'a';
+  b[1] = 'b';
+  b[2] = 'c';
+#if MUTANT != 19
+  b[3] = ':';
+#endif
+  b[4] = 0;
+  b[11] = 1;
+#if MUTANT != 20
+  b[12] = 2;
+#endif
+  strncpy(b + 4, s, 8);
+  use(b);
+}
