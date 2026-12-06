@@ -81,6 +81,11 @@ pub struct Record {
     /// Positions (in bits from the start) of zero-width bit-fields, which end a sequence of
     /// bit-fields and so limit the containers of volatile bit-fields (AAPCS).
     pub zero_width: Vec<u64>,
+    /// The runs of adjacent bit-fields of nonzero width (named or not: the memory locations
+    /// of C11 3.14), each with the bit the next member starts at (or the end of the
+    /// structure): (first bit, end bit, limit), in bits from the start.  Not for unions.
+    /// See `Record::bit_region`.
+    pub(crate) bit_runs: Vec<(u64, u64, u64)>,
     /// The anonymous structure and union members, at every depth: their members are in
     /// `fields` (flattened), and an initializer without designators takes them as units.
     pub(crate) anon: Vec<Anon>,
@@ -100,6 +105,22 @@ pub(crate) struct Anon {
 }
 
 impl Record {
+    /// The bits GCC lets a store to the bit-field at bit `pos` touch (its "bit region", the
+    /// `DECL_BIT_FIELD_REPRESENTATIVE` of the field's run, see `finish_bitfield_representative`
+    /// in GCC's stor-layout.cc): from the byte the run starts in, the smallest integer mode of
+    /// 8, 16, 32 or 64 bits that holds the run, unless that reaches past the next member (or
+    /// the end of the structure), when it is the run's bytes.  (start bit, end bit).
+    pub(crate) fn bit_region(&self, pos: u64) -> Option<(u64, u64)> {
+        let &(first, end, limit) = self.bit_runs.iter().find(|r| r.0 <= pos && pos < r.1)?;
+        let start = first & !7;
+        let bits = (end - start).next_multiple_of(8);
+        let size = [8, 16, 32, 64]
+            .into_iter()
+            .find(|&m| m >= bits && m <= limit.saturating_sub(start))
+            .unwrap_or(bits);
+        Some((start, start + size))
+    }
+
     /// The innermost anonymous member holding field `i`.  (Nested members come after the
     /// ones holding them, and members at one depth don't overlap.)
     fn anon_of(&self, i: usize) -> Option<usize> {

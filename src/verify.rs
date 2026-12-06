@@ -7799,6 +7799,9 @@ fn verify_attempt(
             .assumes
             .push("stack-protector: nothing changes __stack_chk_guard while the function runs".into());
     }
+    if ctx.narrow_bitfield && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(NARROW_BITFIELD.into());
+    }
     if ctx.exclusive_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report
             .assumes
@@ -8230,6 +8233,11 @@ fn summarize_labels(words: &[(u32, String)]) -> String {
     }
     parts.join(", ")
 }
+
+/// The assumption of a proof in which the binary accessed a volatile bit-field through a
+/// narrower unit of its container (see `thumb::exec::Machine::narrow_field_access`).
+pub const NARROW_BITFIELD: &str = "volatile bit-field: an access to the byte or halfword of its container that holds it \
+     is the access to it (GCC narrows a store whose container reaches past the bit-fields)";
 
 /// Work units spent on a library routine that was not asked for by name (see `library_routines`).
 const LIBRARY_WORK: u64 = 4_000;

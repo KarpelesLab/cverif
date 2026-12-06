@@ -546,6 +546,22 @@ field that fills its container without reading it first, and
 `-fno-strict-volatile-bitfields` makes GCC use other widths; the binary does not
 record such options, so these accesses are reported as `MISMATCH`.
 
+One narrowing is accepted, under a named assumption: GCC keeps to the container only
+where it stays inside the bit-fields' *bit region*: the run of adjacent bit-fields
+(C11 3.14's memory location, unnamed ones included) held, from the byte it starts in, in
+the smallest integer of 8, 16, 32 or 64 bits that does not reach the next member or the
+end of the structure. A store whose container reaches past it (a `uint32_t` field of one
+bit as the last member of a structure: its region is one byte) is made inside the region
+instead: `ldrb` / `bfi` / `strb`. Only there is a narrower access accepted. C leaves both the allocation unit of a bit-field (6.7.2.1p11) and what
+an access to a volatile object is (6.7.3p7) to the implementation, so the binary may
+make the source's next access through a byte or an aligned halfword of the container
+that holds the whole field: one access for one, of the same kind, in the same order,
+reading the bytes of the source's read it covers or writing the bytes of the source's
+write it covers (the source writing the others back as it read them). Such a proof
+says `(assuming volatile bit-field: an access to the byte or halfword of its container
+that holds it is the access to it ...)`. An access beside the field, a wider one, a
+missing or an extra one remain a `MISMATCH`, whose message names the rule.
+
 ## Variadic functions
 
 Variadic functions follow the base procedure call standard: the variable

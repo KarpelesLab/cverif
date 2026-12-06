@@ -111,6 +111,9 @@ pub struct Machine {
     /// Addresses of accesses found not to be the source's volatile access number `.0` (see
     /// `volatile_access`).
     vol_apart: Vec<(usize, T)>,
+    /// The access `volatile_access` just matched is to this byte of the source's (wider)
+    /// bit-field container.
+    vol_narrow: Option<u8>,
     /// Stack pointer at entry and the size of the incoming stack arguments above it: the
     /// function owns the stack below `sp0 + stack_top` and nothing above.
     pub sp0: T,
@@ -498,6 +501,7 @@ impl Machine {
             vol_pos: 0,
             vol_err: None,
             vol_apart: Vec::new(),
+            vol_narrow: None,
             remap: None,
             io: Vec::new(),
             sp0: regs[13],
@@ -1533,6 +1537,11 @@ impl Machine {
         {
             return Some(true);
         }
+        if let Some(d) = self.narrow_field_access(ctx, addr, size, write) {
+            self.vol_narrow = Some(d);
+            ctx.narrow_bitfield = true;
+            return Some(true);
+        }
         // The source's next access by another term for the same address: the path makes
         // them equal (an index the branch taken fixes, which the binary has folded into a
         // constant, or a register address loaded from memory that a comparison on the path
@@ -1594,21 +1603,84 @@ impl Machine {
             None => false,
         };
         let vol = std::mem::take(&mut self.vol);
-        let hit = vol.iter().any(|a| touches(ctx, a));
+        let hit = vol
+            .iter()
+            .find(|a| touches(ctx, a))
+            .map(|a| (a.field.is_some(), a.size, a.narrow.is_some()));
         self.vol = vol;
-        if !hit {
-            return None;
-        }
+        let (field, container, narrow) = hit?;
         let at = ctx.tm.show(addr);
         let what = if write { "writes" } else { "reads" };
+        // (Say which rule a volatile bit-field's accesses are held to.)
+        let rule = if field && narrow {
+            format!(
+                " (the source accesses a volatile bit-field there through its {container}-byte container, as the AAPCS asks; \
+                 the container reaching past the bit-fields, a narrower access is taken for it as GCC makes one: \
+                 the source's next access, of the same kind, inside the bit-fields' region and holding the whole field)"
+            )
+        } else if field {
+            format!(
+                " (the source accesses a volatile bit-field there through its {container}-byte container, as the AAPCS asks; \
+                 the container holds no bytes past the bit-fields, so GCC keeps to it and no narrower access is taken for it)"
+            )
+        } else {
+            String::new()
+        };
         self.vol_err.get_or_insert(Stop::Mismatch(
             format!(
-                "binary {what} {size} byte(s) of the volatile object at {at} (instruction at {:#x}) where the source does not",
+                "binary {what} {size} byte(s) of the volatile object at {at} (instruction at {:#x}) where the source does not{rule}",
                 self.pc
             ),
             None,
         ));
         Some(false)
+    }
+
+    /// The binary's access of `size` bytes at `addr` as the source's next one, an access to the
+    /// container of a volatile bit-field, through a narrower unit of it: the offset of that
+    /// unit in the container.
+    ///
+    /// The source accesses a volatile bit-field through its container, the naturally aligned
+    /// unit of its declared type that holds it (AAPCS, "volatile bit-fields": the
+    /// `-fstrict-volatile-bitfields` GCC applies by default on ARM), see
+    /// `CExec::vbf_container`.  What constitutes an access to a volatile object is
+    /// implementation-defined (C11 6.7.3p7), and so is the unit a bit-field is allocated in
+    /// (6.7.2.1p11): GCC does not keep to the container where an access to it would reach
+    /// past the "bit region" of the bit-fields' run (C11 3.14's memory location: the adjacent
+    /// bit-fields, held in the smallest integer mode that does not reach the next member,
+    /// see `Record::bit_region`): `strict_volatile_bitfield_p` refuses such a store, which
+    /// is then made as `-fno-strict-volatile-bitfields` would, through a unit inside the
+    /// region (GCC's loads have no region and keep to the container).  A `uint32_t` field of
+    /// 1 bit at the end of a structure is written with `ldrb` / `bfi` / `strb`.  So, there
+    /// and only there (`VolAccess::narrow`, the part of the container inside the region,
+    /// set by `CExec::vbf_container`), under a named assumption (`Ctx::narrow_bitfield`),
+    /// the next access of the source may be made through a byte or naturally aligned
+    /// halfword of that part which holds every bit of the field: one access for one, of the
+    /// same kind and in the same order, never wider than the container nor beside the field.
+    /// Where the container stays inside the region the AAPCS access is the only one, as
+    /// before.  A read is given the bytes of the
+    /// source's read it covers; a write must write the bytes of the source's write it covers,
+    /// and the source's write must leave the other bytes as its preceding read of the
+    /// container found them (`wr_mem` checks it), so that the bytes the binary does not
+    /// write are the ones the source writes back unchanged.
+    fn narrow_field_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> Option<u8> {
+        let next = self.vol.get(self.vol_pos)?;
+        let (shift, width) = next.field?;
+        let (first, end) = next.narrow?;
+        if next.write != write || !matches!(size, 1 | 2) || size >= next.size {
+            return None;
+        }
+        let d = ctx.tm.const_diff(addr, next.addr)? as u32;
+        if d >= next.size as u32 {
+            return None;
+        }
+        let (lo, hi) = (8 * d, 8 * (d + size as u32));
+        (d >= first as u32
+            && d + size as u32 <= end as u32
+            && d.is_multiple_of(size as u32)
+            && lo <= shift as u32
+            && shift as u32 + width as u32 <= hi)
+            .then_some(d as u8)
     }
 
     /// A data access of a machine under comparison: the translated address, and whether it is
@@ -1640,6 +1712,8 @@ impl Machine {
                     val,
                     event,
                     float: false,
+                    field: None,
+                    narrow: None,
                 });
                 return Ok(val);
             }
@@ -1647,7 +1721,12 @@ impl Machine {
         }
         if self.volatile_access(ctx, addr, size, false) == Some(true) {
             self.vol_pos += 1;
-            return Ok(self.vol[self.vol_pos - 1].val);
+            let v = self.vol[self.vol_pos - 1].val;
+            if let Some(d) = self.vol_narrow.take() {
+                // (The bytes of the source's read of the container that the access covers.)
+                return Ok(ctx.tm.extract(v, 8 * d, 8 * size));
+            }
+            return Ok(v);
         }
         self.check_above_sp(ctx, addr, size, false);
         self.trace_stack(ctx, addr, size, false);
@@ -1678,6 +1757,8 @@ impl Machine {
                     val,
                     event,
                     float: false,
+                    field: None,
+                    narrow: None,
                 });
                 return;
             }
@@ -1685,8 +1766,57 @@ impl Machine {
         }
         if self.volatile_access(ctx, addr, size, true) == Some(true) {
             // The value written is observable: it must be the one the source writes.
-            let want = self.vol[self.vol_pos].val;
+            let mut want = self.vol[self.vol_pos].val;
             let float = self.vol[self.vol_pos].float;
+            if let Some(d) = self.vol_narrow.take() {
+                // A narrower unit of a bit-field's container (see `narrow_field_access`): the
+                // bytes it covers, and the source writes the others back as it read them.
+                let k = self.vol_pos;
+                let src = &self.vol[k];
+                let (full, bits) = (src.val, 8 * src.size);
+                let (lo, hi) = (8 * d, 8 * (d + size));
+                let read = (k.checked_sub(1).map(|j| &self.vol[j]))
+                    .filter(|r| !r.write && r.addr == src.addr && r.size == src.size && r.field == src.field)
+                    .map(|r| r.val);
+                let kept = read.map(|r| {
+                    let mut eq = ctx.tm.konst(1, 1);
+                    for (a, b) in [(0, lo), (hi, bits)] {
+                        if b > a {
+                            let x = ctx.tm.extract(full, a, b - a);
+                            let y = ctx.tm.extract(r, a, b - a);
+                            let e = ctx.tm.eq(x, y);
+                            eq = ctx.tm.and(eq, e);
+                        }
+                    }
+                    eq
+                });
+                let same = match kept.map(|e| ctx.check(e)) {
+                    Some(Ok(())) => true,
+                    Some(Err(None)) => {
+                        self.vol_err.get_or_insert(Stop::Inconclusive(
+                            "value written to a volatile bit-field: prover gave up".into(),
+                        ));
+                        self.vol_pos += 1;
+                        return;
+                    }
+                    Some(Err(Some(_))) | None => false,
+                };
+                if !same {
+                    let at = ctx.tm.show(addr);
+                    self.vol_err.get_or_insert(Stop::Mismatch(
+                        format!(
+                            "binary writes {size} byte(s) of the volatile bit-field container at {at} (instruction at {:#x}) \
+                             where the source writes all {} bytes of it, not as it read them",
+                            self.pc,
+                            bits / 8
+                        ),
+                        None,
+                    ));
+                    self.vol_pos += 1;
+                    return;
+                }
+                want = ctx.tm.extract(full, lo, 8 * size);
+            }
             self.vol_pos += 1;
             if want != val {
                 // A floating-point object: which NaN is written is left open.

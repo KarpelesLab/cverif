@@ -1839,3 +1839,95 @@ fn inlined_asm_function() {
         );
     }
 }
+
+/// A volatile bit-field that GCC stores through the byte of its container that holds it
+/// (`ldrb` / `bfi` / `strb`: the container would reach past the bit-fields) is proved under a
+/// named assumption; a byte beside the field, a halfword that writes bytes the source keeps, a
+/// missing or extra access and a wrong field are still differences.  (Issue #46.)
+#[test]
+fn volatile_bitfield_narrow_store() {
+    let src = corpus("vbitfield.c");
+    let narrow = cverif::verify::NARROW_BITFIELD;
+    for cc in [&GCC_M0, &GCC_M3, &GCC_M7, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            // GCC narrows the stores, not the load; clang keeps to the container.
+            let gcc = cc.name.contains("gcc");
+            for name in ["set_area", "set_part", "set_both"] {
+                assert_eq!(
+                    func(&r, name).assumes.iter().any(|a| a == narrow),
+                    gcc,
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+            assert!(func(&r, "get_area").assumes.is_empty(), "{what}\n{}", describe(&r));
+        }
+    }
+    if !have(&GCC_M7) {
+        return;
+    }
+    let mutants: [(&str, Edit); 5] = [
+        (
+            "the byte beside the field",
+            Box::new(|t| {
+                in_function(t, "set_area", |f| {
+                    replace_nth(f, "strb\tr3, [r0, #24]", "strb\tr3, [r0, #25]", 0)
+                })
+            }),
+        ),
+        (
+            "a halfword: a byte the source keeps is written as 0",
+            Box::new(|t| {
+                in_function(t, "set_area", |f| {
+                    replace_nth(f, "strb\tr3, [r0, #24]", "strh\tr3, [r0, #24]", 0)
+                })
+            }),
+        ),
+        (
+            "no read",
+            Box::new(|t| {
+                in_function(t, "set_area", |f| {
+                    replace_nth(f, "ldrb\tr3, [r0, #24]", "movs\tr3, #0", 0)
+                })
+            }),
+        ),
+        (
+            "two writes",
+            Box::new(|t| {
+                in_function(t, "set_area", |f| {
+                    replace_nth(
+                        f,
+                        "strb\tr3, [r0, #24]",
+                        "strb\tr3, [r0, #24]\n\tstrb\tr3, [r0, #24]",
+                        0,
+                    )
+                })
+            }),
+        ),
+        (
+            "the other field",
+            Box::new(|t| {
+                in_function(t, "set_area", |f| {
+                    replace_nth(f, "bfi\tr3, r1, #0, #1", "bfi\tr3, r1, #1, #1", 0)
+                })
+            }),
+        ),
+    ];
+    for (what, edit) in mutants {
+        let r = check(&build_edited(&GCC_M7, &src, &["-Os"], edit), &src);
+        assert!(
+            matches!(func(&r, "set_area").status, Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+}

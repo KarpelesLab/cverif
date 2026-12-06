@@ -853,6 +853,7 @@ impl<'a> Parser<'a> {
                     align: 1,
                     complete: false,
                     zero_width: Vec::new(),
+                    bit_runs: Vec::new(),
                     anon: Vec::new(),
                 });
                 let t = self.prog.intern(Type::Record(idx));
@@ -870,6 +871,9 @@ impl<'a> Parser<'a> {
         };
         let mut fields: Vec<Field> = Vec::new();
         let mut zero_width: Vec<u64> = Vec::new();
+        // The run of adjacent bit-fields being laid out (first bit, end bit), and those done.
+        let mut run: Option<(u64, u64)> = None;
+        let mut bit_runs: Vec<(u64, u64, u64)> = Vec::new();
         let mut anon: Vec<Anon> = Vec::new();
         // (name, type, bit-field width)
         #[allow(clippy::type_complexity)]
@@ -960,6 +964,14 @@ impl<'a> Parser<'a> {
                 if w == 0 && !is_union {
                     zero_width.push(start);
                 }
+                if !is_union {
+                    if w == 0 {
+                        bit_runs.extend(run.take().map(|(a, b)| (a, b, start)));
+                    } else {
+                        let first = run.map_or(start, |r| r.0);
+                        run = Some((first, start + w as u64));
+                    }
+                }
                 let end = start + w as u64;
                 if is_union {
                     size = size.max(end.div_ceil(8) as u32);
@@ -986,6 +998,7 @@ impl<'a> Parser<'a> {
             };
             let falign = if packed { 1 } else { self.prog.align_of(fty) }.max(faligned);
             let off = if is_union { 0 } else { size.next_multiple_of(falign) };
+            bit_runs.extend(run.take().map(|(a, b)| (a, b, off as u64 * 8)));
             align = align.max(falign);
             size = if is_union { size.max(fsize) } else { off + fsize };
             bits = size as u64 * 8;
@@ -1003,6 +1016,13 @@ impl<'a> Parser<'a> {
                     if let Type::Record(inner) = *self.prog.ty(fty) {
                         let inner = &self.prog.records[inner as usize];
                         zero_width.extend(inner.zero_width.iter().map(|z| z + off as u64 * 8));
+                        let shift = off as u64 * 8;
+                        bit_runs.extend(
+                            inner
+                                .bit_runs
+                                .iter()
+                                .map(|&(a, b, l)| (a + shift, b + shift, l + shift)),
+                        );
                         let (base, g) = (fields.len(), anon.len());
                         anon.push(Anon {
                             start: base,
@@ -1030,9 +1050,12 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let end = size.next_multiple_of(align) as u64 * 8;
+        bit_runs.extend(run.take().map(|(a, b)| (a, b, end)));
         let r = &mut self.prog.records[idx as usize];
         r.fields = fields;
         r.zero_width = zero_width;
+        r.bit_runs = bit_runs;
         r.anon = anon;
         r.align = align;
         r.size = size.next_multiple_of(align);
@@ -1066,6 +1089,7 @@ impl<'a> Parser<'a> {
             align: 4,
             complete: true,
             zero_width: Vec::new(),
+            bit_runs: Vec::new(),
             anon: Vec::new(),
         });
         self.prog.intern(Type::Record(self.prog.records.len() as u32 - 1))

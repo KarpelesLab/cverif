@@ -293,6 +293,9 @@ pub struct Ctx {
     pub exclusive_kept: bool,
     /// The binary stores to the guard itself.
     pub guard_stored: bool,
+    /// A volatile bit-field was accessed by the binary through a narrower unit of its
+    /// container than the source's (see `thumb::exec::Machine::volatile_access`).
+    pub narrow_bitfield: bool,
     /// A call to a function the program defines was given the C library's meaning for its
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
     /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
@@ -481,6 +484,7 @@ impl Ctx {
             stack_guard: None,
             guard_kept: false,
             exclusive_kept: false,
+            narrow_bitfield: false,
             guard_stored: false,
             model_sat: None,
             dead_garbage: false,

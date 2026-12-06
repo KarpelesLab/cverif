@@ -3554,6 +3554,12 @@ pub struct VolAccess {
     pub event: usize,
     /// An access to a floating-point object: the value written is compared modulo NaN.
     pub float: bool,
+    /// An access to the container of a volatile bit-field: where the field is in it (first
+    /// bit, width).
+    pub field: Option<(u8, u8)>,
+    /// The bytes of that container (first, end) a store of GCC's may be confined to, when it
+    /// does not keep to the container: see `thumb::exec::Machine::narrow_field_access`.
+    pub narrow: Option<(u8, u8)>,
 }
 
 /// Functions that may return a second time, besides those declared `returns_twice`: the
@@ -4370,6 +4376,8 @@ impl<'a> CExec<'a> {
             val,
             event: self.events.len(),
             float: false,
+            field: None,
+            narrow: None,
         });
         if self.prog().unqual(lv.ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
@@ -4393,6 +4401,8 @@ impl<'a> CExec<'a> {
             val,
             event: self.events.len(),
             float: self.prog().is_float(lv.ty),
+            field: None,
+            narrow: None,
         });
         Ok(())
     }
@@ -4407,7 +4417,12 @@ impl<'a> CExec<'a> {
     /// and no zero-length bit-field; there (and for containers that are not naturally aligned:
     /// packed structures, fields straddling two units) it leaves the access widths to the
     /// compiler, which cannot be modelled: such an access is unsupported.
-    fn vbf_container(&self, ctx: &mut Ctx, lv: &Expr, rec: &Expr, base: T) -> R<Option<(T, u8, u8)>> {
+    ///
+    /// Also the bytes of the container a store of GCC's may be confined to instead (see
+    /// `thumb::exec::Machine::narrow_field_access`): where the container reaches past the
+    /// field's bit region (`Record::bit_region`), the part of it inside the region.
+    #[allow(clippy::type_complexity)]
+    fn vbf_container(&self, ctx: &mut Ctx, lv: &Expr, rec: &Expr, base: T) -> R<Option<(T, u8, u8, Option<(u8, u8)>)>> {
         let p = self.prog();
         let EK::BitField(_, off, bit, w) = lv.kind else {
             unreachable!("vbf_container of a non-bit-field")
@@ -4447,11 +4462,23 @@ impl<'a> CExec<'a> {
         if r.align < size && ctx.tm.as_const(addr).is_none_or(|a| !a.is_multiple_of(size as u64)) {
             return self.unsupported("volatile bit-field in a packed structure: container not aligned", lv);
         }
-        Ok(Some((addr, size as u8, (pos - cbit) as u8)))
+        let cend = cbit + unit;
+        let narrow = (r.bit_region(pos))
+            .filter(|&(lo, hi)| lo > cbit || hi < cend)
+            .map(|(lo, hi)| (((lo.max(cbit) - cbit) / 8) as u8, ((hi.min(cend) - cbit) / 8) as u8));
+        Ok(Some((addr, size as u8, (pos - cbit) as u8, narrow)))
     }
 
-    /// One access to the container of a volatile bit-field; returns the value read or written.
-    fn vbf_access(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: Option<T>) -> T {
+    /// One access to the container of a volatile bit-field, whose field is `field` (first bit,
+    /// width); returns the value read or written.
+    fn vbf_access(
+        &mut self,
+        ctx: &mut Ctx,
+        addr: T,
+        size: u8,
+        write: Option<T>,
+        field: (u8, u8, Option<(u8, u8)>),
+    ) -> T {
         let val = match write {
             Some(v) => v,
             None => ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8),
@@ -4463,25 +4490,27 @@ impl<'a> CExec<'a> {
             val,
             event: self.events.len(),
             float: false,
+            field: Some((field.0, field.1)),
+            narrow: field.2,
         });
         val
     }
 
     /// Read a volatile bit-field: one read of its container.
-    fn vbf_read(&mut self, ctx: &mut Ctx, c: (T, u8, u8), w: u8, ty: TypeId) -> T {
+    fn vbf_read(&mut self, ctx: &mut Ctx, c: (T, u8, u8, Option<(u8, u8)>), w: u8, ty: TypeId) -> T {
         let p = self.prog();
-        let (addr, size, shift) = c;
-        let unit = self.vbf_access(ctx, addr, size, None);
+        let (addr, size, shift, narrow) = c;
+        let unit = self.vbf_access(ctx, addr, size, None, (shift, w, narrow));
         let f = ctx.tm.extract(unit, shift, w);
         ctx.tm.resize(f, p.bits(ty), p.is_signed(ty))
     }
 
     /// Write a volatile bit-field: one read of its container, then one write of the whole
     /// container, even when the field fills it.  Returns the value the field then holds.
-    fn vbf_write(&mut self, ctx: &mut Ctx, c: (T, u8, u8), w: u8, ty: TypeId, v: T) -> T {
+    fn vbf_write(&mut self, ctx: &mut Ctx, c: (T, u8, u8, Option<(u8, u8)>), w: u8, ty: TypeId, v: T) -> T {
         let p = self.prog();
-        let (addr, size, shift) = c;
-        let unit = self.vbf_access(ctx, addr, size, None);
+        let (addr, size, shift, narrow) = c;
+        let unit = self.vbf_access(ctx, addr, size, None, (shift, w, narrow));
         let f = ctx.tm.resize(v, w, false);
         let mut acc = f;
         if shift > 0 {
@@ -4493,7 +4522,7 @@ impl<'a> CExec<'a> {
             let hi = ctx.tm.extract(unit, top, size * 8 - top);
             acc = ctx.tm.concat(hi, acc);
         }
-        self.vbf_access(ctx, addr, size, Some(acc));
+        self.vbf_access(ctx, addr, size, Some(acc), (shift, w, narrow));
         ctx.tm.resize(f, p.bits(ty), p.is_signed(ty))
     }
 
