@@ -96,7 +96,10 @@
 //! beforehand in those alone first (its callees' loops get theirs only as the attempt goes
 //! round them, see `Lazy`), then with its callees' loops as well, the
 //! cut points of all of them together before any alone (one of two nested loops cannot be
-//! proved without a cut point in the other).  Discovery's trials of a source function at
+//! proved without a cut point in the other).  Where the test of each of its own loops calls
+//! such a function first (`while ((e = iter_next(d, &cur)) != NULL)`), the callees' loops
+//! alone come before all of those: the compiler makes one loop of the two, whose head is the
+//! callee's, and every cycle of the own loop goes round it.  Discovery's trials of a source function at
 //! addresses that may be another function's cut only the function's own loops
 //! (`verify::trying`).
 //!
@@ -2736,6 +2739,18 @@ fn cycles_cut(job: &Job, chains: &Chains, l: &CLoop, blocks: &[usize]) -> bool {
     true
 }
 
+/// Does the test of the function's own loop `l` call a function the source follows into (one
+/// the binary has inline) with a loop among `inlined`, as its first call?  Every cycle of `l`
+/// then goes round the callee's loop where the callee reaches it.  Only a guess of where to
+/// cut (see `prove_all`): whether the callee's loop is reached on every call is not asked.
+fn tests_by_callee_loop(chains: &Chains, l: &CLoop, inlined: &[CLoop]) -> bool {
+    l.head >> CHAIN_SHIFT == 0
+        && inlined.iter().any(|c| {
+            (chains.sites.get(c.head >> CHAIN_SHIFT).and_then(|s| s.first()))
+                .is_some_and(|site| site.block == l.head && site.op == 0 && site.call == 0)
+        })
+}
+
 /// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
 /// the two arrivals seen, over the first `n` source locations (values at the first arrival
 /// and their change; None where the change is not a constant).
@@ -3553,7 +3568,20 @@ fn build_cut_in(
                 l.cands.push(Cand::Lin(j, view, a, b));
                 // The same with the constant part read from the source's state, when it is
                 // the value of a variable or of an expression there.
-                if ctx.tm.as_const(b).is_some() {
+                if let Some(bc) = ctx.tm.as_const(b) {
+                    // (a constant the path explored gave a variable that does not move: the
+                    // length of a string the path pinned, `i = len - n` for the index of a
+                    // loop that counts `n` down)
+                    if bc != 0 {
+                        let mut n = 0;
+                        for (k, &ck) in cv1.iter().enumerate() {
+                            if n < 2 && k != j && ctx.tm.width(ck) == 32 && ck == b && c2[k] == ck {
+                                let zero = ctx.tm.konst(32, 0);
+                                l.cands.push(Cand::Lin2(j, view, a, Base::Loc(k), zero));
+                                n += 1;
+                            }
+                        }
+                    }
                     continue;
                 }
                 // (or zero on the path explored: a register that held a pointer up to the end
@@ -3583,6 +3611,28 @@ fn build_cut_in(
                     {
                         let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, view, a, Base::Expr(k), d));
+                    }
+                }
+                // (or equal to the expression's value on the path explored, not as terms: a
+                // pointer to the element counted from an index that starts at a value the path
+                // pins, `i = x & 3` where `x` is known aligned)
+                if asks < 64 && !more.iter().any(|c| matches!(c, Cand::Lin2(_, _, _, Base::Expr(_), _))) {
+                    for (k, &ek) in ev1.iter().enumerate() {
+                        let Some(ek) = ek else { continue };
+                        if ctx.tm.width(ek) != 32
+                            || ctx.tm.as_const(ek).is_some()
+                            || ev2.as_ref().is_none_or(|e| e[k] != Some(ek))
+                            || ctx.tm.const_diff(b, ek).is_some()
+                            || asks >= 64
+                        {
+                            continue;
+                        }
+                        asks += 1;
+                        if same_on_path(ctx, ex, b, ek) {
+                            let zero = ctx.tm.konst(32, 0);
+                            more.push(Cand::Lin2(j, view, a, Base::Expr(k), zero));
+                            break;
+                        }
                     }
                 }
                 // (kept apart from those, which are many where the bases are the inputs)
@@ -7361,10 +7411,33 @@ fn prove_all(
         let r = prove_loops(ctx, job, pre, range, inlined, chains, &mut deferred);
         return r.or_else(|f| retry_finishing(ctx, job, pre, chains, deferred).ok_or(f));
     }
+    // The test of each of the function's own loops calls first a function the binary has
+    // inline, with a loop of its own (`while ((e = dict_iter_next(d, &cur)) != NULL)`, a
+    // search loop calling `strchr`): the callees' loops alone first.  The compiler makes one
+    // loop of the two, whose head is the callee's: the own loop's head, where the source has
+    // tested nothing yet, would be paired with the address the callee's loop is at.
+    // (Only where to cut: a cycle of an own loop that does not go round a callee's loop where
+    // the attempt has a cut point is unrolled until the depth limit fails the attempt.)
+    let mut callees_failed = None;
+    if !inlined.is_empty() && own.iter().all(|l| tests_by_callee_loop(chains, l, &inlined)) {
+        let mut deferred_callees = Vec::new();
+        match prove_loops(ctx, job, pre, range, inlined.clone(), chains, &mut deferred_callees) {
+            Ok(proof) => return Ok(proof),
+            Err(g) => callees_failed = Some(g),
+        }
+        if ctx.check_deadline().is_err() {
+            let g = callees_failed.unwrap_or_else(|| Failure::new("unsupported-shape", "no attempt was made", 0));
+            return retry_finishing(ctx, job, pre, chains, deferred_callees).ok_or(g);
+        }
+    }
     // The function's own loops alone first, as they are most of the time all there is to it;
     // with those of its callees if that fails.
     // (with the call stacks of its callees' loops, where cut points may be added: see `Lazy`)
     let first = prove_loops(ctx, job, pre, range, own.clone(), chains, &mut deferred);
+    let first = match (first, callees_failed) {
+        (Err(f), Some(g)) if g.rank > f.rank => Err(g),
+        (r, _) => r,
+    };
     let Err(f) = first else { return first };
     if inlined.is_empty() || ctx.check_deadline().is_err() {
         return retry_finishing(ctx, job, pre, chains, deferred).ok_or(f);

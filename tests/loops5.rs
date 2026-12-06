@@ -522,3 +522,99 @@ fn loop_relations_mutants_are_rejected() {
         }
     });
 }
+
+/// The builds of `tests/corpus/callee_heads.c`: gcc -O2 makes one loop of `dict_show`'s and
+/// `dict_same`'s with the helper's in their test, as clang -Os does of `strstr`'s with
+/// `strchr`'s (`loops::prove_all` cuts the helper's loop alone first).
+const HEADS_CONFIGS: &[Config] = &[
+    Config {
+        name: "gcc-m4-O2",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m4", "-O2"],
+    },
+    Config {
+        name: "gcc-m3-Os",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m3", "-Os"],
+    },
+    Config {
+        name: "clang-m0plus-Os",
+        cc: "clang",
+        flags: &["--target=armv6m-none-eabi", "-mcpu=cortex-m0plus", "-mthumb", "-Os"],
+    },
+];
+
+/// `(function, configs where it is expected proved)`.
+const HEADS: &[(&str, &[&str])] = &[
+    ("dict_show", &["gcc-m4-O2", "gcc-m3-Os", "clang-m0plus-Os"]),
+    ("dict_same", &["gcc-m4-O2", "gcc-m3-Os", "clang-m0plus-Os"]),
+    ("strstr", &["clang-m0plus-Os"]),
+];
+
+/// `(n, function)`: building `callee_heads.c` with `-DMUTANT=n` changes `function`.
+const HEADS_MUTANTS: &[(u32, &str)] = &[
+    (1, "dict_show"),
+    (2, "dict_show"),
+    (3, "dict_same"),
+    (4, "strstr"),
+    (5, "strstr"),
+];
+
+#[test]
+fn callee_heads_are_proved() {
+    let src = corpus("callee_heads.c");
+    for_each(HEADS_CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, None);
+        let mut bad = Vec::new();
+        for &(name, configs) in HEADS {
+            if !configs.contains(&c.name) {
+                continue;
+            }
+            match r.funcs.iter().find(|f| f.name == name) {
+                Some(f) if matches!(f.status, Status::Proved) => {}
+                Some(f) => bad.push(format!(
+                    "{}: {name} is {} {}",
+                    c.name,
+                    f.status.label(),
+                    f.status.detail()
+                )),
+                None => bad.push(format!("{}: {name} not verified", c.name)),
+            }
+        }
+        // (none of the others differs)
+        for f in &r.funcs {
+            if !matches!(f.status, Status::Proved | Status::Bounded(_)) {
+                bad.push(format!(
+                    "{}: {} is {} {}",
+                    c.name,
+                    f.name,
+                    f.status.label(),
+                    f.status.detail()
+                ));
+            }
+        }
+        bad
+    });
+}
+
+#[test]
+fn callee_heads_mutants_are_rejected() {
+    let src = corpus("callee_heads.c");
+    let items: Vec<(Config, u32, &str)> = (HEADS_CONFIGS.iter())
+        .flat_map(|&c| HEADS_MUTANTS.iter().map(move |&(n, f)| (c, n, f)))
+        .collect();
+    for_each(&items, |&(c, n, name)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some(name));
+        let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
+        }
+    });
+}
