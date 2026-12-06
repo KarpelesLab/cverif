@@ -7268,8 +7268,37 @@ fn prove_loops(
                     }
                 }
                 let leading = first.len() == per_loop.len();
+                // (The same with the innermost loops choosing first, and without a loop all
+                // of whose cycles go through a block they took: the outer loop of a worklist
+                // that the path explored left at its first test takes the address of the
+                // loop inside it, which then takes that of the next, and so on.  Only where
+                // to cut: the plan is checked as every other.)
+                let mut order: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
+                order.sort_by_key(|&i| loops[i].inside.len());
+                let mut inner: Vec<Pair> = Vec::new();
+                let mut whole = true;
+                for i in order {
+                    let blocks: Vec<usize> = inner.iter().map(|p| p.block).collect();
+                    if cycles_cut(job, chains, &loops[i], &blocks) {
+                        continue;
+                    }
+                    match by_loop[i]
+                        .iter()
+                        .find(|p| inner.iter().all(|q| q.pc != p.pc && q.block != p.block))
+                    {
+                        Some(&p) => inner.push(p),
+                        None => whole = false,
+                    }
+                }
                 if leading {
-                    plans.insert(0, first);
+                    plans.insert(0, first.clone());
+                }
+                // (Only where it pairs a loop otherwise: without a loop of the other alone, it
+                // is that plan with a loop the step must go round without a cut point.)
+                let same = |a: &[Pair], b: &[Pair]| a.len() == b.len() && a.iter().all(|p| b.contains(p));
+                if whole && !inner.is_empty() && !(leading && inner.iter().all(|p| first.contains(p))) {
+                    plans.retain(|p| !same(p, &inner));
+                    plans.insert(0, inner);
                 }
                 let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
                 for pairs in &per_loop {
