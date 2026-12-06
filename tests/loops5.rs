@@ -103,11 +103,19 @@ const MUTANTS: &[(u32, &str)] = &[
 ];
 
 fn src() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/loops5.c")
+    corpus("loops5.c")
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
 }
 
 impl Config {
     fn compile(&self, mutant: u32) -> Option<PathBuf> {
+        self.compile_src(&src(), mutant)
+    }
+
+    fn compile_src(&self, src: &Path, mutant: u32) -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops5");
         std::fs::create_dir_all(&dir).unwrap();
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -118,7 +126,7 @@ impl Config {
                 .args(self.flags)
                 .args(["-ffreestanding", "-c"])
                 .arg(format!("-DMUTANT={mutant}"))
-                .arg(src())
+                .arg(src)
                 .arg("-o")
                 .arg(&obj),
             self.name,
@@ -128,8 +136,12 @@ impl Config {
 }
 
 fn check(obj: &Path, only: Option<&str>) -> Report {
+    check_src(obj, &src(), only)
+}
+
+fn check_src(obj: &Path, src: &Path, only: Option<&str>) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
         // A work budget, not a time limit: the outcome must not depend on the machine.
@@ -214,6 +226,71 @@ fn mutants_are_rejected() {
         match &f.status {
             Status::Mismatch(_) => Vec::new(),
             s => vec![format!("mutant {n} ({name}) {}: {} {}", c.name, s.label(), s.detail())],
+        }
+    });
+}
+
+/// The builds of `block_runs` (`tests/corpus/block_runs.c`, MicroPython's `gc_info`): gcc -Os,
+/// as MicroPython builds it, makes copies of the loop head that the binary reaches by branches
+/// of its own after the source is back at its head (`loops::Lazy::add_copy`).
+const RUNS_CONFIGS: &[Config] = &[
+    Config {
+        name: "gcc-m3-Os",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m3", "-Os"],
+    },
+    Config {
+        name: "gcc-m4-Os",
+        cc: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m4", "-Os"],
+    },
+];
+
+#[test]
+fn block_runs_is_proved() {
+    let src = corpus("block_runs.c");
+    for_each(RUNS_CONFIGS, |c| {
+        let Some(obj) = c.compile_src(&src, 0) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("block_runs"));
+        match r.funcs.iter().find(|f| f.name == "block_runs") {
+            Some(f) if matches!(f.status, Status::Proved) => Vec::new(),
+            Some(f) => vec![format!(
+                "{}: block_runs is {} {}",
+                c.name,
+                f.status.label(),
+                f.status.detail()
+            )],
+            None => vec![format!("{}: block_runs not verified", c.name)],
+        }
+    });
+}
+
+#[test]
+fn block_runs_mutants_are_rejected() {
+    let src = corpus("block_runs.c");
+    let items: Vec<(Config, u32)> = (RUNS_CONFIGS.iter())
+        .flat_map(|&c| (1..=3).map(move |n| (c, n)))
+        .collect();
+    for_each(&items, |&(c, n)| {
+        let Some(obj) = c.compile_src(&src, n) else {
+            return Vec::new();
+        };
+        let r = check_src(&obj, &src, Some("block_runs"));
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == "block_runs")
+            .expect("the mutated function");
+        match &f.status {
+            Status::Mismatch(_) => Vec::new(),
+            s => vec![format!(
+                "mutant {n} (block_runs) {}: {} {}",
+                c.name,
+                s.label(),
+                s.detail()
+            )],
         }
     });
 }

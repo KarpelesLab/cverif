@@ -5878,13 +5878,18 @@ fn attempt_in(
                 // function where the source stopped at the cut point: the copy is where the
                 // binary has the rest of the source's loop head, its exit test among it.)
                 // (The path is run again up to that jump, the binary's decisions after the
-                // source stopped included.)
+                // source stopped included: also where the path ran out of depth, the binary
+                // may branch on its way to the copy, as where gcc threads the jumps from the
+                // end of a `switch`'s body into its arms.  Run again only up to the source's
+                // arrival, such a path never reaches the copy.  Which decisions are replayed
+                // only chooses where a cut point is guessed: the cut point added is checked as
+                // every other, see `Lazy`.)
                 let returned = matches!(&r, Err(Stop::Unsupported(w)) if w.ends_with("the binary returns where the source reaches a loop head"));
                 if (returned || matches!(&r, Err(Stop::Truncated(w)) if w == "branch depth limit"))
                     && !eager
                     && lazy_ok(job, chains)
                     && let Some((block, at, pc, back_at)) = job.copy_miss.get()
-                    && let at = if returned { back_at.max(at) } else { at }
+                    && let at = back_at.max(at)
                     && cuts.iter().any(|c| c.c_block == block)
                     && ctx.check_deadline().is_ok()
                 {
