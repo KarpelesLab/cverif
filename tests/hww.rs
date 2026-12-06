@@ -2012,3 +2012,47 @@ fn file_scope_compound_literals() {
         );
     }
 }
+
+/// A compound literal in a function lives until its enclosing block ends: after the `if`
+/// whose condition holds it, the binary may free its storage and tail-call, even where the
+/// callee it was passed to may have kept its address; and `memcmp`, which writes no memory,
+/// keeps no pointer it is given (Trezor's `parse_boardloader_capabilities`, #48).  Within its
+/// block, or reachable through a pointer stored in memory, it must still be there: binaries
+/// built from sources that end it too early are differences.
+#[test]
+fn compound_literal_lifetime() {
+    let src = corpus("block_literals.c");
+    for cc in [&GCC_M0, &GCC_M4, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in ["a1", "a2", "m1", "m3"] {
+                assert_eq!(func(&r, f).status, Status::Proved, "{what} {f}\n{}", describe(&r));
+            }
+        }
+    }
+    // (GCC at -Os for these cores frees the frame before the last call, where the source
+    // has the literal live: m2 at -O2 meets an unrelated limit of the comparison of an
+    // expanded `memcmp`.)
+    for cc in [&GCC_M4, &GCC_M33] {
+        if !have(cc) {
+            continue;
+        }
+        let r = check(&build(cc, &src, &["-Os"]), &src);
+        assert_eq!(func(&r, "m2").status, Status::Proved, "{}", describe(&r));
+        for (n, victim) in [(1, "m1"), (2, "m2"), (3, "m3")] {
+            let d = format!("-DMUTANT={n}");
+            let r = check(&build(cc, &src, &["-Os", &d]), &src);
+            assert!(
+                matches!(func(&r, victim).status, Status::Mismatch(_)),
+                "{:?} mutant {n}\n{}",
+                cc.flags,
+                describe(&r)
+            );
+        }
+    }
+}

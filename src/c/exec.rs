@@ -6925,6 +6925,14 @@ impl<'a> CExec<'a> {
                 {
                     self.pending_pure = true;
                     ctx.library_values.insert(what);
+                    // Nor does it keep a pointer it is given, unless it returns one: a pointer
+                    // outlives the call only stored in memory or returned.  So a local it is
+                    // handed is reachable by this call only, not by later ones (GCC knows the
+                    // same of these built-ins and frees the local's storage, or tail-calls,
+                    // after the call: Trezor's `parse_boardloader_capabilities`, #48).
+                    if !matches!(p.ty(ret_ty), Type::Ptr(_)) {
+                        self.pending_borrow = vec![true; vals.len()];
+                    }
                 }
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
                 if pure.is_some() {

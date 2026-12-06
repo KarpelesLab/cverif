@@ -79,6 +79,10 @@ pub struct Parser<'a> {
     vla_total: u32,
     /// The statement about to be parsed is the body of a loop (see `stmt`).
     loop_body: bool,
+    /// The statement about to be parsed is a substatement of a selection statement.
+    sub_block: bool,
+    /// The locals of the current function that are compound literals.
+    literal_locals: Vec<u32>,
     last_restrict: bool,
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
@@ -499,6 +503,8 @@ pub(crate) fn parse_unit_filling(
         vla_live: Vec::new(),
         vla_total: 0,
         loop_body: false,
+        sub_block: false,
+        literal_locals: Vec::new(),
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
@@ -2357,6 +2363,7 @@ impl<'a> Parser<'a> {
         }
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
+        self.literal_locals.clear();
         self.vla_sizes.clear();
         self.vla_live.clear();
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
@@ -2728,6 +2735,13 @@ impl<'a> Parser<'a> {
         self.stmt()
     }
 
+    /// A substatement of a selection statement: a block of its own (C11 6.8.4p3), compound or
+    /// not.
+    fn sub_stmt(&mut self) -> Res<Stmt> {
+        self.sub_block = true;
+        self.stmt()
+    }
+
     /// A statement.  Variable-length arrays declared inside it are out of scope after it,
     /// however control leaves it (falling out, `break`, `goto`); a labelled statement can be
     /// reached from anywhere, so the same is said there.
@@ -2741,6 +2755,13 @@ impl<'a> Parser<'a> {
         let (live, total) = (self.vla_live.len(), self.vla_total);
         let first = self.locals.len() as u32;
         let body = std::mem::take(&mut self.loop_body);
+        // A block (C11 6.8p3, 6.8.4p3, 6.8.5p5): a compound statement, a selection or
+        // iteration statement, or a substatement of one.  The compound literals inside it
+        // (and outside a block inside it) live until it ends (6.5.2.5p5).
+        let block = std::mem::take(&mut self.sub_block)
+            || body
+            || self.is("{")
+            || ["if", "switch", "while", "do", "for"].iter().any(|k| self.is_kw(k));
         let s = self.stmt_inner()?;
         let marker = |live: &[u32]| Stmt {
             kind: SK::Expr(Expr {
@@ -2771,6 +2792,13 @@ impl<'a> Parser<'a> {
         let mut dead = Vec::new();
         addressed_locals_stmt(&s, first, &mut dead);
         dead.retain(|l| !self.vla_sizes.contains_key(l));
+        // (A compound literal of an expression statement lives on after it, until its block
+        // ends: `p = (int[]){1};` then `f(p);`.  Nested blocks ended theirs already.)
+        if block {
+            dead.extend(self.literal_locals.iter().copied().filter(|&l| l >= first));
+        } else {
+            dead.retain(|l| !self.literal_locals.contains(l));
+        }
         if self.vla_total == total && dead.is_empty() {
             return Ok(s);
         }
@@ -2829,9 +2857,9 @@ impl<'a> Parser<'a> {
                     self.expect("(")?;
                     let c = self.cond_expr()?;
                     self.expect(")")?;
-                    let t = self.stmt()?;
+                    let t = self.sub_stmt()?;
                     let e = if self.eat_kw("else") {
-                        Some(Box::new(self.stmt()?))
+                        Some(Box::new(self.sub_stmt()?))
                     } else {
                         None
                     };
@@ -2897,7 +2925,7 @@ impl<'a> Parser<'a> {
                     let pt = self.promote(e.ty);
                     let e = self.conv(e, pt);
                     self.expect(")")?;
-                    let b = self.stmt()?;
+                    let b = self.sub_stmt()?;
                     return mk(SK::Switch(e, Box::new(b)));
                 }
                 "case" => {
@@ -3726,6 +3754,7 @@ impl<'a> Parser<'a> {
                 }
                 let var = self.locals.len() as u32;
                 self.locals.push(Local { name: "".into(), ty });
+                self.literal_locals.push(var);
                 let mut items = Vec::new();
                 let ty = self.initializer(ty, 0, &mut items, true)?;
                 self.locals[var as usize].ty = ty;
