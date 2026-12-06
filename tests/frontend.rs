@@ -603,6 +603,46 @@ fn weak_definitions_yield_to_strong_ones() {
     assert!(e.contains("redefinition of HAL_PCD_SetupStageCallback"), "{e}");
 }
 
+/// KeepKey's `eos.h` (issue #19): enumerations whose constants are written with an `L` suffix
+/// and don't fit 32 bits, some above 2^63, so the enumeration is `unsigned long long`
+/// (compared with `uint64_t` fields, converted back, its signedness observable).  A binary
+/// built from the constants cut to 32 bits is a mismatch.
+#[test]
+fn enumerations_of_64_bit_long_constants() {
+    let text = |cut: bool| {
+        let w = if cut { "(unsigned)" } else { "" };
+        format!(
+            "#include <stdint.h>\n#include <stdbool.h>\n\
+             typedef enum _EosActionName {{ EOS_Transfer = {w}0xcdcd3c2d57000000L, EOS_Owner = {w}0xa726ab8000000000L,\n\
+               EOS_Active = 0x3232eda800000000L }} EosActionName;\n\
+             typedef enum _EosContractName {{ EOS_eosio = 0x5530ea0000000000L, EOS_eosio_token = {w}0x5530ea033482a600L }} EosContractName;\n\
+             typedef struct {{ uint64_t account; uint64_t name; }} EosActionCommon;\n\
+             bool is_transfer(const EosActionCommon *c) {{ return c->account == EOS_eosio_token && c->name == EOS_Transfer; }}\n\
+             const char *action_name(uint64_t n) {{ switch ((EosActionName)n) {{ case EOS_Transfer: return \"transfer\";\n\
+               case EOS_Owner: return \"owner\"; case EOS_Active: return \"active\"; }} return 0; }}\n\
+             EosContractName contract(int i) {{ return i ? EOS_eosio : EOS_eosio_token; }}\n\
+             int sizes(void) {{ return sizeof(EosActionName) * 100 + sizeof(EOS_Transfer) * 10 + ((EosActionName)-1 > 0)\n\
+               + ((EosContractName)-1 > 0) * 2 + (EOS_Transfer > 0) * 4; }}\n"
+        )
+    };
+    let src = write("fw_enum_long.c", &text(false));
+    for (tag, extra) in [("Os", &["-Os"][..]), ("O2", &["-O2", "-fshort-enums"][..])] {
+        let Some(obj) = compile(GCC, &src, tag, extra) else {
+            return;
+        };
+        let r = check(&obj, std::slice::from_ref(&src), Default::default());
+        all_proved(&r, &format!("fw_enum_long.c {tag}"));
+    }
+    let cut = write("fw_enum_long_cut.c", &text(true));
+    let Some(obj) = compile(GCC, &cut, "cut", &["-Os"]) else {
+        return;
+    };
+    let r = check(&obj, std::slice::from_ref(&src), Default::default());
+    for f in ["is_transfer", "action_name", "contract"] {
+        assert!(matches!(status(&r, f), Status::Mismatch(_)), "{f}\n{}", describe(&r));
+    }
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.
