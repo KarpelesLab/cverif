@@ -8635,11 +8635,18 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .map(|n| (n.clone(), image.func(n).map_or(0, |s| s.size)))
         .collect();
     // Proved outright: the greatest set of proved functions closed under "calls" (a
-    // recursive function rests on itself, which is the usual induction).
+    // recursive function rests on itself, which is the usual induction).  Calls are by name:
+    // a name several functions have (statics of several units) is solid only if all of them
+    // are proved.
     let mut solid: HashSet<String> = (report.funcs.iter())
         .filter(|f| matches!(f.status, Status::Proved))
         .map(|f| f.name.clone())
         .collect();
+    for f in &report.funcs {
+        if !matches!(f.status, Status::Proved) {
+            solid.remove(&f.name);
+        }
+    }
     loop {
         let drop: Vec<String> = (report.funcs.iter())
             .filter(|f| solid.contains(&f.name) && f.modulo.iter().any(|m| !solid.contains(&m.0)))
@@ -8653,7 +8660,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         }
     }
     for f in &mut report.funcs {
-        f.unconditional = solid.contains(&f.name);
+        f.unconditional = matches!(f.status, Status::Proved) && solid.contains(&f.name);
     }
     if opts.certify {
         let mut total = crate::bv::CertStats::default();
