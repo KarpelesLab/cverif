@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/KarpelesLab/cverif/compare/v0.1.6...v0.1.7) - 2026-12-06
+
+### Added
+
+- *(ct)* memory reached through a pointer loaded from memory can be declared public
+- *(ct)* the value a helper returns is public when its own check finds it independent of the secrets it is given
+- *(library)* sprintf and snprintf of a string copied as strcpy, and string constants copied or formatted alone, are followed
+- *(library)* calls of pure library functions over unchanged memory may be made in either order
+- *(ct)* the members declared public of a local object a call was given stay public after it
+- *(ct)* PUBLIC (--public) declares memory that never holds a secret, and claims that rest on it say so
+- *(stack)* a local aligned beyond the stack's 8 bytes, placed by rounding a stack address down, is the source's local for every stack pointer
+- *(library)* what the C standard says of a pure library call's result is known, and a binary that folds the call away is followed
+- *(asm)* long multiplies and bit-field instructions are read in assembly sources
+
+### Fixed
+
+- *(library)* the character argument of memset, memchr, strchr and strrchr is compared on the byte the function converts it to
+- *(library)* a freestanding program's memcpy, memmove and memset return their destination, as an assumption the results name
+- *(joins)* a local found visible to external code at an arrival no longer leaves refutations of candidates it replaced
+- *(ct)* a helper that stores secrets through a pointer given memory its caller declares public is a violation
+- *(library)* bytes a memcpy, memset or strncpy into a local overwrites unread are not compared at the call
+- *(ct)* a call that stores secrets through a pointer to a local object leaves the rest of memory public
+- *(ct)* the stack protector's call to __stack_chk_fail is one into a function that does not return
+- *(ct)* wiping functions are memset, and bytes memcpy copies out of memory that holds secrets are secret
+- *(memory)* a copy into memory of the world misses statics whose address is never taken, locals it cannot point into, and no object wraps around the end of the address space
+- *(literals)* a string literal is not located inside a longer literal that goes on after its terminator
+- *(inputs)* a global is never bound to a local symbol the image records for another source's file
+- *(verify)* a function that shares a name with one that is not proved is never counted as resting only on proved functions
+- *(frontend)* an anonymous union member takes one initializer of a positional initializer, as in GCC
+- *(asm)* an immediate GNU as encodes in the opposite instruction, and `. = . + n`, are read as GNU as does
+
+### Testing
+
+- *(joins)* the #41 regression test reads its assembly with LF line endings, as Windows checkouts have CRLF
+- *(frontend)* a const object declared extern first, read in a writable object's initializer, and TO_CHAR-style subscripts, as OneKey's sources
+- *(frontend)* enumerations of 64-bit L constants above 2^63, as KeepKey's eos.h
+
 ## [0.1.6](https://github.com/KarpelesLab/cverif/compare/v0.1.5...v0.1.6) - 2026-12-06
 
 ### Added
