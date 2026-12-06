@@ -651,3 +651,50 @@ unsigned mm_blit_union(const struct mm_ublit *b, unsigned *d) {
     return b->u.bytes.shift;
 #endif
 }
+
+/* 52-53: a local whose address is given away, then read through pointers obtained after.  A
+ * read through such a pointer may land in the local (a choice), and where the path later
+ * settles whether it does (the pointer compared with the local, or the local placed in the
+ * frame by the binary), the choice is made in the questions asked about it: the binary that
+ * reads the other element where the pointer is the local (52), and the one that reads another
+ * slot where the pointer cannot be the local (53), are wrong. */
+struct mm_cls {
+    unsigned char n;
+    void *slot[4];
+};
+extern void **ext_keep(void **);
+extern void ext_look(void **);
+
+/* 52: the pointer is the local's address on the path: the binary reads the other element. */
+void *mm_local_back(void) {
+    void *fn[2] = {0, 0};
+    void **p = ext_keep(fn);
+    fn[0] = &mm_heap;
+    if (p != fn) {
+        return 0;
+    }
+#if MUTANT == 52
+    return fn[1];
+#else
+    return *p;
+#endif
+}
+
+/* 53: a slot read through the argument in a callee the local's address is passed to: the
+ * binary reads another slot. */
+static void *mm_look_in(const struct mm_cls *c, void **dest) {
+    ext_look(dest);
+    return c->slot[c->n & 3];
+}
+void *mm_escaped_slot(const struct mm_cls *c) {
+    void *fn[2] = {0, 0};
+    void *v = mm_look_in(c, fn);
+    if (fn[0] == 0) {
+        return 0;
+    }
+#if MUTANT == 53
+    return c->slot[(c->n + 1) & 3];
+#else
+    return v;
+#endif
+}

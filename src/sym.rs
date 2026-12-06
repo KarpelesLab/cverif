@@ -460,6 +460,14 @@ pub struct Ctx {
     /// How often the path condition was found to let two accesses overlap (by the term saying
     /// they do not, see `read_log`), for this function.
     dis_refuted: FxHashMap<T, u8>,
+    /// Whether a term holds a choice (`Ite`), by term (see `settled_form`).
+    has_choice: FxHashMap<T, bool>,
+    /// The conditions of the choices in a term, by term (see `settled_form`).
+    choice_conds: FxHashMap<T, Vec<T>>,
+    /// The plain facts the conditions in `settled` were looked at under (see `settled_form`).
+    settled_for: Vec<T>,
+    /// What the range reasoning made of choice conditions under `settled_for`.
+    settled: FxHashMap<T, Option<bool>>,
 }
 
 impl Ctx {
@@ -542,6 +550,10 @@ impl Ctx {
             },
             pins: FxHashMap::default(),
             dis_refuted: FxHashMap::default(),
+            has_choice: FxHashMap::default(),
+            choice_conds: FxHashMap::default(),
+            settled_for: Vec::new(),
+            settled: FxHashMap::default(),
         }
     }
 
@@ -940,6 +952,170 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
+        // The question with the choices the path's plain facts settle made (see
+        // `settled_form`), asked with the facts that hold such choices made too.
+        if let Some((g, pc, ub)) = self.settled_form(goal) {
+            let old_pc = std::mem::replace(&mut self.pc, pc);
+            let old_ub = std::mem::replace(&mut self.ub, ub);
+            let r = self.check_settled(g);
+            self.pc = old_pc;
+            self.ub = old_ub;
+            return r;
+        }
+        self.check_settled(goal)
+    }
+
+    /// Does `t` hold a choice (`Ite`)?  (A term too large to look through counts as one.)
+    fn has_ite(&mut self, t: T) -> bool {
+        if let Some(&b) = self.has_choice.get(&t) {
+            return b;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        let mut found = false;
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > 4096 || matches!(self.tm.node(x), Node::Ite(..)) || self.has_choice.get(&x) == Some(&true) {
+                found = true;
+                break;
+            }
+            if self.has_choice.get(&x) == Some(&false) {
+                continue;
+            }
+            stack.extend(Prover::children_of(self.tm.node(x)));
+        }
+        self.has_choice.insert(t, found);
+        found
+    }
+
+    /// The conditions of the choices `t` holds (at most a few hundred).
+    fn ite_conds(&mut self, t: T) -> Vec<T> {
+        if let Some(v) = self.choice_conds.get(&t) {
+            return v.clone();
+        }
+        let mut conds = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 20_000 || conds.len() >= 256 {
+                continue;
+            }
+            let node = self.tm.node(x);
+            if let Node::Ite(c, _, _) = *node {
+                conds.push(c);
+            }
+            stack.extend(Prover::children_of(node));
+        }
+        conds.sort_unstable();
+        conds.dedup();
+        self.choice_conds.insert(t, conds.clone());
+        conds
+    }
+
+    /// The question with every choice whose condition the path's plain facts settle made,
+    /// and the path condition and the standard's conditions for defined behaviour with the
+    /// same choices made in those of them that hold choices; None where nothing is settled.
+    ///
+    /// A choice is often built before what settles it is known: a read through a pointer
+    /// taken after a local's address was given away may land in the local (a choice on
+    /// `p - &local <u 8`), and the source gives the local's address a value of its own only
+    /// later, where the binary shows where it keeps it (`SP0 - &local == 0x20`); from then
+    /// on the range reasoning sees that `p`, an input that lies outside the stack, misses it.
+    /// The choice, left in every term built from the read, made each later question about
+    /// those terms a long search over cases that cannot happen.
+    ///
+    /// Sound: the *plain* facts are the conditions of the path condition and the standard's
+    /// conditions (not the compilers' model) that hold no choice, and only they are used to
+    /// settle conditions, by the range reasoning (`ranges::implies`, exact: "proved" means
+    /// they imply the condition).  A settled condition has its value wherever the plain facts
+    /// hold, so replacing it by that constant (also inside the address of a load: a load at
+    /// an address of the same value reads the same bytes) gives a term of the same value
+    /// there.  The plain facts themselves are kept as they are, so each other fact keeps its
+    /// value wherever all the facts hold, and the facts as rewritten hold for exactly the
+    /// inputs for which they held before; the question has the same answer, and a
+    /// counterexample to one is a counterexample to the other.  The compilers' model is
+    /// neither used nor rewritten: whether a result needed it is told as before.  Where the
+    /// standard's conditions are dropped (`check_plain`), the path condition as rewritten
+    /// follows from the path condition and those conditions, so what follows from it
+    /// follows from them too.
+    fn settled_form(&mut self, goal: T) -> Option<(T, Vec<T>, Vec<T>)> {
+        let mut plain: Vec<T> = Vec::new();
+        let mut targets: Vec<T> = Vec::new();
+        if self.has_ite(goal) {
+            targets.push(goal);
+        }
+        let facts: Vec<T> = (self.pc.iter())
+            .chain(self.ub.iter().filter(|u| !self.model.contains(u)))
+            .copied()
+            .collect();
+        for f in facts {
+            if self.has_ite(f) {
+                targets.push(f);
+            } else {
+                plain.push(f);
+            }
+        }
+        if targets.is_empty() || plain.is_empty() {
+            return None;
+        }
+        // (What more facts imply, fewer implied: a condition settled under facts that
+        // the plain facts now begin with stays settled; the others are looked at again.)
+        if plain != self.settled_for {
+            if plain.starts_with(&self.settled_for) {
+                self.settled.retain(|_, v| v.is_some());
+            } else {
+                self.settled.clear();
+            }
+            self.settled_for = plain.clone();
+        }
+        let mut conds: Vec<T> = Vec::new();
+        for &t in &targets {
+            conds.extend(self.ite_conds(t));
+        }
+        conds.sort_unstable();
+        conds.dedup();
+        let mut map: FxHashMap<T, T> = FxHashMap::default();
+        for c in conds {
+            let v = match self.settled.get(&c) {
+                Some(&v) => v,
+                None => {
+                    let nc = self.tm.not(c);
+                    let v = if self.prover.ranges_imply(&self.tm, &plain, c) {
+                        Some(true)
+                    } else if self.prover.ranges_imply(&self.tm, &plain, nc) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    self.settled.insert(c, v);
+                    v
+                }
+            };
+            if let Some(b) = v {
+                let k = self.tm.boolean(b);
+                map.insert(c, k);
+            }
+        }
+        if map.is_empty() {
+            return None;
+        }
+        let mut memo = FxHashMap::default();
+        let mut rewrite = |ctx: &mut Ctx, f: T| -> T {
+            if ctx.model.contains(&f) || ctx.has_choice.get(&f) != Some(&true) {
+                f
+            } else {
+                ctx.tm.subst_deep_with(f, &map, &mut memo)
+            }
+        };
+        let g = rewrite(self, goal);
+        let pc: Vec<T> = (0..self.pc.len()).map(|i| rewrite(self, self.pc[i])).collect();
+        let ub: Vec<T> = (0..self.ub.len()).map(|i| rewrite(self, self.ub[i])).collect();
+        Some((g, pc, ub))
+    }
+
+    fn check_settled(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
         let goal = self.decide(goal);
         if self.tm.is_true(goal) {
             return Ok(());
