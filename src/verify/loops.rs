@@ -3819,6 +3819,12 @@ fn build_cut_in(
         // (Also either half of a 64-bit variable, in any register: a `long long` the code
         // keeps in two, as an accumulator shifted by a byte at a time.)
         let halves = mv2.is_some() && w == 32 && matches!(l.place, Place::Reg(0..=12));
+        // (And a narrower variable zero-extended: a `bool` the source made `x != 0` of a
+        // callee's `bool` result, which the binary keeps as the result itself, `zext(x)`: equal
+        // where the path knows `x < 2`, never as terms.  gcc -O2's
+        // `mp_repl_continue_with_input` keeps `starts_with_compound_keyword` in r7 so.  A
+        // guess like the others, asked of the path and checked at every arrival and by the
+        // step.)
         // (Not a location that holds what a callee-saved register or the return address held
         // at the entry, as the registers themselves and the frame cells the prologue saved them
         // in do: no source variable is computed from those, and the asks they would take, one
@@ -3834,6 +3840,8 @@ fn build_cut_in(
             for (j, &c) in cv1.iter().enumerate() {
                 let views: &[View] = if ctx.tm.width(c) == w && kept {
                     &[View::Same]
+                } else if ctx.tm.width(c) < w && kept && ctx.tm.as_const(c).is_none() {
+                    &[View::Zext]
                 } else if halves && ctx.tm.width(c) == 64 {
                     &[View::Part(0), View::Part(32)]
                 } else {

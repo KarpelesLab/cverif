@@ -65,3 +65,99 @@ void search_counting(scope_t *scope, int q) {
         }
     }
 }
+
+/* MicroPython's `mp_repl_continue_with_input` (py/repl.c) with its `str_startswith_word`.
+   (`is_ident` stands for `unichar_isident` of another unit: `noipa`, so that GCC knows
+   nothing of it; clang has no `noipa`.)  The keyword matcher writes no memory, so the scan reads the input as it was
+   at the entry.  gcc -O2 keeps the flag in r7 as the last match's `bool` result itself, where
+   the source has `result != 0`. */
+#ifdef __clang__
+__attribute__((noinline))
+#else
+__attribute__((noipa))
+#endif
+_Bool is_ident(unsigned c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9');
+}
+
+static _Bool startswith_word(const char *str, const char *head) {
+    unsigned i;
+    for (i = 0; str[i] && head[i]; i++) {
+        if (str[i] != head[i]) {
+            return 0;
+        }
+    }
+    return head[i] == '\0' && (str[i] == '\0' || !is_ident(str[i]));
+}
+
+_Bool repl_continue(const char *input) {
+    if (input[0] == '\0') {
+        return 0;
+    }
+    _Bool starts_with_compound_keyword =
+        input[0] == '@'
+        || startswith_word(input, "if")
+        || startswith_word(input, "while")
+        || startswith_word(input, "for")
+        || startswith_word(input, "try")
+        || startswith_word(input, "with")
+        || startswith_word(input, "def")
+#if MUTANT == 3
+        || !startswith_word(input, "class");
+#else
+        || startswith_word(input, "class");
+#endif
+    int n_paren = 0;
+    int n_brack = 0;
+    int n_brace = 0;
+    int in_quote = 0;
+    const char *i;
+    for (i = input; *i; i++) {
+        if (*i == '\'') {
+            if ((in_quote == 0 || in_quote == 3) && i[1] == '\'' && i[2] == '\'') {
+                i += 2;
+                in_quote = 3 - in_quote;
+            } else if (in_quote == 0 || in_quote == 1) {
+                in_quote = 1 - in_quote;
+            }
+        } else if (*i == '"') {
+            if ((in_quote == 0 || in_quote == 4) && i[1] == '"' && i[2] == '"') {
+                i += 2;
+                in_quote = 4 - in_quote;
+            } else if (in_quote == 0 || in_quote == 2) {
+                in_quote = 2 - in_quote;
+            }
+        } else if (*i == '\\' && (i[1] == '\'' || i[1] == '"' || i[1] == '\\')) {
+            if (in_quote != 0) {
+                i++;
+            }
+        } else if (in_quote == 0) {
+            switch (*i) {
+                case '(': n_paren += 1; break;
+                case ')': n_paren -= 1; break;
+                case '[': n_brack += 1; break;
+                case ']': n_brack -= 1; break;
+                case '{': n_brace += 1; break;
+                case '}': n_brace -= 1; break;
+                default: break;
+            }
+        }
+    }
+    if (in_quote == 3 || in_quote == 4) {
+        return 1;
+    }
+    if ((n_paren > 0 || n_brack > 0 || n_brace > 0) && in_quote == 0) {
+        return 1;
+    }
+    if (i[-1] == '\\') {
+        return 1;
+    }
+#if MUTANT == 4
+    if (starts_with_compound_keyword && i[-1] != '\n' && in_quote != 1) {
+#else
+    if (starts_with_compound_keyword && i[-1] != '\n') {
+#endif
+        return 1;
+    }
+    return 0;
+}

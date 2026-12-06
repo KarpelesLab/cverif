@@ -5,6 +5,10 @@
 //! the caller's second read is its first.  Built by gcc and clang for the firmware targets:
 //! proved, and no mutant proved: a callee that writes (whose call may change what was read)
 //! does not keep anything, and a caller that computes something else is a difference.
+//! `repl_continue` (MicroPython's `mp_repl_continue_with_input`) scans the input after calls
+//! of a keyword matcher that writes nothing; gcc -O2 keeps the keyword flag as the last
+//! match's `bool` result, where the source has `result != 0` (a loop relation of a register
+//! and a narrower variable whose values, not terms, are equal).
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -45,13 +49,25 @@ const CONFIGS: &[Config] = &[
 ];
 
 /// The functions of the corpus, all expected proved but those of `MAY_BE_BOUNDED`.
-const FUNCTIONS: &[&str] = &["find", "find_counting", "search_parents", "search_counting"];
+const FUNCTIONS: &[&str] = &[
+    "find",
+    "find_counting",
+    "search_parents",
+    "search_counting",
+    "is_ident",
+    "repl_continue",
+];
 
 /// `(function, config)`: not proved there within the budget.
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[];
 
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
-const MUTANTS: &[(u32, &str)] = &[(1, "search_counting"), (2, "search_parents")];
+const MUTANTS: &[(u32, &str)] = &[
+    (1, "search_counting"),
+    (2, "search_parents"),
+    (3, "repl_continue"),
+    (4, "repl_continue"),
+];
 
 fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/pure_callee.c")
@@ -154,7 +170,8 @@ fn loops_are_proved() {
 }
 
 /// No mutant is proved: the counting search compiled as one that counts nothing (its caller
-/// then folds the second read into the first), a count one too many.
+/// then folds the second read into the first), a count one too many; the keyword flag of
+/// `repl_continue` set by the last keyword not matching, and not continuing in a single quote.
 #[test]
 fn mutants_are_not_proved() {
     let items: Vec<(Config, u32, &str)> = (CONFIGS.iter())
