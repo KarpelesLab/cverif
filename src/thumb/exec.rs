@@ -2214,8 +2214,9 @@ impl Machine {
                 };
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
-                let fresh = self.watch_cond.is_some() && undecided(ctx, c);
+                let known = ctx.pc.len();
                 let taken = ctx.branch(c)?;
+                let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
                 self.ct_took(ctx, fatal, taken);
                 self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
@@ -2248,8 +2249,9 @@ impl Machine {
                 });
                 self.leader(next);
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
-                let fresh = self.watch_cond.is_some() && undecided(ctx, c);
+                let known = ctx.pc.len();
                 let taken = ctx.branch(c)?;
+                let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
                 self.ct_took(ctx, fatal, taken);
                 self.note_cond(ctx, c, fresh, taken, if taken { target } else { next });
                 if taken {
@@ -3039,7 +3041,9 @@ impl Machine {
     }
 
     /// The conditional branch being executed, on `c` (`fresh`: which the path had not decided
-    /// before), goes to `to` (`taken` or not): noted as `watch_cond` says.
+    /// before, so that `Ctx::branch` recorded a decision; a test the path implies, if not in
+    /// the same words, as the binary's test of a bound the source has already tested, is not
+    /// fresh), goes to `to` (`taken` or not): noted as `watch_cond` says.
     fn note_cond(&mut self, ctx: &mut Ctx, c: T, fresh: bool, taken: bool, to: u32) {
         let Some(w) = self.watch_cond else {
             return;
@@ -3307,13 +3311,6 @@ fn decides_nonzero(ctx: &Ctx, lit: T, x: T) -> bool {
         return false;
     };
     (a == v && ctx.tm.as_const(b).is_some_and(|k| k != 0)) || (b == v && ctx.tm.as_const(a).is_some_and(|k| k != 0))
-}
-
-/// Is `c` a condition the path has not decided (not a constant, not one of the path's
-/// conditions either way round)?
-fn undecided(ctx: &mut Ctx, c: T) -> bool {
-    let n = ctx.tm.not(c);
-    !ctx.tm.is_true(c) && !ctx.tm.is_true(n) && !ctx.pc.contains(&c) && !ctx.pc.contains(&n)
 }
 
 #[cfg(test)]
