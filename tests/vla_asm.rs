@@ -387,6 +387,28 @@ fn frame_mistakes_are_rejected() {
     }
 }
 
+/// An address into an array of computed size that the code rounds down to 8 bytes (`(sp >>
+/// 3) << 3`, the shift in the addressing mode): the array's address, the stack pointer being
+/// a multiple of 8, and not where the array may lie 4 bytes above it, or 8 bytes off.
+#[test]
+fn rounded_array_addresses() {
+    let (c, s) = (corpus("vla_round.c"), corpus("vla_round.S"));
+    let tc = GCC_M3;
+    if !toolchain::available(tc.cc, tc.flags, tc.name) {
+        return;
+    }
+    let r = check(&tc.compile(&s, "-Os", &["-DMUTANT=0"]), &c);
+    assert_eq!(*status(&r, "vr_dot"), Status::Proved, "{}", describe(&r));
+    for n in [1, 2] {
+        let r = check(&tc.compile(&s, "-Os", &[&format!("-DMUTANT={n}")]), &c);
+        let st = status(&r, "vr_dot");
+        assert!(
+            matches!(st, Status::Mismatch(_)),
+            "rounding mutant {n} was not detected: {st:?}"
+        );
+    }
+}
+
 /// Shapes outside the model are refused with the reason, not guessed at.
 #[test]
 fn unmodelled_vla_shapes_are_refused() {

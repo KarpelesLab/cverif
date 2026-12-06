@@ -896,7 +896,8 @@ impl Terms {
                 ts2.push((t, l));
             }
             for (u, cu) in ts {
-                ts2.push((self.zext(u, w), h.wrapping_mul(cu)));
+                let zu = self.zext(u, w);
+                ts2.push(self.rounded_summand(w, zu, h.wrapping_mul(cu)));
             }
             return Some(self.mk_sum(w, ts2, k.wrapping_add(h.wrapping_mul(kb))));
         }
@@ -919,6 +920,26 @@ impl Terms {
         self.mk_sum(w, ta, ka.wrapping_add(kb))
     }
 
+    /// The summand `c * t` of a `w`-bit sum, with `t` = `(y >> k) as w bits` and `c` a
+    /// multiple of `2^k`, as `(c / 2^k) * r`: `2^k * ((y >> k) as w bits)` is `y & ~(2^k - 1)`
+    /// modulo `2^w`, which is `r` when `round_down` finds it (`y` with low bits known zero, or
+    /// a multiple plus a constant).  This is `scale`'s rule for a summand: an extraction of a
+    /// sum is split into parts, so `((sp - n) >> 3) << 3`, with the entry stack pointer and
+    /// `n` multiples of 8, reaches here as `8 * ((sp >> 3) as 32 bits) - n`, and is `sp - n`.
+    fn rounded_summand(&mut self, w: u8, t: T, c: u64) -> (T, u64) {
+        if let Node::ZExt(e) = *self.node(t)
+            && let Node::Extract(y, k) = *self.node(e)
+            && k > 0
+            && c.trailing_zeros() >= k as u32
+            && self.width(y) == w
+            && k as u32 + self.width(e) as u32 == w as u32
+            && let Some(r) = self.round_down(y, mask(k))
+        {
+            return (r, c >> k);
+        }
+        (t, c)
+    }
+
     pub fn scale(&mut self, a: T, c: u64) -> T {
         let w = self.width(a);
         // `(x >> k) << k` is `x & ~(2^k - 1)`: rounded down as `and` rounds it down (a
@@ -935,7 +956,9 @@ impl Terms {
             return r;
         }
         let (ta, ka) = self.linear(a);
-        let ta = ta.into_iter().map(|(t, x)| (t, x.wrapping_mul(c))).collect();
+        let ta = (ta.into_iter())
+            .map(|(t, x)| self.rounded_summand(w, t, x.wrapping_mul(c)))
+            .collect();
         self.mk_sum(w, ta, ka.wrapping_mul(c))
     }
 
