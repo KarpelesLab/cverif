@@ -47,19 +47,97 @@ struct Lin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Set {
     w: u8,
-    iv: Vec<(u128, u128)>,
+    iv: Ivs,
+}
+
+/// The intervals of a `Set`, in order.  Most sets have one or two: those are kept in place,
+/// and only a longer list is allocated (sets are made and dropped at every question).
+#[derive(Clone)]
+struct Ivs {
+    n: u8,
+    inline: [(u128, u128); 2],
+    /// All the intervals, once there are more than `inline` holds (empty before).
+    heap: Vec<(u128, u128)>,
+}
+
+impl Ivs {
+    fn new() -> Ivs {
+        Ivs {
+            n: 0,
+            inline: [(0, 0); 2],
+            heap: Vec::new(),
+        }
+    }
+
+    fn of(ivs: &[(u128, u128)]) -> Ivs {
+        let mut out = Ivs::new();
+        if ivs.len() <= out.inline.len() {
+            out.inline[..ivs.len()].copy_from_slice(ivs);
+            out.n = ivs.len() as u8;
+        } else {
+            out.heap = ivs.to_vec();
+        }
+        out
+    }
+
+    fn push(&mut self, x: (u128, u128)) {
+        if self.heap.is_empty() && (self.n as usize) < self.inline.len() {
+            self.inline[self.n as usize] = x;
+            self.n += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.extend_from_slice(&self.inline);
+            }
+            self.heap.push(x);
+        }
+    }
+}
+
+impl std::ops::Deref for Ivs {
+    type Target = [(u128, u128)];
+    fn deref(&self) -> &[(u128, u128)] {
+        if self.heap.is_empty() {
+            &self.inline[..self.n as usize]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+impl std::ops::DerefMut for Ivs {
+    fn deref_mut(&mut self) -> &mut [(u128, u128)] {
+        if self.heap.is_empty() {
+            &mut self.inline[..self.n as usize]
+        } else {
+            &mut self.heap
+        }
+    }
+}
+
+impl PartialEq for Ivs {
+    fn eq(&self, o: &Ivs) -> bool {
+        **self == **o
+    }
+}
+
+impl Eq for Ivs {}
+
+impl std::fmt::Debug for Ivs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
 }
 
 impl Set {
     fn full(w: u8) -> Set {
         Set {
             w,
-            iv: vec![(0, 1u128 << w)],
+            iv: Ivs::of(&[(0, 1u128 << w)]),
         }
     }
 
     fn empty(w: u8) -> Set {
-        Set { w, iv: Vec::new() }
+        Set { w, iv: Ivs::new() }
     }
 
     /// The cyclic interval of `len` values from `lo` (len <= 2^w).
@@ -74,20 +152,23 @@ impl Set {
         let lo = (lo & mask(w)) as u128;
         let hi = lo + len;
         if hi <= m {
-            Set { w, iv: vec![(lo, hi)] }
+            Set {
+                w,
+                iv: Ivs::of(&[(lo, hi)]),
+            }
         } else {
             Set {
                 w,
-                iv: vec![(0, hi - m), (lo, m)],
+                iv: Ivs::of(&[(0, hi - m), (lo, m)]),
             }
         }
     }
 
     fn complement(&self) -> Set {
         let m = 1u128 << self.w;
-        let mut out = Vec::new();
+        let mut out = Ivs::new();
         let mut at = 0u128;
-        for &(a, b) in &self.iv {
+        for &(a, b) in self.iv.iter() {
             if a > at {
                 out.push((at, a));
             }
@@ -100,7 +181,7 @@ impl Set {
     }
 
     fn intersect(&self, o: &Set) -> Set {
-        let mut out = Vec::new();
+        let mut out = Ivs::new();
         let (mut i, mut j) = (0, 0);
         while i < self.iv.len() && j < o.iv.len() {
             let (a, b) = self.iv[i];
@@ -122,7 +203,7 @@ impl Set {
     /// (The complement of the intersection of the complements, built at once: the
     /// intervals of both in order, those that overlap or touch made one.)
     fn union(&self, o: &Set) -> Set {
-        let mut out: Vec<(u128, u128)> = Vec::with_capacity(self.iv.len() + o.iv.len());
+        let mut out = Ivs::new();
         let (mut i, mut j) = (0, 0);
         while i < self.iv.len() || j < o.iv.len() {
             let next = if j == o.iv.len() || (i < self.iv.len() && self.iv[i].0 <= o.iv[j].0) {
@@ -148,7 +229,7 @@ impl Set {
     /// either: every interval is covered by those of `o`, end to end.)
     fn subset(&self, o: &Set) -> bool {
         let mut j = 0;
-        for &(a, b) in &self.iv {
+        for &(a, b) in self.iv.iter() {
             let mut at = a;
             while at < b {
                 while j < o.iv.len() && o.iv[j].1 <= at {
@@ -168,7 +249,7 @@ impl Set {
         let m = 1u128 << self.w;
         let d = (d & mask(self.w)) as u128;
         let mut out = Set::empty(self.w);
-        for &(a, b) in &self.iv {
+        for &(a, b) in self.iv.iter() {
             let piece = Set::range(self.w, ((a + d) % m) as u64, b - a);
             out = out.union(&piece);
         }
@@ -179,7 +260,7 @@ impl Set {
     fn negate(&self) -> Set {
         let m = 1u128 << self.w;
         let mut out = Set::empty(self.w);
-        for &(a, b) in &self.iv {
+        for &(a, b) in self.iv.iter() {
             // -[a, b) = [-(b-1), -(b-1) + (b-a))
             let lo = (m - (b - 1)) % m;
             out = out.union(&Set::range(self.w, lo as u64, b - a));
@@ -189,7 +270,7 @@ impl Set {
 
     /// The single value of the set, if it has exactly one.
     fn single(&self) -> Option<u64> {
-        match self.iv.as_slice() {
+        match &*self.iv {
             [(a, b)] if b - a == 1 => Some(*a as u64),
             _ => None,
         }
@@ -223,26 +304,48 @@ fn lin_of(tm: &Terms, t: T) -> Option<Lin> {
 
 /// `a - b` as a linear term.
 fn lin_sub(tm: &Terms, a: T, b: T) -> Option<Lin> {
-    let la = lin_of(tm, a)?;
-    let lb = lin_of(tm, b)?;
-    let mut ts = la.ts;
-    ts.extend(lb.ts.into_iter().map(|(t, c)| (t, c.wrapping_neg())));
-    Some(normal(la.w, ts, la.k.wrapping_sub(lb.k)))
+    // (`lin_of` of each, read where the forms are stored: one list is built, not three.)
+    let (wa, wb) = (tm.width(a), tm.width(b));
+    if !(2..=64).contains(&wa) || !(2..=64).contains(&wb) {
+        return None;
+    }
+    let (one_a, one_b) = ([(a, 1u64)], [(b, 1u64)]);
+    fn form<'a>(tm: &'a Terms, t: T, one: &'a [(T, u64)]) -> (&'a [(T, u64)], u64) {
+        match tm.node(t) {
+            Node::Const(v) => (&[], *v),
+            Node::Sum(ts, k) => (ts, *k),
+            _ => (one, 0),
+        }
+    }
+    let (ta, ka) = form(tm, a, &one_a);
+    let (tb, kb) = form(tm, b, &one_b);
+    if ta.len() > MAX_ATOMS || tb.len() > MAX_ATOMS {
+        return None;
+    }
+    let mut ts = Vec::with_capacity(ta.len() + tb.len());
+    ts.extend_from_slice(ta);
+    ts.extend(tb.iter().map(|&(t, c)| (t, c.wrapping_neg())));
+    Some(normal(wa, ts, (ka & mask(wa)).wrapping_sub(kb & mask(wb))))
 }
 
 /// Sort, merge and drop zero coefficients.
 fn normal(w: u8, mut ts: Vec<(T, u64)>, k: u64) -> Lin {
     let m = mask(w);
     ts.sort_unstable_by_key(|x| x.0);
-    let mut out: Vec<(T, u64)> = Vec::with_capacity(ts.len());
-    for (t, c) in ts {
-        match out.last_mut() {
-            Some(last) if last.0 == t => last.1 = last.1.wrapping_add(c) & m,
-            _ => out.push((t, c & m)),
+    // (Merged in place: `j` terms kept so far.)
+    let mut j = 0;
+    for i in 0..ts.len() {
+        let (t, c) = ts[i];
+        if j > 0 && ts[j - 1].0 == t {
+            ts[j - 1].1 = ts[j - 1].1.wrapping_add(c) & m;
+        } else {
+            ts[j] = (t, c & m);
+            j += 1;
         }
     }
-    out.retain(|x| x.1 != 0);
-    Lin { w, ts: out, k: k & m }
+    ts.truncate(j);
+    ts.retain(|x| x.1 != 0);
+    Lin { w, ts, k: k & m }
 }
 
 /// The constraints a boolean term (taken positively, or negated with `neg`) is read as, or
@@ -409,13 +512,24 @@ fn inverse(c: u64) -> u64 {
 type Subst = FxHashMap<T, Lin>;
 
 fn substitute(s: &Subst, lin: &Lin) -> Lin {
-    if !lin.ts.iter().any(|x| s.contains_key(&x.0)) {
-        return lin.clone();
+    substituted(s, lin).into_owned()
+}
+
+/// `substitute`, borrowing `lin` where nothing in it is eliminated (most terms).
+fn substituted<'a>(s: &Subst, lin: &'a Lin) -> std::borrow::Cow<'a, Lin> {
+    if s.is_empty() || !lin.ts.iter().any(|x| s.contains_key(&x.0)) {
+        return std::borrow::Cow::Borrowed(lin);
     }
-    let mut ts = Vec::new();
+    std::borrow::Cow::Owned(replace(lin, |t| s.get(&t)))
+}
+
+/// `lin` with each atom `t` for which `def(t)` gives a linear term replaced by it, normalised.
+fn replace<'a>(lin: &Lin, def: impl Fn(T) -> Option<&'a Lin>) -> Lin {
+    let n = lin.ts.iter().map(|&(t, _)| def(t).map_or(1, |e| e.ts.len())).sum();
+    let mut ts = Vec::with_capacity(n);
     let mut k = lin.k;
     for &(t, c) in &lin.ts {
-        match s.get(&t) {
+        match def(t) {
             Some(e) => {
                 ts.extend(e.ts.iter().map(|&(u, d)| (u, d.wrapping_mul(c))));
                 k = k.wrapping_add(e.k.wrapping_mul(c));
@@ -495,10 +609,12 @@ fn build(facts: &[Arc<Conj>]) -> State {
                     .map(|&(t, c)| (t, c.wrapping_mul(f)))
                     .collect();
                 let def = normal(e.w, others, e.k.wrapping_mul(f));
-                // Earlier definitions mention `p` no more.
-                let one: Subst = std::iter::once((p, def.clone())).collect();
+                // Earlier definitions mention `p` no more.  (Those without `p` are left as
+                // they are: substituting into them would give them back unchanged.)
                 for v in subst.values_mut() {
-                    *v = substitute(&one, v);
+                    if v.ts.iter().any(|x| x.0 == p) {
+                        *v = replace(v, |t| (t == p).then_some(&def));
+                    }
                 }
                 subst.insert(p, def);
             }
@@ -510,7 +626,7 @@ fn build(facts: &[Arc<Conj>]) -> State {
     let mut by: FxHashMap<Lin, Set> = FxHashMap::default();
     let equations = facts.iter().flat_map(|f| f.iter()).filter(|c| c.set.single().is_some());
     for c in rest.into_iter().chain(equations) {
-        let lin = substitute(&subst, &c.lin);
+        let lin = substituted(&subst, &c.lin);
         if lin.ts.is_empty() {
             // A constant: in the set, or the assumptions are contradictory.
             if Set::range(lin.w, lin.k, 1).intersect(&c.set).is_empty() {
@@ -565,7 +681,7 @@ pub fn overlap(tm: &Terms, cache: &mut Cache, assumptions: &[T], (a, na): (T, u3
         // (No input takes the path: both answers hold.)
         return Overlap::Apart;
     }
-    let lin = substitute(&st.subst, &d);
+    let lin = substituted(&st.subst, &d);
     let have = if lin.ts.is_empty() {
         Set::range(w, lin.k, 1)
     } else {
@@ -602,7 +718,7 @@ pub fn implies(tm: &Terms, cache: &mut Cache, assumptions: &[T], goal: T) -> boo
         return true;
     }
     goal_cons.iter().all(|g| {
-        let lin = substitute(&st.subst, &g.lin);
+        let lin = substituted(&st.subst, &g.lin);
         if lin.ts.is_empty() {
             return Set::range(lin.w, lin.k, 1).subset(&g.set);
         }
