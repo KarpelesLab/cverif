@@ -8459,15 +8459,12 @@ impl<'a> CExec<'a> {
             && a.escaped == b.escaped
             && a.temps == b.temps
             && a.deref_roots == b.deref_roots
-            && a.ptr_root == b.ptr_root
             && a.access_root == b.access_root
             && a.pending_masks == b.pending_masks
             && a.pending_borrow == b.pending_borrow
             && a.borrowing == b.borrowing
             && a.restricts == b.restricts
             && a.pending_fp == b.pending_fp
-            && a.named.len() == b.named.len()
-            && a.unknown_derefs.len() == b.unknown_derefs.len()
             && a.cut_snaps.len() == b.cut_snaps.len();
         if !same {
             return None;
@@ -8520,6 +8517,17 @@ impl<'a> CExec<'a> {
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
         self.touched.retain(|g| a.touched.contains(g));
+        // Likewise the objects accessed by name and the accesses through pointers of unknown
+        // origin: each is only there to assume, when the other kind is met later on the path,
+        // that the two do not overlap (`apart_from_named`), which the access made on one side
+        // only does not justify after the join.  Forgetting one only assumes less (an object
+        // named again is recorded again, with what it implies then).
+        self.named.retain(|x| a.named.contains(x));
+        self.unknown_derefs.retain(|x| a.unknown_derefs.contains(x));
+        // (The root of the last pointer evaluated is set by each evaluation before it is read.)
+        if self.ptr_root != a.ptr_root {
+            self.ptr_root = None;
+        }
         for x in &a.plain {
             if !self.plain.contains(x) {
                 self.plain.push(*x);
