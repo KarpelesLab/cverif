@@ -291,11 +291,15 @@ fn is_ram(img: &Image, a: u32) -> bool {
 
 // ----- recursive descent ----------------------------------------------------------------
 
-/// A switch helper of libgcc (`__gnu_thumb1_case_*`): the table follows the call.
+/// A switch helper of libgcc (`__gnu_thumb1_case_*`) or of ARM Compiler 5
+/// (`__ARM_common_switch8`): the table follows the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CaseHelper {
     size: u8,
     signed: bool,
+    /// armcc's form: the byte after the call is the number of cases N, the N case entries and
+    /// the default entry follow it, and entry `e` goes to the address of N plus `2 * e`.
+    counted: bool,
 }
 
 /// What exploring one function from its entry finds.
@@ -769,7 +773,12 @@ impl<'a> Scan<'a> {
                             b.calls.push((pc, target));
                             if let Some(h) = self.helpers.get(&target) {
                                 let base = next;
-                                if !self.offset_table(b, pc, base, base, (h.size, h.signed), None, entry, limit, work) {
+                                let resolved = if h.counted {
+                                    self.counted_table(b, pc, base, entry, limit, work)
+                                } else {
+                                    self.offset_table(b, pc, base, base, (h.size, h.signed), None, entry, limit, work)
+                                };
+                                if !resolved {
                                     b.unresolved.push(pc);
                                 }
                                 stop = true;
@@ -1046,6 +1055,39 @@ impl<'a> Scan<'a> {
         true
     }
 
+    /// armcc's inline switch table at `t` (see `CaseHelper::counted`): the count, then that
+    /// many case entries and the default entry, each going to `t + 2 * entry`.
+    fn counted_table(&self, b: &mut Body, site: u32, t: u32, entry: u32, limit: u32, work: &mut Vec<u32>) -> bool {
+        let Some(&[n]) = self.img.read_const(t, 1) else {
+            return false;
+        };
+        let entries = n as usize + 1;
+        let mut tb = Body::default();
+        let mut targets = Vec::new();
+        // (offset_table stops early at an entry that is not a target: all must be.)
+        if !self.offset_table(
+            &mut tb,
+            site,
+            t + 1,
+            t,
+            (1, false),
+            Some(entries),
+            entry,
+            limit,
+            &mut targets,
+        ) || targets.len() != entries
+        {
+            return false;
+        }
+        b.pools.push((
+            t,
+            (1 + entries as u32).next_multiple_of(2),
+            format!("jump table of the computed jump at {site:#x}"),
+        ));
+        work.extend(targets);
+        true
+    }
+
     /// `mov pc, rX` after `ldr rX, [table, index]`: a table of absolute addresses.
     #[allow(clippy::too_many_arguments)]
     fn absolute_table(
@@ -1108,6 +1150,47 @@ impl<'a> Scan<'a> {
         true
     }
 
+    /// Is the function at `entry` ARM Compiler 5's `__ARM_common_switch8`, by what it does:
+    /// it copies LR, reads a byte indexed by r3 (the entry of the case) and leaves by a jump
+    /// through a register other than LR, calling nothing.  (A guess about the layout of the
+    /// table, which only discovery uses: verification executes the helper's code.)
+    fn armcc_switch(&self, entry: u32) -> Option<CaseHelper> {
+        let mut pc = entry;
+        let (mut from_lr, mut indexed) = (false, false);
+        for _ in 0..16 {
+            let insn = decode(self.img.read_const(pc, 2)?, pc, false)?;
+            match insn.op {
+                Op::Dp {
+                    op: DpOp::Mov,
+                    src: Operand::Reg { rm: 14, .. },
+                    ..
+                } => from_lr = true,
+                Op::Load {
+                    size: 1,
+                    signed: false,
+                    addr:
+                        Addr::Base {
+                            offset: Offset::Reg { rm: 3, .. },
+                            ..
+                        },
+                    ..
+                } => indexed = true,
+                Op::Bx { rm } => {
+                    return (from_lr && indexed && rm != 14).then_some(CaseHelper {
+                        size: 1,
+                        signed: false,
+                        counted: true,
+                    });
+                }
+                Op::Bl { .. } | Op::Blx { .. } | Op::Unsupported(_) => return None,
+                Op::B { target, .. } if target <= pc => return None,
+                _ => {}
+            }
+            pc += insn.len as u32;
+        }
+        None
+    }
+
     /// Is the function at `entry` one of libgcc's switch helpers?
     fn case_helper(&self, entry: u32) -> Option<CaseHelper> {
         let mut pc = entry;
@@ -1137,7 +1220,13 @@ impl<'a> Scan<'a> {
                             offset: Offset::Reg { rm: 0, .. },
                             ..
                         },
-                } if size <= 2 => load = Some(CaseHelper { size, signed }),
+                } if size <= 2 => {
+                    load = Some(CaseHelper {
+                        size,
+                        signed,
+                        counted: false,
+                    })
+                }
                 Op::Bx { rm: 14 } => return if from_lr && to_lr { load } else { None },
                 Op::Bl { .. } | Op::B { .. } | Op::Blx { .. } | Op::Unsupported(_) => return None,
                 _ => {}
@@ -1198,7 +1287,7 @@ impl<'a> Scan<'a> {
             let entries: Vec<u32> = self.entries.keys().copied().collect();
             for &e in &entries {
                 if !self.helpers.contains_key(&e)
-                    && let Some(h) = self.case_helper(e)
+                    && let Some(h) = self.case_helper(e).or_else(|| self.armcc_switch(e))
                 {
                     self.helpers.insert(e, h);
                     changed = true;

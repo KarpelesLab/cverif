@@ -29,7 +29,9 @@ Following control flow means decoding with the strict decoder (an
 UNPREDICTABLE encoding ends a path and is reported), following calls, tail
 calls and conditional branches, resolving computed jumps (`tbb`/`tbh`, clang's
 `add pc` tables, tables of absolute addresses, libgcc's
-`__gnu_thumb1_case_*` helpers, which are recognised by what they do, jumps
+`__gnu_thumb1_case_*` helpers and ARM Compiler 5's `__ARM_common_switch8` (a count
+byte after the call, then the case entries and the default entry), which are
+recognised by what they do, jumps
 through a register whose possible values, formed from the pc, all lie inside
 the function, as compiler-rt's ARMv6-M `__udivsi3` jumps into its unrolled
 blocks, and the symbolic executor for whatever is left), treating literal

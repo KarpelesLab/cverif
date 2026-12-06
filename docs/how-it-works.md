@@ -1137,6 +1137,18 @@ A routine the program defines itself (its own `memcpy`) is verified against its 
 like any function; whether that source does what the library function does is a separate
 question, answered the same way (see the `library:` line of the summary).
 
+Thumb-1 `switch` dispatchers have no contract to state as C, because they jump into their
+caller. ARM Compiler 5 (armcc) puts the value in r3 and calls `__ARM_common_switch8` (or a
+sibling: any `__ARM_common_switch*`). The call is followed instead: the helper's
+instructions run on the caller's path, like the rest of the caller. That includes saving and
+restoring its scratch registers, reading the count and the entry from the table after the
+call, its bound check and its jump. The name only says that the call is followed. What the
+dispatch does comes from the code in the image. If the helper picks the wrong entry or the
+wrong default, or leaves a register changed, the caller is a `MISMATCH` (or, for a jump into
+bytes that are not code, `UNSUPPORTED`). Nothing is assumed about the table's layout, and the
+helper's bytes count as proved with the caller. libgcc's `__gnu_thumb1_case_*` dispatchers
+(GCC at `-Os`) are modelled by name at the call site.
+
 ## Linker stubs
 
 Where a call instruction cannot reach its target the linker puts a stub in between

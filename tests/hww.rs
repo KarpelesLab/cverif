@@ -2311,3 +2311,72 @@ fn cmse_gateway_veneers() {
         assert_eq!(func(&r, "other").status, Status::Proved, "{what}\n{}", describe(&r));
     }
 }
+
+/// Switch statements as ARM Compiler 5 compiles them for Thumb-1 (#59): the value in r3, a
+/// call of `__ARM_common_switch8` (or a sibling with halfword entries) and the table of
+/// cases after the call.  The helper's code is executed on the caller's path, not trusted by
+/// name: a wrong table entry, a wrong count, a helper that clobbers a register its caller
+/// needs or one that saves too little, and a helper whose default entry is off by one are
+/// differences.  Discovery reads the byte table after a call of the helper, which it
+/// recognises by its code, as a jump table.
+#[test]
+fn armcc_switch_helpers() {
+    if !have(&GCC_M0) {
+        return;
+    }
+    let src = corpus("armcc_switch.c");
+    let build = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link(&[(&GCC_M0, "armcc_switch.S", &[&d])])
+    };
+    let image = build(0);
+    let r = check(&image, &src);
+    for name in ["classify", "pick", "wide", "count"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{}", describe(&r));
+    }
+    // (mutant, functions it must not leave proved, of which those that must be differences)
+    let mutants: [(u32, &[&str], &[&str]); 8] = [
+        (1, &["classify"], &["classify"]),
+        (2, &["classify"], &["classify"]),
+        (3, &["pick"], &["pick"]),
+        (4, &["classify", "pick"], &["classify", "pick"]),
+        (5, &["classify", "pick"], &["classify", "pick"]),
+        (6, &["classify", "pick"], &["classify"]),
+        (7, &["wide"], &["wide"]),
+        (8, &["count"], &["count"]),
+    ];
+    for (m, wrong, differ) in mutants {
+        let r = check(&build(m), &src);
+        for name in wrong {
+            let st = &func(&r, name).status;
+            assert!(
+                !matches!(st, Status::Proved | Status::Bounded(_)),
+                "mutant {m}\n{}",
+                describe(&r)
+            );
+            if differ.contains(name) {
+                assert!(matches!(st, Status::Mismatch(_)), "mutant {m}\n{}", describe(&r));
+            }
+        }
+    }
+    // Discovery: the tables after the calls of __ARM_common_switch8 are data and the cases
+    // after them code of the caller (the symbol sizes are right).
+    let mut dopts = cverif::discover::Options::default();
+    dopts.no_vectors = true;
+    let a = cverif::discover::discover(&image, &dopts);
+    for name in ["classify", "pick"] {
+        let f = image.func(name).expect("symbol");
+        assert!(
+            !(a.discovery.findings.iter()).any(|x| x.name == name && x.kind == "wrong-size"),
+            "{name}: {:?}",
+            a.discovery.findings
+        );
+        let table = f.addr + 8;
+        assert!(
+            (a.discovery.ranges.iter())
+                .any(|g| g.kind == cverif::discover::Kind::Pool && g.certain && g.start <= table && table < g.end),
+            "{name}: {:?}",
+            a.discovery.ranges
+        );
+    }
+}

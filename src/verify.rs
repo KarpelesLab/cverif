@@ -3640,6 +3640,20 @@ fn model_printf_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     true
 }
 
+/// ARM Compiler 5's (armcc) Thumb-1 switch dispatchers (`__ARM_common_switch8` and its
+/// siblings): the caller puts the value in r3 and the table of cases follows its `bl`.  These
+/// are not modelled: a call of one is followed like a jump into code of the caller, and its
+/// instructions are executed on the caller's path (the push of its scratch registers, the
+/// reads of the table at the return address, the bound check, the computed `bx` whose targets
+/// the table gives, the pop).  The name only chooses to follow the call; what the call does
+/// is what the code in the image does, so a helper that reads the wrong entry, picks the
+/// wrong default or clobbers a register is a difference in the caller like any other, and
+/// nothing is assumed of the helper or of the layout of its table.  (The helper has no source
+/// counterpart and makes no call the source could see: following it cannot hide an event.)
+fn is_followed_switch_helper(name: &str) -> bool {
+    name.starts_with("__ARM_common_switch")
+}
+
 /// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
 /// routine continues at the selected entry, preserving every register but LR.
 fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
@@ -5062,7 +5076,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // Discovery: which function of the source this is, is what is being found out.
                     return Callee::External(format!("?{addr:08x}"));
                 }
-                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
+                if has_body
+                    || s.name.starts_with("OUTLINED_FUNCTION_")
+                    || crate::discover::is_anonymous(&s.name)
+                    || is_followed_switch_helper(&s.name)
+                {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
