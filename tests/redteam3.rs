@@ -252,6 +252,47 @@ fn a_static_function_with_a_global_alias() {
     case("alias", &["f"], &["g", "c", "c2"]);
 }
 
+/// A call through a constant table of function pointers kept among the code: the binary's
+/// branch to the pointer it loads is the source's call through the same pointer, compared as
+/// that one call (target, arguments) on every path instead of once per entry of the table.
+/// Another entry or another argument for one entry is still a difference; a table with two
+/// entries swapped is one of the table's contents (a proof through it rests on them).
+#[test]
+fn a_call_through_a_table_among_the_code() {
+    if !have(GCC) || !have(LD) {
+        eprintln!("skipping: {GCC} not installed");
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("table", modular);
+        let d = describe(&r);
+        for f in ["d_index", "d_arg"] {
+            assert!(
+                !accepted(&find(&r, f).status),
+                "modular {modular}: the wrong {f} is accepted\n{d}"
+            );
+        }
+        // (Following every callee, each entry of the table is a path of its own.)
+        if modular {
+            for f in ["dispatch", "dispatch_ret", "d_swapped"] {
+                assert_eq!(find(&r, f).status, Status::Proved, "the control {f}\n{d}");
+            }
+        }
+        assert!(
+            r.data_issues
+                .iter()
+                .any(|d| d.starts_with("tab2: initial value differs")),
+            "the swapped entries of tab2 are not reported: {:?}",
+            r.data_issues
+        );
+        assert!(
+            !r.data_issues.iter().any(|d| d.starts_with("tab:")),
+            "{:?}",
+            r.data_issues
+        );
+    }
+}
+
 // ----- aliasing -------------------------------------------------------------------------------
 
 /// A modifiable global whose section an object file places between two read-only sections

@@ -120,7 +120,8 @@ pub struct Machine {
     pub mmio: Vec<(u32, u32)>,
     /// Constant addresses (address, size) the source accesses through ordinary lvalues.
     pub plain: Vec<(u32, u32)>,
-    /// Pointer values the source calls as unknown code (none of `targets`).
+    /// Pointer values the source calls through as an event (a call of unknown code, or in
+    /// modular mode of a function compared as a call): a branch to one is that call.
     pub known_indirect: Vec<T>,
     /// A branch to a pointer that is not pinned to one address is a call to unknown code
     /// (the source side does the same) instead of a case split over `targets`.
@@ -2407,6 +2408,21 @@ impl Machine {
         if let Some(v) = ctx.unique_value(target) {
             return Ok(Some(v));
         }
+        // The value of a pointer the source calls through on this path as a call of unknown
+        // code (`known_indirect`): the binary transfers control to the same address, so it is
+        // that call, compared as the event it is on both sides (same target, same arguments,
+        // same memory), without telling the possible targets apart.  Sound whatever the
+        // address is: the event's comparison proves the binary's target equal to the
+        // source's (`target of call #k through a pointer`), and code reached through equal
+        // addresses is the same code.  (Telling them apart instead splits the path once per
+        // function a table of pointers in the code holds: a dispatch through such a table,
+        // `compile_function[kind](comp, pns)`, is then a chain of as many branches.)
+        for t in self.known_indirect.clone() {
+            let same = ctx.tm.eq(target, t);
+            if t == target || ctx.implied(same) {
+                return Ok(None);
+            }
+        }
         let mut in_code = ctx.tm.fals();
         for s in image.segments.iter().filter(|s| s.exec) {
             let base = ctx.tm.konst(32, s.addr as u64);
@@ -2454,8 +2470,7 @@ impl Machine {
             // Every feasible value was refused: the path is infeasible.
             return Err(Stop::Undefined);
         }
-        // The source already established that this pointer designates unknown code.
-        if self.modular || self.known_indirect.contains(&target) {
+        if self.modular {
             return Ok(None);
         }
         for t in self.targets.clone() {
