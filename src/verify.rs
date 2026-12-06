@@ -524,9 +524,10 @@ struct Job<'a> {
     copy_miss: std::cell::Cell<Option<CopyMiss>>,
     /// The proof by induction of a modular attempt is under way (`watch`), and a path of it
     /// from the function's entry met a call of the binary where the source calls another
-    /// function, on an input that takes the path (`found`): see `run_seg`.
+    /// function, on an input that takes the path (`found`, with the callee to follow and the
+    /// difference): see `run_seg`.
     watch: std::cell::Cell<bool>,
-    found: std::cell::Cell<bool>,
+    found: std::cell::Cell<Option<(u32, String)>>,
 }
 
 /// The source stopped at a cut point and the binary went on: where the binary may have a copy
@@ -4756,8 +4757,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
             let never = ctx.tm.fals();
             matches!(ctx.check(never), Err(Some(_)))
         };
-        if feasible {
-            job.found.set(true);
+        if feasible && let Some(c) = job.culprit(ctx) {
+            job.found.set(Some((c, why.clone())));
             ctx.abandon = true;
         }
     }
@@ -7869,7 +7870,8 @@ fn verify_attempt(
             let over = ctx.work().saturating_sub(half_work);
             ctx.set_budget(saved.0.saturating_add(over), saved.1, saved.2);
             let mut proof = proof;
-            if job.found.take() && proof.is_err() {
+            let found = job.found.take().filter(|_| proof.is_err());
+            if found.is_some() {
                 proof = Err(loops::Failure::calls_differ());
                 // An abandoned induction leaves the exploration that goes on after it what
                 // it would have had after one that ran to the end of its half: no more.
@@ -7895,6 +7897,21 @@ fn verify_attempt(
                     break;
                 }
                 Err(f) => induction_failure = Some(f),
+            }
+            // The path from the entry on which the two sides call different functions names
+            // the callee to follow, as it would have where the exploration path by path met
+            // it: the attempt is retried following it now, instead of after an exploration
+            // that may run out of budget before it gets to that path.  (Which callees are
+            // followed decides what can be proved, never whether a proof holds: following
+            // one is the source's own meaning of the call.)
+            if let Some((c, why)) = found {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("  attempt failed in the induction: mismatch: {why}");
+                }
+                CULPRIT_WHY.with(|w| *w.borrow_mut() = Some(why));
+                retry = Some(c);
+                marks.push(("culprit".into(), ctx.work()));
+                break 'rounds;
             }
         }
         if last {
