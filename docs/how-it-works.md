@@ -623,7 +623,13 @@ distance between two pointers, an end pointer, a count running down, a
 pointer that walks an array backwards down to its base, `base + 4 * (n - i)`
 with `n` a parameter), the value of an expression of the source (a byte of a
 table of bit fields at `block / 4`, which the binary read for the loop's test
-and keeps for the next iteration), or a
+and keeps for the next iteration), a scaled value of an expression the source
+reads from memory at every iteration plus or minus a variable (`items +
+rest->len`, `parser->top - i - 1`, or `4 * (rest->len - n + i)` as a byte
+offset, which the binary read once before a loop whose stores cannot change
+it), a condition on the memory a parameter points to as it was at entry that
+the code before the loop tested (a flag the binary then knows clear in a word
+it keeps), or a
 fact the binary relies on: a counter that stays at most its bound where the
 binary tests it by `!=` at the loop's head (`i <= n - skipped`, the bound
 computed from two unsigned variables), the tag a rotated loop tested before its head

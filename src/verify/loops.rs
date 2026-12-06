@@ -375,6 +375,18 @@ enum Cand {
     /// walked backwards, `base + 4 * n` with `n` a parameter): like every fact, a guess the
     /// base case and the step prove.
     Lin2(usize, View, u64, Base, T),
+    /// A machine location holds `a * (value of expression .0 of the source) + base + d`: the
+    /// end of an array kept as a pointer where the count is read from memory rather than
+    /// held in a variable (`items + rest->len`, read once by the binary before a loop that
+    /// stores only where it cannot change `rest->len`, read again by the source at every
+    /// iteration).  The expression is evaluated in the source's state at each arrival and at
+    /// the start of the step, so the fact ties the machine location to the memory the step
+    /// starts from (a fact of the value it had at the first arrival does not).  The base,
+    /// if any, is added, or subtracted where `.2.1` says so (`parser->top - i - 1`, the end
+    /// of a loop that counts `i` down as it pops).  Without a base, a scaled index the source computes from such a count (`4 * (rest->len - n +
+    /// i)`, kept as a byte offset that moves with `i`).  Like every fact, a guess the base
+    /// case and the step prove.
+    LinE(usize, u64, Option<(Base, bool)>, T),
     /// A location holds `a * (source location .0) + sign * (source location .2) + d`: two
     /// variables of the source that both move, or a difference of them (an index kept as
     /// the distance between two pointers), plus a third that does not move when `.4` names
@@ -1716,7 +1728,16 @@ fn member_loads(
     let mut out: Vec<Expr> = Vec::new();
     let loc = crate::c::lex::Loc { file: 0, line: 0 };
     let e = |kind: EK, ty| Expr { kind, ty, loc };
+    // (And the loads among the terms of a sum: a count read from memory that the machine
+    // code keeps less one, or scaled and added to a pointer, see `Cand::LinE`.)
+    let mut vals: Vec<T> = Vec::new();
     for &v in mv1 {
+        vals.push(v);
+        if let Node::Sum(ts, _) = ctx.tm.node(v) {
+            vals.extend(ts.iter().map(|&(t, _)| t).filter(|t| !mv1.contains(t)));
+        }
+    }
+    for v in vals {
         let (load, ty) = match *ctx.tm.node(v) {
             Node::ZExt(x) if matches!(ctx.tm.node(x), Node::Load(..)) => match ctx.tm.width(x) {
                 8 => (x, crate::c::ast::UCHAR),
@@ -3423,6 +3444,10 @@ fn build_cut_in(
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut val_asks = 0;
+    // (questions asked for `Cand::LinE` facts not found as terms, and for those found as
+    // terms at the first arrival but not at the second)
+    let mut line_asks = 0;
+    let mut line_checks = 0;
     for (i, l) in m_locs.iter_mut().enumerate() {
         let w = l.width();
         let steady = mv2.as_ref().is_none_or(|v| v[i] == mv1[i]);
@@ -3939,6 +3964,142 @@ fn build_cut_in(
                 l.cands.extend(more);
                 l.cands.extend(asked);
             }
+            // Moving in step with the value of an expression of the source, scaled, where
+            // the two are not found related as terms (see the general case below): the
+            // source reads the count through the stores made on the way, as another term
+            // of the same value.  The scale is then the machine location's step or its
+            // opposite (the index moving by one), and both arrivals are compared on the
+            // path explored, with the constant part read from the first if it is a
+            // constant or a term of the inputs, else zero.  (A byte offset kept for an
+            // index the source computes afresh at every iteration, `4 * (rest->len - n +
+            // i)`: see `Cand::LinE`.)
+            // (Only for a location nothing else ties to the source's state: no plain or
+            // scaled copy of a variable or expression, no copy plus a constant or an input.)
+            let dm = crate::term::sext64(dm, 32);
+            let tied = l.cands.iter().any(|c| match c {
+                Cand::Inv(_) => false,
+                Cand::Lin(_, _, _, b) => ctx.tm.as_const(*b).is_some() || entry_only(ctx, *b),
+                _ => true,
+            });
+            let m_addrs = if tied { HashSet::new() } else { load_addrs(ctx, mv1[i]) };
+            if !m_addrs.is_empty() && [1, 2, 4, 8].contains(&dm.unsigned_abs()) {
+                for (k, (&e1, e2)) in ev1.iter().zip(ev2.iter().flatten()).enumerate() {
+                    let (Some(e1), Some(e2)) = (e1, *e2) else { continue };
+                    if line_asks >= 24 {
+                        break;
+                    }
+                    // (and only an expression that reads memory at an address the location's
+                    // value was read from: the count)
+                    if ctx.tm.width(e1) != 32
+                        || ctx.tm.width(e2) != 32
+                        || ctx.tm.as_const(e1).is_some()
+                        || l.cands.iter().any(|c| matches!(c, Cand::LinE(..)))
+                        || load_addrs(ctx, e1).is_disjoint(&m_addrs)
+                        || ctx.tm.const_diff(e2, e1).is_some()
+                    {
+                        continue;
+                    }
+                    for a in [dm as u64 & 0xffff_ffff, dm.wrapping_neg() as u64 & 0xffff_ffff] {
+                        let scaled = ctx.tm.scale(e1, a);
+                        let mut b = ctx.tm.sub(mv1[i], scaled);
+                        if !(ctx.tm.as_const(b).is_some() || entry_only(ctx, b)) {
+                            b = ctx.tm.konst(32, 0);
+                            if differ_in_model(ctx, ex, scaled, mv1[i]) {
+                                continue;
+                            }
+                            line_asks += 1;
+                            if !same_on_path(ctx, ex, scaled, mv1[i]) {
+                                continue;
+                            }
+                        }
+                        let s2 = ctx.tm.scale(e2, a);
+                        let s2 = ctx.tm.add(s2, b);
+                        if differ_in_model(ctx, ex, s2, m2[i]) {
+                            continue;
+                        }
+                        line_asks += 1;
+                        if same_on_path(ctx, ex, s2, m2[i]) {
+                            l.cands.push(Cand::LinE(k, a, None, b));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // A scaled expression of the source, plus or minus a source variable or plus another
+        // expression, and a constant or a term of the inputs: a count the source reads from
+        // memory at every iteration, kept by the binary as read once (`items + rest->len`,
+        // `parser->top - 1`, `parser->top - i - 1`; see `Cand::LinE`).  Found by term at the
+        // first arrival, the expression's value a term of the location's; at the second
+        // compared as terms, or failing that on the path explored.
+        if w == 32
+            && ctx.tm.as_const(mv1[i]).is_none()
+            && !l.cands.iter().any(|c| matches!(c, Cand::LinE(..)))
+            && let Node::Sum(ts, _) = ctx.tm.node(mv1[i]).clone()
+        {
+            let mut more: Vec<Cand> = Vec::new();
+            let pinned = |ctx: &mut Ctx, t: T| ctx.tm.as_const(t).is_some() || entry_only(ctx, t);
+            for &(t, a) in ts.iter() {
+                if ![1u64, 2, 4, 8, 0xffff_ffff, 0xffff_fffc].contains(&a) {
+                    continue;
+                }
+                let Some(k) = (0..ev1.len()).find(|&k| ev1[k] == Some(t)) else {
+                    continue;
+                };
+                let scaled = ctx.tm.scale(t, a);
+                let rest = ctx.tm.sub(mv1[i], scaled);
+                let mut found: Vec<Cand> = Vec::new();
+                if pinned(ctx, rest) {
+                    found.push(Cand::LinE(k, a, None, rest));
+                }
+                for (j, &cj) in cv1.iter().enumerate() {
+                    if ctx.tm.width(cj) != 32 || ctx.tm.as_const(cj).is_some() {
+                        continue;
+                    }
+                    for neg in [false, true] {
+                        let d = if neg {
+                            ctx.tm.add(rest, cj)
+                        } else {
+                            ctx.tm.sub(rest, cj)
+                        };
+                        if pinned(ctx, d) {
+                            found.push(Cand::LinE(k, a, Some((Base::Loc(j), neg)), d));
+                        }
+                    }
+                }
+                for (k2, &e) in ev1.iter().enumerate() {
+                    if let Some(e) = e
+                        && k2 != k
+                        && ctx.tm.width(e) == 32
+                        && ctx.tm.as_const(e).is_none()
+                        && let d = ctx.tm.sub(rest, e)
+                        && pinned(ctx, d)
+                    {
+                        found.push(Cand::LinE(k, a, Some((Base::Expr(k2), false)), d));
+                    }
+                }
+                for c in found {
+                    if more.len() >= 4 {
+                        break;
+                    }
+                    // (the second arrival: as terms, or on the path explored)
+                    let ok = match (&cv2, &ev2, &mv2) {
+                        (Some(c2), Some(e2), Some(m2)) => match expected(ctx, &c, c2, e2, &[], 32) {
+                            Some(v) if v == m2[i] => true,
+                            Some(v) if line_checks < 24 && !differ_in_model(ctx, ex, v, m2[i]) => {
+                                line_checks += 1;
+                                same_on_path(ctx, ex, v, m2[i])
+                            }
+                            _ => false,
+                        },
+                        _ => true,
+                    };
+                    if ok {
+                        more.push(c);
+                    }
+                }
+            }
+            l.cands.extend(more);
         }
     }
     // The frame cell of a local whose value at a second return is modelled holds that local
@@ -4347,6 +4508,39 @@ const INPUT_FACTS: usize = 16;
 /// step, a store that may have landed anywhere, and every read of the loop is a choice.  A
 /// condition of the compilers' model of the language (`Ctx::model`) stays one in the step, so
 /// that a proof that needs it says so.
+/// The addresses of the loads of memory in `t`.
+fn load_addrs(ctx: &Ctx, t: T) -> HashSet<T> {
+    let mut out = HashSet::new();
+    let mut seen: HashSet<T> = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if let Node::Load(_, a) = ctx.tm.node(x) {
+            out.insert(*a);
+        }
+        crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+    }
+    out
+}
+
+/// Is there a load of memory in `t`?
+fn has_load(ctx: &Ctx, t: T) -> bool {
+    let mut seen: HashSet<T> = HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if matches!(ctx.tm.node(x), Node::Load(..)) {
+            return true;
+        }
+        crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+    }
+    false
+}
+
 fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, bool)> {
     use crate::term::Node;
     let mut entry: HashSet<T> = job.regs.iter().chain(job.fregs.iter()).copied().collect();
@@ -4365,8 +4559,12 @@ fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, boo
                 // from: an unknown the relation may mention, see `Lazy`; a `bool` is 0 or 1)
                 Node::Sym(id) if !entry.contains(&x) && !ctx.tm.sym_name(*id).starts_with("ret") => return false,
                 // (a load through a pointer loaded in turn is mostly a step of a walk the
-                // path made, along a list, say, which other paths make further)
-                Node::Load(m, a) if *m != 0 || ctx.tm.as_const(*a).is_none() => return false,
+                // path made, along a list, say, which other paths make further; one at an
+                // address computed from the entry registers alone, a flag of the object a
+                // parameter points to that the code before the loop tested, is not)
+                Node::Load(m, a) if *m != 0 || (ctx.tm.as_const(*a).is_none() && has_load(ctx, *a)) => {
+                    return false;
+                }
                 _ => {}
             }
             crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
@@ -4728,6 +4926,16 @@ fn tag_masks(p: &Program, fid: u32) -> Vec<u64> {
 }
 
 /// Are the two values equal on the explored path?  Only a hint for choosing candidates.
+/// Do `a` and `b` have different values in the model of the path explored (when it has one)?
+/// A cheap test before `same_on_path`'s question.
+fn differ_in_model(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
+    ex.env.as_ref().is_some_and(|env| {
+        let mut memo = HashMap::new();
+        let va = ctx.tm.eval(a, env, &mut memo);
+        va != ctx.tm.eval(b, env, &mut memo)
+    })
+}
+
 fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
     if a == b {
         return true;
@@ -4751,6 +4959,12 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
         for cand in &l.cands {
             if let Cand::Val(k, _) | Cand::Lin2(_, _, _, Base::Expr(k), _) = cand {
                 used[*k] = true;
+            }
+            if let Cand::LinE(k, _, base, _) = cand {
+                used[*k] = true;
+                if let Some((Base::Expr(b), _)) = base {
+                    used[*b] = true;
+                }
             }
         }
     }
@@ -4820,6 +5034,24 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
                 return None;
             }
             let t = ctx.tm.add(s, b);
+            Some(ctx.tm.add(t, *d))
+        }
+        Cand::LinE(k, a, base, d) => {
+            let v = (*evals.get(*k)?)?;
+            let b = match base {
+                Some((Base::Loc(j), _)) => cvals[*j],
+                Some((Base::Expr(j), _)) => (*evals.get(*j)?)?,
+                None => ctx.tm.konst(32, 0),
+            };
+            if w != 32 || ctx.tm.width(v) != 32 || ctx.tm.width(b) != 32 {
+                return None;
+            }
+            let s = ctx.tm.scale(v, *a);
+            let t = if matches!(base, Some((_, true))) {
+                ctx.tm.sub(s, b)
+            } else {
+                ctx.tm.add(s, b)
+            };
             Some(ctx.tm.add(t, *d))
         }
     }
@@ -6446,6 +6678,7 @@ fn cand_reads(c: &Cand, j: usize) -> bool {
     match c {
         Cand::Rel(k, _) | Cand::Lin(k, ..) => *k == j,
         Cand::Lin2(k, _, _, base, _) => *k == j || matches!(base, Base::Loc(b) if *b == j),
+        Cand::LinE(_, _, base, _) => matches!(base, Some((Base::Loc(b), _)) if *b == j),
         Cand::Two(a, _, b, _, c, _) => *a == j || *b == j || *c == Some(j),
         Cand::DynPtr(_, k, _) => *k == j,
         _ => false,
@@ -8168,6 +8401,9 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                     ),
                     Cand::Lin2(j, _, a, base, d) => {
                         format!("= {}*source {j} + {base:?} + {}", *a as u32 as i32, ctx.tm.show(*d))
+                    }
+                    Cand::LinE(k, a, base, d) => {
+                        format!("= {}*expr {k} + {base:?} + {}", *a as u32 as i32, ctx.tm.show(*d))
                     }
                     Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
                     Cand::Into(k, w) => format!("= into dynamic {k} {w}"),
