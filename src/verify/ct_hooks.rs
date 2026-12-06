@@ -120,6 +120,12 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         _ => false,
     };
     let memory = crate::ct::mem_policy(name).is_none() && secret_in_memory(ctx, ct, m, ev);
+    // Memory a parameter of the callee declares public must not be secret memory.
+    for i in spec.public_params(name) {
+        if let Some(&v) = vals.get(i) {
+            ct.arg_declared_public(ctx, v, i + 1, m.at, name);
+        }
+    }
     let body = spec.body(name);
     // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
     let mut pointees: Vec<bool> = Vec::new();
@@ -152,6 +158,9 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             };
             if !secret {
                 return;
+            }
+            if let Some(&d) = vals.get(dest) {
+                ct.copy_into_declared_public(ctx, d, m.at, name);
             }
             secret_dest = vals.get(dest).copied().filter(|&d| ct.into_secret(ctx, d));
         } else if !passed && !memory {
@@ -247,6 +256,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         dirty_params: c.dirty_params.iter().copied().collect(),
         fatal: c.fatal.iter().cloned().collect(),
         assumed_clean: c.assumed_clean.iter().cloned().collect(),
+        assumed_public: c.assumed_public.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
     };
     let status = &mut out.report.status;
@@ -332,19 +342,31 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
 /// (see `ct::Checker::fatal_condition`), after the note of the claim itself.
 const FATAL_NOTE: &str = ", for the runs that do not end in ";
 
-/// Put the functions of `o.fatal` on the claim's note.
+/// What a claim that rests on declarations of public memory says (see
+/// `ct::Checker::public_at`), after the note of the claim itself.
+const PUBLIC_NOTE: &str = ", assuming public: ";
+
+/// Put the functions of `o.fatal` and the declarations of `o.assumed_public` on the claim's
+/// note.
 fn set_fatal_note(o: &mut Outcome) {
-    if o.fatal.is_empty() || !matches!(o.claim, "proved" | "bounded") {
+    if (o.fatal.is_empty() && o.assumed_public.is_empty()) || !matches!(o.claim, "proved" | "bounded") {
         return;
     }
-    if let Some(at) = o.note.find(FATAL_NOTE) {
-        o.note.truncate(at);
+    for cut in [FATAL_NOTE, PUBLIC_NOTE] {
+        if let Some(at) = o.note.find(cut) {
+            o.note.truncate(at);
+        }
     }
-    o.note = format!(
-        "{}{FATAL_NOTE}{} (whether they do may depend on the secrets)",
-        o.note,
-        o.fatal.join(", ")
-    );
+    if !o.fatal.is_empty() {
+        o.note = format!(
+            "{}{FATAL_NOTE}{} (whether they do may depend on the secrets)",
+            o.note,
+            o.fatal.join(", ")
+        );
+    }
+    if !o.assumed_public.is_empty() {
+        o.note = format!("{}{PUBLIC_NOTE}{}", o.note, o.assumed_public.join(", "));
+    }
 }
 
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
@@ -368,25 +390,30 @@ pub(super) fn ct_callees(report: &mut Report) {
     }
     // A claim that rests on a callee's holds for the runs the callee's claim is about: the
     // functions a callee's runs may end in are the caller's too.
+    // (So do the declarations of public memory a callee's claim rests on.)
     loop {
-        let mut fatal: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut fatal: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
         for f in &report.funcs {
             if let Some(o) = &f.constant_time {
-                fatal
-                    .entry(base(&f.name).to_string())
-                    .or_default()
-                    .extend(o.fatal.iter().cloned());
+                let e = fatal.entry(base(&f.name).to_string()).or_default();
+                e.0.extend(o.fatal.iter().cloned());
+                e.1.extend(o.assumed_public.iter().cloned());
             }
         }
         let mut grew = false;
         for f in &mut report.funcs {
             let Some(o) = &mut f.constant_time else { continue };
             let mut all: BTreeSet<String> = o.fatal.iter().cloned().collect();
+            let mut public: BTreeSet<String> = o.assumed_public.iter().cloned().collect();
             for (name, _) in &o.rests_on {
-                all.extend(fatal.get(name.as_str()).into_iter().flatten().cloned());
+                if let Some((f, p)) = fatal.get(name.as_str()) {
+                    all.extend(f.iter().cloned());
+                    public.extend(p.iter().cloned());
+                }
             }
-            if all.len() > o.fatal.len() {
+            if all.len() > o.fatal.len() || public.len() > o.assumed_public.len() {
                 o.fatal = all.into_iter().collect();
+                o.assumed_public = public.into_iter().collect();
                 set_fatal_note(o);
                 grew = true;
             }

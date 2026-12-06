@@ -227,11 +227,12 @@ impl SymInfo {
 /// 08001480 T ct_mix ct=0
 /// 08001500 T ct_zeroize ct
 /// 20000100 00000010 D round_keys secret
+/// 20000200 00000004 D SystemCoreClock public
 /// ```
 ///
 /// `ct` is the command line's `--constant-time NAME`, `ct=p,*q,2` its `--constant-time
 /// NAME:p,*q,2` (parameters by name or position, `*` for the memory a pointer points to, no
-/// spaces in the list), `secret` its `--secret NAME`.  In the POSIX format (`nm -P`) the marks
+/// spaces in the list), `secret` its `--secret NAME`, `public` its `--public NAME`.  In the POSIX format (`nm -P`) the marks
 /// follow the value and size, in the System V format (`nm -f sysv`) they are an eighth
 /// `|`-separated field.  They come before the provenance column (`# ...`) of a table that
 /// `--emit-symbols` wrote.  Any other word after the name is left alone, as before (`nm -l`
@@ -244,6 +245,8 @@ pub enum Tag {
     ConstantTime(Vec<String>),
     /// `secret`: the contents of the object are secret.
     Secret,
+    /// `public`: the object never holds a value that depends on the secrets.
+    Public,
 }
 
 /// A mark with the line that carries it.
@@ -269,6 +272,8 @@ impl Tag {
                 out.push(Tag::ConstantTime(Vec::new()));
             } else if *w == "secret" {
                 out.push(Tag::Secret);
+            } else if *w == "public" {
+                out.push(Tag::Public);
             } else if let Some(list) = w.strip_prefix("ct=") {
                 let params: Vec<String> = list.split(',').map(str::to_string).collect();
                 let ok = |p: &str| {
@@ -288,7 +293,7 @@ impl Tag {
                 && k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
             {
                 return Err(bad(format!(
-                    "unknown mark `{w}` (the marks are ct, ct=PARAMS and secret)"
+                    "unknown mark `{w}` (the marks are ct, ct=PARAMS, secret and public)"
                 )));
             }
         }
@@ -301,6 +306,7 @@ impl Tag {
             Tag::ConstantTime(p) if p.is_empty() => "ct".into(),
             Tag::ConstantTime(p) => format!("ct={}", p.join(",")),
             Tag::Secret => "secret".into(),
+            Tag::Public => "public".into(),
         }
     }
 }
@@ -315,7 +321,7 @@ pub fn attach_tags(image: &mut Image, tags: &[SymTag]) -> Result<(), String> {
     for t in tags {
         let kind = match t.tag {
             Tag::ConstantTime(_) => SymKind::Func,
-            Tag::Secret => SymKind::Object,
+            Tag::Secret | Tag::Public => SymKind::Object,
         };
         let what = if kind == SymKind::Func { "function" } else { "object" };
         let bad = |why: String| format!("symbol table line {}: `{} {}`: {why}", t.line, t.name, t.tag.text());
@@ -347,6 +353,11 @@ pub fn tag_options(tags: &[SymTag]) -> crate::ct::Options {
             Tag::Secret => {
                 if !o.secrets.contains(&t.name) {
                     o.secrets.push(t.name.clone())
+                }
+            }
+            Tag::Public => {
+                if !o.public.contains(&t.name) {
+                    o.public.push(t.name.clone())
                 }
             }
         }
@@ -462,14 +473,14 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
         for tag in tags {
             let fits = match tag {
                 Tag::ConstantTime(_) => kind == SymKind::Func,
-                Tag::Secret => kind == SymKind::Object,
+                Tag::Secret | Tag::Public => kind == SymKind::Object,
             };
             if !fits {
                 return Err(format!(
                     "symbol table line {}: `{}` marks a {}, and {name} (type {class}) is not one",
                     ln + 1,
                     tag.text(),
-                    if matches!(tag, Tag::Secret) {
+                    if matches!(tag, Tag::Secret | Tag::Public) {
                         "data object"
                     } else {
                         "function"
@@ -1086,6 +1097,7 @@ mod tests {
             ("08001235 T f ct=a-b\n", "not a parameter"),
             ("08001235 T f cr=*key\n", "unknown mark"),
             ("08001235 T f secret\n", "data object"),
+            ("08001235 T f public\n", "data object"),
             ("20000100 D k ct\n", "function"),
             ("080003cc A _sidata secret\n", "data object"),
             ("         U ext ct\n", "undefined"),
@@ -1128,7 +1140,7 @@ mod tests {
         let mut img = image(false);
         attach_tags(
             &mut img,
-            &info("00000101 T f ct=*p\n20000000 D k secret\n00000101 T f ct=q\n"),
+            &info("00000101 T f ct=*p\n20000000 D k secret\n00000101 T f ct=q\n20000000 D k public\n"),
         )
         .unwrap();
         let o = tag_options(&img.tags);
@@ -1140,6 +1152,8 @@ mod tests {
             ]
         );
         assert_eq!(o.secrets, vec!["k".to_string()]);
+        assert_eq!(o.public, vec!["k".to_string()]);
+        assert_eq!(Tag::Public.text(), "public");
         for (t, why) in [
             ("00000101 T g ct\n", "no function g"),
             ("00000201 T f ct\n", "at 0x100, the line says 0x200"),

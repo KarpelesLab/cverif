@@ -31,7 +31,9 @@ CT uint32_t ct_select(SECRET uint32_t bit, SECRET uint32_t a, SECRET uint32_t b)
 `CT` marks a function, on its definition or on any declaration.  `SECRET` on a pointer parameter
 makes the memory it points to secret (the pointer value stays public); on any other parameter,
 its value; on an object, its contents.  Marks on any declaration of a function count.
-Everything not marked is public.  For code that cannot be edited:
+Everything not marked is public (`PUBLIC` states it of memory the analysis would otherwise take
+as secret: see [Memory declared public](#memory-declared-public)).  For code that cannot be
+edited:
 
 ```
 cverif fw.elf src/ --constant-time aes_encrypt:*key,*state --secret round_keys
@@ -84,11 +86,12 @@ listing may carry them after the name, so neither the source nor the command lin
 08001480 T mix2 ct=0                              # parameters by position, from 0
 08001500 T zeroize ct                             # --constant-time zeroize (no secret parameter)
 20000100 00000010 D round_keys secret             # --secret round_keys
+20000200 00000004 D SystemCoreClock public         # --public SystemCoreClock
 ```
 
-`ct`, `ct=<params>` and `secret` mean exactly what `--constant-time NAME`,
-`--constant-time NAME:<params>` and `--secret NAME` mean; the parameter list is the same (names,
-positions, `*` for the memory a pointer points to) and has no spaces.  In the POSIX format
+`ct`, `ct=<params>`, `secret` and `public` mean exactly what `--constant-time NAME`,
+`--constant-time NAME:<params>`, `--secret NAME` and `--public NAME` mean; the parameter list
+is the same (names, positions, `*` for the memory a pointer points to) and has no spaces.  In the POSIX format
 (`nm -P`) the marks follow the value and size, in the System V format (`nm -f sysv`) they are an
 eighth `|`-separated field, and in a table written by `--emit-symbols` they come before the
 provenance column (`  # ...`).  Other words after a name are left alone as before (`nm -l` puts
@@ -97,7 +100,7 @@ provenance column (`  # ...`).  Other words after a name are left alone as befor
 marks.
 
 Marks are checked, not trusted to fit: `ct` is accepted only on a function line (`T`, `t`, `W`,
-`w`, `i`), `secret` only on a data object (`D`, `d`, `B`, `b`, `R`, `r`, ...), and every marked name
+`w`, `i`), `secret` and `public` only on a data object (`D`, `d`, `B`, `b`, `R`, `r`, ...), and every marked name
 must be a function or object of the image.  For a raw, HEX or S-record image the table is the
 symbol table; for an ELF file the table may be given alongside it as well (its other lines are
 not used, as before), and a marked name must then be one of the ELF file's symbols of the same
@@ -275,6 +278,47 @@ obligations of the last round's step then hold in every iteration.  If one fails
 loop's state may not be reachable, so it is not reported as a violation: the function is
 `BOUNDED` ("equivalence proved by induction; constant time only for the loop iterations
 explored", with the obligation).
+
+## Memory declared public
+
+Some public data is out of the analysis's reach: a member of a structure that a pointer marked
+secret points to (the length of a hash, the state of which is secret), an object read after a
+call that may have left secrets anywhere in memory (a clock, a handle), or the memory a pointer
+parameter points to when a helper is checked with all of memory secret (a curve's constants, a
+public key under validation).  Taken as secret, a branch on it is reported.  `PUBLIC` (from
+`cverif.h`) states that such memory never holds a value that depends on the secrets:
+
+```c
+typedef struct {
+    uint32_t state[8];
+    PUBLIC uint64_t bitcount;            /* a member */
+    uint8_t buffer[64];
+} SHA256_CTX;
+
+PUBLIC uint32_t SystemCoreClock;         /* an object */
+
+int point_add(const ecdsa_curve *PUBLIC curve, const curve_point *x, curve_point *y);
+                                         /* the memory a pointer parameter points to */
+```
+
+For code that cannot be edited, `--public NAME` says the same: `--public SHA256_CTX.bitcount`
+(a member, by structure tag or type name), `--public SystemCoreClock` (an object; `public`
+after its name in a symbol table, see above), `--public point_add:*curve` (the memory a pointer
+parameter points to, by name or position), `--public ecdsa_curve` (a structure or union as a
+whole: the memory any pointer parameter of that type points to).
+
+This is an assumption, and the claim is made for the programs of which it is true: a function
+that relies on it says so, `[constant time, assuming public: SHA256_CTX.bitcount]`
+(`"assuming_public"` in the JSON), and so do the functions whose claims rest on it.  Where
+the code shows it false it is a violation: a value that depends on the secrets stored into
+memory declared public, or a call that gives secret memory for a parameter whose memory is
+declared public.  What is recognised as declared public is told by the address of an access: a
+fixed address within an object; an address computed from a pointer parameter declared public
+(or of a type declared public as a whole) and from no other pointer parameter; and a fixed
+offset from a pointer parameter to a structure, which is the member at that offset (or in that
+element of an array of them).  Members of a union and bit-fields are not (their bytes are
+shared), and nor is an access through a pointer loaded from memory.  An object, member or
+parameter declared both secret and public is an error.
 
 ## Timing model
 

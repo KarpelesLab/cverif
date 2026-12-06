@@ -61,6 +61,9 @@ pub struct Field {
     pub offset: u32,
     /// Bit-field: (first bit within the byte at `offset`, width in bits).
     pub bits: Option<(u8, u8)>,
+    /// Declared `__attribute__((cverif_public))`: the member never holds a value that
+    /// depends on the secrets (see `crate::ct`).
+    pub public: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -720,6 +723,13 @@ pub struct Program {
     pub secret_params: HashMap<Rc<str>, std::collections::BTreeSet<usize>>,
     /// Objects declared `__attribute__((cverif_secret))`: their contents are secret.
     pub secret_globals: std::collections::HashSet<Rc<str>>,
+    /// Pointer parameters declared `__attribute__((cverif_public))` in some declaration of
+    /// the function (the memory they point to holds no secret): function name -> positions.
+    pub public_params: HashMap<Rc<str>, std::collections::BTreeSet<usize>>,
+    /// Objects declared `__attribute__((cverif_public))`: they never hold a secret.
+    pub public_globals: std::collections::HashSet<Rc<str>>,
+    /// File-scope type names (`typedef`) of every unit, with the types they name.
+    pub typedefs: HashMap<Rc<str>, std::collections::BTreeSet<TypeId>>,
     /// The program was declared freestanding (`Some(false)`) or hosted by the user
     /// (`-ffreestanding`, `-fhosted`), in place of what the image records: library functions
     /// keep their standard meaning only in a hosted program.

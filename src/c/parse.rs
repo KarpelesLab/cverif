@@ -39,8 +39,9 @@ struct Declarator {
     params: Vec<Option<Rc<str>>>,
     /// Which parameters are `restrict`-qualified pointers.
     restrict: Vec<bool>,
-    /// Which parameters carry `__attribute__((cverif_secret))`.
-    secret: Vec<bool>,
+    /// Which parameters carry `__attribute__((cverif_secret))` (`MARK_SECRET`) or
+    /// `__attribute__((cverif_public))` (`MARK_PUBLIC`).
+    secret: Vec<u8>,
     is_const: bool,
 }
 
@@ -58,10 +59,11 @@ pub struct Parser<'a> {
     cur_fn_name: Rc<str>,
     last_params: Vec<Option<Rc<str>>>,
     last_param_restrict: Vec<bool>,
-    last_param_secret: Vec<bool>,
-    /// `cverif_secret` / `cverif_constant_time` attributes seen in the current declaration
-    /// (the former per parameter while a parameter list is parsed).
-    secret_seen: bool,
+    last_param_secret: Vec<u8>,
+    /// `cverif_secret` / `cverif_public` (`MARK_SECRET` / `MARK_PUBLIC`) and
+    /// `cverif_constant_time` attributes seen in the current declaration (the former per
+    /// parameter while a parameter list is parsed, per member in a structure).
+    secret_seen: u8,
     ct_seen: bool,
     /// Nesting depth of parameter lists being parsed.
     in_params: u32,
@@ -169,6 +171,10 @@ const TYPE_KEYWORDS: &[&str] = &[
 
 /// Tag of the structure behind `va_list`.
 pub const VA_LIST: &str = "__va_list";
+
+/// What `secret_seen` and the parameter marks hold: `cverif_secret`, `cverif_public`.
+const MARK_SECRET: u8 = 1;
+const MARK_PUBLIC: u8 = 2;
 
 const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     // `DECLASSIFY` of `cverif.h` (see `crate::ct`): the value of its operand.
@@ -468,7 +474,7 @@ pub(crate) fn parse_unit_filling(
         last_params: Vec::new(),
         last_param_restrict: Vec::new(),
         last_param_secret: Vec::new(),
-        secret_seen: false,
+        secret_seen: 0,
         ct_seen: false,
         in_params: 0,
         vla_ok: false,
@@ -686,7 +692,9 @@ impl<'a> Parser<'a> {
                     } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
                         self.uninit_seen = true;
                     } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
-                        self.secret_seen = true;
+                        self.secret_seen |= MARK_SECRET;
+                    } else if self.is_kw("cverif_public") || self.is_kw("__cverif_public__") {
+                        self.secret_seen |= MARK_PUBLIC;
                     } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
                         self.ct_seen = true;
                     }
@@ -855,8 +863,10 @@ impl<'a> Parser<'a> {
         let mut anon: Vec<Anon> = Vec::new();
         // (name, type, bit-field width)
         #[allow(clippy::type_complexity)]
-        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32)> = Vec::new();
+        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, bool)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
+        // (`cverif_public` on a member: see `Field::public`.)
+        let outer_marks = std::mem::take(&mut self.secret_seen);
         while !self.eat("}") {
             if self.is_kw("_Static_assert") {
                 self.static_assert()?;
@@ -868,14 +878,17 @@ impl<'a> Parser<'a> {
                 continue;
             }
             self.aligned = 0;
+            self.secret_seen = 0;
             let (base, _) = self.declspec()?;
             if self.eat(";") {
                 // anonymous struct/union member
-                raw.push((None, base, None, self.aligned));
+                raw.push((None, base, None, self.aligned, self.secret_seen & MARK_PUBLIC != 0));
                 continue;
             }
             let base_aligned = self.aligned;
+            let base_marks = self.secret_seen;
             loop {
+                self.secret_seen = base_marks;
                 let d = if self.is(":") {
                     None
                 } else {
@@ -901,7 +914,7 @@ impl<'a> Parser<'a> {
                 };
                 self.attrs()?;
                 if width.is_some() || name.is_some() {
-                    raw.push((name, fty, width, self.aligned));
+                    raw.push((name, fty, width, self.aligned, self.secret_seen & MARK_PUBLIC != 0));
                 }
                 self.aligned = base_aligned;
                 if !self.eat(",") {
@@ -910,12 +923,13 @@ impl<'a> Parser<'a> {
             }
             self.expect(";")?;
         }
+        self.secret_seen = outer_marks;
         self.aligned = 0;
         packed |= self.attrs()?;
         rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
         let (mut bits, mut size, mut align) = (0u64, 0u32, rec_aligned.max(1));
-        for (name, fty, width, faligned) in raw {
+        for (name, fty, width, faligned, public) in raw {
             if let Some(w) = width {
                 let unit = self.prog.size_of(fty).unwrap_or(4) as u64 * 8;
                 let start = if is_union { 0 } else { bits };
@@ -947,6 +961,7 @@ impl<'a> Parser<'a> {
                         ty: fty,
                         offset: (start / 8) as u32,
                         bits: Some(((start % 8) as u8, w as u8)),
+                        public,
                     });
                 }
                 continue;
@@ -967,6 +982,7 @@ impl<'a> Parser<'a> {
                     ty: fty,
                     offset: off,
                     bits: None,
+                    public,
                 }),
                 None => {
                     // Flatten anonymous members.
@@ -992,6 +1008,7 @@ impl<'a> Parser<'a> {
                         for f in inner.fields.clone() {
                             fields.push(Field {
                                 offset: off + f.offset,
+                                public: f.public || public,
                                 ..f
                             });
                         }
@@ -1024,6 +1041,7 @@ impl<'a> Parser<'a> {
             ty: self.prog.ptr_to(VOID),
             offset: 0,
             bits: None,
+            public: false,
         };
         self.prog.records.push(Record {
             name: Some(VA_LIST.into()),
@@ -1311,7 +1329,8 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.in_params += 1;
-                    // `cverif_secret` anywhere in the parameter's declaration marks this parameter.
+                    // `cverif_secret` / `cverif_public` anywhere in the parameter's declaration
+                    // marks this parameter.
                     let outer_secret = std::mem::take(&mut self.secret_seen);
                     let spec = self.declspec();
                     let saved = (std::mem::take(&mut self.last_params), self.last_const);
@@ -1460,7 +1479,7 @@ impl<'a> Parser<'a> {
             self.prog.file_asm.push((loc, text));
             return Ok(());
         }
-        self.secret_seen = false;
+        self.secret_seen = 0;
         self.ct_seen = false;
         let (base, spec) = self.declspec()?;
         if self.eat(";") {
@@ -1483,6 +1502,7 @@ impl<'a> Parser<'a> {
                 );
             };
             if spec.typedef {
+                self.prog.typedefs.entry(name.clone()).or_default().insert(d.ty);
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
                 self.knr_types.clear();
@@ -1542,9 +1562,14 @@ impl<'a> Parser<'a> {
                 if self.ct_seen {
                     self.prog.constant_time.insert(name.clone());
                 }
-                if d.secret.iter().any(|&s| s) {
-                    let set = self.prog.secret_params.entry(name.clone()).or_default();
-                    set.extend(d.secret.iter().enumerate().filter(|p| *p.1).map(|p| p.0));
+                for (mark, all) in [
+                    (MARK_SECRET, &mut self.prog.secret_params),
+                    (MARK_PUBLIC, &mut self.prog.public_params),
+                ] {
+                    if d.secret.iter().any(|&s| s & mark != 0) {
+                        let set = all.entry(name.clone()).or_default();
+                        set.extend(d.secret.iter().enumerate().filter(|p| p.1 & mark != 0).map(|p| p.0));
+                    }
                 }
                 if self.is("{") {
                     // A weak definition and a strong one (a library's default callback and the
@@ -1641,8 +1666,11 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
-                if self.secret_seen {
-                    self.prog.secret_globals.insert(label.unwrap_or(name));
+                if self.secret_seen & MARK_SECRET != 0 {
+                    self.prog.secret_globals.insert(label.clone().unwrap_or(name.clone()));
+                }
+                if self.secret_seen & MARK_PUBLIC != 0 {
+                    self.prog.public_globals.insert(label.unwrap_or(name));
                 }
             }
             if !self.eat(",") {

@@ -1,0 +1,133 @@
+/* Constant-time verification corpus (tests/ct.rs, `declared_public_*`): memory declared
+ * PUBLIC (cverif.h) where the analysis would otherwise take it as secret: a member of a
+ * structure behind a secret pointer (a hash's length), an object read after a call that may
+ * have left secrets anywhere (a clock), the memory a pointer parameter points to (a curve's
+ * constants) when a helper is checked with all of memory secret.
+ *
+ *   ct_*    PROVED constant time, assuming what is declared public (with -DNO_PUBLIC, where
+ *           nothing is: CT-VIOLATION, except ct_plain_*).
+ *   leak_*  CT-VIOLATION either way.
+ *   h_*     helpers, not marked; checked for their callers. */
+#include <stddef.h>
+#include <stdint.h>
+#include "cverif.h"
+
+#ifdef NO_PUBLIC
+#undef PUBLIC
+#define PUBLIC
+#endif
+
+#if defined(__clang__) || defined(__CVERIF__)
+#define NI __attribute__((noinline))
+#else
+#define NI __attribute__((noipa))
+#endif
+
+static const uint8_t tbl[16] = {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};
+
+/* ---- a member: the length of a hash ------------------------------------------------------- */
+
+typedef struct {
+    uint32_t state[4];
+    PUBLIC uint32_t count;
+    uint8_t buf[16];
+} hctx;
+
+NI void h_compress(uint32_t *st, const uint8_t *blk)
+{
+    for (int i = 0; i < 4; i++)
+        st[i] ^= blk[i];
+}
+
+/* The position in the buffer comes from the count: a public store address, a public branch. */
+CT uint32_t ct_final(hctx *SECRET c, uint8_t *out)
+{
+    uint32_t used = c->count & 15;
+    c->buf[used] = 0x80;
+    if (used > 11)
+        h_compress(c->state, c->buf);
+    out[0] = (uint8_t)c->state[0];
+    return used;
+}
+
+/* The count grows by a public length. */
+CT void ct_update(hctx *SECRET c, uint32_t len)
+{
+    c->count += len;
+    if ((c->count & 15) == 0)
+        h_compress(c->state, c->buf);
+}
+
+/* A secret stored into the count, declared public. */
+CT void leak_store_count(hctx *SECRET c)
+{
+    c->count = c->state[1];
+}
+
+/* A branch on the state: not declared public. */
+CT uint32_t leak_branch_state(hctx *SECRET c)
+{
+    if (c->state[2] & 1)
+        return 3;
+    return c->count;
+}
+
+/* ---- an object read after a call that may have left secrets anywhere ----------------------- */
+
+uint32_t g_sink;
+PUBLIC uint32_t g_clock = 16000000;
+
+/* Stores a secret into a public object: after a call to it, all of memory is secret. */
+NI void h_sink(const uint8_t *k)
+{
+    g_sink = k[0];
+}
+
+CT uint32_t ct_clock_after_call(const uint8_t *SECRET k)
+{
+    h_sink(k);
+    return tbl[g_clock & 15];
+}
+
+/* The object the secret went to. */
+CT uint32_t leak_sink_after_call(const uint8_t *SECRET k)
+{
+    h_sink(k);
+    return tbl[g_sink & 15];
+}
+
+/* ---- the memory a pointer parameter points to ---------------------------------------------- */
+
+typedef struct {
+    uint32_t p[4];
+    uint32_t a;
+} curve_t;
+
+const curve_t curve = {{1, 2, 3, 4}, 0};
+
+/* Checked with all of memory secret (its callers leave secrets in memory): the curve is not. */
+NI uint32_t h_curve(const curve_t *PUBLIC cv, const uint32_t *x)
+{
+    if (cv->a)
+        return x[0] + cv->p[1];
+    return x[1] ^ cv->p[2];
+}
+
+CT uint32_t ct_curve(const uint32_t *SECRET x)
+{
+    h_sink((const uint8_t *)x);
+    return h_curve(&curve, x);
+}
+
+/* Secret memory given for the parameter declared public. */
+CT uint32_t leak_curve_secret(const uint32_t *SECRET x)
+{
+    return h_curve((const curve_t *)x, x);
+}
+
+/* ---- nothing declared ----------------------------------------------------------------------- */
+
+CT uint32_t ct_plain_xor(const uint32_t *SECRET x)
+{
+    return x[0] ^ x[1];
+}

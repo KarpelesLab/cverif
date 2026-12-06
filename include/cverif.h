@@ -12,6 +12,16 @@
  * bytes it points to; anything else: its value) or an object (its contents).  Everything
  * not marked is public.
  *
+ * PUBLIC states that memory never holds a value that depends on the secrets, even where the
+ * analysis would take it as secret (behind a pointer marked SECRET, after a call that may
+ * have left secrets anywhere): a member of a structure (a hash's length, an algorithm tag),
+ * an object (a clock, a handle), or the memory a pointer parameter points to (a curve's
+ * constants, a public key).  It is an assumption, which the results name; a store of a
+ * secret there that the code shows is a violation.
+ *
+ *   typedef struct { uint32_t state[8]; PUBLIC uint64_t bitcount; uint8_t buffer[64]; } ctx_t;
+ *   int validate(const curve_t *PUBLIC curve, const point_t *PUBLIC pub);
+ *
  * DECLASSIFY(e) is the value of the integer expression e, and states that this value may be
  * revealed: the machine code may depend on it, and on nothing more of the secrets.  A branch
  * the source takes on a declassified condition is then allowed, but not one the compiler
@@ -26,10 +36,12 @@
 #ifdef __CVERIF__
 #define CT __attribute__((cverif_constant_time))
 #define SECRET __attribute__((cverif_secret))
+#define PUBLIC __attribute__((cverif_public))
 #define DECLASSIFY(e) ((__typeof__(e))__cverif_declassify(e))
 #else
 #define CT
 #define SECRET
+#define PUBLIC
 #define DECLASSIFY(e) (e)
 #endif
 

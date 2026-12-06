@@ -3077,6 +3077,19 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     if let Some(ct) = &job.ct {
         // (Bytes that depend on the secrets copied out of the function's frame: see `ct::Checker::stored`.)
         let mut ct = ct.borrow_mut();
+        // (And into memory declared public: see `ct::Checker::store_declared_public`.)
+        let declared = ct.declares_public();
+        for off in (0..n).filter(|_| declared) {
+            let a = ctx.tm.add_const(dst, off as u64);
+            let v = if fill {
+                arg
+            } else {
+                let b = ctx.tm.add_const(arg, off as u64);
+                let mut init = image_init(job.image, m.mem.epoch, None);
+                ctx.mem_read(&m.mem, b, 1, &mut init)
+            };
+            ct.store_declared_public(ctx, a, 1, v, m.at);
+        }
         if fill {
             ct.stored(ctx, dst, arg);
         } else if ctx.region(dst).is_none() && !ct.dirty {

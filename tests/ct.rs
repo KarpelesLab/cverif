@@ -1341,3 +1341,74 @@ fn stack_protector_gcc() {
 fn stack_protector_clang() {
     stack_protector(CLANG);
 }
+
+// ----- memory declared public (`tests/corpus/ct_public.c`) ----------------------------------------
+
+/// What `PUBLIC` (or `--public`) declares is public where the analysis would take it as
+/// secret: a member behind a secret pointer, an object read after a call that may have left
+/// secrets anywhere, the memory a pointer parameter points to (or a record as a whole), the
+/// claim naming the declarations it rests on.  A secret stored into a member declared public
+/// and secret memory given for a parameter declared public are violations; and without the
+/// declarations (`-DNO_PUBLIC`) the functions that rest on them are violations.
+fn declared_public(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_public.c");
+    let mut bad = Vec::new();
+    // (Declared in the source; nothing declared; declared on the command line, the curve as a
+    // type.)
+    let cli = ["hctx.count", "g_clock", "curve_t"];
+    for (how, defines, public) in [
+        ("source", &[][..], &[][..]),
+        ("none", &["NO_PUBLIC"][..], &[][..]),
+        ("command line", &["NO_PUBLIC"][..], &cli[..]),
+    ] {
+        for level in ["-O0", "-O1", "-O2", "-Os"] {
+            let tag = format!("{} {level} ({how})", cc.name);
+            let obj = cc.try_compile_with(&src, "cortex-m3", level, defines).unwrap();
+            let mut opts = options();
+            opts.ct.public = public.iter().map(|s| s.to_string()).collect();
+            let r = check_source(&obj, &src, "cortex-m3", &[], defines, opts);
+            for f in &r.funcs {
+                let n = f.name.as_str();
+                let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+                let assumed = f.constant_time.as_ref().map_or(&[][..], |c| &c.assumed_public[..]);
+                let proved = f.status == Status::Proved && claim(f) == "proved";
+                let violation = matches!(f.status, Status::CtViolation(_));
+                let want_proved = match how {
+                    "none" => n.starts_with("ct_plain") || matches!(n, "leak_store_count" | "h_compress" | "h_sink"),
+                    _ => n.starts_with("ct_") || n.starts_with("h_"),
+                };
+                if want_proved != proved || (!want_proved && !violation) {
+                    let want = if want_proved { "constant time" } else { "a violation" };
+                    bad.push(format!("  expected {want}: {line}"));
+                    continue;
+                }
+                // The declarations each claim rests on.
+                let want: &[&str] = match (how, n) {
+                    ("none", _) | (_, "ct_plain_xor" | "h_compress" | "h_sink") => &[],
+                    (_, "ct_final" | "ct_update") => &["hctx.count"],
+                    (_, "ct_clock_after_call") => &["g_clock"],
+                    ("source", "ct_curve" | "h_curve") => &["h_curve:*cv"],
+                    ("command line", "ct_curve" | "h_curve") => &["curve_t"],
+                    _ => continue,
+                };
+                if proved && assumed != want {
+                    bad.push(format!("  expected to rest on {want:?}: {line} ({assumed:?})"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn declared_public_gcc() {
+    declared_public(GCC);
+}
+
+#[test]
+fn declared_public_clang() {
+    declared_public(CLANG);
+}

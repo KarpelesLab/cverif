@@ -50,7 +50,8 @@ OPTIONS:
                            link map; may be repeated (a map also names the object files).
                            A line may mark its name after it, for an ELF image too:
                            `ct` / `ct=p,*q` (as --constant-time NAME[:p,*q]), `secret` (as
-                           --secret NAME); a marked name must be the image's
+                           --secret NAME), `public` (as --public NAME); a marked name must be
+                           the image's
     --base <HEX>           Load address of a raw binary (default 0)
     --discover             The image has no symbol table, or an incomplete or wrong one: find its
                            functions from the vector table (and the symbols given, which are
@@ -111,6 +112,12 @@ OPTIONS:
                            names or positions from 0) and the secret objects: what the CT and
                            SECRET annotations of include/cverif.h say in the source; may be repeated
     --secret <OBJECT>      The contents of this object are secret (may be repeated)
+    --public <NAME>        Memory that never holds a value that depends on the secrets, which a
+                           constant-time claim may then rest on (an assumption the results
+                           name): an object, TYPE.MEMBER (a member of a structure, by tag or
+                           type name), TYPE (a structure or union as a whole) or FUNC:*PARAM
+                           (the memory a pointer parameter points to): what the PUBLIC
+                           annotation of include/cverif.h says in the source; may be repeated
     --no-ct-callees        Do not check the functions a constant-time function gives secrets
                            to as constant time for them: such a call is a violation unless
                            the callee is marked constant time
@@ -439,6 +446,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .ct
                 .secrets
                 .push(it.next().ok_or("--secret needs an object name")?),
+            "--public" => a.opts.ct.public.push(it.next().ok_or("--public needs a name")?),
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--certify" => a.opts.certify = true,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
@@ -717,11 +725,13 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() {
         return Err("none of the C source files could be parsed".into());
     }
-    // The marks of the symbol table mean what the same --constant-time and --secret mean.
+    // The marks of the symbol table mean what the same --constant-time, --secret and --public
+    // mean.
     let tagged = cverif::inputs::tag_options(&image.tags);
     cverif::ct::validate(&prog, &tagged).map_err(|e| format!("{e} (a mark of the symbol table)"))?;
     a.opts.ct.funcs.extend(tagged.funcs);
     a.opts.ct.secrets.extend(tagged.secrets);
+    a.opts.ct.public.extend(tagged.public);
     cverif::ct::validate(&prog, &a.opts.ct)?;
     cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();

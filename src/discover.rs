@@ -2879,6 +2879,7 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
     let mut ct: Option<Vec<String>> = None;
     let mut secret = false;
+    let mut public = false;
     for t in image.tags.iter().filter(|t| t.name == name) {
         match &t.tag {
             inputs::Tag::ConstantTime(p) if kind == SymKind::Func => {
@@ -2890,6 +2891,7 @@ fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
                 }
             }
             inputs::Tag::Secret if kind == SymKind::Object => secret = true,
+            inputs::Tag::Public if kind == SymKind::Object => public = true,
             _ => {}
         }
     }
@@ -2899,6 +2901,9 @@ fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
     }
     if secret {
         o.push_str(" secret");
+    }
+    if public {
+        o.push_str(" public");
     }
     o
 }

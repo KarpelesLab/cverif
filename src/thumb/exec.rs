@@ -1683,7 +1683,9 @@ impl Machine {
         self.check_stack_write(ctx, addr, size);
         self.trace_stack(ctx, addr, size, true);
         if let Some(ct) = &self.ct {
-            ct.borrow_mut().stored(ctx, addr, val);
+            let mut ct = ct.borrow_mut();
+            ct.store_declared_public(ctx, addr, size as u32, val, self.pc);
+            ct.stored(ctx, addr, val);
         }
         ctx.mem_write(&mut self.mem, addr, size, val);
     }

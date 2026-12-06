@@ -56,6 +56,10 @@ pub struct Options {
     pub funcs: Vec<(String, Vec<String>)>,
     /// `--secret OBJECT`: an object whose contents are secret.
     pub secrets: Vec<String>,
+    /// `--public NAME`: memory that never holds a value that depends on the secrets (an
+    /// assumption the results name): an object, `TYPE.MEMBER`, a structure or union `TYPE`
+    /// as a whole, or `FUNC:*PARAM`, the memory a pointer parameter points to.
+    pub public: Vec<String>,
     /// `--no-ct-callees`: a function with code in the image that is given secrets is not
     /// checked as constant time for them; the call is then a violation unless the callee is
     /// marked (the behaviour before such callees were checked).
@@ -282,6 +286,8 @@ pub struct Spec {
     noreturn: HashMap<u32, String>,
     /// Secret objects whose contents the analysis cannot treat as unknown.
     readonly: Vec<String>,
+    /// What is declared public.
+    declared: Public,
 }
 
 /// The function code built with a stack protector calls when the canary it saved in its
@@ -338,7 +344,269 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             return Err(format!("--secret: no object {g} in the sources"));
         }
     }
+    for p in &opts.public {
+        match resolve_public(prog, p)? {
+            PublicName::Object(g) => {
+                let name = &prog.globals[g].name;
+                if prog.secret_globals.contains(name) || opts.secrets.iter().any(|s| **s == **name) {
+                    return Err(format!("--public {p}: the object is also declared secret"));
+                }
+            }
+            PublicName::Param(fid, i) => {
+                let f = &prog.funcs[fid];
+                let marked = prog.secret_params.get(&f.name).is_some_and(|s| s.contains(&i))
+                    || (opts.funcs.iter().filter(|c| *c.0 == *f.name))
+                        .any(|c| (c.1.iter()).any(|q| param_ref(&param_names(f), q).is_some_and(|r| r == (i, true))));
+                if marked {
+                    return Err(format!("--public {p}: the memory it points to is also declared secret"));
+                }
+            }
+            PublicName::Member(..) | PublicName::Type(..) => {}
+        }
+    }
+    for g in &prog.public_globals {
+        if prog.secret_globals.contains(g) {
+            return Err(format!("object {g} is declared both secret and public"));
+        }
+    }
+    for (f, set) in &prog.public_params {
+        if let Some(i) = prog.secret_params.get(f).and_then(|s| s.intersection(set).next()) {
+            return Err(format!("parameter {} of {f} is declared both secret and public", i + 1));
+        }
+    }
     Ok(())
+}
+
+// ----- memory declared public ---------------------------------------------------------------
+
+/// What a name given to `--public` names.
+enum PublicName {
+    /// A global object (index).
+    Object(usize),
+    /// A member of the records named so (record ids, member name).
+    Member(Vec<u32>, String),
+    /// The records named so, as a whole.
+    Type(Vec<u32>),
+    /// A pointer parameter of a function: (function index, position).
+    Param(usize, usize),
+}
+
+/// The records a type name names: a structure or union tag, or a type name (`typedef`), in
+/// any unit.
+fn records_named(prog: &Program, name: &str) -> Vec<u32> {
+    let mut out: BTreeSet<u32> = (prog.records.iter().enumerate())
+        .filter(|(_, r)| r.name.as_deref() == Some(name))
+        .map(|(i, _)| i as u32)
+        .collect();
+    for &t in prog.typedefs.get(name).into_iter().flatten() {
+        if let crate::c::ast::Type::Record(r) = *prog.ty(t) {
+            out.insert(r);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// What `--public NAME` names: `FUNC:*PARAM` (the memory a pointer parameter points to, by name
+/// or position), `TYPE.MEMBER`, an object, or a structure or union type as a whole.
+fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
+    let bad = |why: String| Err(format!("--public {name}: {why}"));
+    if let Some((func, param)) = name.split_once(':') {
+        let Some(fid) = prog.funcs.iter().position(|f| *f.name == *func) else {
+            return bad(format!("no function {func} in the sources"));
+        };
+        let f = &prog.funcs[fid];
+        return match param_ref(&param_names(f), param) {
+            Some((i, true)) if prog.is_ptr(f.ty.params[i]) => Ok(PublicName::Param(fid, i)),
+            Some((_, true)) => bad(format!("parameter {param} is not a pointer")),
+            Some((_, false)) => bad(format!(
+                "a parameter's value is public unless marked secret; `*{param}` names the memory it points to"
+            )),
+            None => bad(format!("{func} has no parameter {param}")),
+        };
+    }
+    if let Some((ty, member)) = name.split_once('.') {
+        let recs = records_named(prog, ty);
+        if recs.is_empty() {
+            return bad(format!("no structure or union {ty} in the sources"));
+        }
+        if !(recs.iter()).any(|&r| prog.records[r as usize].fields.iter().any(|f| *f.name == *member)) {
+            return bad(format!("{ty} has no member {member}"));
+        }
+        return Ok(PublicName::Member(recs, member.to_string()));
+    }
+    if let Some(g) = prog.globals.iter().position(|g| *g.name == *name) {
+        return Ok(PublicName::Object(g));
+    }
+    let recs = records_named(prog, name);
+    if recs.is_empty() {
+        return bad("no object, structure, union or type of that name in the sources".into());
+    }
+    Ok(PublicName::Type(recs))
+}
+
+/// Byte ranges of public members of a record: (start, end, label).
+type Ranges = Vec<(u32, u32, String)>;
+
+/// What is declared public (`--public`, `PUBLIC` in `cverif.h`): memory that never holds a
+/// value that depends on the secrets.  See [`Checker::public_at`].
+#[derive(Clone, Debug, Default)]
+struct Public {
+    /// Objects: (start, end, name).
+    objects: Vec<(u32, u32, String)>,
+    /// Per record with public members: its size and the byte ranges of those members, nested
+    /// ones included (start, end, label).
+    members: HashMap<u32, (u32, Ranges)>,
+    /// Records public as a whole, with their names.
+    whole: HashMap<u32, String>,
+    /// Pointer parameters whose memory is public: function -> positions.
+    params: HashMap<String, BTreeSet<usize>>,
+    /// Pointer parameters to a record public as a whole: function -> positions.
+    typed: HashMap<String, BTreeSet<usize>>,
+}
+
+/// At most this many byte ranges of public members per record (an array of structures with
+/// public members counts each element): past it, the record is taken to have none.
+const MAX_PUBLIC_RANGES: usize = 4096;
+
+impl Public {
+    fn new(prog: &Program, global_addr: &[Option<u32>], opts: &Options) -> Public {
+        let mut p = Public::default();
+        let mut objects: BTreeSet<usize> = (prog.globals.iter().enumerate())
+            .filter(|(_, g)| prog.public_globals.contains(&g.name))
+            .map(|(i, _)| i)
+            .collect();
+        // (Labelled as the command line names them.)
+        let mut cli_members: HashMap<(u32, String), String> = HashMap::new();
+        for (f, set) in &prog.public_params {
+            p.params.entry(f.to_string()).or_default().extend(set.iter().copied());
+        }
+        for n in &opts.public {
+            match resolve_public(prog, n) {
+                Ok(PublicName::Object(g)) => {
+                    objects.insert(g);
+                }
+                Ok(PublicName::Member(recs, m)) => {
+                    cli_members.extend(recs.into_iter().map(|r| ((r, m.clone()), n.clone())));
+                }
+                Ok(PublicName::Type(recs)) => {
+                    for r in recs {
+                        p.whole.insert(r, n.clone());
+                    }
+                }
+                Ok(PublicName::Param(fid, i)) => {
+                    p.params.entry(prog.funcs[fid].name.to_string()).or_default().insert(i);
+                }
+                Err(_) => {}
+            }
+        }
+        for g in objects {
+            let (Some(addr), Some(size)) = (global_addr.get(g).copied().flatten(), prog.size_of(prog.globals[g].ty))
+            else {
+                continue;
+            };
+            p.objects
+                .push((addr, addr.wrapping_add(size), prog.globals[g].name.to_string()));
+        }
+        // Names of the records, for the labels: their tags, else a type name naming them.
+        let mut names: HashMap<u32, String> = HashMap::new();
+        for (n, ts) in &prog.typedefs {
+            for &t in ts {
+                if let crate::c::ast::Type::Record(r) = *prog.ty(t) {
+                    names.entry(r).or_insert_with(|| n.to_string());
+                }
+            }
+        }
+        let label = |r: u32| {
+            (prog.records[r as usize].name.as_deref().map(str::to_string))
+                .or_else(|| names.get(&r).cloned())
+                .unwrap_or_else(|| "(anonymous)".into())
+        };
+        for f in &prog.funcs {
+            for (i, &t) in f.ty.params.iter().enumerate() {
+                if let Some(&crate::c::ast::Type::Record(r)) = prog.pointee(t).map(|t| prog.ty(t))
+                    && p.whole.contains_key(&r)
+                {
+                    p.typed.entry(f.name.to_string()).or_default().insert(i);
+                }
+            }
+        }
+        let mut memo: HashMap<u32, Ranges> = HashMap::new();
+        for r in 0..prog.records.len() as u32 {
+            let ranges = p.ranges(prog, r, &cli_members, &label, &mut memo, 0);
+            if !ranges.is_empty() {
+                p.members.insert(r, (prog.records[r as usize].size, ranges));
+            }
+        }
+        p
+    }
+
+    /// The byte ranges of record `r` declared public: members marked so (in the source or by
+    /// `cli`), records public as a whole, and the same within members that are records or
+    /// arrays of them.  Not bit-fields (a byte may hold others), nor the members of a union
+    /// (its bytes are every member's) unless the union is public as a whole.
+    fn ranges(
+        &self,
+        prog: &Program,
+        r: u32,
+        cli: &HashMap<(u32, String), String>,
+        label: &dyn Fn(u32) -> String,
+        memo: &mut HashMap<u32, Ranges>,
+        depth: u32,
+    ) -> Ranges {
+        use crate::c::ast::Type;
+        if let Some(v) = memo.get(&r) {
+            return v.clone();
+        }
+        let rec = &prog.records[r as usize];
+        let mut out = Vec::new();
+        if let Some(n) = self.whole.get(&r) {
+            out.push((0, rec.size, n.clone()));
+        } else if !rec.is_union && rec.complete && depth < 16 {
+            for f in rec.fields.iter().filter(|f| f.bits.is_none()) {
+                let Some(fsize) = prog.size_of(f.ty) else { continue };
+                if let Some(l) = cli.get(&(r, f.name.to_string())) {
+                    out.push((f.offset, f.offset + fsize, l.clone()));
+                    continue;
+                }
+                if f.public {
+                    out.push((f.offset, f.offset + fsize, format!("{}.{}", label(r), f.name)));
+                    continue;
+                }
+                let (elem, count) = match *prog.ty(f.ty) {
+                    Type::Array(e, Some(n)) => (e, n),
+                    _ => (f.ty, 1),
+                };
+                let Type::Record(inner) = *prog.ty(elem) else { continue };
+                let Some(esize) = prog.size_of(elem).filter(|&s| s > 0) else {
+                    continue;
+                };
+                let sub = self.ranges(prog, inner, cli, label, memo, depth + 1);
+                if sub.is_empty() || sub.len().saturating_mul(count as usize) + out.len() > MAX_PUBLIC_RANGES {
+                    continue;
+                }
+                for k in 0..count {
+                    let at = f.offset + k * esize;
+                    out.extend(sub.iter().map(|(s, e, l)| (at + s, at + e, l.clone())));
+                }
+            }
+        }
+        memo.insert(r, out.clone());
+        out
+    }
+
+    /// The public range of record `r` that holds the `size` bytes at `off` (an offset into
+    /// one of an array of such records).
+    fn member(&self, r: u32, off: u32, size: u32) -> Option<&str> {
+        if let Some(n) = self.whole.get(&r) {
+            return Some(n);
+        }
+        let (rsize, ranges) = self.members.get(&r)?;
+        let off = off % (*rsize).max(1);
+        let end = off.checked_add(size)?;
+        (ranges.iter())
+            .find(|(s, e, _)| *s <= off && end <= *e)
+            .map(|(_, _, l)| l.as_str())
+    }
 }
 
 impl Spec {
@@ -442,7 +710,19 @@ impl Spec {
             rom,
             noreturn,
             readonly,
+            declared: Public::new(prog, global_addr, opts),
         })
+    }
+
+    /// The pointer parameters (by position) of `name` whose memory is declared public, as a
+    /// parameter's or as a record's as a whole.
+    pub fn public_params(&self, name: &str) -> Vec<usize> {
+        let d = &self.declared;
+        let all: BTreeSet<usize> = (d.params.get(name).into_iter().chain(d.typed.get(name)))
+            .flatten()
+            .copied()
+            .collect();
+        all.into_iter().collect()
     }
 
     pub fn is_ct(&self, name: &str) -> bool {
@@ -604,6 +884,9 @@ impl Spec {
             predicated: false,
             declassified: Vec::new(),
             released: Vec::new(),
+            ptr_params: HashMap::new(),
+            param_pub: Vec::new(),
+            assumed_public: BTreeSet::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -649,6 +932,24 @@ impl Spec {
                     c.base_params.insert(l, i);
                 }
             }
+            // What is declared public behind a pointer parameter (see `Checker::public_at`).
+            let ty = f.ty.params.get(i).copied().unwrap_or(0);
+            if prog.is_ptr(ty) {
+                for &l in &leaves {
+                    c.ptr_params.insert(l, i);
+                }
+            }
+            let rec = match prog.pointee(ty).map(|t| prog.ty(t)) {
+                Some(&crate::c::ast::Type::Record(r)) => Some(r),
+                _ => None,
+            };
+            let all = (self.declared.params.get(&*f.name)).is_some_and(|s| s.contains(&i));
+            if mark.pointee && (all || rec.is_some_and(|r| self.declared.whole.contains_key(&r))) {
+                c.unsupported = Some(format!(
+                    "the memory {name} points to is checked as secret, and declared public"
+                ));
+            }
+            c.param_pub.push((all.then(|| format!("{}:*{name}", f.name)), rec));
         }
         // Checked for a caller that may have left secrets anywhere in memory: every byte the
         // function reads from memory it was not given (world memory from the entry on) is secret.
@@ -778,6 +1079,14 @@ pub struct Checker {
     declassified: Vec<(T, Vec<T>)>,
     /// The hypotheses they give for the second copy.
     released: Vec<T>,
+    /// The parameter (position) each symbol of a pointer parameter stands for.
+    ptr_params: HashMap<T, usize>,
+    /// Per parameter: the label of its declaration as one whose memory is public, if it is
+    /// one, and the record it points to, if it points to one.
+    param_pub: Vec<(Option<String>, Option<u32>)>,
+    /// The declarations of public memory a load relied on (see [`Checker::public_at`]): the
+    /// claim rests on them.
+    pub assumed_public: BTreeSet<String>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -909,6 +1218,124 @@ impl Checker {
         if m >= UNINIT_EPOCH {
             return false;
         }
+        if let Some(label) = self.public_at(ctx, a, size) {
+            if self.load_secret_undeclared(ctx, m, a, size) {
+                self.assumed_public.insert(label);
+            }
+            return false;
+        }
+        self.load_secret_undeclared(ctx, m, a, size)
+    }
+
+    /// Is the memory of `size` bytes at `a` declared public: the name of the declaration.
+    /// An object declared public, at a fixed address within it; the memory of a pointer
+    /// parameter declared public, at an address computed from it (and from no other pointer
+    /// parameter); a member declared public (or within a record declared public as a whole)
+    /// of the structure a pointer parameter points to, at a fixed offset from it.
+    ///
+    /// Soundness.  The declaration states that the memory never holds a value that depends on
+    /// the secrets, in any run (an assumption the results name, as `assumed_public`; the
+    /// claim becomes one about the programs of which it is true).  A value loaded there is
+    /// then the same in two runs that load it from the same address, which is what the
+    /// second copy assumes of a load that is not secret (the address is still its own term,
+    /// checked like any other).  Which memory a load reads is told by its address: an access
+    /// through a pointer parameter stays within the object it points to, the source having
+    /// defined behaviour, and a pointer to a structure points to one (or into an array of
+    /// them), so a fixed offset from it is the member at that offset (in its element).  The
+    /// function itself storing a value that depends on the secrets there is a violation (see
+    /// [`Checker::store_declared_public`]), and so is a call that gives secret memory for a
+    /// parameter declared public.
+    fn public_at(&self, ctx: &Ctx, a: T, size: u32) -> Option<String> {
+        if !self.declares_public() {
+            return None;
+        }
+        let p = &self.spec.declared;
+        let (terms, k) = ctx.tm.linear(a);
+        let k = k as u32;
+        if terms.is_empty() {
+            let end = k.checked_add(size)?;
+            let o = (p.objects.iter()).find(|o| o.0 <= k && end <= o.1)?;
+            return (!self.spec.objects.iter().any(|s| k < s.1 && end > s.0)).then(|| o.2.clone());
+        }
+        // One pointer parameter, added once; the other terms of the address mention none.
+        let mut ptr = None;
+        for &(t, c) in &terms {
+            if let Some(&i) = self.ptr_params.get(&t) {
+                if c != 1 || ptr.is_some() {
+                    return None;
+                }
+                ptr = Some(i);
+            }
+        }
+        let i = ptr?;
+        let exact = terms.len() == 1;
+        if !exact
+            && (terms.iter())
+                .filter(|(t, _)| !self.ptr_params.contains_key(t))
+                .any(|&(t, _)| sym_leaves(ctx, t).iter().any(|l| self.ptr_params.contains_key(l)))
+        {
+            return None;
+        }
+        let (all, rec) = self.param_pub.get(i)?;
+        if let Some(l) = all {
+            return Some(l.clone());
+        }
+        let r = (*rec)?;
+        if let Some(n) = p.whole.get(&r) {
+            return Some(n.clone());
+        }
+        // A member: at a fixed offset, forward from the pointer.
+        if !exact || k >= 1 << 31 {
+            return None;
+        }
+        p.member(r, k, size).map(str::to_string)
+    }
+
+    /// Is anything declared public (see [`Checker::public_at`])?
+    pub fn declares_public(&self) -> bool {
+        let p = &self.spec.declared;
+        !(p.objects.is_empty() && p.members.is_empty() && p.whole.is_empty() && p.params.is_empty())
+    }
+
+    /// The function stores `val` (`size` bytes) at `addr`, at the instruction at `at`: into
+    /// memory declared public (see [`Checker::public_at`]), a value that depends on the
+    /// secrets is a violation.
+    pub fn store_declared_public(&mut self, ctx: &mut Ctx, addr: T, size: u32, val: T, at: u32) {
+        if self.done() || !self.mentions(ctx, val) {
+            return;
+        }
+        if let Some(label) = self.public_at(ctx, addr, size) {
+            self.require(ctx, val, at, Show::Value, &|| {
+                format!("the value stored into {label}, declared public, depends on secrets")
+            });
+        }
+    }
+
+    /// A memory routine called at `at` stores bytes that may depend on the secrets from
+    /// `dest` on: into memory declared public, a violation.
+    pub fn copy_into_declared_public(&mut self, ctx: &mut Ctx, dest: T, at: u32, callee: &str) {
+        if self.done() {
+            return;
+        }
+        if let Some(label) = self.public_at(ctx, dest, 1) {
+            let reason = format!("{callee} stores bytes that depend on secrets into {label}, declared public");
+            self.fail(reason, at, "any input".into(), None);
+        }
+    }
+
+    /// A call at `at` passes `v` for a parameter of `callee` whose memory `callee` declares
+    /// public (argument `n`): a pointer into secret memory there is a violation.
+    pub fn arg_declared_public(&mut self, ctx: &mut Ctx, v: T, n: usize, at: u32, callee: &str) {
+        if !self.done() && self.points_secret(ctx, v) {
+            let reason = format!(
+                "argument {n} of the call to {callee} points to secret memory, and {callee} declares the memory it points to public"
+            );
+            self.fail(reason, at, "any input".into(), None);
+        }
+    }
+
+    /// [`Checker::load_secret`] without what is declared public.
+    fn load_secret_undeclared(&mut self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
         // Bytes at a fixed address in a part of the image that is not writable are the image's,
         // whatever was stored since: no secret, unless they belong to a secret object (which
         // makes the function unsupported anyway, see `Spec::readonly`).
@@ -1283,6 +1710,9 @@ impl Checker {
             marks: vec![Mark::default(); nparams],
             memory,
         };
+        // (Secret memory given for a parameter whose memory is declared public is a violation
+        // of this call, `arg_declared_public`: the callee is not checked for it.)
+        let public = self.spec.public_params(callee);
         for (i, &v) in args.iter().enumerate() {
             if i >= nparams {
                 let n = i + 1;
@@ -1293,7 +1723,7 @@ impl Checker {
             }
             need.marks[i] = Mark {
                 value: !self.independent(ctx, v),
-                pointee: self.points_secret(ctx, v),
+                pointee: !public.contains(&i) && self.points_secret(ctx, v),
             };
         }
         self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
@@ -1835,6 +2265,9 @@ pub struct Outcome {
     pub fatal: Vec<String>,
     /// Callees taken not to leave secrets in memory (see [`Checker::assumed_clean`]).
     pub assumed_clean: Vec<String>,
+    /// Declarations of public memory the claim rests on (see [`Checker::assumed_public`]),
+    /// its callees' included.
+    pub assumed_public: Vec<String>,
     /// Instructions were executed as selects and the equivalence proof did not succeed: its
     /// verdict is to be taken from a run without them.
     pub perturbed: bool,
