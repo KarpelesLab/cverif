@@ -9649,6 +9649,52 @@ fn unify_call(job: &Job, wild: &str, ev: Option<&Event>) -> R<String> {
     if ok { Ok(ev.name.clone()) } else { fail() }
 }
 
+/// The image with the objects whose contents may change taken out of its read-only memory.
+///
+/// Memory the image marks read-only holds its bytes for every proof (they are what the
+/// program finds there).  That is right for code, for objects defined `const` and for the
+/// compiler's own constants, but not for an object that a raw image, whose segments say
+/// nothing of sections, places among them while the source declares it without `const` (or
+/// with `volatile`), or while its symbol table puts it in a writable section: a
+/// configuration word in flash that the firmware reprograms, a calibration value that
+/// differs per device.  Its contents are unknown when a function is entered, as those of
+/// initialised data of an ELF file are; reading the image's bytes instead would prove the
+/// code for that one value only.  (Sound in the direction that matters: it only takes
+/// knowledge away.  An object the source defines `const` keeps its bytes whatever the
+/// table says: modifying it is undefined, C11 6.7.3p6, and the source's initialiser, which
+/// the image's bytes are compared with, is its value.)  Not over code: a table that puts
+/// an object there is wrong about one of them.  None when nothing changes.
+fn unknown_objects(prog: &Program, image: &Image) -> Option<Image> {
+    let firm = |s: &crate::image::Symbol| {
+        prog.globals
+            .iter()
+            .any(|g| g.is_const && !g.is_volatile && g.defined && *g.name == *s.name)
+    };
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for g in prog.globals.iter().filter(|g| !g.is_const || g.is_volatile) {
+        let Some(s) = image.object(&g.name) else { continue };
+        if let Some(size) = prog.size_of(g.ty).filter(|&n| n > 0).or((s.size > 0).then_some(s.size)) {
+            ranges.push((s.addr, s.addr.saturating_add(size)));
+        }
+    }
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Object && s.size > 0) {
+        if image.changing.binary_search(&s.addr).is_ok() && !firm(s) {
+            ranges.push((s.addr, s.addr.saturating_add(s.size)));
+        }
+    }
+    let mut out: Option<Image> = None;
+    for (lo, hi) in ranges {
+        let img = out.as_ref().unwrap_or(image);
+        let mut met =
+            (img.segments.iter()).filter(|x| x.addr < hi && (lo as u64) < x.addr as u64 + x.data.len() as u64);
+        if !met.clone().any(|x| !x.writable) || met.any(|x| x.exec) {
+            continue;
+        }
+        out.get_or_insert_with(|| image.clone()).set_unknown(lo, hi);
+    }
+    out
+}
+
 pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
     verify_with(prog, image, opts, &Preset::default())
 }
@@ -9665,6 +9711,8 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .collect();
     let relocated = image.with_extern_objects(&externs);
     let image = relocated.as_ref().unwrap_or(image);
+    let unknown = unknown_objects(prog, image);
+    let image = unknown.as_ref().unwrap_or(image);
     let mut env = CEnv::new(prog, image);
     for &(g, a) in &preset.globals {
         env.set_global(image, g, a);
@@ -10251,8 +10299,10 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .map(|f| (f.addr & !1, (f.addr & !1) + f.size))
         .collect();
     for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
-        if !seg.exec && seg.writable && seg.load_addr.is_none() {
-            continue; // zero-initialised memory: not in the files
+        // Zero-initialised memory is not in the files.  (Bytes of a raw image that are data
+        // whose contents may change are: they count as other bytes of the image do.)
+        if !seg.exec && seg.writable && seg.load_addr.is_none() && seg.name != "raw" {
+            continue;
         }
         let in_func = |a: u32| {
             image

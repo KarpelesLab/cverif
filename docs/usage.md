@@ -150,6 +150,26 @@ declares a range to be data; it is then left out of the total and listed as
 When the table itself is missing or not to be trusted, see
 [discovery.md](discovery.md).
 
+## Raw images: memory whose contents may change
+
+The bytes of a raw image are what memory holds when a function is entered only
+where they cannot change: code, objects the source defines or declares `const`,
+and data no source object claims (string literals, the compiler's tables). An
+object the source declares without `const` (defined there or only declared
+`extern`), or `volatile`, and an object the symbol table puts in a writable
+section (`nm` types `d`, `b`, `c`, `g`, `s`) unless the source defines it
+`const`, have unknown contents at function entry, as initialised data of an ELF
+file does: a configuration word in flash that the firmware reprograms, or a
+calibration value that differs per device, is proved for any value, not only
+the image's. Its bytes are still compared with the source's initialiser, and
+count as data where a proved path reads them.
+
+`--unknown <start>-<end>` (hex, end exclusive, repeatable) declares any other
+range to be such memory: its contents are unknown to every proof, and its bytes
+are listed as *declared*, like those of `--data`. On an object the source
+defines `const` that is a difference: the source says its value is its
+initialiser.
+
 ## The core
 
 Machine code is verified for the core it runs on: an instruction that core does not
@@ -293,6 +313,7 @@ binary is being checked.
 | `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
+| `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
 | `--cpu`, `--fpu` | [The core](#the-core) |
 | `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |

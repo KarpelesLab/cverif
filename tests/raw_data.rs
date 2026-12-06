@@ -4,7 +4,10 @@
 //! - a constant object at address 0 (a vector table) does not make the source read memory
 //!   through any pointer with a small constant offset as if it were that constant object
 //!   (issue #57: a false MISMATCH, and a wrong proof of code that keeps a value across a call
-//!   that may change it).
+//!   that may change it);
+//! - an object the source declares without `const`, or only `extern`, or that the symbol
+//!   table puts in a writable section, has unknown contents (issue #58: code was proved for
+//!   the image's value only); `Image::set_unknown` (`--unknown`) does the same for a range.
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -274,6 +277,98 @@ fn constant_object_at_address_zero_mutants() {
                     matches!(s, Status::Mismatch(_)),
                     "{tag} {what}: wrong binary not rejected:\n{}",
                     describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// Issue #58: a word in flash that the firmware itself may reprogram, deliberately not
+/// `const`, read with a default for the erased value.
+const SETTING: &str = "#include <stdint.h>
+uint32_t setting __attribute__((section(\".setting\"))) = 0x00001234u;
+
+uint32_t get_setting(void)
+{
+    uint32_t v = setting;
+    if (v == 0xffffffffu)
+        return 0x10;
+    return v & 0xffffu;
+}
+";
+
+const LD_SETTING: &str = "MEMORY { ROM (rx) : ORIGIN = 0, LENGTH = 16K }
+SECTIONS { .text : { *(.text*) } > ROM  .setting 0x1000 : { *(.setting) } > ROM }
+";
+
+#[test]
+fn contents_of_objects_that_may_change() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("setting");
+    let good = asm(&d, "setting", SETTING);
+    let test = "\tbeq\t.L1\n";
+    assert!(good.contains(test), "GCC's code changed:\n{good}");
+    // No default for the erased word: right for the value in the image only.
+    let wrong = good.replace(test, "");
+    let defined = SETTING.to_string();
+    let declared = SETTING.replace(
+        "uint32_t setting __attribute__((section(\".setting\"))) = 0x00001234u;",
+        "extern uint32_t setting;",
+    );
+    let declared_const = declared.replace("extern uint32_t", "extern const uint32_t");
+    let defined_const = SETTING.replace("uint32_t setting", "const uint32_t setting");
+    assert!(declared != defined && declared_const != declared && defined_const != defined);
+    for (tag, text, good_binary) in [("good", &good, true), ("wrong", &wrong, false)] {
+        let l = link(&d, tag, LD_SETTING, &[("main.s", text)]);
+        // (`nm` types the object D: GCC makes the section of an object that is not `const`
+        // writable.)
+        assert!(l.nm.contains(" D setting"), "{}", l.nm);
+        let typed_r = retype(&l.nm, "setting", "R");
+        let cases: Vec<(&str, Image, &str, bool)> = vec![
+            // The source may change it: any value.
+            ("defined, typed D", raw(&l, &l.nm), &defined, false),
+            ("defined, typed R", raw(&l, &typed_r), &defined, false),
+            ("declared, typed D", raw(&l, &l.nm), &declared, false),
+            ("declared, typed R", raw(&l, &typed_r), &declared, false),
+            // The table says the section is writable.
+            ("declared const, typed D", raw(&l, &l.nm), &declared_const, false),
+            ("ELF, defined", elf(&l), &defined, false),
+            // Constant, in read-only memory: the image's value.
+            ("declared const, typed R", raw(&l, &typed_r), &declared_const, true),
+            ("defined const, typed D", raw(&l, &l.nm), &defined_const, true),
+            // ... unless the user says otherwise.
+            (
+                "declared const, typed R, --unknown",
+                {
+                    let mut i = raw(&l, &typed_r);
+                    assert!(i.set_unknown(0x1000, 0x1004));
+                    i
+                },
+                &declared_const,
+                false,
+            ),
+        ];
+        for (what, image, src, fixed) in cases {
+            let r = check(image, &d, &[("main.c", src)]);
+            let s = status(&r, "get_setting");
+            if good_binary || fixed {
+                assert_eq!(*s, Status::Proved, "{tag} {what}:\n{}", describe(&r));
+            } else {
+                assert!(
+                    matches!(s, Status::Mismatch(_)),
+                    "{tag} {what}: wrong binary not rejected:\n{}",
+                    describe(&r)
+                );
+            }
+            // Both paths are proved where the value may be anything.
+            if good_binary && !fixed {
+                assert!(
+                    r.src.0 == r.src.1,
+                    "{tag} {what}: a path left unproved ({} of {})",
+                    r.src.0,
+                    r.src.1
                 );
             }
         }

@@ -95,6 +95,11 @@ pub struct Image {
     /// Constant-time marks carried by the symbol table (`ct`, `secret` after a name), each
     /// checked against the image's own symbols (see [`crate::inputs::Tag`]).
     pub tags: Vec<crate::inputs::SymTag>,
+    /// Addresses of objects that a symbol table puts in a writable section although the
+    /// image's own segment there is read-only (an `nm` listing of a raw image: its types `d`,
+    /// `b`, ... against `r`).  Their contents may change, unless the source defines them
+    /// `const` (see `verify::unknown_objects`).
+    pub(crate) changing: Vec<u32>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -903,6 +908,57 @@ impl Image {
             });
         }
         Some(img)
+    }
+
+    /// Take the bytes [lo, hi) of the image to be memory whose contents are not known when a
+    /// function is entered: the part of each read-only segment they cover becomes a writable
+    /// data segment of its own, as initialised data of an ELF file is.  The bytes are then the
+    /// initial value of the memory only (compared with the source's initialisers like other
+    /// data), and no proof relies on them.  Returns whether anything changed.
+    ///
+    /// This only takes away knowledge: a proof that holds for any contents of the range holds
+    /// for the image's.  Code in the range is code no more (it is data that may change).
+    pub fn set_unknown(&mut self, lo: u32, hi: u32) -> bool {
+        let meets = |s: &Segment| {
+            !s.writable && (s.addr as u64) < hi as u64 && (lo as u64) < s.addr as u64 + s.data.len() as u64
+        };
+        if lo >= hi || !self.segments.iter().any(meets) {
+            return false;
+        }
+        let mut out = Vec::with_capacity(self.segments.len() + 2);
+        for s in std::mem::take(&mut self.segments) {
+            let end = s.addr as u64 + s.data.len() as u64;
+            let (a, b) = ((lo as u64).max(s.addr as u64), (hi as u64).min(end));
+            if !meets(&s) {
+                out.push(s);
+                continue;
+            }
+            let piece = |from: u64, to: u64, rw: bool| Segment {
+                name: s.name.clone(),
+                addr: from as u32,
+                data: s.data[(from - s.addr as u64) as usize..(to - s.addr as u64) as usize].to_vec(),
+                writable: rw || s.writable,
+                exec: s.exec && !rw,
+                load_addr: s.load_addr.map(|l| l + (from as u32 - s.addr)),
+            };
+            for (from, to, rw) in [(s.addr as u64, a, false), (a, b, true), (b, end, false)] {
+                if from < to {
+                    out.push(piece(from, to, rw));
+                }
+            }
+        }
+        out.sort_by_key(|s| s.addr);
+        self.segments = out;
+        // (Relocations name their segment by its index: find it again from the place.)
+        for r in &mut self.undef_relocs.0 {
+            if let Some(i) =
+                (self.segments.iter()).position(|s| r.p >= s.addr && ((r.p - s.addr) as usize) < s.data.len())
+            {
+                r.off = (r.p - self.segments[i].addr) as usize;
+                r.seg = i;
+            }
+        }
+        true
     }
 }
 

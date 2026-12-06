@@ -65,6 +65,9 @@ OPTIONS:
                            Without a link map nothing says what the bytes outside the functions
                            are: they count as unproved unless a proved path reads them or they
                            match the source's data.  Declared ranges are listed, not counted
+    --unknown <HEX>-<HEX>  Declare an address range (end exclusive) to be data whose contents may
+                           change (a setting the firmware reprograms, a per-device value): code
+                           is proved for any contents, not the image's.  Listed like --data
     --load <FILE>@<HEX>    A further memory image (raw at the address, HEX or S-record); may be repeated
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
@@ -226,6 +229,7 @@ struct Args {
     dump_binary: Vec<String>,
     full: bool,
     data: Vec<(u32, u32)>,
+    unknown: Vec<(u32, u32)>,
     discover: bool,
     dopts: cverif::discover::Options,
     emit_symbols: Option<PathBuf>,
@@ -298,6 +302,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         dump_binary: Vec::new(),
         full: false,
         data: Vec::new(),
+        unknown: Vec::new(),
         discover: false,
         dopts: Default::default(),
         emit_symbols: None,
@@ -404,15 +409,19 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--no-vectors" => a.dopts.no_vectors = true,
             "--vectors" => a.dopts.vectors = Some(hex_arg(it.next(), "--vectors")?),
             "--emit-symbols" => a.emit_symbols = Some(it.next().ok_or("--emit-symbols needs a file name")?.into()),
-            "--data" => {
-                let v = it.next().ok_or("--data needs a range")?;
+            "--data" | "--unknown" => {
+                let v = it.next().ok_or(format!("{arg} needs a range"))?;
                 let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
                 let range = v
                     .split_once('-')
                     .and_then(|(lo, hi)| Some((hex(lo)?, hex(hi)?)))
                     .filter(|(lo, hi)| lo < hi)
-                    .ok_or("--data needs a range of hex addresses: START-END")?;
-                a.data.push(range);
+                    .ok_or(format!("{arg} needs a range of hex addresses: START-END"))?;
+                if arg == "--data" {
+                    a.data.push(range);
+                } else {
+                    a.unknown.push(range);
+                }
             }
             "--base" => {
                 let v = it.next().ok_or("--base needs an address")?;
@@ -648,6 +657,12 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     set_core(&mut image, a.cpu.as_deref(), a.fpu.as_deref())?;
     for &(lo, hi) in &a.data {
         image.set_aside.push((lo, hi, "declared by the user (--data)".into()));
+    }
+    for &(lo, hi) in &a.unknown {
+        image.set_unknown(lo, hi);
+        image
+            .set_aside
+            .push((lo, hi, "declared by the user (--unknown)".into()));
     }
     let mut discovery: Option<cverif::discover::Discovery> = None;
     if a.discover && a.sources.is_empty() {

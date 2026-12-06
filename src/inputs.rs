@@ -193,6 +193,9 @@ pub struct SymInfo {
     pub contributions: Vec<Contribution>,
     /// Constant-time marks of the lines of an `nm` table.
     pub tags: Vec<SymTag>,
+    /// Addresses of the objects an `nm` table places in a writable section (types `d`, `b`,
+    /// `c`, `g`, `s`; see [`Image::changing`]).
+    pub(crate) writable_objects: Vec<u32>,
 }
 
 impl SymInfo {
@@ -216,6 +219,7 @@ impl SymInfo {
         self.sections.extend(other.sections);
         self.contributions.extend(other.contributions);
         self.tags.extend(other.tags);
+        self.writable_objects.extend(other.writable_objects);
     }
 }
 
@@ -493,6 +497,9 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 tag,
                 line: ln + 1,
             });
+        }
+        if kind == SymKind::Object && matches!(class.to_ascii_lowercase(), 'd' | 'b' | 'c' | 'g' | 's') {
+            info.writable_objects.push(addr);
         }
         info.symbols.push(Symbol {
             name: name.to_string(),
@@ -926,6 +933,9 @@ pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image
     }
     img.segments.sort_by_key(|s| s.addr);
     img.symbols = info.symbols.clone();
+    img.changing = info.writable_objects.clone();
+    img.changing.sort_unstable();
+    img.changing.dedup();
     img.soft_bounds = info.contributions.is_empty();
     img.finish();
     Ok(img)
