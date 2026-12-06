@@ -84,6 +84,34 @@ pub struct Terms {
     shifted: FxHashMap<T, (T, u8)>,
     /// Inputs known to be multiples of `2^n` (the entry stack pointer under the AAPCS).
     aligned_syms: FxHashMap<u32, u8>,
+    /// The buffer of the last sum built, for the next one (see `sum_buf`).
+    sum_spare: Vec<(T, u64)>,
+}
+
+/// A linear form `sum(coeff * term) + k` as stored in a term (see `Terms::lin_view`): the
+/// terms of a sum, or a single term with coefficient 1, coefficients negated if `neg`.
+struct LinView<'a> {
+    ts: &'a [(T, u64)],
+    single: Option<T>,
+    neg: bool,
+    k: u64,
+}
+
+impl LinView<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        if self.single.is_some() { 1 } else { self.ts.len() }
+    }
+
+    /// The `i`-th (term, coefficient), in increasing order of terms.
+    #[inline]
+    fn term(&self, i: usize) -> (T, u64) {
+        let (t, c) = match self.single {
+            Some(t) => (t, 1),
+            None => self.ts[i],
+        };
+        (t, if self.neg { c.wrapping_neg() } else { c })
+    }
 }
 
 /// Open-addressing hash set of term ids, each slot with the hash of its term: the terms
@@ -173,6 +201,7 @@ impl Terms {
             extracts: FxHashMap::default(),
             shifted: FxHashMap::default(),
             aligned_syms: FxHashMap::default(),
+            sum_spare: Vec::new(),
         }
     }
 
@@ -243,10 +272,37 @@ impl Terms {
         assert!(w == wb, "ill-formed term: {op} of a {w}-bit and a {wb}-bit value");
     }
 
+    /// The hash a node is interned under.  (A sum's is computed from its parts, so that
+    /// `intern_sum` can look one up before it makes the node.)
+    fn node_hash(n: &Node, w: u8) -> u64 {
+        match n {
+            Node::Sum(ts, k) => Self::sum_hash(ts, *k, w),
+            _ => crate::fxhash::hash(&(n, w)),
+        }
+    }
+
+    fn sum_hash(ts: &[(T, u64)], k: u64, w: u8) -> u64 {
+        crate::fxhash::hash(&(u8::MAX, ts, k, w))
+    }
+
+    /// `intern(Node::Sum(ts, k), w)`, without making the node when it exists.
+    #[track_caller]
+    fn intern_sum(&mut self, ts: &[(T, u64)], k: u64, w: u8) -> T {
+        let h = Self::sum_hash(ts, k, w);
+        let found = self.map.find(h, |t| {
+            let e = &self.nodes[t as usize];
+            e.1 == w && matches!(&e.0, Node::Sum(ts2, k2) if *k2 == k && **ts2 == *ts)
+        });
+        match found {
+            Ok(t) => t,
+            Err(_) => self.intern(Node::Sum(ts.into(), k), w),
+        }
+    }
+
     #[track_caller]
     fn intern(&mut self, n: Node, w: u8) -> T {
         assert!((1..=64).contains(&w), "ill-formed term: a value of {w} bits");
-        let h = crate::fxhash::hash(&(&n, w));
+        let h = Self::node_hash(&n, w);
         match self.map.find(h, |t| {
             let e = &self.nodes[t as usize];
             e.1 == w && e.0 == n
@@ -352,9 +408,28 @@ impl Terms {
     }
 
     #[track_caller]
-    pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, mut k: u64) -> T {
+    pub fn mk_sum(&mut self, w: u8, mut terms: Vec<(T, u64)>, k: u64) -> T {
+        let r = self.mk_sum_in(w, &mut terms, k);
+        // (Its buffer is kept for the next sum: see `sum_buf`.)
+        if terms.capacity() > self.sum_spare.capacity() {
+            self.sum_spare = terms;
+        }
+        r
+    }
+
+    /// An empty buffer for the terms of a sum, as `mk_sum` left one (most terms built are
+    /// sums: this saves an allocation each).
+    fn sum_buf(&mut self) -> Vec<(T, u64)> {
+        let mut v = std::mem::take(&mut self.sum_spare);
+        v.clear();
+        v
+    }
+
+    /// `mk_sum`, leaving `terms` to the caller (its contents are not specified).
+    #[track_caller]
+    fn mk_sum_in(&mut self, w: u8, terms: &mut Vec<(T, u64)>, mut k: u64) -> T {
         let m = mask(w);
-        for &(t, _) in &terms {
+        for &(t, _) in terms.iter() {
             self.same_width("sum", w, t);
         }
         // Flatten operands that are themselves sums or constants.
@@ -362,7 +437,7 @@ impl Terms {
             matches!(self.node(t), Node::Sum(..) | Node::Const(_)) || (w > 1 && matches!(self.node(t), Node::Not(_)))
         }) {
             let mut flat = Vec::with_capacity(terms.len() + 4);
-            for (t, c) in terms {
+            for &(t, c) in terms.iter() {
                 match self.node(t) {
                     // In a sum, `~x` is `-x - 1` (two's complement, any width; no side
                     // condition): `a + ~b` and `a - b - 1` are one term.
@@ -380,11 +455,11 @@ impl Terms {
                     _ => flat.push((t, c)),
                 }
             }
-            terms = flat;
+            *terms = flat;
         }
         terms.sort_unstable_by_key(|x| x.0);
         // Like terms combined, in place.
-        let mut out = terms;
+        let out = terms;
         let mut j = 0;
         for i in 0..out.len() {
             let (t, c) = out[i];
@@ -405,14 +480,14 @@ impl Terms {
             return out[0].0;
         }
         if w == 64
-            && let Some(r) = self.split_words(&out, k)
+            && let Some(r) = self.split_words(out, k)
         {
             return r;
         }
-        if let Some(r) = self.carry_chain(w, &out, k) {
+        if let Some(r) = self.carry_chain(w, out, k) {
             return r;
         }
-        if let Some(r) = self.sum_zext_rules(w, &out, k) {
+        if let Some(r) = self.sum_zext_rules(w, out, k) {
             return r;
         }
         if out.len() >= 2 {
@@ -583,7 +658,7 @@ impl Terms {
                 return self.concat(h, l);
             }
         }
-        let t = self.intern(Node::Sum(out.clone().into_boxed_slice(), k), w);
+        let t = self.intern_sum(out, k, w);
         if out.len() == 2
             && k == 0
             && let Some(r) = self.magic_extract(t, 0, w)
@@ -914,7 +989,9 @@ impl Terms {
             Node::Sum(ts, _) => ts.len(),
             _ => 1,
         };
-        let mut ta = Vec::with_capacity(n(a) + n(b));
+        let len = n(a) + n(b);
+        let mut ta = self.sum_buf();
+        ta.reserve(len);
         let ka = self.linear_into(a, &mut ta);
         let kb = self.linear_into(b, &mut ta);
         self.mk_sum(w, ta, ka.wrapping_add(kb))
@@ -955,10 +1032,11 @@ impl Terms {
         {
             return r;
         }
-        let (ta, ka) = self.linear(a);
-        let ta = (ta.into_iter())
-            .map(|(t, x)| self.rounded_summand(w, t, x.wrapping_mul(c)))
-            .collect();
+        let mut ta = self.sum_buf();
+        let ka = self.linear_into(a, &mut ta);
+        for e in ta.iter_mut() {
+            *e = self.rounded_summand(w, e.0, e.1.wrapping_mul(c));
+        }
         self.mk_sum(w, ta, ka.wrapping_mul(c))
     }
 
@@ -991,6 +1069,55 @@ impl Terms {
         if a == b {
             return Some(0);
         }
+        // The same steps on the forms as they are stored, without copying them (this is asked
+        // millions of times, mostly of memory addresses): both are lists sorted by term, so the
+        // difference is a merge of the two, each term's coefficients summed.  (A form not
+        // sorted, which `mk_sum` never makes, takes the steps below.)
+        let w = self.width(a);
+        let m = mask(w);
+        if let (Some(va), Some(vb)) = (self.lin_view(a, w), self.lin_view(b, w)) {
+            let (mut i, mut j) = (0, 0);
+            let (na, nb) = (va.len(), vb.len());
+            let mut nonzero = false;
+            let mut rules = false;
+            while i < na || j < nb {
+                let ta = if i < na { va.term(i).0 } else { T::MAX };
+                let tb = if j < nb { vb.term(j).0 } else { T::MAX };
+                let t = if i < na && (j >= nb || ta <= tb) { ta } else { tb };
+                let mut c = 0u64;
+                while i < na && va.term(i).0 == t {
+                    c = c.wrapping_add(va.term(i).1);
+                    i += 1;
+                }
+                while j < nb && vb.term(j).0 == t {
+                    c = c.wrapping_sub(vb.term(j).1);
+                    j += 1;
+                }
+                if c & m != 0 {
+                    nonzero = true;
+                    if matches!(
+                        self.node(t),
+                        Node::ZExt(_) | Node::SExt(_) | Node::Extract(..) | Node::Concat(..) | Node::Not(_)
+                    ) {
+                        rules = true;
+                        break;
+                    }
+                }
+            }
+            if !nonzero {
+                return Some(va.k.wrapping_sub(vb.k) & m);
+            }
+            if !rules {
+                return None;
+            }
+            let d = self.sub(a, b);
+            return self.as_const(d);
+        }
+        self.const_diff_copied(a, b)
+    }
+
+    /// `const_diff` on copies of the linear forms (for forms not sorted by term).
+    fn const_diff_copied(&mut self, a: T, b: T) -> Option<u64> {
         let w = self.width(a);
         let m = mask(w);
         let flat = |tm: &Terms, t: T| -> (Vec<(T, u64)>, u64) {
@@ -1032,6 +1159,25 @@ impl Terms {
         }
         let d = self.sub(a, b);
         self.as_const(d)
+    }
+
+    /// The linear form of `t` as `const_diff` reads it (`~x` as `-x - 1` above one bit), seen
+    /// where it is stored; None if its terms are not sorted by id.
+    fn lin_view(&self, t: T, w: u8) -> Option<LinView<'_>> {
+        let (t, neg) = match *self.node(t) {
+            Node::Not(x) if w > 1 => (x, true),
+            _ => (t, false),
+        };
+        let (ts, single, k): (&[(T, u64)], Option<T>, u64) = match self.node(t) {
+            Node::Const(v) => (&[], None, *v),
+            Node::Sum(ts, k) => (ts, None, *k),
+            _ => (&[], Some(t), 0),
+        };
+        if !ts.is_sorted_by_key(|x| x.0) {
+            return None;
+        }
+        let k = if neg { k.wrapping_add(1).wrapping_neg() } else { k };
+        Some(LinView { ts, single, neg, k })
     }
 
     #[track_caller]
@@ -2211,7 +2357,7 @@ impl Terms {
     /// either operator).
     /// A complement may be a `Not` node or, for arithmetic, the sum `-x - 1`.
     fn masked_by_complements(&mut self, a: T, b: T) -> bool {
-        let (Node::And(p, q), Node::And(r, s)) = (self.node(a).clone(), self.node(b).clone()) else {
+        let (&Node::And(p, q), &Node::And(r, s)) = (self.node(a), self.node(b)) else {
             return false;
         };
         let w = self.width(a);
@@ -2237,7 +2383,7 @@ impl Terms {
     ///   (where v == w it is v, otherwise it is u), so it is rebuilt with u the operand of
     ///   largest id.
     fn xor_of_ands(&mut self, a: T, b: T) -> Option<T> {
-        let (Node::And(x1, y1), Node::And(x2, y2)) = (self.node(a).clone(), self.node(b).clone()) else {
+        let (&Node::And(x1, y1), &Node::And(x2, y2)) = (self.node(a), self.node(b)) else {
             return None;
         };
         for (p, q, r, s) in [(x1, y1, x2, y2), (x1, y1, y2, x2), (y1, x1, x2, y2), (y1, x1, y2, x2)] {
@@ -3044,12 +3190,16 @@ impl Terms {
             return self.tru();
         }
         // Canonical form: (non-constant linear part) == constant.
-        let (ta, ka) = self.linear(a);
-        let (tb, kb) = self.linear(b);
-        let mut ts = ta;
-        ts.extend(tb.into_iter().map(|(t, c)| (t, c.wrapping_neg())));
+        let mut ts = self.sum_buf();
+        let ka = self.linear_into(a, &mut ts);
+        let from = ts.len();
+        let kb = self.linear_into(b, &mut ts);
+        for t in &mut ts[from..] {
+            t.1 = t.1.wrapping_neg();
+        }
         let d = self.mk_sum(w, ts, ka.wrapping_sub(kb));
-        let (mut ts, mut k) = self.linear(d);
+        let mut ts = self.sum_buf();
+        let mut k = self.linear_into(d, &mut ts);
         if ts.is_empty() {
             return self.boolean(k == 0);
         }
@@ -3236,7 +3386,7 @@ impl Terms {
             }
             _ => {}
         }
-        if let (Node::ZExt(x), Some(c)) = (self.node(a).clone(), self.as_const(b)) {
+        if let (&Node::ZExt(x), Some(c)) = (self.node(a), self.as_const(b)) {
             let wx = self.width(x);
             if c > mask(wx) {
                 return self.tru();
@@ -3246,7 +3396,7 @@ impl Terms {
         }
         // floor(x / d) < c  <=>  x < c * d  (unsigned, d >= 1, c >= 2 here); always true when
         // c * d exceeds every value of x.
-        if let (Node::UDiv(x, dv), Some(c)) = (self.node(a).clone(), self.as_const(b))
+        if let (&Node::UDiv(x, dv), Some(c)) = (self.node(a), self.as_const(b))
             && let Some(d) = self.as_const(dv)
             && d >= 1
         {
@@ -3257,7 +3407,7 @@ impl Terms {
             let k = self.konst(w, cd as u64);
             return self.ult(x, k);
         }
-        if let (Node::ZExt(x), Node::ZExt(y)) = (self.node(a).clone(), self.node(b).clone())
+        if let (&Node::ZExt(x), &Node::ZExt(y)) = (self.node(a), self.node(b))
             && self.width(x) == self.width(y)
         {
             return self.ult(x, y);
@@ -3299,7 +3449,7 @@ impl Terms {
             }
             _ => {}
         }
-        if let (Node::SExt(x), Node::SExt(y)) = (self.node(a).clone(), self.node(b).clone())
+        if let (&Node::SExt(x), &Node::SExt(y)) = (self.node(a), self.node(b))
             && self.width(x) == self.width(y)
         {
             return self.slt(x, y);
@@ -3482,7 +3632,7 @@ impl Terms {
         // of the constants: c1 && c2 never both hold, hence
         //   ite(c1, a, ite(c2, b, r)) == ite(c2, b, ite(c1, a, r)).
         if let Node::Ite(c2, b2, r2) = *self.node(b)
-            && let (Node::Eq(l1, k1), Node::Eq(l2, k2)) = (self.node(c).clone(), self.node(c2).clone())
+            && let (&Node::Eq(l1, k1), &Node::Eq(l2, k2)) = (self.node(c), self.node(c2))
             && l1 == l2
             && let (Some(k1), Some(k2)) = (self.as_const(k1), self.as_const(k2))
             && k2 < k1
@@ -3605,6 +3755,9 @@ impl Terms {
         loads: bool,
     ) -> T {
         let mut stack = vec![(t, false)];
+        // (The operands of the node at hand, in a buffer of the whole walk; the node itself
+        // is copied only where it is rebuilt.)
+        let mut kids: Vec<T> = Vec::new();
         while let Some((x, ready)) = stack.pop() {
             if memo.contains_key(&x) {
                 continue;
@@ -3613,11 +3766,12 @@ impl Terms {
                 memo.insert(x, v);
                 continue;
             }
-            let (node, w) = (self.node(x).clone(), self.width(x));
-            let kids: Vec<T> = match &node {
-                Node::Load(_, a) if loads => vec![*a],
-                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => Vec::new(),
-                Node::Sum(ts, _) => ts.iter().map(|p| p.0).collect(),
+            let w = self.width(x);
+            kids.clear();
+            match self.node(x) {
+                Node::Load(_, a) if loads => kids.push(*a),
+                Node::Const(_) | Node::Sym(_) | Node::Load(..) | Node::Fp(..) | Node::Fma(..) => {}
+                Node::Sum(ts, _) => kids.extend(ts.iter().map(|p| p.0)),
                 Node::Mul(a, b)
                 | Node::UDiv(a, b)
                 | Node::SDiv(a, b)
@@ -3630,10 +3784,10 @@ impl Terms {
                 | Node::Eq(a, b)
                 | Node::Ult(a, b)
                 | Node::Slt(a, b)
-                | Node::Concat(a, b) => vec![*a, *b],
-                Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Clz(a) => vec![*a],
-                Node::Ite(c, a, b) => vec![*c, *a, *b],
-            };
+                | Node::Concat(a, b) => kids.extend([*a, *b]),
+                Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Clz(a) => kids.push(*a),
+                Node::Ite(c, a, b) => kids.extend([*c, *a, *b]),
+            }
             if !ready && !kids.is_empty() {
                 stack.push((x, true));
                 stack.extend(kids.iter().filter(|k| !memo.contains_key(k)).map(|&k| (k, false)));
@@ -3643,6 +3797,7 @@ impl Terms {
                 memo.insert(x, x);
                 continue;
             }
+            let node = self.node(x).clone();
             let m = |k: &T| memo[k];
             let r = match &node {
                 Node::Load(mem, a) if loads => self.load(*mem, m(a), w / 8),
@@ -4027,7 +4182,13 @@ mod tests {
             };
             let a = pick(&mut tm);
             let b = pick(&mut tm);
+            // (The merge of the forms as stored answers as the walk over copies of them does,
+            // and builds the same terms.)
+            let copied = tm.const_diff_copied(a, b);
+            let made = tm.len();
             let fast = tm.const_diff(a, b);
+            assert_eq!(fast, copied, "{} - {}", tm.show(a), tm.show(b));
+            assert_eq!(tm.len(), made, "{} - {}", tm.show(a), tm.show(b));
             let d = tm.sub(a, b);
             assert_eq!(fast, tm.as_const(d), "{} - {}", tm.show(a), tm.show(b));
             found += fast.is_some() as u32;
