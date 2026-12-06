@@ -42,7 +42,11 @@ the object named in the map; build with `-ffunction-sections -fdata-sections`
 for a map to name statics at all). A local symbol of a file that is none of
 the sources given is never taken for a static of the sources: a static
 function the compiler inlined everywhere in its own file is reported as having
-no code, not compared with another file's static of the same name. With a bare `nm` listing, objects are told
+no code, not compared with another file's static of the same name. Nor is a
+local symbol of one source's file taken for another source's global of that
+name: a global that `--gc-sections` discarded, next to a `static` copy a
+header gives another file, is reported as having no code while the copy is
+compared with the binary's function. With a bare `nm` listing, objects are told
 apart by their initial contents and functions by proving which candidate is
 which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
 A function defined `__attribute__((weak))` in one source (a library's default

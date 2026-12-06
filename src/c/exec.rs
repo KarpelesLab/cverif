@@ -381,6 +381,17 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             _ => Err(addrs),
         }
     };
+    // A local symbol the image records as another unit's of the program is that unit's
+    // static, never the external-linkage definition of `unit` (OneKey's
+    // `is_ethereum_slip44`: the global of `ethereum_networks.c`, discarded by
+    // `--gc-sections`, and the static copy a header gives another unit, which the binary
+    // has).  Leaving it out can only leave the definition without code in the image (how
+    // it is then reported), never compare it with code it is not.  A local symbol of the
+    // definition's own unit, or of a file that is none of the units (the partitions of
+    // link-time optimisation, which localises functions), may still be it.
+    let others_static = |s: &crate::image::Symbol, unit: usize| -> bool {
+        !s.global && matches!(unit_of(s), Some(Some(u)) if u != unit)
+    };
     let mut out = Binding {
         funcs: Vec::new(),
         globals: Vec::new(),
@@ -391,10 +402,12 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             out.funcs.push(None);
             continue;
         }
+        let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;
         let cands: Vec<&crate::image::Symbol> = image
             .symbols
             .iter()
             .filter(|s| s.kind == SymKind::Func && (s.name == *f.name || strip_unique(&s.name, true) == &*f.name))
+            .filter(|s| f.is_static || !others_static(s, unit))
             .collect();
         let exact_global: Vec<&&crate::image::Symbol> =
             cands.iter().filter(|s| s.global && s.name == *f.name).collect();
@@ -405,7 +418,6 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         } else if cands.is_empty() {
             None
         } else {
-            let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;
             let rivals = prog
                 .funcs
                 .iter()
@@ -548,6 +560,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         } else {
             let cands: Vec<&crate::image::Symbol> = objects()
                 .filter(|s| s.name == *g.name || strip_unique(&s.name, false) == &*g.name)
+                .filter(|s| g.is_static || !others_static(s, unit))
                 .collect();
             let exact_global: Vec<&&crate::image::Symbol> =
                 cands.iter().filter(|s| s.global && s.name == *g.name).collect();

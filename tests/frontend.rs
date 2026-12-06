@@ -702,6 +702,94 @@ fn anonymous_members_in_positional_initializers() {
     assert!(r.data_issues.iter().any(|d| d.contains("items")), "{}", describe(&r));
 }
 
+/// Two definitions of one name among the sources (OneKey Classic 1S, issue #22): a global of
+/// one unit that `--gc-sections` discards, and a `static` copy a header gives another unit,
+/// which the binary has (a local symbol of that unit's file).  The static copy is compared
+/// with the binary's function and the global is reported without code, whatever the order of
+/// the units; with the global kept, both are compared with their own code.  A static copy
+/// that differs is a difference, and neither it nor its caller counts as resting only on
+/// proved functions.
+#[test]
+fn a_global_discarded_and_a_static_copy_of_the_same_name() {
+    let header = |delta: u32| {
+        format!(
+            "#include <stdbool.h>\n#include <stdint.h>\n\
+             static bool is_ethereum_slip44(uint32_t slip44) {{ switch (slip44) {{ case 60: case 61: case 1: return true; }} return false; }}\n\
+             __attribute__((noipa)) static int32_t ethereum_slip44_by_chain_id(uint32_t chain_id) {{\n\
+               switch (chain_id) {{ case 1: return 60 + {delta}; case 61: return 61; case 3: return 1; }} return -1; }}\n"
+        )
+    };
+    let _ = write("fw_nets/nets_onekey.h", &header(0));
+    let global = write(
+        "fw_nets/ethereum_networks.c",
+        "#include <stdbool.h>\n#include <stdint.h>\n\
+         bool is_ethereum_slip44(uint32_t slip44) { switch (slip44) { case 60: case 2: return true; } return false; }\n\
+         int32_t ethereum_slip44_by_chain_id(uint32_t chain_id) { switch (chain_id) { case 1: return 60; case 2: return 2; } return -1; }\n",
+    );
+    let user = |hdr: &str| {
+        format!(
+            "#include \"{hdr}\"\n\
+             volatile uint32_t sink;\n\
+             __attribute__((noinline)) int user(uint32_t c, uint32_t s) {{ sink = is_ethereum_slip44(s);\n\
+               return ethereum_slip44_by_chain_id(c) + is_ethereum_slip44(c + s); }}\n\
+             int main(void) {{ return user(sink, sink + 1); }}\n"
+        )
+    };
+    let user_c = write("fw_nets/user.c", &user("nets_onekey.h"));
+    let flags = ["-Os", "-fno-inline", "-ffunction-sections", "-Wl,--entry=main"];
+    let gc = [&flags[..], &["-Wl,--gc-sections"]].concat();
+    let Some(elf) = link(&[global.clone(), user_c.clone()], "fw_nets", &gc) else {
+        return;
+    };
+    for order in [[global.clone(), user_c.clone()], [user_c.clone(), global.clone()]] {
+        let r = check(&elf, &order, Default::default());
+        all_proved(&r, &format!("discarded global, {:?}", order[0].file_name()));
+        for f in ["is_ethereum_slip44", "ethereum_slip44_by_chain_id"] {
+            assert_eq!(
+                r.funcs.iter().filter(|g| g.name == f).count(),
+                1,
+                "{f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+    // The global kept: each definition with its own code.
+    let Some(elf) = link(&[global.clone(), user_c.clone()], "fw_nets_kept", &flags) else {
+        return;
+    };
+    let r = check(&elf, &[global.clone(), user_c.clone()], Default::default());
+    all_proved(&r, "kept global");
+    assert_eq!(
+        r.funcs.iter().filter(|g| g.name == "is_ethereum_slip44").count(),
+        2,
+        "{}",
+        describe(&r)
+    );
+    // The binary's static copy differs from the source's.
+    // (A file of the same name, as the image records statics by their file.)
+    let _ = write("fw_nets_other/nets_onekey.h", &header(1));
+    let other = write("fw_nets_other/user.c", &user("nets_onekey.h"));
+    // (Kept, the global of that name is proved: the name is not one that rests on proved
+    // functions only.)
+    for (tag, fl) in [("fw_nets_other", &gc), ("fw_nets_other_kept", &flags.to_vec())] {
+        let Some(elf) = link(&[global.clone(), other.clone()], tag, fl) else {
+            return;
+        };
+        let r = check(&elf, &[global.clone(), user_c.clone()], Default::default());
+        let fs: Vec<_> = (r.funcs.iter())
+            .filter(|f| f.name == "ethereum_slip44_by_chain_id")
+            .collect();
+        assert!(
+            fs.iter().any(|f| matches!(f.status, Status::Mismatch(_))),
+            "{tag}\n{}",
+            describe(&r)
+        );
+        assert!(fs.iter().all(|f| !f.unconditional), "{tag}\n{}", describe(&r));
+        let u = r.funcs.iter().find(|f| f.name == "user").unwrap();
+        assert!(!u.unconditional, "{tag}\n{}", describe(&r));
+    }
+}
+
 /// `__FILE_NAME__` (GCC 12, clang 9) is the base name of the file the token is in, a header
 /// included; `__BASE_FILE__` the main file; `__INCLUDE_LEVEL__` the depth of inclusion.  A
 /// binary built from other names is a mismatch: the strings are compared.
