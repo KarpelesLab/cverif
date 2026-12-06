@@ -144,7 +144,7 @@
 
 use super::*;
 use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
-use crate::c::exec::{CHAIN_SHIFT, CutSnap, Site, UNROLLED, cut_chain};
+use crate::c::exec::{CHAIN_SHIFT, CutSnap, Site, cut_chain};
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
@@ -206,9 +206,7 @@ impl Failure {
             Stop::Truncated(w) if w.contains("did not stabilise") => {
                 Failure::new("no-relation", format!("{w} ({place})"), rank)
             }
-            // (A path stopped going round a loop without a cut point again stands for one
-            // that would have run out of depth there: see `CExec::revisited`.)
-            Stop::Truncated(w) if w.contains("branch depth") || w.contains("too many paths") || w == UNROLLED => {
+            Stop::Truncated(w) if w.contains("branch depth") || w.contains("too many paths") => {
                 Failure::new("body-too-large", format!("{w} ({place})"), rank)
             }
             Stop::Truncated(w) => Failure::new("budget", format!("{w} ({place})"), rank),
@@ -5809,7 +5807,7 @@ fn attempt(
     let r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
-        && (w.contains("branch depth") || w.contains("too many paths") || w == UNROLLED)
+        && (w.contains("branch depth") || w.contains("too many paths"))
         && chains.crowded.borrow().len() < 2
     {
         chains.crowded.borrow_mut().push((fresh.clone(), cuts.clone()));
