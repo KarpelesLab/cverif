@@ -5028,8 +5028,19 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     // (World memory as it was, on both sides.)
                     m.mem.epoch = ev.epoch;
                 } else {
+                    // What the call cannot reach keeps the binary's own contents (equal to
+                    // the source's, which keeps its own: see `CExec::world_copy`).
+                    let kept: Vec<T> = (ev.kept.iter())
+                        .map(|&(a, n)| {
+                            let mut init = image_init(job.image, m.mem.epoch, None);
+                            ctx.mem_read(&m.mem, a, n, &mut init)
+                        })
+                        .collect();
                     m.mem.world.clear();
                     m.mem.epoch = ev.epoch + 1;
+                    for (&(a, n), v) in ev.kept.iter().zip(kept) {
+                        ctx.mem_write(&mut m.mem, a, n, v);
+                    }
                 }
                 m.mem.exposed = exposed_in_binary(&esc, ev);
                 k += 1;

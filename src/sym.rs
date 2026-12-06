@@ -2933,6 +2933,11 @@ pub struct Event {
     /// (`memcpy`, `memmove`, `memset`): world memory is not replaced at the call and the
     /// snapshot id stays.
     pub keeps_world: bool,
+    /// World memory that a call which otherwise may change any of it leaves as it was
+    /// (`memcpy`, `memmove`, `memset` into memory of the world cannot reach a `static` whose
+    /// address is never taken): (address, size) of each piece, which both sides hold after
+    /// the call as they did before it.
+    pub kept: Vec<(T, u8)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

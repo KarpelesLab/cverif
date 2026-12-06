@@ -55,7 +55,14 @@ memory or returned by an external function) does not point into an object with
 internal linkage whose address does not escape (it is taken at most into local
 pointers used to access the object), and an object with internal linkage that
 the program never writes and whose address it never takes keeps its initial
-value.
+value. A `memcpy`, `memmove` or `memset` writes only its destination range, which
+is inside one object: one into memory of the world leaves a `static` whose
+address does not escape as it was, and a local that its destination cannot point
+into (the destination was computed before the local's address was given away).
+No object wraps around the end of the address space or ends with its last byte
+(a pointer one past it compares greater than its elements): an access through a
+pointer, and the bytes from the pointer it was computed from to the access, stay
+below address 0xffffffff.
 
 A function with internal linkage that the program only ever calls directly may
 be specialised by the compiler to its callers: argument ranges propagated into

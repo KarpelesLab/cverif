@@ -2893,6 +2893,9 @@ pub struct CExec<'a> {
     /// The next event is a call of one of the C library's pure functions (see
     /// `PURE_WRITES_NOTHING`): it writes no memory at all.
     pending_pure: bool,
+    /// The next event is a call of `memcpy`, `memmove` or `memset` whose destination is
+    /// not in a local (see `world_copy`): (destination, length).
+    pending_world: Option<(T, T)>,
     /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
     /// the memory effect they are, instead of events: (number of events made before it,
     /// name, length).
@@ -3504,6 +3507,7 @@ impl<'a> CExec<'a> {
             pure_calls: Vec::new(),
             pending_range: None,
             pending_pure: false,
+            pending_world: None,
             inline_mem: Vec::new(),
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
@@ -3992,6 +3996,7 @@ impl<'a> CExec<'a> {
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        self.no_wrap(ctx, addr, size, root);
         self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
@@ -4013,10 +4018,58 @@ impl<'a> CExec<'a> {
         self.dyn_bounds(ctx, addr, size)?;
         self.not_const_object(ctx, addr, size);
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        self.no_wrap(ctx, addr, size, root);
         self.whole_object_access(ctx, addr, size, ty, root)?;
         let float = self.prog().is_float(ty);
         ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
+    }
+
+    /// An access of `size` bytes at `addr` through a pointer of unknown target, computed from
+    /// `root` by pointer arithmetic if that is known: the object it is in neither wraps
+    /// around the end of the address space nor ends with its last byte, as a condition for
+    /// defined behaviour.  A pointer one past the end of an object is valid and compares
+    /// greater than a pointer to any of its elements (C11 6.5.6p8, 6.5.8p5), so the object
+    /// ends below the last address; and pointer arithmetic stays within the object (C11
+    /// 6.5.6p8), so the bytes from `root` to the end of the access are all in it.  (Without
+    /// these, a counterexample put a structure at 0xfffffe80 that a member at offset 0x500
+    /// of it found at 0x380, and gave `memset` a byte at 0xffffffff to fill, which code that
+    /// compares the pointer with the end of the block rightly does not.)
+    fn no_wrap(&mut self, ctx: &mut Ctx, addr: T, size: u32, root: Option<T>) {
+        if size == 0 || ctx.region(addr).is_some() || ctx.tm.as_const(addr).is_some() {
+            return;
+        }
+        let top = 0xffff_ffffu64;
+        let push = |ctx: &mut Ctx, ok: T| {
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+        };
+        let diff = root
+            .filter(|&r| ctx.region(r).is_none())
+            .and_then(|r| Some((r, ctx.tm.const_diff(addr, r)? as u32 as i32 as i64)));
+        match diff {
+            // [root, addr + size) is in the object.
+            Some((r, d)) if d >= 0 && d + (size as i64) <= top as i64 => {
+                let lim = ctx.tm.konst(32, top - d as u64 - size as u64);
+                let ok = ctx.tm.ule(r, lim);
+                push(ctx, ok);
+            }
+            // [addr, root] is: `root` does not pass address zero going back to `addr`.
+            Some((r, d)) if d < 0 => {
+                let back = ctx.tm.konst(32, d.unsigned_abs());
+                let ok = ctx.tm.ule(back, r);
+                push(ctx, ok);
+                let lim = ctx.tm.konst(32, top - size as u64);
+                let ok = ctx.tm.ule(addr, lim);
+                push(ctx, ok);
+            }
+            _ => {
+                let lim = ctx.tm.konst(32, top.saturating_sub(size as u64));
+                let ok = ctx.tm.ule(addr, lim);
+                push(ctx, ok);
+            }
+        }
     }
 
     /// Modifying an object defined `const`, or a string literal, is undefined (C11 6.7.3p6,
@@ -5466,6 +5519,7 @@ impl<'a> CExec<'a> {
                         returns_twice: false,
                         fp: Default::default(),
                         keeps_world: false,
+                        kept: Vec::new(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -5516,6 +5570,7 @@ impl<'a> CExec<'a> {
                 returns_twice: false,
                 fp: Default::default(),
                 keeps_world: false,
+                kept: Vec::new(),
             });
             ret.map(|r| r.0)
         };
@@ -6209,6 +6264,10 @@ impl<'a> CExec<'a> {
                     let dst = vals[0].0;
                     if n > 0 {
                         self.not_const_object(ctx, dst, n as u32);
+                        if self.env.hosted && ctx.tm.width(dst) == 32 && ctx.region(dst).is_none() {
+                            let len = ctx.tm.konst(32, n);
+                            self.sealed_apart(ctx, dst, len);
+                        }
                     }
                     let name = match &*f.name {
                         "memset" => "memset",
@@ -6436,6 +6495,15 @@ impl<'a> CExec<'a> {
                     && ctx.region(vals[0].0).is_some()
                 {
                     self.pending_range = Some((vals[0].0, vals[2].0));
+                } else if self.env.hosted
+                    && (!opaque || library)
+                    && vals.len() == 3
+                    && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+                    && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
+                {
+                    // Into memory of the world: what it cannot reach keeps its value (see
+                    // `world_copy`).
+                    self.pending_world = Some((vals[0].0, vals[2].0));
                 }
                 // A pure function writes no memory at all (see `PURE_WRITES_NOTHING`).
                 if let Some(&(name, _)) = pure
@@ -6911,8 +6979,16 @@ impl<'a> CExec<'a> {
         if noreturn {
             self.pending_range = None;
             self.pending_pure = false;
+            self.pending_world = None;
         }
+        // A copy or fill into memory of the world: the statics it cannot reach, with their
+        // values now (see `world_copy`).
+        let kept = match self.pending_world {
+            Some((dst, n)) => self.world_copy(ctx, dst, n),
+            None => Vec::new(),
+        };
         let escaped = self.escapes(ctx, &args, k, noreturn);
+        self.pending_world = None;
         // A library function that writes only a local, or nothing at all: world memory is
         // what it was.  (The local is one of the objects the call can reach, which `escapes`
         // made unknown where the call may write it.)
@@ -6936,10 +7012,15 @@ impl<'a> CExec<'a> {
             returns_twice: false,
             fp: std::mem::take(&mut self.pending_fp),
             keeps_world,
+            kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
         });
         if !keeps_world {
             // The callee may have changed any world memory.
             self.mem.epoch += 1;
+            // But for what it cannot reach.
+            for (a, n, v) in kept {
+                ctx.mem_write(&mut self.mem, a, n, v);
+            }
         }
         ret.map(|r| r.0)
     }
@@ -7056,6 +7137,21 @@ impl<'a> CExec<'a> {
             _ if self.pending_pure && !noreturn => Some(None),
             _ => None,
         };
+        // A copy or fill into memory of the world writes only inside the object its
+        // destination points into (see `copy_range`), and a pointer that cannot point into a
+        // local (see `Ctx::may_point_into`: computed before anyone outside the function knew
+        // the local's address, and not from the address itself) points into another object:
+        // the local keeps every byte.
+        let untouched: Vec<T> = match self.pending_world {
+            Some((dst, _)) if !noreturn && !ctx.mentions_private(dst) => (self.escaped.iter().copied())
+                .filter(|b| {
+                    (self.mem.exposed.iter())
+                        .find(|x| x.base == *b)
+                        .is_none_or(|x| !ctx.may_point_into(dst, x))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.escaped.len() {
@@ -7151,6 +7247,7 @@ impl<'a> CExec<'a> {
                     ctx.mem_havoc(&mut self.mem, e.base, d.size, id, e.base);
                     continue;
                 }
+                let range = if untouched.contains(&e.base) { Some(None) } else { range };
                 if let Some(written) = range {
                     // Bytes outside [lo, hi) of the destination's object, and every byte of
                     // the other objects, keep the value they had (the same value on both
@@ -7205,6 +7302,97 @@ impl<'a> CExec<'a> {
                     off += n as u32;
                 }
             }
+        }
+        out
+    }
+
+    /// A call of `memcpy`, `memmove` or `memset` with destination `dst` of the world and
+    /// length `n` (see `pending_world`): the statics it leaves as they were (see
+    /// `sealed_apart`), with their values now, in pieces of at most four bytes: (address,
+    /// size, value).  Only the statics the functions being run name: the others are read
+    /// from memory after the call as before, which is never wrong.
+    fn world_copy(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Vec<(T, u8, T)> {
+        let mut out = Vec::new();
+        for (addr, size) in self.sealed_apart(ctx, dst, n) {
+            let mut off = 0;
+            while off < size {
+                let k: u8 = if size - off >= 4 && (addr + off) % 4 == 0 { 4 } else { 1 };
+                let a = ctx.tm.konst(32, (addr + off) as u64);
+                let v = self.read(ctx, a, k);
+                out.push((a, k, v));
+                off += k as u32;
+            }
+        }
+        out
+    }
+
+    /// The range [dst, dst + n) that `memcpy`, `memmove` or `memset` writes in memory of the
+    /// world: the conditions for defined behaviour it brings, and the statics the functions
+    /// being run name that it misses: (address, size).
+    ///
+    /// These functions write exactly the bytes [dst, dst + n) (C11 7.24.2.1, 7.24.2.2,
+    /// 7.24.6.1), which must lie inside the object `dst` points into (C11 7.24.1p1), and
+    /// call no function of the program.  A `static` whose address the program never takes
+    /// (`CEnv::sealed`, no local pointer holding it either) is not an object any pointer
+    /// points into: the range misses it (GCC's points-to analysis relies on it and keeps
+    /// such a static in a register across the call).  Nor does the range wrap around the
+    /// end of the address space: no object does (see `no_wrap`).
+    fn sealed_apart(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Vec<(u32, u32)> {
+        let top = ctx.tm.konst(32, 0xffff_ffff);
+        let room = ctx.tm.sub(top, dst);
+        let fits = ctx.tm.ule(n, room);
+        if ctx.tm.as_const(fits).is_none() && !ctx.ub.contains(&fits) {
+            ctx.ub.push(fits);
+        }
+        if ctx.region(dst).is_some() {
+            return Vec::new();
+        }
+        let p = self.prog();
+        let mut named: Vec<u32> = Vec::new();
+        fn walk(e: &Expr, out: &mut Vec<u32>) {
+            if let EK::Global(g) = e.kind
+                && !out.contains(&g)
+            {
+                out.push(g);
+            }
+            e.children().into_iter().for_each(|c| walk(c, out));
+        }
+        for f in &self.frames {
+            if let Some(b) = &p.funcs[f.func as usize].body {
+                b.exprs().for_each(|e| walk(e, &mut named));
+            }
+        }
+        named.sort_unstable();
+        let zero = ctx.tm.konst(32, 0);
+        let empty = ctx.tm.eq(n, zero);
+        let mut out = Vec::new();
+        for g in named {
+            let Some(&(addr, size)) = self.env.sealed.get(&g) else {
+                continue;
+            };
+            let gl = &p.globals[g as usize];
+            // (A static some local pointer holds is reachable through it.)
+            if gl.is_volatile
+                || p.is_volatile(gl.ty)
+                || size > 256
+                || out.len() >= 32
+                || self.env.holders.values().any(|gs| gs.contains(&g))
+            {
+                continue;
+            }
+            let base = ctx.tm.konst(32, addr as u64);
+            let d1 = ctx.tm.sub(dst, base);
+            let s1 = ctx.tm.konst(32, size as u64);
+            let in1 = ctx.tm.ult(d1, s1);
+            let d2 = ctx.tm.sub(base, dst);
+            let in2 = ctx.tm.ult(d2, n);
+            let any = ctx.tm.or(in1, in2);
+            let apart = ctx.tm.not(any);
+            let ok = ctx.tm.or(empty, apart);
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+            out.push((addr, size));
         }
         out
     }

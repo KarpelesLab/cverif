@@ -1413,3 +1413,80 @@ fn literal_copies() {
         }
     }
 }
+
+/// A `static` whose address the program never takes is reached by no pointer: GCC keeps it
+/// in a register across a `memcpy` into memory a pointer argument or another object
+/// designates (KeepKey's `tiny_msg_poll_and_buffer`, Trezor One's `msg_read_common`), and a
+/// local whose address a callee was given cannot be the destination of a copy through a
+/// pointer argument (KeepKey's `address_to_script_pubkey`): proved.  A static whose address
+/// is handed out, a destination obtained after the local's address was, and a static kept
+/// across a call of another unit are differences.
+#[test]
+fn copies_miss_what_no_pointer_reaches() {
+    let src = corpus("sealed.c");
+    for cc in ALL {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            // (Mutant 1 is a difference only where the compiler keeps the static, as GCC does.)
+            let mutants: &[(u32, &str)] = if cc.name == "clang" {
+                &[(2, "copied"), (3, "poll_sealed")]
+            } else {
+                &[(1, "poll_exposed"), (2, "copied"), (3, "poll_sealed")]
+            };
+            for &(m, victim) in mutants {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// No object wraps around the end of the address space or ends with its last byte:
+/// `memcpy` and `memset` written as loops that compare the pointer with the end of the
+/// block, checked against the C library's contract, are not given a block at 0xffffffff
+/// (they were a false difference); one that copies a byte too few is still a difference.
+#[test]
+fn objects_do_not_wrap_around() {
+    let src = corpus("wrap_use.c");
+    for cc in [&GCC_M0, &GCC_M4] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let build = |m: &str| {
+                let d = format!("-DMUTANT={m}");
+                let lib: &[&str] = &[opt, "-fno-builtin", "-fno-tree-loop-distribute-patterns", &d];
+                let units: [(&Cc, &str, &[&str]); 2] = [(cc, "wrap_use.c", &["-Os"]), (cc, "wrap_lib.c", lib)];
+                let image = link(&units);
+                check(&image, &src)
+            };
+            let r = build("0");
+            for name in ["memcpy", "memset"] {
+                assert!(
+                    !matches!(func(&r, name).status, Status::Mismatch(_)),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+            let r = build("1");
+            assert!(
+                matches!(func(&r, "memcpy").status, Status::Mismatch(_)),
+                "{what} mutant\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
