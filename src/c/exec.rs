@@ -6287,6 +6287,12 @@ impl<'a> CExec<'a> {
                     return Ok(dst);
                 }
             }
+            // A string literal copied, or formatted alone (see `literal_copy`).
+            "strcpy" | "sprintf" | "snprintf" if self.env.hosted => {
+                if let Some(r) = self.literal_copy(ctx, &f.name, &vals) {
+                    return Ok(r);
+                }
+            }
             // Library string functions on string literals have a value known at compile time.
             "strlen" if vals.len() == 1 => {
                 if let Some(s) = self.literal(ctx, vals[0].0)
@@ -6735,6 +6741,69 @@ impl<'a> CExec<'a> {
         true
     }
 
+    /// `strcpy(d, s)`, `sprintf(d, f)` and `snprintf(d, n, f)` with a format without
+    /// conversions, and the same with a format of `"%s"` and one more argument `s`, where `s`
+    /// (or `f`) is a string literal and `n` a constant: the bytes they write are known, and
+    /// this makes them the memory effect they are (as `memcpy` of a known length is), with the
+    /// result they return.  A compiler for a hosted implementation does: GCC copies the bytes
+    /// inline, or calls `strcpy` or `memcpy` (OneKey's `snprintf(dot_start + 6, 5, "%s", " CFX")`),
+    /// clang stores them; `verify::model_mem_call` and `verify::model_printf_call` give a
+    /// binary that calls the library the same effect.
+    ///
+    /// What they write (C11 7.24.2.3, 7.21.6.6, 7.21.6.5): the characters of the string and a
+    /// null character, `snprintf` only the first `n - 1` of them and the null character, and
+    /// nothing at all for `n` zero; they return the destination (`strcpy`) or the length of
+    /// the string (whatever `n` is).  `%s` without flags, width or precision converts the
+    /// characters as they are, and a format without `%` is copied as it is.  Writing into the
+    /// string literal is undefined (`not_const_object`).  None where the call is not one of
+    /// these: it is then an event.
+    fn literal_copy(&mut self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<T> {
+        let (dst, bound, fmt_at) = match (name, vals.len()) {
+            ("strcpy", 2) => (vals[0].0, None, None),
+            ("sprintf", 2 | 3) => (vals[0].0, None, Some(1)),
+            ("snprintf", 3 | 4) => (vals[0].0, Some(ctx.tm.as_const(vals[1].0)?), Some(2)),
+            _ => return None,
+        };
+        let text: &[u8] = match fmt_at {
+            None => c_str(self.literal(ctx, vals[1].0)?)?,
+            Some(at) => match (c_str(self.literal(ctx, vals[at].0)?)?, vals.len() - at) {
+                (b"%s", 2) => c_str(self.literal(ctx, vals[at + 1].0)?)?,
+                (f, 1) if !f.contains(&b'%') => f,
+                _ => return None,
+            },
+        };
+        let len = text.len() as u64;
+        let copied = match bound {
+            None => len,
+            Some(0) => 0,
+            Some(n) => len.min(n - 1),
+        };
+        let written = if bound == Some(0) { 0 } else { copied + 1 };
+        if written > MAX_MEM_INLINE {
+            return None;
+        }
+        let written = written as u32;
+        if written > 0 {
+            self.not_const_object(ctx, dst, written);
+            let _ = self.note_access(ctx, (dst, written), (UCHAR, None), UCHAR, true);
+        }
+        // (The binary may call either for it: see `verify::run_seg`.)
+        for routine in ["strcpy", "memcpy"] {
+            self.inline_mem.push((self.events.len(), routine, written as u64));
+        }
+        for i in 0..written {
+            let byte = text
+                .get(i as usize)
+                .copied()
+                .filter(|_| (i as u64) < copied)
+                .unwrap_or(0);
+            let a = ctx.tm.add_const(dst, i as u64);
+            let v = ctx.tm.konst(8, byte as u64);
+            ctx.mem_write(&mut self.mem, a, 1, v);
+        }
+        Some(if name == "strcpy" { dst } else { ctx.tm.konst(32, len) })
+    }
+
     /// What the C standard says of the result `r` of a call of the pure library function
     /// `name` (see `PURE_LIBRARY`) with arguments `args` (values `vals`), which the compiler of
     /// a hosted program folds the call with: `strlen(s) == 0` is `s[0] == 0`, `memcmp(p, "abcd",
@@ -7122,7 +7191,7 @@ impl<'a> CExec<'a> {
         }
     }
 
-    fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
+    pub(crate) fn literal(&self, ctx: &mut Ctx, ptr: T) -> Option<&'a [u8]> {
         let p = self.prog();
         if let Some(a) = ctx.tm.as_const(ptr) {
             return p.strings.iter().zip(&self.env.str_addr).find_map(|(s, sa)| {

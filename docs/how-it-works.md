@@ -352,6 +352,22 @@ GCC drops a store to them (`b[4] = 0` before `strncpy(b + 4, s, 8)`); for a
 constant offset and length only, and not for `memmove`, which may read them. A
 byte next to the range is compared as before.
 
+A string literal copied, or formatted alone, is the memory effect it is in a
+hosted program, as a `memcpy` of a known length is: `strcpy(d, "abc")`,
+`sprintf(d, "%s", "abc")` and `snprintf(d, n, "abc")` with a constant `n` write
+the characters and a null character (`snprintf` the first `n - 1` and the null
+character, nothing for `n` zero) and return `d` or the length. Compilers copy
+the bytes inline, call `memcpy` or `strcpy` (OneKey's `snprintf(dot_start + 6,
+5, "%s", " CFX")`), or call the function itself: a binary call of `strcpy`,
+`sprintf` or `snprintf` on string constants in read-only memory is given the
+same effect. With a string that is not a literal, `sprintf(d, "%s", s)` is a
+call, which GCC makes as `strcpy(d, s)` (and `snprintf(d, n, "%s", s)` where it
+knows the string fits): that call is compared as the source's, under `the
+library's sprintf and snprintf with a format of "%s" alone, or without
+conversions, write what strcpy writes when the string fits`. A format that is
+not `"%s"` alone, a bound the string may not fit, or another length copied is a
+`MISMATCH`.
+
 ### String literals
 
 A string literal of the source is located in the image: where an initialised

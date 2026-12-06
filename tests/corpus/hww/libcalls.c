@@ -264,6 +264,63 @@ int lens_store(const char *a, const char *b, char *p) {
   return la * 3 + lb;
 }
 
+/* sprintf and snprintf that GCC folds to strcpy (#39: OneKey's
+   snprintf(dot_start + 6, 5, "%s", " CFX")); 15: the binary copies another string; 16: it
+   copies where the source's string does not fit; 17: where the format is not "%s" alone;
+   18: memcpy of the literal without its terminator. */
+int sprintf(char *, const char *, ...);
+int snprintf(char *, size_t, const char *, ...);
+char *strcpy(char *, const char *);
+
+void put_str(char *d, const char *s) {
+#if MUTANT == 15
+  strcpy(d, s + 1);
+#else
+  sprintf(d, "%s", s);
+#endif
+}
+
+void put_used(char *d, const char *s) {
+  sprintf(d, "%s", s);
+  use(d);
+}
+
+/* 21 (built with -fno-builtin): the binary's bound cuts the string. */
+void put_lit(char *dot_start) {
+#if MUTANT == 21
+  snprintf(dot_start + 6, 4, "%s", " CFX");
+#else
+  snprintf(dot_start + 6, 5, "%s", " CFX");
+#endif
+}
+
+void put_plain(char *d) { snprintf(d, 6, "hello"); }
+
+void put_cut(char *d) {
+#if MUTANT == 16
+  strcpy(d, " CFX");
+#else
+  snprintf(d, 4, "%s", " CFX");
+#endif
+}
+
+void put_fmt(char *d, const char *s) {
+#if MUTANT == 17
+  strcpy(d, s);
+#else
+  sprintf(d, "%s!", s);
+#endif
+}
+
+#define LONG "0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+void put_long(char *d) {
+#if MUTANT == 18
+  memcpy(d, LONG, sizeof LONG - 1);
+#else
+  snprintf(d, 64, "%s", LONG);
+#endif
+}
+
 /* Stores to bytes a following copy overwrites, which GCC drops (#39: b[4], b[11]); 19: the
    binary drops the store to the byte below the copy; 20: to the byte above it. */
 void ncpy_over(const char *s) {

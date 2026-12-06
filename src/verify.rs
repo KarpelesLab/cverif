@@ -539,6 +539,11 @@ struct CallMap {
     /// reaches beyond its terminator: the comparison stops at the terminator or before it
     /// either way (C11 7.24.4.4), so the bound makes no difference to what is compared.
     beyond_literal: bool,
+    /// `strcpy(d, s)` (or `memcpy(d, s, strlen(s) + 1)` for a string literal `s`) for
+    /// `sprintf(d, "%s", s)`, `snprintf(d, n, "%s", s)` and the same with a format without
+    /// conversions as `s`, where the string fits in `n`: what GCC folds them to (see
+    /// `printf_copy`).
+    printf_copy: bool,
 }
 
 /// See `CallMap::pos`.
@@ -573,6 +578,7 @@ impl CallMap {
                     flag: None,
                     whole_string: true,
                     beyond_literal: false,
+                    printf_copy: false,
                 });
             }
             "strncmp" if n == 3 && name == "strcmp" => {
@@ -582,6 +588,26 @@ impl CallMap {
                     flag: None,
                     whole_string: false,
                     beyond_literal: true,
+                    printf_copy: false,
+                });
+            }
+            // The string copied comes after the destination; the bound and a format of
+            // `"%s"` make no difference where the string fits (checked at the call: see
+            // `printf_copy`).
+            "sprintf" | "snprintf" if matches!(name, "strcpy" | "memcpy") => {
+                let pos = match (plain, n) {
+                    ("sprintf", 2) => vec![0, 1],
+                    ("sprintf", 3) | ("snprintf", 3) => vec![0, DROPPED, 1],
+                    ("snprintf", 4) => vec![0, DROPPED, DROPPED, 1],
+                    _ => return None,
+                };
+                return Some(CallMap {
+                    pos,
+                    void: true,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: false,
+                    printf_copy: true,
                 });
             }
             _ => {
@@ -600,6 +626,7 @@ impl CallMap {
             flag,
             whole_string: false,
             beyond_literal: false,
+            printf_copy: false,
         })
     }
 }
@@ -3086,6 +3113,13 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => (r0, zero, r1, true),
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
         | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
+        // A string constant copied: its bytes and the terminator (see `c::exec::literal_copy`).
+        "strcpy" if job.env.hosted && !defined(job, name) => {
+            let Some(n) = rom_string(ctx, job, r1) else {
+                return Ok(false);
+            };
+            (r0, r1, ctx.tm.konst(32, n.len() as u64 + 1), false)
+        }
         _ => return Ok(false),
     };
     // (A length that is a choice made by a merged region is one length on each side of it.)
@@ -3158,6 +3192,68 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
     m.finish_call(ctx, 1000 + *count, ret, None);
     Ok(true)
+}
+
+/// The program defines a function of this name: its calls are what its body says.
+fn defined(job: &Job, name: &str) -> bool {
+    job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some())
+}
+
+/// The string at the constant address `t` in read-only memory of the image, without its
+/// terminator.
+fn rom_string<'i>(ctx: &mut Ctx, job: &Job<'i>, t: T) -> Option<&'i [u8]> {
+    let a = ctx.unique_value(t)? as u32;
+    let s = job.image.segment_at(a).filter(|s| !s.writable)?;
+    crate::c::exec::c_str(s.data.get((a - s.addr) as usize..)?)
+}
+
+/// The binary calls `sprintf` or `snprintf` to format a string constant alone, which the
+/// source made the memory effect it is (see `c::exec::literal_copy`, where what it writes and
+/// returns is set out): the same effect here.  The format and the string are read from
+/// read-only memory of the image, the bound must be a constant.
+fn model_printf_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    if !job.env.hosted || defined(job, name) {
+        return false;
+    }
+    let (dst, bound, fmt) = match name {
+        "sprintf" => (m.regs[0], None, 1),
+        "snprintf" => match ctx.unique_value(m.regs[1]) {
+            Some(n) => (m.regs[0], Some(n), 2),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let Some(f) = rom_string(ctx, job, m.regs[fmt]) else {
+        return false;
+    };
+    let text = match f {
+        b"%s" => match rom_string(ctx, job, m.regs[fmt + 1]) {
+            Some(s) => s,
+            None => return false,
+        },
+        f if !f.contains(&b'%') => f,
+        _ => return false,
+    };
+    let len = text.len() as u64;
+    let copied = match bound {
+        None => len,
+        Some(0) => 0,
+        Some(n) => len.min(n - 1),
+    };
+    let written = if bound == Some(0) { 0 } else { copied + 1 };
+    if written > crate::c::exec::MAX_MEM_INLINE {
+        return false;
+    }
+    for i in 0..written {
+        let byte = text.get(i as usize).copied().filter(|_| i < copied).unwrap_or(0);
+        let a = ctx.tm.add_const(dst, i);
+        let v = ctx.tm.konst(8, byte as u64);
+        ctx.mem_write(&mut m.mem, a, 1, v);
+    }
+    *count += 1;
+    let r = ctx.tm.konst(32, len);
+    m.finish_call(ctx, 1000 + *count, Some(r), None);
+    true
 }
 
 /// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
@@ -3652,6 +3748,66 @@ fn skip_pure(job: &Job, events: &[Event], k: usize, name: &str, repeat: bool, ex
         Some(ev) if j > k && (ev.name == name || CallMap::of(name, &ev.name, ev.args.len()).is_some()) => j,
         _ => k,
     }
+}
+
+/// What a result that relies on a `printf` call being a copy (see `printf_copy`) says it
+/// assumes.
+const PRINTF_AS_COPY: &str = "sprintf and snprintf with a format of \"%s\" alone, or without conversions, write what strcpy writes when the string fits";
+
+/// The binary calls `entry`, `strcpy` or `memcpy`, where the source calls `sprintf` or
+/// `snprintf` (see `CallMap::printf_copy`): GCC folds `sprintf(d, "%s", s)` to `strcpy(d, s)`,
+/// `snprintf(d, n, "%s", s)` to it where `s` is a string of known length less than `n`
+/// (OneKey's `snprintf(dot_start + 6, 5, "%s", " CFX")`), the same with a format without
+/// conversions as `s`, and the copy of a string literal to `memcpy` of its bytes and its
+/// terminator.
+///
+/// The same call where the format is a string literal that is `"%s"` with one more argument,
+/// or has no `%` at all with none, and for `snprintf` the bound `n` a constant greater than the
+/// length of `s`, a string literal: then each writes the characters of `s` and a null
+/// character after them, nothing else (C11 7.21.6.6, 7.21.6.5: with `n` greater than the
+/// length, nothing is cut), as `strcpy(d, s)` does (7.24.2.3) and `memcpy` of those bytes.  A
+/// copy between overlapping objects is undefined for all of them.  The arguments the binary
+/// passes are then compared with the source's (the destination, the string) as for any call,
+/// and so is the memory the callee sees; what the call does to memory is the source's event
+/// on both sides.  The result differs (a length, the destination): the binary is given none
+/// (`CallMap::void`), so a source that uses it is not followed.  That the library's functions
+/// do what the standard says is the named assumption.
+fn printf_copy(ctx: &mut Ctx, cx: &CExec, m: &Machine, ev: &Event, entry: &str) -> R<()> {
+    use crate::c::exec::c_str;
+    let fail = |why: &str| {
+        Err(Stop::Mismatch(
+            format!("binary calls {entry} where the source calls {}, {why}", ev.name),
+            None,
+        ))
+    };
+    let snprintf = ev.name == "snprintf";
+    let at = if snprintf { 2 } else { 1 };
+    let Some(fmt) = ev.args.get(at).and_then(|a| cx.literal(ctx, a.0)).and_then(c_str) else {
+        return fail("with a format that is not a string literal");
+    };
+    // The string copied: the argument of `"%s"`, or the format itself.
+    let copied = match (fmt, ev.args.len() - at) {
+        (b"%s", 2) => ev.args[at + 1].0,
+        (f, 1) if !f.contains(&b'%') => ev.args[at].0,
+        _ => return fail("with a format that does not copy one string"),
+    };
+    let lit = cx.literal(ctx, copied).and_then(c_str).map(<[u8]>::len);
+    if snprintf {
+        match (ctx.tm.as_const(ev.args[1].0), lit) {
+            (Some(n), Some(len)) if (len as u64) < n => {}
+            _ => return fail("with a string that may not fit"),
+        }
+    }
+    if entry == "memcpy" {
+        let Some(len) = lit else {
+            return fail("of a string whose length is not known");
+        };
+        if ctx.unique_value(m.regs[2]) != Some(len as u64 + 1) {
+            return fail("with a length other than that of the string and its terminator");
+        }
+    }
+    ctx.library_values.insert(PRINTF_AS_COPY);
+    Ok(())
 }
 
 /// Where the binary calls `name`, the source's next event `k` is a call of the same pure
@@ -4853,6 +5009,8 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
+                // (The entry point the binary calls, where it stands for the source's function.)
+                let entry = name.clone();
                 let name = match (differs, &map, plain) {
                     (Some(ev), Some(_), _) => ev.name.clone(),
                     (_, _, Some(plain))
@@ -4915,7 +5073,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     }
                     ctx.library_values.insert(STRNCMP_AS_STRCMP);
                 }
+                if map.as_ref().is_some_and(|m| m.printf_copy) {
+                    printf_copy(ctx, &cx, &m, &cx.events[k], &entry)?;
+                }
                 let void = map.as_ref().is_some_and(|m| m.void);
+                // `strcpy` and `memcpy` return their destination (C11 7.24.2.3, 7.24.2.1),
+                // which GCC uses where it folded a `printf` call to them (see `printf_copy`).
+                let dest = map.as_ref().is_some_and(|map| map.printf_copy).then_some(m.regs[0]);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
                 if let Some(ct) = &job.ct {
@@ -4973,7 +5137,11 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                 let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name)
                     && cx.inline_mem.iter().enumerate().any(|(i, x)| candidate(i, x)))
                 .then(|| {
-                    let n = ctx.unique_value(m.regs[2])?;
+                    // (`strcpy` of a string constant: its length and terminator.)
+                    let n = match name.as_str() {
+                        "strcpy" => rom_string(ctx, job, m.regs[1])?.len() as u64 + 1,
+                        _ => ctx.unique_value(m.regs[2])?,
+                    };
                     (cx.inline_mem.iter().enumerate()).position(|(i, x)| candidate(i, x) && x.2 == n)
                 })
                 .flatten();
@@ -4991,6 +5159,7 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                         || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)
+                        || model_printf_call(ctx, job, &mut m, &name, &mut helper_calls)
                         || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
                     if library_code(job.image, job.env, &name) {
@@ -5176,9 +5345,10 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
                     .ret
                     .filter(|_| ev.fp.ret.is_some() && hard_call_words(ctx, job, ev).is_ok_and(|h| h.is_some()));
                 let (lo, hi) = match ev.ret {
-                    None => (None, None),
-                    // The entry point the binary called returns nothing in r0.
-                    Some(_) if void => (None, None),
+                    None => (dest, None),
+                    // The entry point the binary called returns nothing in r0 (or its
+                    // destination, which is not the source's result).
+                    Some(_) if void => (dest, None),
                     Some(_) if fp_ret.is_some() => (None, None),
                     // An internal function whose result no caller uses: the binary's need
                     // not compute it (see `c::callers`).
