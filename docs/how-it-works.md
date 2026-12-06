@@ -491,9 +491,11 @@ says`. 8-byte atomics are not modelled.
 
 The operands of a binary
 operator, the two sides of an assignment, the old value and the right-hand
-side of `a op= b`, and the arguments of a call are evaluated in no order C
-fixes; GCC and clang choose differently (`MMIO |= f()` reads the register
-before the call with one and after it with the other). The source is run in
+side of `a op= b`, the arguments of a call, and the pointer a call goes
+through relative to its arguments are evaluated in no order C fixes; GCC and
+clang choose differently (`MMIO |= f()` reads the register before the call
+with one and after it with the other; clang loads `p->op` in `p->op(p, f())`
+before it calls `f`). The source is run in
 one order first; if the binary differs from that and the order could have been
 observed (a call or volatile access on one side, anything the other side reads
 or does), the other orders are tried, and the function is a `MISMATCH` only if

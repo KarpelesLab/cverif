@@ -5962,10 +5962,30 @@ impl<'a> CExec<'a> {
 
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         let p = self.prog();
-        // The arguments are evaluated in any order (C11 6.5.2.2p10): here from the first to
-        // the last, or the other way round.
-        if args.len() > 1 && args.iter().all(|a| p.is_scalar(a.ty)) {
-            let (back, at) = ctx.order_point(crate::sym::ORDER_ARGS, e as *const Expr as usize);
+        // The function designator of a call through a pointer and the arguments are
+        // evaluated in any order (C11 6.5.2.2p10): here the designator after the arguments,
+        // or before them (clang loads `stream_p->ioctl` before it calls `mp_obj_get_int` for
+        // an argument, which may change memory).  Either is an order the C standard allows,
+        // so what the binary is proved to compute in it is what the source may compute.
+        let scalar = args.iter().all(|a| p.is_scalar(a.ty));
+        let indirect =
+            !args.is_empty() && scalar && !matches!(&callee.kind, EK::Addr(f) if matches!(f.kind, EK::Func(_)));
+        // The arguments too: here from the first to the last, or the other way round.
+        // (That order is chosen first, so that a path that fails turns the designator's round
+        // first, the later point: `Ctx::flip_order`.)
+        let args_order =
+            (args.len() > 1 && scalar).then(|| ctx.order_point(crate::sym::ORDER_ARGS, e as *const Expr as usize));
+        let designator = if indirect {
+            let point = ctx.order_point(crate::sym::ORDER_ARGS, callee as *const Expr as usize);
+            let before = self.activity();
+            if point.0 {
+                self.eval_ahead(ctx, callee)?;
+            }
+            Some((point, before, self.activity()))
+        } else {
+            None
+        };
+        if let Some((back, at)) = args_order {
             let n = args.len();
             let mut seen = Vec::with_capacity(n + 1);
             seen.push(self.activity());
@@ -5978,6 +5998,21 @@ impl<'a> CExec<'a> {
             let looked = |i: usize| seen[i + 1].1 != seen[i].1;
             if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j)))) {
                 ctx.order_noted(crate::sym::ORDER_ARGS, at);
+            }
+        } else if indirect {
+            for a in args {
+                self.eval_ahead(ctx, a)?;
+            }
+        }
+        if let Some(((first, at), before, mid)) = designator {
+            if first {
+                // (the designator, then the arguments)
+                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), before, mid);
+            } else {
+                // (the arguments, then the designator)
+                let args_done = self.activity();
+                self.eval_ahead(ctx, callee)?;
+                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), mid, args_done);
             }
         }
         let fid = match &callee.kind {

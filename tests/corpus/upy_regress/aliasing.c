@@ -96,6 +96,48 @@ void push(word *stack, word *top, word v) {
     stack[(*top)++] = v;
 }
 
+/* The function designator and the arguments of a call, in any order (C11 6.5.2.2p10):
+ * clang loads the pointer before it calls get_int for an argument, which may change it
+ * (MicroPython's stream_ioctl).  The call before is sequenced: the pointer may not be
+ * loaded ahead of it. */
+struct stream {
+    word (*op)(struct stream *s, word arg);
+};
+extern word get_int(word x);
+extern void touch(struct stream *s);
+word designator_first(struct stream *s, word x) {
+#if MUTANT == 8
+    word (*op)(struct stream *, word) = s->op;
+    touch(s);
+    return op(s, get_int(x));
+#else
+    touch(s);
+    return s->op(s, get_int(x));
+#endif
+}
+
+/* A local whose address a callee is given, and pointers of unknown origin read after it:
+ * they may point into the local, and an aligned word read starting inside it ends inside
+ * it, short of the registers the binary saved just after it. */
+struct buffer {
+    void *p;
+    word len;
+    word kind;
+};
+extern int get_buffer(word obj, struct buffer *b);
+word through_buffer(struct stream **sp, word obj) {
+    struct buffer b;
+    word v = 0;
+    if (get_buffer(obj, &b)) {
+        v = (word)b.p;
+    }
+#if MUTANT == 9
+    return (*sp)->op(*sp, v + 1);
+#else
+    return (*sp)->op(*sp, v);
+#endif
+}
+
 /* ---- what no rule excuses ------------------------------------------------------- */
 
 /* Two stores of one type: the second wins if the pointers are equal. */

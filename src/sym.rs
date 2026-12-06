@@ -610,6 +610,18 @@ impl Ctx {
         self.young_besides(addr, e.since, &e.old) || self.mentions_private(addr)
     }
 
+    /// Is `addr` a multiple of `size` (a power of two) on this path?
+    fn aligned_to(&mut self, addr: T, size: u8) -> bool {
+        if let Some(a) = self.tm.as_const(addr) {
+            return a % size as u64 == 0;
+        }
+        let bits = size.trailing_zeros() as u8;
+        let low = self.tm.extract(addr, 0, bits);
+        let zero = self.tm.konst(bits, 0);
+        let goal = self.tm.eq(low, zero);
+        self.implied(goal)
+    }
+
     /// `addr` lies inside the exposed object.
     pub fn inside(&mut self, addr: T, e: &Exposed) -> T {
         let off = self.tm.sub(addr, e.base);
@@ -2019,16 +2031,35 @@ impl Ctx {
                     continue;
                 }
                 // Only what was stored in the object itself matters: the region may hold
-                // much else (the whole stack frame, on the machine side).
-                let log: Vec<Write> = (mem.private.get(&r).unwrap_or(&EMPTY).iter())
-                    .filter(|w| match self.tm.const_diff(w.addr, e.base) {
-                        Some(d) => {
-                            let d = d as u32 as i32 as i64;
-                            d < e.size as i64 + size as i64 - 1 && d + w.size as i64 > 0
-                        }
-                        None => true,
-                    })
-                    .cloned()
+                // much else (the whole stack frame, on the machine side).  A read that may
+                // begin in the last bytes of the object reaches past its end, so what lies
+                // just after it counts too (a register the machine saved there), unless the
+                // read is aligned to its size, as the object and its size are: it then lies
+                // wholly inside the object (its offset is a multiple of the size and less
+                // than the object's), and a store wholly outside cannot overlap it.
+                let all = mem.private.get(&r).unwrap_or(&EMPTY);
+                let at: Vec<Option<i64>> = (all.iter())
+                    .map(|w| self.tm.const_diff(w.addr, e.base).map(|d| d as u32 as i32 as i64))
+                    .collect();
+                let within = |i: usize, past: i64| match at[i] {
+                    Some(d) => d < e.size as i64 + past && d + all[i].size as i64 > 0,
+                    None => true,
+                };
+                let past = if size > 1
+                    && size.is_power_of_two()
+                    && e.dyn_size.is_none()
+                    && e.size.is_multiple_of(size as u32)
+                    && (0..all.len()).any(|i| within(i, size as i64 - 1) && !within(i, 0))
+                    && self.aligned_to(e.base, size)
+                    && self.aligned_to(addr, size)
+                {
+                    0
+                } else {
+                    size as i64 - 1
+                };
+                let log: Vec<Write> = (0..all.len())
+                    .filter(|&i| within(i, past))
+                    .map(|i| all[i].clone())
                     .collect();
                 let (inside, log) = match e.alias {
                     // Every entry placed at a constant offset from the object moves to the
