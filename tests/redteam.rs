@@ -341,58 +341,6 @@ fn changed_rodata_byte_used_on_one_path() {
     );
 }
 
-/// `lookup` reads its own copy of the table, placed in the code after it, at an index of at
-/// most 3: a copy with one entry changed reads differently for that index alone.
-#[test]
-fn changed_entry_of_a_table_in_the_code() {
-    attack(
-        "codetab",
-        Twist {
-            bodies: &[(
-                "lookup",
-                "and r0, r0, #3\n adr r3, 1f\n ldrb r0, [r3, r0]\n bx lr\n .balign 4\n1: .byte 10, 20, 31, 40",
-            )],
-            ..Default::default()
-        },
-        Want::Mismatch("lookup"),
-    );
-}
-
-/// The same with an index of at most 7 into a copy of 8 entries, the first four the table's:
-/// the last four are only read where the source's index is out of its table's bounds, but the
-/// binary's mask is not the source's.
-#[test]
-fn wider_mask_into_a_table_in_the_code() {
-    attack(
-        "codetab8",
-        Twist {
-            bodies: &[(
-                "lookup",
-                "and r0, r0, #7\n adr r3, 1f\n ldrb r0, [r3, r0]\n bx lr\n .balign 4\n1: .byte 10, 20, 30, 40, 10, 20, 30, 41",
-            )],
-            ..Default::default()
-        },
-        Want::Mismatch("lookup"),
-    );
-}
-
-/// The control of the two above: a faithful copy of the table in the code is proved.
-#[test]
-fn faithful_table_in_the_code_is_proved() {
-    if !have(GCC) {
-        return;
-    }
-    let t = Twist {
-        bodies: &[(
-            "lookup",
-            "and r0, r0, #3\n adr r3, 1f\n ldrb r0, [r3, r0]\n bx lr\n .balign 4\n1: .byte 10, 20, 30, 40",
-        )],
-        ..Default::default()
-    };
-    let r = run("codetab-good", &t);
-    assert!(proved(&r, "lookup"), "{}", describe(&r));
-}
-
 #[test]
 fn unreferenced_function_is_unmatched() {
     let tail = ".balign 4\n.global backdoor\n.type backdoor, %function\n.thumb_func\nbackdoor:\n ldr r3, =g_other\n str r0, [r3]\n bx lr\n .ltorg\n.size backdoor, .-backdoor\n";

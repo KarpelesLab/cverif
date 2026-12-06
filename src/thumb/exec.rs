@@ -362,9 +362,6 @@ pub struct Remap {
 /// Most targets a computed jump may have (entries of a jump table).
 const MAX_JUMP_TARGETS: usize = 512;
 
-/// Most entries of a table of read-only memory read at an index (see `image_init`).
-const ROM_TABLE_MAX: u64 = 64;
-
 /// Initial-value function for binary-side memory: constant bytes from read-only image segments when
 /// the address is constant (or pinned to one value by the path condition), otherwise a symbolic load.
 pub fn image_init<'a>(
@@ -383,54 +380,19 @@ pub fn image_init<'a>(
                 cv = ctx.unique_value(addr);
             }
         }
-        let rom_value = |a: u64| {
-            let bytes = image.read_const(a as u32, size as u32)?;
-            Some(
-                bytes
-                    .iter()
-                    .enumerate()
-                    .fold(0u64, |v, (i, &b)| v | (b as u64) << (8 * i)),
-            )
-        };
-        let covers = |a: u64| image.soft_bounds || image.segment_at(a as u32).is_some_and(|s| s.exec);
         if let Some(a) = cv
-            && let Some(v) = rom_value(a)
+            && let Some(bytes) = image.read_const(a as u32, size as u32)
         {
-            if covers(a)
+            let mut v = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                v |= (b as u64) << (8 * i);
+            }
+            if (image.soft_bounds || image.segment_at(a as u32).is_some_and(|s| s.exec))
                 && let Some(dc) = data_covered.as_deref_mut()
             {
                 dc.push((a as u32, size));
             }
             return ctx.tm.konst(size * 8, v);
-        }
-        // A small table of read-only memory at an index the term itself bounds (`lut[x & 15]`):
-        // the entries, chosen by the index.  Exact: the address is `k + c * x` with `x` at most
-        // `ubound(x)` for every input, every one of those addresses is read-only and holds the
-        // value given for it, so the choice equals the load wherever the load is made.  (The
-        // solver, given the load, pins the bytes it reads one counterexample at a time.)
-        let (ts, k) = ctx.tm.linear(addr);
-        if cv.is_none()
-            && let [(x, c)] = ts[..]
-            && image.read_const(k as u32, 1).is_some()
-            && let n = ctx.tm.ubound(x, 0).saturating_add(1)
-            && n <= ROM_TABLE_MAX
-        {
-            let at = |v: u64| k.wrapping_add(c.wrapping_mul(v)) & 0xffff_ffff;
-            let vals: Option<Vec<u64>> = (0..n).map(|v| rom_value(at(v))).collect();
-            if let Some(vals) = vals {
-                if let Some(dc) = data_covered.as_deref_mut() {
-                    dc.extend((0..n).map(at).filter(|&a| covers(a)).map(|a| (a as u32, size)));
-                }
-                let w = ctx.tm.width(x);
-                let mut acc = ctx.tm.konst(size * 8, vals[n as usize - 1]);
-                for v in (0..n - 1).rev() {
-                    let key = ctx.tm.konst(w, v);
-                    let here = ctx.tm.eq(x, key);
-                    let val = ctx.tm.konst(size * 8, vals[v as usize]);
-                    acc = ctx.tm.ite(here, val, acc);
-                }
-                return acc;
-            }
         }
         // The stack protector's guard, in a function that has stored nothing there since the
         // last call, holds what it held at entry: the protector's own check (the canary the
