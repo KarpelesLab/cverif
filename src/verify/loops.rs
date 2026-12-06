@@ -2099,8 +2099,25 @@ fn explore_paths(
             .filter(|l| {
                 // (a loop whose head branches two ways inside the loop, as one
                 // made with `goto` does, need not pass the first of them)
+                // (counted in one stay in the loop: arrivals at the head of an inner loop
+                // entered twice, gone round once the first time and not at all the second,
+                // are three without a second round, and a binary that tests at the bottom
+                // jumps back in neither: the path pairs the loop with nothing.  A block of
+                // the loop's function outside the loop ends a stay; one of a callee does not)
                 let at = |b: usize| end.cx.cut_snaps.iter().filter(|s| s.block == b).count();
-                at(l.cands[0]) >= 2 || at(l.head) >= 3
+                let stay = || {
+                    let (mut n, mut most) = (0, 0);
+                    for s in &end.cx.cut_snaps {
+                        if s.block == l.head {
+                            n += 1;
+                            most = most.max(n);
+                        } else if s.block >> CHAIN_SHIFT == l.head >> CHAIN_SHIFT && !l.inside.contains(&s.block) {
+                            n = 0;
+                        }
+                    }
+                    most
+                };
+                at(l.cands[0]) >= 2 || stay() >= 3
             })
             .count();
         let within = |a: &u32| *a >= range.0 && *a < range.1;
