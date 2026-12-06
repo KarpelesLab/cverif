@@ -112,6 +112,40 @@
 //! `build_cut`), from one explored path through several copies (`group_plans`) or from a
 //! second path that goes through another copy than the first.
 //!
+//! # Copies of a loop head entered by jumps
+//!
+//! gcc -O2 threads the jumps from the end of the arms of a loop's body into a copy of the
+//! loop's test, after which the binary goes on with the next iteration where the test leads,
+//! often into the middle of code that an iteration started elsewhere also runs through.  The
+//! boundary of the source's iterations is then not an address but a way into one: the branch
+//! of the binary's own loop test (`mov r3, r1; cmp r3, #93; bne 36` at the end of one arm,
+//! where the arm that falls through to `36` is half-way through its iteration).  A cut point
+//! may therefore count only the arrivals at its address by given instructions (`Cut::m_from`,
+//! `Machine::cut_from`); an arrival by any other way is not an arrival, the segment goes on.
+//!
+//! This is sound for the same reason as a cut point of any kind: where a segment ends is a
+//! choice of the proof, not a property of the program.  Every path of the base case and of
+//! every step still has to end at a counted arrival with the relation of that cut point
+//! holding, or leave the function with the same results as the source; a path that passes an
+//! address without the arrival counting is explored on like any other (and a path that never
+//! arrives runs out of depth, which fails the attempt).  The step from such a cut point starts
+//! from every state of the machine at the address that the relation admits: how the binary got
+//! there is not part of its state (the instruction before is not a register; an arrival in an
+//! IT block is never counted, so ITSTATE is clear at every one).  So every execution is cut
+//! into segments at the arrivals that count, each covered by a path of the base case or of a
+//! step, exactly as with cut points that count every arrival.  Which arrival the instruction
+//! before is taken from is the machine's own record of the path (none after a region whose
+//! two sides were run at once, where it is one of two: no such arrival counts).
+//!
+//! Such copies are found while an attempt runs (`Lazy::add_copy`): where the source stopped
+//! at a cut point and the binary went on, the first conditional branch of the binary on the
+//! condition of the source's last branch (the same term: the loop test reads the same byte on
+//! both sides) is where the binary made its own loop test, and where it went on from there,
+//! by that branch, is the copy.  (A condition the source had decided before on the path is
+//! not used: the binary may have made its test of it at that earlier place.)  Another branch
+//! found later that leads to the same copy is another way into it.  As every cut point added,
+//! it is only a guess with a relation of its own, checked like the others.
+//!
 //! # What is assumed rather than guessed
 //!
 //! Every fact of the relation is a guess that the base case and the step must prove, so a
@@ -468,6 +502,9 @@ struct Cut {
     /// The activations live there, the function under verification first.
     frames: std::rc::Rc<Vec<Frame>>,
     m_pc: u32,
+    /// The instructions of the binary by which an arrival at `m_pc` counts (empty: every
+    /// arrival counts): see `Copies of a loop head entered by jumps` in the module comment.
+    m_from: Vec<u32>,
     /// Arrivals of the source at its cut block when the machine code first reaches its own
     /// (more than one when the compiler peeled iterations off the front of the loop).
     lead: usize,
@@ -3747,6 +3784,7 @@ fn build_cut_in(
         c_block,
         frames: frames.clone(),
         m_pc,
+        m_from: Vec::new(),
         lead: plan.lead,
         ratio: plan.ratio,
         c_locs,
@@ -5513,6 +5551,9 @@ struct Lazy {
     copies: Vec<(usize, u32)>,
     /// Cut points replaced by a copy added in this round (see `Cut::retired`).
     retire: Vec<usize>,
+    /// Further ways into copies entered by given ways, found in this round: (cut point, the
+    /// instruction), see `Cut::m_from`.
+    edges: Vec<(usize, u32)>,
 }
 
 impl Lazy {
@@ -5531,6 +5572,12 @@ impl Lazy {
     /// `Lazy`), it is only a guess, with the unknowns of its own number: the base case and
     /// every step still have to arrive at one of the cut points with its relation holding.
     /// True if one was added (now or before, in this round).
+    ///
+    /// Or the binary went on past its own test of the condition of the source's last branch
+    /// (`CopyMiss::test`): the copy is where it went on from that test, and only arrivals by
+    /// that branch count there (see `Copies of a loop head entered by jumps` in the module
+    /// comment), unless it replaces a cut point as above.  Of the two places, the one the
+    /// binary reached first is tried first.
     #[allow(clippy::too_many_arguments)]
     fn add_copy(
         &mut self,
@@ -5539,10 +5586,59 @@ impl Lazy {
         chains: &Chains,
         pre: &[T],
         (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
-        (block, at, pc): (usize, usize, u32),
+        miss: super::CopyMiss,
         cuts: &[Cut],
     ) -> bool {
-        if self.cuts.iter().any(|c| c.c_block == block && c.m_pc == pc) {
+        let block = miss.block;
+        let back = miss.back.map(|(pc, at)| (block, at.max(miss.at), pc, None));
+        let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, Some(via)));
+        // (The binary's own loop test first where it jumped back only after it: the jump is
+        // then one of the next iteration's.)
+        let order = match (back, test) {
+            (Some(b), Some(t)) if b.1 > t.1 => [test, back],
+            _ => [back, test],
+        };
+        order
+            .into_iter()
+            .flatten()
+            .any(|w| self.add_copy_at(ctx, job, chains, pre, (init, assume), w, cuts))
+    }
+
+    /// `add_copy` at `pc`, the binary's arrival there after `at` branch decisions of the path,
+    /// by `via` (the binary's branch on the source's last condition) or by its first backward
+    /// jump after the source's last event (None).
+    #[allow(clippy::too_many_arguments)]
+    fn add_copy_at(
+        &mut self,
+        ctx: &mut Ctx,
+        job: &Job,
+        chains: &Chains,
+        pre: &[T],
+        (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+        (block, at, pc, via): (usize, usize, u32, Option<u32>),
+        cuts: &[Cut],
+    ) -> bool {
+        // (A copy entered by given ways: one more way in after which the binary is where the
+        // source stopped, as at the first, is another way into it.)
+        if let Some(c) = self.cuts.iter_mut().find(|c| c.c_block == block && c.m_pc == pc) {
+            if let Some(via) = via
+                && !c.m_from.is_empty()
+                && !c.m_from.contains(&via)
+            {
+                c.m_from.push(via);
+            }
+            return true;
+        }
+        if let Some(via) = via
+            && let Some(j) = cuts
+                .iter()
+                .position(|c| c.c_block == block && c.m_pc == pc && !c.retired)
+            && !cuts[j].m_from.is_empty()
+        {
+            if cuts[j].m_from.contains(&via) || self.edges.contains(&(j, via)) {
+                return false;
+            }
+            self.edges.push((j, via));
             return true;
         }
         if self.copies.contains(&(block, pc))
@@ -5565,8 +5661,11 @@ impl Lazy {
             assume: assume.to_vec(),
             c_cuts: &[block],
             m_cuts: &[pc],
+            m_from: &[(pc, via.into_iter().collect())],
             stop: 1,
+            m_stop: usize::from(via.is_some()),
             prefix: Some(block),
+            to_cut: via.is_some(),
             ..Default::default()
         };
         let end = run_seg(ctx, job, &ctl);
@@ -5614,15 +5713,22 @@ impl Lazy {
             sync: false,
         };
         let id = cuts.len() + self.cuts.len();
-        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &group) else {
+        let Some(mut cut) = build_cut(ctx, job, chains, &ex, id, pair, &group) else {
             if debug {
                 let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
                 eprintln!("  no copy of the loop head at ({block:x}, {pc:#x}): no relation (binary {m:x?})");
             }
             return false;
         };
+        // (A copy that replaces a cut point running straight into it counts every arrival, as
+        // that cut point did.)
+        if let Some(via) = via
+            && old.is_empty()
+        {
+            cut.m_from = vec![via];
+        }
         if debug {
-            eprintln!("  cut point {id} to add at ({block:x}, {pc:#x}), a copy of the loop head");
+            eprintln!("  cut point {id} to add at ({block:x}, {pc:#x}) by {via:x?}, a copy of the loop head");
             show_cut(ctx, &cut);
         }
         self.cuts.push(cut);
@@ -5763,6 +5869,23 @@ impl Lazy {
         self.cuts.push(cut);
         true
     }
+}
+
+/// The cut addresses at which only arrivals by some instructions count (`Cut::m_from`), with
+/// those instructions: the addresses whose every cut point is entered by given ways alone.
+fn cut_edges(cuts: &[Cut]) -> Vec<(u32, Vec<u32>)> {
+    let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+    for c in cuts.iter().filter(|c| !c.retired) {
+        let all = cuts.iter().filter(|d| !d.retired && d.m_pc == c.m_pc);
+        if all.clone().any(|d| d.m_from.is_empty()) || out.iter().any(|o| o.0 == c.m_pc) {
+            continue;
+        }
+        let mut from: Vec<u32> = all.flat_map(|d| d.m_from.iter().copied()).collect();
+        from.sort_unstable();
+        from.dedup();
+        out.push((c.m_pc, from));
+    }
+    out
 }
 
 /// Alternative cut points noted in one attempt (see `Chains::alternates`).
@@ -6047,6 +6170,7 @@ fn attempt_in(
     for _round in 0..60 {
         let blocks: Vec<usize> = cuts.iter().filter(|c| !c.retired).map(|c| c.c_block).collect();
         let pcs: Vec<u32> = cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc).collect();
+        let from = cut_edges(cuts);
         // Loops without a cut point, where one may be added (see `Lazy`).
         let watch = if eager || !lazy_ok(job, chains) || cuts.len() >= LAZY_MAX {
             Vec::new()
@@ -6134,6 +6258,7 @@ fn attempt_in(
                     assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
                     c_cuts: &blocks,
                     m_cuts: &pcs,
+                    m_from: &from,
                     stop: match start {
                         None if cuts[0].sync => 1,
                         None => cuts[0].lead,
@@ -6160,6 +6285,7 @@ fn attempt_in(
                     },
                     prefix: None,
                     halt_avoid: &[],
+                    to_cut: false,
                     probe: false,
                     sample: false,
                     steer: None,
@@ -6206,13 +6332,16 @@ fn attempt_in(
                 if (returned || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)))
                     && !eager
                     && lazy_ok(job, chains)
-                    && let Some((block, at, pc, back_at)) = job.copy_miss.get()
-                    && let at = back_at.max(at)
-                    && cuts.iter().any(|c| c.c_block == block)
+                    && let Some(miss) = job.copy_miss.get()
+                    && let Some(at) = (miss.back.map(|b| b.1).into_iter())
+                        .chain(miss.test.map(|t| t.1))
+                        .max()
+                        .map(|a| a.max(miss.at))
+                    && cuts.iter().any(|c| c.c_block == miss.block)
                     && ctx.check_deadline().is_ok()
                 {
                     let assume: Vec<(usize, &Expr, bool)> = exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
-                    let added = lazy.add_copy(ctx, job, chains, pre, (init.as_ref(), &assume), (block, at, pc), cuts);
+                    let added = lazy.add_copy(ctx, job, chains, pre, (init.as_ref(), &assume), miss, cuts);
                     ctx.limits.max_depth = depth;
                     if added && returned {
                         chains.returned.set(true);
@@ -6357,6 +6486,10 @@ fn attempt_in(
         }
         for j in std::mem::take(&mut lazy.retire) {
             cuts[j].retired = true;
+            changed = true;
+        }
+        for (j, via) in std::mem::take(&mut lazy.edges) {
+            cuts[j].m_from.push(via);
             changed = true;
         }
         cuts.append(&mut lazy.cuts);

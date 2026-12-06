@@ -1928,10 +1928,13 @@ fn attempt_dirty(
                 c_cuts: &blocks,
                 chains: &[],
                 m_cuts: &pcs,
+                // (cut points at joins count every arrival)
+                m_from: &[],
                 stop: 1,
                 m_stop: 1,
                 prefix: None,
                 halt_avoid: &[],
+                to_cut: false,
                 finish: 0,
                 sync: None,
                 visits: false,

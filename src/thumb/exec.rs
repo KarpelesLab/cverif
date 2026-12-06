@@ -142,6 +142,14 @@ pub struct Machine {
     /// no event has: nothing may jump into the middle of one.)
     pub blocks: std::sync::Arc<Blocks>,
     pub cuts: Vec<u32>,
+    /// Cut addresses at which an arrival counts only when the instruction executed just
+    /// before is one of those listed (a copy of a loop head that is a boundary of the
+    /// source's iterations only where some jumps reach it, see `verify::loops::Cut::m_from`):
+    /// an arrival by any other way passes through like any other instruction.
+    pub cut_from: Vec<(u32, Vec<u32>)>,
+    /// The address of the instruction executed last on this path; None at the start, and
+    /// after a region whose two sides were executed at once (where it is one of two).
+    via: Option<u32>,
     /// Number of arrivals at cut addresses after which execution stops.
     pub cut_stop: usize,
     /// State at each arrival at a cut address.
@@ -166,6 +174,12 @@ pub struct Machine {
     /// `first_back` (the path goes on).
     pub watch_back: Option<u32>,
     pub first_back: Option<u32>,
+    /// A condition of the source, the last one it branched on before it stopped at a cut
+    /// point (see `verify::loops::Lazy::add_copy`): the first conditional branch of the binary
+    /// on the same condition (the same term, either way round) is noted in `cond_hit` as (the
+    /// branch, where it went, the branch decisions made then).
+    pub watch_cond: Option<T>,
+    pub cond_hit: Option<(u32, u32, usize)>,
     /// The branch decisions of the path made when that jump was taken (`Ctx::pos`).
     pub(crate) first_back_pos: usize,
     /// The store being executed also moves the stack pointer (a push).
@@ -476,6 +490,8 @@ impl Machine {
             indirect: None,
             blocks: Default::default(),
             cuts: Vec::new(),
+            cut_from: Vec::new(),
+            via: None,
             cut_stop: usize::MAX,
             cut_snaps: Vec::new(),
             at_start: false,
@@ -487,6 +503,8 @@ impl Machine {
             halt_avoid: Vec::new(),
             watch_back: None,
             first_back: None,
+            watch_cond: None,
+            cond_hit: None,
             first_back_pos: 0,
             sp_store: false,
             monitor: None,
@@ -2177,6 +2195,7 @@ impl Machine {
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 let taken = ctx.branch(c)?;
                 self.ct_took(ctx, fatal, taken);
+                self.note_cond(ctx, c, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -2209,6 +2228,7 @@ impl Machine {
                 ctx.fork_kind = if target > self.pc { 7 } else { 8 };
                 let taken = ctx.branch(c)?;
                 self.ct_took(ctx, fatal, taken);
+                self.note_cond(ctx, c, if taken { target } else { next });
                 if taken {
                     Flow::Jump(ctx.tm.konst(32, target as u64))
                 } else {
@@ -2974,6 +2994,26 @@ impl Machine {
         true
     }
 
+    /// Does an arrival at cut address `pc` count, by the instruction just executed (see
+    /// `cut_from`)?
+    fn counts_at(&self, pc: u32) -> bool {
+        match self.cut_from.iter().find(|c| c.0 == pc) {
+            Some((_, from)) => self.via.is_some_and(|v| from.contains(&v)),
+            None => true,
+        }
+    }
+
+    /// The conditional branch being executed, on `c`, goes to `to`: noted if `c` is
+    /// `watch_cond`, either way round.
+    fn note_cond(&mut self, ctx: &mut Ctx, c: T, to: u32) {
+        if let Some(w) = self.watch_cond
+            && self.cond_hit.is_none()
+            && (c == w || ctx.tm.not(c) == w)
+        {
+            self.cond_hit = Some((self.pc, to, ctx.pos));
+        }
+    }
+
     fn leader(&mut self, addr: u32) {
         if !self.leaders.contains(&addr) {
             self.leaders.push(addr);
@@ -3009,7 +3049,7 @@ impl Machine {
                 return Ok(Exit::Asm { name, arg, out: None });
             }
             if !self.cuts.is_empty() && !resumed {
-                if !self.at_start && !in_it && self.cuts.contains(&pc) {
+                if !self.at_start && !in_it && self.cuts.contains(&pc) && self.counts_at(pc) {
                     self.cut_snaps.push(MachSnap {
                         pc,
                         regs: self.regs,
@@ -3050,6 +3090,7 @@ impl Machine {
                 self.covered.push((pc, insn.len));
             }
             self.at = pc;
+            self.via = Some(pc);
             crate::explain::report::at_bin(ctx.pc.len(), pc);
             let next = pc.wrapping_add(insn.len as u32);
             if in_it {
@@ -3139,6 +3180,7 @@ impl Machine {
                         }
                         self.leader(join);
                         self.pc = join;
+                        self.via = None;
                         continue;
                     }
                 }

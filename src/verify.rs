@@ -519,15 +519,29 @@ struct Job<'a> {
     /// The loop block a segment's source arrived at twice, and the branch decisions made by
     /// then (`SegCtl::revisit`).
     revisited: std::cell::Cell<Option<(usize, usize)>>,
-    /// The source stopped at a cut point with the branch decisions made by then, and the
-    /// first backward jump the binary took after the source's last event, with the branch
-    /// decisions made when it took it (see `loops::Lazy`).
-    copy_miss: std::cell::Cell<Option<(usize, usize, u32, usize)>>,
+    /// Where the binary may have a copy of the loop head the source stopped at (see
+    /// `loops::Lazy::add_copy`).
+    copy_miss: std::cell::Cell<Option<CopyMiss>>,
     /// The proof by induction of a modular attempt is under way (`watch`), and a path of it
     /// from the function's entry met a call of the binary where the source calls another
     /// function, on an input that takes the path (`found`): see `run_seg`.
     watch: std::cell::Cell<bool>,
     found: std::cell::Cell<bool>,
+}
+
+/// The source stopped at a cut point and the binary went on: where the binary may have a copy
+/// of the loop head (see `loops::Lazy::add_copy`).
+#[derive(Clone, Copy, Debug)]
+struct CopyMiss {
+    /// The source's cut block, and the branch decisions made when it stopped there.
+    block: usize,
+    at: usize,
+    /// The target of the first backward jump the binary took after the source's last event,
+    /// with the branch decisions made when it took it.
+    back: Option<(u32, usize)>,
+    /// Where the binary went on after its own branch on the condition of the source's last
+    /// branch, the branch decisions made by then, and that branch.
+    test: Option<(u32, usize, u32)>,
 }
 
 /// A library entry point the binary calls in place of the function the source calls.
@@ -4496,6 +4510,9 @@ struct SegCtl<'s> {
     /// Call stacks of the cut points inside followed functions (`CExec::cut_chains`).
     chains: &'s [Vec<crate::c::exec::Site>],
     m_cuts: &'s [u32],
+    /// Cut addresses at which only arrivals by the instructions listed count (see
+    /// `Machine::cut_from`).
+    m_from: &'s [(u32, Vec<u32>)],
     /// Arrivals at cut points after which the source stops (0: never, the cut points are only watched).
     stop: usize,
     /// The same for the machine code.
@@ -4507,6 +4524,9 @@ struct SegCtl<'s> {
     prefix: Option<usize>,
     /// Targets of backward jumps at which such a path does not end.
     halt_avoid: &'s [u32],
+    /// Such a path ends where the machine code arrives at its cut address, not at its first
+    /// backward jump.
+    to_cut: bool,
     /// The source may run on past the cut point at which it stopped when the machine code goes
     /// on to make a call the source has not made yet, or leaves the function: the segment then
     /// ends at the return of both sides (a remainder loop, after the unrolled loop is left).
@@ -4768,6 +4788,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     };
     m.set_profile(job.image);
     m.cuts = ctl.m_cuts.to_vec();
+    m.cut_from = ctl.m_from.to_vec();
     if ctl.visits {
         m.visits = Some(HashMap::new());
     }
@@ -4777,7 +4798,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         // (A call made in an earlier iteration may return a second time: see `record_rt`.)
         m.trace = Some(Vec::new());
     }
-    if ctl.prefix.is_some() && !ctl.sample {
+    if ctl.prefix.is_some() && !ctl.sample && !ctl.to_cut {
         m.halt_back = Some(cx.events.len() as u32);
         m.halt_avoid = ctl.halt_avoid.to_vec();
     }
@@ -4902,11 +4923,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         // cut address, see `loops::Lazy`.)
         if c_cut.is_some() && k == cx.events.len() && m.watch_back.is_none() {
             m.watch_back = Some(k as u32);
+            m.watch_cond = cx.last_br.and(cx.last_cond);
             stop_pos = ctx.pos;
         }
         let run = m.run(ctx, job.image, job.lr0, &classify);
-        if let (Some(b), Some(a)) = (c_cut, m.first_back) {
-            job.copy_miss.set(Some((b, stop_pos, a, m.first_back_pos)));
+        if let Some(block) = c_cut
+            && (m.first_back.is_some() || m.cond_hit.is_some())
+        {
+            job.copy_miss.set(Some(CopyMiss {
+                block,
+                at: stop_pos,
+                back: m.first_back.map(|pc| (pc, m.first_back_pos)),
+                test: m.cond_hit.map(|(via, pc, at)| (pc, at, via)),
+            }));
         }
         let exit = match run {
             // (A sample whose machine code wanders off once the source has stopped: what it

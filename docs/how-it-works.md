@@ -650,7 +650,13 @@ whose value is stored in a local, tested or returned, or the right operand
 of `&&` or `||`, whose left operand is then taken as it was). A loop head the
 compiler copied (one copy per way into the loop, a test duplicated by jump
 threading) has a cut point per copy, the relation at the source's loop head
-being the one of whichever copy the binary is at.
+being the one of whichever copy the binary is at. Where gcc threads the jumps
+at the end of a loop's arms into a copy of the loop's test and goes on from
+there into code that other iterations reach half-way through, the copy is
+the way in rather than the address: the cut point counts only the arrivals
+by the binary's own test of the condition the source tests at its loop head
+(found as the binary's branch on the same condition), and every other
+arrival there is not a segment's end.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).

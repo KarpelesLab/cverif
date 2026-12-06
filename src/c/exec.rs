@@ -3297,6 +3297,10 @@ pub struct CExec<'a> {
     pub machine_model: Option<(u32, MachineModel<'a>)>,
     /// The depth of the activation that branched there.
     last_br_depth: usize,
+    /// The condition of the last conditional branch of the source (as a term, whichever way
+    /// it went), where the path had not decided it before (where it had, the binary may well
+    /// have made its own test of it at that earlier place: see `verify::loops::Lazy::add_copy`).
+    pub last_cond: Option<T>,
 }
 
 /// The value the binary's code for a function returns, on the given argument registers.
@@ -3882,6 +3886,7 @@ impl<'a> CExec<'a> {
             asm_runs: 0,
             machine_model: None,
             last_br_depth: 0,
+            last_cond: None,
         }
     }
 
@@ -9068,6 +9073,11 @@ impl<'a> CExec<'a> {
                         open = st.both_lead(chain, *t, *f);
                     }
                     let p0 = ctx.pos;
+                    // (whether the path had decided the condition before: see `last_cond`)
+                    let fresh = !self.cut_blocks.is_empty() && {
+                        let n = ctx.tm.not(nz);
+                        !ctx.tm.is_true(nz) && !ctx.tm.is_true(n) && !ctx.pc.contains(&nz) && !ctx.pc.contains(&n)
+                    };
                     let taken = ctx.branch(nz)?;
                     if let Some(st) = &mut self.steer {
                         st.note_open(open, p0, ctx.pos, b);
@@ -9075,6 +9085,7 @@ impl<'a> CExec<'a> {
                     if !self.cut_blocks.is_empty() {
                         self.last_br = Some((b, taken));
                         self.last_br_depth = self.frames.len();
+                        self.last_cond = fresh.then_some(nz);
                     }
                     b = if taken { *t } else { *f };
                 }
