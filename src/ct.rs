@@ -284,6 +284,19 @@ pub struct Spec {
     readonly: Vec<String>,
 }
 
+/// The function code built with a stack protector calls when the canary it saved in its
+/// frame no longer matches the guard: it takes no arguments and does not return (GCC and
+/// clang declare it so themselves, whatever the source says, and put no code after the call).
+/// A run that makes such a call (one the compiler added, not one the source makes, which
+/// follows the source's declaration) ends there and has no time to compare, like one that
+/// ends in a fatal error handler the source declares not to return (see
+/// [`Checker::fatal_condition`]): the branch into it is accepted as such a branch is, and
+/// nothing is given to it.  No run of a correct program makes the call anyway: the canary
+/// is overwritten only by a store outside its object, which the source does not make, and
+/// the guard is not changed while a function runs (the stack-protector assumption the
+/// results name).
+pub const STACK_CHK_FAIL: &str = "__stack_chk_fail";
+
 /// Is `name` a parameter reference `p` / `*p` / `2` / `*2` of a function with these
 /// parameter names?  Returns (position, pointee).
 fn param_ref(names: &[String], r: &str) -> Option<(usize, bool)> {
@@ -401,9 +414,21 @@ impl Spec {
             .filter(|s| !s.writable)
             .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
             .collect();
-        let noreturn = (prog.noreturn.iter())
+        let mut noreturn: HashMap<u32, String> = (prog.noreturn.iter())
             .filter_map(|n| Some((image.func(n)?.addr & !1, n.to_string())))
             .collect();
+        // The stack protector's failure handler (see `STACK_CHK_FAIL`), defined in the image
+        // or, in a relocatable object, external; unless the source defines one that returns
+        // (a branch into a call the source makes itself is then not one into a failure).
+        let returns = (prog.funcs.iter()).any(|f| *f.name == *STACK_CHK_FAIL && f.body.is_some())
+            && !prog.noreturn.iter().any(|n| **n == *STACK_CHK_FAIL);
+        let chk = (image.func(STACK_CHK_FAIL).map(|s| s.addr))
+            .into_iter()
+            .chain((image.externals.iter()).filter(|e| e.1 == STACK_CHK_FAIL).map(|e| *e.0))
+            .filter(|_| !returns);
+        for a in chk {
+            noreturn.insert(a & !1, STACK_CHK_FAIL.to_string());
+        }
         Some(Spec {
             timing: Timing::of(&image.profile),
             funcs,

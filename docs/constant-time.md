@@ -166,6 +166,11 @@ says so: `[constant time, for the runs that do not end in __fatal_error (whether
 depend on the secrets)]` (`"unless_ends_in"` in the JSON), and callers whose claims rest on such
 a function say it too.  An arm that does anything observable before failing (logs a value,
 calls another function) and a handler that is not declared noreturn are checked as before.
+The stack protector's `__stack_chk_fail`, which code built with `-fstack-protector` calls when
+the canary of its frame was overwritten, is such a handler (the compilers declare it not to
+return, and it takes no arguments, so what the registers hold at the call is given to nobody),
+unless the source defines one that returns; under the stack-protector assumption the results
+name, no run calls it anyway.
 
 ## Results
 

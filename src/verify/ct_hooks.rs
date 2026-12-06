@@ -20,6 +20,12 @@ pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str
     if from_source {
         return;
     }
+    // The stack protector's handler: the run ends there, and what the registers hold at the
+    // call is not given to it (see `ct::STACK_CHK_FAIL`).
+    if name == crate::ct::STACK_CHK_FAIL {
+        ct.set_failing();
+        return;
+    }
     if let Some(policy) = crate::ct::mem_policy(name) {
         let args: Vec<(T, Arg)> = policy.iter().enumerate().map(|(i, &p)| (m.regs[i], p)).collect();
         ct.call(ctx, at, name, &args);

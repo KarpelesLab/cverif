@@ -1280,3 +1280,64 @@ fn memory_routines_gcc() {
 fn memory_routines_clang() {
     memory_routines(CLANG);
 }
+
+// ----- the stack protector (`tests/corpus/ct_ssp.c`) ---------------------------------------------
+
+/// Built with `-fstack-protector-all`: the arm of the canary check that calls
+/// `__stack_chk_fail` is one into a function that does not return, so nothing the registers
+/// hold there is given to it, and the function is constant time; a secret-indexed store is
+/// still a violation.
+fn stack_protector(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_ssp.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc
+            .try_compile_flags(&src, "cortex-m3", level, &[], &["-fstack-protector-all"])
+            .unwrap();
+        // The arm into the handler is recognised as one that does not return.
+        let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+        image.profile = image.profile.declared(Some("cortex-m3"), None).expect("a known core");
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.include_dirs.push(include());
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
+        let spec = cverif::ct::Spec::new(&prog, &image, &[], &cverif::ct::Options::default()).expect("marked");
+        let f = image.func("ct_ssp").expect("ct_ssp in the image");
+        let (lo, hi) = (f.addr & !1, (f.addr & !1) + f.size);
+        let arms = (lo..hi)
+            .step_by(2)
+            .filter(|&a| spec.leads_to_noreturn(&image, a).as_deref() == Some(cverif::ct::STACK_CHK_FAIL))
+            .count();
+        if arms == 0 {
+            bad.push(format!("  {tag}: no arm of ct_ssp found to lead to __stack_chk_fail"));
+        }
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let fatal = f.constant_time.as_ref().map_or(&[][..], |c| &c.fatal[..]);
+            if n.starts_with("leak_") {
+                if !matches!(f.status, Status::CtViolation(_)) {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved" && fatal.is_empty())
+            {
+                bad.push(format!("  expected constant time: {line} ({fatal:?})"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn stack_protector_gcc() {
+    stack_protector(GCC);
+}
+
+#[test]
+fn stack_protector_clang() {
+    stack_protector(CLANG);
+}
