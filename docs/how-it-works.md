@@ -249,6 +249,17 @@ it and the branches that compared it with a constant (`1 <= c && c <= 5`).
 A call to a function that may return twice forgets what is known of every
 local, so a value read after the second return is not assumed.
 
+A compiler also sees which callees of the translation unit write no memory
+(GCC's `pure` discovery) and keeps a value it loaded before such a call:
+MicroPython's `scope_check_to_close_over` keeps `scope->parent` in a register
+across its calls of `scope_find`, a search that only reads, where the source
+reads it again. A call compared as a call, to a function defined in the
+caller's unit whose own source writes no memory (it stores only to its own
+locals, never through a pointer, reads nothing volatile, has no inline
+assembly, and calls only functions of the same kind), leaves memory as it was
+on both sides. A callee defined in another unit is not given this: its
+compiler did not see it, and the binary may not rely on it.
+
 ### Internal functions fitted to their callers
 
 A `static` function whose

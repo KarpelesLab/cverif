@@ -772,3 +772,142 @@ fn only_reads(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+// ----- functions that write no memory -------------------------------------------------------
+//
+// A compiler that sees a callee may work out that it writes no memory at all (GCC's
+// `ipa-pure-const` makes such a function `pure`), and keep a value it loaded before the call
+// in a register across it: MicroPython's `scope_check_to_close_over` keeps `scope->parent`
+// across its calls of `scope_find`, a search that only reads, where the source reads it again.
+// Where the call is compared as an event, the source side has to know the same thing.
+//
+// The analysis is syntactic and errs towards "may write".  A function writes no memory when
+// its body stores only to its own locals as a whole or member by member (never through a
+// pointer, not even one to its own local), reads nothing volatile, has no inline assembly,
+// no variable-length array, `alloca`, compound literal or variable arguments, and calls only
+// functions that write no memory by the same rule (directly: a call through a pointer may
+// reach anything).  That is a greatest fixpoint over the calls, so that recursion is allowed.
+// A store to the function's own local is no store the caller can see: the local lives in the
+// callee's frame, whose address nothing outside learns (no pointer to it is stored, all
+// stores being to locals, and a pointer returned to a dead local is no pointer the caller
+// may use).  The claim is about the source; a caller relying on it is correct if the callee
+// is, which is what comparing calls as events assumes in any case.
+
+/// For every function: does its source write no memory (see above)?  Nothing is said of the
+/// functions marked in `unknown`, nor of those the front end could not read in full.
+pub fn writes_nothing(prog: &Program, unknown: &[bool]) -> Vec<bool> {
+    let n = prog.funcs.len();
+    // (whether the body alone writes nothing, and the functions it calls)
+    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut pure: Vec<bool> = (0..n)
+        .map(|fid| {
+            !unknown.get(fid).copied().unwrap_or(false)
+                && match own_writes_nothing(prog, fid as u32) {
+                    Some(c) => {
+                        callees[fid] = c;
+                        true
+                    }
+                    None => false,
+                }
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for fid in 0..n {
+            if pure[fid] && callees[fid].iter().any(|&c| !pure[c as usize]) {
+                pure[fid] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return pure;
+        }
+    }
+}
+
+/// The functions `fid` calls, if its body writes nothing itself (see above).
+fn own_writes_nothing(prog: &Program, fid: u32) -> Option<Vec<u32>> {
+    let f = &prog.funcs[fid as usize];
+    let body = f.body.as_ref()?;
+    if f.opaque
+        || f.unsupported.is_some()
+        || f.asm.is_some()
+        || !f.asm_blocks.is_empty()
+        || f.variadic_def
+        || body.blocks.is_empty()
+    {
+        return None;
+    }
+    // An lvalue that is a local of the function or a member of one.
+    fn local_place(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Local(_) => true,
+            EK::Member(x, _) | EK::BitField(x, ..) => local_place(x),
+            _ => false,
+        }
+    }
+    fn walk(prog: &Program, e: &Expr, calls: &mut Vec<u32>) -> bool {
+        let ok = match &e.kind {
+            EK::Const(_)
+            | EK::FConst(_)
+            | EK::Str(_)
+            | EK::Local(_)
+            | EK::Global(_)
+            | EK::Func(_)
+            | EK::Prev
+            | EK::VlaLive(_)
+            | EK::ScopeEnd(_)
+            | EK::RoundEnd(_)
+            | EK::Deref(_)
+            | EK::Member(..)
+            | EK::BitField(..)
+            | EK::Addr(_)
+            | EK::Cast(_)
+            | EK::Neg(_)
+            | EK::BitNot(_)
+            | EK::LogNot(_)
+            | EK::Bin(..)
+            | EK::PtrAdd(..)
+            | EK::PtrDiff(..)
+            | EK::LogAnd(..)
+            | EK::LogOr(..)
+            | EK::Cond(..)
+            | EK::Comma(..) => true,
+            EK::Load(x) => !prog.is_volatile(x.ty) && !prog.is_volatile(e.ty),
+            EK::Assign(l, _) | EK::AssignOp(l, _, _) => local_place(l) && !prog.is_volatile(l.ty),
+            EK::Call(f, _) => match direct(f) {
+                Some(c) => {
+                    calls.push(c);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        ok && e.children().into_iter().all(|c| walk(prog, c, calls))
+    }
+    let mut calls = Vec::new();
+    for b in &body.blocks {
+        for op in &b.ops {
+            let ok = match &op.kind {
+                OpKind::Eval(e) => walk(prog, e, &mut calls),
+                OpKind::Init { var, items, .. } => {
+                    !prog.is_volatile(f.locals[*var as usize].ty) && items.iter().all(|i| walk(prog, &i.1, &mut calls))
+                }
+            };
+            if !ok {
+                return None;
+            }
+        }
+        let ok = match &b.term {
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(prog, e, &mut calls),
+            Term::Jump(_) | Term::Ret(None) | Term::Unreachable => true,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    calls.sort_unstable();
+    calls.dedup();
+    Some(calls)
+}

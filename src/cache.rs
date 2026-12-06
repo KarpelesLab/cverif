@@ -30,7 +30,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 161;
+const FORMAT: u32 = 162;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -420,9 +420,10 @@ impl<'a> Cache<'a> {
         for &f in &funcs {
             let _ = write!(
                 d,
-                "F{f} {} unit {:?} at {:?} callable {:?};",
+                "F{f} {} unit {:?} defined in {:?} at {:?} callable {:?};",
                 self.func_digest[f as usize],
                 p.func_unit.get(f as usize),
+                p.func_def_unit.get(f as usize),
                 self.env.func_addr[f as usize],
                 self.env.callable.get(f as usize)
             );

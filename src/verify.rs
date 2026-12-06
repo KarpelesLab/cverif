@@ -9682,6 +9682,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             crate::c::exec::NORETURN,
             crate::c::exec::RETURNS_TWICE,
         );
+        env.writes_nothing = crate::c::results::writes_nothing(prog, &env.replaceable);
     }
     crate::timing::mark("callable");
     if opts.modular {

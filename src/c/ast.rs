@@ -720,6 +720,9 @@ pub struct Program {
     /// For each function / global, the translation unit that first declared it.  For objects
     /// with internal linkage this is the unit that owns them.
     pub func_unit: Vec<u16>,
+    /// For each function with a body, the translation unit that defined it (indexed like
+    /// `units`; shorter than `funcs` where functions defined later have no body yet).
+    pub(crate) func_def_unit: Vec<Option<u16>>,
     pub global_unit: Vec<u16>,
     /// Number of coverage points allocated.
     pub ncov: u32,

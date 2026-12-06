@@ -90,6 +90,9 @@ pub struct CEnv<'a> {
     /// For each function: the values it may return (see `results::result_ranges`; filled in
     /// by the verifier, empty means none known).
     pub result_range: Vec<crate::c::results::ValueSet>,
+    /// For each function: its source writes no memory (see `results::writes_nothing`; filled
+    /// in by the verifier, empty means none).
+    pub writes_nothing: Vec<bool>,
     /// Functions whose code in this binary callers may not rely on: an object file defines
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
@@ -208,6 +211,7 @@ impl CEnv<'_> {
             borrowed,
             nonzero_result,
             result_range,
+            writes_nothing,
             replaceable,
             same_code,
             follow_code,
@@ -247,7 +251,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{borrowed:?};{nonzero_result:?};{result_range:?};{replaceable:?};{same_code:?};{follow_code:?};"
+            "{borrowed:?};{nonzero_result:?};{result_range:?};{writes_nothing:?};{replaceable:?};{same_code:?};{follow_code:?};"
         )?;
         write!(
             out,
@@ -1976,6 +1980,7 @@ impl<'a> CEnv<'a> {
             borrowed: Vec::new(),
             nonzero_result: Vec::new(),
             result_range: Vec::new(),
+            writes_nothing: Vec::new(),
             replaceable: Vec::new(),
             same_code: Vec::new(),
             follow_code: false,
@@ -7127,6 +7132,21 @@ impl<'a> CExec<'a> {
                     if !matches!(p.ty(ret_ty), Type::Ptr(_)) {
                         self.pending_borrow = vec![true; vals.len()];
                     }
+                } else if opaque
+                    && !library
+                    && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+                    && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
+                    && self.same_unit(fid)
+                {
+                    // A function of the program whose source writes no memory (see
+                    // `results::writes_nothing`): the caller's compiler may have seen that and
+                    // kept a value it loaded before the call.  The caller's proof rests on the
+                    // callee being its source, as for every call compared as a call.  (Only
+                    // for a callee defined in the caller's translation unit: a compiler that
+                    // does not see a callee's body assumes it may write anything, and the
+                    // memory kept across such calls cost more proofs, in budget, than it
+                    // gained.)
+                    self.pending_pure = true;
                 }
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
                 if pure.is_some() {
@@ -8307,6 +8327,17 @@ impl<'a> CExec<'a> {
     /// Execute function `fid` with the given argument values.  Returns its value (None for void
     /// functions and for a missing `return` value).  `site` is the call, where the segment has
     /// cut points inside followed functions.
+    /// Is `fid` defined in the translation unit that defined the function the source is in
+    /// (the innermost activation)?
+    fn same_unit(&self, fid: u32) -> bool {
+        let p = self.env.prog;
+        let Some(caller) = self.frames.last().map(|f| f.func) else {
+            return false;
+        };
+        let unit = |f: u32| p.func_def_unit.get(f as usize).copied().flatten();
+        unit(fid).is_some() && unit(fid) == unit(caller)
+    }
+
     pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T], site: Option<Site>) -> R<Option<T>> {
         self.enter(ctx, fid, Some(args), site, &[])?;
         let body = self.prog().funcs[fid as usize].body.as_ref().expect("entered");

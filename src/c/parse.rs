@@ -2415,6 +2415,13 @@ impl<'a> Parser<'a> {
         f.loc = d.loc;
         let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
         self.prog.funcs[id as usize].body = Some(cfg);
+        // (The unit being parsed is the next one `units` will list.)
+        let unit = self.prog.units.len() as u16;
+        let defs = &mut self.prog.func_def_unit;
+        if defs.len() <= id as usize {
+            defs.resize(id as usize + 1, None);
+        }
+        defs[id as usize] = Some(unit);
         Ok(())
     }
 
