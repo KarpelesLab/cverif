@@ -6659,8 +6659,11 @@ fn verify_following(
         }
         _ => o,
     };
+    // (why the first attempt that named a callee to follow failed)
+    let mut first_why: Option<String> = None;
     for _ in 0..MODULAR_RETRIES {
         GAVE_UP.with(|g| g.set(false));
+        CULPRIT_WHY.with(|w| w.borrow_mut().take());
         let (o, culprit) = verify_attempt(
             prog,
             image,
@@ -6672,8 +6675,11 @@ fn verify_following(
         );
         let Some(c) = culprit else {
             let o = settle(o, unsettled, &mut spent);
-            return finish(o, spent);
+            return finish(with_culprit(o, &first_why), spent);
         };
+        if first_why.is_none() {
+            first_why = CULPRIT_WHY.with(|w| w.borrow_mut().take());
+        }
         if unsettled.is_none() && GAVE_UP.with(|g| g.get()) {
             unsettled = Some(opaque.clone());
         }
@@ -6690,13 +6696,13 @@ fn verify_following(
             // is run to its end (an attempt that names a callee stops early).
             let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0;
             let o = settle(o, unsettled, &mut spent);
-            return finish(o, spent);
+            return finish(with_culprit(o, &first_why), spent);
         }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
     let o = settle(o, unsettled, &mut spent);
-    finish(o, spent)
+    finish(with_culprit(o, &first_why), spent)
 }
 
 /// A fortified library call (`__memcpy_chk(d, s, n, size)`) in the binary where the source
@@ -6813,6 +6819,23 @@ thread_local! {
     /// The attempt in progress named a callee to follow because the prover gave up on a path
     /// (not because the two sides differed there).
     static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Why the attempt in progress named a callee to follow: what failed where the call was
+    /// compared as a call.
+    static CULPRIT_WHY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where a function is not proved after the source followed callees whose calls failed to
+/// compare: the first such failure, which is what to look at (an attempt that follows a
+/// callee the binary calls has both sides run it, and may then stop at its loop or the
+/// budget, which says nothing of the call).  Said after the rest of the detail.
+fn with_culprit(mut o: FuncOutcome, first: &Option<String>) -> FuncOutcome {
+    if let (Status::Bounded(d), Some(why)) = (&mut o.report.status, first) {
+        // (the reason without its counterexample)
+        let why = why.split(" for ").next().unwrap_or(why);
+        let why: String = why.chars().take(200).collect();
+        d.push_str(&format!("; calls compared first: {why}"));
+    }
+    o
 }
 
 /// Callees followed one after the other before every callee is followed.
@@ -7396,6 +7419,9 @@ fn verify_attempt(
                             _ => {}
                         }
                     }
+                    if let Stop::Mismatch(w, _) | Stop::Unsupported(w) = &e {
+                        CULPRIT_WHY.with(|c| *c.borrow_mut() = Some(w.clone()));
+                    }
                     retry = job.culprit(&mut ctx);
                     marks.push(("culprit".into(), ctx.work()));
                     break 'rounds;
@@ -7404,6 +7430,7 @@ fn verify_attempt(
                     if std::env::var_os("CVERIF_DEBUG").is_some() {
                         eprintln!("  attempt failed: inconclusive: {why}");
                     }
+                    CULPRIT_WHY.with(|c| *c.borrow_mut() = Some(why.clone()));
                     GAVE_UP.with(|g| g.set(true));
                     retry = job.culprit(&mut ctx);
                     marks.push(("culprit".into(), ctx.work()));

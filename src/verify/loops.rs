@@ -6306,15 +6306,6 @@ fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) 
 /// One pass of `callee_loops`: without the calls whose arguments are all constants, or
 /// (`last`) with them, going through the call stacks the first pass registered again.
 fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>, last: bool) {
-    fn constant(e: &Expr) -> bool {
-        match &e.kind {
-            EK::Const(_) | EK::FConst(_) => true,
-            EK::Addr(x) => matches!(x.kind, EK::Str(_) | EK::Func(_)),
-            EK::Cast(x) | EK::Neg(x) | EK::BitNot(x) | EK::LogNot(x) => constant(x),
-            EK::Bin(_, a, b) => constant(a) && constant(b),
-            _ => false,
-        }
-    }
     let p = job.prog;
     let fid = chains.frames[k].last().expect("an activation").fid;
     let Some(body) = &p.funcs[fid as usize].body else {
@@ -6343,7 +6334,7 @@ fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop
                     }
                     continue;
                 }
-                if !last && matches!(&e.kind, EK::Call(_, args) if args.iter().all(constant)) {
+                if !last && matches!(&e.kind, EK::Call(_, args) if args.iter().all(constant_arg)) {
                     continue;
                 }
                 let g = (job.env.alias_of.get(g as usize).copied().flatten()).unwrap_or(g);
@@ -6387,22 +6378,70 @@ fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop
     }
 }
 
+/// How a function the source follows and that has a loop stands to the binary (see
+/// `callee_with_loop`), most telling first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum CalleeLoop {
+    /// None of the others: the binary may have it inline, but no loop of it could be cut.
+    Other,
+    /// Reached through a function the binary calls from this one: the source follows that
+    /// one only because comparing its call failed in an earlier attempt (or calls are not
+    /// compared), and the binary has no loop of it to cut.
+    Called,
+    /// Reached only through calls whose arguments are all constants (`MP_ERROR_TEXT`'s
+    /// chain of `strcmp` with string literals): its loop runs on known values, and costs
+    /// paths no more than straight code does.
+    Constant,
+}
+
+/// Is `e` a constant argument (a number, a string literal, a function's address)?
+fn constant_arg(e: &Expr) -> bool {
+    match &e.kind {
+        EK::Const(_) | EK::FConst(_) => true,
+        EK::Addr(x) => matches!(x.kind, EK::Str(_) | EK::Func(_)),
+        EK::Cast(x) | EK::Neg(x) | EK::BitNot(x) | EK::LogNot(x) => constant_arg(x),
+        EK::Bin(_, a, b) => constant_arg(a) && constant_arg(b),
+        _ => false,
+    }
+}
+
 /// A function with a loop among those `fid` mentions (calls, most of the time), directly or
 /// through other functions the source follows: where the loop of a function without one may
-/// be.  (A callee compared as a call, `opaque`, is not executed: its loops are not the
-/// function's, and neither are those of what it calls.)
-fn callee_with_loop<'p>(p: &'p Program, fid: u32, opaque: &[bool]) -> Option<&'p str> {
+/// be, with how it is reached (the most telling way, and of several functions the one
+/// reached the most telling way).  (A callee compared as a call, `opaque`, is not executed:
+/// its loops are not the function's, and neither are those of what it calls.)  `called`:
+/// whether the binary calls a function from this one.  Only says what the report of a
+/// function that is not proved names as the obstacle.
+fn callee_with_loop<'p>(
+    p: &'p Program,
+    fid: u32,
+    opaque: &[bool],
+    called: impl Fn(u32) -> bool,
+) -> Option<(&'p str, CalleeLoop)> {
     use crate::c::ast::OpKind;
-    fn mentions(e: &Expr, out: &mut Vec<u32>) {
+    // (Functions mentioned by `e`, each with whether it is called with constant arguments.)
+    fn mentions(e: &Expr, out: &mut Vec<(u32, bool)>) {
+        if let EK::Call(f, args) = &e.kind
+            && let EK::Addr(g) = &f.kind
+            && let EK::Func(id) = g.kind
+        {
+            out.push((id, args.iter().all(constant_arg)));
+            for a in args {
+                mentions(a, out);
+            }
+            return;
+        }
         if let EK::Func(id) = e.kind {
-            out.push(id);
+            out.push((id, false));
         }
         for c in e.children() {
             mentions(c, out);
         }
     }
-    let mut seen = HashSet::from([fid]);
+    // Each function reached, with the most telling way it is reached by.
+    let mut how: HashMap<u32, CalleeLoop> = HashMap::from([(fid, CalleeLoop::Other)]);
     let mut work = vec![(fid, 0)];
+    let mut found: Vec<u32> = Vec::new();
     while let Some((f, depth)) = work.pop() {
         let Some(body) = &p.funcs[f as usize].body else {
             continue;
@@ -6410,32 +6449,50 @@ fn callee_with_loop<'p>(p: &'p Program, fid: u32, opaque: &[bool]) -> Option<&'p
         if body.blocks.is_empty() {
             continue;
         }
-        if f != fid && !c_loops(body).is_empty() {
-            return Some(&p.funcs[f as usize].name);
+        if f != fid && !c_loops(body).is_empty() && !found.contains(&f) {
+            found.push(f);
         }
         if depth >= 4 {
             continue;
         }
-        let mut found = Vec::new();
+        let mut seen = Vec::new();
         for b in &body.blocks {
             for op in &b.ops {
                 match &op.kind {
-                    OpKind::Eval(e) => mentions(e, &mut found),
-                    OpKind::Init { items, .. } => items.iter().for_each(|i| mentions(&i.1, &mut found)),
+                    OpKind::Eval(e) => mentions(e, &mut seen),
+                    OpKind::Init { items, .. } => items.iter().for_each(|i| mentions(&i.1, &mut seen)),
                 }
             }
             match &b.term {
-                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => mentions(e, &mut found),
+                Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => mentions(e, &mut seen),
                 _ => {}
             }
         }
-        for g in found {
-            if !opaque.get(g as usize).copied().unwrap_or(false) && seen.insert(g) {
+        let from = how[&f];
+        for (g, konst) in seen {
+            if opaque.get(g as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let c = if konst {
+                CalleeLoop::Constant
+            } else if called(g) {
+                CalleeLoop::Called
+            } else {
+                CalleeLoop::Other
+            };
+            let c = c.max(from);
+            if how.get(&g).is_none_or(|&had| c < had) {
+                how.insert(g, c);
                 work.push((g, depth + 1));
             }
         }
     }
-    None
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        let all: Vec<(&str, CalleeLoop)> = found.iter().map(|g| (&*p.funcs[*g as usize].name, how[g])).collect();
+        eprintln!("callees with loops: {all:?}");
+    }
+    let g = found.into_iter().min_by_key(|g| how[g])?;
+    Some((&p.funcs[g as usize].name, how[&g]))
 }
 
 /// Candidate pairings for loop `l`: a cut block of the source with a machine address that was
@@ -6602,11 +6659,34 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
 pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
-    let no_loop = || match callee_with_loop(job.prog, job.fid, &job.opaque) {
-        Some(g) => Failure::new(
+    // (What the report names as the obstacle when there is no loop to cut.)
+    let calls = super::binary_callees(job.image, range).unwrap_or_default();
+    let called = |g: u32| {
+        let name = &*job.prog.funcs[g as usize].name;
+        let addr = job.env.func_addr.get(g as usize).copied().flatten();
+        (calls.iter()).any(|&a| {
+            Some(a) == addr.map(|x| x & !1) || job.image.func_at(a).is_some_and(|s| base_name(&s.name) == name)
+        })
+    };
+    let no_loop = || match callee_with_loop(job.prog, job.fid, &job.opaque, called) {
+        Some((g, CalleeLoop::Other)) => Failure::new(
             "callee-loop",
             format!(
-                "the function's own body has no loop; {g}, which it calls, has one, and no loop of a callee can be cut (the binary calls it, or the call is not one a step can resume)"
+                "the function's own body has no loop; {g}, which it calls, has one, and no loop of a callee can be cut (the call is not one a step can resume)"
+            ),
+            0,
+        ),
+        Some((g, CalleeLoop::Called)) => Failure::new(
+            "callee-called",
+            format!(
+                "the function's own body has no loop; {g}, which has one, is followed in a call the binary makes, because comparing the call failed (or calls are not compared), and no loop of a callee can be cut"
+            ),
+            0,
+        ),
+        Some((g, CalleeLoop::Constant)) => Failure::new(
+            "no-source-loop",
+            format!(
+                "the function's own body has no loop, and a callee it follows has one only where every argument is a constant ({g}): what bounds it is the number of its paths"
             ),
             0,
         ),
