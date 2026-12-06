@@ -413,6 +413,9 @@ struct Chains {
     /// a loop head was given a copy of the loop head (see `attempt_in`): the attempt is also
     /// one to try again with the source running on (`retry_finishing`).
     returned: std::cell::Cell<bool>,
+    /// A cut point was not set up because the budget ran out while its values were read
+    /// (see `build_cut_in`): the attempt that wanted it ran out of budget.
+    cut_short: std::cell::Cell<bool>,
 }
 
 /// A path that went round loops (see `Chains::looping`).
@@ -437,6 +440,7 @@ impl Chains {
             crowded: Default::default(),
             alternates: Default::default(),
             returned: Default::default(),
+            cut_short: Default::default(),
         }
     }
 
@@ -2982,9 +2986,24 @@ fn build_cut_in(
     let mut found = value_exprs(p, body);
     found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
     let exprs = std::rc::Rc::new(found);
-    let ev1: Vec<Option<T>> = exprs.iter().map(|e| value_of(ctx, job, &inner, &c1.mem, e)).collect();
-    let ev2: Option<Vec<Option<T>>> =
-        second.map(|(c2, _)| exprs.iter().map(|e| value_of(ctx, job, &inner, &c2.mem, e)).collect());
+    // (Reading them where the memory has a long history builds many terms: a cut whose
+    // values ran out of budget is not set up, as one whose attempt would stop at once.)
+    let values = |ctx: &mut Ctx, mem: &Mem| -> Option<Vec<Option<T>>> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for e in exprs.iter() {
+            if ctx.check_deadline().is_err() {
+                chains.cut_short.set(true);
+                return None;
+            }
+            out.push(value_of(ctx, job, &inner, mem, e));
+        }
+        Some(out)
+    };
+    let ev1: Vec<Option<T>> = values(ctx, &c1.mem)?;
+    let ev2: Option<Vec<Option<T>>> = match second {
+        Some((c2, _)) => Some(values(ctx, &c2.mem)?),
+        None => None,
+    };
     // How much each 32-bit source location changed between the two arrivals, where that is a constant.
     let dc: Vec<Option<i64>> = (0..c_locs.len())
         .map(|i| {
@@ -7222,7 +7241,13 @@ fn prove_loops(
                 }
                 let fresh = cuts.clone();
                 chains.returned.set(false);
+                chains.cut_short.set(false);
                 let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
+                // (A cut point the attempt went without because the budget ran out while it
+                // was set up: the attempt ran out of budget, whatever it then failed on.)
+                if r.is_err() && chains.cut_short.take() {
+                    r = Err(Failure::new("budget", "work limit while setting up a cut point", 4));
+                }
                 // The binary leaves the function where the source goes round once more: a
                 // rotated loop's exit test before its head, which the source makes after it.
                 // Tried again at the end, letting the source run on (`retry_finishing`).
