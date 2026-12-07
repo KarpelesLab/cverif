@@ -155,3 +155,109 @@ fn same_report_from_two_processes() {
         assert_eq!(a, b, "{name}: the reports of two processes (1 and 4 threads) differ");
     }
 }
+
+/// Run the CLI with `args` and return its JSON report.
+fn cli_run(obj: &Path, name: &str, tag: &str, args: &[&str]) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("determinism");
+    let json = dir.join(format!(
+        "{}-{tag}-{}.json",
+        name.trim_end_matches(".c"),
+        std::process::id()
+    ));
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(obj)
+        .arg(corpus(name))
+        .args(["--work-limit", "30000", "-j", "2", "--json"])
+        .arg(&json)
+        .args(args)
+        .output()
+        .expect("run cverif");
+    assert!(
+        out.status.code().is_some_and(|c| c < 2),
+        "{name}: cverif failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(&json).unwrap()
+}
+
+/// The functions of a JSON report: (name, status, detail, cached), one per line of the
+/// report's `functions` (the CLI writes one object per line).
+fn functions(json: &str) -> Vec<(String, String, String, bool)> {
+    let field = |line: &str, key: &str| -> String {
+        let Some(i) = line.find(&format!("\"{key}\":\"")) else {
+            return String::new();
+        };
+        let rest = &line[i + key.len() + 4..];
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => break,
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    json.lines()
+        .filter(|l| l.contains("\"status\":\""))
+        .map(|l| {
+            (
+                field(l, "name"),
+                field(l, "status"),
+                field(l, "detail"),
+                l.contains("\"cached\":true"),
+            )
+        })
+        .collect()
+}
+
+/// A run cut short by `--timeout` says `time limit` in every result the clock may have
+/// decided (never a silent `BOUNDED` or `INCONCLUSIVE`), and the cache does not replay any of
+/// them as a result of the inputs: a later run with its time gives what a run that never met
+/// the clock gives.
+#[test]
+fn a_timeout_says_time_limit_and_is_not_replayed_from_the_cache() {
+    if !have_gcc() {
+        eprintln!("skipping: {GCC} not found");
+        return;
+    }
+    let name = "loops3.c";
+    let obj = compile(name);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("determinism")
+        .join(format!("cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = dir.to_str().unwrap();
+    let late = functions(&cli_run(&obj, name, "late", &["--timeout", "0", "--cache", cache]));
+    assert!(!late.is_empty(), "no function in the report");
+    let mut cut = 0;
+    for (f, status, detail, _) in &late {
+        match status.as_str() {
+            "proved" | "mismatch" => {}
+            _ => {
+                assert!(
+                    detail.contains("time limit"),
+                    "{f}: {status} without `time limit`: {detail}"
+                );
+                cut += 1;
+            }
+        }
+    }
+    assert!(cut > 0, "the timeout cut nothing short: {late:?}");
+    let again = functions(&cli_run(&obj, name, "again", &["--cache", cache]));
+    let fresh = functions(&cli_run(&obj, name, "fresh", &[]));
+    for (f, status, detail, cached) in &again {
+        let (_, before, _, _) = late.iter().find(|l| l.0 == *f).expect("same functions");
+        assert!(
+            !cached || before == "proved",
+            "{f}: the result of a run cut short ({before}) was replayed"
+        );
+        let (_, s, d, _) = fresh.iter().find(|l| l.0 == *f).expect("same functions");
+        assert_eq!(
+            (status, detail),
+            (s, d),
+            "{f}: differs from a run that never met the clock"
+        );
+    }
+}

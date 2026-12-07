@@ -7051,8 +7051,46 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
     format!("floating-point contraction allowed ({})", mode.flag())
 }
 
-/// Verify a function: see `verify_contracted`, and below for the stack pointer's low bits.
+/// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
+/// decided says `time limit` (see `clock_labelled`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    clock_labelled(|| verify_aligned(prog, image, env, fid, opts))
+}
+
+/// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on
+/// because of it, or a check of `Ctx::check_deadline`; see `timing::clocked`), make its
+/// outcome say `time limit`.  Everything else an outcome rests on is a function of the inputs
+/// and the options (the work limit is counted, not timed): this is the one way the same run
+/// can end otherwise, and it is said, so that the cache does not keep the outcome
+/// (`Cache::put`) and the reader knows not to expect it again.  A proof stands however long
+/// it took, and a difference comes with an input that shows it: those are left as they are.
+fn clock_labelled(run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+    let (mut o, struck) = crate::timing::clocked(run);
+    if struck {
+        time_limited(&mut o.report, false);
+    }
+    o
+}
+
+/// Make an outcome that a wall-clock deadline may have decided say `time limit` (see
+/// `clock_labelled`); a `MISMATCH` as well with `mismatch` (where the clock decided whether
+/// it stands, not what it shows).
+fn time_limited(r: &mut FuncReport, mismatch: bool) {
+    let bounded = matches!(r.status, Status::Bounded(_));
+    match &mut r.status {
+        Status::Bounded(why) | Status::Inconclusive(why) | Status::Unsupported(why) => {
+            *why = crate::timing::time_limited(why, bounded);
+        }
+        Status::Mismatch(why) if mismatch => *why = crate::timing::time_limited(why, false),
+        _ => return,
+    }
+    if bounded && let Some(e) = r.detail.as_mut().and_then(|d| d.explanation.as_mut()) {
+        e.reason = "time limit".into();
+    }
+}
+
+/// Verify a function: see `verify_contracted`, and below for the stack pointer's low bits.
+fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let first = verify_contracted(prog, image, env, fid, opts);
     if !matches!(
         first.report.status,
@@ -9804,6 +9842,12 @@ fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
 /// Verify a function against its clone (`bind_clones`): the first interface under which
 /// the code is the function.
 fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    // (Which interface is kept depends on how the trials ended: one a deadline decided
+    // makes the choice depend on the clock.)
+    clock_labelled(|| verify_clone_trials(prog, image, env, fid, opts))
+}
+
+fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let f = &prog.funcs[fid as usize];
     let n = f.ty.params.len() as u32;
     let mut first = None;
@@ -11455,12 +11499,21 @@ fn private_conventions(
         }
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
-            guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &follow))
+            crate::timing::clocked(|| guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &follow)))
         });
+        // (Whether the result is replaced may then depend on the clock: it says so.)
+        let struck = again.iter().any(|o| o.1);
+        let again: Vec<FuncOutcome> = again.into_iter().map(|o| o.0).collect();
         if bounded && !again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+            if struck {
+                time_limited(&mut outs[i].report, true);
+            }
             continue;
         }
         if again.iter().any(|o| matches!(o.report.status, Status::Mismatch(_))) {
+            if struck {
+                time_limited(&mut outs[i].report, true);
+            }
             continue;
         }
         let names: Vec<String> = callers
@@ -11500,12 +11553,80 @@ fn private_conventions(
                 "an internal function the compiler may call in its own way: on its own it differs ({why}), and followed from its callers ({}) not all of them are proved",
                 names.join(", ")
             ));
+            if struck {
+                time_limited(r, true);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// An outcome a wall-clock deadline may have decided (here: a solver query stopped by it,
+    /// which leaves no `time limit` of its own in the outcome) says `time limit`, so that the
+    /// cache does not keep it; a proof and an outcome the clock did not touch are as they were.
+    #[test]
+    fn an_outcome_the_clock_may_have_decided_says_so() {
+        use super::{FuncOutcome, FuncReport, Status};
+        let outcome = |status: Status| FuncOutcome {
+            report: FuncReport {
+                name: "f".into(),
+                addr: 0,
+                size: 0,
+                status,
+                paths: 0,
+                undefined_paths: 0,
+                millis: 0,
+                sat_calls: 0,
+                conflicts: 0,
+                work: 0,
+                detail: None,
+                modulo: Vec::new(),
+                unconditional: false,
+                cached: false,
+                assumes: Vec::new(),
+                given: None,
+                hazards: Vec::new(),
+                assembly: false,
+                library: None,
+                library_pending: None,
+                note: None,
+                no_snan: false,
+                constant_time: None,
+                cert: Default::default(),
+            },
+            cov: Default::default(),
+            bytes: Default::default(),
+        };
+        let struck = |status: Status| {
+            super::clock_labelled(|| {
+                crate::timing::clock_struck();
+                outcome(status)
+            })
+            .report
+            .status
+        };
+        assert_eq!(
+            struck(Status::Bounded("work limit; 3 paths proved".into())),
+            Status::Bounded("time limit; work limit; 3 paths proved".into())
+        );
+        let s = struck(Status::Inconclusive("the prover gave up".into()));
+        assert!(
+            matches!(&s, Status::Inconclusive(w) if w.starts_with("the prover gave up") && w.contains("time limit")),
+            "{s:?}"
+        );
+        assert_eq!(struck(Status::Proved), Status::Proved);
+        assert_eq!(
+            struck(Status::Bounded("time limit; 2 paths proved".into())),
+            Status::Bounded("time limit; 2 paths proved".into())
+        );
+        let calm = super::clock_labelled(|| outcome(Status::Bounded("work limit; 3 paths proved".into())));
+        assert_eq!(calm.report.status, Status::Bounded("work limit; 3 paths proved".into()));
+        // (Nested: the enclosing run sees what struck in the inner one.)
+        let (_, outer) = crate::timing::clocked(|| struck(Status::Proved));
+        assert!(outer);
+    }
+
     /// An ill-formed term is reported where it was built, not where the constructor checks
     /// it, with the functions that led there.
     #[test]

@@ -3955,26 +3955,42 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
         run_jobs(which, opts.verify.jobs, |i| {
             let n = names[i as usize];
             // A defect of the tool is the one function's result, not the end of the run.
-            let r = crate::verify::caught(|| {
-                // (For the tests of `caught`.)
-                if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|v| v == *n) {
-                    panic!("requested by CVERIF_TEST_PANIC");
-                }
-                if inline {
-                    analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
-                } else {
-                    analyse_calls(&sp, sp.paired[n], opts)
-                }
-            })
-            .unwrap_or_else(|what| Raw {
-                verdict: Verdict::Inconclusive(crate::verify::internal_error(&what)),
-                facts: Facts::default(),
-                inline,
-                paths: 0,
-                millis: 0,
-                models: Vec::new(),
-                cert: Default::default(),
+            // (A verdict a wall-clock deadline may have decided says `time limit`: see
+            // `timing::clocked`.)
+            let (r, struck) = crate::timing::clocked(|| {
+                crate::verify::caught(|| {
+                    // (For the tests of `caught`.)
+                    if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|v| v == *n) {
+                        panic!("requested by CVERIF_TEST_PANIC");
+                    }
+                    if inline {
+                        analyse(&sp, sp.paired[n], true, &HashSet::new(), opts)
+                    } else {
+                        analyse_calls(&sp, sp.paired[n], opts)
+                    }
+                })
             });
+            let r = r
+                .map(|mut r| {
+                    if struck {
+                        let bounded = matches!(r.verdict, Verdict::Bounded(_));
+                        if let Verdict::Bounded(why) | Verdict::Inconclusive(why) | Verdict::Unsupported(why) =
+                            &mut r.verdict
+                        {
+                            *why = crate::timing::time_limited(why, bounded);
+                        }
+                    }
+                    r
+                })
+                .unwrap_or_else(|what| Raw {
+                    verdict: Verdict::Inconclusive(crate::verify::internal_error(&what)),
+                    facts: Facts::default(),
+                    inline,
+                    paths: 0,
+                    millis: 0,
+                    models: Vec::new(),
+                    cert: Default::default(),
+                });
             cert.lock().expect("no panics").add(&r.cert);
             r
         })

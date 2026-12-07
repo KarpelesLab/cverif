@@ -23,3 +23,45 @@ pub fn mark(phase: &str) {
     }
     *last = Some(now);
 }
+
+thread_local! {
+    /// Set when a wall-clock deadline (`--time-limit`, `--timeout`, or a share of either) cut
+    /// something short on this thread: a solver query that came back `Unknown`, or a check of
+    /// `Ctx::check_deadline`.  Everything else a verdict rests on is a function of the inputs
+    /// and the options (the work limit is counted, not timed); see [`clocked`].
+    static CLOCK_STRUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A wall-clock deadline was reached on this thread (see `CLOCK_STRUCK`).
+pub(crate) fn clock_struck() {
+    CLOCK_STRUCK.with(|c| c.set(true));
+}
+
+/// Run `f`, and say whether a wall-clock deadline was reached during it.  (Nested runs see
+/// their own; the enclosing run also sees what struck in them.)
+pub(crate) fn clocked<V>(f: impl FnOnce() -> V) -> (V, bool) {
+    let was = CLOCK_STRUCK.with(|c| c.replace(false));
+    let v = f();
+    let struck = CLOCK_STRUCK.with(|c| c.replace(was));
+    if struck {
+        clock_struck();
+    }
+    (v, struck)
+}
+
+/// The detail of an outcome that a wall-clock deadline may have decided, saying so (another
+/// run, on a faster or less busy machine, may end otherwise; the cache does not keep such
+/// outcomes): with `time limit` as the limit hit, first, for a `BOUNDED` one (whose detail
+/// starts with the limit), and after the reason otherwise.  A detail that mentions the time
+/// limit already is kept as it is.
+pub(crate) fn time_limited(detail: &str, bounded: bool) -> String {
+    if detail.contains("time limit") {
+        detail.to_string()
+    } else if detail.is_empty() {
+        "time limit".to_string()
+    } else if bounded {
+        format!("time limit; {detail}")
+    } else {
+        format!("{detail} (the time limit was reached during the analysis)")
+    }
+}

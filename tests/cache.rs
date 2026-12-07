@@ -286,3 +286,43 @@ fn a_damaged_entry_is_not_a_result() {
     assert!(cached(&r).is_empty());
     assert_eq!(content(&first), content(&r));
 }
+
+/// A run cut short by the wall clock says so in every result the clock may have decided
+/// (`time limit`, never a silent `BOUNDED` or `INCONCLUSIVE`), and the cache keeps none of
+/// them: the next run, given its time, computes them afresh and ends as a run that never
+/// met the clock does.
+#[test]
+fn a_result_the_clock_decided_says_time_limit_and_is_not_kept() {
+    if !have_gcc() {
+        return;
+    }
+    let d = dir("clock");
+    let image = build(&d, "a", &[]);
+    let mut late = options(&d.join("cache"));
+    // (A deadline already past: the first check of the clock, wherever it is, strikes.)
+    late.deadline = Some(std::time::Instant::now());
+    let first = check(&image, &[], &late);
+    for f in &first.funcs {
+        match &f.status {
+            Status::Proved | Status::Mismatch(_) => {}
+            s => assert!(s.detail().contains("time limit"), "{}: {s:?}", f.name),
+        }
+    }
+    assert!(
+        first.funcs.iter().any(|f| f.status != Status::Proved),
+        "the deadline cut something short: {:?}",
+        content(&first)
+    );
+    let opts = options(&d.join("cache"));
+    let second = check(&image, &[], &opts);
+    for f in &second.funcs {
+        let before = status(&first, &f.name);
+        assert!(
+            !f.cached || *before == Status::Proved,
+            "{}: a result the clock decided ({before:?}) was replayed",
+            f.name
+        );
+    }
+    let fresh = options(&d.join("cache-fresh"));
+    assert_eq!(content(&second), content(&check(&image, &[], &fresh)));
+}

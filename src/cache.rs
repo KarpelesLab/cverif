@@ -17,7 +17,8 @@
 //!   decoding at every halfword so that no instruction is missed; a function that makes a
 //!   call or jump through a register, or forms the address of code, can reach everything.
 //!
-//! Results that depend on the clock (a time limit that struck) are not stored.
+//! Results that depend on the clock (a time limit that struck, wherever it did: see
+//! `verify::clock_labelled`, which makes every such result say `time limit`) are not stored.
 
 use crate::c::ast::{Program, SymRef};
 use crate::c::exec::CEnv;
@@ -30,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 240;
+const FORMAT: u32 = 241;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]

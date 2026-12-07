@@ -1014,7 +1014,10 @@ impl Ctx {
             return Err(Stop::Truncated("work limit".into()));
         }
         match self.deadline {
-            Some(d) if std::time::Instant::now() > d => Err(Stop::Truncated("time limit".into())),
+            Some(d) if std::time::Instant::now() > d => {
+                crate::timing::clock_struck();
+                Err(Stop::Truncated("time limit".into()))
+            }
             _ => Ok(()),
         }
     }

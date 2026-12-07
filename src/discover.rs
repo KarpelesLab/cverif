@@ -2814,8 +2814,16 @@ pub fn settle(
                 drop.push((name, addr, text));
             }
         }
-        if drop.is_empty() || round >= MAX_RETRACTIONS || vopts.deadline.is_some_and(|d| std::time::Instant::now() > d)
-        {
+        let late = vopts.deadline.is_some_and(|d| std::time::Instant::now() > d);
+        if drop.is_empty() || round >= MAX_RETRACTIONS || late {
+            if late && !drop.is_empty() {
+                // (The clock decided that these names stay: said, as every outcome that
+                // depends on it is.)
+                a.discovery.notes.push(format!(
+                    "time limit (--timeout) reached: {} name(s) the verification refutes not taken back",
+                    drop.len()
+                ));
+            }
             return (report, retracted);
         }
         eprintln!(

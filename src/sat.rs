@@ -2007,10 +2007,17 @@ impl Solver {
     }
 
     fn out_of_budget(&self, at_conflict: bool) -> bool {
-        self.propagations >= self.prop_limit
-            || (at_conflict
-                && self.conflicts & 0xff == 0
-                && self.deadline.is_some_and(|d| std::time::Instant::now() > d))
+        if self.propagations >= self.prop_limit {
+            return true;
+        }
+        // (The clock: the `Unknown` this gives is not a function of the question, so it is
+        // recorded, for the verdict it may decide to say `time limit`.)
+        let late =
+            at_conflict && self.conflicts & 0xff == 0 && self.deadline.is_some_and(|d| std::time::Instant::now() > d);
+        if late {
+            crate::timing::clock_struck();
+        }
+        late
     }
 
     /// Solve under the given assumptions. `max_conflicts` is the conflict
@@ -3109,6 +3116,27 @@ mod tests {
             }
         }
         assert!(unsat > 133);
+    }
+
+    /// A query the wall clock stopped is recorded as such (`timing::clocked`), for the
+    /// verdict it may decide to say `time limit`; one the deterministic budget stopped is not.
+    #[test]
+    fn a_deadline_that_stops_the_solver_is_recorded() {
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 9, 8);
+        s.deadline = Some(Instant::now());
+        // (The deadline is looked at when the count of conflicts is a multiple of 256.)
+        s.conflicts = (s.conflicts | 0xff) - 1;
+        let (r, struck) = crate::timing::clocked(|| s.solve(&[], NO_LIMIT));
+        assert_eq!(r, SatResult::Unknown);
+        assert!(struck, "the deadline stopped the solver");
+
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 9, 8);
+        s.prop_limit = 1000;
+        let (r, struck) = crate::timing::clocked(|| s.solve(&[], NO_LIMIT));
+        assert_eq!(r, SatResult::Unknown);
+        assert!(!struck, "the propagation limit is not the clock");
     }
 
     /// Performance probes; run with

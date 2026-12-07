@@ -231,8 +231,11 @@ nets on top. Under `--timeout` every function is tried: one started while n func
 (what it leaves unused goes to the functions after it), so a few slow functions cannot
 take the whole run. These are the only decisions that depend on the clock, so the statuses,
 paths and work of a run are the same whatever `-j` and however busy the machine,
-unless one of them is reached (the detail then says `time limit`). Discovery
-(`--discover`) also stops trying further candidates once `--timeout` has passed.
+unless one of them is reached: then every result the clock may have decided says
+`time limit` in its detail, wherever the clock struck (a solver query it stopped as much as
+the exploration), and the cache does not keep it. A proof or a difference found stands
+however long it took. Discovery (`--discover`) also stops trying further candidates once
+`--timeout` has passed; the functions it did not find then say so.
 (The symbolic summaries of machine code, those of unproved code with `-v` and
 `--dump-binary`, have a short time budget of their own; they affect no status.) `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
 path, default 40) bound the exploration of each function. `--only <function>` (repeatable)

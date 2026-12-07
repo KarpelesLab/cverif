@@ -853,6 +853,9 @@ pub(crate) fn run_with(
     let mut tried_with: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
     let mut attempts: HashMap<u32, usize> = HashMap::new();
     let mut fallback = false;
+    // (Set when `--timeout` stopped the rounds: what was not found then may be found by a run
+    // given more time, and says so.)
+    let mut time_up = false;
     for round in 0..if big { 48 } else { 6 } {
         if pending.is_empty() {
             break;
@@ -978,6 +981,7 @@ pub(crate) fn run_with(
         }
         if vopts.deadline.is_some_and(|d| Instant::now() > d) {
             eprintln!("discover: time is up after {round} round(s): the names found so far are kept");
+            time_up = true;
             break;
         }
         if big || std::env::var_os("CVERIF_TIMING").is_some() {
@@ -1277,6 +1281,10 @@ pub(crate) fn run_with(
                             (0, true) => "no candidate".to_string(),
                             (n, true) => format!("{n} candidate(s) tried"),
                             (n, false) => format!("{n} candidate(s) tried; the best-ranked one: {}", t.last),
+                        };
+                        let why = match time_up {
+                            true => format!("{why}; time limit (--timeout) reached before every candidate was tried"),
+                            false => why,
                         };
                         out.not_found.push((f.name.to_string(), why))
                     }
