@@ -271,6 +271,25 @@ pub struct Prover {
     marks: Marks,
     /// Where the bytes of `rom` are (see `RomIndex`).
     rom_index: RomIndex,
+    /// By solver variable: the input it is a bit of, as `index << 2 | kind` (kind `OWN_SYM`,
+    /// an entry of `syms`; `OWN_LOAD`, of `load_refs`; `OWN_FP`, the result of an entry of
+    /// `fps`), 0 for any other variable.  A focused solve's model is read, and refined, on
+    /// the inputs of its own variables only (see `Cone`).
+    owner: Vec<u32>,
+    /// Each byte of `loads`: (snapshot, position in its list).
+    load_refs: Vec<(u32, u32)>,
+}
+
+const OWN_SYM: u32 = 1;
+const OWN_LOAD: u32 = 2;
+const OWN_FP: u32 = 3;
+
+/// The inputs of a focused solve (see `Prover::cone`), in the order a walk over all of them
+/// meets them: positions in `syms`, (snapshot, position) in `loads`, positions in `fps`.
+struct Cone {
+    syms: Vec<u32>,
+    loads: Vec<(u32, u32)>,
+    fps: Vec<u32>,
 }
 
 /// What certification of UNSAT answers has done so far (see `Prover::certified`).
@@ -488,7 +507,55 @@ impl Prover {
             sat_calls: 0,
             marks: Marks::default(),
             rom_index: RomIndex::default(),
+            owner: Vec::new(),
+            load_refs: Vec::new(),
         }
+    }
+
+    /// Record that the variables of `bits` are bits of input `index` of `kind` (see `owner`).
+    fn own(&mut self, bits: &[Lit], kind: u32, index: usize) {
+        let tag = u32::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_mul(4))
+            .expect("input index fits")
+            | kind;
+        for l in bits {
+            let v = l.var() as usize;
+            if self.owner.len() <= v {
+                self.owner.resize(v + 1, 0);
+            }
+            self.owner[v] = tag;
+        }
+    }
+
+    /// The inputs (symbols, load bytes, floating-point results) with a bit among `vars`.
+    ///
+    /// A focused solve assigns only `vars`, the pinned variables and what is fixed at level 0
+    /// (`Solver::solve_focused`), and its model is checked by evaluating the query (`genuine`),
+    /// which reads only the inputs of the query's terms: their bits are variables of the
+    /// circuits of those terms, so among `vars`.  Reading the model, and refining it (read-only
+    /// memory, floating point), on these inputs alone costs what the query's cone costs, where
+    /// a walk over every input of the solver cost what everything blasted in the function so
+    /// far costs, for each query (issue #70).
+    fn cone(&self, vars: &[u32]) -> Cone {
+        let (mut syms, mut loads, mut fps) = (Vec::new(), Vec::new(), Vec::new());
+        for &v in vars {
+            let tag = self.owner.get(v as usize).copied().unwrap_or(0);
+            let i = tag >> 2;
+            match tag & 3 {
+                OWN_SYM => syms.push(i),
+                OWN_LOAD => loads.push(self.load_refs[i as usize]),
+                OWN_FP => fps.push(i),
+                _ => {}
+            }
+        }
+        for l in [&mut syms, &mut fps] {
+            l.sort_unstable();
+            l.dedup();
+        }
+        loads.sort_unstable();
+        loads.dedup();
+        Cone { syms, loads, fps }
     }
 
     // ----- gates ----------------------------------------------------------
@@ -1189,6 +1256,8 @@ impl Prover {
                 self.sat.add_clause(&[!same, a, !b]);
             }
         }
+        self.own(&val, OWN_LOAD, self.load_refs.len());
+        self.load_refs.push((mem, list.len() as u32));
         list.push(LoadByte {
             addr,
             addr_bits,
@@ -1308,6 +1377,7 @@ impl Prover {
                 }
             }
         }
+        self.own(&val, OWN_FP, self.fps.len());
         self.fps.push(FpApp {
             op,
             a,
@@ -1403,14 +1473,16 @@ impl Prover {
 
     /// Pin every floating-point application whose value in the current model is not what the
     /// operation really gives for the model's operands.  Returns the number of lemmas added.
-    fn refine_fp(&mut self) -> usize {
+    /// With `cone`, on its applications alone (see `cone`).
+    fn refine_fp(&mut self, cone: Option<&Cone>) -> usize {
         let val = |sat: &Solver, bits: &[Lit]| -> u64 {
             bits.iter().enumerate().fold(0u64, |v, (i, l)| {
                 v | ((sat.model_value(l.var()) != l.is_neg()) as u64) << i
             })
         };
         let mut lemmas = Vec::new();
-        for (i, f) in self.fps.iter().enumerate() {
+        for i in self.cone_fps(cone) {
+            let f = &self.fps[i];
             if !f
                 .a
                 .iter()
@@ -1517,6 +1589,7 @@ impl Prover {
             Node::Const(v) => (0..w).map(|i| self.konst(v >> i & 1 == 1)).collect(),
             Node::Sym(id) => {
                 let b: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
+                self.own(&b, OWN_SYM, self.syms.len());
                 self.syms.push((id, b.clone()));
                 b
             }
@@ -1691,6 +1764,11 @@ impl Prover {
     // ----- queries ------------------------------------------------------------
 
     fn model(&self, tm: &Terms) -> Env {
+        self.model_on(tm, None)
+    }
+
+    /// `model`, on the inputs of `cone` alone when given (see `cone`).
+    fn model_on(&self, tm: &Terms, cone: Option<&Cone>) -> Env {
         let val = |bits: &[Lit]| -> u64 {
             let mut v = 0u64;
             for (i, l) in bits.iter().enumerate() {
@@ -1704,20 +1782,42 @@ impl Prover {
         // symbols and bytes are left out.)
         let has = |bits: &[Lit]| bits.iter().all(|l| self.sat.model_has(l.var()));
         let mut env = Env::default();
-        for (id, bits) in &self.syms {
+        for (id, bits) in self.cone_syms(cone) {
             if has(bits) {
                 env.syms.insert(*id, val(bits));
             }
         }
-        for (mem, list) in &self.loads {
-            for b in list {
-                if has(&b.addr_bits) && has(&b.val) {
-                    env.mem.insert((*mem, val(&b.addr_bits)), val(&b.val) as u8);
-                }
+        for (mem, b) in self.cone_loads(cone) {
+            if has(&b.addr_bits) && has(&b.val) {
+                env.mem.insert((mem, val(&b.addr_bits)), val(&b.val) as u8);
             }
         }
         let _ = tm;
         env
+    }
+
+    /// The symbols of `cone`, or all of them.
+    fn cone_syms<'a>(&'a self, cone: Option<&'a Cone>) -> Box<dyn Iterator<Item = &'a (u32, Vec<Lit>)> + 'a> {
+        match cone {
+            Some(c) => Box::new(c.syms.iter().map(|&i| &self.syms[i as usize])),
+            None => Box::new(self.syms.iter()),
+        }
+    }
+
+    /// The load bytes of `cone`, or all of them, with their snapshots, in the order of `loads`.
+    fn cone_loads<'a>(&'a self, cone: Option<&'a Cone>) -> Box<dyn Iterator<Item = (u32, &'a LoadByte)> + 'a> {
+        match cone {
+            Some(c) => Box::new(c.loads.iter().map(|&(m, i)| (m, &self.loads[&m][i as usize]))),
+            None => Box::new(self.loads.iter().flat_map(|(m, l)| l.iter().map(|b| (*m, b)))),
+        }
+    }
+
+    /// The floating-point applications of `cone`, or all of them, with their positions.
+    fn cone_fps(&self, cone: Option<&Cone>) -> Vec<usize> {
+        match cone {
+            Some(c) => c.fps.iter().map(|&i| i as usize).collect(),
+            None => (0..self.fps.len()).collect(),
+        }
     }
 
     fn rom_byte(&self, addr: u64) -> Option<u8> {
@@ -1729,7 +1829,9 @@ impl Prover {
 
     /// Add `address == a  =>  byte == rom[a]` for every initial-memory byte that the current
     /// model places in read-only memory with the wrong value.  Returns the number of lemmas added.
-    fn refine_rom(&mut self) -> usize {
+    ///
+    /// With `cone`, on its load bytes alone (see `cone`).
+    fn refine_rom(&mut self, cone: Option<&Cone>) -> usize {
         if self.rom.is_empty() {
             return 0;
         }
@@ -1739,20 +1841,18 @@ impl Prover {
             })
         };
         let mut lemmas: Vec<(Vec<Lit>, u64, Vec<Lit>, u8)> = Vec::new();
-        for (mem, list) in &self.loads {
-            if *mem >= crate::sym::UNINIT_EPOCH {
+        for (mem, b) in self.cone_loads(cone) {
+            if mem >= crate::sym::UNINIT_EPOCH {
                 continue;
             }
-            for b in list {
-                if !b.addr_bits.iter().chain(&b.val).all(|l| self.sat.model_has(l.var())) {
-                    continue;
-                }
-                let a = val(&self.sat, &b.addr_bits);
-                if let Some(actual) = self.rom_byte(a)
-                    && val(&self.sat, &b.val) as u8 != actual
-                {
-                    lemmas.push((b.addr_bits.clone(), a, b.val.clone(), actual));
-                }
+            if !b.addr_bits.iter().chain(&b.val).all(|l| self.sat.model_has(l.var())) {
+                continue;
+            }
+            let a = val(&self.sat, &b.addr_bits);
+            if let Some(actual) = self.rom_byte(a)
+                && val(&self.sat, &b.val) as u8 != actual
+            {
+                lemmas.push((b.addr_bits.clone(), a, b.val.clone(), actual));
             }
         }
         for (addr_bits, a, vbits, actual) in &lemmas {
@@ -1985,6 +2085,7 @@ impl Prover {
         } else {
             self.focus_vars(tm, &key, goal)
         };
+        let mut cone: Option<Cone> = None;
         let v = loop {
             self.sat_calls += 1;
             let r = match &focus {
@@ -2011,12 +2112,20 @@ impl Prover {
                 }
                 SatResult::Unknown => break Verdict::Unknown,
                 SatResult::Sat => {
+                    // (A focused model is read and refined on the inputs of the query's
+                    // circuits alone, see `cone`; made once, at the first model.)
+                    if cone.is_none()
+                        && let Some(vars) = &focus
+                    {
+                        cone = Some(self.cone(vars));
+                    }
+                    let on = if focus.is_some() { cone.as_ref() } else { None };
                     // A counterexample that misrepresents read-only memory is spurious:
                     // pin the offending bytes to their real contents and try again.
-                    let rom = self.refine_rom();
-                    let fp = self.refine_fp();
+                    let rom = self.refine_rom(on);
+                    let fp = self.refine_fp(on);
                     if rom + fp == 0 {
-                        let env = self.model(tm);
+                        let env = self.model_on(tm, on);
                         if focus.is_some() && !self.genuine(tm, &key, goal, &env) {
                             if trace {
                                 eprintln!("focus: model not genuine");
@@ -3038,6 +3147,51 @@ mod tests {
             index.refresh(rom);
             for a in (0..0x210u64).chain(u32::MAX as u64 - 3..u32::MAX as u64 + 3) {
                 assert_eq!(index.byte(rom, a), walk(rom, a), "{rom:?} at {a:#x}");
+            }
+        }
+    }
+
+    /// In a solver much bigger than a query, the query is decided on its own circuits, and its
+    /// model read and refined on its own inputs (`Prover::cone`): a load from read-only memory
+    /// is still pinned to the image's byte (the counterexample is genuine, the proof found),
+    /// and the inputs of circuits blasted for other queries stay out of the model.
+    #[test]
+    fn focused_models_read_on_the_query_inputs() {
+        for (byte, refuted) in [(7u8, true), (5u8, false)] {
+            let mut tm = Terms::new();
+            let mut p = Prover::new();
+            p.no_candidates = true;
+            p.rom = vec![(0x100, vec![byte, 1, 2, 3])];
+            let mut others = Vec::new();
+            for i in 0..40 {
+                let u = tm.sym(&format!("u{i}"), 32);
+                let v = tm.sym(&format!("v{i}"), 32);
+                let uv = tm.mul(u, v);
+                let l = tm.load(0, u, 1);
+                p.blast(&mut tm, uv);
+                p.blast(&mut tm, l);
+                others.extend([u, v]);
+            }
+            assert!(p.sat.num_vars() as usize >= FOCUS_MIN_VARS);
+            let a = tm.sym("a", 32);
+            let k = tm.konst(32, 0x100);
+            let at = tm.eq(a, k);
+            let l = tm.load(0, a, 1);
+            let five = tm.konst(8, 5);
+            let goal = tm.eq(l, five);
+            match p.prove(&mut tm, &[at], goal) {
+                Verdict::Refuted(env) => {
+                    assert!(refuted);
+                    let Node::Sym(id) = *tm.node(a) else { unreachable!() };
+                    assert_eq!(env.syms.get(&id), Some(&0x100));
+                    assert_eq!(env.mem.get(&(0, 0x100)), Some(&byte));
+                    for &o in &others {
+                        let Node::Sym(id) = *tm.node(o) else { unreachable!() };
+                        assert!(!env.syms.contains_key(&id), "{} in the model", tm.show(o));
+                    }
+                }
+                Verdict::Proved => assert!(!refuted),
+                Verdict::Unknown => panic!("unknown"),
             }
         }
     }
