@@ -2741,11 +2741,38 @@ impl<'a> Parser<'a> {
                 {
                     out.push(self.auto_init(var, byte, d.loc));
                 }
+                // In scope from the end of its declarator, so inside its own initializer
+                // (C11 6.2.1p7): there the name is this object, not one of an outer scope.
+                self.declare(name.clone(), Sym::Local(var));
                 if self.eat("=") {
-                    // The variable is not in scope inside its own initializer for our purposes.
                     let mut items = Vec::new();
                     let ty = self.initializer(d.ty, 0, &mut items, true)?;
                     self.locals[var as usize].ty = ty;
+                    // (An element an item assigns that another item initializes too, `{ t[0] =
+                    // f(), [0] = 1 }`, would end up with either value.)
+                    let p = &self.prog;
+                    let overlap = |i: usize| {
+                        let (off, e) = (items[i].0, &items[i].1);
+                        let end = off + p.size_of(e.ty).unwrap_or(0);
+                        (items.iter().enumerate())
+                            .find(|&(j, (o, x))| j != i && *o < end && off < o + p.size_of(x.ty).unwrap_or(0).max(1))
+                    };
+                    let assigning = |e: &Expr| self_use_addr(e, var, false).is_some();
+                    let used = (items.iter().enumerate())
+                        .find_map(|(i, (off, e))| {
+                            self_use(p, var, *off, e).or_else(|| (assigning(e) && overlap(i).is_some()).then_some(e))
+                        })
+                        .map(|e| e.loc);
+                    if let Some(loc) = used {
+                        return err(
+                            loc,
+                            format!(
+                                "{name} is used in its own initializer other than by taking its address or by \
+                                 assigning its element's own value to the element: the result would depend on \
+                                 the unspecified order of the initialization (C11 6.7.9p23)"
+                            ),
+                        );
+                    }
                     let aggregate = matches!(self.prog.ty(ty), Type::Array(..) | Type::Record(_));
                     let whole = items.len() == 1
                         && items[0].0 == 0
@@ -2763,7 +2790,6 @@ impl<'a> Parser<'a> {
                 if self.prog.size_of(self.locals[var as usize].ty).is_none() {
                     return err(d.loc, format!("variable {name} has incomplete type"));
                 }
-                self.declare(name, Sym::Local(var));
             }
             if !self.eat(",") {
                 break;
@@ -5094,6 +5120,91 @@ fn addressed_locals_stmt(s: &Stmt, from: u32, out: &mut Vec<u32>) {
         | SK::Goto(_)
         | SK::Label(_)
         | SK::Empty => {}
+    }
+}
+
+/// A use of local `var` in `e`, an item of its own initializer that initializes the bytes
+/// at `off`, which would make the result depend on how the initialization is ordered; None
+/// if every use is one of these two:
+///
+/// - The address of (a constant part of) the object, not accessed through (`struct node n =
+///   { &n }`): the object exists, with its address, from the start of its block (C11
+///   6.2.4p6), so the value is that address whenever it is computed, and nothing reads or
+///   writes the object.
+/// - The item is `t[k] = v` (or a member), where `t[k]` is exactly the bytes the item
+///   initializes, with the item's (scalar) type, and `v` uses the object only by address
+///   (Trezor's `mp_obj_t tuple[8] = { tuple[0] = mp_obj_new_int(..), ... }`).  The
+///   evaluations of the items are indeterminately sequenced (6.7.9p23), but each item's
+///   assignment writes only its own element, which no other item reads, and the
+///   initialization of that element writes it with the same value, the value of the
+///   assignment (6.5.16p3), so every order leaves the same contents.  (`c::exec` evaluates
+///   the items, assignments included, then writes the object: one of those orders.)
+///
+/// Any other use (a read, another write, the address passed to a call) is reported.
+fn self_use<'a>(p: &Program, var: u32, off: u32, e: &'a Expr) -> Option<&'a Expr> {
+    if let EK::Assign(lhs, rhs) = &e.kind
+        && p.is_scalar(e.ty)
+        && !matches!(lhs.kind, EK::BitField(..))
+        && self_offset(lhs, var) == Some(off)
+        && p.size_of(lhs.ty) == p.size_of(e.ty)
+    {
+        return self_use_addr(rhs, var, false);
+    }
+    self_use_addr(e, var, false)
+}
+
+/// The byte offset in local `var` of the lvalue `lv`, if it designates part of `var` at a
+/// constant offset.
+fn self_offset(lv: &Expr, var: u32) -> Option<u32> {
+    match &lv.kind {
+        EK::Local(v) if *v == var => Some(0),
+        EK::Member(x, o) => self_offset(x, var)?.checked_add(*o),
+        EK::Deref(ptr) => self_ptr_offset(ptr, var),
+        _ => None,
+    }
+}
+
+fn self_ptr_offset(ptr: &Expr, var: u32) -> Option<u32> {
+    match &ptr.kind {
+        EK::Addr(lv) => self_offset(lv, var),
+        EK::Cast(x) => self_ptr_offset(x, var),
+        EK::PtrAdd(base, idx, size) => {
+            let EK::Const(i) = idx.kind else { return None };
+            let i = u32::try_from(i as u32 as i32).ok()?;
+            self_ptr_offset(base, var)?.checked_add(i.checked_mul(*size)?)
+        }
+        _ => None,
+    }
+}
+
+/// A use of local `var` in `e` other than computing its address (see `self_use`); `access`:
+/// a value computed here may be accessed through (or passed on) by an enclosing expression.
+fn self_use_addr(e: &Expr, var: u32, access: bool) -> Option<&Expr> {
+    match &e.kind {
+        EK::Addr(x) if self_offset(x, var).is_some() => access.then_some(e),
+        EK::Local(v) if *v == var => Some(e),
+        // A pointer value passes through these unchanged.
+        EK::Cast(x) => self_use_addr(x, var, access),
+        EK::PtrAdd(a, b, _) => self_use_addr(a, var, access).or_else(|| self_use_addr(b, var, false)),
+        EK::Comma(a, b) => self_use_addr(a, var, false).or_else(|| self_use_addr(b, var, access)),
+        EK::Cond(c, a, b) => (self_use_addr(c, var, false))
+            .or_else(|| self_use_addr(a, var, access))
+            .or_else(|| self_use_addr(b, var, access)),
+        // A value used as a number.
+        EK::Bin(..)
+        | EK::PtrDiff(..)
+        | EK::LogAnd(..)
+        | EK::LogOr(..)
+        | EK::LogNot(_)
+        | EK::Neg(_)
+        | EK::BitNot(_)
+        | EK::Bits(..) => e.children().into_iter().find_map(|c| self_use_addr(c, var, false)),
+        // Assignments: the right operand is the value; the left one is accessed.
+        EK::Assign(l, r) | EK::AssignOp(l, r, _) => {
+            self_use_addr(l, var, true).or_else(|| self_use_addr(r, var, access))
+        }
+        // Everything else accesses what its operands point to, or may.
+        _ => e.children().into_iter().find_map(|c| self_use_addr(c, var, true)),
     }
 }
 

@@ -3734,3 +3734,53 @@ fn float_builtins() {
         }
     }
 }
+
+/// An object used in its own initializer (#89) is the object being declared (C11 6.2.1p7),
+/// not an undeclared name nor one of an outer scope.  Elements each assigned their own value
+/// inside the list (Trezor's `time_gmtime1970`) and the object's own address are proved with
+/// GCC and clang; a wrong value, the wrong field, the values in each other's elements, the
+/// wrong address and the outer object are differences.  A use whose result depends on the
+/// order of the items (a read, another element written, an element initialized twice, the
+/// address passed to a call) is `UNSUPPORTED`.
+#[test]
+fn object_in_its_own_initializer() {
+    let src = corpus("self_init.c");
+    let order = corpus("self_init_order.c");
+    for cc in [&GCC_M0, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 4, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (m, name) in [(1, "f"), (2, "gmtime_tuple"), (3, "ring"), (4, "shadow"), (5, "f")] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                for f in &r.funcs {
+                    if f.name == name {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                    }
+                }
+            }
+            let r = check(&build(cc, &order, &[opt]), &order);
+            assert_eq!(r.funcs.len(), 6, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(m) if m.contains("used in its own initializer")),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

@@ -76,6 +76,11 @@ link back.
   clones, and the pieces of a function (`.part`, `.cold`), are verified as
   part of their callers. A wrong clone has no verdict of its own (no
   interface fits) and is a `MISMATCH` in its callers.
+- A local object used in its own initializer other than by its address or by
+  assignments of each element's own value to that element (`int t[2] = { t[0] =
+  f(), t[1] = g() };`) is `UNSUPPORTED`: the items are evaluated in an
+  unspecified order (C11 6.7.9p23), and a read of the object, or a write of
+  another element, could see or leave either order's result.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see [below](#variable-length-arrays-and-alloca)).
 - Volatile objects wider than 32 bits other than 64-bit integers (a `double`,
