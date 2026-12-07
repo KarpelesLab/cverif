@@ -218,6 +218,8 @@ pub struct Prover {
     probe_round: u32,
     probe_tries: u64,
     probe_hits: u64,
+    /// A question with pinned inputs is being asked (see `pinned_hard_inputs`).
+    pinning: bool,
     /// The remainder bits and the divisor-is-not-zero literal of each quotient translated
     /// (see `udiv_rem`, `quotient_times_divisor`).
     rems: FxHashMap<T, (Vec<Lit>, Lit)>,
@@ -296,6 +298,50 @@ struct Candidate {
 const SEEDS: u32 = 8;
 /// Models kept as candidates.
 const MAX_MODELS: usize = 12;
+/// Terms evaluated (about) in changing one symbol of a candidate at a time (see
+/// `try_candidates`).
+const NEAR_EFFORT: usize = 1_000_000;
+
+/// Values tried for a symbol of `w` bits in changing a candidate (see `try_candidates`):
+/// 0, 1, 2, 3, -1, then, from small to large, values spread over every binade and each
+/// with its low bit set too, positive and negative (as signed numbers): a fact or question
+/// about a product is mostly about its size (`x * x * x` fits in a word and `x * x * x * x`
+/// does not), true of a band of values that a quarter of a binade's resolution meets.
+fn sample_values(w: u8) -> &'static [u64] {
+    static ALL: std::sync::OnceLock<Vec<Vec<u64>>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        (0..=64u8)
+            .map(|w| {
+                let m = mask(w);
+                let mut out: Vec<u64> = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut push = |v: u64| {
+                    if seen.insert(v & m) {
+                        out.push(v & m);
+                    }
+                };
+                for v in [0, 1, 2, 3, m] {
+                    push(v);
+                }
+                for k in 2..w as u32 {
+                    for j in 0..4u64 {
+                        let b = (1u64 << k) | (j << (k - 2));
+                        for v in [b, b | 1, b.wrapping_neg(), b.wrapping_neg() | 1] {
+                            push(v);
+                        }
+                    }
+                }
+                out
+            })
+            .collect()
+    });
+    &all[w.min(64) as usize]
+}
+/// Conflicts allowed to a question with the inputs of the path's products pinned (see
+/// `pinned_hard_inputs`).
+const PIN_CONFLICTS: u64 = 100;
+/// Candidates whose values are tried as pins (see `pinned_hard_inputs`).
+const PIN_CANDIDATES: usize = 3;
 
 /// The value fixed assignment `seed` gives to symbol `id` of width `w`.
 fn seed_value(seed: u32, id: u32, w: u8) -> u64 {
@@ -422,6 +468,7 @@ impl Prover {
             probe_round: 0,
             probe_tries: 0,
             probe_hits: 0,
+            pinning: false,
             rems: FxHashMap::default(),
             scratch: false,
             no_candidates: env_flag(&NO_CANDIDATES, "CVERIF_NO_CANDIDATES"),
@@ -1851,6 +1898,12 @@ impl Prover {
             self.cache.insert((key, goal), v.clone());
             return v;
         }
+        if !self.scratch
+            && let Some(v) = self.pinned_hard_inputs(tm, &key, goal)
+        {
+            self.cache.insert((key, goal), v.clone());
+            return v;
+        }
         // The solver holds the circuits of every term blasted so far, and a query pays for
         // propagating through all of them.  When this query's cone is a small part of that,
         // decide it in a scratch solver holding the cone alone.
@@ -1984,6 +2037,206 @@ impl Prover {
         }
         self.cache.insert((key, goal), v.clone());
         v
+    }
+
+    /// A counterexample made of a candidate's values for some inputs of the products and
+    /// quotients of the query and the solver's for the rest: the question asked with those
+    /// inputs pinned (`x == value` among the assumptions), with a few conflicts at most.  The
+    /// path facts are often hard (`x * x` fits in a word, checked twice in different forms)
+    /// while the question is about another input; the solver, asked everything at once, must
+    /// find a model of the hard facts again for every question, a long search where a
+    /// candidate already is one.  With the inputs pinned, propagation evaluates those
+    /// circuits.  Pinned are the inputs of the products the goal does not mention, or, when
+    /// it mentions all, all of them but one (a product by a constant is a sum of shifts),
+    /// then all of them.  The values are a candidate's under which the facts about pinned
+    /// inputs alone hold (the one under which most facts hold first), or one made from a
+    /// candidate by changing one input (see `sample_values`).
+    ///
+    /// Sound: the pinned question has the query's assumptions and more, so its
+    /// counterexample (checked as every model is) is one to the query.  Its proof says
+    /// nothing about the query and is not used: None, and the query is decided as before.
+    fn pinned_hard_inputs(&mut self, tm: &mut Terms, key: &[T], goal: T) -> Option<Verdict> {
+        if self.pinning || self.no_candidates || key.is_empty() {
+            return None;
+        }
+        let is_hard = |n: &Node| matches!(n, Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..));
+        // The goal's inputs.
+        self.marks.start(tm.len());
+        let mut goal_syms: Vec<u32> = Vec::new();
+        let mut stack: Vec<T> = vec![goal];
+        let mut seen = 0usize;
+        while let Some(t) = stack.pop() {
+            if !self.marks.insert(t) {
+                continue;
+            }
+            seen += 1;
+            if seen > 200_000 {
+                return None;
+            }
+            if let Node::Sym(id) = *tm.node(t) {
+                goal_syms.push(id);
+            }
+            Self::push_children(tm.node(t), &mut stack);
+        }
+        // The products and quotients of the query.
+        self.marks.start(tm.len());
+        let mut hard: Vec<T> = Vec::new();
+        let mut stack: Vec<T> = key.to_vec();
+        stack.push(goal);
+        while let Some(t) = stack.pop() {
+            if !self.marks.insert(t) {
+                continue;
+            }
+            seen += 1;
+            if seen > 600_000 {
+                return None;
+            }
+            if is_hard(tm.node(t)) {
+                hard.push(t);
+            }
+            Self::push_children(tm.node(t), &mut stack);
+        }
+        if hard.is_empty() {
+            return None;
+        }
+        // The inputs under the products.
+        self.marks.start(tm.len());
+        let mut inputs: Vec<(T, u32)> = Vec::new();
+        let mut stack = hard;
+        while let Some(t) = stack.pop() {
+            if !self.marks.insert(t) {
+                continue;
+            }
+            if let Node::Sym(id) = *tm.node(t) {
+                inputs.push((t, id));
+            }
+            Self::push_children(tm.node(t), &mut stack);
+        }
+        inputs.sort_unstable();
+        let (free, others): (Vec<_>, Vec<_>) = inputs.iter().partition(|p| goal_syms.contains(&p.1));
+        let mut tries: Vec<Vec<(T, u32)>> = Vec::new();
+        if !others.is_empty() {
+            tries.push(others);
+        } else {
+            if inputs.len() >= 2 {
+                for f in &free {
+                    tries.push(inputs.iter().copied().filter(|p| p != f).collect());
+                }
+            }
+            // Last, every one of them (the question may be about one of them and another
+            // input: `x == y` with facts about `x * x`).
+            tries.push(inputs.clone());
+        }
+        if tries.is_empty() {
+            return None;
+        }
+        // The facts about pinned inputs alone (with a product or not: `x` odd, `x * x` fits),
+        // which the values pinned must satisfy.
+        let pinned: Vec<u32> = tries.iter().flatten().map(|p| p.1).collect();
+        let mut closed: Vec<T> = Vec::new();
+        let mut visited: crate::fxhash::FxHashSet<T> = Default::default();
+        for &a in key {
+            visited.clear();
+            let mut stack = vec![a];
+            let mut ok = true;
+            while let Some(t) = stack.pop() {
+                if !visited.insert(t) {
+                    continue;
+                }
+                seen += 1;
+                if seen > 800_000 {
+                    return None;
+                }
+                match *tm.node(t) {
+                    Node::Sym(id) if !pinned.contains(&id) => {
+                        ok = false;
+                        break;
+                    }
+                    Node::Load(..) => {
+                        ok = false;
+                        break;
+                    }
+                    _ => Self::push_children(tm.node(t), &mut stack),
+                }
+            }
+            if ok {
+                closed.push(a);
+            }
+        }
+        // Candidates under which the facts with products hold, those under which most of the
+        // others hold too first (a few: a pinned question the candidate's values contradict
+        // is answered at once).
+        let mut order: Vec<(usize, usize, usize)> = Vec::new();
+        for ci in 0..self.cands.len() {
+            let c = &mut self.cands[ci];
+            let ok = closed.iter().all(|&a| tm.eval_in(a, &c.env, &mut c.memo) & 1 == 1);
+            let held = key
+                .iter()
+                .filter(|&&a| tm.eval_in(a, &c.env, &mut c.memo) & 1 == 1)
+                .count();
+            order.push((usize::from(!ok), usize::MAX - held, ci));
+        }
+        order.sort_unstable();
+        let mut sources: Vec<Env> = order
+            .iter()
+            .filter(|o| o.0 == 0)
+            .take(PIN_CANDIDATES)
+            .map(|o| self.cands[o.2].env.clone())
+            .collect();
+        // None: one made from the best candidates, with one input of a product changed to
+        // where the facts with products hold and every other fact that held still does (see
+        // `sample_values`).
+        if sources.is_empty() {
+            let mut effort = NEAR_EFFORT;
+            'make: for o in order.iter().take(2) {
+                let held: Vec<T> = {
+                    let c = &mut self.cands[o.2];
+                    key.iter()
+                        .copied()
+                        .filter(|&a| tm.eval_in(a, &c.env, &mut c.memo) & 1 == 1)
+                        .collect()
+                };
+                for &(t, id) in &inputs {
+                    for &v in sample_values(tm.width(t)) {
+                        let mut env = self.cands[o.2].env.clone();
+                        env.syms.insert(id, v);
+                        let mut memo = FxHashMap::default();
+                        let mut ok = true;
+                        for &a in closed.iter().chain(&held) {
+                            effort = effort.saturating_sub(16);
+                            if tm.eval_in(a, &env, &mut memo) & 1 == 0 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            sources.push(env);
+                            break 'make;
+                        }
+                        if effort == 0 {
+                            break 'make;
+                        }
+                    }
+                }
+            }
+        }
+        for src in &sources {
+            for pins in &tries {
+                let mut asked: Vec<T> = key.to_vec();
+                for &(t, id) in pins {
+                    let v = src.syms.get(&id).copied().unwrap_or(0);
+                    let k = tm.konst(tm.width(t), v);
+                    asked.push(tm.eq(t, k));
+                }
+                self.pinning = true;
+                let v = self.prove_capped(tm, &asked, goal, PIN_CONFLICTS);
+                self.pinning = false;
+                if let Verdict::Refuted(env) = v {
+                    return Some(Verdict::Refuted(env));
+                }
+            }
+        }
+        None
     }
 
     /// The solver variables of the query's cone: those of the circuit of every term it is
@@ -2153,6 +2406,8 @@ impl Prover {
         let index = &self.rom_index;
         let rom_byte = |addr: u64| -> Option<u8> { index.byte(&rom, addr) };
         let mut found = None;
+        // Candidates under which every assumption holds and only the goal does too.
+        let mut near: Vec<usize> = Vec::new();
         'cands: for (ci, c) in self.cands.iter_mut().enumerate() {
             if let Some(seed) = c.seed {
                 for &(id, w) in &syms {
@@ -2201,6 +2456,7 @@ impl Prover {
                 found = Some((ci, c.env.clone()));
                 break;
             }
+            near.push(ci);
         }
         // A goal that two values differ (`!(x - y == c)`, as when an object of the source is
         // about to be identified with a place in the binary's frame, see `can_bind`): a model
@@ -2236,6 +2492,60 @@ impl Prover {
                         self.rom = rom;
                         self.remember_with(env.clone(), memo);
                         return Some(env);
+                    }
+                }
+            }
+        }
+        // A product or quotient is where the solver struggles to find a model, and where a
+        // question is mostly about how large a value is (whether a multiplication overflows):
+        // a candidate that satisfies the path but not the question may do so with one of
+        // its symbols of another size (see `sample_values`).  Each such assignment is checked
+        // as every candidate is (the read-only bytes forced, every assumption and the goal
+        // evaluated exactly), so whether it is a counterexample does not depend on how it was
+        // made.
+        if found.is_none() && hard > 0 && !self.cands.is_empty() {
+            // (Candidates under which every assumption holds; failing those, the ones under
+            // which most do.)
+            if near.is_empty() {
+                let mut held: Vec<(usize, usize)> = (0..self.cands.len())
+                    .map(|ci| {
+                        let c = &mut self.cands[ci];
+                        let n = assumptions
+                            .iter()
+                            .filter(|&&a| tm.eval_in(a, &c.env, &mut c.memo) & 1 == 1)
+                            .count();
+                        (usize::MAX - n, ci)
+                    })
+                    .collect();
+                held.sort_unstable();
+                near = held.into_iter().map(|h| h.1).collect();
+            }
+            let mut tries = (NEAR_EFFORT / seen.max(1)).min(4096);
+            'near: for &ci in near.iter().take(2) {
+                for &(id, w) in &syms {
+                    let now = self.cands[ci].env.syms.get(&id).copied().unwrap_or(0);
+                    for &v in sample_values(w) {
+                        if v == now {
+                            continue;
+                        }
+                        if tries == 0 {
+                            break 'near;
+                        }
+                        tries -= 1;
+                        let mut env = self.cands[ci].env.clone();
+                        env.syms.insert(id, v);
+                        let mut memo = FxHashMap::default();
+                        if !rom.is_empty() && !Self::fix_rom(tm, &loads, &mut env, &mut memo, &rom_byte) {
+                            continue;
+                        }
+                        // (The goal first: it is what the candidate failed.)
+                        if tm.eval_in(goal, &env, &mut memo) & 1 == 0
+                            && assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) & 1 == 1)
+                        {
+                            self.rom = rom;
+                            self.remember_with(env.clone(), memo);
+                            return Some(env);
+                        }
                     }
                 }
             }
@@ -3140,5 +3450,54 @@ mod tests {
         let g = tm.eq(low, sq);
         let v = p.prove_capped(&mut tm, &[], g, 50);
         assert!(matches!(v, Verdict::Proved), "{v:?}");
+    }
+
+    /// Facts about a product of an input the question does not mention: a candidate's value
+    /// for that input, pinned, leaves the solver an easy question (see `pinned_hard_inputs`),
+    /// and a candidate changed one input at a time to another size meets a band of values
+    /// (see `sample_values`).  Neither turns a valid goal into a counterexample.
+    #[test]
+    fn models_of_facts_about_products() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let r1 = tm.sym("r1", 32);
+        let r2 = tm.sym("r2", 32);
+        let op = tm.sym("op", 8);
+        let x = tm.extract(r1, 1, 31);
+        let (x32, x64) = (tm.sext(x, 32), tm.sext(x, 64));
+        let sq = tm.mul(x64, x64);
+        let lo = tm.mul(x32, x32);
+        let lo64 = tm.sext(lo, 64);
+        let fits = tm.eq(sq, lo64);
+        let cube = tm.mul(lo, x32);
+        let cube64 = tm.mul(lo64, x64);
+        let cube_lo = tm.sext(cube, 64);
+        let cube_fits = tm.eq(cube64, cube_lo);
+        let not_cube_fits = tm.not(cube_fits);
+        let odd = tm.extract(r1, 0, 1);
+        let k15 = tm.konst(8, 0x15);
+        let opk = tm.eq(op, k15);
+        // x * x fits, x * x * x does not: |x| in 1291..=46340.
+        let facts = vec![odd, opk, fits, not_cube_fits];
+        // The facts can hold: x * x * x fits is not a consequence.
+        assert!(matches!(p.prove(&mut tm, &facts[..3], cube_fits), Verdict::Refuted(_)));
+        let r2b = tm.extract(r2, 2, 1);
+        let nr2b = tm.not(r2b);
+        for goal in [r2b, nr2b] {
+            match p.prove(&mut tm, &facts, goal) {
+                Verdict::Refuted(env) => {
+                    let mut memo = std::collections::HashMap::new();
+                    for &f in &facts {
+                        assert_eq!(tm.eval(f, &env, &mut memo), 1, "{}", tm.show(f));
+                    }
+                    assert_eq!(tm.eval(goal, &env, &mut memo), 0);
+                }
+                v => panic!("expected a counterexample, got {v:?}"),
+            }
+        }
+        // Valid under those facts: x is not 0 (nor any value whose cube fits).
+        let zero = tm.konst(31, 0);
+        let nz = tm.ne(x, zero);
+        assert!(matches!(p.prove(&mut tm, &facts, nz), Verdict::Proved));
     }
 }

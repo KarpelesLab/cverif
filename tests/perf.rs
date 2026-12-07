@@ -107,12 +107,13 @@ fn work_limit_bounds_open_ended_loops() {
     if !have_gcc() {
         return;
     }
-    // gcd_of is proved with about 10000 units of work; a limit well below that cannot be met.
+    // gcd_of is proved with about 160 units of work (models of facts about remainders come
+    // from candidates); a limit below that cannot be met.
     let image = compile("work", "inner_loop.c", "-O2");
     let t = Instant::now();
     let opts = {
         let mut built = budgeted(0);
-        built.work_limit = 3_000;
+        built.work_limit = 100;
         built
     };
     let r = run("inner_loop.c", &image, &opts);
@@ -124,7 +125,7 @@ fn work_limit_bounds_open_ended_loops() {
     );
     assert!(gcd.paths >= 2, "{} paths", gcd.paths);
     // Overshoot is at most one solver call's worth.
-    assert!(gcd.work < 4 * 3_000, "work {}", gcd.work);
+    assert!(gcd.work < 4 * 100, "work {}", gcd.work);
     assert!(t.elapsed() < Duration::from_secs(120));
 }
 
