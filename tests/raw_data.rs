@@ -10,7 +10,10 @@
 //!   the image's value only); `Image::set_unknown` (`--unknown`) does the same for a range;
 //! - an object no loaded part of the image holds is not compared when its initialiser is all
 //!   zero, nor when the image describes no RAM (its only writable parts are such ranges): a
-//!   raw image with writable parts reported `.bss` as outside the image (issue #61).
+//!   raw image with writable parts reported `.bss` as outside the image (issue #61);
+//! - a store through a pointer does not land on an object the source only declares `const`
+//!   (defined in a unit not given) where the symbol table places it in read-only memory, also
+//!   when modifiable objects cut that memory into many pieces (issue #66: a false MISMATCH).
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -447,6 +450,102 @@ fn objects_outside_the_image() {
                 assert!(r.data_issues[0].contains("outside the image"), "{:?}", r.data_issues);
             }
             assert_eq!(r.data_checked, 1, "{tag} {what}: only cfg is compared");
+        }
+    }
+}
+
+/// Issue #66: a store through a pointer, then a read of a constant the source only declares.
+const STORE_THEN_CONST: &str = "#include <stdint.h>
+extern const uint16_t kw;
+extern uint8_t o1[80], o2[80], o3[80], o4[80];
+
+void f(uint8_t *out, uint32_t v)
+{
+    out[0] = v >> 8;
+    out[1] = v;
+    out[2] = kw >> 8;
+    out[3] = kw;
+}
+";
+
+/// The binary of `f` (`BODY` replaced), then `kw` among four 80-byte objects the source may
+/// modify: they cut the read-only memory of a raw image into five pieces.
+const STORE_THEN_CONST_S: &str = "\t.syntax unified
+\t.thumb
+\t.text
+\t.global f
+\t.type f, %function
+\t.thumb_func
+f:
+BODY
+\tbx lr
+\t.ltorg
+\t.size f, . - f
+\t.align 2
+o1: .space 80
+\t.word 1
+o2: .space 80
+kw: .hword 0x1234
+\t.hword 0x5678
+o3: .space 80
+\t.word 3
+o4: .space 80
+\t.word 4
+\t.global o1, o2, o3, o4, kw
+";
+
+#[test]
+fn stores_miss_declared_constants() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("declared-const");
+    const STORES: &str = "\tlsrs r3, r1, #8\n\tstrb r3, [r0, #0]\n\tstrb r1, [r0, #1]\n";
+    const TAIL: &str = "\tlsrs r3, r2, #8\n\tstrb r3, [r0, #2]\n\tstrb r2, [r0, #3]\n";
+    const LOAD: &str = "\tldr r2, =kw\n\tldrh r2, [r2]\n";
+    let body = |b: String| STORE_THEN_CONST_S.replace("BODY", &b);
+    // As the source orders it; the constant read before the stores (right only if they
+    // cannot land on it); the constant's value folded in; the half-word after it.
+    let in_order = body(format!("{STORES}{LOAD}{TAIL}"));
+    let hoisted = body(format!("{LOAD}{STORES}{TAIL}"));
+    let folded = body(format!("{STORES}\tldr r2, =0x1234\n{TAIL}"));
+    let other = body(format!("{STORES}\tldr r2, =kw\n\tldrh r2, [r2, #2]\n{TAIL}"));
+    let declared = STORE_THEN_CONST.to_string();
+    let defined = format!("{declared}const uint16_t kw = 0x1234;\n");
+    let three = declared.replace(", o4[80]", "");
+    // `kw` modifiable (declared without `const`): a store may land on it.
+    let modifiable = declared.replace("extern const uint16_t kw;", "extern uint16_t kw;");
+    // (binary, source, proved?)
+    let cases = [
+        ("in order", &in_order, "declared", &declared, true),
+        ("in order", &in_order, "defined", &defined, true),
+        ("in order", &in_order, "three objects", &three, true),
+        ("hoisted", &hoisted, "declared", &declared, true),
+        ("hoisted", &hoisted, "three objects", &three, true),
+        ("folded", &folded, "declared", &declared, true),
+        ("hoisted", &hoisted, "modifiable", &modifiable, false),
+        ("folded", &folded, "modifiable", &modifiable, false),
+        ("other", &other, "declared", &declared, false),
+        ("other", &other, "defined", &defined, false),
+    ];
+    for (tag, text, what, src, proved) in cases {
+        let l = link(&d, "fw", "SECTIONS { .text 0x1000 : { *(.text*) } }", &[("f.s", text)]);
+        let mut nm = l.nm.clone();
+        for name in ["kw", "o1", "o2", "o3", "o4"] {
+            nm = retype(&nm, name, "R");
+        }
+        let mut image = Image::from_raw(&l.bin, 0x1000, &nm).expect("load raw image");
+        image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+        let r = check(image, &d, &[("f.c", src)]);
+        let s = status(&r, "f");
+        if proved {
+            assert_eq!(*s, Status::Proved, "{tag}, {what}:\n{}", describe(&r));
+        } else {
+            assert!(
+                matches!(s, Status::Mismatch(_)),
+                "{tag}, {what}: wrong binary not rejected:\n{}",
+                describe(&r)
+            );
         }
     }
 }

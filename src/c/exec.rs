@@ -2124,6 +2124,36 @@ impl<'a> CEnv<'a> {
                 self.no_store.push(r);
             }
         }
+        // Objects the source only declares `const` (defined in a unit not given) are no more
+        // modifiable than those it defines: a store into one is undefined (C11 6.7.3p6), and a
+        // declaration whose type is not the definition's (a `const` the definition lacks) is
+        // undefined too (6.2.7p2).  Where the symbol table places one wholly in a read-only
+        // segment of the image (a piece with no object the program may modify, see above),
+        // that segment is excluded as for a constant the source defines.  Without this, a
+        // store through a pointer could land on the constant on the source side while the
+        // binary reads the image's bytes there (#66).  (Not `volatile` ones: the image may
+        // change those under the program, and they are cut out of read-only memory anyway.)
+        let prog = self.prog;
+        for (i, g) in prog.globals.iter().enumerate() {
+            if !g.is_const || g.is_volatile || g.defined {
+                continue;
+            }
+            let (Some(addr), Some(size)) = (self.global_addr[i], prog.size_of(g.ty)) else {
+                continue;
+            };
+            let Some(hi) = addr.checked_add(size).filter(|_| size > 0) else {
+                continue;
+            };
+            let Some(&r) = self.ro_segments.iter().find(|s| addr >= s.0 && hi <= s.1) else {
+                continue;
+            };
+            if writable(r.0, r.1) {
+                continue;
+            }
+            if !self.no_store.contains(&r) {
+                self.no_store.push(r);
+            }
+        }
     }
 
     /// Place (or displace, or with `None` remove) source function `fid`, whatever the symbol
