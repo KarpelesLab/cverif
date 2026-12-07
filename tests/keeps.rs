@@ -3,7 +3,8 @@
 //! there across the call.  cverif follows every path of the code the call reaches and
 //! keeps, after the call, only the registers that code leaves as it found them on all of
 //! them.  A binary whose callee clobbers such a register on one path (the callee still
-//! correct by itself) must not be proved.
+//! correct by itself) must not be proved.  The same holds over the callee's loops, and the
+//! callees it calls in turn (issue #64).
 //!
 //! The tests skip themselves when the cross compiler is not installed.
 
@@ -114,18 +115,22 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
     image
 }
 
-fn source() -> PathBuf {
+fn source(text: &str) -> PathBuf {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("keeps");
     std::fs::create_dir_all(&dir).unwrap();
     let n = SERIAL.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("src-{}-{n}.c", std::process::id()));
-    std::fs::write(&path, SOURCE).unwrap();
+    std::fs::write(&path, text).unwrap();
     path
 }
 
 fn check(image: &Image) -> Report {
-    let src = source();
+    check_with(image, SOURCE)
+}
+
+fn check_with(image: &Image, text: &str) -> Report {
+    let src = source(text);
     let prog =
         cverif::c::parse_files(std::slice::from_ref(&src), &cverif::c::Options::for_image(image)).expect("parse C");
     let opts = {
@@ -206,5 +211,242 @@ fn a_caller_relying_on_a_register_the_callee_changes_is_not_proved() {
                 describe(&r)
             );
         }
+    }
+}
+
+/// A loop that keeps its counter in r3 and a pointer in ip across calls (ARM Compiler 5
+/// does, where it knows the callees leave them alone), one callee polling in a loop of its
+/// own (issue #64).  What the callee keeps is proved over its loop, once, instead of the
+/// callee being followed into at every call.
+const LOOP_SOURCE: &str = r#"
+#define DATA (*(volatile unsigned *)0x40000000u)
+#define OP   (*(volatile unsigned *)0x40000004u)
+#define STAT (*(volatile unsigned *)0x40000008u)
+
+__attribute__((noinline)) void wait_idle(void) { while (STAT & 1u) ; }
+__attribute__((noinline)) void put2(const unsigned *p) { DATA = p[0]; DATA = p[1]; }
+__attribute__((noinline)) void get2(unsigned *p) { p[0] = DATA; p[1] = DATA; }
+
+void blocks(unsigned *out, const unsigned *in, int n, unsigned op)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        put2(in + 2 * i);
+        OP = op;
+        wait_idle();
+        get2(out + 2 * i);
+    }
+}
+"#;
+
+/// The caller (counter in r3, `out` in ip), and the callees as gcc builds them when told not
+/// to touch r3 and ip.
+const LOOP_CALLER: &str = r#"
+    .syntax unified
+    .thumb
+    .text
+    .global blocks
+    .type blocks, %function
+    .thumb_func
+blocks:
+    push    {r4, r5, r6, r7, lr}
+    mov     ip, r0
+    mov     r4, r3
+    mov     r5, r2
+    mov     r6, r1
+    movs    r3, #0
+    b       2f
+1:  lsls    r7, r3, #3
+    adds    r0, r7, r6
+    bl      put2
+    ldr     r0, =0x40000004
+    str     r4, [r0]
+    bl      wait_idle
+    mov     r0, ip
+    adds    r0, r7, r0
+    bl      get2
+    adds    r3, r3, #1
+2:  cmp     r3, r5
+    blt     1b
+    pop     {r4, r5, r6, r7, pc}
+    .ltorg
+    .size blocks, .-blocks
+    .global put2
+    .type put2, %function
+    .thumb_func
+put2:
+    movs    r2, #128
+    ldr     r1, [r0]
+    lsls    r2, r2, #23
+    str     r1, [r2]
+    ldr     r1, [r0, #4]
+    str     r1, [r2]
+    bx      lr
+    .size put2, .-put2
+    .global get2
+    .type get2, %function
+    .thumb_func
+get2:
+    movs    r2, #128
+    lsls    r2, r2, #23
+    ldr     r1, [r2]
+    str     r1, [r0]
+    ldr     r2, [r2]
+    str     r2, [r0, #4]
+    bx      lr
+    .size get2, .-get2
+"#;
+
+const LOOP_WAIT: &str = r#"
+    .global wait_idle
+    .type wait_idle, %function
+    .thumb_func
+wait_idle:
+    movs    r1, #1
+    ldr     r0, =0x40000008
+1:  ldr     r2, [r0]
+    tst     r1, r2
+    bne     1b
+    bx      lr
+    .ltorg
+    .size wait_idle, .-wait_idle
+"#;
+
+/// The same with the polling done by a routine of its own, which `wait_idle` calls in its
+/// loop (saving r3 with lr, as ARM Compiler 5 does to keep the stack aligned).
+const NEST_SOURCE: &str = r#"
+#define DATA (*(volatile unsigned *)0x40000000u)
+#define OP   (*(volatile unsigned *)0x40000004u)
+#define STAT (*(volatile unsigned *)0x40000008u)
+
+__attribute__((noinline)) unsigned poll(void) { return STAT & 1u; }
+__attribute__((noinline)) void wait_idle(void) { while (poll()) ; }
+__attribute__((noinline)) void put2(const unsigned *p) { DATA = p[0]; DATA = p[1]; }
+__attribute__((noinline)) void get2(unsigned *p) { p[0] = DATA; p[1] = DATA; }
+
+void blocks(unsigned *out, const unsigned *in, int n, unsigned op)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        put2(in + 2 * i);
+        OP = op;
+        wait_idle();
+        get2(out + 2 * i);
+    }
+}
+"#;
+
+const NEST_WAIT: &str = r#"
+    .global poll
+    .type poll, %function
+    .thumb_func
+poll:
+    ldr     r0, =0x40000008
+    ldr     r0, [r0]
+    and     r0, r0, #1
+    bx      lr
+    .ltorg
+    .size poll, .-poll
+    .global wait_idle
+    .type wait_idle, %function
+    .thumb_func
+wait_idle:
+    push    {r3, lr}
+1:  bl      poll
+    cmp     r0, #0
+    bne     1b
+    pop     {r3, pc}
+    .size wait_idle, .-wait_idle
+"#;
+
+#[test]
+fn a_loop_keeping_registers_across_a_callee_with_a_loop_is_proved() {
+    if !have_gcc() {
+        return;
+    }
+    let variants: [(&str, String, &[&str]); 3] = [
+        (
+            LOOP_SOURCE,
+            format!("{LOOP_CALLER}{LOOP_WAIT}"),
+            &["wait_idle", "put2", "get2", "blocks"],
+        ),
+        (
+            NEST_SOURCE,
+            format!("{LOOP_CALLER}{NEST_WAIT}"),
+            &["poll", "wait_idle", "blocks"],
+        ),
+        // r3 changed in wait_idle's loop, but restored from where its entry pushed it
+        (
+            NEST_SOURCE,
+            format!("{LOOP_CALLER}{NEST_WAIT}").replacen(
+                "    cmp     r0, #0\n",
+                "    movs    r3, #7\n    cmp     r0, #0\n",
+                1,
+            ),
+            &["wait_idle", "blocks"],
+        ),
+    ];
+    for (i, (text, asm, names)) in variants.iter().enumerate() {
+        let r = check_with(&build(asm, "s", &[]), text);
+        for f in *names {
+            assert_eq!(*status(&r, f), Status::Proved, "variant {i}: {f}\n{}", describe(&r));
+        }
+    }
+}
+
+/// (the source, the callees of `blocks`, what they have, what the mutant has instead)
+const LOOP_MUTANTS: &[(&str, &str, &str, &str)] = &[
+    // wait_idle changes r3 on the way round its loop only
+    (
+        LOOP_SOURCE,
+        LOOP_WAIT,
+        "    bne     1b\n",
+        "    beq     2f\n    movs    r3, #0\n    b       1b\n2:\n",
+    ),
+    // ... or ip
+    (
+        LOOP_SOURCE,
+        LOOP_WAIT,
+        "    bne     1b\n",
+        "    beq     2f\n    mov     ip, r2\n    b       1b\n2:\n",
+    ),
+    // wait_idle keeps ip, but poll, which it calls in its loop, changes it
+    (
+        NEST_SOURCE,
+        NEST_WAIT,
+        "    and     r0, r0, #1\n",
+        "    and     r0, r0, #1\n    mov     ip, r0\n",
+    ),
+    // r3 restored from a slot wait_idle's loop overwrites
+    (
+        NEST_SOURCE,
+        NEST_WAIT,
+        "    cmp     r0, #0\n",
+        "    str     r0, [sp]\n    cmp     r0, #0\n",
+    ),
+    // r3 not restored: what was pushed from it is popped into r2, the return address into r3
+    (
+        NEST_SOURCE,
+        NEST_WAIT,
+        "    pop     {r3, pc}\n",
+        "    pop     {r2, r3}\n    bx      r3\n",
+    ),
+];
+
+#[test]
+fn a_loop_relying_on_a_register_a_looping_callee_changes_is_not_proved() {
+    if !have_gcc() {
+        return;
+    }
+    for (i, (text, wait, from, to)) in LOOP_MUTANTS.iter().enumerate() {
+        assert!(wait.contains(from), "mutant {i}: {from:?} not in the callee");
+        let asm = format!("{LOOP_CALLER}{}", wait.replacen(from, to, 1));
+        let r = check_with(&build(&asm, "s", &[]), text);
+        let s = status(&r, "blocks");
+        assert!(
+            matches!(s, Status::Mismatch(..)),
+            "mutant {i}: blocks must be a mismatch\n{}",
+            describe(&r)
+        );
     }
 }

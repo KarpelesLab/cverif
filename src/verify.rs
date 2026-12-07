@@ -1076,21 +1076,68 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 ///
 /// A compiler that sees the routine (in the same translation unit, or the clobber lists of an
 /// assembly routine's statements) knows which registers survive a call to it, and its callers
-/// rely on that (gcc's `-fipa-ra`).  What is counted here is a property of the code the call
-/// reaches in the image, whatever the source says the routine does: every path of that code
-/// is run, and a register is kept only if it holds the value it had at the entry wherever the
-/// code returns with the stack pointer as it was.  The routine's code is its symbol's extent;
-/// a routine that calls out or jumps out of it, has more paths than a few dozen, a loop, or
-/// code that cannot be followed keeps nothing.  This is sound because the call executes
-/// exactly that code (the address is the one the binary branches to, in the image every
-/// proof is about, and a weak routine, which the link may replace, is never analysed), and
-/// the paths run
-/// include every one the code can take: a path no input takes only removes registers.
+/// rely on that (gcc's `-fipa-ra`, ARM Compiler 5).  What is counted here is a property of the
+/// code the call reaches in the image, whatever the source says the routine does: every path
+/// of that code is run, and a register is kept only if it holds the value it had at the entry
+/// wherever the code returns with the stack pointer as it was.  The routine's code is its
+/// symbol's extent; a routine that jumps out of it (but for a call, below), has more paths
+/// than a few dozen, or code that cannot be followed keeps nothing.  This is sound because
+/// the call executes exactly that code (the address is the one the binary branches to, in the
+/// image every proof is about, and a weak routine, which the link may replace, is never
+/// analysed), and the paths run include every one the code can take: a path no input takes
+/// only removes registers.
+///
+/// Loops.  A path stops at the first backward jump it takes (`Machine::halt_back`): a cycle
+/// of the code cannot only go forward, so it has one, and each path runs code without a
+/// cycle.  Every run of the routine is then a chain of such paths: the first from the entry,
+/// each next one from the target of the backward jump that ended the one before (a loop
+/// head).  Each loop head has a state of its own (`HeadState`), the join of every arrival
+/// seen there: a register, or a word of the stack frame at a constant offset from the entry
+/// stack pointer, is known when every arrival leaves the same value in it and that value is
+/// fixed for the whole run (a constant, the entry value of a register, or the entry stack
+/// pointer plus a constant); everything else (the other registers and frame words, the
+/// flags, the floating-point state, world memory) is an unknown of its own.  The paths from
+/// each head are run from that state, and what they arrive with at heads is joined in, until
+/// no head's state changes (a join only forgets, so this ends).  By induction along the
+/// chain, the state of a run at each arrival at a head is one the head's state stands for
+/// (an unknown stands for every value), so the returns run include those of every run of the
+/// routine, and a register is kept only if all of them leave it as it was.  Two things are
+/// refused (the routine then keeps nothing), so that no store into the frame is mistaken for
+/// a store elsewhere: forgetting a value computed from the stack pointer (a store through it
+/// would no longer be seen to land in the frame), a store into the frame at a place that is
+/// not constant, or under a condition, or to a frame object exposed to unknown code, and a
+/// frame address stored to world memory (a store through a pointer loaded back from there
+/// would be taken for a store to world memory).
+///
+/// Calls.  A call from the routine to code of the image outside it (or a jump to it, a tail
+/// call) is what every call is to the verifier (`Machine::finish_call`: r0-r3, r12, lr, the
+/// flags and the caller-saved floating-point state are clobbered, the stack below the stack
+/// pointer and world memory may be overwritten, the rest is kept as the procedure call
+/// standard has it), except that the caller-saved registers the callee keeps, by this same
+/// analysis one level down (at most `KEEPS_DEPTH` levels; a weak callee, or one that is no
+/// function's entry, keeps nothing), keep their values.  Refused when some register or frame
+/// word holds an address in the frame: the callee could store through it.
 ///
 /// With `certify`, the solver's answers on the way are checked like those of a proof: a
 /// rejected one is no answer, and the routine then keeps nothing.
 fn code_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
-    const MAX_PATHS: usize = 32;
+    code_keeps_at(image, addr, certify, 0)
+}
+
+/// Levels of calls `code_keeps` follows into the routines a routine calls.
+const KEEPS_DEPTH: u32 = 2;
+
+/// What `code_keeps` knows at a loop head of the routine: each register (but the program
+/// counter), and each word of the frame some path stored to (by offset from the entry stack
+/// pointer), holds the value given on every arrival, or None for an unknown.
+struct HeadState {
+    regs: [Option<T>; 15],
+    words: BTreeMap<i64, Option<T>>,
+}
+
+fn code_keeps_at(image: &Image, addr: u32, certify: bool, depth: u32) -> u16 {
+    const MAX_PATHS: usize = 64;
+    const MAX_HEADS: usize = 8;
     let Some(end) = image.func_at(addr).map(|s| addr.wrapping_add(s.size.max(2))) else {
         return 0;
     };
@@ -1110,37 +1157,246 @@ fn code_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
     regs[13] = ctx.private_base("SP0");
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
+    let sp0 = regs[13];
     let mut keep: u16 = [0usize, 1, 2, 3, 12].into_iter().fold(0, |mask, i| mask | 1 << i);
-    for _ in 0..MAX_PATHS {
-        ctx.restart(&[]);
-        let mut m = Machine::new(&mut ctx, addr, regs);
-        m.set_profile(image);
-        // (a branch inside the routine is followed, anything else stops the path)
-        let classify = |a: u32| {
-            if a >= addr && a < end {
-                Callee::Internal
-            } else {
-                Callee::External("?".into())
+    // A value fixed for the whole run (see above).
+    let fixed =
+        |ctx: &mut Ctx, v: T| ctx.tm.as_const(v).is_some() || regs.contains(&v) || ctx.tm.const_diff(v, sp0).is_some();
+    // Computed from the address of the frame.
+    let frame_addr = |ctx: &Ctx, v: T| !ctx.address_bases(v).is_empty();
+    let mut heads: Vec<(u32, HeadState)> = Vec::new();
+    // Where paths are to be run from: the entry (None), or a loop head whose state changed.
+    let mut work: Vec<Option<u32>> = vec![None];
+    let (mut paths, mut round, mut calls) = (0usize, 0u32, 0usize);
+    while let Some(start) = work.pop() {
+        round += 1;
+        let tag = format!("keeps.head{round}");
+        let from_head = match start {
+            None => None,
+            Some(t) => {
+                let h = &heads.iter().find(|h| h.0 == t).expect("a head to run from is known").1;
+                let mut r = regs;
+                for (i, v) in h.regs.iter().enumerate() {
+                    r[i] = v.unwrap_or_else(|| ctx.named_sym(&format!("{tag}.r{i}"), 32));
+                }
+                // World memory: unknown contents of their own.
+                let mut mem = Mem {
+                    epoch: 0x4000_0000 + round,
+                    ..Mem::default()
+                };
+                for (&o, v) in &h.words {
+                    let v = v.unwrap_or_else(|| ctx.named_sym(&format!("{tag}.w{o}"), 32));
+                    let a = ctx.tm.add_const(sp0, o as u64);
+                    ctx.mem_write(&mut mem, a, 4, v);
+                }
+                Some((t, r, mem))
             }
         };
-        match m.run(&mut ctx, image, regs[14], &classify) {
-            Ok(Exit::Return) if m.regs[13] == regs[13] => {
-                for i in [0usize, 1, 2, 3, 12] {
-                    if m.regs[i] != regs[i] {
-                        keep &= !(1 << i);
+        loop {
+            ctx.restart(&[]);
+            let mut m = Machine::new(&mut ctx, addr, regs);
+            m.set_profile(image);
+            // (Every backward jump ends the path, as an arrival at its target.)
+            m.halt_back = Some(0);
+            if let Some((t, r, mem)) = &from_head {
+                m.enter_generalised(&mut ctx, *t, *r, mem.clone(), &tag);
+            }
+            // (a branch inside the routine is followed, anything else stops the path)
+            let classify = |a: u32| {
+                if a >= addr && a < end {
+                    Callee::Internal
+                } else {
+                    Callee::External(format!("{a}"))
+                }
+            };
+            loop {
+                let r = m.run(&mut ctx, image, regs[14], &classify);
+                // (A frame address stored to world memory: a store through a pointer of
+                // unknown origin, or the callee's, could land in the frame.)
+                if m.mem.world.iter().any(|w| frame_addr(&ctx, w.val)) {
+                    return 0;
+                }
+                match r {
+                    Ok(Exit::Return) if m.regs[13] == sp0 => {
+                        for i in [0usize, 1, 2, 3, 12] {
+                            if m.regs[i] != regs[i] {
+                                keep &= !(1 << i);
+                            }
+                        }
+                        break;
                     }
+                    // (A run that stays here for ever never returns.)
+                    Ok(Exit::Hang) => break,
+                    Ok(Exit::Cut(t)) => {
+                        let Some(arrival) = head_arrival(&mut ctx, image, &m, sp0, &heads, t) else {
+                            return 0;
+                        };
+                        let changed = match heads.iter_mut().find(|h| h.0 == t) {
+                            Some(h) => {
+                                let Some(changed) = head_join(&mut ctx, &mut h.1, &arrival, &fixed, &frame_addr) else {
+                                    return 0;
+                                };
+                                changed
+                            }
+                            None => {
+                                if heads.len() >= MAX_HEADS {
+                                    return 0;
+                                }
+                                let mut h = HeadState {
+                                    regs: [None; 15],
+                                    words: BTreeMap::new(),
+                                };
+                                for (i, &v) in arrival.0.iter().enumerate() {
+                                    if fixed(&mut ctx, v) {
+                                        h.regs[i] = Some(v);
+                                    } else if frame_addr(&ctx, v) {
+                                        return 0;
+                                    }
+                                }
+                                for (&o, &v) in &arrival.1 {
+                                    if fixed(&mut ctx, v) {
+                                        h.words.insert(o, Some(v));
+                                    } else if frame_addr(&ctx, v) {
+                                        return 0;
+                                    } else {
+                                        h.words.insert(o, None);
+                                    }
+                                }
+                                heads.push((t, h));
+                                true
+                            }
+                        };
+                        if changed && !work.contains(&Some(t)) {
+                            work.push(Some(t));
+                        }
+                        break;
+                    }
+                    Ok(Exit::Call { name }) if depth < KEEPS_DEPTH => {
+                        let Ok(callee) = name.parse::<u32>() else { return 0 };
+                        let weak = image
+                            .func_at(callee)
+                            .is_none_or(|s| image.meta.weak_funcs.contains(&s.name));
+                        if weak || !m.mem.exposed.is_empty() || !m.plain_call() {
+                            return 0;
+                        }
+                        // (The callee could store through an address in the frame.)
+                        if (0..13).any(|i| frame_addr(&ctx, m.regs[i])) {
+                            return 0;
+                        }
+                        let Some(words) = frame_words(&mut ctx, image, &m, sp0, &[]) else {
+                            return 0;
+                        };
+                        if words.values().any(|&v| frame_addr(&ctx, v)) {
+                            return 0;
+                        }
+                        let kept = code_keeps_at(image, callee, certify, depth + 1);
+                        calls += 1;
+                        let before = m.regs;
+                        m.finish_call(&mut ctx, 5000 + calls, None, None);
+                        for i in [0usize, 1, 2, 3, 12] {
+                            if kept >> i & 1 == 1 {
+                                m.regs[i] = before[i];
+                            }
+                        }
+                        m.mem.world.clear();
+                        m.mem.epoch = 0x2000_0000 + calls as u32;
+                    }
+                    _ => return 0,
                 }
             }
-            _ => return 0,
-        }
-        if ctx.prover.cert.failure.is_some() {
-            return 0;
-        }
-        if keep == 0 || !ctx.next_path() {
-            return keep;
+            paths += 1;
+            if ctx.prover.cert.failure.is_some() || keep == 0 || paths > MAX_PATHS {
+                return 0;
+            }
+            if !ctx.next_path() {
+                break;
+            }
         }
     }
-    0
+    keep
+}
+
+/// The words of the frame stored to on the path of `m` (and those `also` lists), at
+/// constant offsets from the entry stack pointer, with their values; None if a store to the
+/// frame is not at a constant offset, or is conditional, or memory other than the frame is
+/// private (see `code_keeps`).
+fn frame_words(ctx: &mut Ctx, image: &Image, m: &Machine, sp0: T, also: &[i64]) -> Option<BTreeMap<i64, T>> {
+    if m.mem.private.keys().any(|&k| k != sp0) {
+        return None;
+    }
+    let mut offs: BTreeSet<i64> = also.iter().copied().collect();
+    for w in m.mem.private.get(&sp0).map(|l| l.as_slice()).unwrap_or_default() {
+        if w.guard.is_some() || w.havoc.is_some() {
+            return None;
+        }
+        let d = ctx.tm.const_diff(w.addr, sp0)? as u32 as i32 as i64;
+        let (lo, hi) = (d.div_euclid(4), (d + w.size.max(1) as i64 - 1).div_euclid(4));
+        offs.extend((lo..=hi).map(|o| o * 4));
+    }
+    let mut out = BTreeMap::new();
+    for o in offs {
+        let a = ctx.tm.add_const(sp0, o as u64);
+        let mut init = image_init(image, m.mem.epoch, None);
+        out.insert(o, ctx.mem_read(&m.mem, a, 4, &mut init));
+    }
+    Some(out)
+}
+
+/// The state of `m` on its arrival at the loop head `t` (see `code_keeps`): its registers
+/// (but the program counter) and the words of the frame stored to, on this path or on the
+/// arrivals before.  None where nothing is to be kept.
+fn head_arrival(
+    ctx: &mut Ctx,
+    image: &Image,
+    m: &Machine,
+    sp0: T,
+    heads: &[(u32, HeadState)],
+    t: u32,
+) -> Option<([T; 15], BTreeMap<i64, T>)> {
+    if !m.plain_state() || !m.mem.exposed.is_empty() {
+        return None;
+    }
+    let before: Vec<i64> = heads
+        .iter()
+        .find(|h| h.0 == t)
+        .map(|h| h.1.words.keys().copied().collect())
+        .unwrap_or_default();
+    let words = frame_words(ctx, image, m, sp0, &before)?;
+    let mut r = [0 as T; 15];
+    r.copy_from_slice(&m.regs[..15]);
+    Some((r, words))
+}
+
+/// Join an arrival into a loop head's state: whether the state changed, or None where a value
+/// computed from the frame's address would be forgotten (see `code_keeps`).
+fn head_join(
+    ctx: &mut Ctx,
+    h: &mut HeadState,
+    arrival: &([T; 15], BTreeMap<i64, T>),
+    fixed: &dyn Fn(&mut Ctx, T) -> bool,
+    frame_addr: &dyn Fn(&Ctx, T) -> bool,
+) -> Option<bool> {
+    let mut changed = false;
+    let mut join = |ctx: &mut Ctx, old: Option<Option<T>>, v: T| -> Option<Option<T>> {
+        let new = match old {
+            Some(Some(a)) if a == v => Some(a),
+            None if fixed(ctx, v) => Some(v),
+            _ => None,
+        };
+        if new.is_none() && (frame_addr(ctx, v) || old.flatten().is_some_and(|a| frame_addr(ctx, a))) {
+            return None;
+        }
+        changed |= old != Some(new);
+        Some(new)
+    };
+    for (i, &v) in arrival.0.iter().enumerate() {
+        h.regs[i] = join(ctx, Some(h.regs[i]), v)?;
+    }
+    for (&o, &v) in &arrival.1 {
+        let new = join(ctx, h.words.get(&o).copied(), v)?;
+        h.words.insert(o, new);
+    }
+    Some(changed)
 }
 
 /// Calls that may return a second time (`setjmp`, MicroPython's `nlr_push`).

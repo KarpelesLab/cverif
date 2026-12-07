@@ -844,8 +844,13 @@ beyond it. A caller may rely on the registers a callee of its translation
 unit happens not to clobber (gcc's `-fipa-ra` keeps a pointer in `r0` across
 such a call): after a call, a caller-saved register keeps its value when every
 path of the code the call reaches (in the image, a routine that is not weak,
-without calls, loops or more than a few dozen paths) returns with it unchanged;
-otherwise the callee is followed on both sides. Vectorised loops (gcc `-O3`
+with no more than a few dozen paths) returns with it unchanged. Loops of the
+callee are taken by induction (a state at each loop head that keeps what every
+arrival leaves the same: the entry values of registers, the saved return
+address and registers in the frame), so a callee that polls in a loop keeps
+r3 or `ip` for its caller as ARM Compiler 5 expects; a callee that calls
+another routine keeps what that routine keeps too (two levels down).
+Otherwise the callee is followed on both sides. Vectorised loops (gcc `-O3`
 sums bytes a word at a time), loops replaced by a closed form or a library
 call, and mutual recursion are explored to a bound and
 reported `BOUNDED`; the text after the limit says what stopped the proof by

@@ -839,6 +839,37 @@ impl Machine {
         self.pc
     }
 
+    /// Nothing is pending that the registers, the flags and memory do not hold: no IT block,
+    /// no jump to resume, no reservation of the exclusive monitor, no region being merged.
+    /// A state that a loop head's generalisation (`verify::code_keeps`) may stand for.
+    pub fn plain_state(&self) -> bool {
+        self.itstate & 0xf == 0 && self.resume_jump.is_none() && self.monitor.is_none() && self.join.is_none()
+    }
+
+    /// At a call (`Exit::Call`): nothing is pending but the jump to resume of a tail call,
+    /// which the call's return makes (a call clears the exclusive monitor).
+    pub fn plain_call(&self) -> bool {
+        self.itstate & 0xf == 0 && self.join.is_none()
+    }
+
+    /// Continue at `pc` in a state of which only `regs` and `mem` are known: the flags and
+    /// the floating-point registers and flags are fresh unknowns named after `tag`.
+    pub fn enter_generalised(&mut self, ctx: &mut Ctx, pc: u32, regs: [T; 16], mem: Mem, tag: &str) {
+        let mut f = |what: &str, w: u8| ctx.named_sym(&format!("{tag}.{what}"), w);
+        self.flags = Flags::Nzcv(f("n", 1), f("z", 1), f("c", 1), f("v", 1));
+        self.fpflags = fpu::FpFlags::Nzcv(f("fpn", 1), f("fpz", 1), f("fpc", 1), f("fpv", 1));
+        for (i, r) in self.fregs.iter_mut().enumerate() {
+            *r = ctx.named_sym(&format!("{tag}.s{i}"), 32);
+        }
+        self.regs = regs;
+        self.mem = mem;
+        self.pc = pc & !1;
+        self.at = pc & !1;
+        self.itstate = 0;
+        self.resume_jump = None;
+        self.monitor = None;
+    }
+
     /// Continue at `addr` after a helper routine that preserves every register except LR and the flags.
     pub fn resume_at(&mut self, ctx: &mut Ctx, k: usize, addr: u32) {
         let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);

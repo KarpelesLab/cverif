@@ -66,8 +66,9 @@ meaning its instructions have (see below) where every statement has one; otherwi
 remains `UNSUPPORTED` ("assembly: ..."), its code counts as unverified, and its callers
 treat it like any external function. A compiler that sees such a routine in the same
 translation unit may rely on the registers its clobber lists leave out; cverif grants a
-caller exactly the caller-saved registers the routine's code leaves unchanged on its single
-path from entry to return, and none if the routine branches or calls out.
+caller exactly the caller-saved registers the routine's code leaves unchanged on every
+path from entry to return (round its loops too, and through the routines it calls), and
+none if it jumps out of its code or cannot be followed.
 
 ## Inline assembly with a meaning
 
@@ -156,8 +157,9 @@ verified. A function whose body is nothing but assembly statements that have no 
 below) is `UNSUPPORTED` ("assembly: ..."), and its code counts as unverified. The callers of
 either kind treat it like any external function. A compiler that sees such a routine in the
 same translation unit may rely on the registers its clobber lists leave out; cverif grants a
-caller exactly the caller-saved registers the routine's code leaves unchanged on its single
-path from entry to return, and none if the routine branches or calls out.
+caller exactly the caller-saved registers the routine's code leaves unchanged on every
+path from entry to return (round its loops too, and through the routines it calls), and
+none if it jumps out of its code or cannot be followed.
 
 ## The lint
 
