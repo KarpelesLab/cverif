@@ -430,6 +430,14 @@ pub struct Ctx {
     /// What `Terms::resolve` found for the condition being joined on: (condition, where it
     /// holds, where it does not).
     join_memo: (T, FxHashMap<T, T>, FxHashMap<T, T>),
+    /// The indeterminate contents the source's merged regions left on one way only (see
+    /// `join_mem`): each symbol that stands for them, with the value the source reads in
+    /// their place and that place (address, size).  Of the current path.
+    indet: FxHashMap<T, T>,
+    indet_at: FxHashMap<T, (T, u8)>,
+    /// What `indet_read` made of the terms it was given (the symbols are fresh: a term made
+    /// before one of them cannot contain it, so the entries stay right as symbols are added).
+    indet_memo: FxHashMap<T, T>,
     pub pos: usize,
     pub steps: u64,
     /// Entries of the memory logs looked at by the stores and loads of every path so far: a
@@ -544,6 +552,9 @@ impl Ctx {
             bin_dags: HashMap::new(),
             merge_conds: HashSet::new(),
             join_memo: (T::MAX, FxHashMap::default(), FxHashMap::default()),
+            indet: FxHashMap::default(),
+            indet_at: FxHashMap::default(),
+            indet_memo: FxHashMap::default(),
             pos: 0,
             steps: 0,
             log_scans: 0,
@@ -736,6 +747,9 @@ impl Ctx {
         self.order_scope = 0;
         self.free.clear();
         self.goals_at = None;
+        self.indet.clear();
+        self.indet_at.clear();
+        self.indet_memo.clear();
     }
 
     /// A point of the path where the language leaves the order of evaluation of two parts
@@ -2314,8 +2328,10 @@ impl Ctx {
     /// few plain stores.  `read` reads a memory as its side does.
     ///
     /// `source`: the memories are the C program's.  A local that only one arm has given a
-    /// value then has that value after the region: on the other side it is indeterminate,
-    /// and whatever the binary does with it there is as good as this choice.
+    /// value then has that value after the region where the source reads it: on the other
+    /// side it is indeterminate, and whatever the binary does with it there is as good as
+    /// this choice.  Where the local is handed to a callee, only the way that gave it a value
+    /// is compared (see `indet_join`).
     pub fn join_mem(
         &mut self,
         cond: T,
@@ -2353,15 +2369,79 @@ impl Ctx {
             let vb = read(self, b, addr, size);
             let fresh = |tm: &Terms, v: T| matches!(tm.node(v), Node::Load(m, at) if *m == UNINIT_EPOCH && *at == addr);
             let v = if source && fresh(&self.tm, vb) {
-                va
+                self.indet_join(cond, va, addr, size)
             } else if source && fresh(&self.tm, va) {
-                vb
+                let n = self.tm.not(cond);
+                self.indet_join(n, vb, addr, size)
             } else {
                 self.join_value(cond, va, vb)?
             };
             self.mem_write(&mut out, addr, size, v);
         }
         Some(out)
+    }
+
+    /// The contents a merged region of the source leaves at `addr` (`size` bytes) when the way
+    /// where `cond` holds stored `v` there and the other left the place never written: the
+    /// choice `cond ? v : X`, X a fresh symbol that stands for the indeterminate contents.
+    ///
+    /// The two ways explored apart have `v` and the place's indeterminate contents (C11
+    /// 6.2.4p6, 6.7.9p10), which the source may read as any value, and which are not compared
+    /// where a callee is handed the object (`CExec::escapes`: no conforming callee can depend
+    /// on them).  The merged state says the same:
+    /// - where the source reads the place (`indet_read`), X is `v`: on the way that stored
+    ///   `v` that is what it holds, on the other it is one value the indeterminate contents
+    ///   may have, the one exploring the ways merged has always chosen;
+    /// - where a callee is handed the object, its bytes are compared with X replaced by what
+    ///   the binary holds at X's place (`verify::match_memory`): on the way that stored `v`
+    ///   the comparison is the one made apart; on the other, what the binary holds there
+    ///   equals itself, which is the comparison made apart (none) or one more demanding
+    ///   where X went into another value.  (The binary's value is one the indeterminate
+    ///   contents may have, as `v` is.)
+    /// - anywhere else (a raw read of the memory, as at a loop's cut) X is a symbol about
+    ///   which nothing is known, which asks the binary to agree whatever X is: more than the
+    ///   source requires, never less.
+    fn indet_join(&mut self, cond: T, v: T, addr: T, size: u8) -> T {
+        let x = self.tm.sym("?indet", 8 * size);
+        // (`v` may hold symbols of earlier regions: what is read is free of them.)
+        let read = self.indet_read(v);
+        self.indet.insert(x, read);
+        self.indet_at.insert(x, (addr, size));
+        self.merge_conds.insert(cond);
+        let n = self.tm.not(cond);
+        self.merge_conds.insert(n);
+        self.tm.ite(cond, v, x)
+    }
+
+    /// `t`, read by the source from its memory, with each symbol `indet_join` made for
+    /// indeterminate contents replaced by the value the source reads in their place.
+    pub fn indet_read(&mut self, t: T) -> T {
+        if self.indet.is_empty() {
+            return t;
+        }
+        self.tm.subst_with(t, &self.indet, &mut self.indet_memo)
+    }
+
+    /// The symbols `indet_join` made for indeterminate contents that `t` mentions, with their
+    /// places (address, size).
+    pub fn indet_in(&self, t: T) -> Vec<(T, T, u8)> {
+        let mut out = Vec::new();
+        if self.indet.is_empty() {
+            return out;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if let Some(&(addr, size)) = self.indet_at.get(&x) {
+                out.push((x, addr, size));
+                continue;
+            }
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
+        }
+        out
     }
 
     /// The places whose contents may differ between a write log and the log `old` it was

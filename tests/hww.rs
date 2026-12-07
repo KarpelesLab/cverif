@@ -2466,3 +2466,74 @@ fn consecutive_switches() {
         );
     }
 }
+
+/// Consecutive switches followed by a local buffer handed to a call, one byte of which only
+/// one way of an `if` writes (issue #65): the switches' ways are still merged, for the
+/// compilers' tables and for ARM Compiler 5's switch helper (13^4 ways through one by one).
+/// A wrong byte where the source writes it, that byte left unwritten there and a wrong count
+/// are differences (found path by path, given the paths to reach them), also to the
+/// exploration with merged regions alone.
+/// A byte written where the source leaves it uninitialised is not: no callee may depend on it,
+/// and exploring path by path says the same.
+#[test]
+fn switches_then_partly_written_buffer() {
+    let src = corpus("switch_buf.c");
+    let run = |image: &Image, merged: bool, paths: usize| {
+        let srcs = [src.clone()];
+        let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+        // (The default budget: the merged exploration gets a quarter of it.)
+        let mut opts = Options::default();
+        if paths > 0 {
+            opts.work_limit = 1_000_000;
+            opts.limits.max_paths = paths;
+        }
+        opts.jobs = 2;
+        opts.merge_only = merged;
+        opts.only = vec!["buf".into()];
+        verify(&prog, image, &opts)
+    };
+    let expect = |image: &Image, m: u32, what: &str| {
+        if m <= 1 {
+            let r = run(image, false, 0);
+            assert_eq!(
+                func(&r, "buf").status,
+                Status::Proved,
+                "{what} mutant {m}\n{}",
+                describe(&r)
+            );
+            return;
+        }
+        for merged in [false, true] {
+            let r = run(image, merged, 5000);
+            assert!(
+                matches!(func(&r, "buf").status, Status::Mismatch(_)),
+                "{what} mutant {m} (merged: {merged})\n{}",
+                describe(&r)
+            );
+        }
+    };
+    for cc in [&GCC_M0, &GCC_M3, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O2", "-Os", "-O1"] {
+            for m in 0..=4 {
+                let d = format!("-DMUTANT={m}");
+                let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+                expect(&build(cc, &src, &[opt, &d]), m, &what);
+            }
+        }
+    }
+    if !have(&GCC_M0) {
+        return;
+    }
+    for m in 0..=4 {
+        let d = format!("-DMUTANT={m}");
+        let image = link(&[
+            (&GCC_M0, "switch_buf.S", &[&d]),
+            (&GCC_M0, "armcc_switch.S", &["-DMUTANT=0"]),
+        ]);
+        expect(&image, m, "helper");
+    }
+}

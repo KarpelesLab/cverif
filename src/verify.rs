@@ -3682,11 +3682,42 @@ fn match_memory(
             let a = ctx.tm.add_const(bb, off as u64);
             let mut init = image_init(job.image, m.mem.epoch, None);
             let bv = ctx.mem_read(&m.mem, a, size, &mut init);
+            let v = indet_as_binary(ctx, job, esc, m, v);
             let what = format!("local {name} (offset {off}) at {}", call_desc(ev, k));
             match_value(ctx, job, cx, esc, ev, (v, bv), &what)?;
         }
     }
     Ok(())
+}
+
+/// The source's contents `v` of a local handed to a callee, with each symbol that stands for
+/// contents a merged region left indeterminate on one of its ways (`Ctx::indet_join`)
+/// replaced by what the binary holds at that symbol's place now.  On that way the source's
+/// contents are indeterminate, which the comparison made path by path does not compare
+/// (`CExec::escapes`), and what the binary holds there is one of the values they may have;
+/// on the other way the symbol is not chosen and the comparison is the one made path by
+/// path.  A symbol whose place the binary's frame does not show is left as it is: the
+/// binary must then agree whatever its value, which is more than is needed.
+fn indet_as_binary(ctx: &mut Ctx, job: &Job, esc: &Escapes, m: &Machine, v: T) -> T {
+    let xs = ctx.indet_in(v);
+    if xs.is_empty() {
+        return v;
+    }
+    let mut map: HashMap<T, T> = HashMap::new();
+    for (x, addr, size) in xs {
+        let Some((base, off)) = ctx.private_split(addr) else {
+            continue;
+        };
+        let (Some(off), Some(&(bb, _, _))) = (ctx.tm.as_const(off), esc.map.get(&base)) else {
+            continue;
+        };
+        let a = ctx.tm.add_const(bb, off);
+        let mut init = image_init(job.image, m.mem.epoch, None);
+        let bx = ctx.mem_read(&m.mem, a, size, &mut init);
+        map.insert(x, bx);
+    }
+    let mut memo = HashMap::new();
+    ctx.tm.subst(v, &map, &mut memo)
 }
 
 /// Effects of an external call that returned, on the binary's private memory: the callee may have

@@ -900,7 +900,12 @@ different is an if-then-else term on the condition:
   divides over them.
 
 Registers, flags and the memory either side wrote (at most 24 stores) are
-joined; a store made on one side only keeps the old value on the other. What
+joined; a store made on one side only keeps the old value on the other. A
+byte of a local that one side of the source writes and the other leaves
+never written is read by the source after the region as the value written
+(an indeterminate byte may hold it); where the local is handed to a callee,
+that byte is compared only on the side that wrote it, as when the sides are
+explored apart (see "Indeterminate values handed over"). What
 the source must not do on one side (a division by zero, an out-of-range
 shift, an access outside an object) is assumed only where that side is taken:
 the condition recorded is "not taken, or defined". A side that is undefined

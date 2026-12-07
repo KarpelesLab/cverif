@@ -4151,6 +4151,15 @@ impl<'a> CExec<'a> {
     // ----- memory ---------------------------------------------------------
 
     fn read(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        let v = self.read_raw(ctx, addr, size);
+        // (Indeterminate contents a merged region left on one of its ways are read as the
+        // value of the other: see `Ctx::indet_join`.)
+        ctx.indet_read(v)
+    }
+
+    /// What memory holds at `addr`, the indeterminate contents a merged region left on one
+    /// of its ways kept apart (see `Ctx::indet_join`).
+    fn read_raw(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
         self.loads += 1;
         let env = self.env;
         let epoch = self.mem.epoch;
@@ -4803,7 +4812,10 @@ impl<'a> CExec<'a> {
         let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
         bases
             .into_iter()
-            .map(|(i, size, b)| (i, size, ctx.mem_read(&self.mem, b, size, &mut init)))
+            .map(|(i, size, b)| {
+                let v = ctx.mem_read(&self.mem, b, size, &mut init);
+                (i, size, ctx.indet_read(v))
+            })
             .collect()
     }
 
@@ -8215,14 +8227,16 @@ impl<'a> CExec<'a> {
             while off < size {
                 let n: u8 = if size - off >= 4 { 4 } else { 1 };
                 let a = ctx.tm.add_const(base, off as u64);
-                let v = self.read(ctx, a, n);
+                // (Contents a merged region left indeterminate on one way only are compared
+                // on the other: see `Ctx::indet_join`.)
+                let v = self.read_raw(ctx, a, n);
                 if !ctx.mentions_uninit(v) {
                     pre.push((off, n, Some(v)));
                     self.note_escape(ctx, v);
                 } else {
                     for j in 0..n as u32 {
                         let a = ctx.tm.add_const(base, (off + j) as u64);
-                        let b = self.read(ctx, a, 1);
+                        let b = self.read_raw(ctx, a, 1);
                         let b = if ctx.mentions_uninit(b) { None } else { Some(b) };
                         if let Some(b) = b {
                             self.note_escape(ctx, b);
@@ -8327,7 +8341,10 @@ impl<'a> CExec<'a> {
                         let outside =
                             written.is_none_or(|(dbase, lo, hi)| e.base != dbase || off + n as u32 <= lo || off >= hi);
                         match v {
-                            Some(v) if outside => e.post.push((off, n, v)),
+                            // (Contents indeterminate on some way are not kept: as where
+                            // they are indeterminate on every way, both sides go on with
+                            // the same unknown, see `Ctx::indet_join`.)
+                            Some(v) if outside && ctx.indet_in(v).is_empty() => e.post.push((off, n, v)),
                             _ => {
                                 let v = ctx.event_sym(&esc_name(k, &e.name, off, n), n * 8);
                                 let a = ctx.tm.add_const(e.base, off as u64);
