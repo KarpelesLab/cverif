@@ -145,8 +145,9 @@ link back.
   flags, traps) and the `errno` of math functions are not modelled. Lazy
   stacking of the floating-point context and FPCCR are out of scope. Contracted
   `a * b + c` is a mismatch (build with `-ffp-contract=off`).
-- `<math.h>` functions other than `fabs`, `sqrt`, `fma`, `fmin`, `fmax`,
-  `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` are ordinary
+- `<math.h>` functions other than `fabs`, `copysign`, `sqrt`, `fma`, `fmin`, `fmax`,
+  `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` (and the
+  classification macros `signbit`, `isinf`, `isnan`, `isfinite`) are ordinary
   external calls.
 - An object with internal linkage that the compiler removed after working out
   its contents across functions (a static written only in dead code, or only

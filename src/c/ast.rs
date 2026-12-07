@@ -746,6 +746,10 @@ pub struct Program {
     /// (GCC 13 and later, clang, the C23 rule) the constants are all `int` when every value
     /// fits `int`, and all of the enumeration's type when one doesn't.
     pub(crate) per_value_enum_consts: bool,
+    /// The compiler is clang: `__builtin_signbit` gives 1 for a set sign bit, where GCC gives
+    /// the sign bit in place (`0x80000000`).  C11 7.12.3.6 asks only for a nonzero value; the
+    /// value is the compiler's choice, which the binary's code shows.
+    pub(crate) signbit_is_one: bool,
     /// Functions whose definition (so far) is `__attribute__((weak))`: a strong definition
     /// in this or a later unit takes its place, as the linker's choice does.
     pub(crate) weak_defs: std::collections::HashSet<u32>,

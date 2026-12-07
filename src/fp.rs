@@ -669,6 +669,15 @@ pub fn fabs(tm: &mut Terms, x: T) -> T {
     tm.zext(lo, w)
 }
 
+/// `copysign(x, y)`: the bits of `x` but its sign bit, and `y`'s sign bit (C11 F.10.8.1,
+/// IEEE 754 5.5.1: exact, quiet, for every operand including NaNs and zeros).
+pub fn copysign(tm: &mut Terms, x: T, y: T) -> T {
+    let w = tm.width(x);
+    let m = tm.extract(x, 0, w - 1);
+    let s = tm.extract(y, w - 1, 1);
+    tm.concat(s, m)
+}
+
 /// `x != 0` as C tests it: true for everything but the two zeros (true for NaN).
 pub fn nonzero(tm: &mut Terms, x: T) -> T {
     let w = tm.width(x);
@@ -1011,7 +1020,7 @@ pub fn fma(tm: &mut Terms, a: T, b: T, c: T) -> T {
 }
 
 /// The value of a C `<math.h>` function that is an IEEE operation (`sqrt`, `fma`, `fmin`,
-/// `fmax`, `trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint`, `fabs`, their `f` variants
+/// `fmax`, `trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint`, `fabs`, `copysign`, their `f` variants
 /// and `__builtin_` forms) applied to `args`, or None if `name` is none of them or the
 /// arguments do not have the function's type.
 ///
@@ -1033,6 +1042,7 @@ pub fn math_call(tm: &mut Terms, name: &str, args: &[T]) -> Option<T> {
         "ceil" => rint(tm, a, FpOp::RintPlus),
         "round" => rint(tm, a, FpOp::RintAway),
         "rint" | "nearbyint" => rint(tm, a, FpOp::RintEven),
+        "copysign" => copysign(tm, a, args[1]),
         _ => fabs(tm, a),
     })
 }
@@ -1052,6 +1062,7 @@ pub fn math_signature(name: &str) -> Option<(&'static str, usize, u8)> {
         ("rint", 1),
         ("nearbyint", 1),
         ("fabs", 1),
+        ("copysign", 2),
     ];
     let name = name.strip_prefix("__builtin_").unwrap_or(name);
     STEMS.iter().find_map(|&(stem, n)| {

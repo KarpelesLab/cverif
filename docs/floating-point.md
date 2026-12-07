@@ -86,6 +86,17 @@ fused multiply-add is a mismatch (with an input whose result differs).
 versions and `__builtin_` forms) are the correctly rounded IEEE operations on
 both sides, whether the binary computes them with an instruction or calls the
 library; the `errno` they may set with `-fmath-errno` is not modelled.
+`copysign` (and `copysignf`, `__builtin_copysign`) is the IEEE operation on the
+bits, the magnitude of the first operand with the sign of the second, likewise
+whether the binary calls it or (in a hosted program) has it inline.
+newlib's classification macros and constants are known as the GCC built-ins
+they expand to: `__builtin_signbit` (and `signbitf`, `signbitl`),
+`__builtin_isinf_sign` (-1, 1 or 0), `__builtin_isinf`, `__builtin_isnan`,
+`__builtin_isfinite` (1 or 0), `__builtin_inf`, `__builtin_huge_val` and
+`__builtin_nan("")` (their `f` and `l` forms too); the type-generic ones test
+their argument in its own type. `signbit` of a negative value is the nonzero
+value the compiler named in the image gives it: the sign bit in place
+(`0x80000000`) for GCC, 1 for clang.
 
 The floating-point status register is assumed to hold its reset value, the
 environment C programs run in: round to nearest, and in particular no

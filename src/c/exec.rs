@@ -7273,6 +7273,10 @@ impl<'a> CExec<'a> {
             || f.name.starts_with("__cverif_")
             || f.name.starts_with("fabs")
             || matches!(&*f.name, "llabs" | "imaxabs" | "ffsll")
+            // (A `<math.h>` IEEE operation on doubles, declared with the library's types.)
+            || crate::fp::math_signature(&f.name).is_some_and(|(_, n, w)| {
+                vals.len() == n && vals.iter().all(|v| ctx.tm.width(v.0) == w) && p.is_float(ret_ty) && p.bits(ret_ty) == w
+            })
             || (vals.iter().all(|v| ctx.tm.width(v.0) == 32) && (ret_ty == VOID || p.bits(ret_ty) == 32));
         match if (opaque && !library) || !as_library {
             ""
@@ -7577,7 +7581,62 @@ impl<'a> CExec<'a> {
             {
                 return Ok(crate::fp::fabs(&mut ctx.tm, vals[0].0));
             }
-            // `<math.h>` functions that are IEEE operations (`sqrt`, `fma`, `fmin`, `trunc`, ...).
+            // The floating-point classification built-ins (newlib's `signbit`, `isinf`, `isnan`,
+            // `isfinite`), on the bits of the IEEE 754 value, which is what they test:
+            // `signbit` the sign bit (C11 7.12.3.6: nonzero exactly when it is set, the
+            // nonzero value being the implementation's: GCC's code gives the bit in place,
+            // clang's 1, see `Program::signbit_is_one`); `isinf_sign` -1 for -inf, 1 for
+            // +inf, 0 otherwise (GCC's manual); `isinf`, `isnan`, `isfinite` 1 or 0 (C11
+            // 7.12.3 asks for nonzero; both compilers compute a comparison, 0 or 1).  The
+            // argument is a float or a double as written (the parser picks the built-in of
+            // its type), so no conversion changes what is tested.
+            "__builtin_signbitf"
+            | "__builtin_signbit"
+            | "__builtin_isinf_signf"
+            | "__builtin_isinf_sign"
+            | "__builtin_isinff"
+            | "__builtin_isinf"
+            | "__builtin_isnanf"
+            | "__builtin_isnan"
+            | "__builtin_isfinitef"
+            | "__builtin_isfinite"
+                if vals.len() == 1
+                    && p.bits(ret_ty) == 32
+                    && f.ty.params.first().is_some_and(|&t| p.is_float(t))
+                    && ctx.tm.width(vals[0].0) == p.bits(f.ty.params[0]) =>
+            {
+                let x = vals[0].0;
+                let w = ctx.tm.width(x);
+                let fmt = crate::fp::Fmt::of(w);
+                let sign = ctx.tm.extract(x, w - 1, 1);
+                let mag = crate::fp::fabs(&mut ctx.tm, x);
+                let inf = ctx.tm.konst(w, fmt.inf());
+                let is_inf = ctx.tm.eq(mag, inf);
+                let (zero, one) = (ctx.tm.konst(32, 0), ctx.tm.konst(32, 1));
+                return Ok(match &*f.name {
+                    "__builtin_signbitf" | "__builtin_signbit" if p.signbit_is_one => ctx.tm.zext(sign, 32),
+                    "__builtin_signbitf" | "__builtin_signbit" => {
+                        let bit = ctx.tm.konst(32, 1 << 31);
+                        ctx.tm.ite(sign, bit, zero)
+                    }
+                    "__builtin_isinf_signf" | "__builtin_isinf_sign" => {
+                        let m1 = ctx.tm.konst(32, 0xffff_ffff);
+                        let s = ctx.tm.ite(sign, m1, one);
+                        ctx.tm.ite(is_inf, s, zero)
+                    }
+                    "__builtin_isinff" | "__builtin_isinf" => ctx.tm.zext(is_inf, 32),
+                    "__builtin_isnanf" | "__builtin_isnan" => {
+                        let n = crate::fp::is_nan(&mut ctx.tm, x);
+                        ctx.tm.zext(n, 32)
+                    }
+                    _ => {
+                        let finite = ctx.tm.ult(mag, inf);
+                        ctx.tm.zext(finite, 32)
+                    }
+                });
+            }
+            // `<math.h>` functions that are IEEE operations (`sqrt`, `fma`, `fmin`, `trunc`,
+            // `copysign`, ...).
             name if p.is_float(ret_ty) && crate::fp::math_signature(name).is_some() => {
                 let args: Vec<T> = vals.iter().map(|v| v.0).collect();
                 if let Some(v) = crate::fp::math_call(&mut ctx.tm, name, &args) {

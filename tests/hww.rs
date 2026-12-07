@@ -3640,3 +3640,97 @@ fn callback_with_a_string_literal() {
         }
     }
 }
+
+/// The floating-point built-ins of newlib's `<math.h>` (#86): `copysignf`, which GCC and clang
+/// expand inline in a hosted program (GCC for ARMv8-M with a `vselge.f32` between the two
+/// zeros) and call with `-fno-builtin`, is the IEEE operation either way; `__builtin_signbitf`,
+/// `__builtin_isinf_sign`, `__builtin_isnan`, `__builtin_isfinite`, `__builtin_inff` and
+/// `__builtin_nanf("")` are known, with the value each compiler gives `signbit` (GCC the sign
+/// bit in place, clang 1).  Proved with hard float on Cortex-M33 and soft-float calls on
+/// Cortex-M4, and on Cortex-M0 with `-fno-builtin`; the sign taken from the wrong operand,
+/// `signbit` inverted, the infinity's sign wrong and each other change are differences.
+#[test]
+fn float_builtins() {
+    const GCC_M33_HARD: Cc = Cc {
+        name: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"],
+    };
+    const GCC_M4_SOFTFP: Cc = Cc {
+        name: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m4", "-mfloat-abi=softfp", "-mfpu=fpv4-sp-d16"],
+    };
+    const CLANG_M33_HARD: Cc = Cc {
+        name: "clang",
+        flags: &[
+            "--target=armv8m.main-none-eabi",
+            "-mthumb",
+            "-mcpu=cortex-m33",
+            "-mfloat-abi=hard",
+            "-mfpu=fpv5-sp-d16",
+        ],
+    };
+    const CLANG_M4_SOFTFP: Cc = Cc {
+        name: "clang",
+        flags: &[
+            "--target=armv7em-none-eabi",
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=softfp",
+            "-mfpu=fpv4-sp-d16",
+        ],
+    };
+    const MUTANTS: &[(u32, &str)] = &[
+        (1, "zero_like"),
+        (2, "with_sign"),
+        (3, "with_sign_d"),
+        (4, "negative"),
+        (5, "sign_raw"),
+        (6, "sign_raw_d"),
+        (7, "inf_sign"),
+        (8, "inf_sign_d"),
+        (9, "not_a_number"),
+        (10, "finite"),
+        (11, "big"),
+        (12, "quiet_nan"),
+        (13, "mod_sign"),
+    ];
+    let src = corpus("float_builtins.c");
+    let builds: [(&Cc, &[&str]); 6] = [
+        (&GCC_M33_HARD, &["-O0", "-Os", "-O2"]),
+        (&GCC_M4_SOFTFP, &["-O0", "-Os", "-O2"]),
+        (&CLANG_M33_HARD, &["-O0", "-Os", "-O2"]),
+        (&CLANG_M4_SOFTFP, &["-Os", "-O2"]),
+        (&GCC_M0, &["-Os -fno-builtin"]),
+        (&CLANG_M0, &["-Os -fno-builtin"]),
+    ];
+    for (cc, opts) in builds {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in opts {
+            let flags: Vec<&str> = opt.split(' ').collect();
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &flags), &src);
+            assert_eq!(r.funcs.len(), 14, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for &(m, name) in MUTANTS {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[flags.as_slice(), &[d.as_str()]].concat()), &src);
+                for f in &r.funcs {
+                    if f.name == name {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                    }
+                }
+            }
+        }
+    }
+}

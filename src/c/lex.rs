@@ -584,7 +584,11 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
          float fminf(float, float); double fmin(double, double); float fmaxf(float, float); double fmax(double, double);\n\
          float fmaf(float, float, float); double fma(double, double, double); float truncf(float); double trunc(double);\n\
          float rintf(float); double rint(double); float nearbyintf(float); double nearbyint(double);\n\
-         #define M_PI 3.14159265358979323846\n",
+         float copysignf(float, float); double copysign(double, double);\n\
+         #define M_PI 3.14159265358979323846\n\
+         #define INFINITY (__builtin_inff())\n#define HUGE_VALF (__builtin_huge_valf())\n#define HUGE_VAL (__builtin_huge_val())\n\
+         #define NAN (__builtin_nanf(\"\"))\n#define signbit(x) (__builtin_signbit(x))\n#define isinf(x) (__builtin_isinf_sign(x))\n\
+         #define isnan(x) (__builtin_isnan(x))\n#define isfinite(x) (__builtin_isfinite(x))\n",
     ),
     (
         "float.h",

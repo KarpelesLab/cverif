@@ -261,6 +261,22 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_fmax", DOUBLE, &[DOUBLE, DOUBLE]),
     ("__builtin_fmaf", FLOAT, &[FLOAT, FLOAT, FLOAT]),
     ("__builtin_fma", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]),
+    ("__builtin_copysignf", FLOAT, &[FLOAT, FLOAT]),
+    ("__builtin_copysign", DOUBLE, &[DOUBLE, DOUBLE]),
+    // The floating-point classification built-ins (computed in `c::exec`): the `f` ones
+    // take a float, the others a double (GCC's `__builtin_isinff`, `__builtin_isnanf` and
+    // `__builtin_signbitf` exist; the other `f` names are this front end's own, for the
+    // type-generic built-ins applied to a float).
+    ("__builtin_signbitf", INT, &[FLOAT]),
+    ("__builtin_signbit", INT, &[DOUBLE]),
+    ("__builtin_isinf_signf", INT, &[FLOAT]),
+    ("__builtin_isinf_sign", INT, &[DOUBLE]),
+    ("__builtin_isinff", INT, &[FLOAT]),
+    ("__builtin_isinf", INT, &[DOUBLE]),
+    ("__builtin_isnanf", INT, &[FLOAT]),
+    ("__builtin_isnan", INT, &[DOUBLE]),
+    ("__builtin_isfinitef", INT, &[FLOAT]),
+    ("__builtin_isfinite", INT, &[DOUBLE]),
     ("__builtin_unreachable", VOID, &[]),
     ("__sync_synchronize", VOID, &[]),
     ("__atomic_thread_fence", VOID, &[INT]),
@@ -4579,6 +4595,85 @@ impl<'a> Parser<'a> {
                         self.pos -= 1;
                         self.toks.splice(self.pos..=end, out);
                         return self.primary();
+                    }
+                    // Infinity and the quiet NaN, as constants (newlib's `INFINITY`, `HUGE_VAL`
+                    // and `NAN`): IEEE 754's +inf, and the NaN with a clear sign, the quiet
+                    // bit set and no other payload, which is what GCC and clang give
+                    // `__builtin_nan("")` (only the empty payload string is read).
+                    "__builtin_inf"
+                    | "__builtin_inff"
+                    | "__builtin_infl"
+                    | "__builtin_huge_val"
+                    | "__builtin_huge_valf"
+                    | "__builtin_huge_vall"
+                    | "__builtin_nan"
+                    | "__builtin_nanf"
+                    | "__builtin_nanl"
+                        if self.is("(") && matches!(self.lookup(name), None | Some(Sym::Func(_))) =>
+                    {
+                        self.expect("(")?;
+                        let nan = name.starts_with("__builtin_nan");
+                        if nan {
+                            let s = self.assign()?;
+                            let empty = matches!(s.kind, EK::Str(id) if self.prog.strings[id as usize].len() == 1);
+                            if !empty {
+                                return err(loc, format!("{name}: only an empty payload string is supported"));
+                            }
+                        }
+                        self.expect(")")?;
+                        let ty = if name.ends_with('f') { FLOAT } else { DOUBLE };
+                        return Ok(Expr {
+                            kind: EK::FConst(if nan { f64::NAN } else { f64::INFINITY }),
+                            ty,
+                            loc,
+                        });
+                    }
+                    // The type-generic classification built-ins: the one of `BUILTINS` for
+                    // the argument's type (no conversion: a float stays a float).
+                    "__builtin_isinf_sign"
+                    | "__builtin_isinf"
+                    | "__builtin_isnan"
+                    | "__builtin_isfinite"
+                    | "__builtin_signbit"
+                    | "__builtin_signbitl"
+                        if self.is("(") && matches!(self.lookup(name), None | Some(Sym::Func(_))) =>
+                    {
+                        self.expect("(")?;
+                        let a = self.assign()?;
+                        let a = self.rval(a);
+                        self.expect(")")?;
+                        if !self.prog.is_float(a.ty) {
+                            return err(loc, format!("{name}: the argument is not a floating-point value"));
+                        }
+                        let stem = name.strip_suffix('l').unwrap_or(name);
+                        let single = self.prog.size_of(a.ty) == Some(4);
+                        let typed: Rc<str> = if single { format!("{stem}f").into() } else { stem.into() };
+                        let Some(&(bn, ret, params)) = BUILTINS.iter().find(|b| *b.0 == *typed) else {
+                            unreachable!("{typed} is in BUILTINS")
+                        };
+                        let ft = Rc::new(FuncType {
+                            ret,
+                            params: params.to_vec(),
+                            variadic: false,
+                            proto: true,
+                            nonsecure: false,
+                        });
+                        let a = self.conv(a, params[0]);
+                        let id = match self.lookup(bn) {
+                            Some(Sym::Func(id)) if *self.prog.funcs[*id as usize].name == *bn => *id,
+                            _ => self.declare_func(&bn.into(), None, ft.clone(), &Spec::default(), loc),
+                        };
+                        let fty = self.prog.intern(Type::Func(ft));
+                        let callee = self.rval(Expr {
+                            kind: EK::Func(id),
+                            ty: fty,
+                            loc,
+                        });
+                        return Ok(Expr {
+                            kind: EK::Call(Box::new(callee), vec![a]),
+                            ty: ret,
+                            loc,
+                        });
                     }
                     "__builtin_constant_p" => {
                         self.expect("(")?;
