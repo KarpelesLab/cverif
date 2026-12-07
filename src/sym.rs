@@ -264,6 +264,19 @@ pub(crate) struct OrderPref {
     n: u32,
 }
 
+/// The orders of evaluation chosen (see `Ctx::orders`).
+pub(crate) struct Orders {
+    flips: HashSet<(u64, Vec<bool>, u32)>,
+    prefs: Vec<OrderPref>,
+}
+
+/// What one `Ctx::flip_order` turned round: the point, and the expression from then on if
+/// it was the first time.
+pub(crate) struct OrderTurn {
+    flip: (u64, Vec<bool>, u32),
+    pref: Option<OrderPref>,
+}
+
 pub struct Ctx {
     pub tm: Terms,
     pub prover: Prover,
@@ -820,38 +833,81 @@ impl Ctx {
     /// differs, that one point is turned round by itself, a few at most.  False if there is
     /// nothing to turn round.
     ///
+    /// The last such point of an expression never turned round is taken before one of an
+    /// expression already turned round: for that one the other order was the compiler's
+    /// elsewhere, and the difference is more likely another expression's.  (MicroPython's
+    /// `str_rsplit` stores a call's result through `res->items` at two places, which GCC
+    /// reads after the call: a path through both differed at the second after the first was
+    /// turned round, and the last point, an evaluation of the first, was turned back, which
+    /// spent the points that may be turned round one by one without ever turning the
+    /// second.)  Which point is turned round only chooses the orders explored.
+    ///
     /// The paths explored before went through the point with the other choice; those that
     /// share its decisions are all explored again.  Every evaluation those paths made that
     /// another path may make again (one down the decisions of the path being explored, up to
     /// the point) keeps its choice (`OrderPref`): the choice stays a function of the decisions
     /// before each point, as `order_point` requires.
     pub fn flip_order(&mut self) -> bool {
-        let Some(n) = self.order_trail.iter().rposition(|p| p.seen && !p.flipped) else {
-            return false;
-        };
+        self.turn_order().is_some()
+    }
+
+    /// `flip_order`, saying what it turned round.
+    pub(crate) fn turn_order(&mut self) -> Option<OrderTurn> {
+        let open = |p: &OrderPoint| p.seen && !p.flipped;
+        let fresh = |p: &OrderPoint| open(p) && !self.order_prefs.iter().any(|q| q.site == p.site);
+        let n = (self.order_trail.iter().rposition(fresh)).or_else(|| self.order_trail.iter().rposition(open))?;
         let OrderPoint { site, pos, .. } = self.order_trail[n];
         if pos > self.decisions.len() {
-            return false;
+            return None;
         }
         let first = !self.order_prefs.iter().any(|p| p.site == site);
         if !first && self.order_flips.len() >= ORDER_FLIPS {
-            return false;
+            return None;
         }
         let spine = self.decisions[..pos].to_vec();
-        if !self.order_flips.insert((self.order_scope, spine.clone(), n as u32)) {
-            return false;
+        let flip = (self.order_scope, spine.clone(), n as u32);
+        if !self.order_flips.insert(flip.clone()) {
+            return None;
         }
-        if first {
-            // (the point itself keeps the old order there and is turned round by its flip)
-            self.order_prefs.push(OrderPref {
-                site,
-                scope: self.order_scope,
-                spine,
-                n: n as u32,
-            });
-        }
+        // (the point itself keeps the old order there and is turned round by its flip)
+        let pref = first.then_some(OrderPref {
+            site,
+            scope: self.order_scope,
+            spine,
+            n: n as u32,
+        });
+        self.order_prefs.extend(pref.clone());
         self.decisions.truncate(pos);
-        true
+        Some(OrderTurn { flip, pref })
+    }
+
+    /// The orders of evaluation chosen so far (see `flip_order`), for `set_orders`.
+    pub(crate) fn orders(&self) -> Orders {
+        Orders {
+            flips: self.order_flips.clone(),
+            prefs: self.order_prefs.clone(),
+        }
+    }
+
+    /// Choose the orders of evaluation `orders` saved again, then turn round again what
+    /// `turns` (made since, by `turn_order`) turned round: what else was turned round since
+    /// is dropped.  An expression keeps one preference at most (`order_point` takes every
+    /// preference of the expression into account, so that a second one would turn it back).
+    ///
+    /// Only for between explorations: the choice is then again a function of the execution
+    /// before each point, fixed for the whole of the next exploration, as `order_point`
+    /// requires.
+    pub(crate) fn set_orders(&mut self, saved: Orders, turns: Vec<OrderTurn>) {
+        self.order_flips = saved.flips;
+        self.order_prefs = saved.prefs;
+        for t in turns {
+            self.order_flips.insert(t.flip);
+            if let Some(p) = t.pref
+                && !self.order_prefs.iter().any(|q| q.site == p.site)
+            {
+                self.order_prefs.push(p);
+            }
+        }
     }
 
     /// Advance the decision vector to the next unexplored path.  False when done.
@@ -3797,5 +3853,56 @@ mod tests {
                 assert_eq!(got, want, "case {case}: read {rsize}@{raddr:#x} after {ops:?}");
             }
         }
+    }
+
+    /// A path from a start of `scope` through evaluations of the expressions `sites`, each
+    /// where the other order could be told apart, with no branch on the way: the orders.
+    fn order_path(ctx: &mut Ctx, scope: u64, sites: &[usize]) -> Vec<bool> {
+        ctx.restart(&[]);
+        ctx.order_scope = scope;
+        let mut out = Vec::new();
+        for &site in sites {
+            let (other, i) = ctx.order_point(ORDER_ASSIGN, site);
+            ctx.order_noted(ORDER_ASSIGN, i);
+            out.push(other);
+        }
+        out
+    }
+
+    /// Once an expression is turned round, a difference on a path through it and another
+    /// one is put down to the last evaluation of the other (not turned round yet), not to a
+    /// later evaluation of the first, which would turn that one back.
+    #[test]
+    fn a_new_expression_is_turned_round_first() {
+        let mut ctx = Ctx::new(Limits::default());
+        let (a, b) = (100, 200);
+        assert_eq!(order_path(&mut ctx, 0, &[a]), [false]);
+        assert!(ctx.turn_order().is_some());
+        assert_eq!(order_path(&mut ctx, 0, &[a, b, a]), [true, false, true]);
+        assert_eq!(
+            ctx.turn_order().and_then(|t| t.pref).map(|p| (p.site, p.n)),
+            Some((b, 1))
+        );
+        assert_eq!(order_path(&mut ctx, 0, &[a, b, a]), [true, true, true]);
+    }
+
+    /// What is turned round between `orders` and `set_orders` is dropped, but for the turns
+    /// given back.
+    #[test]
+    fn orders_put_back() {
+        let mut ctx = Ctx::new(Limits::default());
+        let (a, b) = (100, 200);
+        let saved = ctx.orders();
+        // A step (another start) turns `a` round, then a path from the entry turns `b`.
+        order_path(&mut ctx, 7, &[a]);
+        assert!(ctx.turn_order().is_some());
+        order_path(&mut ctx, 0, &[b]);
+        let kept = ctx.turn_order().expect("b turned round");
+        // (Every evaluation of an expression from elsewhere than where it was turned round.)
+        assert_eq!(order_path(&mut ctx, 0, &[b, a]), [true, true]);
+        ctx.set_orders(saved, vec![kept]);
+        assert_eq!(order_path(&mut ctx, 0, &[b, a]), [true, false]);
+        assert_eq!(ctx.order_flips.len(), 1);
+        assert_eq!(ctx.order_prefs.len(), 1);
     }
 }

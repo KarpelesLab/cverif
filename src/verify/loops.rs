@@ -303,6 +303,7 @@
 use super::*;
 use crate::c::ast::{BinOp, Body, EK, Expr, Term, Type};
 use crate::c::exec::{CHAIN_SHIFT, CutSnap, PENDING, Site, UNROLLED, cut_chain};
+use crate::sym::OrderTurn;
 use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
@@ -7984,6 +7985,22 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
     (out.len() > before && out.len() <= LAZY_MAX).then_some(out)
 }
 
+/// One attempt with the cut points `cuts` (see `rounds`).
+///
+/// What the attempt turns round (`Ctx::flip_order`) on a difference of a path that starts
+/// from the entry is kept, as the exploration path by path keeps it: such a path assumes
+/// nothing, and the difference is one that path shows from any start.  What it turns round
+/// on any other difference is dropped when it ends: a path of a step starts from a state the
+/// relation of its cut point allows, and the relation is a guess until the attempt succeeds
+/// (a pairing that is not the binary's, a fact that does not hold); an arrival is checked
+/// against that guess.  Most differences of an attempt that fails come from the guess, not
+/// from the order.  Kept, the orders turned round there would be those of the next attempt
+/// and of the exploration that goes on after the induction (an expression turned round once
+/// is evaluated in the other order everywhere, see `OrderPref`), and the few points that may
+/// be turned round per function (`ORDER_FLIPS`) would be spent: a difference the order makes
+/// would then be reported where a fresh exploration turns the point round.  (Which orders
+/// are explored never decides whether a proof holds, see `Ctx::order_point`: this only keeps
+/// one attempt from deciding what the next can prove.)
 fn attempt_in(
     ctx: &mut Ctx,
     job: &Job,
@@ -7992,6 +8009,25 @@ fn attempt_in(
     cuts: &mut Vec<Cut>,
     depth: usize,
     step: &mut bool,
+) -> R<Proof> {
+    let orders = ctx.orders();
+    let mut from_entry = Vec::new();
+    let r = rounds(ctx, job, chains, pre, cuts, depth, step, &mut from_entry);
+    ctx.set_orders(orders, from_entry);
+    r
+}
+
+/// `attempt_in` itself: rounds of the base case and the steps until one refutes nothing.
+#[allow(clippy::too_many_arguments)]
+fn rounds(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    cuts: &mut Vec<Cut>,
+    depth: usize,
+    step: &mut bool,
+    from_entry: &mut Vec<OrderTurn>,
 ) -> R<Proof> {
     ctx.limits.max_depth = depth;
     // (raised for the paths of a body deeper than `depth`, see below)
@@ -8315,7 +8351,13 @@ fn attempt_in(
                 }
                 // (A difference where the order of evaluation could be told apart: the
                 // path's subtree again in the other order, see `Ctx::flip_order`.)
-                if matches!(r, Err(Stop::Mismatch(..))) && ctx.flip_order() {
+                // (One from the entry is kept after the attempt, see `attempt_in`.)
+                if matches!(r, Err(Stop::Mismatch(..)))
+                    && let Some(turn) = ctx.turn_order()
+                {
+                    if start.is_none() {
+                        from_entry.push(turn);
+                    }
                     continue;
                 }
                 match r {
