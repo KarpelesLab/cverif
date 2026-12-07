@@ -3654,6 +3654,28 @@ impl Terms {
         if (a, b) != (a0, b0) {
             return self.ite(c, a, b);
         }
+        // A test of a term against a constant whose value is that of the end of a chain of
+        // tests of the same term against other constants: where it holds, none of the
+        // chain's does, and the chain gives that value too.
+        //   ite(c1, a, ite(c2, b, a)) == ite(c2, b, a)
+        // (So that a choice comes out the same whatever order its cases were added in.)
+        if let Node::Eq(l1, k1) = *self.node(c)
+            && self.as_const(k1).is_some()
+        {
+            let mut t = b;
+            for _ in 0..64 {
+                match *self.node(t) {
+                    Node::Ite(c2, _, r) => match *self.node(c2) {
+                        Node::Eq(l2, k2) if l2 == l1 && k2 != k1 && self.as_const(k2).is_some() => t = r,
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            if t == a && t != b {
+                return b;
+            }
+        }
         // Tests of one term against different constants exclude each other, so a chain of them
         // (a read after stores to several fields, compiled in some order) may be put in order
         // of the constants: c1 && c2 never both hold, hence
@@ -4168,6 +4190,48 @@ mod tests {
                     "mask {m:#x} byte {v:#x}"
                 );
             }
+        }
+    }
+
+    /// Chains of tests of one term against constants come out the same whatever order their
+    /// links were added in, an entry with the value of the chain's end dropped; by evaluation
+    /// each is the choice it was built as.
+    #[test]
+    fn chains_of_equalities() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 8);
+        let d = tm.sym("d", 8);
+        let Node::Sym(xid) = *tm.node(x) else { unreachable!() };
+        let Node::Sym(did) = *tm.node(d) else { unreachable!() };
+        let cases: [(u64, Option<u64>); 4] = [(3, Some(7)), (17, None), (40, Some(9)), (100, None)];
+        // (value None: the end's)
+        let build = |tm: &mut Terms, order: &[usize]| {
+            let mut t = d;
+            for &i in order.iter().rev() {
+                let (k, v) = cases[i];
+                let k = tm.konst(8, k);
+                let c = tm.eq(x, k);
+                let v = match v {
+                    Some(v) => tm.konst(8, v),
+                    None => d,
+                };
+                t = tm.ite(c, v, t);
+            }
+            t
+        };
+        let orders: [&[usize]; 4] = [&[0, 1, 2, 3], &[3, 2, 1, 0], &[1, 3, 0, 2], &[2, 0, 3, 1]];
+        let ts: Vec<T> = orders.iter().map(|o| build(&mut tm, o)).collect();
+        assert!(
+            ts.iter().all(|&t| t == ts[0]),
+            "{:?}",
+            ts.iter().map(|&t| tm.show(t)).collect::<Vec<_>>()
+        );
+        for xv in 0..256u64 {
+            let mut env = Env::default();
+            env.syms.insert(xid, xv);
+            env.syms.insert(did, 0x55);
+            let want = cases.iter().find(|c| c.0 == xv).and_then(|c| c.1).unwrap_or(0x55);
+            assert_eq!(tm.eval(ts[0], &env, &mut Default::default()), want, "x = {xv}");
         }
     }
 
