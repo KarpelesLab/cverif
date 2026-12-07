@@ -7,7 +7,10 @@
 //!   that may change it);
 //! - an object the source declares without `const`, or only `extern`, or that the symbol
 //!   table puts in a writable section, has unknown contents (issue #58: code was proved for
-//!   the image's value only); `Image::set_unknown` (`--unknown`) does the same for a range.
+//!   the image's value only); `Image::set_unknown` (`--unknown`) does the same for a range;
+//! - an object no loaded part of the image holds is not compared when its initialiser is all
+//!   zero, nor when the image describes no RAM (its only writable parts are such ranges): a
+//!   raw image with writable parts reported `.bss` as outside the image (issue #61).
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -375,6 +378,75 @@ fn contents_of_objects_that_may_change() {
                     r.src.1
                 );
             }
+        }
+    }
+}
+
+/// Issue #61: a writable word inside a raw image, and an object outside it.
+const OUTSIDE: &str = "unsigned cfg __attribute__((section(\".cfg\"))) = 5;
+unsigned counter;
+unsigned get(void) { return cfg + counter; }
+";
+
+const LD_OUTSIDE: &str = "SECTIONS {
+  .text 0x0 : { *(.text*) }
+  .cfg 0x100 : { *(.cfg) }
+  .data 0x20000100 : AT(0x200) { *(.data*) }
+  .bss 0x20000000 (NOLOAD) : { *(.bss*) *(COMMON) }
+}
+";
+
+#[test]
+fn objects_outside_the_image() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("outside");
+    let zero = OUTSIDE.to_string();
+    let nonzero = OUTSIDE.replace("unsigned counter;", "unsigned counter = 7;");
+    let ram_segment = |mut i: Image| {
+        // RAM the image describes itself (as an ELF file or a linker map does), elsewhere.
+        let mut ram = cverif::image::Segment::new(".ram", 0x2000_1000, vec![0; 16]);
+        ram.writable = true;
+        i.segments.push(ram);
+        i
+    };
+    for (tag, src, at) in [("zero", &zero, 0x2000_0000u32), ("nonzero", &nonzero, 0x2000_0100)] {
+        let l = link(&d, tag, LD_OUTSIDE, &[("main.c", src)]);
+        assert!(l.nm.contains(&format!("{at:08x} ")), "{tag}: {}", l.nm);
+        assert!(l.nm.contains(" D cfg"), "{}", l.nm);
+        let typed_r = retype(&l.nm, "cfg", "R");
+        // The bytes of `cfg` in the image changed: still a difference, wherever `counter` is.
+        let mut wrong_cfg = l.bin.clone();
+        wrong_cfg[0x100] = 6;
+        let wrong = Linked {
+            elf: l.elf.clone(),
+            bin: wrong_cfg,
+            nm: l.nm.clone(),
+        };
+        // (case, image, issues expected: none, or which objects differ)
+        let cases: Vec<(&str, Image, &[&str])> = vec![
+            // `cfg` may change: its range of the file is writable, which is not RAM.
+            ("typed D", raw(&l, &l.nm), &[]),
+            ("typed R", raw(&l, &typed_r), &[]),
+            ("typed D, wrong cfg", raw(&wrong, &l.nm), &["cfg"]),
+            // An image with RAM of its own: zero-initialised storage is cleared by startup
+            // code, which no image shows; nonzero contents the image does not hold differ.
+            (
+                "RAM",
+                ram_segment(raw(&l, &l.nm)),
+                if tag == "zero" { &[] } else { &["counter"] },
+            ),
+        ];
+        for (what, image, issues) in cases {
+            let r = check(image, &d, &[("main.c", src)]);
+            assert_eq!(*status(&r, "get"), Status::Proved, "{tag} {what}:\n{}", describe(&r));
+            let got: Vec<&str> = (r.data_issues.iter()).map(|i| i.split(':').next().unwrap()).collect();
+            assert_eq!(got, issues, "{tag} {what}: {:?}", r.data_issues);
+            if issues == ["counter"] {
+                assert!(r.data_issues[0].contains("outside the image"), "{:?}", r.data_issues);
+            }
+            assert_eq!(r.data_checked, 1, "{tag} {what}: only cfg is compared");
         }
     }
 }

@@ -197,8 +197,11 @@ Limits of discovery:
   unverified code in the coverage, as library code does with a link map.
 - RAM contents are not known for a raw image: an object in `.data` is located
   by the address the code uses, its initial values (stored somewhere in flash)
-  are not compared unless the table names it. With `-frwpi` the static base
-  must still be given (`--static-base`).
+  are not compared unless the table names it (ranges of the file made writable
+  by `--unknown` or by a modifiable object do not count as RAM). An object no
+  part of any image holds is not compared when its initialiser is all zero
+  (`.bss`: startup code clears it), whatever the image. With `-frwpi` the
+  static base must still be given (`--static-base`).
 - Function-local statics and file-local functions of the same name are written
   to the emitted table under their plain name; read back as an ordinary table
   they are told apart as for any `nm` listing.

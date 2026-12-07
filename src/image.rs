@@ -100,6 +100,9 @@ pub struct Image {
     /// `b`, ... against `r`).  Their contents may change, unless the source defines them
     /// `const` (see `verify::unknown_objects`).
     pub(crate) changing: Vec<u32>,
+    /// The ranges [`Image::set_unknown`] made writable: bytes of the file that may change, not
+    /// memory the image describes as RAM (see `verify::check_data`).
+    pub(crate) unknown: Vec<(u32, u32)>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -949,6 +952,7 @@ impl Image {
         }
         out.sort_by_key(|s| s.addr);
         self.segments = out;
+        self.unknown.push((lo, hi));
         // (Relocations name their segment by its index: find it again from the place.)
         for r in &mut self.undef_relocs.0 {
             if let Some(i) =

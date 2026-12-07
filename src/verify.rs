@@ -8734,8 +8734,23 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
                 // The compiler folded every use of the object: it has no storage to compare.
                 continue;
             }
-            if image.segments.iter().all(|s| !s.writable) {
-                // Raw image: RAM contents are not part of the file.
+            // No loaded part of the image holds the object, so there are no bytes to compare
+            // its initialiser with: it is left out of the comparison (as not compared, never as
+            // equal) when
+            // - its initialiser is all zero (an object without one included, C11 6.7.9p10):
+            //   zero-initialised storage outside the file is cleared by startup code, which
+            //   no image of RAM shows (a `NOLOAD` .bss copied out by `objcopy -O binary`); or
+            // - the image describes no RAM at all (a raw image whose only writable parts are
+            //   ranges `Image::set_unknown` took from the file's own bytes, issue #61): RAM
+            //   contents, initialised data copied from flash included, are not part of the file.
+            // Neither choice touches a function's proof: a read of memory outside the image is
+            // a read of unknown contents.  Nonzero contents an image with RAM of its own (ELF
+            // sections, a linker map) does not hold stay a difference.
+            let only_file = |s: &crate::image::Segment| {
+                let end = s.addr as u64 + s.data.len() as u64;
+                !s.writable || (image.unknown.iter()).any(|&(lo, hi)| lo <= s.addr && end <= hi as u64)
+            };
+            if (labels.is_empty() && expect.iter().all(|&b| b == 0)) || image.segments.iter().all(only_file) {
                 continue;
             }
             report
