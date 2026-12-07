@@ -2226,6 +2226,12 @@ impl Machine {
         })
     }
 
+    /// Addresses of the accesses `volatile_access` could not prove to be the source's volatile
+    /// access number `k` (taken for accesses to other memory).
+    pub fn apart_from(&self, k: usize) -> Vec<T> {
+        (self.vol_apart.iter()).filter(|a| a.0 == k).map(|a| a.1).collect()
+    }
+
     /// Is this access one to a volatile object of the source?  Some(true): it is the next
     /// access the source makes, of the same kind and size.  Some(false): it touches a volatile
     /// object in some other way (recorded as an error).  None: ordinary memory.

@@ -4943,7 +4943,16 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
 
 /// The machine code must have made exactly the volatile accesses the source makes before its
 /// event number `k` (all of them when the path ends).
-fn check_volatile(ctx: &Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
+///
+/// An access of the binary that `volatile_access` could not prove to be the source's next
+/// one was taken for an access to other memory: where the source's access is then missing,
+/// that is a difference only on an input where the addresses differ.  Such an input is asked
+/// for again here, under everything the path now assumes: it is the counterexample.  Where
+/// there is none (the path's later conditions make the addresses equal), or the prover gives
+/// up, the binary may well have made the access, so nothing is concluded.  (Without this, a
+/// binary that read the source's register through a pointer table the analysis did not see
+/// the contents of was reported as omitting the read.)
+fn check_volatile(ctx: &mut Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
     let due = cx.volatile.iter().filter(|a| a.event <= k).count();
     if m.vol_pos == due {
         return Ok(());
@@ -4951,20 +4960,35 @@ fn check_volatile(ctx: &Ctx, cx: &CExec, m: &Machine, k: usize) -> R<()> {
     let a = &cx.volatile[m.vol_pos.min(due)];
     let what = if a.write { "write to" } else { "read of" };
     let at = ctx.tm.show(a.addr);
-    Err(Stop::Mismatch(
-        if m.vol_pos < due {
-            format!(
-                "binary omits the source's {}-byte {what} the volatile object at {at}",
-                a.size
-            )
-        } else {
+    if m.vol_pos > due {
+        return Err(Stop::Mismatch(
             format!(
                 "binary performs the {}-byte {what} the volatile object at {at} too early",
                 a.size
-            )
-        },
-        None,
-    ))
+            ),
+            None,
+        ));
+    }
+    let why = format!(
+        "binary omits the source's {}-byte {what} the volatile object at {at}",
+        a.size
+    );
+    let apart = m.apart_from(m.vol_pos);
+    if apart.is_empty() {
+        return Err(Stop::Mismatch(why, None));
+    }
+    // (A counterexample to "one of them is the source's access".)
+    let mut some = ctx.tm.fals();
+    for x in apart {
+        let eq = ctx.tm.eq(x, a.addr);
+        some = ctx.tm.or(some, eq);
+    }
+    match ctx.check(some) {
+        Err(Some(env)) => Err(Stop::Mismatch(why, Some(env))),
+        Ok(()) | Err(None) => Err(Stop::Inconclusive(format!(
+            "{why}, unless an access to an address not proved to be another is it"
+        ))),
+    }
 }
 
 /// The value in r0 the binary's code for the function at `entry` returns on the given argument
