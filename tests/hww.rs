@@ -3041,3 +3041,58 @@ fn copy_at_an_opaque_offset_in_a_local() {
         );
     }
 }
+
+/// KeepKey's `bip32_node_to_string` (issue #80): a string literal passed down to a callee that
+/// compares it with other literals.  The source computes those comparisons itself; a binary
+/// that leaves the callee out of line calls `strcmp` on the literals, where the source's next
+/// call is another one (`strncmp`, or `strcmp` on other strings): the calls are the library
+/// computations the source made, and the functions are proved with each compiler.  Passing
+/// another literal down, comparing with another literal, or using the result the other way
+/// round are differences.
+#[test]
+fn string_comparisons_the_source_folds() {
+    let src = corpus("folded_strcmp.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in ["isAB", "f", "g"] {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [fn(&str) -> String; 3] = [
+        // `f` passes "Ripple" down where the source passes "Ethereum".
+        |t| {
+            in_function(t, "f", |b| {
+                let b = replace_nth(b, "ldr\tr3, .L16\n", "ldr\tr3, .L16+4\n", 0);
+                replace_nth(&b, "\t.word\t.LC2\n", "\t.word\t.LC2\n\t.word\t.LC1\n", 0)
+            })
+        },
+        // `isAB` compares with "Ethereum" where the source compares with "Cosmos".
+        |t| in_function(t, "isAB", |b| replace_nth(b, "\t.word\t.LC0\n", "\t.word\t.LC2\n", 0)),
+        // `isAB` takes a difference for equality.
+        |t| in_function(t, "isAB", |b| replace_nth(b, "cbz\tr0, .L3", "cbnz\tr0, .L3", 0)),
+    ];
+    for (n, edit) in mutants.iter().enumerate() {
+        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], edit), &src);
+        assert!(
+            matches!(func(&r, "f").status, Status::Mismatch(_)),
+            "mutant {n}\n{}",
+            describe(&r)
+        );
+    }
+}

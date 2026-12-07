@@ -4030,6 +4030,17 @@ fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, co
 /// The binary calls a library string function on read-only constants where the source side
 /// evaluated the call itself (the compiler may fold such calls, or not).
 fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
+    let Some(v) = string_call_value(ctx, job, m, name) else {
+        return false;
+    };
+    *count += 1;
+    m.finish_call(ctx, 1000 + *count, Some(v), None);
+    true
+}
+
+/// The value of the binary's call of a library string function on read-only constants (see
+/// `model_string_call`), None where it is not one.
+fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Option<T> {
     use crate::c::exec::{c_str, compare_result};
     // The read-only bytes from a constant address to the end of its segment.
     let rom = |ctx: &mut Ctx, t: T| -> Option<&[u8]> {
@@ -4040,14 +4051,12 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let v = match name {
         "strlen" => {
-            let Some(s) = rom(ctx, r0).and_then(c_str) else {
-                return false;
-            };
+            let s = rom(ctx, r0).and_then(c_str)?;
             ctx.tm.konst(32, s.len() as u64)
         }
         "strchr" => {
             let (Some(s), Some(c)) = (rom(ctx, r0).and_then(c_str).map(|s| s.to_vec()), ctx.unique_value(r1)) else {
-                return false;
+                return None;
             };
             match crate::c::exec::strchr_index(&s, c) {
                 Some(i) => ctx.tm.add_const(r0, i as u64),
@@ -4055,26 +4064,53 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
             }
         }
         "strcmp" => {
-            let (Some(a), Some(b)) = (rom(ctx, r0).and_then(c_str), rom(ctx, r1).and_then(c_str)) else {
-                return false;
-            };
-            compare_result(ctx, a, b)
+            let a = rom(ctx, r0).and_then(c_str)?.to_vec();
+            let b = rom(ctx, r1).and_then(c_str)?;
+            compare_result(ctx, &a, b)
         }
         "memcmp" => {
-            let Some(n) = ctx.unique_value(r2) else { return false };
-            let (Some(a), Some(b)) = (
-                rom(ctx, r0).and_then(|s| s.get(..n as usize)),
-                rom(ctx, r1).and_then(|s| s.get(..n as usize)),
-            ) else {
-                return false;
-            };
-            compare_result(ctx, a, b)
+            let n = ctx.unique_value(r2)?;
+            let a = rom(ctx, r0).and_then(|s| s.get(..n as usize))?.to_vec();
+            let b = rom(ctx, r1).and_then(|s| s.get(..n as usize))?;
+            compare_result(ctx, &a, b)
         }
-        _ => return false,
+        _ => return None,
     };
-    *count += 1;
-    m.finish_call(ctx, 1000 + *count, Some(v), None);
-    true
+    Some(v)
+}
+
+/// Is the binary's call of `name` one the source made no call for, having computed its value
+/// itself: a call of the C library's `strlen`, `strcmp` or `memcmp` on read-only constants
+/// whose value is one the source folded on this path (`CExec::folded`, issue #80)?
+///
+/// A compiler folds such a call where it sees both literals (GCC inlining `isTendermint`
+/// into its caller) and makes it where it does not (the literal passed down to a callee left
+/// out of line): the binary's call then comes where the source's next event is another call,
+/// or a call of the same name on other arguments.  Such a call is taken for the library
+/// computation it is (`model_string_call`): these functions write nothing and their result
+/// depends on the bytes they read alone (C11 7.24, see `c::exec::PURE_LIBRARY`), so the
+/// call changes nothing but the result register, and the value it is given is the one the
+/// source computed for the same bytes (`compare_result` names its symbol after them: other
+/// literals give another symbol, of its own sign).  Leaving the call out of the comparison
+/// therefore proves nothing the binary does not do: where the binary uses the result, it is
+/// compared with the source's use of the folded value; a call on other literals has another
+/// value and is found to differ where that matters.  A call of the same name the source
+/// makes next on the same constants is matched with it as usual.
+fn folded_string_call(ctx: &mut Ctx, job: &Job, cx: &CExec, m: &Machine, name: &str, k: usize) -> bool {
+    if !cx.folded.iter().any(|f| f.0 == name) {
+        return false;
+    }
+    if let Some(ev) = cx.events.get(k).filter(|ev| ev.name == name)
+        && ev.args.len() <= 4
+        && (ev.args.iter().enumerate()).all(|(i, a)| {
+            ctx.tm
+                .as_const(a.0)
+                .is_some_and(|c| ctx.unique_value(m.regs[i]) == Some(c))
+        })
+    {
+        return false;
+    }
+    string_call_value(ctx, job, m, name).is_some_and(|v| cx.folded.iter().any(|f| f.0 == name && f.1 == v))
 }
 
 /// Where the binary keeps the locals an event lets the outside world reach (see `run_seg`).
@@ -5889,7 +5925,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
-                let differs = cx.events.get(k).filter(|ev| ev.name != name);
+                // (Not a call the source folded, which is not the source's next one: see
+                // `folded_string_call`.)
+                let folded = folded_string_call(ctx, job, &cx, &m, &name, k);
+                let differs = cx.events.get(k).filter(|ev| ev.name != name && !folded);
                 let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
@@ -6049,6 +6088,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
                 {
                     inline_taken.push(i);
+                    if library_code(job.image, job.env, &name) {
+                        job.lib_used.borrow_mut().insert(name.clone());
+                    }
+                    continue;
+                }
+                if folded && model_string_call(ctx, job, &mut m, &name, &mut helper_calls) {
                     if library_code(job.image, job.env, &name) {
                         job.lib_used.borrow_mut().insert(name.clone());
                     }

@@ -3337,6 +3337,11 @@ pub struct CExec<'a> {
     /// the memory effect they are, instead of events: (number of events made before it,
     /// name, length).
     pub(crate) inline_mem: Vec<(usize, &'static str, u64)>,
+    /// Calls of the C library's `strlen`, `strcmp` and `memcmp` on string literals whose
+    /// value the source computed itself instead of making the call (see `CExec::call`):
+    /// (name, value).  A binary that does make such a call, on the same literals, gets the
+    /// same value (see `verify::folded_string_call`).
+    pub(crate) folded: Vec<(&'static str, T)>,
     /// Values of the modelled locals when a call is made: (event, [(local, value)]).
     pub rt_snaps: Vec<(usize, Vec<(u32, T)>)>,
     /// At each call that may return twice made by the function under verification:
@@ -4090,6 +4095,7 @@ impl<'a> CExec<'a> {
             pending_world: None,
             forward: Vec::new(),
             inline_mem: Vec::new(),
+            folded: Vec::new(),
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
             cov: Vec::new(),
@@ -7263,14 +7269,18 @@ impl<'a> CExec<'a> {
                 if let Some(s) = self.literal(ctx, vals[0].0)
                     && let Some(s) = c_str(s)
                 {
-                    return Ok(ctx.tm.konst(32, s.len() as u64));
+                    let v = ctx.tm.konst(32, s.len() as u64);
+                    self.folded.push(("strlen", v));
+                    return Ok(v);
                 }
             }
             "strcmp" if vals.len() == 2 => {
                 if let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
                     && let (Some(a), Some(b)) = (c_str(a), c_str(b))
                 {
-                    return Ok(compare_result(ctx, a, b));
+                    let v = compare_result(ctx, a, b);
+                    self.folded.push(("strcmp", v));
+                    return Ok(v);
                 }
                 // A string compared with the empty string: what the compiler of a hosted program
                 // computes in place of the call, the first byte of the other (negated when the
@@ -7299,7 +7309,9 @@ impl<'a> CExec<'a> {
                     && let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
                     && let (Some(a), Some(b)) = (a.get(..n as usize), b.get(..n as usize))
                 {
-                    return Ok(compare_result(ctx, a, b));
+                    let v = compare_result(ctx, a, b);
+                    self.folded.push(("memcmp", v));
+                    return Ok(v);
                 }
                 // One byte: what a hosted program's compiler expands the call to.
                 if self.env.hosted && ctx.tm.as_const(vals[2].0) == Some(1) {

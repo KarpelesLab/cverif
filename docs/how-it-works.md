@@ -351,6 +351,16 @@ computes something else (`x - '0' < 9`, the wrong byte, a `memchr` over less
 than the whole string, `strcmp` for a `strncmp` whose bound may stop the
 comparison) is a `MISMATCH`.
 
+`strlen`, `strcmp` and `memcmp` on string literals are computed by the source
+itself (a comparison's result as a value of the right sign named after the two
+strings). A binary that makes such a call where the source computed it, the
+compiler having left out of line the callee a literal is passed down to,
+gets the same value for the same strings, wherever the call comes: before the
+source's next call, of another function (`strncmp`) or of the same one on other
+strings. The call writes nothing and its result depends on the strings alone,
+so it is taken for that computation; a binary that passes another literal gets
+another value and is a `MISMATCH` where the value matters.
+
 `memcpy`, `memmove` and `memset` return their destination (C11 7.24.2.1,
 7.24.2.2, 7.24.6.1), and a compiler reads through the value the call returned
 where the source reads the destination. A freestanding program gets the same
