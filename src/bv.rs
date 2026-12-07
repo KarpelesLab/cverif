@@ -218,6 +218,9 @@ pub struct Prover {
     probe_round: u32,
     probe_tries: u64,
     probe_hits: u64,
+    /// The remainder bits and the divisor-is-not-zero literal of each quotient translated
+    /// (see `udiv_rem`, `quotient_times_divisor`).
+    rems: FxHashMap<T, (Vec<Lit>, Lit)>,
     /// A throw-away prover for one query (never delegates further).
     scratch: bool,
     /// Skip the candidate shortcut (`CVERIF_NO_CANDIDATES`; for measurements).
@@ -419,6 +422,7 @@ impl Prover {
             probe_round: 0,
             probe_tries: 0,
             probe_hits: 0,
+            rems: FxHashMap::default(),
             scratch: false,
             no_candidates: env_flag(&NO_CANDIDATES, "CVERIF_NO_CANDIDATES"),
             checked,
@@ -752,30 +756,72 @@ impl Prover {
 
     /// Unsigned division with q = 0 when the divisor is zero.
     fn udiv(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        self.udiv_rem(a, b).0
+    }
+
+    /// Unsigned division: the quotient (0 when the divisor is zero), the remainder (when it
+    /// is not) and the literal "the divisor is not zero".  By a variable divisor, the
+    /// restoring division circuit: every output is a function of the inputs that
+    /// propagation computes once they are known (a model of facts about quotients is
+    /// evaluated, not searched for), unlike `q * b + r == a, r < b` with q and r free, where
+    /// `q * b` is a full multiplier.  By a constant, that equation (see below).
+    ///
+    /// Exact: with `b != 0`, step i (from the top bit down) holds `rem = floor(a / 2^(i+1))
+    /// mod b`, less than b; `s = 2 rem + a_i` (w + 1 bits, no overflow) is
+    /// `floor(a / 2^i) mod b` plus, if `s >= b`, one b (`s < 2b`), so quotient bit i is
+    /// `s >= b` and the next `rem` is `s - b` or `s`, again less than b (w bits).  After step 0,
+    /// `rem = a mod b` and the bits are `floor(a / b)`.  With b = 0 every step subtracts
+    /// nothing; the quotient is then forced to 0 and the remainder is not used.
+    fn udiv_rem(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>, Lit) {
         let w = a.len();
         let ff = !self.tt;
-        let q: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
-        let r: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
         let nz = self.any(b);
-        // In 2w bits: q * b + r == a, and r < b, when b != 0.
-        let ext = |v: &[Lit]| {
-            let mut e = v.to_vec();
-            e.resize(2 * w, ff);
-            e
-        };
-        let (q2, b2, r2, a2) = (ext(&q), ext(b), ext(&r), ext(a));
-        let prod = self.mul(&q2, &b2);
-        let sum = self.add(&prod, &r2);
-        for i in 0..2 * w {
-            let d = self.xor(sum[i], a2[i]);
-            self.sat.add_clause(&[!nz, !d]);
+        if b.iter().all(|&l| l == ff || l == self.tt) {
+            // A constant divisor: `q * b + r == a, r < b` is a few rows of additions, and
+            // the quotient and remainder free variables the equation determines.
+            let q: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
+            let r: Vec<Lit> = (0..w).map(|_| self.fresh()).collect();
+            let ext = |v: &[Lit]| {
+                let mut e = v.to_vec();
+                e.resize(2 * w, ff);
+                e
+            };
+            let (q2, b2, r2, a2) = (ext(&q), ext(b), ext(&r), ext(a));
+            let prod = self.mul(&q2, &b2);
+            let sum = self.add(&prod, &r2);
+            for i in 0..2 * w {
+                let d = self.xor(sum[i], a2[i]);
+                self.sat.add_clause(&[!nz, !d]);
+            }
+            let lt = self.ult(&r, b);
+            self.sat.add_clause(&[!nz, lt]);
+            for &l in &q {
+                self.sat.add_clause(&[nz, !l]);
+            }
+            return (q, r, nz);
         }
-        let lt = self.ult(&r, b);
+        let mut q = vec![ff; w];
+        let mut rem = vec![ff; w];
+        let mut bx = b.to_vec();
+        bx.push(ff);
+        for i in (0..w).rev() {
+            let mut s = Vec::with_capacity(w + 1);
+            s.push(a[i]);
+            s.extend_from_slice(&rem);
+            let nb: Vec<Lit> = bx.iter().map(|&l| !l).collect();
+            let tt = self.tt;
+            let (d, carry) = self.adder(&s, &nb, tt);
+            // s - b borrows iff no carry out of s + ~b + 1.
+            let ge = carry;
+            q[i] = ge;
+            rem = (0..w).map(|j| self.mux(ge, d[j], s[j])).collect();
+        }
+        let q = q.into_iter().map(|l| self.and(nz, l)).collect();
+        // What the circuit implies but propagation does not see: the remainder is below the
+        // divisor (true of the circuit's outputs, so a redundant clause).
+        let lt = self.ult(&rem, b);
         self.sat.add_clause(&[!nz, lt]);
-        for &l in &q {
-            self.sat.add_clause(&[nz, !l]);
-        }
-        q
+        (q, rem, nz)
     }
 
     fn sdiv(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
@@ -1354,6 +1400,62 @@ impl Prover {
         lemmas.len()
     }
 
+    /// `(a / b) * b` (unsigned; how a remainder is written, `a - (a / b) * b`) from the circuit
+    /// of the quotient: `a - r`, with r the remainder that circuit computed, and 0 when b is
+    /// zero; also its low bits, `trunc(a / b) * trunc(b)` (a remainder computed in a byte).
+    /// A multiplier of its own would leave the solver to prove it equal to `a - r`.
+    ///
+    /// Exact: for b != 0, `floor(a / b) * b + (a mod b) == a` with no overflow, so the product
+    /// is `a - (a mod b)`; for b == 0 the quotient is 0, and so is the product.  The low k
+    /// bits of a product depend only on the low k bits of its operands.
+    fn quotient_times_divisor(&mut self, tm: &Terms, x: T, y: T) -> Option<Vec<Lit>> {
+        let k = tm.width(x) as usize;
+        let low = |t: T| match *tm.node(t) {
+            Node::Extract(inner, 0) => inner,
+            _ => t,
+        };
+        let (x, y) = (low(x), low(y));
+        let q = match (tm.node(x), tm.node(y)) {
+            (&Node::UDiv(_, d), _) if d == y => x,
+            (_, &Node::UDiv(_, d)) if d == x => y,
+            _ => return None,
+        };
+        let Node::UDiv(a, _) = *tm.node(q) else { return None };
+        let (r, nz) = self.rems.get(&q)?.clone();
+        let a = self.bits.get(&a)?.clone();
+        let diff = self.sub(&a[..k], &r[..k]);
+        let zero = vec![!self.tt; k];
+        Some(self.mux_vec(nz, &diff, &zero))
+    }
+
+    /// For a 64-bit product of two extensions of values of at most 32 bits, the bits of the
+    /// 32-bit product of the same values (extended to 32 bits the same way), which are its
+    /// low half: the circuit of that term, built (or found) as the 32-bit product is
+    /// wherever it occurs.  The wide product's own low half is a different circuit when the
+    /// term normaliser wrote the narrow product otherwise (`trunc(zext(u) * zext(u))` is
+    /// `u * u` as a canonical chain of factors, `((x * x) * x) * x` for `u = x * x`), and the
+    /// solver could only relate the two by proving the multipliers equal, a long search.
+    ///
+    /// Exact: with `E` zero or sign extension, `E_64(a) mod 2^32 == E_32(a)` for `a` of at most
+    /// 32 bits, and the low 32 bits of a product modulo 2^64 depend only on the low 32 bits of
+    /// its operands, so `(E_64(a) * F_64(b)) mod 2^32 == E_32(a) * F_32(b) mod 2^32`.  Both
+    /// circuits compute their function of the inputs exactly, so the wide product's bits,
+    /// made of the narrow one's below and its own above, are its value for every input.
+    fn narrow_product(&mut self, tm: &mut Terms, a: T, b: T, w: usize) -> Option<Vec<Lit>> {
+        if w != 64 {
+            return None;
+        }
+        let narrow = |tm: &mut Terms, t: T| match *tm.node(t) {
+            Node::ZExt(x) if tm.width(x) <= 32 => Some(tm.zext(x, 32)),
+            Node::SExt(x) if tm.width(x) <= 32 => Some(tm.sext(x, 32)),
+            _ => None,
+        };
+        let na = narrow(tm, a)?;
+        let nb = narrow(tm, b)?;
+        let n = tm.mul(na, nb);
+        Some(self.blast(tm, n))
+    }
+
     fn blast_node(&mut self, tm: &mut Terms, t: T) -> Vec<Lit> {
         let w = tm.width(t) as usize;
         let ff = !self.tt;
@@ -1379,8 +1481,15 @@ impl Prover {
                 }
             }
             Node::Mul(a, b) => {
+                if let Some(p) = self.quotient_times_divisor(tm, a, b) {
+                    return p;
+                }
+                let low = self.narrow_product(tm, a, b, w);
                 let (a, b) = (get(self, a), get(self, b));
-                let p = self.mul(&a, &b);
+                let mut p = self.mul(&a, &b);
+                if let Some(low) = low {
+                    p[..low.len()].copy_from_slice(&low);
+                }
                 // The range of a product of bounded operands is a theorem the multiplier
                 // circuit yields only after a long search: state it.
                 let w = p.len() as u8;
@@ -1404,7 +1513,9 @@ impl Prover {
             }
             Node::UDiv(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
-                self.udiv(&a, &b)
+                let (q, r, nz) = self.udiv_rem(&a, &b);
+                self.rems.insert(t, (r, nz));
+                q
             }
             Node::SDiv(a, b) => {
                 let (a, b) = (get(self, a), get(self, b));
@@ -2917,5 +3028,117 @@ mod tests {
         let n = tm.neg(x);
         let g = tm.eq(d, n);
         assert!(valid(&mut tm, &mut p, g));
+    }
+
+    /// Does the solver show `t == v` where the assumptions pin every symbol?  (The circuits
+    /// against the evaluator.)
+    fn solved(tm: &mut Terms, p: &mut Prover, pins: &[T], t: T, v: u64) -> bool {
+        let k = tm.konst(tm.width(t), v);
+        let g = tm.eq(t, k);
+        matches!(p.prove(tm, pins, g), Verdict::Proved)
+    }
+
+    /// Quotients (the restoring division circuit, see `udiv_rem`), remainders (`a - (a / b) * b`
+    /// from that circuit's remainder, see `quotient_times_divisor`) and signed ones, on every
+    /// pair of 4-bit operands, divisor zero included, and by every 4-bit constant.
+    #[test]
+    fn division_circuits_exhaustively() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        p.no_candidates = true;
+        let x = tm.sym("x", 4);
+        let y = tm.sym("y", 4);
+        let ops = [tm.udiv(x, y), tm.urem(x, y), tm.sdiv(x, y), tm.srem(x, y)];
+        for a in 0..16u64 {
+            for b in 0..16u64 {
+                let (ka, kb) = (tm.konst(4, a), tm.konst(4, b));
+                let pins = [tm.eq(x, ka), tm.eq(y, kb)];
+                let env = Env {
+                    syms: [(0, a), (1, b)].into_iter().collect(),
+                    ..Default::default()
+                };
+                for &op in &ops {
+                    let v = tm.eval(op, &env, &mut std::collections::HashMap::new());
+                    assert!(solved(&mut tm, &mut p, &pins, op, v), "{} at x={a} y={b}", tm.show(op));
+                    assert!(
+                        !solved(&mut tm, &mut p, &pins, op, (v + 1) & 15),
+                        "{} at x={a} y={b}",
+                        tm.show(op)
+                    );
+                }
+            }
+        }
+        // By a constant divisor (the equation, see `udiv_rem`).
+        for b in 0..16u64 {
+            let kb = tm.konst(4, b);
+            let ops = [tm.udiv(x, kb), tm.urem(x, kb), tm.sdiv(x, kb), tm.srem(x, kb)];
+            for a in 0..16u64 {
+                let ka = tm.konst(4, a);
+                let pins = [tm.eq(x, ka)];
+                let env = Env {
+                    syms: [(0, a)].into_iter().collect(),
+                    ..Default::default()
+                };
+                for &op in &ops {
+                    let v = tm.eval(op, &env, &mut std::collections::HashMap::new());
+                    assert!(solved(&mut tm, &mut p, &pins, op, v), "{} at x={a}", tm.show(op));
+                    assert!(
+                        !solved(&mut tm, &mut p, &pins, op, (v + 1) & 15),
+                        "{} at x={a}",
+                        tm.show(op)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A 64-bit product of extended words takes its low half from the 32-bit product of the
+    /// same words (see `narrow_product`): its value is still the product, and the low half
+    /// of `zext(u) * zext(u)` is the normaliser's `u * u` (a chain of factors when u is a
+    /// product itself) without a search.
+    #[test]
+    fn wide_products_share_the_narrow_one() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        p.no_candidates = true;
+        let x = tm.sym("x", 32);
+        let y = tm.sym("y", 32);
+        let n = tm.sym("n", 31);
+        let forms = {
+            let (zx, zy) = (tm.zext(x, 64), tm.zext(y, 64));
+            let (sn, zn) = (tm.sext(n, 64), tm.zext(n, 64));
+            [tm.mul(zx, zy), tm.mul(sn, sn), tm.mul(zx, sn), tm.mul(zn, sn)]
+        };
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..12 {
+            let (a, b, c) = (next() & 0xffff_ffff, next() & 0xffff_ffff, next() & 0x7fff_ffff);
+            let (ka, kb, kc) = (tm.konst(32, a), tm.konst(32, b), tm.konst(31, c));
+            let pins = [tm.eq(x, ka), tm.eq(y, kb), tm.eq(n, kc)];
+            let env = Env {
+                syms: [(0, a), (1, b), (2, c)].into_iter().collect(),
+                ..Default::default()
+            };
+            for &f in &forms {
+                let v = tm.eval(f, &env, &mut std::collections::HashMap::new());
+                assert!(solved(&mut tm, &mut p, &pins, f, v), "{}", tm.show(f));
+                assert!(!solved(&mut tm, &mut p, &pins, f, v ^ 1 << 40), "{}", tm.show(f));
+                assert!(!solved(&mut tm, &mut p, &pins, f, v ^ 1 << 3), "{}", tm.show(f));
+            }
+        }
+        // The low half of zext(u) * zext(u) is u * u for u = x * x, in a few conflicts.
+        let u = tm.mul(x, x);
+        let zu = tm.zext(u, 64);
+        let wide = tm.mul(zu, zu);
+        let low = tm.extract(wide, 0, 32);
+        let sq = tm.mul(u, u);
+        let g = tm.eq(low, sq);
+        let v = p.prove_capped(&mut tm, &[], g, 50);
+        assert!(matches!(v, Verdict::Proved), "{v:?}");
     }
 }
