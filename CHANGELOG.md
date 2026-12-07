@@ -7,6 +7,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/KarpelesLab/cverif/compare/v0.1.7...v0.1.8) - 2026-12-07
+
+### Added
+
+- *(loops)* a register reloaded after a store through a pointer into its structure is related to the member, a location pinned to a variable's constant on the path explored is guessed equal to it, and a byte that may land in a held cell is compared there
+- *(loops)* of the pairings of a loop's cut point, those that put the binary's arrival before or after a decision of the source's iteration on the path explored come after the others
+- *(calls)* a caller that calls a piece of a function past the function's entry test calls that function
+- *(loops)* the pieces GCC splits a function into are its code, a loop entered at its test at the bottom is also cut at the source's test, and a bit-field read is an expression a register may hold
+- *(calls)* the program's own memcmp (or another C library name the compiler knows writes nothing) whose source writes no memory leaves memory as it was in callers of any unit
+- *(loops)* an alloca block whose place at a loop head is the same term at every arrival is aligned at the start of the step, as every arrival shows
+- *(c)* a scalar local handed to external code is aligned as its type requires, so a word read through a pointer that may land in it is one word, not four bytes
+- *(loops)* a frame cell whose value is a choice between non-addresses, decided by a comparison with a local's address, needs no relation at a loop head
+- *(inputs)* objects of a raw image that may change have unknown contents at function entry, and --unknown declares such a range
+- *(verify)* calls of ARM Compiler 5's Thumb-1 switch helpers (__ARM_common_switch8 and siblings) are followed and their code executed on the caller's path
+- *(loops)* a register may hold a narrower source variable zero-extended where the two are equal as values, not terms
+- *(calls)* a callee of the caller's unit whose source writes no memory leaves memory as it was
+- *(loops)* a counted loop whose body branches is bounded by the size of the object it walks
+- *(loops)* a flag word that only has constant bits set has no other bit, a fact of the loop relation
+- *(loops)* a loop head's relation may leave free the cells of memory the binary stores late, and a machine location may hold a value of memory less a variable
+- *(conventions)* an internal function clang calls with its constant arguments dropped is proved as called from its callers, and a parameter it never uses is not compared at its calls
+- *(loops)* a loop the explored path misses is cut from a path that goes round it, and an attempt's first rounds stop where their outcome is settled
+- *(loops)* a machine location may hold a scaled value of an expression the source reads from memory, and conditions on memory at entry-register addresses are carried
+- *(memory)* an access through a pointer obtained after a local's address was given away misses the local where it lies further from the pointer than the local is long, or the pointer designates a structure the local cannot hold
+- *(calls)* a callee whose source returns one of a few values gives one of them where its call is compared as a call, as the caller's compiler may have assumed
+- *(loops)* segments of a loop with jump-threaded copies of its head end where the binary has made the source's decisions
+- *(loops)* a register that holds another constant at each of two arrivals is guessed to be the source's expression of those values
+- *(loops)* a counter is guessed to stay at most a bound computed from two unsigned variables
+- *(loops)* a state variable is guessed not to take the values of its range it is neither given nor reflected to
+- *(loops)* copies of a loop head entered by jumps get a cut point per way in, placed where the binary has made the iteration's tests
+- *(loops)* a loop relation may say that two locations add up to a third, or hold two values in either order
+- *(loops)* a copy of a loop head may count only the arrivals by the binary's own loop test
+- *(c)* a compound literal outside functions is an unnamed static object, compared like a declared one
+
+### Fixed
+
+- *(inputs)* an object no image holds is not compared when it is zero-initialised or the image describes no RAM, even where parts of a raw image may change
+- *(loops)* a loop cut while an attempt runs is cut first at a block every cycle of it goes through, not at one side of a test in its body
+- *(inputs)* a modifiable static in read-only memory of a raw image keeps the image's contents
+- *(order)* in `f(...)->v = p->t[i].v` the source may read `p->t` before the call and the value after it, as C allows and the compilers do
+- *(c)* memory read through a pointer whose constant offset falls in a constant object is read after calls like any other
+- *(loops)* a loop counts as gone round twice on an explored path by three arrivals at its head only within one stay in it
+- *(calls)* the program's own strcmp on two string literals is a constant also where its calls are compared as calls
+- *(verify)* a call difference the induction meets on a path from the entry names the callee to follow at once
+- *(loops)* a binary test the path already implies is no new condition when looking for a loop head's copy
+- *(loops)* a pairing the explored path reaches only once is tried after those it reaches twice
+- *(c)* a call whose value is stored through a pointer held in a local is one a step inside the callee resumes
+- *(loops)* a loop whose test calls a helper the binary has inline is cut in the helper's loop first
+- *(joins)* where the two sides part on an address the source read back, the local is placed where the binary's memory says
+- *(loops)* a flag given truth values, `q = !q`, is guessed to stay 0 or 1
+- *(stubs)* a call through a long-branch veneer to a secure gateway of another image is a call to the gateway's function
+- *(c)* a call through a `cmse_nonsecure_call` pointer is the binary's call through __gnu_cmse_nonsecure_call to r4
+- *(c)* `__ARM_FEATURE_CMSE` is predefined as GCC does: 1 on an ARMv8-M core, 3 for a unit built with -mcmse
+- *(aliasing)* a store of another scalar type changes a character member of a structure only where a member of its type covers it
+- *(loops)* the loops inside another choose their cut points first
+- *(loops)* a frame cell after the saved registers is still asked whether it holds a source variable
+- *(c)* a compound literal in a function lives until its block ends, and memcmp keeps no pointer it is given
+- *(c)* `int *volatile p` declares a volatile pointer, so a binary that keeps it in a register across a call that may return twice is not proved
+- *(joins)* a flag word the binary has yet to set a bit in is related on its other bits at cut points
+- *(inputs)* an internal function whose callers test the argument against zero first is verified for nonzero values
+- *(c)* a memcpy into an alloca block or a variable-length array leaves the caller's other locals as they were
+- *(c)* a pointer formed with a count that has a sign stays in its object, and `p + (int)u` is a step back
+- *(loops)* a loop head the binary reaches after a store into an alloca block is paired with the source's block after that store
+- *(joins)* a buffer the source writes in part, a pointer reset to a local and a character kept as its low byte are related at cut points
+- *(term)* an address rounded down to 8 bytes from a sum of parts is the stack address it rounds
+- *(loops)* a length pinned to zero, sums of variables that do not move and an index's parity are related across the loop
+- *(loops)* a flag the path pins in a low register or a late frame cell is guessed to be the source's
+- *(volatile)* a volatile bit-field stored as GCC narrows it is proved under a named assumption
+- *(data)* label addresses in a static table are listed as not verified, not compared as 0
+- *(asm)* inline assembly may branch through a table of its text and give data by label differences
+- *(loops)* a loop of a callee whose value is added to a local can be cut
+- *(loops)* the obstacle a function without a loop is reported with is what stopped it, and the first failed comparison of a call is named
+- *(c)* the designator of a call through a pointer may be evaluated before the arguments, and an aligned read inside an exposed local ignores what lies past its end
+- *(library)* a hosted program's own strlen is the library's to its callers, so a value kept across the call is proved
+- *(loops)* a copy of a loop head the binary reaches by branches of its own after the source is back at its head gets its cut point
+- *(loops)* loops that hand locals to callees, go round once, or keep a bound or a 64-bit value apart are proved
+- *(loops)* a loop of a callee whose value is the argument of another call can be cut, and constant-argument calls no longer crowd out the others
+- *(thumb)* a branch to the pointer the source calls through is that call, without a split per entry of a table among the code
+
+### Other
+
+- a path round a loop without a cut point is explored to the depth limit again, not stopped at its third arrival
+- a read of a small read-only table at a bounded index is a load again, not the choice among its entries
+
+### Performance
+
+- *(sat)* unassigning a variable writes one byte, a variable's activity and heap positions share a slot, propagation moves watchers straight to their new lists, and a clause of up to three literals is added without a buffer
+- *(sym)* a function without a loop keeps the choice where a store through a pointer of unknown target may land, instead of splitting the path
+- *(verify)* what a function's calls and frame read of the program is computed once per function, a read of never-written memory finds read-only data by binary search, and question lists are sized up front
+- *(bv)* read-only bytes are looked up in an index instead of a walk over every section, cone walks mark terms in a stamp table, and assumptions are blasted without copying their bits
+- *(ranges)* sets of one or two intervals and differences of linear terms are made without allocating, and a substitution leaves untouched terms borrowed
+- *(term)* const_diff merges the stored linear forms without copying them, a sum found interned is not boxed, sums reuse one buffer, and substitution copies only the nodes it rebuilds
+- *(sat)* a watch list is 32 bytes on a 32-byte boundary, and a recycled solver hands its lists' buffers to the lists that outgrow their inline room
+- *(cache)* functions are started in the order of how long they took in the last cached run
+- *(cache)* a cache key no longer formats the whole source closure, and the library contracts are kept in the cache and settled apart from the functions
+- *(sym)* a choice whose condition the path's plain facts settle is made in the questions asked about it
+- *(verify)* the return value is compared without a probe for a second value first
+- *(sat)* a model moved along a symbol to where a goal on a linear term fails is tried before the solver
+- *(c)* a shift by a computed amount is by its low byte, and a mask of a sign-extended byte that keeps no sign copy is one of the zero-extended byte
+- *(sym)* an object's address that an equality of a longer sum gives as the binary's frame address is put in the goal
+- *(loops)* a path of a step or base case that goes round a loop without a cut point a third time stops there, as at the depth limit
+- *(loops)* the values read to set up a cut point stop when the budget runs out
+- *(loops)* an induction that meets a path from the entry on which the two sides call different functions stops there
+- *(c)* conditionals whose sides access memory through a pointer on one side only are merged
+- *(loops)* an arrival does not ask again for a candidate the round has refuted already
+- *(loops)* the blind search for a path round the loops has an eighth of what is left before the steered paths, not half
+- *(thumb)* a read of a small table of read-only memory at an index the term bounds is the choice among its entries
+- *(loops)* a path of a step or base case that goes round a loop without a cut point a third time stops there, as at the depth limit
+
+### Testing
+
+- *(raw_data)* the address-zero mutant finds the reload whichever of r4 and r5 GCC keeps the pointer in
+- *(upy)* the MicroPython floor is 623 proved functions
+- *(loops)* a strchr mutant that strstr calls instead of having inline leaves strstr proved only modulo the mismatched strchr
+- *(upy)* the MicroPython floor is 622 proved functions
+- *(sat)* budgets, deadlines, focus and reused memory interleaved at random never break conflict analysis
+- *(upy)* the MicroPython floor is 618 proved functions
+- *(loops)* a map lookup with a linear search and a probe loop wrapping by a size in memory is proved, its mutants are not
+- *(upy)* the MicroPython floor is 616 proved functions
+- *(loops)* a jump-threaded quote scanner, proved at -Os, its mutants rejected everywhere
+- *(loops)* a worklist around two loops and half a length kept in the frame are proved, and their mutants are not
+
 ## [0.1.7](https://github.com/KarpelesLab/cverif/compare/v0.1.6...v0.1.7) - 2026-12-06
 
 ### Added
