@@ -4240,6 +4240,50 @@ impl<'a> CExec<'a> {
         ctx.assume(ok)
     }
 
+    /// The `len` bytes a library function of `<string.h>` accesses from `addr` (`memcpy`'s
+    /// source and destination, `memset`'s destination) lie in the object `addr` points into,
+    /// where that is a declared local of known size: "if an array is accessed beyond the end
+    /// of an object, the behavior is undefined" (C11 7.24.1p1), and the pointer arithmetic
+    /// that gave `addr` stays within the object too (6.5.6p8).  So `memcpy(d, raw + k, 20)`
+    /// with `raw` an array of 65 bytes is defined only where `k + 20 <= 65`, as a load of
+    /// `raw[k]` is defined only where `k < 65` (`check_bounds`, of which this is the same
+    /// condition for an access of `len` bytes).  Sound: what is assumed is a condition for
+    /// defined behaviour of the source, which a binary may rely on; it restricts which
+    /// executions are compared, never what the binary must do in one (#81).  A pointer that
+    /// is not one private base plus an offset free of private addresses (see
+    /// `Ctx::private_split`) gives no condition.  A length that is not constant is bounded
+    /// the same way: `len <= size` and the offset at most `size - len`.
+    fn range_in_object(&mut self, ctx: &mut Ctx, addr: T, len: T) -> R<()> {
+        if ctx.tm.width(addr) != 32 || ctx.tm.width(len) != 32 {
+            return Ok(());
+        }
+        if let Some(n) = ctx.tm.as_const(len) {
+            if n == 0 {
+                return Ok(());
+            }
+            let n = u32::try_from(n).unwrap_or(u32::MAX);
+            self.check_bounds(ctx, addr, n, None)?;
+            return self.dyn_bounds(ctx, addr, n);
+        }
+        let Some((base, off)) = ctx.private_split(addr) else {
+            return Ok(());
+        };
+        let Some(osize) = self
+            .objs
+            .get(&base)
+            .map(|o| o.0)
+            .filter(|&n| n > 0 && self.obj_types.contains_key(&base))
+        else {
+            return Ok(());
+        };
+        let total = ctx.tm.konst(32, osize as u64);
+        let fits = ctx.tm.ule(len, total);
+        let room = ctx.tm.sub(total, len);
+        let low = ctx.tm.ule(off, room);
+        let ok = ctx.tm.and(fits, low);
+        ctx.assume(ok)
+    }
+
     /// An access through a pointer of unknown target either lies wholly inside an exposed local
     /// or does not touch it: a pointer into the object cannot be used to reach beyond it.
     ///
@@ -7178,6 +7222,12 @@ impl<'a> CExec<'a> {
                 {
                     let dst = vals[0].0;
                     if n > 0 {
+                        // Both ranges lie in the objects their pointers point into (#81).
+                        let nk = ctx.tm.konst(32, n);
+                        self.range_in_object(ctx, dst, nk)?;
+                        if &*f.name != "memset" {
+                            self.range_in_object(ctx, vals[1].0, nk)?;
+                        }
                         self.not_const_object(ctx, dst, n as u32);
                         if self.env.hosted && ctx.tm.width(dst) == 32 && ctx.region(dst).is_none() {
                             let len = ctx.tm.konst(32, n);
@@ -7343,6 +7393,22 @@ impl<'a> CExec<'a> {
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);
             return Ok(t);
+        }
+        // The ranges the C library's `memcpy`, `memmove`, `memset` and `strncpy` access lie in
+        // the objects their pointers point into (see `range_in_object`; `strncpy` writes
+        // exactly `n` characters, C11 7.24.2.4, and reads its source only up to a null
+        // character, so only its destination is bounded so).
+        if self.env.hosted
+            && (f.body.is_none() || library)
+            && as_library
+            && vals.len() == 3
+            && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "strncpy")
+        {
+            let len = vals[2].0;
+            self.range_in_object(ctx, vals[0].0, len)?;
+            if matches!(&*f.name, "memcpy" | "memmove") {
+                self.range_in_object(ctx, vals[1].0, len)?;
+            }
         }
         let ret = self.event_ret(e, ret_ty)?.filter(|_| !noreturn);
         // What the C library promises about the result, which a compiler of a hosted

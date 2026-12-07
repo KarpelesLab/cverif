@@ -2979,3 +2979,65 @@ fn indirect_calls_of_different_widths() {
         );
     }
 }
+
+/// `check` with a larger budget: the copy's 20 bytes at an unknown offset into an array of
+/// 65 are each a choice among its bytes, on both sides.
+fn check_wide(image: &Image, src: &Path) -> Report {
+    let srcs = [src.to_path_buf()];
+    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 200_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// KeepKey's `address_to_script_pubkey` (issue #81): `memcpy` out of a local array at an
+/// offset an opaque call returns.  A copy that reads past the end of the array is undefined
+/// (C11 7.24.1p1), so the counterexamples that put it there (the binary reading the frame
+/// above the array, the source zeros) are not executions: proved with each compiler.  A copy
+/// of fewer bytes, from one byte further, or (in `g`, whose offset is in the array whatever
+/// the call returns) from an offset the binary computes wider, which may read past the end,
+/// are differences.
+#[test]
+fn copy_at_an_opaque_offset_in_a_local() {
+    let src = corpus("copy_offset.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check_wide(&build(cc, &src, &[opt]), &src);
+            for name in ["f", "g", "h"] {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    type Edit = fn(&str) -> String;
+    let mutants: [(&str, Edit); 3] = [
+        ("f", |t| replace_nth(t, "add\tr3, r0, #20", "add\tr3, r0, #16", 0)),
+        ("f", |t| {
+            replace_nth(t, "add\tr0, r0, r5\n", "add\tr0, r0, r5\n\tadds\tr0, r0, #1\n", 0)
+        }),
+        ("g", |t| replace_nth(t, "and\tr0, r0, #15", "and\tr0, r0, #63", 0)),
+    ];
+    for (n, (victim, edit)) in mutants.iter().enumerate() {
+        let image = build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, victim, edit));
+        let r = check_wide(&image, &src);
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "mutant {n}\n{}",
+            describe(&r)
+        );
+    }
+}

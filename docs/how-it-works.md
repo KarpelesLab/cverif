@@ -471,6 +471,13 @@ register. A copy that may reach the stored byte (from it, below it, through
 another pointer) leaves it unknown, and a binary that keeps it is a
 `MISMATCH`.
 
+The ranges `memcpy` and `memmove` read and the ranges all four write lie in the
+object their pointer points into where that is a local of known size, as a
+condition for defined behaviour (C11 7.24.1p1, 6.5.6p8), like any other access
+through pointer arithmetic: `memcpy(out, raw + k, 20)` with `raw` an array of 65
+bytes is compared only where `k + 20 <= 65`, whether the copy is a call or made
+inline (KeepKey's `address_to_script_pubkey`, where `k` is a callee's result).
+
 A string literal copied, or formatted alone, is the memory effect it is in a
 hosted program, as a `memcpy` of a known length is: `strcpy(d, "abc")`,
 `sprintf(d, "%s", "abc")` and `snprintf(d, n, "abc")` with a constant `n` write
