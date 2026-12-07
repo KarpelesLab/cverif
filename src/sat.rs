@@ -79,7 +79,9 @@ const F_DELETED: u32 = 2;
 const LBD_SHIFT: u32 = 3;
 
 /// Variable assignment values. A literal's value is `assigns[var] ^ sign`,
-/// which is `V_TRUE`, `V_FALSE`, or something `>= V_UNDEF`.
+/// which is `V_TRUE`, `V_FALSE`, or something `>= V_UNDEF`.  An unassigned variable's byte
+/// is `V_UNDEF` with its saved phase in bit 0 (set: it was last assigned false), so that
+/// unassigning a variable writes the one byte that assigning it wrote.
 const V_TRUE: u8 = 0;
 const V_FALSE: u8 = 1;
 const V_UNDEF: u8 = 2;
@@ -174,6 +176,12 @@ impl WatchList {
         }
     }
 
+    /// Read the list's first bytes, to have them in the cache when the list is walked.
+    #[inline(always)]
+    fn warm(&self) -> usize {
+        matches!(self, WatchList::Inline(..)) as usize
+    }
+
     /// Keep the first `len` watchers.
     #[inline]
     fn truncate(&mut self, len: usize) {
@@ -206,23 +214,76 @@ fn lit_val(assigns: &[u8], l: Lit) -> u8 {
 const PINNED: u8 = 1;
 const FOCUS: u8 = 2;
 
+/// Decision level and reason of an assigned variable.
+#[derive(Clone, Copy)]
+struct VarData {
+    level: u32,
+    /// The clause that implied it (`NO_REF` for a decision or a fact of level 0).
+    reason: u32,
+}
+
+/// A variable's activity, and its positions in the solver's two heaps: side by side, as
+/// bumping a variable and putting it back into the heaps read and write them all.
+#[derive(Clone, Copy)]
+struct VarAct {
+    act: f64,
+    /// Position in `Solver::heap`, `ABSENT` if not in it.
+    pos: u32,
+    /// Position in `Solver::focus`; outside it, `ABSENT` for a variable of the current
+    /// `solve_focused` and `NOT_FOCUS` for every other one.
+    fpos: u32,
+}
+
+const ABSENT: u32 = u32::MAX;
+const NOT_FOCUS: u32 = u32::MAX - 1;
+
+/// Where a heap keeps the position of each variable in it (a position at least the heap's
+/// length: not in it).
+trait Positions {
+    fn get(&self, v: usize) -> u32;
+    fn set(&mut self, v: usize, p: u32);
+}
+
+/// The positions in `Solver::heap`.
+struct Main<'a>(&'a mut [VarAct]);
+
+impl Positions for Main<'_> {
+    #[inline(always)]
+    fn get(&self, v: usize) -> u32 {
+        self.0[v].pos
+    }
+    #[inline(always)]
+    fn set(&mut self, v: usize, p: u32) {
+        self.0[v].pos = p;
+    }
+}
+
+/// The positions in `Solver::focus`.
+struct Focus<'a>(&'a mut [VarAct]);
+
+impl Positions for Focus<'_> {
+    #[inline(always)]
+    fn get(&self, v: usize) -> u32 {
+        self.0[v].fpos
+    }
+    #[inline(always)]
+    fn set(&mut self, v: usize, p: u32) {
+        self.0[v].fpos = p;
+    }
+}
+
 /// Max-heap of variables ordered by activity.  Each entry holds the variable's activity as
-/// well (kept equal to `Solver::activity`), so that restoring the order reads the entries
-/// themselves rather than the activities of variables all over memory.
+/// well (kept equal to the activity in `Solver::vars`), so that restoring the order reads the
+/// entries themselves rather than the activities of variables all over memory.  The
+/// positions of the variables in it are kept elsewhere (`Positions`), and every operation
+/// is handed them.
 #[derive(Default)]
 struct VarHeap {
     heap: Vec<(f64, u32)>,
-    /// Position of each variable in `heap`, or `u32::MAX` if absent.
-    pos: Vec<u32>,
 }
 
 impl VarHeap {
-    #[inline]
-    fn contains(&self, v: u32) -> bool {
-        self.pos[v as usize] != u32::MAX
-    }
-
-    fn up(&mut self, mut i: usize) {
+    fn up(&mut self, pos: &mut impl Positions, mut i: usize) {
         let e = self.heap[i];
         while i > 0 {
             let parent = (i - 1) / 2;
@@ -231,49 +292,49 @@ impl VarHeap {
                 break;
             }
             self.heap[i] = p;
-            self.pos[p.1 as usize] = i as u32;
+            pos.set(p.1 as usize, i as u32);
             i = parent;
         }
         self.heap[i] = e;
-        self.pos[e.1 as usize] = i as u32;
+        pos.set(e.1 as usize, i as u32);
     }
 
-    fn down(&mut self, mut i: usize) {
+    fn down(&mut self, pos: &mut impl Positions, mut i: usize) {
         let e = self.heap[i];
         let n = self.heap.len();
         loop {
-            let mut child = 2 * i + 1;
-            if child >= n {
-                break;
-            }
-            if child + 1 < n && self.heap[child + 1].0 > self.heap[child].0 {
-                child += 1;
-            }
+            let left = 2 * i + 1;
+            // The greater child, the left one of two equal ones.  (Chosen by arithmetic
+            // rather than a branch: which one it is is a coin toss a branch would mispredict.)
+            let child = match self.heap.get(left..left + 2) {
+                Some(&[l, r]) => left + (r.0 > l.0) as usize,
+                _ if left < n => left,
+                _ => break,
+            };
             let c = self.heap[child];
             if c.0 <= e.0 {
                 break;
             }
             self.heap[i] = c;
-            self.pos[c.1 as usize] = i as u32;
+            pos.set(c.1 as usize, i as u32);
             i = child;
         }
         self.heap[i] = e;
-        self.pos[e.1 as usize] = i as u32;
+        pos.set(e.1 as usize, i as u32);
     }
 
-    fn insert(&mut self, v: u32, act: &[f64]) {
-        if !self.contains(v) {
-            self.heap.push((act[v as usize], v));
-            self.up(self.heap.len() - 1);
-        }
+    /// Add `v`, whose activity is `act` and which is not in the heap.
+    fn push(&mut self, pos: &mut impl Positions, v: u32, act: f64) {
+        self.heap.push((act, v));
+        self.up(pos, self.heap.len() - 1);
     }
 
-    /// Restore heap order after the activity of `v` increased.
-    fn increased(&mut self, v: u32, act: &[f64]) {
-        let p = self.pos[v as usize];
-        if p != u32::MAX {
-            self.heap[p as usize].0 = act[v as usize];
-            self.up(p as usize);
+    /// Restore heap order after the activity of `v` increased to `act`.
+    fn increased(&mut self, pos: &mut impl Positions, v: u32, act: f64) {
+        let p = pos.get(v as usize) as usize;
+        if p < self.heap.len() {
+            self.heap[p].0 = act;
+            self.up(pos, p);
         }
     }
 
@@ -286,21 +347,21 @@ impl VarHeap {
 
     /// Remove every variable (as popping them all would, without restoring the order at
     /// every step).
-    fn clear(&mut self) {
+    fn clear(&mut self, pos: &mut impl Positions) {
         for &(_, v) in &self.heap {
-            self.pos[v as usize] = u32::MAX;
+            pos.set(v as usize, ABSENT);
         }
         self.heap.clear();
     }
 
-    fn pop(&mut self) -> Option<u32> {
+    fn pop(&mut self, pos: &mut impl Positions) -> Option<u32> {
         let top = self.heap.first()?.1;
         let last = self.heap.pop().unwrap();
-        self.pos[top as usize] = u32::MAX;
+        pos.set(top as usize, ABSENT);
         if !self.heap.is_empty() {
+            // (`down` sets the position of `last`.)
             self.heap[0] = last;
-            self.pos[last.1 as usize] = 0;
-            self.down(0);
+            self.down(pos, 0);
         }
         Some(top)
     }
@@ -337,12 +398,14 @@ pub struct Solver {
     /// `watches[l]` lists the clauses to visit when literal `l` becomes true
     /// (i.e. the clauses watching `!l`).
     watches: Vec<WatchList>,
+    /// Value of each variable, and the saved phase of an unassigned one (see `V_UNDEF`).
     assigns: Vec<u8>,
-    level: Vec<u32>,
-    reason: Vec<u32>,
-    /// Saved phase: true if the variable was last assigned false.
-    phase_neg: Vec<bool>,
-    activity: Vec<f64>,
+    /// Decision level and reason of each assigned variable, side by side: assigning a
+    /// variable writes both, and conflict analysis reads both.
+    vardata: Vec<VarData>,
+    /// Activity of each variable, and its positions in `heap` and `focus`.
+    vars: Vec<VarAct>,
+    /// The variables in order of activity.
     heap: VarHeap,
     var_inc: f64,
     cla_inc: f32,
@@ -357,9 +420,6 @@ pub struct Solver {
     /// Empty buffers of watch lists, kept from an earlier solver (see `recycled`) for the
     /// lists that outgrow their inline room.
     spare_lists: Vec<Vec<Watcher>>,
-    /// Watchers that `propagate` moves to the list of another literal, while it walks the
-    /// list of the literal being propagated (pushed once that walk is over).
-    moved: Vec<(u32, Watcher)>,
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
     model: Vec<bool>,
@@ -403,10 +463,8 @@ impl Solver {
             learnts: Vec::new(),
             watches: Vec::new(),
             assigns: Vec::new(),
-            level: Vec::new(),
-            reason: Vec::new(),
-            phase_neg: Vec::new(),
-            activity: Vec::new(),
+            vardata: Vec::new(),
+            vars: Vec::new(),
             heap: VarHeap::default(),
             var_inc: 1.0,
             cla_inc: 1.0,
@@ -417,7 +475,6 @@ impl Solver {
             learnt_buf: Vec::new(),
             stack: Vec::new(),
             toclear: Vec::new(),
-            moved: Vec::new(),
             spare_lists: Vec::new(),
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
@@ -473,14 +530,12 @@ impl Solver {
         s.watches = watches;
         s.spare_lists = spare;
         keep!(
-            arena, clauses, learnts, assigns, level, reason, phase_neg, activity, trail, trail_lim, seen, learnt_buf,
-            stack, toclear, moved, lbd_stamp, model, model_open, allow, unit_id
+            arena, clauses, learnts, assigns, vardata, vars, trail, trail_lim, seen, learnt_buf, stack, toclear,
+            lbd_stamp, model, model_open, allow, unit_id
         );
-        for (new, old) in [(&mut s.heap, old.heap), (&mut s.focus, old.focus)] {
-            let VarHeap { mut heap, mut pos } = old;
-            heap.clear();
-            pos.clear();
-            *new = VarHeap { heap, pos };
+        for (new, mut old) in [(&mut s.heap, old.heap), (&mut s.focus, old.focus)] {
+            old.heap.clear();
+            *new = old;
         }
         s
     }
@@ -489,18 +544,22 @@ impl Solver {
     pub fn new_var(&mut self) -> u32 {
         let v = self.assigns.len() as u32;
         assert!(v < BIN, "too many variables");
-        self.assigns.push(V_UNDEF);
-        self.level.push(0);
-        self.reason.push(NO_REF);
-        self.phase_neg.push(true);
-        self.activity.push(0.0);
+        // (Saved phase: negative.)
+        self.assigns.push(V_UNDEF | 1);
+        self.vardata.push(VarData {
+            level: 0,
+            reason: NO_REF,
+        });
         self.seen.push(0);
         self.unit_id.push(0);
         self.watches.push(WatchList::default());
         self.watches.push(WatchList::default());
-        self.heap.pos.push(u32::MAX);
-        self.heap.insert(v, &self.activity);
-        self.focus.pos.push(u32::MAX);
+        self.vars.push(VarAct {
+            act: 0.0,
+            pos: ABSENT,
+            fpos: NOT_FOCUS,
+        });
+        self.heap.push(&mut Main(&mut self.vars), v, 0.0);
         self.allow.push(0);
         v
     }
@@ -555,6 +614,9 @@ impl Solver {
     /// now known to be unsatisfiable (and stays so forever).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
         debug_assert_eq!(self.decision_level(), 0);
+        if lits.len() <= 3 && self.log.is_none() && self.proof.is_none() && self.ok {
+            return self.add_short(lits);
+        }
         if let Some(log) = &mut self.log {
             log.push(lits.to_vec());
         }
@@ -641,14 +703,83 @@ impl Solver {
         self.ok
     }
 
+    /// `add_clause` for a clause of at most three literals, with neither proof logging nor
+    /// self-checking on and the clauses not known to be unsatisfiable: the same steps, on the
+    /// literals in registers rather than in a buffer.
+    fn add_short(&mut self, lits: &[Lit]) -> bool {
+        let n = lits.len();
+        // (Literal by literal, as in `add_clause`: a copy of the slice is a call to `memcpy`,
+        // which reads the literals the caller has just written wider than they were written.)
+        let mut c = match *lits {
+            [a] => [a, a, a],
+            [a, b] => [a, b, b],
+            [a, b, c] => [a, b, c],
+            _ => [Lit(0); 3],
+        };
+        // Sorted, without duplicates.
+        if n >= 2 && c[0] > c[1] {
+            c.swap(0, 1);
+        }
+        if n == 3 && c[1] > c[2] {
+            c.swap(1, 2);
+            if c[0] > c[1] {
+                c.swap(0, 1);
+            }
+        }
+        let mut m = 0;
+        for i in 0..n {
+            if m == 0 || c[m - 1] != c[i] {
+                c[m] = c[i];
+                m += 1;
+            }
+        }
+        if m > 0 {
+            self.ensure_var(c[m - 1].var());
+        }
+        // Drop false literals; a true literal, or a literal next to its negation, satisfies
+        // the clause.
+        let mut j = 0;
+        for i in 0..m {
+            let l = c[i];
+            let v = self.val(l);
+            if v == V_TRUE || (j > 0 && c[j - 1] == !l) {
+                return true;
+            }
+            if v != V_FALSE {
+                c[j] = l;
+                j += 1;
+            }
+        }
+        match j {
+            0 => {
+                self.ok = false;
+                self.empty_id = 0;
+            }
+            1 => {
+                self.enqueue(c[0], NO_REF);
+                self.unit_id[c[0].var() as usize] = 0;
+                let confl = self.propagate();
+                if confl != NO_REF {
+                    self.refute(confl);
+                }
+            }
+            _ => {
+                let cr = self.alloc_clause(&c[..j], false, 0, 0);
+                self.clauses.push(cr);
+                self.attach(cr);
+            }
+        }
+        self.ok
+    }
+
     fn alloc_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32, id: u32) -> u32 {
         let cr = self.arena.len();
         assert!(cr + lits.len() + HDR + 1 < BIN as usize, "clause arena overflow");
+        self.arena.reserve(HDR + lits.len() + learnt as usize);
         self.arena.push(lits.len() as u32);
         self.arena.push(if learnt { F_LEARNT | lbd << LBD_SHIFT } else { 0 });
         self.arena.push(id);
         // (One literal at a time, as in `add_clause`.)
-        self.arena.reserve(lits.len() + 1);
         for l in lits {
             self.arena.push(l.0);
         }
@@ -674,10 +805,12 @@ impl Solver {
         debug_assert!(self.assigns[v] >= V_UNDEF);
         let dl = self.trail_lim.len() as u32;
         self.assigns[v] = l.is_neg() as u8;
-        self.level[v] = dl;
         // Level-0 facts never need their reason, and dropping it lets
         // clauses satisfied at level 0 be deleted freely.
-        self.reason[v] = if dl == 0 { NO_REF } else { from };
+        self.vardata[v] = VarData {
+            level: dl,
+            reason: if dl == 0 { NO_REF } else { from },
+        };
         self.trail.push(l);
         if dl == 0 && from != NO_REF && self.proof.is_some() {
             self.derive_unit(l, from);
@@ -698,26 +831,29 @@ impl Solver {
         // The same steps as `propagate_logged`, with `enqueue` written out (it has nothing to
         // log): the solver's fields are borrowed once instead of at every access.  The list of
         // the literal is walked where it is (not moved out and back: a copy of an inline list
-        // at every literal); the watchers that move to another literal's list are pushed there
-        // once the walk is over, in the same order (no such list is this one: a clause holds
-        // no literal twice, nor a literal and its negation).
+        // at every literal), split off from the other lists, to which watchers move during
+        // the walk (no such list is this one: a clause holds no literal twice, nor a literal
+        // and its negation).
         let dl = self.trail_lim.len() as u32;
         let Solver {
             assigns,
-            level,
-            reason,
+            vardata,
             trail,
             arena,
             watches,
             qhead,
             propagations,
-            moved,
             spare_lists,
             focused,
             allow,
             ..
         } = self;
         let focused = *focused;
+        // (Slices rather than the vectors: their addresses and lengths stay in registers.)
+        let assigns: &mut [u8] = assigns;
+        let vardata: &mut [VarData] = vardata;
+        let arena: &mut [u32] = arena;
+        let allow: &[u8] = allow;
         macro_rules! enqueue {
             ($l:expr, $from:expr) => {{
                 let l: Lit = $l;
@@ -728,18 +864,25 @@ impl Solver {
                 }
                 debug_assert!(assigns[v] >= V_UNDEF);
                 assigns[v] = l.is_neg() as u8;
-                level[v] = dl;
-                reason[v] = if dl == 0 { NO_REF } else { $from };
+                vardata[v] = VarData {
+                    level: dl,
+                    reason: if dl == 0 { NO_REF } else { $from },
+                };
                 trail.push(l);
             }};
         }
         let mut confl = NO_REF;
+        let mut warm = 0usize;
         while *qhead < trail.len() {
             let p = trail[*qhead];
             *qhead += 1;
             *propagations += 1;
+            if let Some(&next) = trail.get(*qhead) {
+                warm = warm.wrapping_add(watches[next.0 as usize].warm());
+            }
             let false_lit = !p;
-            let list = &mut watches[p.0 as usize];
+            let (before, rest) = watches.split_at_mut(p.0 as usize);
+            let (list, after) = rest.split_first_mut().expect("a list per literal");
             let ws: &mut [Watcher] = list;
             let n = ws.len();
             let mut i = 0;
@@ -787,7 +930,13 @@ impl Solver {
                     let lk = Lit(lits[k]);
                     if lit_val(assigns, lk) != V_FALSE {
                         lits.swap(1, k);
-                        moved.push(((!lk).0, nw));
+                        let q = (!lk).0 as usize;
+                        let other = if q < before.len() {
+                            &mut before[q]
+                        } else {
+                            &mut after[q - before.len() - 1]
+                        };
+                        other.push(nw, spare_lists);
                         found = true;
                         break;
                     }
@@ -811,11 +960,8 @@ impl Solver {
                 *qhead = trail.len();
             }
             list.truncate(j);
-            for (q, w) in moved.drain(..) {
-                debug_assert_ne!(q, p.0);
-                watches[q as usize].push(w, spare_lists);
-            }
         }
+        std::hint::black_box(warm);
         confl
     }
 
@@ -920,11 +1066,15 @@ impl Solver {
         for i in (lim..self.trail.len()).rev() {
             let l = self.trail[i];
             let v = l.var();
-            self.assigns[v as usize] = V_UNDEF;
-            self.phase_neg[v as usize] = l.is_neg();
-            self.heap.insert(v, &self.activity);
-            if self.focused && self.allow[v as usize] & FOCUS != 0 {
-                self.focus.insert(v, &self.activity);
+            // Unassigned, with the value it had as its saved phase.
+            self.assigns[v as usize] = V_UNDEF | l.is_neg() as u8;
+            let VarAct { act, pos, fpos } = self.vars[v as usize];
+            if pos == ABSENT {
+                self.heap.push(&mut Main(&mut self.vars), v, act);
+            }
+            // (Only a variable of a focused solve is ever `ABSENT` from `focus`.)
+            if fpos == ABSENT {
+                self.focus.push(&mut Focus(&mut self.vars), v, act);
             }
         }
         self.trail.truncate(lim);
@@ -933,18 +1083,20 @@ impl Solver {
     }
 
     fn bump_var(&mut self, v: usize) {
-        self.activity[v] += self.var_inc;
-        if self.activity[v] > 1e100 {
-            for a in &mut self.activity {
-                *a *= 1e-100;
+        let a = &mut self.vars[v].act;
+        *a += self.var_inc;
+        if *a > 1e100 {
+            for va in &mut self.vars {
+                va.act *= 1e-100;
             }
             self.heap.rescale(1e-100);
             self.focus.rescale(1e-100);
             self.var_inc *= 1e-100;
         }
-        self.heap.increased(v as u32, &self.activity);
+        let act = self.vars[v].act;
+        self.heap.increased(&mut Main(&mut self.vars), v as u32, act);
         if self.focused {
-            self.focus.increased(v as u32, &self.activity);
+            self.focus.increased(&mut Focus(&mut self.vars), v as u32, act);
         }
     }
 
@@ -999,10 +1151,10 @@ impl Solver {
                     continue;
                 }
                 let v = q.var() as usize;
-                if self.seen[v] == 0 && self.level[v] > 0 {
+                if self.seen[v] == 0 && self.vardata[v].level > 0 {
                     self.bump_var(v);
                     self.seen[v] = 1;
-                    if self.level[v] >= dl {
+                    if self.vardata[v].level >= dl {
                         path_c += 1;
                     } else {
                         learnt.push(q);
@@ -1026,7 +1178,7 @@ impl Solver {
             let pl = self.trail[index];
             let v = pl.var() as usize;
             p = Some(pl);
-            confl = self.reason[v];
+            confl = self.vardata[v].reason;
             self.seen[v] = 0;
             path_c -= 1;
             if path_c == 0 {
@@ -1040,12 +1192,12 @@ impl Solver {
         self.toclear.extend_from_slice(&learnt[1..]);
         let mut abstract_levels = 0u32;
         for l in &learnt[1..] {
-            abstract_levels |= 1 << (self.level[l.var() as usize] & 31);
+            abstract_levels |= 1 << (self.vardata[l.var() as usize].level & 31);
         }
         let mut j = 1;
         for i in 1..learnt.len() {
             let l = learnt[i];
-            if self.reason[l.var() as usize] == NO_REF || !self.lit_redundant(l, abstract_levels) {
+            if self.vardata[l.var() as usize].reason == NO_REF || !self.lit_redundant(l, abstract_levels) {
                 learnt[j] = l;
                 j += 1;
             }
@@ -1060,12 +1212,12 @@ impl Solver {
         if learnt.len() > 1 {
             let mut max_i = 1;
             for i in 2..learnt.len() {
-                if self.level[learnt[i].var() as usize] > self.level[learnt[max_i].var() as usize] {
+                if self.vardata[learnt[i].var() as usize].level > self.vardata[learnt[max_i].var() as usize].level {
                     max_i = i;
                 }
             }
             learnt.swap(1, max_i);
-            bt = self.level[learnt[1].var() as usize];
+            bt = self.vardata[learnt[1].var() as usize].level;
         }
         if self.lbd_stamp.len() <= dl as usize {
             self.lbd_stamp.resize(dl as usize + 1, 0);
@@ -1077,7 +1229,7 @@ impl Solver {
         }
         let mut lbd = 0;
         for l in &learnt {
-            let lv = self.level[l.var() as usize] as usize;
+            let lv = self.vardata[l.var() as usize].level as usize;
             if self.lbd_stamp[lv] != self.lbd_counter {
                 self.lbd_stamp[lv] = self.lbd_counter;
                 lbd += 1;
@@ -1095,15 +1247,15 @@ impl Solver {
         let top = self.toclear.len();
         while let Some(q) = self.stack.pop() {
             let qv = q.var();
-            let c = self.reason[qv as usize] as usize;
+            let c = self.vardata[qv as usize].reason as usize;
             let len = self.arena[c] as usize;
             for k in 0..len {
                 let l = Lit(self.arena[c + HDR + k]);
                 let v = l.var() as usize;
-                if l.var() == qv || self.seen[v] != 0 || self.level[v] == 0 {
+                if l.var() == qv || self.seen[v] != 0 || self.vardata[v].level == 0 {
                     continue;
                 }
-                if self.reason[v] != NO_REF && (1u32 << (self.level[v] & 31)) & abstract_levels != 0 {
+                if self.vardata[v].reason != NO_REF && (1u32 << (self.vardata[v].level & 31)) & abstract_levels != 0 {
                     self.seen[v] = 1;
                     self.stack.push(l);
                     self.toclear.push(l);
@@ -1124,7 +1276,7 @@ impl Solver {
         let c = cr as usize;
         (0..2).any(|k| {
             let l = Lit(self.arena[c + HDR + k]);
-            self.val(l) == V_TRUE && self.reason[l.var() as usize] == cr
+            self.val(l) == V_TRUE && self.vardata[l.var() as usize].reason == cr
         })
     }
 
@@ -1173,9 +1325,9 @@ impl Solver {
         }
         for l in &self.trail {
             let v = l.var() as usize;
-            if self.reason[v] != NO_REF {
-                debug_assert_eq!(self.arena[self.reason[v] as usize + 1] & F_DELETED, 0);
-                self.reason[v] = self.arena[self.reason[v] as usize];
+            if self.vardata[v].reason != NO_REF {
+                debug_assert_eq!(self.arena[self.vardata[v].reason as usize + 1] & F_DELETED, 0);
+                self.vardata[v].reason = self.arena[self.vardata[v].reason as usize];
             }
         }
         self.arena = new;
@@ -1244,10 +1396,18 @@ impl Solver {
     }
 
     fn pick_branch(&mut self) -> Option<Lit> {
-        let heap = if self.focused { &mut self.focus } else { &mut self.heap };
-        while let Some(v) = heap.pop() {
-            if self.assigns[v as usize] >= V_UNDEF {
-                return Some(Lit::new(v, self.phase_neg[v as usize]));
+        if self.focused {
+            Self::pick_from(&mut self.focus, &mut Focus(&mut self.vars), &self.assigns)
+        } else {
+            Self::pick_from(&mut self.heap, &mut Main(&mut self.vars), &self.assigns)
+        }
+    }
+
+    /// The first unassigned variable `heap` pops, with its saved phase.
+    fn pick_from(heap: &mut VarHeap, pos: &mut impl Positions, assigns: &[u8]) -> Option<Lit> {
+        while let Some(v) = heap.pop(pos) {
+            if assigns[v as usize] >= V_UNDEF {
+                return Some(Lit::new(v, assigns[v as usize] & 1 != 0));
             }
         }
         None
@@ -1428,12 +1588,12 @@ impl Solver {
             self.seen[v] = 1;
             marked.push(v as u32);
             debug_assert_eq!(self.val(q), V_FALSE);
-            if self.level[v] == 0 {
+            if self.vardata[v].level == 0 {
                 hints.push(self.unit_id[v] as u64);
-            } else if self.reason[v] == NO_REF {
+            } else if self.vardata[v].reason == NO_REF {
                 open.push(q);
             } else {
-                stack.push((self.reason[v], 0));
+                stack.push((self.vardata[v].reason, 0));
             }
         }
         for v in marked {
@@ -1483,14 +1643,14 @@ impl Solver {
     /// assumptions it follows from.
     fn refute_assumption(&mut self, a: Lit) {
         let v = a.var() as usize;
-        let (lits, hints) = if self.level[v] == 0 {
+        let (lits, hints) = if self.vardata[v].level == 0 {
             (vec![!a], vec![self.unit_id[v] as u64])
-        } else if self.reason[v] == NO_REF {
+        } else if self.vardata[v].reason == NO_REF {
             // `!a` is itself an assumption.
             (vec![!a, a], Vec::new())
         } else {
             let mut lits = vec![!a];
-            let hints = self.chain(self.reason[v], &[a], &mut lits);
+            let hints = self.chain(self.vardata[v].reason, &[a], &mut lits);
             (lits, hints)
         };
         self.final_id = self.derive(&lits, &hints);
@@ -1518,7 +1678,7 @@ impl Solver {
                 let mut fresh = Solver::new();
                 for _ in 0..self.num_vars() {
                     let v = fresh.new_var();
-                    fresh.phase_neg[v as usize] = false;
+                    fresh.assigns[v as usize] = V_UNDEF;
                 }
                 for c in log {
                     fresh.add_clause(c);
@@ -1606,17 +1766,20 @@ impl Solver {
         for &v in vars {
             if self.allow[v as usize] & FOCUS == 0 {
                 self.allow[v as usize] |= FOCUS;
+                self.vars[v as usize].fpos = ABSENT;
                 if self.assigns[v as usize] >= V_UNDEF {
-                    self.focus.insert(v, &self.activity);
+                    let act = self.vars[v as usize].act;
+                    self.focus.push(&mut Focus(&mut self.vars), v, act);
                 }
             }
         }
         self.focused = true;
         let r = self.solve(assumptions, max_conflicts);
         self.focused = false;
-        self.focus.clear();
+        self.focus.clear(&mut Focus(&mut self.vars));
         for &v in vars {
             self.allow[v as usize] &= !FOCUS;
+            self.vars[v as usize].fpos = NOT_FOCUS;
         }
         r
     }
@@ -2059,6 +2222,60 @@ mod tests {
                 }
                 let assumptions: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
                 check(&mut s, nvars, &clauses, &assumptions, &what);
+            }
+        }
+    }
+
+    /// Proof logging takes the general path of `add_clause` and `propagate_logged`; without
+    /// it, a clause of up to three literals takes `add_short`, and propagation `propagate`.
+    /// Neither changes a step of the search: the same answers, after the same conflicts,
+    /// decisions and propagations, in plain and focused solves, with and without database
+    /// reductions.
+    #[test]
+    fn proof_logging_takes_the_same_steps() {
+        let mut rng = Rng(0x5eed_0f5a_3e57_e9a1);
+        for iter in 0..300 {
+            let nvars = 6 + rng.below(20) as u32;
+            let mut plain = Solver::new();
+            let mut logged = Solver::new();
+            logged.enable_proof();
+            if iter % 3 == 1 {
+                for s in [&mut plain, &mut logged] {
+                    s.reduce_first = 2;
+                    s.reduce_inc = 1;
+                    s.next_reduce = 2;
+                }
+            }
+            for step in 0..8 {
+                let what = format!("iter {iter} step {step}");
+                let batch = 1 + rng.below(3 * nvars as u64) as usize;
+                for _ in 0..batch {
+                    let c = random_clause(&mut rng, nvars, step % 3 != 2);
+                    assert_eq!(plain.add_clause(&c), logged.add_clause(&c), "{what}: {c:?}");
+                }
+                if rng.below(4) == 0 {
+                    let v = rng.below(nvars as u64) as u32;
+                    plain.pin(v);
+                    logged.pin(v);
+                }
+                let assumptions: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
+                let (a, b) = if rng.below(2) == 0 {
+                    (plain.solve(&assumptions, 50), logged.solve(&assumptions, 50))
+                } else {
+                    let vars: Vec<u32> = (0..nvars).filter(|_| rng.below(3) != 0).collect();
+                    (
+                        plain.solve_focused(&assumptions, 50, &vars),
+                        logged.solve_focused(&assumptions, 50, &vars),
+                    )
+                };
+                assert_eq!(a, b, "{what}");
+                assert_eq!(plain.stats(), logged.stats(), "{what}");
+                if a == SatResult::Sat {
+                    for v in 0..plain.num_vars() {
+                        assert_eq!(plain.model_has(v), logged.model_has(v), "{what}");
+                        assert_eq!(plain.model_value(v), logged.model_value(v), "{what}");
+                    }
+                }
             }
         }
     }
