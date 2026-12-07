@@ -497,6 +497,13 @@ enum Cand {
     /// binary's block for object `.0` (that is, the block plus the location's offset from the
     /// object), plus `.2`.
     DynPtr(usize, usize, u64),
+    /// A machine location holds two source locations side by side: source location `.0` in
+    /// its low bits, `.1` in the bits above, their widths together the location's.  Two
+    /// adjacent narrow fields saved by one wide load and restored by one wide store, where
+    /// the source has a local of each (gcc's load and store merging: `uint16_t a = c->x, b =
+    /// c->y;` kept as one register).  The machine location's value is a function of the two,
+    /// as for `Rel`: a guess the base case and the step prove like any other.
+    Cat(usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -561,6 +568,13 @@ enum VFact {
     /// assumed at the start of a step, and checked at every arrival of the base case and of
     /// every step (an arrival with a third value refutes it, and the round proves nothing).
     Either(VRef, T, T),
+    /// `(a != 0) == (b != 0)`: a machine location that holds a byte the source has turned
+    /// into a `bool` (`bool saved = c->flag;`), kept as it was loaded where the source holds
+    /// `flag != 0`, the binary testing it or storing `x != 0` where the source uses the
+    /// `bool` (`c->flag = saved;`).  Neither is a function of the other, so no candidate of
+    /// the location says it.  Sound as every fact: only assumed at the start of a step, and
+    /// checked at every arrival of the base case and of every step.
+    Truth(VRef, VRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3905,6 +3919,7 @@ fn build_cut_in(
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut const_asks = 0;
+    let mut cat_asks = 0;
     let mut val_asks = 0;
     // (questions asked for `Cand::LinE` facts not found as terms, and for those found as
     // terms at the first arrival but not at the second)
@@ -4197,6 +4212,50 @@ fn build_cut_in(
                         let zero = ctx.tm.konst(32, 0);
                         l.cands.push(Cand::Lin(j, View::Same, a, zero));
                     }
+                }
+            }
+        }
+        // Two narrow source variables side by side (see `Cand::Cat`): a register that the
+        // binary loaded two adjacent fields into with one load, where the source has a local
+        // of each.  Asked on the path explored of pairs whose widths make the location's.
+        // (Only a guess, checked like every other.)
+        if w == 32 && matches!(l.place, Place::Reg(_)) && ctx.tm.as_const(mv1[i]).is_none() && cat_asks < 16 {
+            let narrow: Vec<usize> = (0..cv1.len())
+                .filter(|&j| {
+                    let cw = ctx.tm.width(cv1[j]);
+                    (cw == 8 || cw == 16) && ctx.tm.as_const(cv1[j]).is_none() && !ctx.mentions_uninit(cv1[j])
+                })
+                .collect();
+            'cat: for &lo in &narrow {
+                for &hi in &narrow {
+                    if lo == hi || ctx.tm.width(cv1[lo]) as u32 + ctx.tm.width(cv1[hi]) as u32 != 32 {
+                        continue;
+                    }
+                    if cat_asks >= 16 {
+                        break 'cat;
+                    }
+                    let t1 = ctx.tm.concat(cv1[hi], cv1[lo]);
+                    if t1 != mv1[i] {
+                        // (asked only where the path's model, if any, gives the two one value)
+                        if let Some(env) = &ex.env
+                            && ctx.tm.eval(t1, env, &mut HashMap::new())
+                                != ctx.tm.eval(mv1[i], env, &mut HashMap::new())
+                        {
+                            continue;
+                        }
+                        cat_asks += 1;
+                        if !same_on_path(ctx, ex, t1, mv1[i]) {
+                            continue;
+                        }
+                    }
+                    if let (Some(c2), Some(m2)) = (&cv2, &mv2) {
+                        let t2 = ctx.tm.concat(c2[hi], c2[lo]);
+                        if !same_on_path(ctx, ex, t2, m2[i]) {
+                            continue;
+                        }
+                    }
+                    l.cands.push(Cand::Cat(lo, hi));
+                    break 'cat;
                 }
             }
         }
@@ -4817,6 +4876,60 @@ fn build_cut_in(
             nonzero += 1;
         }
     }
+    // A register that the source's `bool` is the truth of (see `VFact::Truth`): a byte
+    // variable of the source, the register related to nothing else, and the two nonzero
+    // together on the path explored (at both arrivals where there are two).  A guess like
+    // the rest.
+    let mut truth_asks = 0;
+    for (i, l) in m_locs.iter().enumerate() {
+        if truth_asks >= 8 || !matches!(l.place, Place::Reg(0..=12)) || ctx.tm.as_const(mv1[i]).is_some() {
+            continue;
+        }
+        // (a byte, zero-extended: what the binary loaded the source's `bool` from)
+        let high = ctx.tm.extract(mv1[i], 8, 24);
+        if ctx.tm.as_const(high) != Some(0) {
+            continue;
+        }
+        for (j, &c) in cv1.iter().enumerate() {
+            if truth_asks >= 8 {
+                break;
+            }
+            if ctx.tm.width(c) != 8 || ctx.tm.as_const(c).is_some() || ctx.mentions_uninit(c) {
+                continue;
+            }
+            let truth = |ctx: &mut Ctx, m: T, c: T| {
+                let (zm, zc) = (ctx.tm.konst(32, 0), ctx.tm.konst(8, 0));
+                (ctx.tm.ne(m, zm), ctx.tm.ne(c, zc))
+            };
+            let (tm, tc) = truth(ctx, mv1[i], c);
+            if ctx.tm.resize(c, 32, false) == mv1[i] {
+                continue;
+            }
+            if tm != tc {
+                // (where the path's model, if any, gives the two one truth)
+                if let Some(env) = &ex.env
+                    && ctx.tm.eval(tm, env, &mut HashMap::new()) != ctx.tm.eval(tc, env, &mut HashMap::new())
+                {
+                    continue;
+                }
+                truth_asks += 1;
+                if !same_on_path(ctx, ex, tm, tc) {
+                    continue;
+                }
+            }
+            if let (Some(c2), Some(m2)) = (&cv2, &mv2) {
+                let (tm2, tc2) = truth(ctx, m2[i], c2[j]);
+                if !same_on_path(ctx, ex, tm2, tc2) {
+                    continue;
+                }
+            }
+            let f = VFact::Truth(VRef::M(i), VRef::C(j));
+            if !vfacts.contains(&f) {
+                vfacts.push(f);
+            }
+            break;
+        }
+    }
     vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
     vfacts.extend(guess_sums(
         ctx,
@@ -5029,6 +5142,13 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let (ay, bx) = (ctx.tm.eq(a, y), ctx.tm.eq(b, x));
             let swapped = ctx.tm.and(ay, bx);
             ctx.tm.or(same, swapped)
+        }
+        VFact::Truth(a, b) => {
+            let (a, b) = (val(a), val(b));
+            let za = ctx.tm.konst(ctx.tm.width(a), 0);
+            let zb = ctx.tm.konst(ctx.tm.width(b), 0);
+            let (na, nb) = (ctx.tm.ne(a, za), ctx.tm.ne(b, zb));
+            ctx.tm.eq(na, nb)
         }
         VFact::Either(a, x, y) => {
             let a = val(a);
@@ -5586,6 +5706,10 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
         }
         Cand::Val(k, view) => apply_view(ctx, (*evals.get(*k)?)?, *view, w),
         Cand::Rel(j, view) => apply_view(ctx, cvals[*j], *view, w),
+        Cand::Cat(lo, hi) => {
+            let (lo, hi) = (cvals[*lo], cvals[*hi]);
+            (ctx.tm.width(lo) as u32 + ctx.tm.width(hi) as u32 == w as u32).then(|| ctx.tm.concat(hi, lo))
+        }
         Cand::Lin(j, view, a, b) => {
             let v = apply_view(ctx, cvals[*j], *view, w)?;
             let s = ctx.tm.scale(v, *a);
@@ -7690,6 +7814,7 @@ fn branchy(job: &Job, chains: &Chains, block: usize) -> bool {
 fn cand_reads(c: &Cand, j: usize) -> bool {
     match c {
         Cand::Rel(k, _) | Cand::Lin(k, ..) => *k == j,
+        Cand::Cat(lo, hi) => *lo == j || *hi == j,
         Cand::Lin2(k, _, _, base, _) => *k == j || matches!(base, Base::Loc(b) if *b == j),
         Cand::LinE(_, _, base, _) => matches!(base, Some((Base::Loc(b), _)) if *b == j),
         Cand::Two(a, _, b, _, c, _) => *a == j || *b == j || *c == Some(j),
@@ -9683,6 +9808,7 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                 .map(|c| match c {
                     Cand::Inv(v) => format!("= {}", ctx.tm.show(*v)),
                     Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
+                    Cand::Cat(lo, hi) => format!("= source {hi} : source {lo}"),
                     Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
                     Cand::Two(j, a, k, neg, x, d) => format!(
                         "= {}*source {j} {} source {k} + {x:?} + {}",
