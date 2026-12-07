@@ -5,6 +5,7 @@ pub mod borrow;
 pub mod callers;
 pub mod ccdb;
 pub mod exec;
+pub mod has;
 pub mod idioms;
 pub mod lex;
 pub mod lower;
@@ -204,6 +205,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     let mut externs = parse::Externs::default();
     let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
     pp.set_file_name_macro(opts.target.has_file_name_macro());
+    pp.set_target_queries(&opts.target);
     let toks = pp
         .preprocess_text(Path::new(name), src)
         .map_err(|e| fmt_err(&pp.files, &e))?;
@@ -277,7 +279,10 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let mut defs: Vec<(String, Option<String>)> = Vec::new();
         match unit.std {
             Some(Some(v)) => target.stdc_version = Some(v),
-            Some(None) => defs.push(("__STDC_VERSION__".into(), None)),
+            Some(None) => {
+                target.stdc_version = None;
+                defs.push(("__STDC_VERSION__".into(), None))
+            }
             None => {}
         }
         if let Some(s) = unit.strict_ansi {
@@ -316,6 +321,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let at = (!std::ptr::eq(unit, &none)).then_some(index);
         let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_target_queries(&target);
         pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
         if let Some(d) = &unit.directory {

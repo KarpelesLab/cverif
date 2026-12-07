@@ -421,6 +421,8 @@ pub struct Preprocessor {
     names: FileNames,
     /// Files named by `#line` (their names are the directive's, not of a file read).
     line_named: Vec<u16>,
+    /// The compiler whose answers `__has_builtin(x)` and the like give (see `c::has`).
+    queries: super::target::Target,
 }
 
 /// What `__FILE__` says of a file cverif reads: the name the compiler was given, which a
@@ -703,6 +705,7 @@ impl Preprocessor {
             quote_dirs: Vec::new(),
             names: FileNames::default(),
             line_named: Vec::new(),
+            queries: super::target::Target::default(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -723,6 +726,13 @@ impl Preprocessor {
     /// the branch the compiler took.
     pub fn set_file_name_macro(&mut self, on: bool) {
         self.file_name_macro = on;
+    }
+
+    /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
+    /// like as the compiler of `target` does (see `c::has`); by default as an unidentified
+    /// compiler, which has none of them and whose queries are refused.
+    pub fn set_target_queries(&mut self, target: &super::target::Target) {
+        self.queries = target.clone();
     }
 
     /// Take relative file names (the source, `-I` directories, `#include`d files) from `dir`.
@@ -1244,7 +1254,10 @@ impl Preprocessor {
                     let Some(id) = rest.first().and_then(|t| t.ident()) else {
                         return err(loc, "macro name expected");
                     };
-                    self.is_defined(id) == (&*name == "ifdef")
+                    let Some(d) = self.is_defined(id) else {
+                        return err(loc, format!("cverif does not know whether the compiler defines {id}"));
+                    };
+                    d == (&*name == "ifdef")
                 };
                 conds.push(Cond {
                     taken: v,
@@ -1394,28 +1407,101 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn is_defined(&self, id: &str) -> bool {
-        self.macros.contains_key(id)
-            || matches!(
+    /// Whether `id` is defined: None for a query operator of which cverif does not know
+    /// whether the compiler has it.
+    fn is_defined(&self, id: &str) -> Option<bool> {
+        if self.macros.contains_key(id) {
+            return Some(true);
+        }
+        if super::has::is_query(id) {
+            return self.queries.has_defined(id);
+        }
+        Some(
+            matches!(
                 id,
-                "__has_include"
-                    | "__has_include_next"
-                    | "__COUNTER__"
-                    | "__FILE__"
-                    | "__LINE__"
-                    | "__BASE_FILE__"
-                    | "__INCLUDE_LEVEL__"
-            )
-            || (id == "__FILE_NAME__" && self.file_name_macro)
+                "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"
+            ) || (id == "__FILE_NAME__" && self.file_name_macro),
+        )
+    }
+
+    /// Could a macro expansion have made the identifier `a` out of another one?  Some
+    /// macro's replacement list has it other than as the operand of `which` (in
+    /// `#define HAS_X __has_builtin(__builtin_x)` it was written so).
+    fn may_expand_to(&self, a: &str, which: &str) -> bool {
+        self.macros.values().any(|m| {
+            m.body.iter().enumerate().any(|(k, t)| {
+                t.ident().is_some_and(|s| &**s == a)
+                    && !(k >= 2
+                        && m.body[k - 1].is_punct("(")
+                        && m.body[k - 2].ident().is_some_and(|s| &**s == which)
+                        && m.body.get(k + 1).is_some_and(|p| p.is_punct(")")))
+            })
+        })
+    }
+
+    /// The token that stands for the query `which(inner)` (`__has_builtin(x)`...) at `t`:
+    /// a number, or a marker for a nonzero value (`NONZERO`) or for one cverif does not know
+    /// (`UNKNOWN`, the reason pushed on `whys`; the `#if` is refused if its value depends
+    /// on it).  `expanded`: the query came out of a macro expansion, so its operand has been
+    /// macro-expanded, as GCC expands it and clang does not (but for `__has_attribute`).
+    fn query_token(&self, which: &str, inner: &[Token], expanded: bool, t: &Token, whys: &mut Vec<String>) -> Token {
+        let arg = match inner {
+            [a] => a.ident().map(|s| &**s),
+            _ => None,
+        };
+        let answer = if arg.is_some_and(|a| self.macros.contains_key(a)) {
+            // GCC expands the operand, clang (but for `__has_attribute`) does not.
+            super::has::Answer::Unknown(format!("{which}({}): the operand is a macro", arg.unwrap_or_default()))
+        } else if expanded
+            && which != "__has_attribute"
+            && !matches!(self.queries.compiler, super::target::Compiler::Gcc(..))
+            && arg.is_none_or(|a| self.may_expand_to(a, which))
+        {
+            super::has::Answer::Unknown(format!(
+                "{which}({}) from a macro expansion, whose operand may be one clang does not expand",
+                arg.unwrap_or("...")
+            ))
+        } else {
+            self.queries.has_query(which, arg)
+        };
+        let tok = match answer {
+            super::has::Answer::Value(v) => Tok::Num(v.to_string().into()),
+            super::has::Answer::NonZero => Tok::Ident(NONZERO.into()),
+            super::has::Answer::Unknown(why) => {
+                whys.push(why);
+                Tok::Ident(UNKNOWN.into())
+            }
+        };
+        Token { tok, ..t.clone() }
     }
 
     fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<bool> {
         // Replace defined(X) before expansion.
         let mut pre = Vec::new();
+        let mut whys = Vec::new();
         let mut i = 0;
         let num = |v: bool, t: &Token| Token {
             tok: Tok::Num(if v { "1" } else { "0" }.into()),
             ..t.clone()
+        };
+        let unknown = |t: &Token| Token {
+            tok: Tok::Ident(UNKNOWN.into()),
+            ..t.clone()
+        };
+        // The token after the `)` that closes the parenthesis at `open`.
+        let close = |toks: &[Token], open: usize| {
+            let mut depth = 0usize;
+            for (k, p) in toks.iter().enumerate().skip(open) {
+                if p.is_punct("(") {
+                    depth += 1;
+                } else if p.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return k;
+                    }
+                }
+            }
+            toks.len()
         };
         while i < toks.len() {
             let t = &toks[i];
@@ -1428,11 +1514,20 @@ impl Preprocessor {
                 let Some(id) = id else {
                     return err(loc, "bad defined()");
                 };
-                pre.push(num(self.is_defined(id), t));
+                pre.push(match self.is_defined(id) {
+                    Some(d) => num(d, t),
+                    None => {
+                        whys.push(format!(
+                            "defined({id}): cverif does not know whether the compiler defines it"
+                        ));
+                        unknown(t)
+                    }
+                });
                 i += n;
             } else if let Some(which) = t
                 .ident()
                 .filter(|s| matches!(&***s, "__has_include" | "__has_include_next"))
+                && !self.macros.contains_key(&**which)
                 && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
                 let end = toks[i..]
@@ -1457,17 +1552,15 @@ impl Preprocessor {
                     t,
                 ));
                 i = (end + 1).min(toks.len());
-            } else if t
+            } else if let Some(which) = t
                 .ident()
-                .is_some_and(|s| s.starts_with("__has_") && !self.macros.contains_key(s))
+                .filter(|s| super::has::is_query(s) && !self.macros.contains_key(&***s))
                 && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
-                // __has_attribute, __has_builtin, ...: nothing is promised.
-                let end = toks[i..]
-                    .iter()
-                    .position(|p| p.is_punct(")"))
-                    .map_or(toks.len(), |e| i + e);
-                pre.push(num(false, t));
+                // `__has_builtin(x)`, `__has_attribute(x)`...: as the compiler answers.
+                let end = close(toks, i + 1);
+                let inner = toks.get(i + 2..end).unwrap_or(&[]);
+                pre.push(self.query_token(which, inner, false, t, &mut whys));
                 i = (end + 1).min(toks.len());
             } else {
                 pre.push(t.clone());
@@ -1475,18 +1568,70 @@ impl Preprocessor {
             }
         }
         let exp = self.run(pre.into(), false, None)?;
+        // Queries a macro expansion produced (`#define HAS_X __has_builtin(x)`).
+        let mut post = Vec::with_capacity(exp.len());
+        let mut i = 0;
+        while i < exp.len() {
+            let t = &exp[i];
+            if let Some(which) = t
+                .ident()
+                .filter(|s| super::has::is_query(s) && !self.macros.contains_key(&***s))
+                && exp.get(i + 1).is_some_and(|p| p.is_punct("("))
+            {
+                let end = close(&exp, i + 1);
+                let inner = exp.get(i + 2..end).unwrap_or(&[]);
+                let q = if matches!(&**which, "__has_include" | "__has_include_next") {
+                    whys.push(format!("{which} from a macro expansion"));
+                    unknown(t)
+                } else {
+                    self.query_token(which, inner, true, t, &mut whys)
+                };
+                post.push(q);
+                i = (end + 1).min(exp.len());
+            } else {
+                post.push(t.clone());
+                i += 1;
+            }
+        }
         let mut e = IfEval {
-            toks: &exp,
+            toks: &post,
             pos: 0,
             loc,
             uns: false,
+            kind: Known::Value,
         };
         let v = e.ternary()?;
-        if e.pos != exp.len() {
+        if e.pos != post.len() {
             return err(loc, "junk at end of #if expression");
         }
-        Ok(v != 0)
+        match e.kind {
+            Known::Value => Ok(v != 0),
+            Known::NonZero => Ok(true),
+            Known::Unknown => err(
+                loc,
+                format!(
+                    "the value of this #if depends on what cverif does not know of the compiler: {}",
+                    whys.join("; ")
+                ),
+            ),
+        }
     }
+}
+
+/// Markers for the value of a query (see `Preprocessor::query_token`): not identifiers a
+/// source can spell.
+const NONZERO: &str = "#nonzero";
+const UNKNOWN: &str = "#unknown";
+
+/// What is known of a value in an `#if` expression.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Known {
+    /// Its value is the one computed.
+    Value,
+    /// It is nonzero (the value computed is not its value).
+    NonZero,
+    /// Nothing.
+    Unknown,
 }
 
 struct IfEval<'a> {
@@ -1496,6 +1641,9 @@ struct IfEval<'a> {
     /// The value last computed has an unsigned type (`#if` arithmetic is in intmax_t or
     /// uintmax_t, by the usual conversions).
     uns: bool,
+    /// What is known of the value last computed: a query cverif cannot answer makes it
+    /// unknown, unless the operators around it make its value irrelevant (`1 || X`).
+    kind: Known,
 }
 
 impl IfEval<'_> {
@@ -1512,17 +1660,33 @@ impl IfEval<'_> {
         }
     }
 
+    /// Is the value `v` last computed (with `self.kind`) known to be nonzero, known to be
+    /// zero, or neither?
+    fn truth(&self, v: i64) -> Option<bool> {
+        match self.kind {
+            Known::Value => Some(v != 0),
+            Known::NonZero => Some(true),
+            Known::Unknown => None,
+        }
+    }
+
     fn ternary(&mut self) -> Res<i64> {
         let c = self.binary(0)?;
         if self.eat("?") {
+            let ct = self.truth(c);
             let a = self.ternary()?;
-            let au = self.uns;
+            let (au, ak) = (self.uns, self.kind);
             if !self.eat(":") {
                 return err(self.loc, "expected ':' in #if");
             }
             let b = self.ternary()?;
             self.uns |= au;
-            return Ok(if c != 0 { a } else { b });
+            self.kind = match ct {
+                Some(true) => ak,
+                Some(false) => self.kind,
+                None => Known::Unknown,
+            };
+            return Ok(if ct == Some(true) { a } else { b });
         }
         Ok(c)
     }
@@ -1555,12 +1719,39 @@ impl IfEval<'_> {
                 self.uns = lu;
                 return Ok(l);
             };
+            let (lt, lk) = (self.truth(l), self.kind);
             self.pos += 1;
             let r = self.binary(prec + 1)?;
+            let (rt, rk) = (self.truth(r), self.kind);
+            // `X || 1` and `X && 0` are known whatever X is; any other operator needs both
+            // values.
+            match op {
+                "||" | "&&" => {
+                    let or = op == "||";
+                    let v = if lt == Some(or) || rt == Some(or) {
+                        Some(or)
+                    } else if let (Some(_), Some(_)) = (lt, rt) {
+                        Some(!or)
+                    } else {
+                        None
+                    };
+                    self.kind = if v.is_some() { Known::Value } else { Known::Unknown };
+                    l = v.unwrap_or(false) as i64;
+                    lu = false;
+                    continue;
+                }
+                _ if lk != Known::Value || rk != Known::Value => {
+                    self.kind = Known::Unknown;
+                    l = 0;
+                    lu = false;
+                    continue;
+                }
+                _ => {}
+            }
             let u = lu || self.uns;
             let (ul, ur) = (l as u64, r as u64);
             let res_u = match op {
-                "||" | "&&" | "==" | "!=" | "<=" | ">=" | "<" | ">" => false,
+                "==" | "!=" | "<=" | ">=" | "<" | ">" => false,
                 "<<" | ">>" => lu,
                 _ => u,
             };
@@ -1572,8 +1763,6 @@ impl IfEval<'_> {
                 ">>" if lu => ul.wrapping_shr(r as u32) as i64,
                 "/" if u && r != 0 => (ul / ur) as i64,
                 "%" if u && r != 0 => (ul % ur) as i64,
-                "||" => (l != 0 || r != 0) as i64,
-                "&&" => (l != 0 && r != 0) as i64,
                 "|" => l | r,
                 "^" => l ^ r,
                 "&" => l & r,
@@ -1600,6 +1789,7 @@ impl IfEval<'_> {
                 }
                 _ => unreachable!(),
             };
+            self.kind = Known::Value;
             lu = res_u;
         }
     }
@@ -1608,16 +1798,23 @@ impl IfEval<'_> {
         if self.eat("!") {
             let v = self.unary()?;
             self.uns = false;
-            return Ok((v == 0) as i64);
+            let t = self.truth(v);
+            self.kind = if t.is_some() { Known::Value } else { Known::Unknown };
+            return Ok((t == Some(false)) as i64);
         }
         if self.eat("-") {
+            // (The negation of a nonzero value is nonzero.)
             return Ok(self.unary()?.wrapping_neg());
         }
         if self.eat("+") {
             return self.unary();
         }
         if self.eat("~") {
-            return Ok(!self.unary()?);
+            let v = !self.unary()?;
+            if self.kind != Known::Value {
+                self.kind = Known::Unknown;
+            }
+            return Ok(v);
         }
         if self.eat("(") {
             let v = self.ternary()?;
@@ -1630,6 +1827,7 @@ impl IfEval<'_> {
             return err(self.loc, "expression expected in #if");
         };
         self.pos += 1;
+        self.kind = Known::Value;
         match &t.tok {
             Tok::Num(s) => match parse_int(s) {
                 Some((v, u, _)) => {
@@ -1642,9 +1840,17 @@ impl IfEval<'_> {
                 self.uns = false;
                 Ok(*c as i64)
             }
-            Tok::Ident(_) => {
+            Tok::Ident(s) => {
                 self.uns = false;
-                Ok(0)
+                if &**s == NONZERO {
+                    self.kind = Known::NonZero;
+                    Ok(1)
+                } else if &**s == UNKNOWN {
+                    self.kind = Known::Unknown;
+                    Ok(0)
+                } else {
+                    Ok(0)
+                }
             }
             _ => err(self.loc, "bad token in #if"),
         }

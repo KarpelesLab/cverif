@@ -45,6 +45,10 @@ pub struct Target {
     /// when every unit that records its flags was built with it, `Some(false)` when they
     /// record their flags and one was not, None when none records its flags.
     pub cmse: Option<bool>,
+    /// `-fsanitize=` recorded: `Some(true)` when a unit that records its flags was built
+    /// with one, `Some(false)` when units record their flags and none was, None when none
+    /// records its flags (what `__has_feature(address_sanitizer)` says depends on it).
+    pub sanitize: Option<bool>,
 }
 
 impl Target {
@@ -447,6 +451,7 @@ impl Target {
         let mut recorded = producers.iter().filter(|p| p.contains(" -"));
         if !flags.is_empty() {
             self.cmse = Some(recorded.all(|p| p.split_whitespace().any(|f| f == "-mcmse")));
+            self.sanitize = Some(flags.iter().any(|f| f.starts_with("-fsanitize=")));
         }
         // GCC names the language in the producer string even without -std: "GNU C99 ...".
         let std = std.or_else(|| {

@@ -115,6 +115,17 @@ build attributes or `--cpu`), as GCC and clang define it, and 3 for a unit whose
 recorded options include `-mcmse` (the secure side of a TrustZone build); without
 recorded options (no `-g`) it is 1: give `-mcmse` to cverif (or have it in a
 compilation database) to read the sources as built with it.
+The feature queries `__has_builtin(x)`, `__has_attribute(x)`, `__has_c_attribute(x)`,
+`__has_feature(x)` and `__has_extension(x)`, and whether `defined(__has_builtin)` and
+the like hold, are answered as the recorded compiler answers them, from tables checked
+against GCC 16 and clang 18 to 22 (exact values for those; for later releases a
+built-in or attribute those have is taken to stay). A query cverif cannot answer (a
+name not in its tables, a library function's plain name, which `-fno-builtin` changes,
+a sanitizer feature where no options are recorded, an operand that is itself a macro,
+any query of a compiler not identified) refuses the unit, unless the `#if` does not
+depend on it (`X || 1`). A compiler not identified is read as one without the query
+operators, as it is read as one without `__GNUC__`: guarded code
+(`#ifndef __has_builtin`) takes its own fallback; `-D` gives the answers.
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
