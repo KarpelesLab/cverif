@@ -887,6 +887,20 @@ impl Program {
         self.unqualified.contains_key(&t)
     }
 
+    /// Is an object declared with type `t` itself volatile: `t`, or the element type of an
+    /// array `t` (qualifying an array qualifies its elements, C11 6.7.3p9)?  Not a pointer to
+    /// volatile: `volatile uint32_t *const regs[]` is a table of constant pointers, an ordinary
+    /// constant object, whatever the objects it points to are.
+    pub fn object_is_volatile(&self, mut t: TypeId) -> bool {
+        while let Type::Array(e, _) = self.ty(t) {
+            if self.is_volatile(t) {
+                return true;
+            }
+            t = *e;
+        }
+        self.is_volatile(t)
+    }
+
     pub fn unqual(&self, t: TypeId) -> TypeId {
         self.unqualified.get(&t).copied().unwrap_or(t)
     }

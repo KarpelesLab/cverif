@@ -2884,9 +2884,7 @@ fn switches_then_partly_written_buffer() {
 /// fold it to the base plus the member's offset (Trezor's `trustzone.c` and `i2c_bus.c`,
 /// #72), and the unit was skipped.  The tables' contents agree with the compilers', and the
 /// code that stores through them is proved; a store to another register, a table naming
-/// another register, and another value written through it are differences.  (Clang -O0 is
-/// left out: a volatile access through a pointer read from a table whose address clang
-/// builds with movw/movt is a false difference whatever the initializer's form.)
+/// another register, and another value written through it are differences.
 #[test]
 fn register_addresses_in_static_tables() {
     let src = corpus("periph_addr.c");
@@ -2895,12 +2893,7 @@ fn register_addresses_in_static_tables() {
             eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
             continue;
         }
-        let opts: &[&str] = if cc.name == "clang" {
-            &["-Os", "-O2"]
-        } else {
-            &["-Os", "-O2", "-O0"]
-        };
-        for &opt in opts {
+        for opt in ["-Os", "-O2", "-O0"] {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = check(&build(cc, &src, &[opt]), &src);
             assert!(
@@ -3185,5 +3178,54 @@ fn inline_table_lookup_in_a_loop() {
             "mutant {m}\n{}",
             describe(&r)
         );
+    }
+}
+
+/// A constant table of pointers to peripheral registers, `volatile uint32_t *const t[]`, is
+/// an ordinary constant object: only what its elements point to is volatile.  It was taken
+/// for a volatile object (whose bytes the image does not vouch for), and code that reads the
+/// table from memory on every use (GCC and clang -O0, clang -O1) was reported as omitting the
+/// source's access to the register.  Proved now at every level; another register written or
+/// read, another table, another value, another word of a constant volatile object and an
+/// extra read are still differences.
+#[test]
+fn tables_of_pointers_to_volatile_registers() {
+    let src = corpus("volatile_tables.c");
+    for cc in [&GCC_M0, &GCC_M3, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-O1", "-Os"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert!(
+                r.data_issues.is_empty(),
+                "{what}: {:?}\n{}",
+                r.data_issues,
+                describe(&r)
+            );
+            assert_eq!(r.funcs.len(), 7, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (m, name) in [
+                (1, "write_two"),
+                (2, "read_first"),
+                (4, "write_all"),
+                (5, "read_sum"),
+                (6, "read_cfg"),
+                (7, "read_vtab"),
+            ] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                assert!(
+                    matches!(func(&r, name).status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=3"]), &src);
+            assert!(!r.data_issues.is_empty(), "{what} mutant 3\n{}", describe(&r));
+        }
     }
 }

@@ -1947,7 +1947,7 @@ impl<'a> Parser<'a> {
                     is_static: spec.is_static,
                     is_local_static: false,
                     is_const: d.is_const,
-                    is_volatile: spec.is_volatile,
+                    is_volatile: self.prog.object_is_volatile(d.ty),
                     defined: false,
                     init: None,
                     loc: d.loc,
@@ -2694,7 +2694,7 @@ impl<'a> Parser<'a> {
                     is_static: true,
                     is_local_static: true,
                     is_const: d.is_const,
-                    is_volatile: spec.is_volatile,
+                    is_volatile: self.prog.object_is_volatile(d.ty),
                     defined: true,
                     init: None,
                     loc: d.loc,
@@ -3769,7 +3769,7 @@ impl<'a> Parser<'a> {
                 if d.name.is_some() {
                     return err(d.loc, "unexpected identifier in type name");
                 }
-                (d.ty, d.is_const, spec.is_volatile)
+                (d.ty, d.is_const, self.prog.object_is_volatile(d.ty))
             } else {
                 (self.type_name()?, false, false)
             };
