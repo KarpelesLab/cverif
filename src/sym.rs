@@ -346,6 +346,9 @@ pub struct Ctx {
     /// of whose ways the path condition allows is not told apart from one it decides.  Only
     /// for sampling: nothing a sample shows is concluded from it.
     pub sample_model: Option<(Box<Env>, usize)>,
+    /// The solver of the samples of the function (see `verify::loops::joins`), kept from one
+    /// sample to the next: they ask the same questions again along the paths they share.
+    pub(crate) sample_prover: Option<Box<Prover>>,
     /// With a sample model, a new decision that nothing steers goes the way the model goes
     /// (rather than the default way), so that a loop no goal is beyond is gone round as often
     /// as that input makes it go; and a way steering wants is taken where an input of the path
@@ -537,6 +540,7 @@ impl Ctx {
             steer: None,
             steer_from: usize::MAX,
             sample_model: None,
+            sample_prover: None,
             follow_model: false,
             free: Vec::new(),
             goals_at: None,

@@ -2940,6 +2940,21 @@ impl Prover {
         self.extra_props += p;
     }
 
+    /// `absorb` for the effort `other` spent since its counters read `since` (a prover used
+    /// in this one's place more than once).
+    pub(crate) fn absorb_since(&mut self, other: &Prover, since: (u64, u64, u64, u64)) {
+        let (q, s, c, p) = other.counters();
+        self.queries += q - since.0;
+        self.sat_calls += s - since.1;
+        self.extra_conflicts += c - since.2;
+        self.extra_props += p - since.3;
+    }
+
+    /// Has the solver grown past its cap on circuits (every question since is unknown)?
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
     /// (queries, SAT calls, conflicts, propagations) so far.
     pub fn counters(&self) -> (u64, u64, u64, u64) {
         let (c, _, p) = self.sat.stats();

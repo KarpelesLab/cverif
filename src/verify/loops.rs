@@ -311,6 +311,32 @@ mod flow;
 pub(super) mod joins;
 mod search;
 
+/// The solver a sample runs with (see `joins`, `search`): not the function's, which holds
+/// the circuits of every term it was asked about and makes each question pay for
+/// propagating through them, but one of the samples' own, kept from one sample to the next
+/// (`Ctx::sample_prover`): the samples go along the same paths and ask the same questions,
+/// which it answers from what it found before.  Nothing a sample asks is part of a proof.
+fn sample_prover(ctx: &mut Ctx) -> crate::bv::Prover {
+    let mut own = match ctx.sample_prover.take() {
+        Some(p) => *p,
+        None => crate::bv::Prover::configured(false, false),
+    };
+    own.rom = std::mem::take(&mut ctx.prover.rom);
+    own.budget = joins::SAMPLE_CONFLICTS;
+    own
+}
+
+/// Back from a sample: `own` (see `sample_prover`) is kept for the next one, unless it grew
+/// past its cap (and could only answer "unknown" from then on), and its effort since its
+/// counters read `since` counts as the function's.
+fn keep_sample_prover(ctx: &mut Ctx, mut own: crate::bv::Prover, since: (u64, u64, u64, u64)) {
+    ctx.prover.rom = std::mem::take(&mut own.rom);
+    ctx.prover.absorb_since(&own, since);
+    if !own.overflowed() {
+        ctx.sample_prover = Some(Box::new(own));
+    }
+}
+
 /// Coverage established by a successful proof.
 #[derive(Default)]
 pub(super) struct Proof {

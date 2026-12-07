@@ -542,9 +542,8 @@ impl Sampling<'_> {
         // a sample asks is part of a proof.  (A branch the solver cannot decide quickly is
         // taken as it comes: a sample may then follow a path no input takes, which only
         // makes it useless; one that some input takes keeps the model found at its end.)
-        let mut own = crate::bv::Prover::configured(false, false);
-        own.rom = std::mem::take(&mut ctx.prover.rom);
-        own.budget = SAMPLE_CONFLICTS;
+        let own = super::sample_prover(ctx);
+        let since = own.counters();
         let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
         let main = std::mem::replace(&mut ctx.prover, own);
         if crate::workprof::enabled() {
@@ -681,9 +680,8 @@ impl Sampling<'_> {
             }
         }
         let before = (ctx.tm.len() as u64, ctx.prover.counters().3);
-        let mut own = std::mem::replace(&mut ctx.prover, main);
-        ctx.prover.rom = std::mem::take(&mut own.rom);
-        ctx.prover.absorb(&own);
+        let own = std::mem::replace(&mut ctx.prover, main);
+        super::keep_sample_prover(ctx, own, since);
         if crate::workprof::enabled() {
             crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
         }
