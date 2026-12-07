@@ -4,7 +4,7 @@
 
 use crate::c::ast::{Program, Type, VOID};
 use crate::c::exec::asm::svc_regs;
-use crate::c::exec::{CEnv, CExec};
+use crate::c::exec::{CEnv, CExec, KeepsMemo};
 use crate::c::exec::{INDIRECT, NONSECURE};
 use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
@@ -1120,8 +1120,14 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 ///
 /// With `certify`, the solver's answers on the way are checked like those of a proof: a
 /// rejected one is no answer, and the routine then keeps nothing.
-fn code_keeps(image: &Image, addr: u32, certify: bool) -> u16 {
-    code_keeps_at(image, addr, certify, 0)
+///
+/// What the analysis of a routine finds depends only on the image, the routine's address, the
+/// level of calls it is entered at (`KEEPS_DEPTH` cuts deeper calls off) and `certify`: each
+/// result is kept in `memo`, for the other calls to the routine, whichever function under
+/// verification and whichever routine makes them.  (So the analysis of a routine that is
+/// called from many places, or many times by a routine it is called from, is done once.)
+fn code_keeps(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool) -> u16 {
+    code_keeps_at(image, memo, addr, certify, 0)
 }
 
 /// Levels of calls `code_keeps` follows into the routines a routine calls.
@@ -1135,7 +1141,17 @@ struct HeadState {
     words: BTreeMap<i64, Option<T>>,
 }
 
-fn code_keeps_at(image: &Image, addr: u32, certify: bool, depth: u32) -> u16 {
+fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, depth: u32) -> u16 {
+    let key = (addr, depth, certify);
+    if let Some(&k) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return k;
+    }
+    let k = code_keeps_run(image, memo, addr, certify, depth);
+    memo.lock().unwrap_or_else(|e| e.into_inner()).insert(key, k);
+    k
+}
+
+fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, depth: u32) -> u16 {
     const MAX_PATHS: usize = 64;
     const MAX_HEADS: usize = 8;
     let Some(end) = image.func_at(addr).map(|s| addr.wrapping_add(s.size.max(2))) else {
@@ -1289,7 +1305,7 @@ fn code_keeps_at(image: &Image, addr: u32, certify: bool, depth: u32) -> u16 {
                         if words.values().any(|&v| frame_addr(&ctx, v)) {
                             return 0;
                         }
-                        let kept = code_keeps_at(image, callee, certify, depth + 1);
+                        let kept = code_keeps_at(image, memo, callee, certify, depth + 1);
                         calls += 1;
                         let before = m.regs;
                         m.finish_call(&mut ctx, 5000 + calls, None, None);
@@ -6206,7 +6222,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         .asm_keeps
                         .borrow_mut()
                         .entry(addr)
-                        .or_insert_with(|| code_keeps(job.image, addr, job.certify)),
+                        .or_insert_with(|| code_keeps(job.image, &job.env.keeps, addr, job.certify)),
                     _ => 0,
                 };
                 let before = m.regs;

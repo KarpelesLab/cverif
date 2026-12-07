@@ -144,7 +144,14 @@ pub struct CEnv<'a> {
     pub ghost_funcs: HashMap<u32, u32>,
     /// Which type-based aliasing rules the source is held to.
     pub aliasing: Aliasing,
+    /// What `verify::code_keeps` found for the routines of the image, by (address, level of
+    /// calls, certified): shared by every function verified with this placement (and its
+    /// copies), which all run against the one image it was made for.
+    pub(crate) keeps: KeepsMemo,
 }
+
+/// The results of `verify::code_keeps` for one image (see `CEnv::keeps`).
+pub(crate) type KeepsMemo = std::sync::Arc<std::sync::Mutex<HashMap<(u32, u32, bool), u16>>>;
 
 impl CEnv<'_> {
     /// A function of the program that its callers were compiled to treat as the C library
@@ -231,6 +238,7 @@ impl CEnv<'_> {
             ranges,
             ghost_funcs,
             aliasing,
+            keeps: _,
         } = self;
         let mut ghosts: Vec<&u32> = ghosts.iter().collect();
         ghosts.sort();
@@ -1994,6 +2002,7 @@ impl<'a> CEnv<'a> {
             library_differs: Vec::new(),
             hosted: prog.hosted.or(crate::c::target::Target::for_image(image).hosted) != Some(false),
             aliasing: Aliasing::default(),
+            keeps: Default::default(),
             asm_target: asm::asm_target(image),
             profile: image.profile,
         };
