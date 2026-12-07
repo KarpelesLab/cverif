@@ -2235,6 +2235,9 @@ impl Machine {
         {
             return Some(true);
         }
+        if self.high_word_first(ctx, addr, size, write) {
+            return Some(true);
+        }
         if let Some(d) = self.narrow_field_access(ctx, addr, size, write) {
             self.vol_narrow = Some(d);
             ctx.narrow_bitfield = true;
@@ -2334,6 +2337,43 @@ impl Machine {
         Some(false)
     }
 
+    /// Is this access the high word of the source's next access, to a volatile 64-bit integer,
+    /// made before the low one?  Then the two words swap places in the list, and the low word
+    /// must be the binary's very next volatile access.
+    ///
+    /// The source's access is two word events, low then high, with nothing between them (see
+    /// `CExec::volatile_size`: how a 64-bit volatile access is split is the implementation's
+    /// choice, C11 6.7.3p7, and clang makes the high word first where GCC makes the low one
+    /// first).  Taking them in the binary's order changes neither which accesses are made nor
+    /// the value each one reads or must write: the binary still makes exactly the two words
+    /// of the source's access, one right after the other.
+    fn high_word_first(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> bool {
+        let k = self.vol_pos;
+        let (Some(lo), Some(hi)) = (self.vol.get(k), self.vol.get(k + 1)) else {
+            return false;
+        };
+        if lo.half != 1 || hi.half != 2 || size != 4 || hi.write != write {
+            return false;
+        }
+        let same = hi.addr == addr || ctx.tm.const_diff(addr, lo.addr) == Some(4) || {
+            // (Another term for the same address: see `volatile_access`.)
+            ctx.tm.const_diff(addr, hi.addr).is_none() && !self.vol_apart.contains(&(usize::MAX - k, addr)) && {
+                let e = ctx.tm.eq(addr, hi.addr);
+                let ok = ctx.check(e).is_ok();
+                if !ok {
+                    self.vol_apart.push((usize::MAX - k, addr));
+                }
+                ok
+            }
+        };
+        if same {
+            self.vol.swap(k, k + 1);
+            // (What was found of the two positions no longer holds of what is there now.)
+            self.vol_apart.retain(|&(j, _)| j != k + 1 && j != usize::MAX - k);
+        }
+        same
+    }
+
     /// The binary's access of `size` bytes at `addr` as the source's next one, an access to the
     /// container of a volatile bit-field, through a narrower unit of it: the offset of that
     /// unit in the container.
@@ -2412,6 +2452,7 @@ impl Machine {
                     float: false,
                     field: None,
                     narrow: None,
+                    half: 0,
                 });
                 return Ok(val);
             }
@@ -2457,6 +2498,7 @@ impl Machine {
                     float: false,
                     field: None,
                     narrow: None,
+                    half: 0,
                 });
                 return;
             }

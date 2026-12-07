@@ -3973,6 +3973,10 @@ pub struct VolAccess {
     /// The bytes of that container (first, end) a store of GCC's may be confined to, when it
     /// does not keep to the container: see `thumb::exec::Machine::narrow_field_access`.
     pub narrow: Option<(u8, u8)>,
+    /// 0 for a whole access; 1 and 2 for the low and the high word of the source's access to
+    /// a volatile 64-bit integer, made as two word accesses (see `CExec::volatile_size`):
+    /// the low word comes first in the list, and the binary may make them in either order.
+    pub half: u8,
 }
 
 /// Functions that may return a second time, besides those declared `returns_twice`: the
@@ -4835,28 +4839,99 @@ impl<'a> CExec<'a> {
             .collect()
     }
 
+    /// The size in bytes of a volatile access through `lv`: 1, 2 or 4, or 8 for a 64-bit
+    /// integer, which `push_volatile` makes as two word accesses.
+    ///
+    /// What constitutes an access to an object of volatile-qualified type is
+    /// implementation-defined (C11 6.7.3p7).  On a 32-bit ARM core GCC and clang access a
+    /// volatile 64-bit integer as two words: one `ldrd` / `strd` (ARMv7-M, ARMv8-M Mainline),
+    /// which the architecture makes as two single-copy-atomic word accesses (ARMv7-M and
+    /// ARMv8-M architecture manuals, "single-copy atomicity"), or two `ldr` / `str` (ARMv6-M, ARMv8-M Baseline, and clang often elsewhere).
+    /// Clang makes the two words in either order (high then low for a read and for a plain
+    /// store, low then high for the store of `x += y`), GCC low then high.  So an access to
+    /// one is modelled as what both compilers make: two word events, at the object's address
+    /// and four bytes above it, carrying the low and the high half of the value (little
+    /// endian), made one right after the other (no other volatile access and no call between
+    /// them) in either order (`thumb::exec::Machine::volatile_access`).  Each half read is a
+    /// value of its own, as the hardware gives it (an interrupt may come between the words),
+    /// so nothing is proved of a binary that the two separate reads would not show.  An access
+    /// to the object as a whole that is not two such words (a missing, extra or narrower
+    /// access, another volatile access between the halves, a value written that is not the
+    /// source's) is a difference, as for any other volatile access.
+    ///
+    /// A floating-point `double` is not split (its value written is compared modulo NaN,
+    /// which is a property of the whole), nor is an atomic object (`c::parse::atomic_text`
+    /// accesses it through a volatile lvalue): a 64-bit atomic access must be one indivisible
+    /// access, which two word events would not show, and the cores in question make it by a
+    /// call to the library (`__atomic_load_8`), never by word accesses.
     fn volatile_size(&self, lv: &Expr) -> R<u8> {
-        match self.prog().size_of(lv.ty) {
-            Some(n @ (1 | 2 | 4)) if self.prog().is_scalar(lv.ty) && !matches!(lv.kind, EK::BitField(..)) => {
-                Ok(n as u8)
-            }
-            _ => self.unsupported("volatile access that is not a single 1, 2 or 4-byte integer", lv),
+        let p = self.prog();
+        match p.size_of(lv.ty) {
+            Some(n @ (1 | 2 | 4)) if p.is_scalar(lv.ty) && !matches!(lv.kind, EK::BitField(..)) => Ok(n as u8),
+            Some(8) if p.is_scalar(lv.ty) && !p.is_float(lv.ty) && !self.atomic_object(lv) => Ok(8),
+            Some(8) if p.is_scalar(lv.ty) && !p.is_float(lv.ty) => self.unsupported(
+                "atomic access to a 64-bit object (not made as one indivisible access)",
+                lv,
+            ),
+            _ => self.unsupported("volatile access that is not a single 1, 2, 4 or 8-byte integer", lv),
+        }
+    }
+
+    /// Is `lv` the object of an atomic built-in (`*__cv_p` of `c::parse::atomic_text`)?
+    fn atomic_object(&self, lv: &Expr) -> bool {
+        let EK::Deref(ptr) = &lv.kind else {
+            return false;
+        };
+        let Some(i) = root_local(ptr) else {
+            return false;
+        };
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        (self.prog().funcs.get(f.func as usize))
+            .and_then(|f| f.locals.get(i as usize))
+            .is_some_and(|l| &*l.name == "__cv_p")
+    }
+
+    /// Record the source's access of `size` bytes at `addr` (see `volatile_size`): one event,
+    /// or for 8 bytes two word events, the low word first, each with its half of `val`.
+    fn push_volatile(&mut self, ctx: &mut Ctx, write: bool, addr: T, size: u8, val: T, float: bool) {
+        let event = self.events.len();
+        let push = |s: &mut Self, addr: T, size: u8, val: T, half: u8| {
+            s.volatile.push(VolAccess {
+                write,
+                addr,
+                size,
+                val,
+                event,
+                float,
+                field: None,
+                narrow: None,
+                half,
+            })
+        };
+        if size == 8 {
+            let (lo, hi) = (ctx.tm.extract(val, 0, 32), ctx.tm.extract(val, 32, 32));
+            let a4 = ctx.tm.add_const(addr, 4);
+            push(self, addr, 4, lo, 1);
+            push(self, a4, 4, hi, 2);
+        } else {
+            push(self, addr, size, val, 0);
         }
     }
 
     fn volatile_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T) -> R<T> {
         let size = self.volatile_size(lv)?;
-        let val = ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8);
-        self.volatile.push(VolAccess {
-            write: false,
-            addr,
-            size,
-            val,
-            event: self.events.len(),
-            float: false,
-            field: None,
-            narrow: None,
-        });
+        let val = if size == 8 {
+            // (A value of its own for each word.)
+            let n = self.volatile.len();
+            let lo = ctx.event_sym(&format!("vol{n}.4"), 32);
+            let hi = ctx.event_sym(&format!("vol{}.4", n + 1), 32);
+            ctx.tm.concat(hi, lo)
+        } else {
+            ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8)
+        };
+        self.push_volatile(ctx, false, addr, size, val, false);
         if self.prog().unqual(lv.ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
             let ok = ctx.tm.ult(val, two);
@@ -4870,18 +4945,9 @@ impl<'a> CExec<'a> {
 
     fn volatile_write(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, val: T) -> R<()> {
         let size = self.volatile_size(lv)?;
-        let _ = ctx;
         self.mem.stores += 1;
-        self.volatile.push(VolAccess {
-            write: true,
-            addr,
-            size,
-            val,
-            event: self.events.len(),
-            float: self.prog().is_float(lv.ty),
-            field: None,
-            narrow: None,
-        });
+        let float = self.prog().is_float(lv.ty);
+        self.push_volatile(ctx, true, addr, size, val, float);
         Ok(())
     }
 
@@ -4970,6 +5036,7 @@ impl<'a> CExec<'a> {
             float: false,
             field: Some((field.0, field.1)),
             narrow: field.2,
+            half: 0,
         });
         val
     }

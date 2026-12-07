@@ -1943,6 +1943,237 @@ fn volatile_bitfield_narrow_store() {
     }
 }
 
+/// Volatile 64-bit integers (#73): an access is two word events, low and high, one right
+/// after the other in either order, made as one `ldrd` / `strd` (GCC on ARMv7-M / ARMv8-M
+/// Mainline) or two `ldr` / `str` (ARMv6-M; clang makes the high word first where GCC makes
+/// the low one first).  A missing word, the halves swapped, a read for a write, a word read
+/// twice and another volatile access between the halves are differences.  An atomic 64-bit
+/// access and a volatile `double` stay unsupported.
+#[test]
+fn volatile_64_bit() {
+    let src = corpus("vol64.c");
+    let split = ["atomic_counter", "read_double"];
+    for cc in [&GCC_M0, &GCC_M3, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                if split.contains(&&*f.name) {
+                    assert!(matches!(f.status, Status::Unsupported(_)), "{what}\n{}", describe(&r));
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                }
+            }
+        }
+    }
+    let ldrd: [(&str, &str, Edit); 5] = [
+        (
+            "the low word alone written",
+            "systick_set",
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    replace_nth(f, "strd\tr2, [r0, #16]", "str\tr2, [r0, #16]", 0)
+                })
+            }),
+        ),
+        (
+            "the halves written swapped",
+            "systick_set",
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    replace_nth(f, "strd\tr2, [r0, #16]", "strd\tr3, r2, [r0, #16]", 0)
+                })
+            }),
+        ),
+        (
+            "a read where the source writes",
+            "systick_set",
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    replace_nth(f, "strd\tr2, [r0, #16]", "ldrd\tr2, [r0, #16]", 0)
+                })
+            }),
+        ),
+        (
+            "the halves read swapped",
+            "systick_cycles",
+            Box::new(|t| {
+                in_function(t, "systick_cycles", |f| {
+                    replace_nth(f, "ldrd\tr0, [r3, #16]", "ldrd\tr1, r0, [r3, #16]", 0)
+                })
+            }),
+        ),
+        (
+            "the read of `ticks` between the words of the write of `cycles`",
+            "systick_tick",
+            Box::new(|t| {
+                in_function(t, "systick_tick", |f| {
+                    replace_nth(
+                        f,
+                        "strd\tr2, [r0, #16]\n\tldr\tr3, [r0, #24]\n",
+                        "str\tr2, [r0, #16]\n\tldr\tr1, [r0, #24]\n\tstr\tr3, [r0, #20]\n\tmov\tr3, r1\n",
+                        0,
+                    )
+                })
+            }),
+        ),
+    ];
+    let words: [(&str, &str, Edit); 7] = [
+        (
+            "the high word read after the interrupts are unmasked",
+            "systick_cycles_locked",
+            Box::new(|t| {
+                in_function(t, "systick_cycles_locked", |f| {
+                    let f = replace_nth(f, "\tldr\tr1, [r2, #20]\n", "", 0);
+                    replace_nth(&f, "msr primask, r3\n", "msr primask, r3\n\tldr\tr1, [r2, #20]\n", 0)
+                })
+            }),
+        ),
+        (
+            "the low word alone written",
+            "systick_set",
+            Box::new(|t| in_function(t, "systick_set", |f| replace_nth(f, "\tstr\tr3, [r0, #20]\n", "", 0))),
+        ),
+        (
+            "the halves written swapped",
+            "systick_set",
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    replace_nth(
+                        f,
+                        "str\tr2, [r0, #16]\n\tstr\tr3, [r0, #20]",
+                        "str\tr3, [r0, #16]\n\tstr\tr2, [r0, #20]",
+                        0,
+                    )
+                })
+            }),
+        ),
+        (
+            "a read where the source writes",
+            "systick_set",
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    replace_nth(f, "str\tr3, [r0, #20]", "ldr\tr3, [r0, #20]", 0)
+                })
+            }),
+        ),
+        (
+            "the low word read twice, the high one never",
+            "systick_cycles",
+            Box::new(|t| {
+                in_function(t, "systick_cycles", |f| {
+                    replace_nth(f, "ldr\tr1, [r3, #20]", "ldr\tr1, [r3, #16]", 0)
+                })
+            }),
+        ),
+        (
+            "the read of `ticks` between the words of the write of `cycles`",
+            "systick_tick",
+            Box::new(|t| {
+                in_function(t, "systick_tick", |f| {
+                    replace_nth(
+                        f,
+                        "str\tr3, [r0, #20]\n\tldr\tr3, [r0, #24]\n\tadds\tr3, r3, #1",
+                        "ldr\tr1, [r0, #24]\n\tstr\tr3, [r0, #20]\n\tadds\tr3, r1, #1",
+                        0,
+                    )
+                })
+            }),
+        ),
+        (
+            "the read of `ticks` between the words, the high one first",
+            "systick_tick",
+            Box::new(|t| {
+                in_function(t, "systick_tick", |f| {
+                    replace_nth(
+                        f,
+                        "str\tr2, [r0, #16]\n\tstr\tr3, [r0, #20]\n\tldr\tr3, [r0, #24]\n\tadds\tr3, r3, #1",
+                        "str\tr3, [r0, #20]\n\tldr\tr1, [r0, #24]\n\tstr\tr2, [r0, #16]\n\tadds\tr3, r1, #1",
+                        0,
+                    )
+                })
+            }),
+        ),
+    ];
+    // (Clang labels its functions with a comment: the patterns are unique in the file.)
+    let clang: [(&str, &str, Edit); 3] = [
+        (
+            "the halves written swapped",
+            "systick_set",
+            Box::new(|t| {
+                replace_nth(
+                    t,
+                    "str\tr3, [r0, #20]\n\tstr\tr2, [r0, #16]",
+                    "str\tr2, [r0, #20]\n\tstr\tr3, [r0, #16]",
+                    0,
+                )
+            }),
+        ),
+        (
+            "the halves read swapped",
+            "systick_cycles",
+            Box::new(|t| {
+                replace_nth(
+                    t,
+                    "ldr\tr1, [r0, #20]\n\tldr\tr0, [r0, #16]",
+                    "ldr\tr1, [r0, #16]\n\tldr\tr0, [r0, #20]",
+                    0,
+                )
+            }),
+        ),
+        (
+            "the read of `ticks` between the words of the write of `cycles`",
+            "systick_tick",
+            Box::new(|t| {
+                replace_nth(
+                    t,
+                    "adcs\tr4, r1\n\tstr\tr4, [r0, #20]\n\tldr\tr1, [r0, #24]",
+                    "adcs\tr4, r1\n\tldr\tr1, [r0, #24]\n\tstr\tr4, [r0, #20]",
+                    0,
+                )
+            }),
+        ),
+    ];
+    for (cc, mutants) in [
+        (&GCC_M33, ldrd.as_slice()),
+        (&GCC_M0, words.as_slice()),
+        (&CLANG_M0, clang.as_slice()),
+    ] {
+        if !have(cc) {
+            continue;
+        }
+        for (what, victim, edit) in mutants {
+            let r = check(&build_edited(cc, &src, &["-Os"], edit), &src);
+            assert!(
+                matches!(func(&r, victim).status, Status::Mismatch(_)),
+                "{} {:?}: {what}\n{}",
+                cc.name,
+                cc.flags,
+                describe(&r)
+            );
+        }
+    }
+    // The words of GCC's store made high first, as clang makes them: the same accesses.
+    if have(&GCC_M0) {
+        let edit = |t: &str| {
+            in_function(t, "systick_set", |f| {
+                replace_nth(
+                    f,
+                    "str\tr2, [r0, #16]\n\tstr\tr3, [r0, #20]",
+                    "str\tr3, [r0, #20]\n\tstr\tr2, [r0, #16]",
+                    0,
+                )
+            })
+        };
+        let r = check(&build_edited(&GCC_M0, &src, &["-Os"], edit), &src);
+        assert_eq!(func(&r, "systick_set").status, Status::Proved, "{}", describe(&r));
+    }
+}
+
 /// Compound literals outside functions (#49) are unnamed static objects: placed where the
 /// binary's copy of the object pointing to them points, or by the compiler's name for them,
 /// and compared like every other initialised object.  One inside a declaration's array bound

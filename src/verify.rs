@@ -5677,7 +5677,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let mut early_read = false;
                 if name == "dmb" {
                     let due = cx.volatile.iter().filter(|a| a.event <= k).count();
-                    let read_last = due > 0 && cx.volatile.get(due - 1).is_some_and(|a| !a.write);
+                    let read_last = due > 0 && cx.volatile.get(due - 1).is_some_and(|a| !a.write && a.half == 0);
                     let fits = match cx.events.get(k).filter(|ev| ev.asm.is_some()) {
                         Some(ev) if ev.name == "asm:dmb" => m.vol_pos == due,
                         Some(ev) if ev.name == crate::c::exec::FLEXIBLE_FENCE => {

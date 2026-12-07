@@ -639,6 +639,25 @@ says `(assuming volatile bit-field: an access to the byte or halfword of its con
 that holds it is the access to it ...)`. An access beside the field, a wider one, a
 missing or an extra one remain a `MISMATCH`, whose message names the rule.
 
+## Volatile 64-bit integers
+
+C leaves what constitutes an access to a volatile object to the implementation
+(6.7.3p7). On a 32-bit ARM core GCC and Clang access a volatile `uint64_t` or
+`int64_t` as two words: one `ldrd` / `strd` where the core has them (ARMv7-M,
+ARMv8-M Mainline; the architecture makes it two single-copy-atomic word
+accesses), or two `ldr` / `str`. GCC makes the low word first; Clang makes
+either one first (the high word first for a read or a plain store). So the
+source's access to one is two word events, at the object's address and four
+bytes above it, holding the low and the high half of the value, and the binary
+must make them one right after the other, in either order: no other volatile
+access and no call between them, each half read or written as the source
+does. Each half read is a value of its own (an interrupt may come between the
+words, as on the hardware). A missing half, a half written with the wrong
+value (the halves swapped), a read where the source writes, or another volatile
+access between the halves is a `MISMATCH`. A volatile `double` and an atomic
+access to a 64-bit object (which must be indivisible, and which these cores
+make by a call to `__atomic_load_8` and the like) remain `UNSUPPORTED`.
+
 ## Variadic functions
 
 Variadic functions follow the base procedure call standard: the variable

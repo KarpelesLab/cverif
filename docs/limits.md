@@ -69,8 +69,10 @@ link back.
   interface fits) and is a `MISMATCH` in its callers.
 - Variable-length arrays with more than one variable bound, and pointers to
   variable-length array types (see [below](#variable-length-arrays-and-alloca)).
-- Volatile objects wider than 32 bits (an access to one is not a single access
-  on this target).
+- Volatile objects wider than 32 bits other than 64-bit integers (a `double`,
+  structures), and atomic accesses to 64-bit objects. A volatile 64-bit
+  integer is supported as two word accesses (see
+  [how it works](how-it-works.md#volatile-64-bit-integers)).
 - A callee compared as a call that receives the address of a local is taken
   to keep that address unless its own source shows that it only reads and
   writes through it (a syntactic analysis that errs towards "kept"); a
