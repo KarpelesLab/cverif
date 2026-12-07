@@ -7115,8 +7115,19 @@ impl Lazy {
         // A block of the loop and an address of the binary that the two sides arrive at with
         // the same calls made, each time: best an address the binary jumped back to (the
         // last one first), with two arrivals seen to guess the relation from (`best_pair`).
+        // (Of the blocks that every cycle of the loop goes through, if there are any, as where
+        // the plans are made from path prefixes (`prefix_plan`): a block some cycle avoids,
+        // one side of a test in the body, is reached on the path at the same point as the
+        // join after it, but an execution that goes round the other way arrives at the
+        // binary's address, a join of its own, without arriving there.  MicroPython's
+        // `goto generic_binary_op`, where a type's `binary_op` that gives nothing and a type
+        // without one go on to the same test.  Only the order in which pairings are tried.)
+        let whole: Vec<usize> = (l.cands.iter().copied())
+            .filter(|&b| cycles_cut(job, chains, l, &[b]))
+            .collect();
+        let first = if whole.is_empty() { &l.cands } else { &whole };
         let taken = |b: usize, pc: u32| (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == pc);
-        let Some((_, pair)) = best_pair(&ex, &l.cands, 1, false, &taken) else {
+        let Some((_, pair)) = best_pair(&ex, first, 1, false, &taken) else {
             if debug {
                 eprintln!("  no cut point at {block:x}: no address arrived at with the same calls made");
             }
