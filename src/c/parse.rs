@@ -160,6 +160,13 @@ pub struct Parser<'a> {
     /// An attribute that lets the linker or other code see an object (`used`, `section`,
     /// `retain`, `alias`, ...) seen in the current declaration (see `Program::pinned`).
     pinned_seen: bool,
+    /// `packed` seen since last reset: in a member's declaration, that member is packed.
+    member_packed: bool,
+    /// `alias` or `weakref` seen in the current external declaration.
+    alias_seen: bool,
+    /// An attribute saying the function may be entered from code the source does not show
+    /// seen in the current external declaration (see `Parser::gnu_attr`).
+    entered_seen: bool,
 }
 
 /// Attributes that make an object visible to the linker or to code the unit does not show
@@ -582,6 +589,9 @@ pub(crate) fn parse_unit_filling(
         auto_fill,
         uninit_seen: false,
         pinned_seen: false,
+        member_packed: false,
+        alias_seen: false,
+        entered_seen: false,
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -741,6 +751,32 @@ impl<'a> Parser<'a> {
                     self.pos = save;
                     self.aligned = self.aligned.max(a?);
                 }
+                if self.is_kw("__attribute__") {
+                    // `__attribute__((a, b(args), ...))`: each attribute by its name.
+                    self.pos += 1;
+                    self.expect("(")?;
+                    self.expect("(")?;
+                    loop {
+                        if self.eat(")") {
+                            break;
+                        }
+                        if self.eat(",") {
+                            continue;
+                        }
+                        let Some(name) = self.tok().ident().cloned() else {
+                            if matches!(self.tok().tok, Tok::Eof) {
+                                return err(self.loc(), "unterminated attribute");
+                            }
+                            return err(self.loc(), format!("attribute expected, found '{}'", self.tok().text()));
+                        };
+                        self.gnu_attr(&mut packed, &format!("__attribute__(({name}))"))?;
+                        self.pos += 1;
+                        self.skip_attr_args()?;
+                    }
+                    self.expect(")")?;
+                    continue;
+                }
+                // An asm label or `_Alignas`: balanced parentheses.
                 self.pos += 1;
                 self.expect("(")?;
                 let mut depth = 1;
@@ -751,8 +787,10 @@ impl<'a> Parser<'a> {
                         depth -= 1;
                     } else if matches!(self.tok().tok, Tok::Eof) {
                         return err(self.loc(), "unterminated attribute");
-                    } else {
-                        self.gnu_attr_token(&mut packed)?;
+                    } else if let Tok::Str(b) = &self.tok().tok {
+                        // (An asm label: an object so named may be referred to by it.)
+                        let name: Rc<str> = String::from_utf8_lossy(b).into();
+                        self.prog.attr_names.insert(name);
                     }
                     self.pos += 1;
                 }
@@ -764,49 +802,193 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One token inside a GNU attribute (`__attribute__((...))`, or `[[gnu::...]]`): the
-    /// attributes the model depends on, by name.
-    fn gnu_attr_token(&mut self, packed: &mut bool) -> Res<()> {
-        if self.is_kw("packed") || self.is_kw("__packed__") {
-            *packed = true;
-        } else if self.is_kw("aligned") || self.is_kw("__aligned__") {
-            let mut a = 8;
-            if self.peek_at(1).is_punct("(") {
-                let save = self.pos;
-                self.pos += 2;
-                a = self.const_expr()? as u32;
-                self.pos = save;
+    /// At the `(` of an attribute's arguments, if there is one: past them.
+    fn skip_attr_args(&mut self) -> Res<()> {
+        if !self.is("(") {
+            return Ok(());
+        }
+        let open = self.loc();
+        let mut depth = 0;
+        loop {
+            if matches!(self.tok().tok, Tok::Eof) {
+                return err(open, "unterminated attribute");
             }
-            self.aligned = self.aligned.max(a);
-        } else if self.is_kw("may_alias") || self.is_kw("__may_alias__") {
-            self.prog.may_alias = true;
-        } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
-            self.noreturn_seen = true;
-        } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
-            self.gnu_inline_seen = true;
-        } else if self.is_kw("weak") || self.is_kw("__weak__") {
-            self.weak_seen = true;
-        } else if self.is_kw("naked") || self.is_kw("__naked__") {
-            self.naked_seen = true;
-        } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
-            self.returns_twice_seen = true;
-        } else if self.is_kw("cmse_nonsecure_call") || self.is_kw("__cmse_nonsecure_call__") {
-            self.nonsecure_seen = true;
-        } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
-            self.uninit_seen = true;
-        } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
-            self.secret_seen |= MARK_SECRET;
-        } else if self.is_kw("cverif_public") || self.is_kw("__cverif_public__") {
-            self.secret_seen |= MARK_PUBLIC;
-        } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
-            self.ct_seen = true;
-        } else if PINNING.iter().any(|a| self.is_kw(a)) {
+            if self.is("(") {
+                depth += 1;
+            } else if self.is(")") {
+                depth -= 1;
+            }
+            self.pos += 1;
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One GNU attribute (`__attribute__((name(args)))`, or `[[gnu::name(args)]]`), at its
+    /// name (`spelled` is how messages call it); its arguments, if any, follow.
+    ///
+    /// Every attribute GCC and clang know falls in one of three kinds:
+    ///
+    /// - Those the model represents: read here (`packed`, `aligned`, `may_alias`,
+    ///   `noreturn`, `weak`, `alias`, ...) and used where the declaration is.
+    /// - Those that change nothing a program does, which are dropped: they ask for or
+    ///   silence diagnostics, choose how code is placed, inlined or instrumented, or only
+    ///   let the compiler assume something the source does not say (`nonnull`, `pure`,
+    ///   `const`, `malloc`, `assume_aligned`, `returns_nonnull`, `leaf`, `assume`, ...).
+    ///   Such an assumption makes more programs undefined; the model, which does not make
+    ///   it, gives every one of those a meaning, so a binary that relied on it is reported
+    ///   as a difference, never proved against a meaning the program does not have.
+    /// - Those that change what the program means and that the model does not represent:
+    ///   a type of another size (`mode`, `vector_size`), code run at the end of a scope
+    ///   (`cleanup`), bytes in another order (`scalar_storage_order`), another calling
+    ///   convention (`transparent_union`, `pcs`), an object that is another's
+    ///   (`alias` on an object), an object the startup code does not initialise (`noinit`),
+    ///   or an optimisation option that changes the language (`optimize("wrapv")`).  They
+    ///   are refused, as is any attribute this list does not know: the declaration is then
+    ///   not read, and what depends on it is reported unsupported rather than verified
+    ///   against a meaning the program might not have.
+    fn gnu_attr(&mut self, packed: &mut bool, spelled: &str) -> Res<()> {
+        let loc = self.loc();
+        let Some(name) = self.tok().ident().cloned() else {
+            return err(loc, format!("attribute expected, found '{}'", self.tok().text()));
+        };
+        let name = name
+            .strip_prefix("__")
+            .and_then(|s| s.strip_suffix("__"))
+            .unwrap_or(&name);
+        // An attribute that lets the linker or other code see an object (see
+        // `Program::pinned`), and the strings among its arguments (the target of an `alias`
+        // or `weakref`, a section name...: an object so named may be referred to by it).
+        if PINNING.contains(&name) {
             self.pinned_seen = true;
-        } else if let Tok::Str(b) = &self.tok().tok {
-            // (The target of an `alias` or `weakref`, a section name...: an object so named
-            // may be referred to by it.)
-            let name: Rc<str> = String::from_utf8_lossy(b).into();
-            self.prog.attr_names.insert(name);
+        }
+        if self.peek_at(1).is_punct("(") {
+            let mut n = 1;
+            let mut depth = 0;
+            loop {
+                let t = self.peek_at(n).clone();
+                if t.is_punct("(") {
+                    depth += 1;
+                } else if t.is_punct(")") {
+                    depth -= 1;
+                } else if let Tok::Str(b) = &t.tok {
+                    let s: Rc<str> = String::from_utf8_lossy(b).into();
+                    self.prog.attr_names.insert(s);
+                }
+                if depth == 0 || matches!(t.tok, Tok::Eof) {
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let refuse = |why: &str| err(loc, format!("the attribute {spelled} is not modelled: {why}"));
+        match name {
+            "packed" => {
+                *packed = true;
+                self.member_packed = true;
+            }
+            "aligned" => {
+                let mut a = 8;
+                if self.peek_at(1).is_punct("(") {
+                    let save = self.pos;
+                    self.pos += 2;
+                    a = self.const_expr()? as u32;
+                    self.pos = save;
+                }
+                self.aligned = self.aligned.max(a);
+            }
+            "may_alias" => self.prog.may_alias = true,
+            "noreturn" => self.noreturn_seen = true,
+            "gnu_inline" => self.gnu_inline_seen = true,
+            "weak" => self.weak_seen = true,
+            "naked" => self.naked_seen = true,
+            "returns_twice" => self.returns_twice_seen = true,
+            "cmse_nonsecure_call" => self.nonsecure_seen = true,
+            "uninitialized" => self.uninit_seen = true,
+            "cverif_secret" => self.secret_seen |= MARK_SECRET,
+            "cverif_public" => self.secret_seen |= MARK_PUBLIC,
+            "cverif_constant_time" => self.ct_seen = true,
+            // Another name of a definition: a function's is modelled (see `CExec::alias_of`),
+            // an object's is refused where the declaration is read (`alias_seen`).
+            "alias" | "weakref" => self.alias_seen = true,
+            // The function may be entered from code the source does not show (assembly that
+            // names it, the startup code, the vector table, the non-secure state): its
+            // callers are not only those of the source (see `Program::entered_elsewhere`).
+            // Otherwise nothing changes.
+            "used" | "externally_visible" | "constructor" | "destructor" | "interrupt" | "isr"
+            | "cmse_nonsecure_entry" => self.entered_seen = true,
+            // An optimisation level, or an option that only chooses how code is generated;
+            // any other option may change the language (`wrapv`, `fast-math`,
+            // `no-strict-aliasing`, ...).
+            "optimize" => {
+                if self.peek_at(1).is_punct("(") {
+                    let mut n = 2;
+                    loop {
+                        let t = self.peek_at(n);
+                        if t.is_punct(")") {
+                            break;
+                        }
+                        let ok = match &t.tok {
+                            Tok::Punct(",") => true,
+                            Tok::Str(s) => {
+                                let s = String::from_utf8_lossy(s);
+                                let s = s.strip_prefix('-').unwrap_or(&s);
+                                let s = s.strip_prefix('f').unwrap_or(s);
+                                matches!(
+                                    s,
+                                    "O" | "O0"
+                                        | "O1"
+                                        | "O2"
+                                        | "O3"
+                                        | "Os"
+                                        | "Og"
+                                        | "Oz"
+                                        | "omit-frame-pointer"
+                                        | "no-omit-frame-pointer"
+                                        | "unroll-loops"
+                                        | "no-unroll-loops"
+                                        | "inline-functions"
+                                        | "no-inline-functions"
+                                        | "tree-loop-distribute-patterns"
+                                        | "no-tree-loop-distribute-patterns"
+                                )
+                            }
+                            Tok::Num(..) => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            return refuse(&format!(
+                                "the option '{}' may change what the program means",
+                                t.text()
+                            ));
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            // Diagnostics only.
+            "unused" | "maybe_unused" | "deprecated" | "unavailable" | "warning" | "error" | "format"
+            | "format_arg" | "nonstring" | "sentinel" | "warn_unused_result" | "nodiscard" | "designated_init"
+            | "access" | "fd_arg" | "fd_arg_read" | "fd_arg_write" | "null_terminated_string_arg"
+            | "tainted_args" | "warn_if_not_aligned" | "flag_enum" | "fallthrough" | "btf_decl_tag"
+            | "btf_type_tag" | "nodebug" | "artificial" | "no_icf" | "abi_tag"
+            // How code is inlined, placed, aligned or instrumented, and the symbol's linkage.
+            | "always_inline" | "noinline" | "noclone" | "noipa" | "flatten" | "hot" | "cold" | "minsize"
+            | "optnone" | "no_reorder" | "retain" | "section" | "visibility" | "symver" | "common"
+            | "nocommon" | "long_call" | "short_call" | "noplt" | "target" | "tls_model" | "dllimport"
+            | "dllexport" | "no_instrument_function" | "no_profile_instrument_function" | "no_sanitize"
+            | "no_sanitize_address" | "no_address_safety_analysis" | "no_sanitize_thread"
+            | "no_sanitize_undefined" | "no_sanitize_coverage" | "no_stack_protector" | "stack_protect"
+            | "no_stack_limit" | "no_split_stack" | "patchable_function_entry" | "zero_call_used_regs"
+            | "simd" | "musttail"
+            // Assumptions the compiler may make (see above).
+            | "const" | "pure" | "leaf" | "nothrow" | "malloc" | "alloc_size" | "alloc_align"
+            | "assume_aligned" | "returns_nonnull" | "nonnull" | "nonnull_if_nonzero" | "assume"
+            | "expected_throw" => {}
+            _ => {
+                return refuse("it may change what the program means");
+            }
         }
         Ok(())
     }
@@ -866,7 +1048,6 @@ impl<'a> Parser<'a> {
                 (None, strip(&first), at)
             };
             // The argument clause: balanced tokens in parentheses.
-            let args = self.pos;
             if self.is("(") {
                 let mut depth = 0;
                 loop {
@@ -895,19 +1076,10 @@ impl<'a> Parser<'a> {
                     "deprecated" | "fallthrough" | "maybe_unused" | "nodiscard" | "unsequenced" | "reproducible",
                 ) => {}
                 (None, "noreturn" | "_Noreturn") => self.noreturn_seen = true,
-                (Some("gnu"), "cleanup" | "vector_size" | "mode" | "scalar_storage_order" | "transparent_union") => {
-                    return err(loc, format!("the attribute [[{spelled}]] is not modelled"));
-                }
                 (Some("gnu"), _) => {
-                    // As inside `__attribute__((...))`: the name, then the tokens of its
-                    // arguments.
+                    // As inside `__attribute__((...))`.
                     self.pos = name_at;
-                    self.gnu_attr_token(packed)?;
-                    self.pos = args;
-                    while self.pos < end {
-                        self.gnu_attr_token(packed)?;
-                        self.pos += 1;
-                    }
+                    self.gnu_attr(packed, &format!("[[{spelled}]]"))?;
                 }
                 (
                     Some("clang"),
@@ -1031,8 +1203,10 @@ impl<'a> Parser<'a> {
 
     fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
         let outer_aligned = std::mem::take(&mut self.aligned);
+        let outer_packed = self.member_packed;
         let r = self.record_spec1(is_union);
         self.aligned = outer_aligned;
+        self.member_packed = outer_packed;
         r
     }
 
@@ -1085,9 +1259,9 @@ impl<'a> Parser<'a> {
         let mut run: Option<(u64, u64)> = None;
         let mut bit_runs: Vec<(u64, u64, u64)> = Vec::new();
         let mut anon: Vec<Anon> = Vec::new();
-        // (name, type, bit-field width)
+        // (name, type, bit-field width, alignment asked for, marks, packed itself)
         #[allow(clippy::type_complexity)]
-        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, u8)> = Vec::new();
+        let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, u8, bool)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
         // (`cverif_public` on a member: see `Field::public`.)
         let outer_marks = std::mem::take(&mut self.secret_seen);
@@ -1103,16 +1277,19 @@ impl<'a> Parser<'a> {
             }
             self.aligned = 0;
             self.secret_seen = 0;
+            self.member_packed = false;
             let (base, _) = self.declspec()?;
             if self.eat(";") {
                 // anonymous struct/union member
-                raw.push((None, base, None, self.aligned, self.secret_seen));
+                raw.push((None, base, None, self.aligned, self.secret_seen, self.member_packed));
                 continue;
             }
             let base_aligned = self.aligned;
             let base_marks = self.secret_seen;
+            let base_packed = self.member_packed;
             loop {
                 self.secret_seen = base_marks;
+                self.member_packed = base_packed;
                 let d = if self.is(":") {
                     None
                 } else {
@@ -1141,7 +1318,7 @@ impl<'a> Parser<'a> {
                 };
                 self.attrs()?;
                 if width.is_some() || name.is_some() {
-                    raw.push((name, fty, width, self.aligned, self.secret_seen));
+                    raw.push((name, fty, width, self.aligned, self.secret_seen, self.member_packed));
                 }
                 self.aligned = base_aligned;
                 if !self.eat(",") {
@@ -1156,7 +1333,10 @@ impl<'a> Parser<'a> {
         rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
         let (mut bits, mut size, mut align) = (0u64, 0u32, rec_aligned.max(1));
-        for (name, fty, width, faligned, marks) in raw {
+        for (name, fty, width, faligned, marks, member_packed) in raw {
+            // `packed` on the structure packs every member; on a member, that member (GCC:
+            // "the smallest possible alignment", one byte, or one bit for a bit-field).
+            let packed = packed || member_packed;
             let public = marks & MARK_PUBLIC != 0;
             let pointee_public = marks & MARK_PTR_PUBLIC != 0 && matches!(self.prog.ty(fty), Type::Ptr(_));
             if let Some(w) = width {
@@ -1805,6 +1985,9 @@ impl<'a> Parser<'a> {
         self.naked_seen = false;
         self.returns_twice_seen = false;
         self.pinned_seen = false;
+        self.alias_seen = false;
+        self.entered_seen = false;
+        self.aligned = 0;
         if self.is_asm_kw() {
             // File-scope asm: code or data the source defines in assembly.
             let loc = self.loc();
@@ -1840,6 +2023,7 @@ impl<'a> Parser<'a> {
                 );
             };
             if spec.typedef {
+                self.typedef_aligned(&d)?;
                 self.prog.typedefs.entry(name.clone()).or_default().insert(d.ty);
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
@@ -1889,6 +2073,9 @@ impl<'a> Parser<'a> {
                 }
                 if self.returns_twice_seen {
                     self.prog.returns_twice.insert(name.clone());
+                }
+                if self.entered_seen {
+                    self.prog.entered_elsewhere.insert(name.clone());
                 }
                 if self.naked_seen {
                     self.prog.naked.insert(name.clone());
@@ -2006,6 +2193,15 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
             } else {
+                if self.alias_seen {
+                    // The object is another one, under another name: what is stored in one
+                    // is read from the other, which the model, with an object of its own for
+                    // each declaration, would not see.
+                    return err(
+                        d.loc,
+                        format!("the attribute alias of the object '{name}' is not modelled"),
+                    );
+                }
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
                 if self.secret_seen & MARK_SECRET != 0 {
                     self.prog.secret_globals.insert(label.clone().unwrap_or(name.clone()));
@@ -2022,6 +2218,22 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(";")
+    }
+
+    /// A typedef declared with an alignment (`aligned`, `_Alignas`) other than its type's:
+    /// GCC gives the new type that alignment, which changes the layout of what holds it; the
+    /// model's types have their natural alignment, so it is refused.
+    fn typedef_aligned(&self, d: &Declarator) -> Res<()> {
+        if self.aligned != 0 && self.aligned != self.prog.align_of(d.ty) {
+            return err(
+                d.loc,
+                format!(
+                    "the attribute aligned({}) of a typedef is not modelled: it changes the layout of what holds the type",
+                    self.aligned
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Skip a brace-enclosed body.
@@ -2928,6 +3140,7 @@ impl<'a> Parser<'a> {
     fn local_decl(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
         self.uninit_seen = false;
         self.pinned_seen = false;
+        self.aligned = 0;
         let (base, spec) = self.declspec()?;
         let spec_uninit = std::mem::take(&mut self.uninit_seen);
         if self.eat(";") {
@@ -3033,6 +3246,7 @@ impl<'a> Parser<'a> {
                 }
             }
             if spec.typedef {
+                self.typedef_aligned(&d)?;
                 self.declare(name, Sym::Typedef(d.ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, None, ft, &spec, d.loc);

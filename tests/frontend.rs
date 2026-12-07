@@ -1346,3 +1346,68 @@ fn assertions_under_ndebug() {
         describe(&r)
     );
 }
+
+/// GNU attributes that change what a declaration means where the model does not represent
+/// that meaning are refused, by name, and so is an attribute the front end does not know: a
+/// unit declaring an object or a type with one is not read (a function with one in its body
+/// is unsupported, see `hww::gnu_attributes`).  Those that change nothing the program does
+/// are read and dropped.
+#[test]
+fn gnu_attributes_refused() {
+    let refused = [
+        ("typedef int i64 __attribute__((mode(DI)));\n", "mode"),
+        ("typedef unsigned char u8 __attribute__((__mode__(__QI__)));\n", "mode"),
+        ("typedef int v4 __attribute__((vector_size(16)));\n", "vector_size"),
+        (
+            "struct __attribute__((scalar_storage_order(\"big-endian\"))) be { unsigned v; };\n",
+            "scalar_storage_order",
+        ),
+        (
+            "typedef union __attribute__((transparent_union)) { int *i; long *l; } u;\n",
+            "transparent_union",
+        ),
+        ("int f(int) __attribute__((pcs(\"aapcs\")));\n", "pcs"),
+        ("int f(int a) __attribute__((optimize(\"wrapv\")));\n", "wrapv"),
+        (
+            "int f(int a) __attribute__((optimize(\"-ffast-math\")));\n",
+            "fast-math",
+        ),
+        ("int f(int a) __attribute__((optimize(\"Ofast\")));\n", "Ofast"),
+        ("int b;\nextern int a __attribute__((alias(\"b\")));\n", "alias"),
+        ("int x __attribute__((noinit));\n", "noinit"),
+        ("int x __attribute__((frobnicate));\n", "frobnicate"),
+        ("typedef int T __attribute__((aligned(8)));\n", "aligned(8)"),
+        (
+            "typedef struct { char c; } T __attribute__((aligned(4)));\n",
+            "aligned(4)",
+        ),
+        ("[[gnu::vector_size(8)]] typedef int v2;\n", "gnu::vector_size"),
+        ("int f(int a) __attribute__((overloadable));\n", "overloadable"),
+    ];
+    for (i, (text, name)) in refused.iter().enumerate() {
+        let path = tmp(&format!("gnu_attr_refused{i}.c"));
+        std::fs::write(&path, text).unwrap();
+        let Err(e) = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()) else {
+            panic!("accepted: {text}");
+        };
+        assert!(e.contains("is not modelled") && e.contains(name), "case {i}: {e}");
+    }
+    let accepted = "\
+        typedef int T8 __attribute__((aligned(4)));\n\
+        typedef struct { long long v; } W __attribute__((aligned(8)));\n\
+        struct __attribute__((packed, aligned(2))) p { char c; int x; };\n\
+        int f(int) __attribute__((pure, const, nonnull, leaf, nothrow, cold, hot, noinline, noclone, noipa));\n\
+        void *m(unsigned) __attribute__((malloc, alloc_size(1), assume_aligned(8), returns_nonnull, warn_unused_result));\n\
+        int pr(const char *, ...) __attribute__((format(printf, 1, 2), access(read_only, 1)));\n\
+        int g(int) __attribute__((weak, alias(\"h\")));\n\
+        int h(int a) __attribute__((section(\".text.h\"), used, visibility(\"hidden\"), optimize(\"Os\", \"-fno-omit-frame-pointer\")));\n\
+        int h(int a) { __attribute__((unused)) int t = a; switch (a) { case 1: a++; __attribute__((fallthrough)); default: break; } return a; }\n\
+        __attribute__((constructor(101), no_instrument_function, no_sanitize(\"address\"))) static void init(void) {}\n\
+        int x __attribute__((used, section(\".data.x\"), aligned(16), deprecated(\"no\")));\n\
+        [[gnu::always_inline]] static inline int sq(int a) { return a * a; }\n\
+        enum __attribute__((packed)) e { E1, E2 };\n";
+    let path = tmp("gnu_attr_accepted.c");
+    std::fs::write(&path, accepted).unwrap();
+    let prog = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap();
+    assert!(prog.funcs.iter().all(|f| f.unsupported.is_none()));
+}

@@ -4066,6 +4066,73 @@ fn c23_attributes() {
     }
 }
 
+/// GNU attributes: `packed` on one member packs that member, wherever it is written in the
+/// member's declaration (structures, bit-fields); a function declared `used` is verified for
+/// every argument, not only for those of the calls the source makes (code the source does
+/// not show may call it); attributes that change nothing the program does are dropped.  All
+/// are proved with GCC and clang; binaries built without one member's `packed` are
+/// differences, as is one where GCC specialised the `used` function for its callers.
+/// Attributes the model does not represent (`mode`, `cleanup`, one nobody knows) make the
+/// function unsupported, also when the binary was built as if they were not there: before,
+/// they were ignored, and such binaries were proved.
+#[test]
+fn gnu_attributes() {
+    let src = corpus("gnu_attrs.c");
+    let unmodelled = corpus("gnu_attrs_unmodelled.c");
+    for cc in [&GCC_M0, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 6, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=1"]), &src);
+            for f in &r.funcs {
+                if f.name.starts_with("member_") {
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{what} mutant 1\n{}",
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{what} mutant 1\n{}", describe(&r));
+                }
+            }
+            // (GCC specialises `helper` for the arguments of its calls when it is not `used`;
+            // clang and -O0 do not, and their code is then the same as with the attribute.)
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=2"]), &src);
+            let specialised = cc.name.contains("gcc") && opt != "-O0";
+            for f in &r.funcs {
+                if f.name == "helper" && specialised {
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{what} mutant 2\n{}",
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{what} mutant 2\n{}", describe(&r));
+                }
+            }
+            for m in ["-DMUTANT=0", "-DMUTANT=1"] {
+                let r = check(&build(cc, &unmodelled, &[opt, m]), &unmodelled);
+                assert_eq!(r.funcs.len(), 3, "{what} {m}\n{}", describe(&r));
+                for f in &r.funcs {
+                    assert!(
+                        matches!(&f.status, Status::Unsupported(m) if m.contains("is not modelled")),
+                        "{what} {m}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Designators that reach a bit-field through its structure (`.flags.a = x`, issue #93), and
 /// the initializers after a designation that reaches inside a member, which continue in that
 /// member (C11 6.7.9p17), in automatic and static objects, are proved with GCC and clang; a

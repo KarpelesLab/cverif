@@ -506,7 +506,10 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
-        taken: (0..n).map(|i| exported.get(i).copied().unwrap_or(false)).collect(),
+        // (Also one an attribute says is entered from code the source does not show.)
+        taken: (0..n)
+            .map(|i| exported.get(i).copied().unwrap_or(false) || prog.entered_elsewhere.contains(&prog.funcs[i].name))
+            .collect(),
         calls: Vec::new(),
         facts: HashSet::new(),
         caller: 0,

@@ -779,6 +779,10 @@ pub struct Program {
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.
     pub returns_twice: std::collections::HashSet<Rc<str>>,
+    /// Names of functions declared with an attribute saying they may be entered from code
+    /// the source does not show (`used`, `constructor`, `interrupt`, ...): their callers are
+    /// not only the calls of the source (see `callers`).
+    pub(crate) entered_elsewhere: std::collections::HashSet<Rc<str>>,
     /// `restrict`-qualified pointer parameters of function definitions: (function, parameter).
     pub restrict_params: std::collections::HashSet<(u32, u32)>,
     /// Names of functions declared `__attribute__((naked))`.
