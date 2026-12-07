@@ -138,7 +138,8 @@ searches) split the table further, and the `workphases` line ends, after ` | `, 
 how they went: `x0:b4217!+s0=B3/h7285` (short path: the blind search used 4217, `!` found a
 path that is all that is wanted, `~` one that goes round a loop; the steered search used 0;
 the path kept came from the blind (`B`) or the steered (`S`) search, with its score, or
-`none`; `h` the blind search's allowance), `a[48d2]events@8900` per plan attempted (the cut
+`none`; `h` the blind search's allowance), `alt7@9200` where the plans of the other
+search's path were added (how many), `a[48d2]events@8900` per plan attempted (the cut
 addresses, low 16 bits; the failure code or `ok`; the work when it ended) and
 `P@15507 Pevents@22899` for the stage that cuts at path prefixes.
 

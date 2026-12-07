@@ -206,14 +206,16 @@ impl<'g> Guide<'g> {
 enum Ended {
     /// A path wanted (`consider` said so).
     Done,
-    /// The paths tried, none wanted.
-    Tried,
+    /// The paths tried, none wanted; with the first that reached every goal and then ran
+    /// out of its allowance (its decisions and seed), if any.
+    Tried(Option<(Vec<bool>, u64)>),
 }
 
 /// Steered paths to `goals`, depth first over their open decisions, each passed to `consider`
 /// (with the seed it was sampled from) until it says the path is wanted.  At most `TRIES`
 /// paths, each with at most `cap` work, all together at most `share`.  An error when the
-/// function's budget ran out.
+/// function's budget ran out.  With `again`, that path alone (its decisions and seed, see
+/// `Ended::Tried`), run on from where its decisions end.
 #[allow(clippy::too_many_arguments)]
 fn steer_runs<'a>(
     ctx: &mut Ctx,
@@ -222,6 +224,7 @@ fn steer_runs<'a>(
     steer: &Steer,
     ctl: &SegCtl,
     (share, cap): (u64, u64),
+    again: Option<(Vec<bool>, u64)>,
     consider: &mut dyn FnMut(&mut Ctx, &SegEnd<'a>, u64) -> bool,
 ) -> Result<Ended, String> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
@@ -229,21 +232,25 @@ fn steer_runs<'a>(
     let what = what.join(" ");
     let saved = (ctx.work_limit, ctx.limits.max_depth);
     let w0 = ctx.work();
-    let mut tries: Vec<(Vec<bool>, usize)> = vec![(Vec::new(), 0)];
+    let (mut tries, fixed) = match again {
+        Some((d, seed)) => (vec![(d.clone(), d.len())], Some(seed)),
+        None => (vec![(Vec::new(), 0)], None),
+    };
     // (each branch tried the other way once)
     let mut flipped: HashSet<(usize, bool)> = HashSet::new();
     let mut runs = 0;
-    let mut out = Ok(Ended::Tried);
+    let mut capped = None;
+    let mut out = Ok(Ended::Tried(None));
     while let Some((decisions, from)) = tries.pop() {
         let used = ctx.work() - w0;
-        if runs >= TRIES || used >= share {
+        if runs >= TRIES || used >= share || (fixed.is_some() && runs > 0) {
             break;
         }
         runs += 1;
         ctx.limits.max_depth = DEPTH;
         ctx.decisions = decisions;
         ctx.steer_from = from;
-        let seed = SEED + runs as u64;
+        let seed = fixed.unwrap_or(SEED + runs as u64);
         let ctl = SegCtl {
             steer: Some(steer.clone()),
             ..ctl.clone()
@@ -261,10 +268,11 @@ fn steer_runs<'a>(
                 let reached = st.next == st.goals.len();
                 if debug {
                     eprintln!(
-                        "steered to {what}: reached {} of {}, {} decisions, work {}",
+                        "steered to {what}: reached {} of {}, {} decisions {taken:?} free {:?}, work {}",
                         st.next,
                         st.goals.len(),
                         taken.len(),
+                        ctx.free,
                         ctx.work() - w0
                     );
                 }
@@ -281,8 +289,9 @@ fn steer_runs<'a>(
             Err(Stop::Truncated(why)) if why != "branch depth limit" && why != crate::c::exec::SPIN => {
                 if debug {
                     eprintln!(
-                        "steered to {what}: {why} ({} decisions, work {}, {} terms, {:?} prover)",
+                        "steered to {what}: {why} ({} decisions {taken:?} free {:?}, work {}, {} terms, {:?} prover)",
                         taken.len(),
+                        ctx.free,
                         ctx.work() - w0,
                         ctx.tm.len(),
                         ctx.prover.counters()
@@ -290,27 +299,20 @@ fn steer_runs<'a>(
                 }
                 if saved.0 != u64::MAX && ctx.work() > saved.0 || why != "work limit" {
                     out = Err(why);
+                    break;
                 }
-                // (else this path's allowance)
+                // (else this path's allowance; one that reached every goal is kept, to be run
+                // on with more if no other path is wanted, see `steered`)
+                if ctx.goals_at.is_some() {
+                    capped = Some((taken, seed));
+                }
                 break;
             }
             Err(e) => {
                 if debug {
                     eprintln!("steered to {what}: {e:?}");
                 }
-                // A path that went wrong, or round a loop without end (a branch nothing steers
-                // went the input's way every time round, and the way out is not taken while
-                // it does): from the first decision of that kind after the goals were
-                // reached, else from its last one.
-                let free = |p: &usize| *p >= from && *p < taken.len();
-                let at = ctx
-                    .goals_at
-                    .and_then(|g| ctx.free.iter().copied().filter(free).find(|&p| p >= g));
-                at.or_else(|| ctx.free.iter().copied().rfind(free))
-                    .or_else(|| taken.len().checked_sub(1))
-                    .map(|p| (p, usize::MAX - p))
-                    .into_iter()
-                    .collect()
+                open_from(ctx, from, &taken)
             }
         };
         for (p, b) in open {
@@ -324,7 +326,26 @@ fn steer_runs<'a>(
     }
     ctx.limits.max_depth = saved.1;
     ctx.decisions.clear();
-    out
+    match out {
+        Ok(Ended::Tried(_)) => Ok(Ended::Tried(capped)),
+        out => out,
+    }
+}
+
+/// The decision a steered path that went wrong is tried again from, the other way: a path
+/// that went round a loop without end (a branch nothing steers went the input's way every
+/// time round, and the way out is not taken while it does): the first decision of that kind
+/// after the goals were reached, else its last one, else the path's last decision.
+fn open_from(ctx: &Ctx, from: usize, taken: &[bool]) -> Vec<(usize, usize)> {
+    let free = |p: &usize| *p >= from && *p < taken.len();
+    let at = ctx
+        .goals_at
+        .and_then(|g| ctx.free.iter().copied().filter(free).find(|&p| p >= g));
+    at.or_else(|| ctx.free.iter().copied().rfind(free))
+        .or_else(|| taken.len().checked_sub(1))
+        .map(|p| (p, usize::MAX - p))
+        .into_iter()
+        .collect()
 }
 
 /// Whole paths steered round the function's loops (those of functions it follows into too:
@@ -403,15 +424,36 @@ pub(super) fn steered<'a>(
         visits: long,
         ..Default::default()
     };
+    // (the first path that reached every goal and ran out of its allowance on its way to a
+    // return, with its goals)
+    let mut capped: Option<((Vec<bool>, u64), Steer)> = None;
     for (blocks, even) in sets {
         let left = share.saturating_sub(ctx.work() - w0);
         let Some(steer) = guide.steer(&blocks, rounds, true, even) else {
             continue;
         };
         // (one path at most a third of the share)
-        match steer_runs(ctx, job, pre, &steer, &ctl, (left, share / 3), consider)? {
+        match steer_runs(ctx, job, pre, &steer, &ctl, (left, share / 3), None, consider)? {
             Ended::Done => return Ok(true),
-            Ended::Tried => {}
+            Ended::Tried(c) => {
+                if capped.is_none() {
+                    capped = c.map(|c| (c, steer));
+                }
+            }
+        }
+    }
+    // None wanted, and a path went round the loops as wanted but cost more than its allowance
+    // after that (every way to a return goes through a copy whose length the input decides,
+    // say; how much that costs depends on what the solver can tell about the pointers, which
+    // depends on what it was asked before): that path again, run on from where it stopped,
+    // with half of what is left of the budget.  The samples' solver kept what it found on the
+    // way there, so it goes on about where it stopped.  Otherwise the blind search takes all
+    // that is left looking for what this path nearly is.  (Only which path is explored: it
+    // proves nothing, see the module comment.)
+    if let Some((again, steer)) = capped {
+        let left = ctx.work_limit.saturating_sub(ctx.work()) / 2;
+        if let Ended::Done = steer_runs(ctx, job, pre, &steer, &ctl, (left, left), Some(again), consider)? {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -432,9 +474,9 @@ pub(super) fn steered_prefix<'a>(
     let mut guide = Guide::new(job.prog, chains, job.fid)?;
     let steer = guide.steer(&[target], 2, false, false)?;
     let share = ctx.work_limit.saturating_sub(ctx.work()) / 4;
-    match steer_runs(ctx, job, pre, &steer, ctl, (share, share / 2), consider) {
+    match steer_runs(ctx, job, pre, &steer, ctl, (share, share / 2), None, consider) {
         Ok(Ended::Done) => Some(true),
-        Ok(Ended::Tried) => Some(false),
+        Ok(Ended::Tried(_)) => Some(false),
         Err(_) => None,
     }
 }

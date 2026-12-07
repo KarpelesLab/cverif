@@ -746,7 +746,12 @@ A function with loops of its own of which the first path explored never reaches 
 only that one (a table searched linearly when it is ordered and by hashing otherwise, the
 path going round the search) pairs that loop from a path found on the way that goes round
 it, so that the first plans cut every loop instead of unrolling that one until an attempt
-adds its cut point.  A round of an attempt
+adds its cut point.  The path is looked for twice over, blindly (every path up to some
+depth) and steered round the loops; where both find one, the plans of the other path are
+tried in turn with those of the path kept, ranked by how well each pairing's arrivals agree,
+so that which plans are tried does not depend on which of the two happened to find its path
+within its allowance.  A steered path that went round the loops and ran out of its
+allowance on its way to a return is run on with more where no other path was found.  A round of an attempt
 that has added a cut point (see above) proves nothing: its paths stop at their second arrival
 at that loop, and the next round explores them with the cut point.  In the first rounds of an
 attempt a step stops at its first refutation as well: the round changes the relation, the next

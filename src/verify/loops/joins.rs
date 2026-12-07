@@ -666,6 +666,7 @@ impl Sampling<'_> {
                             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                             asked: Default::default(),
                             others: Vec::new(),
+                            alt: None,
                         },
                         model,
                     ));
@@ -1719,6 +1720,7 @@ pub(super) fn join_cuts(
                 model: ex.model.clone(),
                 asked: Default::default(),
                 others: Vec::new(),
+                alt: None,
             };
             let ex = &ex;
             let pair = Pair {

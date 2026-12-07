@@ -2360,7 +2360,17 @@ struct Explored {
     /// steered path's input (see `explore_paths`, `replay`).
     #[allow(clippy::type_complexity)]
     others: Vec<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>,
+    /// The best path of the other part of the search (the steered paths where this one was
+    /// found blindly, or the other way round), if it found one round a loop: its branch
+    /// decisions, the targets of the binary's backward jumps on it, the block boundaries it
+    /// passed and the seed of a steered path's input (see `prove_loops`).
+    alt: Option<LoopPath>,
 }
+
+/// A path found round a loop, to be run again (`replay`): its branch decisions, the targets
+/// of the binary's backward jumps on it, the block boundaries it passed and the seed of a
+/// steered path's input.
+type LoopPath = (Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>);
 
 /// Where the blind search of `explore` stopped: the index of its depth, the decisions of the
 /// path to run next, the paths run at that depth, whether one was cut short by the depth, and
@@ -2421,6 +2431,10 @@ fn explore_paths(
     // of a steered path's input: see `search::sampled`)
     #[allow(clippy::type_complexity)]
     let mut best: Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = None;
+    // (the best of the blind search's paths and the best of the steered ones, apart: see
+    // `Explored::alt`)
+    #[allow(clippy::type_complexity)]
+    let mut best_by: [Option<(usize, LoopPath)>; 2] = [None, None];
     #[allow(clippy::type_complexity)]
     let mut per_loop: Vec<Option<(Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>> = vec![None; loops.len()];
     // A path that went to its end: kept if it is the best so far; true once it is all that
@@ -2500,6 +2514,18 @@ fn explore_paths(
         } else {
             twice * 2 + targets.len().min(want)
         };
+        let by = &mut best_by[usize::from(seed.is_some())];
+        if twice > 0 && new && by.as_ref().is_none_or(|b| score > b.0) {
+            *by = Some((
+                score,
+                (
+                    ctx.decisions[..ctx.pos].to_vec(),
+                    targets.clone(),
+                    leaders.clone(),
+                    seed,
+                ),
+            ));
+        }
         if twice > 0 && new && best.as_ref().is_none_or(|b| score > b.0) {
             let done = twice == loops.len() && if long { rounds >= 3 } else { targets.len() >= want };
             best = Some((score, ctx.decisions[..ctx.pos].to_vec(), targets, leaders, seed));
@@ -2666,8 +2692,14 @@ fn explore_paths(
             (d != decisions).then_some((i, d, back, leaders, seed))
         })
         .collect();
+    // (the other part's best, where it is another path: see `prove_loops`)
+    let alt = best_by[usize::from(seed.is_none())]
+        .take()
+        .map(|b| b.1)
+        .filter(|b| b.0 != decisions);
     let mut ex = replay(ctx, job, chains, pre, &watch, decisions, back, &mut targets, seed)?;
     ex.others = others;
+    ex.alt = alt;
     Ok(ex)
 }
 
@@ -2790,6 +2822,7 @@ fn replay(
         model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
         asked: Default::default(),
         others: Vec::new(),
+        alt: None,
     })
 }
 
@@ -2996,6 +3029,7 @@ fn explore_prefix_paths(
             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
             asked: Default::default(),
             others: Vec::new(),
+            alt: None,
         };
         if sample || best_pair(&ex, &loops[li].cands, 1, true, &|_, _| false).is_some_and(|b| b.0.0 >= 2) {
             return Some(ex);
@@ -7129,6 +7163,7 @@ impl Lazy {
                     model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                     asked: Default::default(),
                     others: Vec::new(),
+                    alt: None,
                 }
             }
             e => {
@@ -7228,6 +7263,7 @@ impl Lazy {
             model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
             asked: Default::default(),
             others: Vec::new(),
+            alt: None,
         };
         let pair = Pair {
             block,
@@ -7750,6 +7786,7 @@ fn explore_from(
                 model: ctx.ub.iter().filter(|u| ctx.model.contains(u)).copied().collect(),
                 asked: Default::default(),
                 others: Vec::new(),
+                alt: None,
             });
         }
         back = end.m.back_targets.iter().copied().filter(within).collect();
@@ -9098,6 +9135,21 @@ fn callee_with_loop<'p>(
 /// Candidate pairings for loop `l`: a cut block of the source with a machine address that was
 /// reached about as often on the explored path, best first.
 fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, stage: usize) -> Vec<Pair> {
+    let pairs = loop_pairs_scored(ctx, job, ex, l, plain, stage);
+    pairs.into_iter().map(|p| p.1).collect()
+}
+
+/// `loop_pairs` with the rank of each pairing (lower first): how well the counts of
+/// arrivals and the events at them agree, whether the address is a loop head of the binary,
+/// and the like, read off the path alone.  Pairings of different paths compare by it.
+fn loop_pairs_scored(
+    ctx: &mut Ctx,
+    job: &Job,
+    ex: &Explored,
+    l: &CLoop,
+    plain: bool,
+    stage: usize,
+) -> Vec<(usize, Pair)> {
     let mut pairs: Vec<(usize, Pair)> = Vec::new();
     // (see `out_of_step`)
     let mut prover = crate::bv::Prover::new();
@@ -9212,7 +9264,7 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("loop head {} pairs {:x?}", l.head, pairs);
     }
-    pairs.into_iter().map(|p| p.1).collect()
+    pairs
 }
 
 /// How far apart the stores into objects of dynamic size (`alloca` blocks, variable-length
@@ -9639,6 +9691,150 @@ fn share_bounds(cuts: &mut [Cut]) {
     }
 }
 
+/// The plans of cut points to attempt from the pairings `by_loop` of each loop with the
+/// binary, found on the path `ex` (with `side`, some of them on other paths, see
+/// `prove_loops`): one loop at a time, then several together, the likeliest first.  With
+/// `plain`, from the first (short) path explored.  (Only which cut points are tried and in
+/// what order: each plan is checked as every other.)
+#[allow(clippy::too_many_arguments)]
+fn plans_of(
+    job: &Job,
+    chains: &Chains,
+    ex: &Explored,
+    loops: &[CLoop],
+    by_loop: &[Vec<Pair>],
+    side: bool,
+    plain: bool,
+) -> Vec<Vec<Pair>> {
+    let per_loop: Vec<Vec<Pair>> = by_loop.iter().filter(|p| !p.is_empty()).cloned().collect();
+    // One loop at a time first, then all loops together.
+    let mut plans: Vec<Vec<Pair>> = per_loop.iter().flatten().map(|&p| vec![p]).collect();
+    if plain {
+        // A loop the binary has several copies of the head of.
+        for l in loops {
+            plans.extend(group_plans(ex, l));
+        }
+    }
+    if per_loop.len() >= 2 && plain {
+        // With several loops, the likeliest cut of each together comes first: a loop
+        // without a cut point can only be unrolled.
+        // (the likeliest of each whose address and block no earlier loop took)
+        let mut first: Vec<Pair> = Vec::new();
+        for pairs in &per_loop {
+            if let Some(&p) = pairs
+                .iter()
+                .find(|p| first.iter().all(|q| q.pc != p.pc && q.block != p.block))
+            {
+                first.push(p);
+            }
+        }
+        let leading = first.len() == per_loop.len();
+        // (The same with the innermost loops choosing first, and without a loop all
+        // of whose cycles go through a block they took: the outer loop of a worklist
+        // that the path explored left at its first test takes the address of the
+        // loop inside it, which then takes that of the next, and so on.  Only where
+        // to cut: the plan is checked as every other.)
+        let mut order: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
+        order.sort_by_key(|&i| loops[i].inside.len());
+        let mut inner: Vec<Pair> = Vec::new();
+        let mut whole = true;
+        for i in order {
+            let blocks: Vec<usize> = inner.iter().map(|p| p.block).collect();
+            if cycles_cut(job, chains, &loops[i], &blocks) {
+                continue;
+            }
+            match by_loop[i]
+                .iter()
+                .find(|p| inner.iter().all(|q| q.pc != p.pc && q.block != p.block))
+            {
+                Some(&p) => inner.push(p),
+                None => whole = false,
+            }
+        }
+        let mut front = 0;
+        if leading {
+            plans.insert(0, first.clone());
+            front += 1;
+        }
+        // (Only where it pairs a loop otherwise: without a loop of the other alone, it
+        // is that plan with a loop the step must go round without a cut point.)
+        let same = |a: &[Pair], b: &[Pair]| a.len() == b.len() && a.iter().all(|p| b.contains(p));
+        if whole && !inner.is_empty() && !(leading && inner.iter().all(|p| first.contains(p))) {
+            plans.retain(|p| !same(p, &inner));
+            plans.insert(0, inner);
+            front += 1;
+        }
+        // Loops that are copies of one another (the same loop written several times
+        // over, one after the other): the right cut of each is at the same block of
+        // its body, at an address of the same kind, which the combinations below,
+        // truncated, reach only for the first two pairings of the first loop.  So
+        // with three loops or more, all with as many cut blocks, for each of the
+        // first loop's likeliest pairings, the best-ranked pairing of every other
+        // loop like it (its block in the same place among the loop's cut blocks, its
+        // address the target of a backward jump or not as that one's), right after
+        // the likeliest plans.  (gcc -O2 makes `for (j = n - 1; j >= 0; j--)` loops
+        // tested at the bottom, where the loop test before the store, which ranks
+        // first, goes with the source's block after it; gcc -Os tests the last loop
+        // at the target of its backward jump, which ranks first there.  Only where to
+        // cut: the plan is checked as every other.)
+        let mine: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
+        let width = mine.first().map_or(0, |&i| loops[i].cands.len());
+        if mine.len() >= 3 && mine.iter().all(|&i| loops[i].cands.len() == width) {
+            let kind = |i: usize, p: &Pair| {
+                let place = loops[i].cands.iter().position(|&b| b == p.block);
+                (place, ex.back.contains(&p.pc), p.lead, p.ratio, p.sync)
+            };
+            for t in by_loop[mine[0]].iter().take(4) {
+                let want = kind(mine[0], t);
+                let mut diag: Vec<Pair> = Vec::new();
+                for &i in &mine {
+                    if let Some(&p) = by_loop[i]
+                        .iter()
+                        .find(|p| kind(i, p) == want && diag.iter().all(|q| q.pc != p.pc && q.block != p.block))
+                    {
+                        diag.push(p);
+                    }
+                }
+                if diag.len() == mine.len() && !plans[..front].iter().any(|p| same(p, &diag)) {
+                    plans.retain(|p| !same(p, &diag));
+                    plans.insert(front, diag);
+                    front += 1;
+                }
+            }
+        }
+        let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
+        for pairs in &per_loop {
+            let mut next = Vec::new();
+            for c in &combos {
+                for &p in pairs.iter().take(4) {
+                    if c.iter().any(|q: &Pair| q.pc == p.pc) {
+                        continue;
+                    }
+                    let mut c = c.clone();
+                    c.push(p);
+                    next.push(c);
+                }
+            }
+            combos = next;
+            combos.truncate(24);
+        }
+        if side || loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
+            // (Loops of callees are mostly inside the function's own, or the other way
+            // round: one loop alone is unrolled in the other, without end.  A loop
+            // paired from another path is one the path explored does not go round,
+            // which a plan without it has to unroll, query by query, until it is cut
+            // (see `Lazy`).)
+            let lone = plans.len() - usize::from(leading);
+            let tail: Vec<Vec<Pair>> = plans.drain(plans.len() - lone..).collect();
+            plans.extend(combos);
+            plans.extend(tail);
+        } else {
+            plans.extend(combos);
+        }
+    }
+    plans
+}
+
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
 fn prove_loops(
     ctx: &mut Ctx,
@@ -9684,7 +9880,7 @@ fn prove_loops(
             ctx.prof_enter(|| format!("explore{stage}"));
             let ex = explore(ctx, job, chains, pre, &loops, range, depths, &[], stage == 1);
             ctx.prof_exit();
-            let ex = match ex {
+            let mut ex = match ex {
                 Ok(ex) => ex,
                 Err(f) => {
                     note(f, &mut worst);
@@ -9697,10 +9893,12 @@ fn prove_loops(
             // was reached about as often on the explored path.  (On the long path the ordinary
             // pairings come after the unrolled ones: a loop entered by a forward jump at its
             // test that the short path passed only once is gone round on the long one.)
-            let mut by_loop: Vec<Vec<Pair>> = loops
+            // (with the rank of each, see `loop_pairs_scored`)
+            let mut scored: Vec<Vec<(usize, Pair)>> = loops
                 .iter()
-                .map(|l| loop_pairs(ctx, job, &ex, l, true, stage))
+                .map(|l| loop_pairs_scored(ctx, job, &ex, l, true, stage))
                 .collect();
+            let mut by_loop: Vec<Vec<Pair>> = scored.iter().map(|v| v.iter().map(|p| p.1).collect()).collect();
             let by_loop0 = by_loop.clone();
             // A loop the path explored does not reach (a hash table's probe loop, where the
             // path went round the linear search of the ordered table instead): its pairings
@@ -9742,140 +9940,16 @@ fn prove_loops(
                 let r = replay(ctx, job, chains, pre, &watch, d, back, &mut targets, seed);
                 ctx.no_compare = false;
                 if let Ok(e) = r {
-                    let pairs = loop_pairs(ctx, job, &e, &loops[i], true, stage);
+                    let pairs = loop_pairs_scored(ctx, job, &e, &loops[i], true, stage);
                     if !pairs.is_empty() {
-                        by_loop[i] = pairs;
+                        by_loop[i] = pairs.iter().map(|p| p.1).collect();
+                        scored[i] = pairs;
                         side.push((i, e));
                     }
                 }
             }
-            let per_loop: Vec<Vec<Pair>> = by_loop.iter().filter(|p| !p.is_empty()).cloned().collect();
-            // One loop at a time first, then all loops together.
-            let mut plans: Vec<Vec<Pair>> = per_loop.iter().flatten().map(|&p| vec![p]).collect();
-            if plain {
-                // A loop the binary has several copies of the head of.
-                for l in &loops {
-                    plans.extend(group_plans(&ex, l));
-                }
-            }
-            if per_loop.len() >= 2 && plain {
-                // With several loops, the likeliest cut of each together comes first: a loop
-                // without a cut point can only be unrolled.
-                // (the likeliest of each whose address and block no earlier loop took)
-                let mut first: Vec<Pair> = Vec::new();
-                for pairs in &per_loop {
-                    if let Some(&p) = pairs
-                        .iter()
-                        .find(|p| first.iter().all(|q| q.pc != p.pc && q.block != p.block))
-                    {
-                        first.push(p);
-                    }
-                }
-                let leading = first.len() == per_loop.len();
-                // (The same with the innermost loops choosing first, and without a loop all
-                // of whose cycles go through a block they took: the outer loop of a worklist
-                // that the path explored left at its first test takes the address of the
-                // loop inside it, which then takes that of the next, and so on.  Only where
-                // to cut: the plan is checked as every other.)
-                let mut order: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
-                order.sort_by_key(|&i| loops[i].inside.len());
-                let mut inner: Vec<Pair> = Vec::new();
-                let mut whole = true;
-                for i in order {
-                    let blocks: Vec<usize> = inner.iter().map(|p| p.block).collect();
-                    if cycles_cut(job, chains, &loops[i], &blocks) {
-                        continue;
-                    }
-                    match by_loop[i]
-                        .iter()
-                        .find(|p| inner.iter().all(|q| q.pc != p.pc && q.block != p.block))
-                    {
-                        Some(&p) => inner.push(p),
-                        None => whole = false,
-                    }
-                }
-                let mut front = 0;
-                if leading {
-                    plans.insert(0, first.clone());
-                    front += 1;
-                }
-                // (Only where it pairs a loop otherwise: without a loop of the other alone, it
-                // is that plan with a loop the step must go round without a cut point.)
-                let same = |a: &[Pair], b: &[Pair]| a.len() == b.len() && a.iter().all(|p| b.contains(p));
-                if whole && !inner.is_empty() && !(leading && inner.iter().all(|p| first.contains(p))) {
-                    plans.retain(|p| !same(p, &inner));
-                    plans.insert(0, inner);
-                    front += 1;
-                }
-                // Loops that are copies of one another (the same loop written several times
-                // over, one after the other): the right cut of each is at the same block of
-                // its body, at an address of the same kind, which the combinations below,
-                // truncated, reach only for the first two pairings of the first loop.  So
-                // with three loops or more, all with as many cut blocks, for each of the
-                // first loop's likeliest pairings, the best-ranked pairing of every other
-                // loop like it (its block in the same place among the loop's cut blocks, its
-                // address the target of a backward jump or not as that one's), right after
-                // the likeliest plans.  (gcc -O2 makes `for (j = n - 1; j >= 0; j--)` loops
-                // tested at the bottom, where the loop test before the store, which ranks
-                // first, goes with the source's block after it; gcc -Os tests the last loop
-                // at the target of its backward jump, which ranks first there.  Only where to
-                // cut: the plan is checked as every other.)
-                let mine: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
-                let width = mine.first().map_or(0, |&i| loops[i].cands.len());
-                if mine.len() >= 3 && mine.iter().all(|&i| loops[i].cands.len() == width) {
-                    let kind = |i: usize, p: &Pair| {
-                        let place = loops[i].cands.iter().position(|&b| b == p.block);
-                        (place, ex.back.contains(&p.pc), p.lead, p.ratio, p.sync)
-                    };
-                    for t in by_loop[mine[0]].iter().take(4) {
-                        let want = kind(mine[0], t);
-                        let mut diag: Vec<Pair> = Vec::new();
-                        for &i in &mine {
-                            if let Some(&p) = by_loop[i]
-                                .iter()
-                                .find(|p| kind(i, p) == want && diag.iter().all(|q| q.pc != p.pc && q.block != p.block))
-                            {
-                                diag.push(p);
-                            }
-                        }
-                        if diag.len() == mine.len() && !plans[..front].iter().any(|p| same(p, &diag)) {
-                            plans.retain(|p| !same(p, &diag));
-                            plans.insert(front, diag);
-                            front += 1;
-                        }
-                    }
-                }
-                let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
-                for pairs in &per_loop {
-                    let mut next = Vec::new();
-                    for c in &combos {
-                        for &p in pairs.iter().take(4) {
-                            if c.iter().any(|q: &Pair| q.pc == p.pc) {
-                                continue;
-                            }
-                            let mut c = c.clone();
-                            c.push(p);
-                            next.push(c);
-                        }
-                    }
-                    combos = next;
-                    combos.truncate(24);
-                }
-                if !side.is_empty() || loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
-                    // (Loops of callees are mostly inside the function's own, or the other way
-                    // round: one loop alone is unrolled in the other, without end.  A loop
-                    // paired from another path is one the path explored does not go round,
-                    // which a plan without it has to unroll, query by query, until it is cut
-                    // (see `Lazy`).)
-                    let lone = plans.len() - usize::from(leading);
-                    let tail: Vec<Vec<Pair>> = plans.drain(plans.len() - lone..).collect();
-                    plans.extend(combos);
-                    plans.extend(tail);
-                } else {
-                    plans.extend(combos);
-                }
-            }
-            if plans.is_empty() {
+            let plans = plans_of(job, chains, &ex, &loops, &by_loop, !side.is_empty(), plain);
+            if plans.is_empty() && ex.alt.is_none() {
                 let f = Failure::new(
                     "no-cut-pair",
                     "no address of the binary is reached as often as a loop head of the source, with the same calls made",
@@ -9883,8 +9957,74 @@ fn prove_loops(
                 );
                 note(f, &mut worst);
             }
-            plans.retain(|p| !tried.contains(p));
-            for plan in plans.into_iter().take(64) {
+            // (each plan with whether it is from the other part's path, see below)
+            let mut plans: Vec<(Vec<Pair>, bool)> = (plans.into_iter())
+                .filter(|p| !tried.contains(p))
+                .take(64)
+                .map(|p| (p, false))
+                .collect();
+            // The best path of the other part of the search (`Explored::alt`): its plans in
+            // turn with those of the path explored, from the second attempt on.  Which of the
+            // two scores better depends on which path each part happens to find within its
+            // allowance, and the pairings of one path may all be wrong where the other's are
+            // right (a path round both of `str_rsplit`'s loops, found blindly, on which the
+            // binary passes its inner loop's head once; the steered one round the inner loop
+            // three times): the proof must not depend on which it was.  (Only which cut points
+            // are tried: each plan is checked as every other.)
+            let mut alt = ex.alt.take();
+            let mut alt_ex: Option<Explored> = None;
+            let mut k = 0;
+            loop {
+                if (k > 0 || plans.is_empty())
+                    && let Some((d, back, mut targets, seed)) = alt.take()
+                    && ctx.check_deadline().is_ok()
+                {
+                    ctx.no_compare = true;
+                    let r = replay(ctx, job, chains, pre, &watch, d, back, &mut targets, seed);
+                    ctx.no_compare = false;
+                    if let Ok(e) = r {
+                        let alt_scored: Vec<Vec<(usize, Pair)>> = loops
+                            .iter()
+                            .map(|l| loop_pairs_scored(ctx, job, &e, l, true, stage))
+                            .collect();
+                        let by_alt: Vec<Vec<Pair>> =
+                            alt_scored.iter().map(|v| v.iter().map(|p| p.1).collect()).collect();
+                        let more = plans_of(job, chains, &e, &loops, &by_alt, false, plain);
+                        let more: Vec<Vec<Pair>> = (more.into_iter())
+                            .filter(|p| !tried.contains(p) && !plans.iter().any(|q| q.0 == *p))
+                            .take(64)
+                            .collect();
+                        crate::workprof::note(|| format!("alt{}@{}", more.len(), ctx.work()));
+                        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                            eprintln!("plans from the other path: {more:x?}");
+                        }
+                        // (merged by the rank of their pairings: a plan of one loop of the
+                        // other path before those of this one that rank lower, a plan of
+                        // several loops ranking as its least likely pairing; those of several
+                        // loops of the other path after all)
+                        let rank = |scored: &[Vec<(usize, Pair)>], plan: &[Pair]| {
+                            let of = |p: &Pair| scored.iter().flatten().filter(|x| x.1 == *p).map(|x| x.0).min();
+                            plan.iter().map(of).try_fold(0, |m, r| Some(m.max(r?)))
+                        };
+                        let (mut singles, multis): (Vec<Vec<Pair>>, Vec<Vec<Pair>>) =
+                            more.into_iter().partition(|p| p.len() == 1);
+                        singles.sort_by_key(|p| rank(&alt_scored, p).unwrap_or(usize::MAX));
+                        let mut singles = singles.into_iter().peekable();
+                        for (p, a) in plans.split_off(k) {
+                            let r = rank(&scored, &p).unwrap_or(usize::MAX);
+                            while let Some(q) = singles.next_if(|q| rank(&alt_scored, q).unwrap_or(usize::MAX) < r) {
+                                plans.push((q, true));
+                            }
+                            plans.push((p, a));
+                        }
+                        plans.extend(singles.chain(multis).map(|q| (q, true)));
+                        alt_ex = Some(e);
+                    }
+                }
+                let Some((plan, from_alt)) = plans.get(k).cloned() else {
+                    break;
+                };
+                k += 1;
                 tried.push(plan.clone());
                 if let Err(e) = ctx.check_deadline() {
                     let w = match e {
@@ -9902,9 +10042,12 @@ fn prove_loops(
                 for (id, &pair) in plan.iter().enumerate() {
                     let group: Vec<u32> = plan.iter().filter(|q| q.block == pair.block).map(|q| q.pc).collect();
                     // (a pairing taken from another path is built from that path)
-                    let from = (side.iter())
-                        .find(|(i, _)| by_loop[*i].contains(&pair))
-                        .map_or(&ex, |(_, e)| e);
+                    let from = match &alt_ex {
+                        Some(e) if from_alt => e,
+                        _ => (side.iter())
+                            .find(|(i, _)| by_loop[*i].contains(&pair))
+                            .map_or(&ex, |(_, e)| e),
+                    };
                     let Some(cut) = build_cut(ctx, job, chains, from, id, pair, &group) else {
                         break;
                     };
@@ -10089,7 +10232,12 @@ fn prove_loops(
             });
             match r {
                 Ok(proof) => return Some(proof),
-                Err(e) => note(e, &mut worst),
+                Err(e) => {
+                    if debug {
+                        eprintln!("loop proof resumed failed: {e:?}");
+                    }
+                    note(e, &mut worst)
+                }
             }
             allow(ctx);
         }
