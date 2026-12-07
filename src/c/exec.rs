@@ -3297,6 +3297,19 @@ pub(crate) fn outside_value(ctx: &mut Ctx, a: T, size: u8, before: T, after: T, 
 
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
+/// The most ordinary accesses `CExec::plain_terms` keeps.
+const MAX_PLAIN_TERMS: usize = 64;
+
+/// Does one of the ordinary accesses `plain` (see `CExec::plain_terms`) cover the `size` bytes
+/// at `addr`?  Decided on the terms: the same base at a constant offset.
+pub(crate) fn covers(ctx: &mut Ctx, plain: &[(T, u32, bool)], addr: T, size: u32) -> bool {
+    (plain.iter()).any(|&(pa, ps, _)| {
+        ctx.tm.const_diff(addr, pa).is_some_and(|d| {
+            let d = d as u32 as i32 as i64;
+            d >= 0 && d + size as i64 <= ps as i64
+        })
+    })
+}
 
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
@@ -3466,6 +3479,14 @@ pub struct CExec<'a> {
     /// by nothing else so far.
     borrowing: Vec<T>,
     plain: Vec<(T, u32)>,
+    /// Accesses through ordinary (non-volatile) lvalues to world memory on this path, at any
+    /// address: (address, size, a store).  At most `MAX_PLAIN_TERMS` (see `plain_terms`).
+    plain_terms: Vec<(T, u32, bool)>,
+    /// The last volatile store, if it was not made in memory, with `world_mark` right after
+    /// it (see `catch_up_volatile`).
+    vol_pending: Option<(usize, (u64, u64, u64, usize))>,
+    /// Loads made so far from memory outside the locals.
+    world_loads: u64,
     access_seq: u64,
     /// Loads made so far (see `activity`).
     loads: u64,
@@ -4058,6 +4079,10 @@ pub struct VolAccess {
     /// a volatile 64-bit integer, made as two word accesses (see `CExec::volatile_size`):
     /// the low word comes first in the list, and the binary may make them in either order.
     pub half: u8,
+    /// A store to an object the source also accesses through an ordinary lvalue, which is
+    /// therefore not defined volatile: the store gives it its value in memory, on both sides
+    /// (see `CExec::volatile_write`).
+    pub ordinary: bool,
 }
 
 /// Functions that may return a second time, besides those declared `returns_twice`: the
@@ -4170,6 +4195,9 @@ impl<'a> CExec<'a> {
             pending_borrow: Vec::new(),
             borrowing: Vec::new(),
             plain: Vec::new(),
+            plain_terms: Vec::new(),
+            vol_pending: None,
+            world_loads: 0,
             access_seq: 0,
             loads: 0,
             pre: Vec::new(),
@@ -4258,6 +4286,9 @@ impl<'a> CExec<'a> {
     /// of its ways kept apart (see `Ctx::indet_join`).
     fn read_raw(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
         self.loads += 1;
+        if ctx.region(addr).is_none() {
+            self.world_loads += 1;
+        }
         let env = self.env;
         let epoch = self.mem.epoch;
         let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
@@ -4545,6 +4576,10 @@ impl<'a> CExec<'a> {
         if ctx.tm.as_const(addr).is_some() && !self.plain.contains(&(addr, size)) {
             self.plain.push((addr, size));
         }
+        if self.plain_terms.len() < MAX_PLAIN_TERMS && !self.plain_terms.contains(&(addr, size, store)) {
+            self.plain_terms.push((addr, size, store));
+        }
+        self.catch_up_volatile(ctx, addr, size);
         let p = self.prog();
         self.access_seq += 1;
         let x = Access {
@@ -4684,6 +4719,63 @@ impl<'a> CExec<'a> {
             .iter()
             .filter_map(|&(a, n)| Some((ctx.tm.as_const(a)? as u32, n)))
             .collect()
+    }
+
+    /// Mark the source's volatile store `k` (with the high word of a 64-bit one) a store to
+    /// ordinary memory, and make it there.
+    fn volatile_ordinary(&mut self, ctx: &mut Ctx, k: usize) {
+        let a = self.volatile[k].clone();
+        let (size, val) = if a.half == 1 {
+            let hi = self.volatile[k + 1].val;
+            self.volatile[k + 1].ordinary = true;
+            (8, ctx.tm.concat(hi, a.val))
+        } else {
+            (a.size, a.val)
+        };
+        self.volatile[k].ordinary = true;
+        ctx.mem_write_typed(&mut self.mem, a.addr, size, val, a.float);
+    }
+
+    /// What world memory has seen so far on this path: accesses noted, loads from it, stores
+    /// to it, calls.  (A local's own memory is apart from the store's object.)
+    fn world_mark(&self) -> (u64, u64, u64, usize) {
+        (self.access_seq, self.world_loads, self.mem.stores, self.events.len())
+    }
+
+    /// An ordinary access of `size` bytes at `addr`, the first thing done to world memory
+    /// since the last volatile store, which touches the bytes it stored: the object is
+    /// ordinary memory (see `volatile_write`), so that store is made in memory now, which is
+    /// as if it had been made then, nothing having read or written world memory or called
+    /// anything in between.
+    fn catch_up_volatile(&mut self, ctx: &mut Ctx, addr: T, size: u32) {
+        let Some((k, mark)) = self.vol_pending.take() else {
+            return;
+        };
+        if mark != self.world_mark() || self.volatile.len() != k + 1 + (self.volatile[k].half == 1) as usize {
+            return;
+        }
+        let a = &self.volatile[k];
+        let n = if a.half == 1 { 8 } else { a.size as i64 };
+        let touches = ctx.tm.const_diff(addr, a.addr).is_some_and(|d| {
+            let d = d as u32 as i32 as i64;
+            d < n && d + size as i64 > 0
+        });
+        if touches {
+            self.mem.stores -= 1;
+            self.volatile_ordinary(ctx, k);
+        }
+    }
+
+    /// The accesses to world memory this path makes through ordinary (non-volatile) lvalues:
+    /// (address, size, a store).  Bytes one of them covers belong to an object that is not
+    /// defined volatile, as far as this path goes: referring to an object defined with a
+    /// volatile-qualified type through a non-volatile lvalue is undefined (C11 6.7.3p6), so
+    /// under the assumption that the source has no undefined behaviour the source's volatile
+    /// accesses there are accesses through a volatile lvalue to ordinary memory (see
+    /// `thumb::exec::Machine::volatile_access`).  Only the first `MAX_PLAIN_TERMS` are kept:
+    /// one missing only proves less.
+    pub fn plain_terms(&self) -> Vec<(T, u32, bool)> {
+        self.plain_terms.clone()
     }
 
     /// A bit-field access: the bytes holding the field, as a member of its structure.  No
@@ -5035,6 +5127,7 @@ impl<'a> CExec<'a> {
                 field: None,
                 narrow: None,
                 half,
+                ordinary: false,
             })
         };
         if size == 8 {
@@ -5072,9 +5165,23 @@ impl<'a> CExec<'a> {
 
     fn volatile_write(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, val: T) -> R<()> {
         let size = self.volatile_size(lv)?;
-        self.mem.stores += 1;
         let float = self.prog().is_float(lv.ty);
+        let first = self.volatile.len();
         self.push_volatile(ctx, true, addr, size, val, float);
+        // A store to an object this path has accessed through an ordinary lvalue: the object
+        // is not defined volatile (an ordinary access to one that is is undefined, C11
+        // 6.7.3p6), so it is ordinary memory, and the store gives it its value (6.5.16p3) as
+        // any store does: ordinary reads that follow, the source's and the binary's (see
+        // `Machine::volatile_access`), get it.  The binary's matching store writes it too
+        // (`VolAccess::ordinary`).  Elsewhere the store stays out of memory, as an access
+        // to a device register that ordinary memory does not see; an ordinary access to the
+        // object later on catches it up (`catch_up_volatile`).
+        if covers(ctx, &self.plain_terms, addr, size as u32) {
+            self.volatile_ordinary(ctx, first);
+        } else {
+            self.mem.stores += 1;
+            self.vol_pending = Some((first, self.world_mark()));
+        }
         Ok(())
     }
 
@@ -5164,6 +5271,7 @@ impl<'a> CExec<'a> {
             field: Some((field.0, field.1)),
             narrow: field.2,
             half: 0,
+            ordinary: false,
         });
         val
     }
@@ -9591,6 +9699,10 @@ impl<'a> CExec<'a> {
             && a.events.len() == base.events.len()
             && a.volatile.len() == b.volatile.len()
             && a.volatile.len() == base.volatile.len()
+            && a.volatile
+                .iter()
+                .zip(&b.volatile)
+                .all(|(x, y)| x.ordinary == y.ordinary)
             && a.indirect.len() == b.indirect.len()
             && a.frames == b.frames
             && a.prev == b.prev
@@ -9681,6 +9793,14 @@ impl<'a> CExec<'a> {
                 self.plain.push(*x);
             }
         }
+        // (An ordinary access made on one side only says nothing of the object on the other.)
+        self.plain_terms.retain(|x| a.plain_terms.contains(x));
+        // (A volatile store is caught up only on a path that did nothing since: see
+        // `catch_up_volatile`.)
+        if self.vol_pending != a.vol_pending || self.world_loads != a.world_loads {
+            self.vol_pending = None;
+        }
+        self.world_loads = self.world_loads.max(a.world_loads);
         self.last_br = None;
         let mut cov = a.cov;
         Some((end, cov.split_off(base.cov.len())))

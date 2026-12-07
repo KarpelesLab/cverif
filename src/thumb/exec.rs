@@ -187,6 +187,9 @@ pub struct Machine {
     pub mmio: Vec<(u32, u32)>,
     /// Constant addresses (address, size) the source accesses through ordinary lvalues.
     pub plain: Vec<(u32, u32)>,
+    /// The source's accesses through ordinary lvalues on this path, at any address: (address,
+    /// size, a store) (see `CExec::plain_terms`).
+    pub plain_terms: Vec<(T, u32, bool)>,
     /// Pointer values the source calls through as an event (a call of unknown code, or in
     /// modular mode of a function compared as a call): a branch to one is that call.
     pub known_indirect: Vec<T>,
@@ -1121,6 +1124,7 @@ impl Machine {
             stack_top: 0,
             mmio: Vec::new(),
             plain: Vec::new(),
+            plain_terms: Vec::new(),
             known_indirect: Vec::new(),
             modular: false,
             indirect: None,
@@ -2321,6 +2325,25 @@ impl Machine {
             .map(|a| (a.field.is_some(), a.size, a.narrow.is_some()));
         self.vol = vol;
         let (field, container, narrow) = hit?;
+        // An object the source also accesses through an ordinary lvalue on this path: a read
+        // there of the binary's, or a write where the source also stores through an ordinary
+        // lvalue, that is not the source's next volatile access is an ordinary access.
+        // Volatility belongs to the access (the lvalue's type), not to the object, unless the
+        // object is defined volatile, and an ordinary access to one defined volatile is
+        // undefined (C11 6.7.3p6): under the assumption that the source has no undefined
+        // behaviour the object is ordinary memory, which the compiler may read, or write as the
+        // source does, as it likes (5.1.2.3p6 makes observable only the volatile accesses, which
+        // the binary must still make, each the source's next one, in order, of the same size
+        // and value; a missing one is still found at the next event or at the end).  The source's
+        // volatile stores give the object its value in memory on both sides (`CExec::
+        // volatile_write`, `wr_mem`), so a read is of what the abstract machine holds there, and
+        // a binary that writes the object where the source does not, or writes another value, is
+        // still found out (an extra store where the source makes none through an ordinary lvalue
+        // stays an error: it may be a second volatile store).  Addresses in a peripheral range
+        // were decided above.
+        if !field && self.plain_covers(ctx, addr, size, write) && self.ordinary_stores(ctx, addr, size) {
+            return None;
+        }
         let at = ctx.tm.show(addr);
         let what = if write { "writes" } else { "reads" };
         // (Say which rule a volatile bit-field's accesses are held to.)
@@ -2346,6 +2369,27 @@ impl Machine {
             None,
         ));
         Some(false)
+    }
+
+    /// Do the source's ordinary accesses on this path (stores, for `write`) cover the `size`
+    /// bytes at `addr`?  Decided on the terms: the same base at a constant offset.
+    fn plain_covers(&self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> bool {
+        let plain: Vec<(T, u32, bool)> = (self.plain_terms.iter()).filter(|p| p.2 || !write).copied().collect();
+        crate::c::exec::covers(ctx, &plain, addr, size as u32)
+    }
+
+    /// Are all the source's volatile stores on this path that touch the `size` bytes at `addr`
+    /// (by the terms) stores to ordinary memory, made there on both sides
+    /// (`VolAccess::ordinary`)?  Then memory holds what the abstract machine holds there
+    /// at every point, for an ordinary access of the binary's to read or overwrite.
+    fn ordinary_stores(&self, ctx: &mut Ctx, addr: T, size: u8) -> bool {
+        self.vol.iter().all(|a| {
+            let touches = ctx.tm.const_diff(addr, a.addr).is_some_and(|d| {
+                let d = d as u32 as i32 as i64;
+                d < a.size as i64 && d + size as i64 > 0
+            });
+            !touches || !a.write || (a.ordinary && a.field.is_none())
+        })
     }
 
     /// Is this access the high word of the source's next access, to a volatile 64-bit integer,
@@ -2464,6 +2508,7 @@ impl Machine {
                     field: None,
                     narrow: None,
                     half: 0,
+                    ordinary: false,
                 });
                 return Ok(val);
             }
@@ -2510,6 +2555,7 @@ impl Machine {
                     field: None,
                     narrow: None,
                     half: 0,
+                    ordinary: false,
                 });
                 return;
             }
@@ -2593,6 +2639,11 @@ impl Machine {
                         ));
                     }
                 }
+            }
+            // (A store to ordinary memory: the object holds the value written, as on the
+            // source side, see `CExec::volatile_write`.)
+            if self.vol[self.vol_pos - 1].ordinary {
+                ctx.mem_write(&mut self.mem, addr, size, val);
             }
             return;
         }

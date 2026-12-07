@@ -2108,6 +2108,163 @@ fn volatile_bitfield_narrow_store() {
     }
 }
 
+/// An object read through an ordinary lvalue and stored to through a volatile one (#82): the
+/// binary's ordinary reads of it are ordinary memory, holding what the volatile store wrote,
+/// while every volatile access must still be made, once, with the source's value.  An object
+/// the source touches only through volatile lvalues takes no access of the binary's besides.
+#[test]
+fn volatile_store_ordinary_read() {
+    let src = corpus("vol_plain.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    // The read back folded into the value stored, as GCC does in Trezor One's
+    // `flash_write_byte`.  (GCC 16 at -Os: `write_word` reads the word back with
+    // `ldr r0, [r0, r1, lsl #2]`, r3 holding the value stored and r4 the word read before;
+    // `flash_write_byte` with `ldrb r0, [r5, r4]`, r6 holding the byte stored.)
+    let folds: [(&str, Edit); 2] = [
+        (
+            "write_word",
+            Box::new(|t| {
+                in_function(t, "write_word", |f| {
+                    replace_nth(f, "ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r3", 0)
+                })
+            }),
+        ),
+        (
+            "flash_write_byte",
+            Box::new(|t| {
+                in_function(t, "flash_write_byte", |f| {
+                    replace_nth(f, "ldrb\tr0, [r5, r4]", "mov\tr0, r6", 0)
+                })
+            }),
+        ),
+    ];
+    for (name, fold) in folds {
+        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], fold), &src);
+        assert_eq!(
+            func(&r, name).status,
+            Status::Proved,
+            "the read back folded into the value stored\n{}",
+            describe(&r)
+        );
+    }
+    let mutants: [(&str, &str, Edit); 9] = [
+        (
+            "the read back folded into another value than the one stored",
+            "flash_write_byte",
+            Box::new(|t| {
+                in_function(t, "flash_write_byte", |f| {
+                    replace_nth(f, "ldrb\tr0, [r5, r4]", "adds\tr0, r6, #1", 0)
+                })
+            }),
+        ),
+        (
+            "no volatile store",
+            "check_then_write",
+            Box::new(|t| {
+                in_function(t, "check_then_write", |f| {
+                    replace_nth(f, "strbeq\tr2, [r0]", "moveq\tr2, r2", 0)
+                })
+            }),
+        ),
+        (
+            "another value stored",
+            "check_then_write",
+            Box::new(|t| {
+                in_function(t, "check_then_write", |f| {
+                    replace_nth(f, "strbeq\tr2, [r0]", "strbeq\tr3, [r0]", 0)
+                })
+            }),
+        ),
+        (
+            "the volatile store made twice",
+            "write_then_check",
+            Box::new(|t| {
+                in_function(t, "write_then_check", |f| {
+                    replace_nth(f, "strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]", 0)
+                })
+            }),
+        ),
+        (
+            "the read made before the store",
+            "write_then_check",
+            Box::new(|t| {
+                in_function(t, "write_then_check", |f| {
+                    replace_nth(
+                        f,
+                        "strb\tr1, [r0]\n\tldrb\tr0, [r0]",
+                        "ldrb\tr2, [r0]\n\tstrb\tr1, [r0]\n\tmov\tr0, r2",
+                        0,
+                    )
+                })
+            }),
+        ),
+        (
+            "the read back taken as the word read before",
+            "write_word",
+            Box::new(|t| {
+                in_function(t, "write_word", |f| {
+                    replace_nth(f, "ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r4", 0)
+                })
+            }),
+        ),
+        (
+            "the word stored at the next index",
+            "write_word",
+            Box::new(|t| {
+                in_function(t, "write_word", |f| {
+                    replace_nth(
+                        f,
+                        "str\tr3, [r0, r1, lsl #2]",
+                        "adds\tr2, r0, #4\n\tstr\tr3, [r2, r1, lsl #2]",
+                        0,
+                    )
+                })
+            }),
+        ),
+        (
+            "a read between two volatile stores",
+            "twice",
+            Box::new(|t| {
+                in_function(t, "twice", |f| {
+                    replace_nth(f, "adds\tr1, r1, #1", "ldrb\tr2, [r0]\n\tadds\tr1, r1, #1", 0)
+                })
+            }),
+        ),
+        (
+            "the first volatile store made twice",
+            "twice",
+            Box::new(|t| {
+                in_function(t, "twice", |f| {
+                    replace_nth(f, "strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]", 0)
+                })
+            }),
+        ),
+    ];
+    for (what, name, edit) in mutants {
+        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], edit), &src);
+        assert!(
+            matches!(func(&r, name).status, Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// Volatile 64-bit integers (#73): an access is two word events, low and high, one right
 /// after the other in either order, made as one `ldrd` / `strd` (GCC on ARMv7-M / ARMv8-M
 /// Mainline) or two `ldr` / `str` (ARMv6-M; clang makes the high word first where GCC makes

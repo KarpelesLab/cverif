@@ -5589,6 +5589,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     m.vol = cx.volatile.clone();
     m.mmio = job.mmio.to_vec();
     m.plain = cx.plain_accesses(ctx);
+    m.plain_terms = cx.plain_terms();
     m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
     let mut k = 0usize;
     let mut helper_calls = 0usize;
@@ -6150,6 +6151,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     };
                     m.vol = cx.volatile.clone();
                     m.plain = cx.plain_accesses(ctx);
+                    m.plain_terms = cx.plain_terms();
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
                 }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
