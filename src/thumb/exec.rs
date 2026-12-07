@@ -3307,6 +3307,35 @@ impl Machine {
     /// Every value the computed target `target` may have on the path, in order, when it is
     /// sure to be in the image's code; None when it may be elsewhere.
     fn code_targets(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<Vec<u64>>> {
+        // First whether the target is between the first and the end of the last code
+        // segment: an input that puts it outside is one that puts it outside every code
+        // segment, and the answer is the same as below without a test per segment (a
+        // relocatable object has a section per function: hundreds of terms, built anew for
+        // every target, a pointer read from memory most often).  Anything but such an input
+        // (proved inside, or the solver gave up) goes on to the test per segment, so the
+        // outcome is the one that test gives; the question leaves no trace (whether a proof
+        // relied on the compilers' model is as it was).
+        let mut exec = image.segments.iter().filter(|s| s.exec);
+        if let Some(first) = exec.next() {
+            let (mut lo, mut hi) = (first.addr as u64, first.addr as u64 + first.data.len() as u64);
+            let mut several = false;
+            for s in exec {
+                several = true;
+                lo = lo.min(s.addr as u64);
+                hi = hi.max(s.addr as u64 + s.data.len() as u64);
+            }
+            if several && hi - lo < 1 << 32 {
+                let off = ctx.tm.add_const(target, lo.wrapping_neg());
+                let len = ctx.tm.konst(32, hi - lo);
+                let inside = ctx.tm.ult(off, len);
+                let model_used = ctx.model_used;
+                let outside = matches!(ctx.check(inside), Err(Some(_)));
+                ctx.model_used = model_used;
+                if outside {
+                    return Ok(None);
+                }
+            }
+        }
         let mut in_code = ctx.tm.fals();
         for s in image.segments.iter().filter(|s| s.exec) {
             let base = ctx.tm.konst(32, s.addr as u64);
