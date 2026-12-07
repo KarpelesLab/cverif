@@ -117,6 +117,14 @@ const DEPTH_LIMIT: &str = "branch depth limit";
 /// language, where ranges show it with the model (see `Ctx::check`).
 const MODEL_SHORT_TRY: u64 = 1000;
 
+/// Most conflicts the solver is allowed on a question asked without the conditions held
+/// back (see `Ctx::prove_lazily`) before it is asked with all of them.
+const LAZY_CONFLICTS: u64 = 200;
+
+/// Most terms of a goal looked at for the conditions held back that are about it (see
+/// `Ctx::prove_lazily`).
+const NEAR_NODES: usize = 2048;
+
 /// Snapshot id used for never-written private memory (uninitialised locals, stack).
 pub const UNINIT_EPOCH: u32 = 0x8000_0000;
 
@@ -277,6 +285,24 @@ pub(crate) struct OrderTurn {
     pref: Option<OrderPref>,
 }
 
+/// A set of terms as bits by term index.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct TermBits(Vec<u64>);
+
+impl TermBits {
+    fn set(&mut self, t: T) {
+        let i = t as usize / 64;
+        if i >= self.0.len() {
+            self.0.resize(i + 1, 0);
+        }
+        self.0[i] |= 1 << (t % 64);
+    }
+
+    fn has(&self, t: T) -> bool {
+        self.0.get(t as usize / 64).is_some_and(|w| w >> (t % 64) & 1 == 1)
+    }
+}
+
 pub struct Ctx {
     pub tm: Terms,
     pub prover: Prover,
@@ -288,6 +314,21 @@ pub struct Ctx {
     pub stack_facts: Vec<T>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
+    /// Conditions of `ub` the solver is asked without until a counterexample breaks one
+    /// (see `prove_lazily`): a store through a pointer misses each read-only object, one
+    /// condition per object and store, of which a question about anything else needs none.
+    /// The set is of terms, not of a path's conditions: it only says how a condition that
+    /// is in `ub` is used, never that one holds.
+    /// With each, where it is `!(a + c <u n)` for 32-bit `a` (a store at `a` misses the `n`
+    /// bytes at `-c`): `(a, c, n)`, which `lazy_holds` evaluates without the term.
+    pub(crate) lazy: FxHashMap<T, Option<(T, u64, u64)>>,
+    /// Those of `lazy` a counterexample broke once: asked with from then on, where `ub`
+    /// holds them (the questions of one function meet the same few again and again).
+    lazy_needed: TermBits,
+    /// The terms of `lazy` (`all`), and those of them whose form is recorded (`plain`): bits
+    /// by term, for the scans of every condition of the path that each question makes.
+    lazy_bits: TermBits,
+    lazy_plain: TermBits,
     /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
     /// NaNs (a precondition recorded with the undefined-behaviour conditions).
     pub no_snan: bool,
@@ -519,6 +560,10 @@ impl Ctx {
             pc: Vec::new(),
             stack_facts: Vec::new(),
             ub: Vec::new(),
+            lazy: FxHashMap::default(),
+            lazy_needed: TermBits::default(),
+            lazy_bits: TermBits::default(),
+            lazy_plain: TermBits::default(),
             no_snan: false,
             snan_assumed: false,
             model: HashSet::new(),
@@ -983,6 +1028,142 @@ impl Ctx {
         v
     }
 
+    /// Ask the solver about the condition `u` of `ub` only once a counterexample breaks it
+    /// (see `lazy`), with its form `(a, c, n)` if it is `!(a + c <u n)`, `a` 32 bits wide.
+    pub(crate) fn mark_lazy(&mut self, u: T, form: Option<(T, u64, u64)>) {
+        if form.is_some() {
+            self.lazy_plain.set(u);
+        }
+        self.lazy_bits.set(u);
+        self.lazy.entry(u).or_insert(form);
+    }
+
+    /// The terms `t` is made of, itself included, up to `cap` of them.
+    fn subterms(&self, t: T, cap: usize) -> FxHashSet<T> {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if seen.len() >= cap {
+                break;
+            }
+            if seen.insert(x) {
+                stack.extend(Prover::children_of(self.tm.node(x)));
+            }
+        }
+        seen
+    }
+
+    /// Whether the condition `u` of `lazy` is about a store whose address is made of the
+    /// terms in `near` (its address, or a term of the sum it is).
+    fn lazy_near(&self, u: T, near: &FxHashSet<T>) -> bool {
+        let Some(&Some((a, _, _))) = self.lazy.get(&u) else {
+            return false;
+        };
+        match self.tm.node(a) {
+            Node::Sum(ts, _) => ts.iter().any(|x| near.contains(&x.0)),
+            _ => near.contains(&a),
+        }
+    }
+
+    /// Whether `env` satisfies the condition `u` of `lazy`: `Terms::eval` of it, or, for one
+    /// whose form is recorded, the same computed from the value of the address alone (the
+    /// address is evaluated once for all the objects a store must miss).
+    fn lazy_holds(&self, u: T, env: &Env, memo: &mut FxHashMap<T, u64>) -> bool {
+        match self.lazy.get(&u) {
+            Some(&Some((a, c, n))) => {
+                let v = self.tm.eval_in(a, env, memo);
+                (v.wrapping_add(c) & 0xffff_ffff) >= n
+            }
+            _ => self.tm.eval_in(u, env, memo) == 1,
+        }
+    }
+
+    /// `prover.prove(all, goal)` (with at most `cap` conflicts, if given), the conditions of
+    /// `all` that are `lazy` held back until a counterexample breaks one.  The answer is the
+    /// one the question with all of `all` has:
+    ///
+    /// - a proof from some of the assumptions is a proof from all of them (what follows from
+    ///   fewer facts follows from more);
+    /// - a counterexample is returned only once every condition held back evaluates to true
+    ///   in it (`Terms::eval`, the terms' own meaning, which the solver's models are checked
+    ///   against elsewhere too), so it satisfies all of `all` and refutes the goal: a
+    ///   counterexample to the whole question.  One that breaks some is not returned: the
+    ///   conditions it breaks are added and the question asked again, at most once per
+    ///   condition held back, since each round adds one;
+    /// - where the solver gives up, the question is asked again with every condition, as
+    ///   it was asked before conditions were held back.
+    ///
+    /// So a satisfiable answer (a model of `all`) is as good as evidence that the
+    /// assumptions can hold together as before (`model_consistent`, `follow_model`): it is
+    /// a model of all of them.  With `what`, the work goes to a scope `p@what` of the work
+    /// profile, as with `prove_in`.
+    fn prove_lazily(&mut self, what: Option<&str>, all: &[T], goal: T, cap: Option<u64>) -> Verdict {
+        let held_back = |ctx: &Ctx, &u: &T| ctx.lazy_bits.has(u) && !ctx.lazy_needed.has(u);
+        let ask_all = self.lazy.is_empty() || !all.iter().any(|u| held_back(self, u));
+        if let Some(w) = what {
+            self.prof_enter(|| format!("p@{w}"));
+        }
+        let ask = |ctx: &mut Ctx, facts: &[T], cap: Option<u64>| match cap {
+            Some(c) => ctx.prover.prove_capped(&mut ctx.tm, facts, goal, c),
+            None => ctx.prover.prove(&mut ctx.tm, facts, goal),
+        };
+        let v = if ask_all {
+            ask(self, all, cap)
+        } else {
+            // (Those about a store whose address is made of terms of the goal are asked with
+            // from the start: they are the ones a question about that store needs, and
+            // without them the solver meets counterexamples in read-only memory that it
+            // refines byte by byte, or gives up.)
+            let near = self.subterms(goal, NEAR_NODES);
+            let mut facts: Vec<T> = Vec::with_capacity(all.len());
+            let mut held: Vec<T> = Vec::new();
+            for &u in all {
+                if held_back(self, &u) && !self.lazy_near(u, &near) {
+                    held.push(u);
+                } else {
+                    facts.push(u);
+                }
+            }
+            loop {
+                // (Without them, at most `LAZY_CONFLICTS` conflicts: a question that needs
+                // them for its proof, and has no counterexample the solver finds at once,
+                // is asked with all of them as before, rather than searched through first.)
+                let short = Some(cap.unwrap_or(LAZY_CONFLICTS).min(LAZY_CONFLICTS));
+                let v = if held.is_empty() {
+                    ask(self, &facts, cap)
+                } else {
+                    ask(self, &facts, short)
+                };
+                match v {
+                    Verdict::Proved => break Verdict::Proved,
+                    Verdict::Refuted(env) => {
+                        let mut memo = FxHashMap::default();
+                        let before = held.len();
+                        let mut i = 0;
+                        while i < held.len() {
+                            if self.lazy_holds(held[i], &env, &mut memo) {
+                                i += 1;
+                            } else {
+                                let u = held.swap_remove(i);
+                                self.lazy_needed.set(u);
+                                facts.push(u);
+                            }
+                        }
+                        if held.len() == before {
+                            break Verdict::Refuted(env);
+                        }
+                    }
+                    Verdict::Unknown if held.is_empty() => break Verdict::Unknown,
+                    Verdict::Unknown => facts.append(&mut held),
+                }
+            }
+        };
+        if what.is_some() {
+            self.prof_exit();
+        }
+        v
+    }
+
     /// Does the path condition (with the no-undefined-behaviour assumptions if needed) imply `goal`?
     #[track_caller]
     pub fn implied(&mut self, goal: T) -> bool {
@@ -1281,7 +1462,9 @@ impl Ctx {
         }
         let mut facts: Vec<T> = Vec::with_capacity(self.pc.len() + self.ub.len());
         facts.extend_from_slice(&self.pc);
-        facts.extend(self.ub.iter().filter(|u| !model.contains(u)));
+        // (Not a store's missing a read-only object (`lazy_plain`): such a condition holds
+        // no choice to settle, and the choices are settled under fewer facts.)
+        facts.extend((self.ub.iter()).filter(|&&u| !self.lazy_plain.has(u) && !model.contains(&u)));
         let mut plain: Vec<T> = Vec::with_capacity(facts.len());
         for f in facts {
             if self.has_ite(f) {
@@ -1350,7 +1533,16 @@ impl Ctx {
         };
         let g = rewrite(self, goal);
         let pc: Vec<T> = (0..self.pc.len()).map(|i| rewrite(self, self.pc[i])).collect();
-        let ub: Vec<T> = (0..self.ub.len()).map(|i| rewrite(self, self.ub[i])).collect();
+        let ub: Vec<T> = (0..self.ub.len())
+            .map(|i| {
+                let (u, r) = (self.ub[i], rewrite(self, self.ub[i]));
+                // (Rewritten, a condition asked without until needed stays so: see `lazy`.)
+                if r != u && self.lazy_bits.has(u) {
+                    self.mark_lazy(r, None);
+                }
+                r
+            })
+            .collect();
         Some((g, pc, ub))
     }
 
@@ -1409,7 +1601,7 @@ impl Ctx {
         let has_model = self.ub.iter().any(|u| model.contains(u));
         if !has_model {
             all.extend_from_slice(&self.ub);
-            return match self.prover.prove(&mut self.tm, &all, goal) {
+            return match self.prove_lazily(None, &all, goal, None) {
                 Verdict::Proved => Ok(()),
                 Verdict::Refuted(env) => Err(Some(env)),
                 Verdict::Unknown => self.check_plain(plain),
@@ -1425,7 +1617,7 @@ impl Ctx {
         let mut every = self.pc_and_room();
         every.extend_from_slice(&self.ub);
         if !self.prover.ranges_imply(&self.tm, &all, goal) && self.prover.ranges_imply(&self.tm, &every, goal) {
-            let strict = self.prover.prove_capped(&mut self.tm, &all, goal, MODEL_SHORT_TRY);
+            let strict = self.prove_lazily(None, &all, goal, Some(MODEL_SHORT_TRY));
             if matches!(strict, Verdict::Proved) {
                 return Ok(());
             }
@@ -1438,7 +1630,7 @@ impl Ctx {
                 _ => self.check_plain(plain),
             };
         }
-        let strict = match self.prover.prove(&mut self.tm, &all, goal) {
+        let strict = match self.prove_lazily(None, &all, goal, None) {
             Verdict::Proved => return Ok(()),
             Verdict::Refuted(env) => Err(Some(env)),
             Verdict::Unknown => match self.check_plain(plain) {
@@ -1451,7 +1643,7 @@ impl Ctx {
         }
         let mut all = self.pc_and_room();
         all.extend_from_slice(&self.ub);
-        match self.prover.prove(&mut self.tm, &all, goal) {
+        match self.prove_lazily(None, &all, goal, None) {
             Verdict::Proved => {
                 self.model_used = true;
                 Ok(())
@@ -1551,7 +1743,12 @@ impl Ctx {
         let mut long = false;
         let mut stack: Vec<(T, bool)> = Vec::with_capacity(self.pc.len() + self.ub.len());
         stack.extend(self.pc.iter().map(|&h| (h, true)));
-        stack.extend(self.ub.iter().filter(|u| !model.contains(u)).map(|&h| (h, true)));
+        // (A store's missing a read-only object (`lazy_plain`) is no equality.)
+        stack.extend(
+            (self.ub.iter())
+                .filter(|&&u| !self.lazy_plain.has(u) && !model.contains(&u))
+                .map(|&h| (h, true)),
+        );
         let mut steps = 0;
         while let Some((h, val)) = stack.pop() {
             steps += 1;
@@ -1737,7 +1934,10 @@ impl Ctx {
         let mut all = self.pc_and_room();
         all.extend_from_slice(&self.ub);
         let f = self.tm.fals();
-        let ok = matches!(self.prove_in("model_consistent", &all, f), Verdict::Refuted(_));
+        let ok = matches!(
+            self.prove_lazily(Some("model_consistent"), &all, f, None),
+            Verdict::Refuted(_)
+        );
         self.model_sat = Some((key.0, key.1, key.2, ok));
         ok
     }
@@ -1837,6 +2037,10 @@ impl Ctx {
                 continue;
             }
             self.ub.push(c);
+            // (Guarded, a condition asked without until needed stays so: see `lazy`.)
+            if self.lazy_bits.has(u) {
+                self.mark_lazy(c, None);
+            }
             if model {
                 self.model.insert(c);
             }
@@ -1870,7 +2074,11 @@ impl Ctx {
         if self.merge_conds.is_empty() {
             return goal;
         }
-        let mut stack: Vec<T> = self.pc.iter().chain(self.ub.iter()).copied().collect();
+        // (A store's missing a read-only object (`lazy_plain`) decides no condition.)
+        let mut stack: Vec<T> = (self.pc.iter().chain(self.ub.iter()))
+            .copied()
+            .filter(|&u| !self.lazy_plain.has(u))
+            .collect();
         let mut decided = Vec::new();
         let mut steps = 0;
         while let Some(x) = stack.pop() {
@@ -2125,7 +2333,7 @@ impl Ctx {
                     // their products, and most inputs satisfy them.)
                     let mut cheap = self.pc_and_room();
                     cheap.extend(self.ub.iter().copied().filter(|&u| !self.arithmetic(u)));
-                    match self.prove_in("follow_model", &cheap, other) {
+                    match self.prove_lazily(Some("follow_model"), &cheap, other, None) {
                         Verdict::Refuted(env) => {
                             let mut memo = HashMap::new();
                             let ok = (self.pc.iter().chain(&self.ub)).all(|&c| self.tm.eval(c, &env, &mut memo) == 1)
@@ -3621,6 +3829,65 @@ pub struct FpSig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Conditions asked of the solver only once a counterexample breaks one (`Ctx::lazy`):
+    /// what follows with them is proved, a counterexample satisfies them all, and a path they
+    /// contradict has no input, though the path condition alone has some.
+    #[test]
+    fn conditions_held_back() {
+        let mut ctx = Ctx::new(Limits::default());
+        let p = ctx.tm.sym("p", 32);
+        let q = ctx.tm.sym("q", 32);
+        // The path: q == 3 * p (no goal below mentions p).
+        let three = ctx.tm.konst(32, 3);
+        let p3 = ctx.tm.mul(p, three);
+        let rel = ctx.tm.eq(q, p3);
+        ctx.pc.push(rel);
+        // A store at p misses six pieces of 16 bytes at 0x1000, 0x1100, ...
+        let pieces: Vec<u64> = (0..6).map(|i| 0x1000 + 0x100 * i).collect();
+        for &lo in &pieces {
+            let c = lo.wrapping_neg() & 0xffff_ffff;
+            let off = ctx.tm.add_const(p, c);
+            let n = ctx.tm.konst(32, 16);
+            let inside = ctx.tm.ult(off, n);
+            let ok = ctx.tm.not(inside);
+            ctx.mark_lazy(ok, Some((p, c, 16)));
+            ctx.ub.push(ok);
+        }
+        let all_hold = |ctx: &Ctx, env: &Env| {
+            let mut memo = HashMap::new();
+            (ctx.pc.iter().chain(&ctx.ub)).all(|&f| ctx.tm.eval(f, env, &mut memo) == 1)
+        };
+        // q is not 3 * an address inside the fourth piece: true only with its condition.
+        for k in [0u64, 7, 15] {
+            let bad = ctx.tm.konst(32, (3 * (0x1300 + k)) & 0xffff_ffff);
+            let g = ctx.tm.ne(q, bad);
+            assert!(ctx.check(g).is_ok(), "offset {k}");
+        }
+        // Just past it, nothing says so: the counterexample satisfies every condition.
+        let past = ctx.tm.konst(32, 3 * 0x1310);
+        let g = ctx.tm.ne(q, past);
+        match ctx.check(g) {
+            Err(Some(env)) => {
+                assert!(all_hold(&ctx, &env));
+                assert_eq!(ctx.tm.eval(g, &env, &mut HashMap::new()), 0);
+            }
+            r => panic!("not refuted: {:?}", r.map_err(|e| e.is_some())),
+        }
+        // A model of the path is a model of every condition.
+        let f = ctx.tm.fals();
+        match ctx.check(f) {
+            Err(Some(env)) => assert!(all_hold(&ctx, &env)),
+            r => panic!("no model: {:?}", r.map_err(|e| e.is_some())),
+        }
+        assert!(ctx.model_consistent());
+        // A path that lands the store in the fifth piece has no input.
+        let at = ctx.tm.konst(32, (3 * 0x1404) & 0xffff_ffff);
+        let pin = ctx.tm.eq(q, at);
+        ctx.pc.push(pin);
+        assert!(ctx.check(f).is_ok());
+        assert!(!ctx.model_consistent());
+    }
 
     /// What the conditions say outright is put into the goal (`Ctx::under_equalities`), and
     /// only what they say: the same goals with the relation one off are not proved.

@@ -4676,14 +4676,20 @@ impl<'a> CExec<'a> {
         for &(lo, hi) in &env.no_store {
             // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
             let span = (hi - lo) as u64 + size as u64 - 1;
-            let off = ctx
-                .tm
-                .add_const(addr, (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1));
+            let c = (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1) & 0xffff_ffff;
+            let off = ctx.tm.add_const(addr, c);
             let k = ctx.tm.konst(32, span);
             let inside = ctx.tm.ult(off, k);
             let ok = ctx.tm.not(inside);
-            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                ctx.ub.push(ok);
+            if ctx.tm.as_const(ok).is_none() {
+                // (One per read-only object and store, and a question about anything else
+                // needs none of them: the solver is asked without them until a
+                // counterexample breaks one, see `Ctx::prove_lazily`.)
+                let form = (ctx.tm.width(addr) == 32 && span <= 0xffff_ffff).then_some((addr, c, span));
+                ctx.mark_lazy(ok, form);
+                if !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
             }
         }
     }

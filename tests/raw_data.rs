@@ -549,3 +549,81 @@ fn stores_miss_declared_constants() {
         }
     }
 }
+
+/// Two constants among ten objects the source may modify, which cut the read-only memory
+/// into eleven pieces: one condition per piece and store says the store misses it, and the
+/// solver is first asked without them (see `Ctx::prove_lazily`).  A binary that reads both
+/// constants before every store is right only if no store lands on either; one that reads
+/// a constant the source may modify, or the wrong half-word, is not.
+#[test]
+fn stores_miss_constants_among_many_pieces() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("declared-const-many");
+    let objs: Vec<String> = (1..=10).map(|i| format!("o{i}")).collect();
+    let mut data = String::new();
+    for (i, o) in objs.iter().enumerate() {
+        data += &format!("{o}: .space 80\n\t.word {}\n", i + 100);
+        if i == 2 {
+            data += "kw: .hword 0x1234\n\t.hword 0x5678\n";
+        }
+        if i == 7 {
+            data += "kv: .hword 0x9abc\n\t.hword 0xdef0\n";
+        }
+    }
+    let asm = |kv_at: u32| {
+        format!(
+            "\t.syntax unified\n\t.thumb\n\t.text\n\t.global f\n\t.type f, %function\n\t.thumb_func\nf:\n\
+             \tpush {{r4}}\n\tldr r2, =kw\n\tldrh r2, [r2]\n\tldr r4, =kv\n\tldrh r4, [r4, #{kv_at}]\n\
+             \tlsrs r3, r1, #8\n\tstrb r3, [r0, #0]\n\tstrb r1, [r0, #1]\n\
+             \tlsrs r3, r2, #8\n\tstrb r3, [r0, #2]\n\tstrb r2, [r0, #3]\n\
+             \tlsrs r3, r4, #8\n\tstrb r3, [r0, #4]\n\tstrb r4, [r0, #5]\n\
+             \tpop {{r4}}\n\tbx lr\n\t.ltorg\n\t.size f, . - f\n\t.align 2\n{data}\t.global kw, kv, {}\n",
+            objs.join(", ")
+        )
+    };
+    let decls: String = objs.iter().map(|o| format!("{o}[80], ")).collect();
+    let declared = format!(
+        "#include <stdint.h>\nextern const uint16_t kw, kv;\nextern uint8_t {};\n\n\
+         void f(uint8_t *out, uint32_t v)\n{{\n    out[0] = v >> 8;\n    out[1] = v;\n    \
+         out[2] = kw >> 8;\n    out[3] = kw;\n    out[4] = kv >> 8;\n    out[5] = kv;\n}}\n",
+        decls.trim_end_matches(", ")
+    );
+    let kw_modifiable = declared.replace(
+        "extern const uint16_t kw, kv;",
+        "extern const uint16_t kv;\nextern uint16_t kw;",
+    );
+    let kv_modifiable = declared.replace(
+        "extern const uint16_t kw, kv;",
+        "extern const uint16_t kw;\nextern uint16_t kv;",
+    );
+    let (hoisted, other) = (asm(0), asm(2));
+    // (binary, source, proved?)
+    let cases = [
+        ("hoisted", &hoisted, "declared", &declared, true),
+        ("hoisted", &hoisted, "kw modifiable", &kw_modifiable, false),
+        ("hoisted", &hoisted, "kv modifiable", &kv_modifiable, false),
+        ("other", &other, "declared", &declared, false),
+    ];
+    for (tag, text, what, src, proved) in cases {
+        let l = link(&d, "fw", "SECTIONS { .text 0x1000 : { *(.text*) } }", &[("f.s", text)]);
+        let mut nm = l.nm.clone();
+        for name in objs.iter().map(String::as_str).chain(["kw", "kv"]) {
+            nm = retype(&nm, name, "R");
+        }
+        let mut image = Image::from_raw(&l.bin, 0x1000, &nm).expect("load raw image");
+        image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+        let r = check(image, &d, &[("f.c", src)]);
+        let s = status(&r, "f");
+        if proved {
+            assert_eq!(*s, Status::Proved, "{tag}, {what}:\n{}", describe(&r));
+        } else {
+            assert!(
+                matches!(s, Status::Mismatch(_)),
+                "{tag}, {what}: wrong binary not rejected:\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
