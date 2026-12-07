@@ -4391,6 +4391,14 @@ fn atomic_qualified_objects() {
             continue;
         }
         for flags in [&["-Os"][..], &["-Os", "-DPLAIN"]] {
+            // `box.a` on an atomic structure is what the test is about; some clang
+            // releases reject it by default (`-Watomic-access` is an error there).
+            let flags = if cc.name == "clang" {
+                [flags, &["-Wno-atomic-access"]].concat()
+            } else {
+                flags.to_vec()
+            };
+            let flags = &flags[..];
             let r = check(&build(cc, &src, flags), &src);
             let what = format!("{} {:?} {flags:?}", cc.name, cc.flags);
             assert_eq!(r.funcs.len(), 8, "{what}\n{}", describe(&r));
