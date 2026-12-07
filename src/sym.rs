@@ -329,6 +329,10 @@ pub struct Ctx {
     /// by term, for the scans of every condition of the path that each question makes.
     lazy_bits: TermBits,
     lazy_plain: TermBits,
+    /// The bytes of each string literal the binary does not hold, by the base of the
+    /// private object that stands for it (see `CExec::str_addr`): what never-written memory
+    /// of that object holds (see `literal_initial`).
+    pub(crate) literals: FxHashMap<T, Vec<u8>>,
     /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
     /// NaNs (a precondition recorded with the undefined-behaviour conditions).
     pub no_snan: bool,
@@ -564,6 +568,7 @@ impl Ctx {
             lazy_needed: TermBits::default(),
             lazy_bits: TermBits::default(),
             lazy_plain: TermBits::default(),
+            literals: FxHashMap::default(),
             no_snan: false,
             snan_assumed: false,
             model: HashSet::new(),
@@ -3086,6 +3091,42 @@ impl Ctx {
             self.pc.push(fact);
         }
         Ok(Some(d))
+    }
+
+    /// What memory of private object `r` that nothing was stored to holds at `addr` (`size`
+    /// bytes), if `r` stands for a string literal (`literals`): what the stores of its bytes
+    /// in chunks of eight, at the bottom of the object's write log, would give a read that
+    /// reaches the bottom of the log, the never-written bytes past them unknown as before.
+    /// The literal's bytes are its contents for the whole run (C11 6.4.5p6; modifying them is
+    /// undefined, 6.4.5p7), so they are there on every path, read or not, and are only put
+    /// into terms where a read reaches them: a read at a known offset within the bytes is
+    /// that constant, which is what the stores gave it; any other is read through those
+    /// stores as before.
+    pub(crate) fn literal_initial(&mut self, r: T, addr: T, size: u8) -> Option<T> {
+        let bytes = self.literals.get(&r)?;
+        let bits = |c: &[u8]| c.iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+        if let Some(d) = self.tm.const_diff(addr, r) {
+            let d = d as u32 as i32 as i64;
+            if d >= 0 && d + size as i64 <= bytes.len() as i64 {
+                let v = bits(&bytes[d as usize..d as usize + size as usize]);
+                return Some(self.tm.konst(size * 8, v));
+            }
+        }
+        let chunks: Vec<(u64, u8, u64)> = (bytes.chunks(8).enumerate())
+            .map(|(i, c)| (8 * i as u64, c.len() as u8, bits(c)))
+            .collect();
+        let log: Vec<Write> = (chunks.into_iter())
+            .map(|(off, n, v)| Write {
+                addr: self.tm.add_const(r, off),
+                size: n,
+                val: self.tm.konst(8 * n, v),
+                guard: None,
+                havoc: None,
+                float: false,
+            })
+            .collect();
+        let mut uninit = |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(UNINIT_EPOCH, a, s);
+        Some(self.read_log(&log, log.len(), addr, size, &mut uninit))
     }
 
     /// Read from an explicit write log (newest entry last).

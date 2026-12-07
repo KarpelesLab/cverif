@@ -2355,7 +2355,10 @@ impl<'a> CEnv<'a> {
 
     /// Value of never-written memory as seen by the C program.
     pub fn initial(&self, ctx: &mut Ctx, addr: T, size: u8, epoch: u32) -> T {
-        if ctx.region(addr).is_some() {
+        if let Some(r) = ctx.region(addr) {
+            if let Some(v) = ctx.literal_initial(r, addr, size) {
+                return v;
+            }
             return ctx.tm.load(UNINIT_EPOCH, addr, size);
         }
         let k = ctx.tm.offset(addr);
@@ -3307,7 +3310,6 @@ pub struct CExec<'a> {
     frames: Vec<Frame>,
     prev: Vec<T>,
     activations: u32,
-    strs_ready: HashSet<u32>,
     /// Live variable-argument areas: base -> (position of the first word, number of words).
     va_areas: HashMap<T, (u32, u32)>,
     /// Constants without storage in the binary whose private copy has been initialised.
@@ -4050,7 +4052,6 @@ impl<'a> CExec<'a> {
             frames: Vec::new(),
             prev: Vec::new(),
             activations: 0,
-            strs_ready: HashSet::new(),
             va_areas: HashMap::new(),
             consts_ready: HashSet::new(),
             str_bases: HashMap::new(),
@@ -5210,16 +5211,10 @@ impl<'a> CExec<'a> {
             .map_or(s, |c| c as u32);
         let base = ctx.private_base(&format!("&str#{s}"));
         self.str_bases.insert(base, s);
-        if self.strs_ready.insert(s) {
-            // Up to eight bytes per store (little-endian, as the target reads them): the same
-            // contents as byte stores, in an eighth of the entries and terms.
-            for (i, chunk) in self.prog().strings[s as usize].chunks(8).enumerate() {
-                let a = ctx.tm.add_const(base, 8 * i as u64);
-                let bits = chunk.iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
-                let v = ctx.tm.konst(8 * chunk.len() as u8, bits);
-                ctx.mem_write(&mut self.mem, a, chunk.len() as u8, v);
-            }
-        }
+        // Its bytes are what the object holds where nothing was stored (`Ctx::literal_initial`),
+        // read only where something reads them.
+        let bytes = &self.prog().strings[s as usize];
+        ctx.literals.entry(base).or_insert_with(|| bytes.to_vec());
         base
     }
 
@@ -9201,7 +9196,6 @@ impl<'a> CExec<'a> {
             && a.frames == b.frames
             && a.prev == b.prev
             && a.activations == b.activations
-            && a.strs_ready == b.strs_ready
             && a.consts_ready == b.consts_ready
             && a.str_bases == b.str_bases
             && a.va_areas == b.va_areas

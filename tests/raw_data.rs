@@ -627,3 +627,46 @@ fn stores_miss_constants_among_many_pieces() {
         }
     }
 }
+
+/// String literals the binary does not hold (the compiler computed what is read from them):
+/// their bytes are what the source reads, at a known offset or not.
+#[test]
+fn literal_bytes_not_in_the_binary() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("literal-bytes");
+    let src = "unsigned char bit(unsigned i)\n{\n    return \"\\x01\\x02\\x04\\x08\\x10\\x20\\x40\\x80\"[i & 7];\n}\n\
+               \nunsigned char third(void)\n{\n    return \"vwxyz\"[2];\n}\n";
+    let asm = |one: u32, third: char| {
+        format!(
+            "\t.syntax unified\n\t.thumb\n\t.text\n\t.global bit\n\t.type bit, %function\n\t.thumb_func\nbit:\n\
+             \tmovs r1, #7\n\tands r0, r1\n\tmovs r1, #{one}\n\tlsls r1, r0\n\tuxtb r0, r1\n\tbx lr\n\t.size bit, . - bit\n\
+             \t.global third\n\t.type third, %function\n\t.thumb_func\nthird:\n\tmovs r0, #{}\n\tbx lr\n\t.size third, . - third\n",
+            third as u32
+        )
+    };
+    // (binary, which function, proved?)
+    let cases = [
+        (asm(1, 'x'), "bit", true),
+        (asm(1, 'x'), "third", true),
+        (asm(2, 'x'), "bit", false),
+        (asm(1, 'y'), "third", false),
+    ];
+    for (text, f, proved) in cases {
+        let l = link(&d, "fw", "SECTIONS { .text 0x1000 : { *(.text*) } }", &[("f.s", &text)]);
+        let mut image = Image::from_raw(&l.bin, 0x1000, &l.nm).expect("load raw image");
+        image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+        let r = check(image, &d, &[("f.c", src)]);
+        let s = status(&r, f);
+        if proved {
+            assert_eq!(*s, Status::Proved, "{f}:\n{}", describe(&r));
+        } else {
+            assert!(
+                matches!(s, Status::Mismatch(_)),
+                "{f}: wrong binary not rejected:\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
