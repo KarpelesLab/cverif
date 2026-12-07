@@ -3182,6 +3182,10 @@ pub const STRCMP_EMPTY: &str =
 
 /// What a result of a freestanding program that relies on `memcpy`, `memmove` or `memset`
 /// returning its destination says it assumes (see `CExec::call`'s `returns_dest`).
+/// The name an `inline_mem` entry has for an object an initialiser clears (see
+/// `CExec::init_object`): a binary call of `memset` with its length may be it.
+pub(crate) const ZERO_INIT: &str = "<zero init>";
+
 const FREESTANDING_MEMCPY: &str = "memcpy returns its destination (freestanding)";
 const FREESTANDING_MEMMOVE: &str = "memmove returns its destination (freestanding)";
 const FREESTANDING_MEMSET: &str = "memset returns its destination (freestanding)";
@@ -3399,7 +3403,8 @@ pub struct CExec<'a> {
     steps: Vec<(T, T)>,
     /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
     /// the memory effect they are, instead of events: (number of events made before it,
-    /// name, length).
+    /// name, length).  Also the objects an initialiser clears, named `ZERO_INIT` (the
+    /// stores are counted where calls are reordered, see `commute_pure`).
     pub(crate) inline_mem: Vec<(usize, &'static str, u64)>,
     /// Calls of the C library's `strlen`, `strcmp` and `memcmp` on string literals whose
     /// value the source computed itself instead of making the call (see `CExec::call`):
@@ -5396,6 +5401,15 @@ impl<'a> CExec<'a> {
             // members is not given a value by it (C11 6.7.9p10 speaks of static objects only,
             // and compilers leave the padding of an automatic object as it was).
             let size = p.size_of(ty).unwrap_or(0);
+            // The compiler may clear the whole object with a call of `memset` (GCC for
+            // `uint32_t x[8] = {0}`): a call the binary makes before the source's next event
+            // that is itself a `memset` (one the source makes of a variable-length array, #87)
+            // may be this one (`verify::run_seg`).  Which call it is taken for decides only
+            // which comparison is made: the routine's effect is applied to the binary either
+            // way, and the object's contents are compared as the source gives them.
+            if size > 0 {
+                self.inline_mem.push((self.events.len(), ZERO_INIT, size as u64));
+            }
             let mut at = 0;
             for (off, len) in p.padding(ty).into_iter().chain([(size, 0)]) {
                 if off > at {
@@ -8015,7 +8029,7 @@ impl<'a> CExec<'a> {
             || !self.events[range.clone()]
                 .iter()
                 .all(|e| e.escaped.is_empty() && e.asm.is_none())
-            || self.inline_mem.iter().any(|x| after.contains(&x.0))
+            || self.inline_mem.iter().any(|x| x.1 != ZERO_INIT && after.contains(&x.0))
             || self.volatile.iter().any(|v| after.contains(&v.event))
             || self.indirect.iter().any(|x| range.contains(&x.0))
             || self.rt_snaps.iter().any(|x| range.contains(&x.0))

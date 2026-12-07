@@ -1412,7 +1412,10 @@ known length as its stores, and GCC may call the library for it anyway (a
 6-byte copy to an odd address at `-Os` on a core without unaligned accesses):
 a binary's call of the same name with the same constant length, made before
 the source's next event, is taken as that copy even when the source's next
-event is a `memcpy` too.
+event is a `memcpy` too. The same holds for a local the source clears with
+`= {0}` where its next event is a `memset` of its own (of a variable-length
+array, #87): a binary call of `memset` or `__aeabi_memclr` of the local's size
+is taken as the clearing, the next one as the source's call.
 
 ## Functions that return twice
 

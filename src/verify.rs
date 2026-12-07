@@ -5944,7 +5944,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     .is_some();
                     // (A memory routine or a run-time helper may stand for what the source
                     // does inline.)
-                    let expanded = cx.inline_mem.iter().any(|x| x.0 == k)
+                    let expanded = cx
+                        .inline_mem
+                        .iter()
+                        .any(|x| x.0 == k && x.1 != crate::c::exec::ZERO_INIT)
                         || name.starts_with("__")
                         || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
                     k = skip_pure(job, &cx.events, k, &name, repeat, expanded);
@@ -6159,25 +6162,42 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // here: every other call of the same name as the source's next event is matched
                 // as the call it is, without a query whose cost and model would change how the
                 // rest of the path is explored.)
-                let candidate =
-                    |i: usize, x: &(usize, &str, u64)| x.0 == k && x.1 == name && !inline_taken.contains(&i);
+                // (Or the clearing of an object the source's initialiser gives zeros, which
+                // GCC makes a call of `memset` of the object's size, and clang one of
+                // `__aeabi_memclr`, where the source's next event is a `memset`: see
+                // `CExec::init_object`.)
+                // (The routine the binary calls: one of the run-time ABI where it stands for the
+                // source's `memset` or `memcpy`, with its own order of arguments.)
+                let routine = if job.call_map.borrow().is_some() {
+                    entry.clone()
+                } else {
+                    name.clone()
+                };
+                let aeabi_fill = routine.starts_with("__aeabi_memclr") || routine.starts_with("__aeabi_memset");
+                let candidate = |i: usize, x: &(usize, &str, u64)| {
+                    x.0 == k
+                        && (x.1 == name || (x.1 == crate::c::exec::ZERO_INIT && name == "memset"))
+                        && !inline_taken.contains(&i)
+                };
                 let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name)
                     && cx.inline_mem.iter().enumerate().any(|(i, x)| candidate(i, x)))
                 .then(|| {
-                    // (`strcpy` of a string constant: its length and terminator.)
+                    // (`strcpy` of a string constant: its length and terminator; the run-time
+                    // ABI's fills take the length second.)
                     let n = match name.as_str() {
                         "strcpy" => rom_string(ctx, job, m.regs[1])?.len() as u64 + 1,
+                        _ if aeabi_fill => ctx.unique_value(m.regs[1])?,
                         _ => ctx.unique_value(m.regs[2])?,
                     };
                     (cx.inline_mem.iter().enumerate()).position(|(i, x)| candidate(i, x) && x.2 == n)
                 })
                 .flatten();
                 if let Some(i) = inlined
-                    && model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
+                    && model_mem_call(ctx, job, &mut m, &routine, &mut helper_calls)?
                 {
                     inline_taken.push(i);
-                    if library_code(job.image, job.env, &name) {
-                        job.lib_used.borrow_mut().insert(name.clone());
+                    if library_code(job.image, job.env, &routine) {
+                        job.lib_used.borrow_mut().insert(routine.clone());
                     }
                     continue;
                 }

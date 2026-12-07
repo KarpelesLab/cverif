@@ -868,6 +868,80 @@ fn pure_library_calls_write_nothing() {
     }
 }
 
+/// An array cleared by its initialiser that GCC clears with a call of `memset`, next to
+/// variable-length arrays the source clears with `memset` (issue #87): the first call is the
+/// initialiser's, the source's own calls are the others; proved with and without
+/// `-ftrivial-auto-var-init=zero` (which clears each array once more), with every compiler.
+/// Clearing too few bytes (with either routine), another place or with another byte, and
+/// leaving the variable-length array as it was are differences.
+#[test]
+fn cleared_array_next_to_cleared_vla() {
+    let src = corpus("zero_vla.c");
+    for cc in ALL.into_iter().chain([&GCC_M33]) {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for init in [None, Some("-ftrivial-auto-var-init=zero")] {
+                let flags: Vec<&str> = [opt, "-g"].into_iter().chain(init).collect();
+                let r = check_init(&build(cc, &src, &flags), &src, None);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {:?} {flags:?}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [(&str, Edit); 4] = [
+        (
+            "the array is cleared four bytes short",
+            Box::new(|f| replace_nth(f, "movs\tr2, #32", "movs\tr2, #28", 0)),
+        ),
+        (
+            "the clearing starts four bytes on",
+            Box::new(|f| replace_nth(f, "mov\tr0, r7", "adds\tr0, r7, #4", 0)),
+        ),
+        (
+            "the array is filled with ones",
+            Box::new(|f| replace_nth(f, "movs\tr1, #0", "movs\tr1, #1", 0)),
+        ),
+        (
+            "the variable-length array is not cleared",
+            Box::new(|f| replace_nth(f, "bl\tmemset", "nop", 1)),
+        ),
+    ];
+    for (what, edit) in &mutants {
+        let image = build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, "one", edit));
+        let r = check_init(&image, &src, None);
+        assert!(
+            matches!(func(&r, "one").status, Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+    // clang clears with `__aeabi_memclr4`: four bytes short.
+    if have(&CLANG_M0) {
+        let image = build_edited(&CLANG_M0, &src, &["-Os"], |t| {
+            replace_nth(t, "movs\tr1, #32", "movs\tr1, #28", 0)
+        });
+        let r = check_init(&image, &src, None);
+        assert!(
+            matches!(func(&r, "one").status, Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
 /// Initialisers and copies the compiler makes library calls of: a large local cleared with
 /// `= {0}`, one copied from a constant template, and a short constant copy GCC calls where
 /// it may not access memory unaligned (while the source's next call is a copy too) are
