@@ -355,11 +355,11 @@ fn fingerprint(ctx: &Ctx, t: T, model: &crate::term::Env) -> u64 {
 /// Addresses of the function's instructions, as far as they are reached from its entry by
 /// following branches (a table branch's targets are not followed).  Any of them may be where
 /// the binary's paths join in the sense that matters, after the same stores as the source.
-fn machine_points(image: &Image, range: (u32, u32)) -> Vec<u32> {
+fn machine_points(image: &Image, range: Code) -> Vec<u32> {
     use crate::thumb::decode::{Cond, Op, decode};
-    let inside = |a: u32| a >= range.0 && a < range.1;
+    let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
-    let mut work = vec![range.0];
+    let mut work = vec![range.start()];
     while let Some(a) = work.pop() {
         if !inside(a) || image.is_data_in_code(a) || seen.len() > 20_000 || !seen.insert(a) {
             continue;
@@ -388,7 +388,7 @@ fn machine_points(image: &Image, range: (u32, u32)) -> Vec<u32> {
 
 /// Whether the instructions from `a` on may read a condition flag before setting it (followed
 /// along the way the code falls through).
-fn flags_live(image: &Image, mut a: u32, range: (u32, u32)) -> bool {
+fn flags_live(image: &Image, mut a: u32, range: Code) -> bool {
     use crate::thumb::decode::{Cond, DpOp, Op, decode};
     const N: u8 = 1;
     const Z: u8 = 2;
@@ -399,7 +399,7 @@ fn flags_live(image: &Image, mut a: u32, range: (u32, u32)) -> bool {
         if set == N | Z | C | V {
             return false;
         }
-        if a < range.0 || a >= range.1 || image.is_data_in_code(a) {
+        if !range.contains(a) || image.is_data_in_code(a) {
             return true;
         }
         let Some(insn) = image
@@ -1573,7 +1573,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
 }
 
 /// Try to prove the function with cut points at joins.  Err: no proof.
-pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
+pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
     let saved = (ctx.limits, ctx.seg);
     let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts));
     ctx.limits = saved.0;
@@ -1595,7 +1595,7 @@ pub(super) fn join_cuts(
     ctx: &mut Ctx,
     job: &Job,
     pre: &[T],
-    range: (u32, u32),
+    range: Code,
     inside: Option<Inside>,
 ) -> Result<Vec<Cut>, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();

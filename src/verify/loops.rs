@@ -572,7 +572,7 @@ struct Chains {
     frames: Vec<std::rc::Rc<Vec<Frame>>>,
     /// The function's code, where the binary's backward jumps of its loops are: (start, end).
     /// Empty where no cut point is to be added during an attempt (see `attempt`).
-    range: (u32, u32),
+    range: Code,
     /// Paths explored that went round loops (`explore`): their decisions, the seed of a
     /// steered one's input (`search::sampled`), and the cut blocks they arrived at twice or
     /// more.  A path prefix for one of those loops is the start of such a path
@@ -619,7 +619,7 @@ impl Chains {
                 fid,
                 suffix: "1".into(),
             }])],
-            range: (0, 0),
+            range: Code::default(),
             looping: Default::default(),
             joined: Default::default(),
             crowded: Default::default(),
@@ -1753,6 +1753,22 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
     match &e.kind {
         EK::Const(c) => Some(ctx.tm.konst(p.bits(e.ty), *c)),
         EK::Addr(x) => addr(ctx, job, sc, mem, x),
+        // A bit-field, read as the source reads one (`CExec::bf_read`): the bytes that hold
+        // it, the field's bits, converted to its type.
+        EK::Load(x) if let EK::BitField(b, off, bit, w) = &x.kind => {
+            let n = (*bit as u32 + *w as u32).div_ceil(8);
+            if p.is_volatile(x.ty) || !p.is_scalar(e.ty) || !matches!(n, 1 | 2 | 4) || *w == 0 {
+                return None;
+            }
+            let a = addr(ctx, job, sc, mem, b)?;
+            let a = ctx.tm.add_const(a, *off as u64);
+            let env = job.env;
+            let epoch = mem.epoch;
+            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+            let unit = ctx.mem_read(mem, a, n as u8, &mut init);
+            let f = ctx.tm.extract(unit, *bit, *w);
+            Some(ctx.tm.resize(f, p.bits(e.ty), p.is_signed(e.ty)))
+        }
         EK::Load(x) => {
             if p.is_volatile(x.ty) || !p.is_scalar(e.ty) {
                 return None;
@@ -1835,6 +1851,8 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
             EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
             EK::Load(x) => !p.is_volatile(x.ty) && simple(p, x),
             EK::Deref(x) | EK::Member(x, _) | EK::Addr(x) | EK::Cast(x) => simple(p, x),
+            // (a bit-field read: `Load` of it, see `value_of`; never its address)
+            EK::BitField(x, ..) => simple(p, x),
             EK::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
                 simple(p, a) && simple(p, b)
             }
@@ -2296,7 +2314,7 @@ fn explore(
     chains: &Chains,
     pre: &[T],
     loops: &[CLoop],
-    range: (u32, u32),
+    range: Code,
     depths: &[usize],
     avoid: &[u32],
     long: bool,
@@ -2315,7 +2333,7 @@ fn explore_paths(
     chains: &Chains,
     pre: &[T],
     loops: &[CLoop],
-    range: (u32, u32),
+    range: Code,
     depths: &[usize],
     avoid: &[u32],
     long: bool,
@@ -2375,7 +2393,7 @@ fn explore_paths(
             })
             .collect();
         let twice = round_l.len();
-        let within = |a: &u32| *a >= range.0 && *a < range.1;
+        let within = |a: &u32| range.contains(*a);
         let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
         let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
         // (the first path that goes round each loop, kept for a loop the best path does not
@@ -2715,7 +2733,7 @@ fn explore_prefix(
     pre: &[T],
     loops: &[CLoop],
     li: usize,
-    range: (u32, u32),
+    range: Code,
     avoid: &[u32],
 ) -> Option<Explored> {
     // (Its paths are only looked at: the two sides' values are not compared.)
@@ -2733,12 +2751,12 @@ fn explore_prefix_paths(
     pre: &[T],
     loops: &[CLoop],
     li: usize,
-    range: (u32, u32),
+    range: Code,
     avoid: &[u32],
 ) -> Option<Explored> {
     let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let target = loops[li].cands[0];
-    let within = |a: &u32| *a >= range.0 && *a < range.1;
+    let within = |a: &u32| range.contains(*a);
     // (branch decisions, targets of backward jumps, block boundaries passed, the seed of a
     // steered path's input: see `search::sampled`)
     #[allow(clippy::type_complexity)]
@@ -2972,7 +2990,7 @@ fn prefix_plan(
     chains: &Chains,
     pre: &[T],
     loops: &[CLoop],
-    range: (u32, u32),
+    range: Code,
     debug: bool,
 ) -> Option<(Vec<Cut>, PrefixMore)> {
     if debug {
@@ -3127,7 +3145,7 @@ fn prefix_more(
     chains: &Chains,
     pre: &[T],
     loops: &[CLoop],
-    range: (u32, u32),
+    range: Code,
     cuts: &[Cut],
     more: PrefixMore,
 ) -> Vec<Vec<Cut>> {
@@ -6701,7 +6719,7 @@ const LAZY_MAX: usize = 96;
 /// May an attempt add cut points (see `Lazy`)?  Not in a trial of discovery, which only needs
 /// to tell functions apart, nor where constant time is checked.
 fn lazy_ok(job: &Job, chains: &Chains) -> bool {
-    job.ct.is_none() && chains.range != (0, 0) && !super::trying()
+    job.ct.is_none() && !chains.range.is_empty() && !super::trying()
 }
 
 /// The loops of the source in which no cut point lies, with their blocks named as cut blocks
@@ -7152,7 +7170,8 @@ impl Lazy {
         // start, so that the source arrives at the head once more than the binary arrives at
         // the address): the first block in the order of the candidates is kept, to be tried
         // if the attempt fails (see `Chains::alternates`).
-        if let Some((_, alt)) = best_pair(&ex, &l.cands, 1, true, &taken)
+        let alt = best_pair(&ex, &l.cands, 1, true, &taken).map(|x| x.1);
+        if let Some(alt) = alt
             && (alt.block, alt.pc) != (b, pc)
             && chains.alternates.borrow().len() < ALTERNATES
             && let Some(c) = build_cut(ctx, job, chains, &ex, id, alt, &[])
@@ -7161,6 +7180,36 @@ impl Lazy {
                 eprintln!("  alternative cut point at ({:x}, {:#x})", alt.block, alt.pc);
             }
             chains.alternates.borrow_mut().push((ctx.seg, c));
+        }
+        // Where the two pairings differ in both the block and the address, each may have
+        // matched the source's test with the binary's body or the other way round: a loop
+        // the binary enters by jumping to its test at the bottom (`b test; body: ...; test:
+        // cmp; bhi body`, the binary search of MicroPython's `qstr_find_strn`) has the
+        // source's test block arrive once more than the body's first address when the loop
+        // is entered, and the pairing favoured by the jumps back pairs the source's test with
+        // that body.  The crossed pairings (the source's block of the one with the binary's
+        // address of the other) are kept as alternatives too, where the path shows the same
+        // calls made at each of their arrivals: checked like every cut point, never assumed.
+        if let Some(alt) = alt
+            && alt.block != b
+            && alt.pc != pc
+        {
+            for (cb, cpc) in [(b, alt.pc), (alt.block, pc)] {
+                if chains.alternates.borrow().len() >= ALTERNATES || taken(cb, cpc) || !same_calls(&ex, cb, cpc) {
+                    continue;
+                }
+                let p = Pair {
+                    block: cb,
+                    pc: cpc,
+                    ..pair
+                };
+                if let Some(c) = build_cut(ctx, job, chains, &ex, id, p, &[]) {
+                    if debug {
+                        eprintln!("  crossed alternative cut point at ({cb:x}, {cpc:#x})");
+                    }
+                    chains.alternates.borrow_mut().push((ctx.seg, c));
+                }
+            }
         }
         self.blocks.push(block);
         self.cuts.push(cut);
@@ -7272,7 +7321,7 @@ fn explore_from(
     block: usize,
 ) -> Option<Explored> {
     let range = chains.range;
-    let within = |a: &u32| *a >= range.0 && *a < range.1;
+    let within = |a: &u32| range.contains(*a);
     ctx.limits.max_depth = ctx.decisions.len() + 16;
     let mut targets: Vec<u32> = Vec::new();
     let mut back: Vec<u32> = Vec::new();
@@ -8825,7 +8874,7 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
 }
 
 /// Prove the whole function by induction over its loops.  None if no proof was found.
-pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: (u32, u32)) -> Result<Proof, Failure> {
+pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
     // (What the report names as the obstacle when there is no loop to cut.)
@@ -8907,7 +8956,7 @@ fn prove_all(
     ctx: &mut Ctx,
     job: &Job,
     pre: &[T],
-    range: (u32, u32),
+    range: Code,
     chains: &Chains,
     own: Vec<CLoop>,
     inlined: Vec<CLoop>,
@@ -9066,7 +9115,7 @@ fn prove_loops(
     ctx: &mut Ctx,
     job: &Job,
     pre: &[T],
-    range: (u32, u32),
+    range: Code,
     loops: Vec<CLoop>,
     chains: &Chains,
     deferred: &mut Vec<Vec<Cut>>,

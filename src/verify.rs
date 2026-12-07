@@ -7099,7 +7099,7 @@ fn verify_following(
     // holds.)
     if let Some(code) = (opts.at.or(env.func_addr[fid as usize]))
         .and_then(|a| image.func_at(a))
-        .and_then(|s| binary_callees(image, (s.addr & !1, (s.addr & !1) + s.size.max(2))))
+        .and_then(|s| binary_callees(image, Code::of(image, s)))
     {
         for f in source_callees(prog, image, env, &opaque, fid) {
             let addrs = env.func_addr[f as usize]
@@ -8085,7 +8085,7 @@ fn verify_attempt(
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
             job.watch.set(job.modular);
-            let proof = loops::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+            let proof = loops::prove(&mut ctx, &job, &pre, Code::of(image, sym));
             job.watch.set(false);
             ctx.abandon = false;
             ctx.prof_exit();
@@ -8167,7 +8167,7 @@ fn verify_attempt(
         let profile = (ctx.forks, ctx.fork_whys.clone());
         marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
-        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, (sym.addr, sym.addr + sym.size.max(2)));
+        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of(image, sym));
         ctx.prof_exit();
         (ctx.forks, ctx.fork_whys) = profile;
         ctx.set_budget(saved.0, saved.1, saved.2);
@@ -10391,6 +10391,97 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     report
 }
 
+/// Where a function's machine code is: the span of its symbol, and the spans of the pieces
+/// of it the compiler placed under symbols of their own that its code jumps to (GCC's partial
+/// inlining leaves `f` as a test and a tail jump to `f.part.0`, which holds the loops; a
+/// `f.cold` piece holds the unlikely paths).  A piece is not a function (it is entered with
+/// a jump, with the registers and the stack as `f` left them), so its code is the function's.
+///
+/// Used only to tell which of the binary's jumps are those of the function's own loops (where
+/// induction looks for cut points, see `loops`) and which callees its code calls; never in a
+/// proof: what a path does is what the machine code it executes does, wherever it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Code {
+    spans: [(u32, u32); 4],
+    n: u8,
+}
+
+impl Code {
+    /// The span of one symbol (an empty code for an empty span).
+    pub(crate) fn span(start: u32, end: u32) -> Code {
+        let mut c = Code::default();
+        if start < end {
+            c.spans[0] = (start, end);
+            c.n = 1;
+        }
+        c
+    }
+
+    /// The function's symbol and the pieces of it its code jumps to (as far as its jumps are
+    /// followed from the entry, through the pieces too: at most three pieces).
+    pub(crate) fn of(image: &Image, sym: &crate::image::Symbol) -> Code {
+        use crate::thumb::decode::{Cond, Op, decode};
+        let mut c = Code::span(sym.addr, sym.addr + sym.size.max(2));
+        // (A piece is named after the function it was split from: `f.part.0`, `f.cold`,
+        // `f.constprop.0.part.0`.)
+        let piece = |a: u32| {
+            image.symbols.iter().find(|s| {
+                s.kind == SymKind::Func && s.size > 0 && s.addr == a && {
+                    let mut words = s.name.split('.').skip(1);
+                    words.any(|w| w == "part" || w == "cold")
+                }
+            })
+        };
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut work = vec![sym.addr];
+        while let Some(a) = work.pop() {
+            if !c.contains(a) {
+                match piece(a) {
+                    Some(p) if (c.n as usize) < c.spans.len() => {
+                        c.spans[c.n as usize] = (p.addr, p.addr + p.size);
+                        c.n += 1;
+                    }
+                    _ => continue,
+                }
+            }
+            if image.is_data_in_code(a) || seen.len() > 20_000 || !seen.insert(a) {
+                continue;
+            }
+            let Some(insn) = image
+                .read(a, 4)
+                .or_else(|| image.read(a, 2))
+                .and_then(|b| decode(b, a, false))
+            else {
+                continue;
+            };
+            let next = a.wrapping_add(insn.len as u32);
+            match insn.op {
+                Op::B { cond: Cond::Al, target } => work.push(target),
+                Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
+                Op::Bl { target } if piece(target).is_some() => work.extend([target, next]),
+                Op::Bx { .. } | Op::TableBranch { .. } | Op::Udf => {}
+                Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => {}
+                Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => {}
+                _ => work.push(next),
+            }
+        }
+        c
+    }
+
+    pub(crate) fn contains(&self, a: u32) -> bool {
+        self.spans[..self.n as usize].iter().any(|&(s, e)| a >= s && a < e)
+    }
+
+    /// The entry: the start of the function's own symbol.
+    pub(crate) fn start(&self) -> u32 {
+        self.spans[0].0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+}
+
 /// The addresses the machine code in `range` calls directly (`BL`), found by following its
 /// branches from the start of the range.  None where it may transfer control elsewhere in a
 /// way that names no address: a call or a jump through a register, a load into the program
@@ -10398,12 +10489,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
 /// a call to an address that is not the start of a function (a veneer), or code that cannot
 /// be decoded.  Used only to choose which callees the source follows (see
 /// `verify_following`), never in a proof.
-fn binary_callees(image: &Image, range: (u32, u32)) -> Option<BTreeSet<u32>> {
+fn binary_callees(image: &Image, range: Code) -> Option<BTreeSet<u32>> {
     use crate::thumb::decode::{Cond, Op, decode};
-    let inside = |a: u32| a >= range.0 && a < range.1;
+    let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut out = BTreeSet::new();
-    let mut work = vec![range.0];
+    let mut work = vec![range.start()];
     while let Some(a) = work.pop() {
         if !inside(a) {
             return None;
@@ -10427,6 +10518,10 @@ fn binary_callees(image: &Image, range: (u32, u32)) -> Option<BTreeSet<u32>> {
                 image.func_at(target)?;
                 out.insert(target & !1);
                 work.push(next);
+                // (a piece of a function, `Code::of`: its calls are made on the way too)
+                if inside(target) {
+                    work.push(target);
+                }
             }
             Op::Bx { rm: 14 } | Op::Udf => {}
             Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => {}

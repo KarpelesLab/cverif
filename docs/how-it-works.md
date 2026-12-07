@@ -258,7 +258,19 @@ caller's unit whose own source writes no memory (it stores only to its own
 locals, never through a pointer, reads nothing volatile, has no inline
 assembly, and calls only functions of the same kind), leaves memory as it was
 on both sides. A callee defined in another unit is not given this: its
-compiler did not see it, and the binary may not rely on it.
+compiler did not see it, and the binary may not rely on it. The exception is a
+function of the program with the name of a C library function the compiler
+knows writes nothing (`memcmp`, `strcmp`, `strlen`, ...): GCC treats it as its
+built-in in every unit (MicroPython's `qstr_find_strn` keeps `pool->lengths`
+across its calls of the program's own `memcmp`), and the same check of the
+callee's source applies. A `memcmp` that counts its calls in a global keeps
+nothing.
+
+The pieces GCC splits a function into (`f.part.0` after partial inlining, which
+leaves `f` as a test and a jump to the piece; `f.cold`) are code of the
+function, not functions: the jumps back in a piece that `f` (or a function
+that calls the piece) runs are loops of `f`, where induction looks for cut
+points.
 
 ### Internal functions fitted to their callers
 
