@@ -1,8 +1,9 @@
 /* Consecutive switches in code without loops (issue #62): each maps its value to one of a
    few constants, or changes a few variables, and the switches follow one another, so their
    ways through multiply (14^5 for `five`).  The compilers make a table of values of each
-   (straight-line code), a jump table, or a call of a switch helper (switches.S, as ARM
-   Compiler 5 does).  MUTANT selects a wrong program (0: none). */
+   (straight-line code), a jump table, a call of a switch helper (switches.S, as ARM
+   Compiler 5 does), or a tree of comparisons (`sparse`).  MUTANT selects a wrong program
+   (0: none). */
 
 static unsigned map(unsigned x)
 {
@@ -105,4 +106,42 @@ unsigned mix(unsigned x, unsigned y, unsigned z)
     case 4 ... 6: a ^= 3; break;
     }
     return a * 3 + b;
+}
+
+/* Switches of a few sparse cases each (8^4 ways through), which the compilers make trees of
+   comparisons of, the cases placed out of line (some before the tree, jumping back to where
+   it ends), threaded into the next switch's tree or copied into it.  MUTANT 3 changes a value
+   in one case of one switch; MUTANT 4 makes one case go on after the wrong switch. */
+#define SPARSE(e, o, K, J) \
+    switch (e) { \
+    case 3: a += 5; /* fall through */ \
+    case 17: b += 9; break; \
+    case 40: a = (o); b = a + 1; J; \
+    case 100: a ^= 3; break; \
+    case 1000: b -= a; break; \
+    case 5000: a = b + 7; break; \
+    case 77777: b ^= K; a += 1; break; \
+    default: a += 2; break; \
+    }
+
+#if MUTANT == 3
+#define K3 0x54
+#else
+#define K3 0x55
+#endif
+#if MUTANT == 4
+#define J2 goto skip
+#else
+#define J2 break
+#endif
+
+unsigned sparse(unsigned x, unsigned y, unsigned z)
+{
+    unsigned a = 1, b = 2;
+    SPARSE(x, y, 0x55, break)
+    SPARSE(y, z, 0x55, J2)
+    SPARSE(z, x, K3, break)
+skip:
+    SPARSE(x ^ y, y, 0x55, break)
+    return a ^ b;
 }

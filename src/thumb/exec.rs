@@ -8,8 +8,8 @@ use super::arch::{Need, Profile};
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
-use crate::term::{Node, T};
-use std::collections::HashMap;
+use crate::term::{Node, T, Terms};
+use std::collections::{HashMap, HashSet};
 
 /// Extent of the stack below the entry stack pointer that a function may own.
 const FRAME: u64 = 1 << 20;
@@ -306,6 +306,13 @@ pub struct Machine {
     pub ct: Option<std::rc::Rc<std::cell::RefCell<crate::ct::Checker>>>,
     /// Executing an arm of a region being merged: stop (`Exit::Cut`) on arrival here.
     join: Option<u32>,
+    /// Executing a piece of a region merged as a whole (`merge_dag`): stop (`Exit::Cut`) on
+    /// arrival at any of these, but for the first instruction when `skip_stop`.
+    stops: Option<std::sync::Arc<HashSet<u32>>>,
+    skip_stop: bool,
+    /// With `stops`: where the function the region is in returns to, when it is one the
+    /// path called (see `merge_dag`).
+    dag_ret: Option<u32>,
 }
 
 /// Most instructions in a conditional region of the machine code that is merged.
@@ -316,8 +323,12 @@ const JOIN_EXIT: u32 = u32::MAX;
 
 /// Where the instruction at `a` continues, as part of a conditional region: its successors
 /// and whether it may leave the function (a return).  None for what a merged region cannot
-/// contain: calls, backward branches (unless `back`, for unconditional ones: whether that
-/// makes a cycle is then for the caller to check), system instructions, IT blocks.
+/// contain: calls, backward branches and table branches (unless `back`: whether a backward
+/// branch makes a cycle is then for the caller to check), system instructions, IT blocks.
+///
+/// What this says only chooses the regions that are tried: a region is merged only if each
+/// of its ways, executed, arrives where they were to meet (`Machine::run_arm`), so a
+/// successor missed here makes a merge fail, not a wrong one.
 fn region_step(image: &Image, a: u32, back: bool) -> Option<(Vec<u32>, bool)> {
     if !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
         return None;
@@ -327,8 +338,24 @@ fn region_step(image: &Image, a: u32, back: bool) -> Option<(Vec<u32>, bool)> {
     let next = a.wrapping_add(insn.len as u32);
     Some(match insn.op {
         Op::B { cond: Cond::Al, target } if target > a || back => (vec![target], false),
-        Op::B { cond, target } if target > a && cond != Cond::Al => (vec![next, target], false),
+        Op::B { cond, target } if (target > a || back && target != a) && cond != Cond::Al => {
+            (vec![next, target], false)
+        }
         Op::Cbz { target, .. } if target > a => (vec![next, target], false),
+        // A table that follows the instruction (`tbb [pc, rm]`), as compilers place it: it
+        // ends where the code it jumps to begins.
+        Op::TableBranch { rn: 15, half, .. } if back => (table_targets(image, a, half)?, false),
+        // An IT block, as a whole: its instructions but the last go on to the next one.
+        Op::It { .. } if back => {
+            let (last, after, _) = it_block(image, a)?;
+            match last.op {
+                Op::B { target, .. } => (vec![after, target], false),
+                Op::Bx { .. } | Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => (vec![after], true),
+                Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => (vec![after], true),
+                op if plain_op(&op) => (vec![after], false),
+                _ => return None,
+            }
+        }
         Op::B { .. }
         | Op::Cbz { .. }
         | Op::Bl { .. }
@@ -346,6 +373,41 @@ fn region_step(image: &Image, a: u32, back: bool) -> Option<(Vec<u32>, bool)> {
         Op::LoadDual { rt, rt2, .. } if rt == 15 || rt2 == 15 => return None,
         _ => (vec![next], false),
     })
+}
+
+/// The IT block whose `IT` instruction is at `a`, if every instruction of it but the last
+/// goes on to the next one (`plain_op`): its last instruction, the address after it, the
+/// address of the last.
+fn it_block(image: &Image, a: u32) -> Option<(Insn, u32, u32)> {
+    let insn = decode(image.read(a, 2)?, a, false)?;
+    let Op::It { cond, mask } = insn.op else {
+        return None;
+    };
+    // (As `Machine::run` steps through the block.)
+    let mut st = (cond as u8) << 4 | (mask & 0xf);
+    let mut at = a.wrapping_add(insn.len as u32);
+    loop {
+        if st & 0xf == 0 {
+            return None;
+        }
+        st = if st & 7 == 0 {
+            0
+        } else {
+            (st & 0xe0) | ((st << 1) & 0x1f)
+        };
+        if !image.segment_at(at).is_some_and(|s| s.exec) || image.is_data_in_code(at) {
+            return None;
+        }
+        let i = decode(image.read(at, 4).or_else(|| image.read(at, 2))?, at, true)?;
+        let next = at.wrapping_add(i.len as u32);
+        if st & 0xf == 0 {
+            return Some((i, next, at));
+        }
+        if !plain_op(&i.op) {
+            return None;
+        }
+        at = next;
+    }
 }
 
 /// An instruction that goes on to the next one: no branch, call, load into the pc or
@@ -372,21 +434,33 @@ fn plain_op(op: &Op) -> bool {
     }
 }
 
-/// The address at which the two sides of a forward conditional branch (continuing at
-/// `next` and at `target`) meet again, if what lies between is a few instructions without
-/// calls or loops; `JOIN_EXIT` when both sides return from the function within that.
-fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
-    region_join_with(image, &[next, target], MAX_REGION_INSNS, false)
+/// The address at which the two sides of a conditional branch (continuing at `next` and at
+/// `target`) meet again, if what lies between is a few instructions without calls or
+/// loops; `JOIN_EXIT` when both sides return from the function within that.  With it,
+/// whether the region was found only by letting it branch backward or through a table
+/// (`jump_join`): a compare-and-branch tree whose cases the compiler placed out of line
+/// and that jump back to where the tree began, or a tree around a table branch.
+fn region_join(image: &Image, next: u32, target: u32) -> Option<(u32, bool)> {
+    if target > next
+        && let Some(j) = region_join_with(image, &[next, target], MAX_REGION_INSNS, false)
+    {
+        return Some((j, false));
+    }
+    Some((jump_join(image, &[next, target])?, true))
 }
 
 /// The address where the ways `starts` of a computed jump meet again (see `region_join`).
 /// The code a `switch` jumps to may branch back to a common exit placed before it, so
-/// unconditional backward branches are allowed, as long as no instruction between the
-/// ways and their meeting point can be reached again from itself.
+/// backward branches are allowed, as long as no instruction between the ways and their
+/// meeting point can be reached again from itself.
 fn jump_join(image: &Image, starts: &[u32]) -> Option<u32> {
     let cap = MAX_REGION_INSNS + 2 * starts.len();
-    let join = region_join_with(image, starts, cap, true)?;
-    // No cycle: a depth-first search from the ways, up to the meeting point.
+    region_join_with(image, starts, cap, true)
+}
+
+/// Is the code from `starts` up to `join` free of cycles (with at most `cap` instructions)?
+/// A depth-first search from the ways, up to the meeting point.
+fn acyclic(image: &Image, starts: &[u32], join: u32, cap: usize) -> bool {
     // (0: being searched, 1: done)
     let mut state: HashMap<u32, u8> = HashMap::new();
     let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -395,7 +469,10 @@ fn jump_join(image: &Image, starts: &[u32]) -> Option<u32> {
             continue;
         }
         state.insert(s, 0);
-        stack.push((s, region_step(image, s, true)?.0));
+        let Some((succs, _)) = region_step(image, s, true) else {
+            return false;
+        };
+        stack.push((s, succs));
         while let Some((a, succs)) = stack.last_mut() {
             let a = *a;
             match succs.pop() {
@@ -405,21 +482,23 @@ fn jump_join(image: &Image, starts: &[u32]) -> Option<u32> {
                 }
                 Some(n) if n == join => {}
                 Some(n) => match state.get(&n) {
-                    Some(0) => return None,
+                    Some(0) => return false,
                     Some(_) => {}
                     None => {
                         if state.len() > cap {
-                            return None;
+                            return false;
                         }
                         state.insert(n, 0);
-                        let next = region_step(image, n, true)?.0;
+                        let Some((next, _)) = region_step(image, n, true) else {
+                            return false;
+                        };
                         stack.push((n, next));
                     }
                 },
             }
         }
     }
-    Some(join)
+    true
 }
 
 /// `region_join` for the ways `starts` a transfer of control may continue at, with at most
@@ -429,10 +508,11 @@ fn region_join_with(image: &Image, starts: &[u32], cap: usize, back: bool) -> Op
     // them were found, one of them may leave the function).  None: not a region.
     let reach = |stop: u32, cap: usize| -> Option<(Vec<u32>, bool, bool)> {
         let mut seen: Vec<u32> = Vec::new();
+        let mut set: HashSet<u32> = HashSet::new();
         let mut leaves = false;
         let mut queue: std::collections::VecDeque<u32> = starts.iter().copied().collect();
         while let Some(a) = queue.pop_front() {
-            if a == stop || seen.contains(&a) {
+            if a == stop || set.contains(&a) {
                 continue;
             }
             if seen.len() >= cap {
@@ -441,12 +521,11 @@ fn region_join_with(image: &Image, starts: &[u32], cap: usize, back: bool) -> Op
             let (succs, exit) = region_step(image, a, back)?;
             leaves |= exit;
             seen.push(a);
+            set.insert(a);
             queue.extend(succs);
         }
         Some((seen, true, leaves))
     };
-    // Branches in a region only go forward, so the nearest address every way passes is
-    // the lowest one that cuts the region off from the function's returns.
     let mut near = match reach(JOIN_EXIT, cap) {
         Some(r) => r,
         // Something that cannot be merged lies ahead: there may still be a meeting point
@@ -454,12 +533,71 @@ fn region_join_with(image: &Image, starts: &[u32], cap: usize, back: bool) -> Op
         None => (collect_ahead(image, starts, cap, back), false, true),
     };
     near.0.sort_unstable();
+    if !back {
+        // Branches in a region only go forward, so the nearest address every way passes
+        // is the lowest one that cuts the region off from the function's returns.
+        for &j in &near.0 {
+            if let Some((_, true, false)) = reach(j, cap) {
+                return Some(j);
+            }
+        }
+        return (near.1 && near.2).then_some(JOIN_EXIT);
+    }
+    // With backward branches the nearest is the one that cuts off the fewest instructions
+    // (every other address every way passes lies beyond it), and the code up to it must
+    // have no cycle, which a way could go round without ever arriving.
+    let mut best: Option<(usize, u32)> = None;
     for &j in &near.0 {
-        if let Some((_, true, false)) = reach(j, cap) {
-            return Some(j);
+        if let Some((r, true, false)) = reach(j, cap)
+            && best.is_none_or(|b| r.len() < b.0)
+            && acyclic(image, starts, j, cap)
+        {
+            best = Some((r.len(), j));
         }
     }
-    (near.1 && near.2).then_some(JOIN_EXIT)
+    match best {
+        Some((_, j)) => Some(j),
+        None => (near.1 && near.2 && acyclic(image, starts, JOIN_EXIT, cap)).then_some(JOIN_EXIT),
+    }
+}
+
+/// The targets of the table branch at `a` whose table follows it (`tbb [pc, rm]`,
+/// `tbh [pc, rm, lsl #1]`), the table taken to end where the first code it jumps to
+/// begins.  (For finding regions only, see `region_step`: what the instruction does when
+/// it is executed is read off the table as the index selects.)
+fn table_targets(image: &Image, a: u32, half: bool) -> Option<Vec<u32>> {
+    let base = a.wrapping_add(4);
+    let esize = if half { 2u32 } else { 1 };
+    let mut end = u32::MAX;
+    let mut out: Vec<u32> = Vec::new();
+    for i in 0..1024u32 {
+        let e = base.wrapping_add(esize * i);
+        if e >= end {
+            break;
+        }
+        let b = image.read(e, esize)?;
+        let entry = if half {
+            u16::from_le_bytes([b[0], b[1]]) as u32
+        } else {
+            b[0] as u32
+        };
+        let t = base.wrapping_add(2 * entry);
+        if t < e.wrapping_add(esize) {
+            // (A byte table of an odd length is followed by a byte of padding.)
+            if !half && e.wrapping_add(1) == end {
+                break;
+            }
+            return None;
+        }
+        end = end.min(t);
+        out.push(t);
+    }
+    if out.is_empty() || out.len() >= 1024 {
+        return None;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
 }
 
 /// Addresses ahead of a conditional branch (or computed jump: the ways `starts`) that may be
@@ -478,6 +616,320 @@ fn collect_ahead(image: &Image, starts: &[u32], cap: usize, back: bool) -> Vec<u
         }
     }
     seen
+}
+
+/// Most instructions in a region merged as a whole (`Machine::merge_dag`).
+const MAX_DAG_INSNS: usize = 400;
+
+/// Most places at which the ways through a region merged as a whole may leave it.
+const MAX_DAG_EXITS: usize = 8;
+
+/// A region of the machine code without cycles that the ways of a branch run through up to
+/// where they leave it (see `Machine::merge_dag`), found from the code alone.
+#[derive(Debug)]
+pub(crate) struct Dag {
+    /// Where the states of the ways are gathered (where the ways start, where two of them
+    /// meet, the branches of the region and where those go), in an order in which every
+    /// way through the region visits them.
+    order: Vec<u32>,
+    /// `order` and `exits`: where a piece of a way executed at once stops.
+    stops: std::sync::Arc<HashSet<u32>>,
+    /// Where the ways leave the region, in ascending order (`JOIN_EXIT`, last: they return
+    /// from the function): an instruction a region cannot contain (see `region_step`), the
+    /// branch whose ways these are, a loop cut point, or the head of a cycle.
+    exits: Vec<u32>,
+}
+
+/// The region without cycles that the ways `starts` of the branch at `from` run through
+/// before they leave it at one of a few places (see `Dag`), when there is one of at most
+/// `MAX_DAG_INSNS` instructions in which ways meet.  `cuts`: loop cut points, where the
+/// ways leave it.  Each time a cycle is found its head becomes a place to leave at.
+///
+/// As with `region_step`, this only chooses what is tried: the ways are executed, and
+/// any that goes elsewhere than the region says makes the merge fail.
+fn dag_region(image: &Image, from: u32, starts: &[u32], cuts: &[u32]) -> Option<Dag> {
+    let mut forced: HashSet<u32> = cuts.iter().copied().collect();
+    forced.insert(from);
+    for _ in 0..8 {
+        // The instructions of the region and their successors; the exits.
+        let mut succ: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut exits: Vec<u32> = Vec::new();
+        let mut leaves = false;
+        let mut queue: std::collections::VecDeque<u32> = starts.iter().copied().collect();
+        while let Some(a) = queue.pop_front() {
+            if succ.contains_key(&a) || exits.contains(&a) {
+                continue;
+            }
+            match (!forced.contains(&a)).then(|| region_step(image, a, true)).flatten() {
+                None => {
+                    exits.push(a);
+                    if exits.len() > MAX_DAG_EXITS {
+                        return None;
+                    }
+                }
+                Some((next, exit)) => {
+                    if succ.len() >= MAX_DAG_INSNS {
+                        return None;
+                    }
+                    leaves |= exit;
+                    queue.extend(next.iter().copied());
+                    succ.insert(a, next);
+                }
+            }
+        }
+        // Instructions in an order in which every way visits them (the reverse of the order
+        // in which a depth-first search leaves them), or the head of a cycle.
+        let mut post: Vec<u32> = Vec::new();
+        let mut state: HashMap<u32, bool> = HashMap::new(); // false: on the search's stack
+        let mut head = None;
+        'search: for &s in starts {
+            if !succ.contains_key(&s) || state.contains_key(&s) {
+                continue;
+            }
+            state.insert(s, false);
+            let mut stack: Vec<(u32, usize)> = vec![(s, 0)];
+            while let Some(&mut (a, ref mut i)) = stack.last_mut() {
+                match succ[&a].get(*i).copied() {
+                    None => {
+                        state.insert(a, true);
+                        post.push(a);
+                        stack.pop();
+                    }
+                    Some(n) => {
+                        *i += 1;
+                        if !succ.contains_key(&n) {
+                            continue;
+                        }
+                        match state.get(&n) {
+                            Some(false) => {
+                                head = Some(n);
+                                break 'search;
+                            }
+                            Some(true) => {}
+                            None => {
+                                state.insert(n, false);
+                                stack.push((n, 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(h) = head {
+            forced.insert(h);
+            continue;
+        }
+        post.reverse();
+        exits.sort_unstable();
+        if leaves {
+            exits.push(JOIN_EXIT);
+        }
+        if exits.is_empty() || exits.len() > MAX_DAG_EXITS {
+            return None;
+        }
+        // Where states are gathered, and how many ways reach each instruction (at most
+        // `u32::MAX`): merging is worth it only if more ways reach the exits than there are
+        // exits.
+        let mut ways: HashMap<u32, u64> = HashMap::new();
+        for &s in starts {
+            *ways.entry(s).or_default() += 1;
+        }
+        let mut gather: HashSet<u32> = starts.iter().copied().collect();
+        let mut into: HashMap<u32, u32> = HashMap::new();
+        for &a in &post {
+            let w = ways.get(&a).copied().unwrap_or(0);
+            let split = is_split(image, a);
+            for &n in &succ[&a] {
+                let e = ways.entry(n).or_default();
+                *e = (*e + w).min(u32::MAX as u64);
+                *into.entry(n).or_default() += 1;
+                if split {
+                    gather.insert(n);
+                }
+            }
+            if split {
+                gather.insert(a);
+            }
+        }
+        gather.extend(into.iter().filter(|x| *x.1 >= 2).map(|x| *x.0));
+        let out: u64 = (exits.iter())
+            .filter(|&&x| x != JOIN_EXIT)
+            .map(|x| ways.get(x).copied().unwrap_or(0))
+            .sum::<u64>()
+            + (post.iter())
+                .filter(|a| succ[a].is_empty())
+                .map(|a| ways.get(a).copied().unwrap_or(0))
+                .sum::<u64>();
+        if out <= exits.len() as u64 {
+            return None;
+        }
+        let order: Vec<u32> = post.into_iter().filter(|a| gather.contains(a)).collect();
+        let mut stops: HashSet<u32> = order.iter().copied().collect();
+        stops.extend(exits.iter().copied().filter(|&x| x != JOIN_EXIT));
+        return Some(Dag {
+            order,
+            stops: std::sync::Arc::new(stops),
+            exits,
+        });
+    }
+    None
+}
+
+/// Is the instruction at `a` one at which a way through a region divides: a conditional
+/// branch, `cbz`/`cbnz`, a table branch?
+fn is_split(image: &Image, a: u32) -> bool {
+    let Some(insn) = image
+        .read(a, 4)
+        .or_else(|| image.read(a, 2))
+        .and_then(|b| decode(b, a, false))
+    else {
+        return false;
+    };
+    match insn.op {
+        Op::B { cond, .. } => cond != Cond::Al,
+        Op::Cbz { .. } | Op::TableBranch { .. } => true,
+        Op::It { .. } => it_block(image, a).is_some_and(|(last, _, _)| !plain_op(&last.op)),
+        _ => false,
+    }
+}
+
+/// A condition as a disjunction of conjunctions of tests (see `Machine::gather`).
+type Dnf = Vec<Vec<T>>;
+
+/// Most conjunctions a condition of a state of a region merged as a whole is kept as; past
+/// that it is one opaque test.
+const MAX_DNF: usize = 256;
+
+fn conj_term(tm: &mut Terms, conj: &[T]) -> T {
+    let mut t = tm.tru();
+    for &a in conj {
+        t = tm.and(t, a);
+    }
+    t
+}
+
+fn dnf_term(tm: &mut Terms, dnf: &Dnf) -> T {
+    let mut t = tm.fals();
+    for k in dnf {
+        let c = conj_term(tm, k);
+        t = tm.or(t, c);
+    }
+    t
+}
+
+/// The conjunction of tests `conj`, the same where it holds: where it tests a term equal to
+/// a constant, its other tests are of that constant instead (a test that holds then goes,
+/// one that fails makes the conjunction impossible: None).
+fn simplify_conj(tm: &mut Terms, conj: Vec<T>) -> Option<Vec<T>> {
+    let mut map: HashMap<T, T> = HashMap::new();
+    for &a in &conj {
+        if let Node::Eq(l, k) = *tm.node(a)
+            && tm.as_const(k).is_some()
+            && tm.as_const(l).is_none()
+        {
+            if let Some(&k0) = map.get(&l)
+                && k0 != k
+            {
+                return None;
+            }
+            map.insert(l, k);
+        }
+    }
+    let mut out = Vec::new();
+    for &a in &conj {
+        let keep = match *tm.node(a) {
+            Node::Eq(l, k) if map.get(&l) == Some(&k) => a,
+            _ if map.is_empty() => a,
+            _ => {
+                let mut memo = HashMap::new();
+                tm.subst(a, &map, &mut memo)
+            }
+        };
+        match tm.as_const(keep) {
+            Some(1) => {}
+            Some(_) => return None,
+            None => {
+                if !out.contains(&keep) {
+                    out.push(keep);
+                }
+            }
+        }
+    }
+    // Tests that bound one term by constants: one that the others make hold goes, one they
+    // make fail makes the conjunction impossible.
+    let mut i = 0;
+    while i < out.len() {
+        let Some((l, set)) = bound_test(tm, out[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut lo = 0u64;
+        let mut hi = crate::term::mask(tm.width(l));
+        for (j, &b) in out.iter().enumerate() {
+            if j != i
+                && let Some((l2, Bound::In(a2, b2))) = bound_test(tm, b)
+                && l2 == l
+            {
+                lo = lo.max(a2);
+                hi = hi.min(b2);
+            }
+        }
+        if lo > hi {
+            return None;
+        }
+        let (holds, fails) = match set {
+            Bound::In(a, b) => (a <= lo && hi <= b, hi < a || b < lo),
+            Bound::Out(a, b) => (hi < a || b < lo, a <= lo && hi <= b),
+        };
+        if fails {
+            return None;
+        }
+        if holds {
+            out.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The values a test of a term against constants leaves it: within or outside an interval.
+#[derive(Clone, Copy)]
+enum Bound {
+    In(u64, u64),
+    Out(u64, u64),
+}
+
+/// The term a test bounds and how (`l == k`, `l < k`, `l - c < n` and their negations).
+fn bound_test(tm: &Terms, a: T) -> Option<(T, Bound)> {
+    let (neg, e) = match *tm.node(a) {
+        Node::Not(e) => (true, e),
+        _ => (false, a),
+    };
+    let (l, lo, hi) = match *tm.node(e) {
+        Node::Eq(l, k) if tm.as_const(l).is_none() => {
+            let k = tm.as_const(k)?;
+            (l, k, k)
+        }
+        Node::Ult(x, n) => {
+            let n = tm.as_const(n)?;
+            if n == 0 {
+                return None;
+            }
+            match tm.node(x) {
+                Node::Sum(ts, c) if ts.len() == 1 && ts[0].1 == 1 => {
+                    let m = crate::term::mask(tm.width(x));
+                    let start = c.wrapping_neg() & m;
+                    let end = start.checked_add(n - 1).filter(|&e| e <= m)?;
+                    (ts[0].0, start, end)
+                }
+                _ if tm.as_const(x).is_none() => (x, 0, n - 1),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((l, if neg { Bound::Out(lo, hi) } else { Bound::In(lo, hi) }))
 }
 
 /// One access to the stack frame.
@@ -690,6 +1142,9 @@ impl Machine {
             trace: None,
             call_addr: None,
             join: None,
+            stops: None,
+            skip_stop: false,
+            dag_ret: None,
             visits: None,
             at: entry & !1,
             ct: None,
@@ -3291,9 +3746,10 @@ impl Machine {
         ctx.implied(aligned)
     }
 
-    /// Execute both sides of the undetermined forward branch on `cond` (to `ways.1` when it
-    /// holds, to `ways.0` otherwise) up to `join` and continue with one state in which every
-    /// register, flag and memory cell the sides left differently is a choice on `cond`.
+    /// Execute both sides of the branch on `cond`, which the path leaves undetermined (the
+    /// caller asked), to `ways.1` when it holds, to `ways.0` otherwise, up to `join` and
+    /// continue with one state in which every register, flag and memory cell the sides left
+    /// differently is a choice on `cond`.
     /// Some(true): both sides returned from the function.  None, with the state untouched,
     /// when the region is not merged (see `CExec::merge_arms`); the caller then branches.
     #[allow(clippy::too_many_arguments)]
@@ -3307,9 +3763,6 @@ impl Machine {
         ways: (u32, u32),
         join: u32,
     ) -> R<Option<bool>> {
-        if ctx.probe(cond) != Open::Both {
-            return Ok(None);
-        }
         self.merge_sides(ctx, cond, image, &mut |m: &mut Self, ctx: &mut Ctx, taken: bool| {
             m.run_arm(ctx, image, lr0, classify, if taken { ways.1 } else { ways.0 }, join)
         })
@@ -3327,10 +3780,12 @@ impl Machine {
         join: u32,
     ) -> Option<bool> {
         let outer = self.join;
+        let stops = self.stops.take();
         self.pc = start;
         self.join = Some(join);
         let r = self.run(ctx, image, lr0, classify);
         self.join = outer;
+        self.stops = stops;
         ctx.merge_note(|| {
             format!(
                 "binary arm {start:#x}..{join:#x}: {}",
@@ -3391,6 +3846,525 @@ impl Machine {
             }
         }
         Ok(done)
+    }
+
+    /// The branch at `from` to one of `ways` (condition, address; the conditions apart, and
+    /// on the path one of them holds), when the ways run through a region without cycles
+    /// (`dag_region`) that they leave at a few places: every way at once.  Returns whether
+    /// the ways returned from the function, the state being then the one they leave, or,
+    /// continuing where they leave the region, the state at one of those places, the path
+    /// divided over them; None with the state untouched if this was not done.
+    ///
+    /// Why the state is exact.  Each state kept while the region is gone through stands
+    /// with a condition (relative to the path) under which it is the state of the machine
+    /// at its address: the ways' own at their starts.  An instruction where the way
+    /// divides gives each of the places it may go to the state as it is, under the
+    /// condition with the instruction's own for going there (a condition the prover says
+    /// cannot hold, there, is left out: no way goes there).  The instructions up to the next
+    /// place where states are gathered are executed under the condition (`Ctx::arm_begin`:
+    /// nothing in between may divide the path).  Where several states arrive at one place,
+    /// their conditions are apart (each way divides into conditions apart), and the state
+    /// there is the one or the other according to them (`join_state`, which joins the two
+    /// exactly or refuses), under the disjunction.  The places are taken in an order in
+    /// which every way through the region visits them, so each is taken once every state
+    /// that arrives there has (a way that goes elsewhere than the region says, or to a
+    /// place already taken, makes the merge fail).  Where the ways leave the region every
+    /// way has arrived, so the conditions of the states there cover the path: one left at a
+    /// single place is the state; at several, the path divides over their conditions, the
+    /// last needing none of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_dag(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        from: u32,
+        ways: &[(T, u32)],
+    ) -> R<Option<bool>> {
+        // (A region may jump back: not where a jump back is watched for, as a loop's.)
+        if self.halt_back.is_some()
+            || self.watch_back.is_some()
+            || self.hit_wait
+            || self.cond_hit.is_some()
+            || self.asm_text
+            || self.itstate != 0
+            || self.stops.is_some()
+        {
+            return Ok(None);
+        }
+        let dag = match ctx.bin_dags.get(&from) {
+            Some((cuts, d)) if *cuts == self.cuts => d.clone(),
+            _ => {
+                let starts: Vec<u32> = ways.iter().map(|w| w.1).collect();
+                let d = dag_region(image, from, &starts, &self.cuts).map(std::sync::Arc::new);
+                ctx.bin_dags.insert(from, (self.cuts.clone(), d.clone()));
+                d
+            }
+        };
+        let Some(dag) = dag else {
+            return Ok(None);
+        };
+        ctx.check_deadline()?;
+        let saved = self.clone();
+        // Ways that return, in a function the path called (the link register holds a constant
+        // address of the code, not the return address of the function being verified): they
+        // arrive where that call returns (see `merge_to`).
+        let mut base = self.clone();
+        if dag.exits.contains(&JOIN_EXIT)
+            && let Some(back) = ctx.tm.as_const(self.regs[14])
+            && image.segment_at(back as u32 & !1).is_some_and(|s| s.exec)
+        {
+            base.dag_ret = Some(back as u32 & !1);
+        }
+        let narms = ctx.arms.len();
+        let outer = ctx.guard();
+        let Some(groups) = self.walk_dag(ctx, image, lr0, classify, &dag, &base, outer, ways) else {
+            ctx.merge_note(|| format!("binary: region at {from:#x} not merged as a whole"));
+            ctx.arms.truncate(narms);
+            *self = saved;
+            ctx.merges.1 += 1;
+            return Ok(None);
+        };
+        ctx.merge_note(|| {
+            format!(
+                "binary: region at {from:#x} ({} places, exits {:x?}) merged, left at {:x?}",
+                dag.order.len(),
+                dag.exits,
+                groups.iter().map(|g| g.0).collect::<Vec<_>>()
+            )
+        });
+        ctx.merge_done();
+        let n = groups.len();
+        for (i, (at, g, m)) in groups.into_iter().enumerate() {
+            if i + 1 < n {
+                ctx.fork_kind = 7;
+                if !ctx.branch(g)? {
+                    continue;
+                }
+            }
+            *self = m;
+            self.via = None;
+            self.dag_ret = None;
+            if at == JOIN_EXIT {
+                return Ok(Some(true));
+            }
+            self.pc = at;
+            self.leader(at);
+            return Ok(Some(false));
+        }
+        unreachable!("the last place is taken without a condition")
+    }
+
+    /// Go through the region `dag` (see `merge_dag`) from `base`: for each place the ways
+    /// leave it at (ascending), the condition under which they do and the state there.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dag(
+        &self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        dag: &Dag,
+        base: &Self,
+        outer: T,
+        ways: &[(T, u32)],
+    ) -> Option<Vec<(u32, T, Self)>> {
+        let mut pending: HashMap<u32, Vec<(Dnf, Self)>> = HashMap::new();
+        let mut taken: HashSet<u32> = HashSet::new();
+        for &(c, a) in ways {
+            if ctx.probe(c) == Open::Known(false) {
+                continue;
+            }
+            let mut m = base.clone();
+            m.pc = a;
+            m.leader(a);
+            pending.entry(a).or_default().push((vec![vec![c]], m));
+        }
+        for &at in &dag.order {
+            let Some(states) = pending.remove(&at) else {
+                continue;
+            };
+            taken.insert(at);
+            let (dnf, mut m) = Self::gather(ctx, image, outer, base, states)?;
+            let g = dnf_term(&mut ctx.tm, &dnf);
+            m.pc = at;
+            let mark = ctx.arm_begin(g);
+            let next = m.dag_piece(ctx, image, lr0, classify, dag, base);
+            let clean = ctx.arm_end(&mark).is_empty();
+            let next = next.filter(|_| clean)?;
+            for (c, a, mut s) in next {
+                if taken.contains(&a)
+                    || !(a == JOIN_EXIT || dag.stops.contains(&a) || base.dag_ret == Some(a))
+                    || s.itstate != 0
+                {
+                    return None;
+                }
+                // (A conjunction the test makes impossible is no way at all.)
+                let mut d: Dnf = Vec::new();
+                for conj in &dnf {
+                    let mut k = conj.clone();
+                    if !ctx.tm.is_true(c) {
+                        k.push(c);
+                    }
+                    if let Some(k) = simplify_conj(&mut ctx.tm, k) {
+                        d.push(k);
+                    }
+                }
+                if d.is_empty() {
+                    continue;
+                }
+                if d.len() > MAX_DNF {
+                    let t = dnf_term(&mut ctx.tm, &d);
+                    d = vec![vec![t]];
+                }
+                if a != JOIN_EXIT {
+                    s.pc = a;
+                    s.leader(a);
+                }
+                pending.entry(a).or_default().push((d, s));
+            }
+        }
+        let mut out = Vec::new();
+        for &x in base.dag_ret.iter().chain(&dag.exits) {
+            if let Some(states) = pending.remove(&x) {
+                let (dnf, m) = Self::gather(ctx, image, outer, base, states)?;
+                let g = dnf_term(&mut ctx.tm, &dnf);
+                out.push((x, g, m));
+            }
+        }
+        (pending.is_empty() && !out.is_empty()).then_some(out)
+    }
+
+    /// The states `states` (condition as a disjunction of conjunctions, state) that arrive
+    /// at one place of a region merged as a whole, from `base`, as one (`decide`), under the
+    /// disjunction of their conditions.
+    fn gather(ctx: &mut Ctx, image: &Image, outer: T, base: &Self, states: Vec<(Dnf, Self)>) -> Option<(Dnf, Self)> {
+        if states.len() == 1 {
+            return states.into_iter().next();
+        }
+        ctx.check_deadline().ok()?;
+        let mut all: Dnf = Vec::new();
+        let mut links: Vec<(Vec<T>, usize)> = Vec::new();
+        let mut ms: Vec<Self> = Vec::new();
+        for (i, (d, m)) in states.into_iter().enumerate() {
+            for k in &d {
+                links.push((k.clone(), i));
+            }
+            all.extend(d);
+            ms.push(m);
+        }
+        let all_g = dnf_term(&mut ctx.tm, &all);
+        let within = ctx.tm.and(outer, all_g);
+        let mut budget = 4 * links.len() + 16;
+        let mut m = Self::decide(ctx, image, within, base, &ms, links, &mut budget)?;
+        m.via = None;
+        // Where the ways that arrive cover all that the tests they share leave (the ways
+        // of a `switch` meeting after it), those tests are the condition.
+        let mut common: Vec<T> = all[0].clone();
+        common.retain(|a| all.iter().all(|k| k.contains(a)));
+        if all.iter().any(|k| k.len() > common.len()) {
+            let c = conj_term(&mut ctx.tm, &common);
+            let nc = ctx.tm.not(c);
+            let covered = ctx.tm.or(nc, all_g);
+            if ctx.implied_briefly(covered) {
+                all = vec![common];
+            }
+        }
+        if all.len() > MAX_DNF {
+            all = vec![vec![all_g]];
+        }
+        Some((all, m))
+    }
+
+    /// The state that is `states[i]` where a conjunction `links` pairs with `i` holds, the
+    /// conjunctions apart and one of them holding wherever `context` does (with the
+    /// condition of the path); `budget` bounds the states joined.
+    ///
+    /// Tests every conjunction makes hold in the context and go.  Where the conjunctions
+    /// test a term equal to constants, the state is a choice on that term, the term last
+    /// tested first: "where it is the first constant, the state of the conjunctions that
+    /// hold then (the term replaced by the constant in their tests), or else where it is the
+    /// next, ..., or else the state of those that test no equality of the term" (the tests
+    /// that it is none of the constants hold there); the last choice needs no condition of
+    /// its own, the context being covered.  Otherwise a chain "the state of the first
+    /// conjunction where it holds, or else the next one's", the least plain last without
+    /// its condition.  States chosen by tests of one value against constants (a `switch`)
+    /// come out so as the source's choices by its cases do (`Terms::ite` puts such
+    /// chains in order), whatever tree of comparisons the compiler made of it.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        ctx: &mut Ctx,
+        image: &Image,
+        context: T,
+        base: &Self,
+        states: &[Self],
+        links: Vec<(Vec<T>, usize)>,
+        budget: &mut usize,
+    ) -> Option<Self> {
+        let first = links.first()?.1;
+        if links.iter().all(|l| l.1 == first) {
+            return Some(states[first].clone());
+        }
+        let mut common: Vec<T> = links[0].0.clone();
+        common.retain(|a| links.iter().all(|l| l.0.contains(a)));
+        let links: Vec<(Vec<T>, usize)> = (links.into_iter())
+            .map(|(k, i)| (k.into_iter().filter(|a| !common.contains(a)).collect(), i))
+            .collect();
+        // Of the terms tested equal to constants, the one most of the conjunctions test (the
+        // value of the `switch` whose ways meet here: those of earlier ones have met before),
+        // the one tested last among those.
+        let mut score: Vec<(T, usize, usize)> = Vec::new();
+        for (k, _) in &links {
+            for (pos, &a) in k.iter().enumerate() {
+                if let Node::Eq(l, c) = *ctx.tm.node(a)
+                    && ctx.tm.as_const(c).is_some()
+                    && !score.iter().any(|s| s.0 == l)
+                {
+                    score.push((l, 0, pos));
+                }
+            }
+        }
+        for s in score.iter_mut() {
+            for (k, _) in &links {
+                let mut tests = false;
+                for (pos, &a) in k.iter().enumerate() {
+                    if let Some((l, b)) = bound_test(&ctx.tm, a)
+                        && l == s.0
+                    {
+                        tests = true;
+                        if matches!(b, Bound::In(x, y) if x == y) {
+                            s.2 = s.2.max(pos);
+                        }
+                    }
+                }
+                s.1 += tests as usize;
+            }
+        }
+        let subject = score.iter().max_by_key(|s| (s.1, s.2)).map(|s| s.0);
+        let mut parts: Vec<(Option<T>, Self)> = Vec::new();
+        match subject {
+            Some(l) => {
+                let mut ks: Vec<T> = Vec::new();
+                let mut tests: Vec<T> = Vec::new();
+                for (k, _) in &links {
+                    for &a in k {
+                        if let Node::Eq(l2, c) = *ctx.tm.node(a)
+                            && l2 == l
+                            && ctx.tm.as_const(c).is_some()
+                            && !ks.contains(&c)
+                        {
+                            ks.push(c);
+                            tests.push(a);
+                        }
+                    }
+                }
+                let mut none = context;
+                for &eq in &tests {
+                    let mut sub: Vec<(Vec<T>, usize)> = Vec::new();
+                    for (k, i) in &links {
+                        let mut k2 = k.clone();
+                        k2.push(eq);
+                        if let Some(mut k2) = simplify_conj(&mut ctx.tm, k2) {
+                            k2.retain(|&a| a != eq);
+                            sub.push((k2, *i));
+                        }
+                    }
+                    let ne = ctx.tm.not(eq);
+                    none = ctx.tm.and(none, ne);
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    *budget = budget.checked_sub(1)?;
+                    let within = ctx.tm.and(context, eq);
+                    parts.push((Some(eq), Self::decide(ctx, image, within, base, states, sub, budget)?));
+                }
+                let negs: Vec<T> = tests.iter().map(|&eq| ctx.tm.not(eq)).collect();
+                let rest: Vec<(Vec<T>, usize)> = (links.iter())
+                    .filter(|(k, _)| !k.iter().any(|a| tests.contains(a)))
+                    .map(|(k, i)| (k.iter().copied().filter(|a| !negs.contains(a)).collect(), *i))
+                    .collect();
+                if !rest.is_empty() {
+                    *budget = budget.checked_sub(1)?;
+                    parts.push((None, Self::decide(ctx, image, none, base, states, rest, budget)?));
+                }
+            }
+            None => {
+                // The state without a condition: the one whose conjunctions are the least
+                // plain (a `default` is what no test of a single value chose).
+                let plain = |i: usize| {
+                    let ks = links.iter().filter(|l| l.1 == i);
+                    (ks.clone().count(), ks.map(|l| l.0.len()).max().unwrap_or(0))
+                };
+                let mut last = first;
+                for l in &links {
+                    if plain(l.1) >= plain(last) {
+                        last = l.1;
+                    }
+                }
+                for (k, i) in &links {
+                    if *i != last {
+                        let c = conj_term(&mut ctx.tm, k);
+                        parts.push((Some(c), states[*i].clone()));
+                    }
+                }
+                parts.push((None, states[last].clone()));
+            }
+        }
+        // The chain, from its end: where the links before one do not hold, its state where
+        // it does, the rest's elsewhere.
+        let (_, mut acc) = parts.pop()?;
+        let mut before = vec![ctx.tm.fals()];
+        for (c, _) in &parts {
+            let b = ctx.tm.or(*before.last()?, (*c)?);
+            before.push(b);
+        }
+        for (j, (c, m)) in parts.into_iter().enumerate().rev() {
+            let c = c?;
+            *budget = budget.checked_sub(1)?;
+            let nb = ctx.tm.not(before[j]);
+            let here = ctx.tm.and(context, nb);
+            if !acc.join_state(ctx, image, c, here, base, m) {
+                return None;
+            }
+        }
+        Some(acc)
+    }
+
+    /// Execute the region `dag` (see `merge_dag`) from this state, at a place where states
+    /// are gathered, up to the next such places: where it goes, each with the condition
+    /// (under the arm's) of going there and the state there; None if it did something a
+    /// merge cannot contain.
+    #[allow(clippy::too_many_arguments)]
+    fn dag_piece(
+        mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        dag: &Dag,
+        base: &Self,
+    ) -> Option<Vec<(T, u32, Self)>> {
+        let at = self.pc;
+        let insn = image
+            .read(at, 4)
+            .or_else(|| image.read(at, 2))
+            .and_then(|b| decode(b, at, false))?;
+        let next = at.wrapping_add(insn.len as u32);
+        let ways: Vec<(T, u32)> = match insn.op {
+            Op::B { cond, target } if cond != Cond::Al => {
+                let c = self.cond_term(ctx, cond);
+                let n = ctx.tm.not(c);
+                vec![(c, target), (n, next)]
+            }
+            Op::Cbz { nonzero, rn, target } => {
+                let v = self.reg(ctx, rn);
+                let zero = ctx.tm.konst(32, 0);
+                let z = ctx.tm.eq(v, zero);
+                let c = if nonzero { ctx.tm.not(z) } else { z };
+                let n = ctx.tm.not(c);
+                vec![(c, target), (n, next)]
+            }
+            Op::TableBranch { rn, rm, half } => {
+                let tb = self.reg(ctx, rn);
+                let tb = ctx.tm.as_const(tb)? as u32;
+                let idx = self.reg(ctx, rm);
+                let groups = self.table_groups(ctx, image, tb, idx, half).ok()?;
+                let esize = if half { 2u32 } else { 1 };
+                for (_, _, members) in &groups {
+                    for &i in members {
+                        self.data_covered.push((tb.wrapping_add(esize * i), esize as u8));
+                    }
+                }
+                (groups.iter())
+                    .map(|(c, entry, _)| (*c, at.wrapping_add(4).wrapping_add(2 * entry)))
+                    .collect()
+            }
+            Op::It { .. } if is_split(image, at) => {
+                // An IT block whose last instruction transfers control: the block up to it,
+                // then the ways on whether its condition holds, each executed under it (where
+                // the block's conditions are decided).
+                let (_, _, last) = it_block(image, at)?;
+                let outer = self.join.replace(last);
+                let r = self.dag_run(ctx, image, lr0, classify, dag, base);
+                self.join = outer;
+                if !matches!(r, Some((Some(a), _)) if a == last) || self.itstate & 0xf == 0 {
+                    return None;
+                }
+                let c = self.cond_term(ctx, Cond::from_bits(self.itstate >> 4));
+                let n = ctx.tm.not(c);
+                let mut out = Vec::new();
+                for g in [c, n] {
+                    if ctx.probe(g) == Open::Known(false) {
+                        continue;
+                    }
+                    let mut m = self.clone();
+                    let mark = ctx.arm_begin(g);
+                    let r = m.dag_run(ctx, image, lr0, classify, dag, base);
+                    let clean = ctx.arm_end(&mark).is_empty();
+                    match r {
+                        Some((Some(a), true)) if clean && (dag.stops.contains(&a) || m.dag_ret == Some(a)) => {
+                            out.push((g, a, m))
+                        }
+                        Some((None, true)) if clean => out.push((g, JOIN_EXIT, m)),
+                        _ => return None,
+                    }
+                }
+                return Some(out);
+            }
+            _ => {
+                let tru = ctx.tm.tru();
+                return match self.dag_run(ctx, image, lr0, classify, dag, base)? {
+                    (Some(a), true) if dag.stops.contains(&a) || self.dag_ret == Some(a) => Some(vec![(tru, a, self)]),
+                    (None, true) => Some(vec![(tru, JOIN_EXIT, self)]),
+                    _ => None,
+                };
+            }
+        };
+        // The dividing instruction itself.
+        ctx.step().ok()?;
+        self.covered.push((at, insn.len));
+        self.leader(next);
+        let mut out = Vec::new();
+        for (c, a) in ways {
+            match ctx.probe(c) {
+                Open::Known(false) => {}
+                Open::Known(true) => return Some(vec![(ctx.tm.tru(), a, self)]),
+                _ => out.push((c, a, self.clone())),
+            }
+        }
+        Some(out)
+    }
+
+    /// Run this state from its address as a piece of the region `dag` up to the next place
+    /// where it stops (Some) or a return (None), and whether it did nothing a merge cannot
+    /// contain on the way; None for any other end.
+    fn dag_run(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        dag: &Dag,
+        base: &Self,
+    ) -> Option<(Option<u32>, bool)> {
+        self.stops = Some(dag.stops.clone());
+        self.skip_stop = true;
+        let r = self.run(ctx, image, lr0, classify);
+        self.stops = None;
+        self.skip_stop = false;
+        let same = self.cut_snaps.len() == base.cut_snaps.len()
+            && self.io.len() == base.io.len()
+            && self.nev == base.nev
+            && self.indirect.is_none()
+            && self.resume_jump.is_none()
+            && self.vol_err.is_none()
+            && self.trap_why.is_none();
+        match r {
+            Ok(Exit::Cut(a)) => Some((Some(a), same)),
+            Ok(Exit::Return) if self.itstate == 0 => Some((None, same)),
+            _ => None,
+        }
     }
 
     /// An instruction of an IT block whose condition `cond` is undetermined: execute it and
@@ -3661,6 +4635,16 @@ impl Machine {
             if self.join == Some(pc) && !resumed {
                 return Ok(Exit::Cut(pc));
             }
+            let skip = std::mem::take(&mut self.skip_stop);
+            if !resumed
+                && !skip
+                && self
+                    .stops
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&pc) || self.dag_ret == Some(pc))
+            {
+                return Ok(Exit::Cut(pc));
+            }
             if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
                 return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
             }
@@ -3789,10 +4773,10 @@ impl Machine {
                     continue;
                 }
             } else if ctx.merge && self.ct.is_none() {
-                // A short forward branch over code without calls: both sides at once.
+                // A short branch over code without calls or loops: both sides at once.
                 // (Not under constant-time obligations: each branch condition is checked.)
                 let branch = match insn.op {
-                    Op::B { cond, target } if cond != Cond::Al && target > pc => {
+                    Op::B { cond, target } if cond != Cond::Al && target != pc => {
                         Some((self.cond_term(ctx, cond), target))
                     }
                     Op::Cbz { nonzero, rn, target } if target > pc => {
@@ -3808,11 +4792,37 @@ impl Machine {
                         Some(j) => *j,
                         None => {
                             let j = region_join(image, next, target);
+                            if j.is_some_and(|j| j.1) {
+                                ctx.bin_back.insert(pc);
+                            }
+                            let j = j.map(|j| j.0);
                             ctx.bin_joins.insert(pc, j);
                             j
                         }
                     };
-                    if let Some(join) = join
+                    // (A region that may jump back is not merged where a jump back is
+                    // watched for, as a loop's: see `jump`.)
+                    let watched = self.halt_back.is_some()
+                        || self.watch_back.is_some()
+                        || self.hit_wait
+                        || self.cond_hit.is_some();
+                    let join = join.filter(|_| !(watched && ctx.bin_back.contains(&pc)));
+                    let open = (join.is_some() || !watched) && ctx.probe(c) == Open::Both;
+                    // The region the sides run through, as a whole (where they do not meet
+                    // again at one place, or meet only after other branches).
+                    if open && !watched {
+                        let n = ctx.tm.not(c);
+                        if let Some(returned) =
+                            self.merge_dag(ctx, image, lr0, classify, pc, &[(c, target), (n, next)])?
+                        {
+                            if returned {
+                                return Ok(Exit::Return);
+                            }
+                            continue;
+                        }
+                    }
+                    if open
+                        && let Some(join) = join
                         && let Some(returned) = self.merge_branch(ctx, image, lr0, classify, c, (next, target), join)?
                     {
                         self.leader(next);
@@ -3979,7 +4989,64 @@ fn decides_nonzero(ctx: &Ctx, lit: T, x: T) -> bool {
 mod tests {
     use super::*;
     use crate::sym::Limits;
+    use crate::term::Env;
     use std::process::Command;
+
+    /// `simplify_conj` keeps the conjunction it is given, on every value of the term the
+    /// tests bound (equalities, comparisons, ranges as table branches test them, negations).
+    #[test]
+    fn simplified_conjunctions() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 8);
+        let y = tm.sym("y", 8);
+        let Node::Sym(xid) = *tm.node(x) else { unreachable!() };
+        let Node::Sym(yid) = *tm.node(y) else { unreachable!() };
+        let k = |tm: &mut Terms, v: u64| tm.konst(8, v);
+        let mut atoms: Vec<T> = Vec::new();
+        for v in [3u64, 7, 40, 100] {
+            let c = k(&mut tm, v);
+            let e = tm.eq(x, c);
+            atoms.push(e);
+            let n = tm.not(e);
+            atoms.push(n);
+            let u = tm.ult(x, c);
+            atoms.push(u);
+            let n = tm.not(u);
+            atoms.push(n);
+            let s = tm.add_const(x, v.wrapping_neg() & 0xff);
+            let three = k(&mut tm, 3);
+            let r = tm.ult(s, three);
+            atoms.push(r);
+            let n = tm.not(r);
+            atoms.push(n);
+        }
+        let c5 = k(&mut tm, 5);
+        let ye = tm.eq(y, c5);
+        atoms.push(ye);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = 1 + (next() % 4) as usize;
+            let conj: Vec<T> = (0..n).map(|_| atoms[(next() % atoms.len() as u64) as usize]).collect();
+            let whole = conj_term(&mut tm, &conj);
+            let simple = simplify_conj(&mut tm, conj.clone()).map(|c| conj_term(&mut tm, &c));
+            for xv in 0..256u64 {
+                for yv in [5u64, 6] {
+                    let mut env = Env::default();
+                    env.syms.insert(xid, xv);
+                    env.syms.insert(yid, yv);
+                    let want = tm.eval(whole, &env, &mut Default::default());
+                    let got = simple.map_or(0, |s| tm.eval(s, &env, &mut Default::default()));
+                    assert_eq!(got, want, "{} at x = {xv}, y = {yv}", tm.show(whole));
+                }
+            }
+        }
+    }
 
     const OPTS: &[&str] = &["-O0", "-O1", "-O2", "-Os"];
 

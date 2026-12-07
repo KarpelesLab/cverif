@@ -883,7 +883,21 @@ different is an if-then-else term on the condition:
   again (the ways may branch back to a common exit, but not round a cycle, or
   each return to where the function they are in was called), merged one target
   at a time, the last without a condition of its own: the prover listed every
-  value the target can have on the path.
+  value the target can have on the path;
+- in the machine code, first, the whole region without cycles that the two
+  sides of a conditional branch run through (up to 400 instructions, left at
+  no more than 8 places: an instruction a region cannot contain such as a call,
+  a loop's cut point, the head of a cycle, or the function's return), whatever
+  its shape: trees of comparisons with the cases placed out of line before or
+  after them, cases copied into the next switch's tree or threaded into its
+  cases, table branches and `IT` blocks inside. Each place where ways divide
+  or meet is taken once, in an order every way visits them in, with one state
+  per place: where ways meet, the state is a choice on the conditions of the
+  ways that arrive (conjunctions of the tests they made), arranged as a choice
+  on the value the most of them test against constants, so that a `switch`
+  comes out as the source's choice on its cases does whatever tree the
+  compiler made of it. Where the region is left at several places, the path
+  divides over them.
 
 Registers, flags and the memory either side wrote (at most 24 stores) are
 joined; a store made on one side only keeps the old value on the other. What
@@ -896,7 +910,11 @@ that point, and a later branch on the same condition removes the choice from
 what is still to be proved.
 
 Nothing is assumed about a merged region that would not hold on each path
-through it; the two executors need not merge the same regions. Coverage stays
+through it; the two executors need not merge the same regions. A value the
+two compute as choices on the same tests is compared case by case on those
+tests first (with each test assumed, both sides' choices on it made), down to
+values that are the same term or that the prover settles; failing that, as a
+whole. Coverage stays
 per side taken: the statements and instructions of a side count only if the
 merged path was proved *and* some defined execution of that path takes the
 side (a side nothing can take is reported as not covered, as before).

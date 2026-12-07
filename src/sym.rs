@@ -419,6 +419,12 @@ pub struct Ctx {
     /// the address of the body and the block) and of the machine code (keyed by address).
     pub src_joins: HashMap<(usize, usize), Option<usize>>,
     pub bin_joins: HashMap<u32, Option<u32>>,
+    /// The branches of `bin_joins` whose region was found only by letting it branch
+    /// backward or through a table (see `thumb::exec::region_join`).
+    pub(crate) bin_back: HashSet<u32>,
+    /// Regions merged as a whole (`thumb::exec::Machine::merge_dag`), found once per function
+    /// for each branch and set of loop cut points.
+    pub(crate) bin_dags: HashMap<u32, (Vec<u32>, Option<std::sync::Arc<crate::thumb::exec::Dag>>)>,
     /// Conditions of the regions merged so far.
     pub merge_conds: HashSet<T>,
     /// What `Terms::resolve` found for the condition being joined on: (condition, where it
@@ -534,6 +540,8 @@ impl Ctx {
             merges: (0, 0),
             src_joins: HashMap::new(),
             bin_joins: HashMap::new(),
+            bin_back: HashSet::new(),
+            bin_dags: HashMap::new(),
             merge_conds: HashSet::new(),
             join_memo: (T::MAX, FxHashMap::default(), FxHashMap::default()),
             pos: 0,
@@ -905,7 +913,7 @@ impl Ctx {
     /// short search settles is answered as before; one the solver would have to work hard
     /// on (the store's address is a sum of values loaded through the same structure, the
     /// path's facts large) is left open, and the choice kept.
-    fn implied_briefly(&mut self, goal: T) -> bool {
+    pub(crate) fn implied_briefly(&mut self, goal: T) -> bool {
         // (Once the function's result relies on the compilers' model anyway: where ranges
         // show the goal with the model's conditions and not without them, the solver's short
         // try without them, which `check` makes first, is skipped.  Two structures of
@@ -1001,6 +1009,90 @@ impl Ctx {
             return r;
         }
         self.check_settled(goal)
+    }
+
+    /// Prove `a == b` (true) by cases on the conditions of the choices the two share: for
+    /// a condition `k` of a choice at the top of `b` that is also the condition of a choice
+    /// in `a`, each of `k` and `!k` is assumed in turn (each side with its choices on `k`
+    /// made, `Terms::resolve`) and the two values compared again, down to values that are
+    /// the same term or that the prover compares.  The cases cover every input, so
+    /// equality in each is equality.  False when not proved so (`budget` questions at
+    /// most): nothing is concluded, the caller asks the prover the whole question.
+    ///
+    /// Merged regions make values chains of choices on the same tests in both programs, one
+    /// computing an operation inside each case where the other applies it to the chains
+    /// (`x ^ y` of two choices on a `switch`'s value against a choice of the results): by
+    /// cases on the tests, these are the same terms.
+    pub(crate) fn prove_eq_by_cases(&mut self, a: T, b: T, budget: &mut usize, top: bool) -> bool {
+        if a == b {
+            return true;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let k = self.shared_choice(b, a).or_else(|| self.shared_choice(a, b));
+        let Some(k) = k else {
+            // (Without a choice the two share, the question is the whole one: the caller's.)
+            if top {
+                return false;
+            }
+            let e = self.tm.eq(a, b);
+            return self.check(e).is_ok();
+        };
+        for v in [true, false] {
+            let lit = if v { k } else { self.tm.not(k) };
+            let mut m1 = HashMap::new();
+            let a2 = self.tm.resolve(a, k, v, &mut m1);
+            let mut m2 = HashMap::new();
+            let b2 = self.tm.resolve(b, k, v, &mut m2);
+            if a2 == a && b2 == b {
+                return false;
+            }
+            if self.pc.contains(&self.tm.not(lit)) {
+                continue;
+            }
+            self.pc.push(lit);
+            self.model_sat = None;
+            let ok = self.prove_eq_by_cases(a2, b2, budget, false);
+            self.pc.pop();
+            self.model_sat = None;
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The condition of a choice in `t`, nearest its top, that is also the condition of a
+    /// choice in `other`.
+    fn shared_choice(&mut self, t: T, other: T) -> Option<T> {
+        let mut conds: FxHashSet<T> = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![other];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 20_000 {
+                continue;
+            }
+            if let Node::Ite(c, ..) = *self.tm.node(x) {
+                conds.insert(c);
+            }
+            stack.extend(Prover::children_of(self.tm.node(x)));
+        }
+        let mut seen = FxHashSet::default();
+        let mut queue: std::collections::VecDeque<T> = [t].into();
+        while let Some(x) = queue.pop_front() {
+            if !seen.insert(x) || seen.len() > 20_000 {
+                continue;
+            }
+            if let Node::Ite(c, ..) = *self.tm.node(x)
+                && conds.contains(&c)
+            {
+                return Some(c);
+            }
+            queue.extend(Prover::children_of(self.tm.node(x)));
+        }
+        None
     }
 
     /// Does `t` hold a choice (`Ite`)?  (A term too large to look through counts as one.)
@@ -2166,7 +2258,31 @@ impl Ctx {
         if self.join_memo.0 != cond {
             self.join_memo = (cond, FxHashMap::default(), FxHashMap::default());
         }
-        let a = self.tm.resolve_in(a, cond, true, &mut self.join_memo.1);
+        // (Where the condition tests a term equal to a constant, the term is that constant on
+        // its side: so the same value comes out of a choice whichever register held it.  Not
+        // inside products and quotients, which the prover finds harder to compare with the
+        // other program's where one has a constant operand and the other not.)
+        let a = match *self.tm.node(cond) {
+            Node::Eq(l, k) if self.tm.as_const(k).is_some() && self.tm.as_const(l).is_none() => {
+                let mut seen = FxHashSet::default();
+                let mut stack = vec![a];
+                while let Some(x) = stack.pop() {
+                    if !seen.insert(x) || self.join_memo.1.contains_key(&x) {
+                        continue;
+                    }
+                    match self.tm.node(x) {
+                        Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..) => {
+                            self.join_memo.1.insert(x, x);
+                        }
+                        n => stack.extend(Prover::children_of(n)),
+                    }
+                }
+                let tru = self.tm.tru();
+                let map: FxHashMap<T, T> = [(cond, tru), (l, k)].into_iter().collect();
+                self.tm.subst_with(a, &map, &mut self.join_memo.1)
+            }
+            _ => self.tm.resolve_in(a, cond, true, &mut self.join_memo.1),
+        };
         let b = self.tm.resolve_in(b, cond, false, &mut self.join_memo.2);
         Some(self.tm.ite(cond, a, b))
     }

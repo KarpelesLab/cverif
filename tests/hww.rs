@@ -176,6 +176,17 @@ fn check(image: &Image, src: &Path) -> Report {
     verify(&prog, image, &opts)
 }
 
+/// `check`, exploring with merged regions only (`--merge-only`).
+fn check_merged(image: &Image, src: &Path) -> Report {
+    let srcs = [src.to_path_buf()];
+    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    opts.merge_only = true;
+    verify(&prog, image, &opts)
+}
+
 fn describe(r: &Report) -> String {
     (r.funcs.iter())
         .map(|f| format!("  {:?} {}: {} {:?}\n", f.status, f.name, f.status.detail(), f.assumes))
@@ -2385,11 +2396,13 @@ fn armcc_switch_helpers() {
 /// fourteen constants (14^5 ways through `five`) or changing two variables with cases that fall
 /// through, cover a range or are left to no default (`mix`): the source merges the cases of
 /// each switch into a choice on its value, and the binary the ways of a jump table or of a
-/// switch helper (the call of `__ARM_common_switch8`, as ARM Compiler 5 compiles them), so
-/// that each switch costs its cases and not a product.  Proved for the compilers' tables of
-/// values, jump tables and table branches, and for the helper.  A wrong value in one switch,
-/// a wrong case count, a table entry that goes to another case and a default that goes to a
-/// case are differences.
+/// switch helper (the call of `__ARM_common_switch8`, as ARM Compiler 5 compiles them), or
+/// the region of its trees of comparisons as a whole (`sparse`: sparse cases, placed out of
+/// line, threaded into the next switch), so that each switch costs its cases and not a
+/// product.  Proved for the compilers' tables of values, jump tables, table branches and
+/// trees, and for the helper.  A wrong value in one switch, a wrong case count, a table entry
+/// that goes to another case, a default that goes to a case and a case that goes on after
+/// the wrong switch are differences, also to the exploration with merged regions alone.
 #[test]
 fn consecutive_switches() {
     let src = corpus("switches.c");
@@ -2400,7 +2413,7 @@ fn consecutive_switches() {
         }
         for opt in ["-O2", "-Os", "-O1"] {
             let r = check(&build(cc, &src, &[opt]), &src);
-            for name in ["five", "mix"] {
+            for name in ["five", "mix", "sparse"] {
                 assert_eq!(
                     func(&r, name).status,
                     Status::Proved,
@@ -2410,16 +2423,25 @@ fn consecutive_switches() {
                     describe(&r)
                 );
             }
-            for (m, victim) in [(1, "five"), (2, "mix")] {
+            for (m, victim) in [(1, "five"), (2, "mix"), (3, "sparse"), (4, "sparse")] {
                 let d = format!("-DMUTANT={m}");
-                let r = check(&build(cc, &src, &[opt, &d]), &src);
-                assert!(
-                    matches!(func(&r, victim).status, Status::Mismatch(_)),
-                    "{} {:?} {opt} mutant {m}\n{}",
-                    cc.name,
-                    cc.flags,
-                    describe(&r)
-                );
+                let image = build(cc, &src, &[opt, &d]);
+                // (And what the exploration with merged regions says by itself: a difference
+                // is then reported from the exploration path by path.)
+                for merged in [false, true] {
+                    let r = if merged {
+                        check_merged(&image, &src)
+                    } else {
+                        check(&image, &src)
+                    };
+                    assert!(
+                        matches!(func(&r, victim).status, Status::Mismatch(_)),
+                        "{} {:?} {opt} mutant {m} (merged: {merged})\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
             }
         }
     }

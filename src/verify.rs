@@ -1874,6 +1874,9 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
     prove_eq_as(ctx, c, b, what, false)
 }
 
+/// Most questions `Ctx::prove_eq_by_cases` asks for one comparison.
+const CASES_BUDGET: usize = 2048;
+
 /// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
 /// floating-point type (`float`) they are when the bits are the same or both are NaN: which NaN
 /// an operation returns is left open.  The relaxed equality is the prover's goal, so a
@@ -1900,6 +1903,11 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                 eprintln!("  {n}: {}", ctx.tm.show(t));
             }
         }
+    }
+    // (Values of regions merged as a whole: by cases on the tests they share first.)
+    let mut budget = CASES_BUDGET;
+    if ctx.merge && !float && ctx.prove_eq_by_cases(c, b, &mut budget, true) {
+        return Ok(());
     }
     match ctx.check(e) {
         Ok(()) => Ok(()),
