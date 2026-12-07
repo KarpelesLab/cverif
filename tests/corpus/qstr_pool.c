@@ -78,7 +78,11 @@ size_t find(const char *str, size_t str_len) {
 size_t make(const char *str, size_t len);
 
 static size_t from_helper(const char *str, size_t len, int extra) {
+#ifdef SCALED_LEN
+    size_t q = find(str, len * 1); /* (an argument the source does not split on: see tests/qstr_pool.rs) */
+#else
     size_t q = find(str, len);
+#endif
     if (q == 0) {
         q = make(str, len + extra);
     }

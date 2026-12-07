@@ -272,6 +272,19 @@ function, not functions: the jumps back in a piece that `f` (or a function
 that calls the piece) runs are loops of `f`, where induction looks for cut
 points.
 
+A caller that made `f`'s test itself and calls (or jumps to) `f.part.0` makes
+the call of `f`, compared as a call, where the test at `f`'s entry leads to the
+piece: that test is run on the caller's state at the call, and only `CBZ`,
+`CBNZ`, `NOP` and unconditional branches may be on the way, which change no
+register, flag or memory, so `f` entered with that state reaches the piece with
+the very same state. Where the test does not lead there, the piece's code is
+run as the caller's own (the path splits on it). The source side matches what
+the binary has inline: a callee compared as a call whose body begins with a test
+of its parameters (comparisons only) that returns at once is followed where that
+test returns, and compared as a call elsewhere; both are what the source does.
+This applies only in a caller whose code calls a piece of the callee and never
+its entry, and never in the proof of `f` itself.
+
 ### Internal functions fitted to their callers
 
 A `static` function whose

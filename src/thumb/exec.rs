@@ -44,6 +44,66 @@ pub enum Exit {
 pub enum Callee {
     Internal,
     External(String),
+    /// Code of the function `name`, compared as a call, that its code at `entry` jumps to
+    /// past a test (GCC's partial inlining: `f` is left as a test and a jump to `f.part.0`,
+    /// and a caller that made the test itself calls `f.part.0`).  Where the test at `entry`
+    /// takes the jump with the machine's state as it is, the call is the call of `name`;
+    /// elsewhere the code is followed (see `entry_test`).
+    Piece {
+        name: String,
+        entry: u32,
+    },
+}
+
+/// The condition under which the code at `entry`, run from a state whose registers are
+/// `regs`, arrives at `to` in that very state (but for the program counter), or None if it
+/// never does.
+///
+/// Why a call of `to` is then the call of the code at `entry`.  Only `CBZ`/`CBNZ`, `NOP` and
+/// unconditional branches are run on the way: none of them writes a register (but the
+/// program counter), the flags, the stack or memory, and none is conditional on the flags
+/// (no IT block can start without an `IT`, which is not among them).  So on a path the
+/// condition says is taken, the code at `entry` entered with any state arrives at `to` with
+/// the same registers, flags, memory and return address, and from there runs the same
+/// instructions as a call of `to` made with that state: the two calls do the same thing.
+/// Paths that go anywhere else, or that run any other instruction, count as not arriving;
+/// so the condition is only ever too strong (and is false where nothing is known).  Which
+/// symbols are involved plays no part in this argument: a `to` that the code at `entry`
+/// does not jump to gets a false condition.
+pub(crate) fn entry_test(ctx: &mut Ctx, image: &Image, entry: u32, to: u32, regs: &[T; 16]) -> Option<T> {
+    let (entry, to) = (entry & !1, to & !1);
+    let f = ctx.tm.boolean(false);
+    let t = ctx.tm.boolean(true);
+    let mut out = f;
+    let mut work = vec![(entry, t, 0u32)];
+    while let Some((a, c, n)) = work.pop() {
+        if a == to {
+            out = ctx.tm.or(out, c);
+            continue;
+        }
+        if n >= 8 || image.is_data_in_code(a) {
+            continue;
+        }
+        let Some(insn) = (image.read(a, 4).or_else(|| image.read(a, 2))).and_then(|b| decode(b, a, false)) else {
+            continue;
+        };
+        let next = a.wrapping_add(insn.len as u32);
+        match insn.op {
+            Op::Cbz { nonzero, rn, target } => {
+                let zero = ctx.tm.konst(32, 0);
+                let z = ctx.tm.eq(regs[rn as usize], zero);
+                let taken = if nonzero { ctx.tm.not(z) } else { z };
+                let not_taken = ctx.tm.not(taken);
+                let ct = ctx.tm.and(c, taken);
+                let cf = ctx.tm.and(c, not_taken);
+                work.extend([(target, ct, n + 1), (next, cf, n + 1)]);
+            }
+            Op::B { cond: Cond::Al, target } => work.push((target, c, n + 1)),
+            Op::Nop => work.push((next, c, n + 1)),
+            _ => {}
+        }
+    }
+    (out != f).then_some(out)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2754,7 +2814,25 @@ impl Machine {
             )));
         }
         let addr = v as u32 & !1;
-        match classify(addr) {
+        // (The code a call of a piece is the call of: the function's entry, see below.)
+        let mut called = addr;
+        let callee = match classify(addr) {
+            // A piece of a function compared as a call: where the test the function makes at
+            // its entry leads to the piece with the state as it is, calling (or jumping to) the
+            // piece does what calling (jumping to) the function does, and so it is that call
+            // (see `entry_test`); where it does not, the piece's own code is run.  The path
+            // forks if the state does not decide it, so neither side is assumed.
+            Callee::Piece { name, entry } => match entry_test(ctx, image, entry, addr, &self.regs) {
+                Some(c) if ctx.branch(c)? => {
+                    called = entry & !1;
+                    Callee::External(name)
+                }
+                _ => Callee::Internal,
+            },
+            c => c,
+        };
+        match callee {
+            Callee::Piece { .. } => unreachable!("a piece is decided above"),
             Callee::Internal => {
                 if addr <= self.pc && ret_to.is_none() && !self.back_targets.contains(&addr) {
                     self.back_targets.push(addr);
@@ -2800,7 +2878,7 @@ impl Machine {
                     // Tail call: when the callee returns, control goes to the current LR.
                     None => self.resume_jump = Some(self.regs[14]),
                 }
-                self.call_addr = Some(addr);
+                self.call_addr = Some(called);
                 Ok(Some(Exit::Call { name }))
             }
         }

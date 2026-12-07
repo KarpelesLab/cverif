@@ -464,6 +464,9 @@ struct Job<'a> {
     opaque: std::sync::Arc<Vec<bool>>,
     /// The same by name (the names are unique among the functions of the image).
     opaque_names: HashMap<String, u32>,
+    /// Opaque functions whose code the binary enters past their first test (see
+    /// `entered_past`).
+    entered_past: std::sync::Arc<Vec<bool>>,
     /// Calls are compared as events wherever possible, instead of following every callee.
     modular: bool,
     /// The solver's answers are certified (`Options::certify`).
@@ -4950,6 +4953,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     // --- source side ---
     let mut cx = CExec::new(job.env);
     cx.opaque = job.opaque.clone();
+    cx.entered_past = job.entered_past.clone();
     cx.modular = job.modular;
     *job.trace.borrow_mut() = (Vec::new(), 0);
     job.stray.set(None);
@@ -5059,6 +5063,31 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             && job.opaque[fid as usize]
         {
             return Callee::External(p.funcs[fid as usize].name.to_string());
+        }
+        // A piece of a function compared as a call (`f.part.0`, `f.cold`, see `Code`), which
+        // a caller calls where it made the test `f` makes at its entry: the call is that of `f`
+        // where the test at `f`'s entry leads to it (`Machine::jump` decides that, from the
+        // machine's state: the name only says which entry to try).  Not in `f`'s own proof,
+        // where the jump from its entry to its piece is the code being verified: taking it
+        // for a call of `f` would assume what is being proved.
+        if let Some(s) = job.image.func_at(addr)
+            && s.addr & !1 == addr
+            && s.name.split('.').skip(1).any(|w| w == "part" || w == "cold")
+        {
+            let base = base_name(&s.name);
+            let mut owners = (0..p.funcs.len()).filter(|&f| *p.funcs[f].name == *base && p.funcs[f].body.is_some());
+            if let (Some(f), None) = (owners.next(), owners.next())
+                && f as u32 != job.fid
+                && job.opaque[f]
+                && !job.env.clones.contains_key(&(f as u32))
+                && let Some(entry) = job.env.func_addr[f]
+                && job.env.addr_to_func.get(&(entry & !1)) == Some(&(f as u32))
+            {
+                return Callee::Piece {
+                    name: p.funcs[f].name.to_string(),
+                    entry: entry & !1,
+                };
+            }
         }
         match job.image.func_at(addr) {
             Some(s) => {
@@ -7800,6 +7829,7 @@ fn verify_attempt(
             .filter(|o| *o.1)
             .map(|(i, _)| (prog.funcs[i].name.to_string(), i as u32))
             .collect(),
+        entered_past: std::sync::Arc::new(entered_past(prog, image, env, fid, sym.addr, &opaque)),
         opaque,
         modular,
         certify: opts.certify,
@@ -10531,6 +10561,83 @@ fn binary_callees(image: &Image, range: Code) -> Option<BTreeSet<u32>> {
         }
     }
     Some(out)
+}
+
+/// The functions compared as calls (`opaque`) whose code the binary's code for `fid` (at
+/// `entry`) enters past the test they make first: it calls or jumps to a piece of one (`g.part.N`,
+/// `g.cold`, see `Code`) and never to its entry, on the way through its own code, its own
+/// pieces and the clones it follows (`g.constprop.N`, `g.isra.N`).  Used only to choose where
+/// the source follows such a callee (see `CExec::entered_past`), never in a proof.
+fn entered_past(prog: &Program, image: &Image, env: &CEnv, fid: u32, entry: u32, opaque: &[bool]) -> Vec<bool> {
+    use crate::thumb::decode::{Cond, Op, decode};
+    let mut out = vec![false; prog.funcs.len()];
+    let entry = entry & !1;
+    let Some(own) = image.func_at(entry).map(|s| base_name(&s.name).to_string()) else {
+        return out;
+    };
+    let words = |s: &str| s.split('.').skip(1).map(str::to_string).collect::<Vec<_>>();
+    let mut entries: BTreeSet<u32> = BTreeSet::new();
+    let mut pieces: BTreeSet<u32> = BTreeSet::new();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut work = vec![entry];
+    // (where a branch or call goes: on, or one of the places noted)
+    let mut visit = |t: u32, work: &mut Vec<u32>, call: bool| match image.func_at(t).filter(|s| s.addr & !1 == t) {
+        Some(s) if s.addr & !1 != entry => {
+            let w = words(&s.name);
+            if w.iter().any(|w| w == "part" || w == "cold") {
+                if base_name(&s.name) == own {
+                    work.push(t);
+                } else {
+                    pieces.insert(t);
+                }
+            } else if !w.is_empty()
+                && w.iter()
+                    .all(|w| w == "constprop" || w == "isra" || w.bytes().all(|b| b.is_ascii_digit()))
+            {
+                work.push(t);
+            } else {
+                entries.insert(t);
+            }
+        }
+        Some(_) => work.push(t),
+        None if !call => work.push(t),
+        None => {}
+    };
+    while let Some(a) = work.pop() {
+        if image.is_data_in_code(a) || seen.len() > 20_000 || !seen.insert(a) {
+            continue;
+        }
+        let Some(insn) = (image.read(a, 4).or_else(|| image.read(a, 2))).and_then(|b| decode(b, a, false)) else {
+            continue;
+        };
+        let next = a.wrapping_add(insn.len as u32);
+        match insn.op {
+            Op::B { cond: Cond::Al, target } => visit(target, &mut work, false),
+            Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
+            Op::Bl { target } => {
+                visit(target & !1, &mut work, true);
+                work.push(next);
+            }
+            Op::Bx { .. } | Op::Blx { .. } | Op::TableBranch { .. } | Op::Udf => {}
+            Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => {}
+            Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => {}
+            _ => work.push(next),
+        }
+    }
+    for &t in &pieces {
+        let Some(s) = image.func_at(t) else { continue };
+        let base = base_name(&s.name);
+        for (g, f) in prog.funcs.iter().enumerate() {
+            if *f.name == *base
+                && g as u32 != fid
+                && opaque.get(g).copied().unwrap_or(false)
+                && env.func_addr[g].is_some_and(|e| !entries.contains(&(e & !1)))
+            {
+                out[g] = true;
+            }
+        }
+    }
+    out
 }
 
 /// The functions the source may call, as calls, from `fid`: the callees of `fid` and of

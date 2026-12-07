@@ -3299,6 +3299,10 @@ pub struct CExec<'a> {
     /// them: the binary calls their code, which is verified on its own (and, in a proof by
     /// induction over recursion, the function itself).
     pub opaque: std::sync::Arc<Vec<bool>>,
+    /// Functions (by index) compared as calls that the binary's code enters past the test
+    /// they make first (a piece of the function after the test, see `thumb::exec::entry_test`):
+    /// where that test returns at once, their calls are followed (see `call`).
+    pub entered_past: std::sync::Arc<Vec<bool>>,
     /// A call through a pointer that is not pinned to one function is an event (with the
     /// pointer as its target) instead of a case split over every function of the program.
     pub modular: bool,
@@ -4007,6 +4011,7 @@ impl<'a> CExec<'a> {
             escaped: Vec::new(),
             indirect: Vec::new(),
             opaque: Default::default(),
+            entered_past: Default::default(),
             modular: false,
             volatile: Vec::new(),
             temps: 0,
@@ -6702,7 +6707,32 @@ impl<'a> CExec<'a> {
             let r0 = model(ctx, &regs)?;
             return Ok(ctx.tm.trunc(r0, p.bits(ret_ty)));
         }
-        let opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        let mut opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        // A callee compared as a call whose own code the binary enters past its first test
+        // (see `entered_past`): where that test returns at once, the call is followed
+        // instead, which is what the binary has inline; elsewhere it is compared as a call.
+        // Both are what the source does (following a callee is its meaning, and comparing
+        // its call as a call rests on its own proof), so which one a path takes decides only
+        // what can be proved.  The test is evaluated with the arguments in place of the
+        // parameters: it and the arguments are made only of comparisons, conversions and
+        // reads of non-volatile locals (`leading_return`, `plain_arg`), which have no effect
+        // and cannot be undefined, so evaluating them once more changes nothing, and the path
+        // splits on it like on any other condition (each side explored).
+        if opaque
+            && self.entered_past.get(fid as usize).copied().unwrap_or(false)
+            && args.len() == f.nparams
+            && args.iter().all(|a| plain_arg(p, a))
+            && let Some((cond, returns)) = leading_return(p, fid)
+        {
+            let test = with_args(p, fid, cond, args);
+            let v = self.eval(ctx, &test)?;
+            let nz = ctx.tm.nonzero(v);
+            let c = if returns { nz } else { ctx.tm.not(nz) };
+            if ctx.branch(c)? {
+                opaque = false;
+            }
+        }
+        let opaque = opaque;
         // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
         // the library function of that name; followed, it is what its body says.
         let library = opaque && self.env.is_library(f);
@@ -9593,6 +9623,97 @@ fn leaves(prog: &Program, ty: TypeId, base: u32, out: &mut Vec<(u32, u32)>) -> O
         _ => out.push((base, prog.size_of(ty)?)),
     }
     Some(())
+}
+
+/// The test a function makes before anything else, where one of its outcomes returns at
+/// once: (the condition, whether a non-zero value of it is the outcome that returns).  Only
+/// a condition `plain` on the function's parameters (see `call`).
+fn leading_return(p: &Program, fid: u32) -> Option<(&Expr, bool)> {
+    let f = &p.funcs[fid as usize];
+    let body = f.body.as_ref()?;
+    let first = body.blocks.first()?;
+    let Term::Br(c, a, b) = &first.term else { return None };
+    if !first.ops.is_empty() || f.variadic_def || !plain(p, c, Some(f.nparams)) {
+        return None;
+    }
+    let returns = |k: usize| {
+        body.blocks
+            .get(k)
+            .is_some_and(|b| b.ops.is_empty() && matches!(b.term, Term::Ret(_)))
+    };
+    match (returns(*a), returns(*b)) {
+        (true, false) => Some((c, true)),
+        (false, true) => Some((c, false)),
+        _ => None,
+    }
+}
+
+/// An argument made only of what `plain` allows, reading any non-volatile local.
+fn plain_arg(p: &Program, e: &Expr) -> bool {
+    plain(p, e, None)
+}
+
+/// An expression with no effect that cannot be undefined: constants, conversions between
+/// integer and pointer types, `!`, `&&`, `||`, equality comparisons, relational comparisons
+/// of integers, and reads of non-volatile scalar locals (of the parameters only, with
+/// `params`).
+fn plain(p: &Program, e: &Expr, params: Option<usize>) -> bool {
+    let scalar = |t: TypeId| p.is_scalar(t) && !p.is_float(t) && !p.is_volatile(t);
+    match &e.kind {
+        EK::Const(_) => scalar(e.ty),
+        EK::Load(l) => {
+            matches!(l.kind, EK::Local(i) if params.is_none_or(|n| (i as usize) < n)) && scalar(l.ty) && scalar(e.ty)
+        }
+        EK::Cast(a) => scalar(e.ty) && scalar(a.ty) && plain(p, a, params),
+        EK::LogNot(a) => plain(p, a, params),
+        EK::LogAnd(a, b) | EK::LogOr(a, b) => plain(p, a, params) && plain(p, b, params),
+        EK::Bin(BinOp::Eq | BinOp::Ne, a, b) => plain(p, a, params) && plain(p, b, params),
+        EK::Bin(BinOp::Lt | BinOp::Le, a, b) => {
+            p.is_integer(a.ty) && p.is_integer(b.ty) && plain(p, a, params) && plain(p, b, params)
+        }
+        _ => false,
+    }
+}
+
+/// `cond` (a `plain` condition on the parameters of `fid`) with each read of a parameter
+/// replaced by the conversion of the call's argument to the parameter's type: the value the
+/// parameter has when the function starts.
+fn with_args(p: &Program, fid: u32, cond: &Expr, args: &[Expr]) -> Expr {
+    let f = &p.funcs[fid as usize];
+    let mut e = cond.clone();
+    fn walk(e: &mut Expr, f: &Func, args: &[Expr]) {
+        if let EK::Load(l) = &e.kind
+            && let EK::Local(i) = l.kind
+            && let Some(a) = args.get(i as usize)
+        {
+            let ty = f.locals[i as usize].ty;
+            let conv = Expr {
+                kind: EK::Cast(Box::new(a.clone())),
+                ty,
+                loc: e.loc,
+            };
+            *e = if e.ty == ty {
+                conv
+            } else {
+                Expr {
+                    kind: EK::Cast(Box::new(conv)),
+                    ty: e.ty,
+                    loc: e.loc,
+                }
+            };
+            return;
+        }
+        match &mut e.kind {
+            EK::Cast(a) | EK::LogNot(a) => walk(a, f, args),
+            EK::LogAnd(a, b) | EK::LogOr(a, b) | EK::Bin(_, a, b) => {
+                walk(a, f, args);
+                walk(b, f, args);
+            }
+            _ => {}
+        }
+    }
+    walk(&mut e, f, args);
+    e
 }
 
 /// Structures with static storage that have no symbol of their own but whose members do:
