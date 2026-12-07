@@ -8685,6 +8685,10 @@ fn verify_attempt(
         ctx.prof_enter(|| "joins".into());
         let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of(image, sym));
         ctx.prof_exit();
+        if let Some(ct) = &job.ct {
+            // (The segments from cut points were checked as loop steps are.)
+            ct.borrow_mut().end_steps(&mut ctx);
+        }
         (ctx.forks, ctx.fork_whys) = profile;
         ctx.set_budget(saved.0, saved.1, saved.2);
         ctx.prover.forget_unknown();

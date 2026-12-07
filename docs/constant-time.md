@@ -307,7 +307,8 @@ call may have left secrets in, and the places the function stored secrets to bef
 joined over every arrival at the loop head (a step whose arrival takes more as secret makes
 the steps run again from the larger join).  The facts are
 weakened to a fixed point: each must hold on the first arrival at the loop head and be
-preserved by every iteration, or it is dropped and everything is checked again.  The
+preserved by every iteration, or it is dropped and everything is checked again.  The same
+applies to the segments of a function cut at the points where its paths join.  The
 obligations of the last round's step then hold in every iteration.  If one fails there, the
 loop's state may not be reachable, so it is not reported as a violation: the function is
 `BOUNDED` ("equivalence proved by induction; constant time only for the loop iterations

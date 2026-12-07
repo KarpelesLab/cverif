@@ -1782,6 +1782,8 @@ struct SegResult {
     /// The failure was a path on which the two sides did not arrive at the same cut point
     /// (see `attempt_dirty`): the source's point and the binary's address.
     miss: Option<(Option<usize>, Option<u32>)>,
+    /// Constant time: an obligation of the segment (from a cut point) that failed.
+    ct_failed: Option<String>,
 }
 
 /// Prove every segment, weakening the relations until each holds at every arrival.  Unlike
@@ -1926,8 +1928,21 @@ fn attempt_dirty(
         let mut res = SegResult::default();
         ctx.decisions.clear();
         ctx.limits.max_depth = 24;
+        // Constant time: a segment from a cut point starts from an arbitrary state of its
+        // relation, as a loop step does (`loops::ct_step`): its unknowns secret where an
+        // arrival showed they may be, and what the arrivals took as secret.  Its failures are
+        // collected for the segment (`ct::Checker::begin_round`), not violations.
+        if let Some(ct) = &job.ct
+            && let Some(j) = start
+        {
+            cuts[j].ct_start = cuts[j].ct_seen.clone();
+            ct.borrow_mut().begin_round();
+        }
         loop {
             ctx.restart(pre);
+            if let Some(j) = start {
+                super::ct_step(ctx, job, &cuts[j]);
+            }
             let ctl = SegCtl {
                 init: init.as_ref(),
                 assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
@@ -2049,6 +2064,11 @@ fn attempt_dirty(
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("  segment {s} ran: {} paths, work {}", res.paths, ctx.work());
         }
+        if let Some(ct) = &job.ct
+            && start.is_some()
+        {
+            res.ct_failed = ct.borrow().prov_fail.clone();
+        }
         results[s] = res;
         // Drop what was refuted, and explore again from the cut points whose relation changed.
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -2130,6 +2150,20 @@ fn attempt_dirty(
             if std::mem::take(&mut cut.grew) {
                 dirty.iter_mut().for_each(|d| *d = true);
             }
+            // Constant time: locations an arrival showed may hold secrets, world memory that
+            // may, and more taken as secret at an arrival than the segment from the cut point
+            // started with (see `loops::attempt_in`).
+            let (fc, fm) = (std::mem::take(&mut cut.ct_fail_c), std::mem::take(&mut cut.ct_fail_m));
+            changed |= !fc.is_empty() || !fm.is_empty();
+            cut.ct_c.extend(fc);
+            cut.ct_m.extend(fm);
+            if std::mem::take(&mut cut.ct_fail_world) {
+                cut.ct_world = true;
+                changed = true;
+            }
+            if job.ct.is_some() && !cut.ct_start.covers(&cut.ct_seen) {
+                changed = true;
+            }
             if changed {
                 dirty[j + 1] = true;
             }
@@ -2152,6 +2186,11 @@ fn attempt_dirty(
                 };
             }
             return Err(e);
+        }
+        if let Some(why) = r.ct_failed {
+            // Constant time: an obligation of a segment from a cut point failed, from the
+            // final relation (a state no execution may reach: no violation, and no proof).
+            return Err(fail(&format!("constant time in a segment from a join: {why}")));
         }
         proof.paths += r.paths;
         proof.cov.extend(r.cov);
