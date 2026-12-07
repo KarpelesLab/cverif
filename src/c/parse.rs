@@ -2308,6 +2308,9 @@ impl<'a> Parser<'a> {
                         self.expect("}")?;
                     }
                     let n = len.unwrap_or(s.len() as u32 + 1);
+                    // (Only the bytes that are not zero are stored.)
+                    let whole = self.prog.intern(Type::Array(elem, Some(n)));
+                    self.reinit(whole, off, items, loc);
                     for (i, &b) in s.iter().enumerate().take(n as usize) {
                         if b != 0 {
                             items.push((
@@ -2349,6 +2352,8 @@ impl<'a> Parser<'a> {
                         self.expect("}")?;
                     }
                     let n = len.unwrap_or(units.len() as u32 + 1);
+                    let whole = self.prog.intern(Type::Array(elem, Some(n)));
+                    self.reinit(whole, off, items, loc);
                     for (i, &v) in units.iter().enumerate().take(n as usize) {
                         if v != 0 {
                             items.push((
@@ -2367,49 +2372,10 @@ impl<'a> Parser<'a> {
                 if !braces && top {
                     return err(loc, "array initializer must be brace-enclosed");
                 }
-                let mut idx = 0u32;
-                let mut max = 0u32;
-                loop {
-                    if braces && self.is("}") {
-                        break;
-                    }
-                    if !braces && len.is_some_and(|n| idx >= n) {
-                        break;
-                    }
-                    let mut last = None;
-                    let mut designated = false;
-                    if braces && self.eat("[") {
-                        idx = self.const_expr()? as u32;
-                        if self.eat("...") {
-                            // GNU range designator: the same initializer for every index.
-                            last = Some(self.const_expr()? as u32);
-                        }
-                        self.expect("]")?;
-                        designated = true;
-                    }
-                    let last = last.unwrap_or(idx);
-                    if last < idx || len.is_some_and(|n| last >= n) {
-                        return err(self.loc(), "excess elements in array initializer");
-                    }
-                    let start = self.pos;
-                    for i in idx..=last {
-                        self.pos = start;
-                        if designated {
-                            self.designated_rest(elem, off + i * esize, items)?;
-                        } else {
-                            self.initializer(elem, off + i * esize, items, false)?;
-                        }
-                    }
-                    idx = last + 1;
-                    max = max.max(idx);
-                    if !self.is(",") || (!braces && len.is_none()) {
-                        break;
-                    }
-                    if !braces && len.is_some_and(|n| idx >= n) {
-                        break;
-                    }
-                    self.pos += 1;
+                if braces && len.is_some() {
+                    self.reinit(ty, off, items, loc);
                 }
+                let max = self.array_list(elem, len, off, items, braces, 0, false)?;
                 if braces {
                     self.expect("}")?;
                 }
@@ -2431,86 +2397,10 @@ impl<'a> Parser<'a> {
                     self.pos = save;
                 }
                 let braces = self.eat("{");
-                let rec = self.prog.records[r as usize].clone();
-                let mut idx = 0usize;
-                loop {
-                    if braces && self.is("}") {
-                        break;
-                    }
-                    let mut designated = false;
-                    if braces && self.is(".") {
-                        self.pos += 1;
-                        let name = self.ident()?;
-                        match rec.fields.iter().position(|f| f.name == name) {
-                            Some(i) => idx = i,
-                            None => return err(self.loc(), format!("no member named {name}")),
-                        }
-                        if self.is(".") || self.is("[") {
-                            // Nested designator: `.a.b = x`, `.a[2] = x`.
-                            let f = rec.fields[idx].clone();
-                            self.designated_rest(f.ty, off + f.offset, items)?;
-                            idx = rec.after_field(idx);
-                            if !self.is(",") {
-                                break;
-                            }
-                            self.pos += 1;
-                            continue;
-                        }
-                        self.expect("=")?;
-                        designated = true;
-                    }
-                    // An anonymous structure or union member is one member of this one, its
-                    // members flattened into `fields`: without a designator it takes an
-                    // initializer of its own (braced, or by brace elision: one for each
-                    // member of a structure, one for the first of a union), as GCC does.
-                    if !designated && let Some(g) = rec.anon_at(idx) {
-                        let a = &rec.anon[g];
-                        self.initializer(a.ty, off + a.offset, items, false)?;
-                        idx = rec.after_anon(g);
-                        if (rec.is_union && !braces) || !self.is(",") || (!braces && idx >= rec.fields.len()) {
-                            break;
-                        }
-                        self.pos += 1;
-                        continue;
-                    }
-                    let Some(f) = rec.fields.get(idx) else {
-                        if braces {
-                            return err(self.loc(), "excess elements in struct initializer");
-                        }
-                        break;
-                    };
-                    match f.bits {
-                        Some((bit, w)) => {
-                            let braces = self.eat("{");
-                            let e = self.assign()?;
-                            let e = self.conv(e, self.prog.unqual(f.ty));
-                            if braces {
-                                self.eat(",");
-                                self.expect("}")?;
-                            }
-                            let (ty, loc) = (e.ty, e.loc);
-                            items.push((
-                                off + f.offset,
-                                Expr {
-                                    kind: EK::Bits(Box::new(e), bit, w),
-                                    ty,
-                                    loc,
-                                },
-                            ));
-                        }
-                        None => {
-                            self.initializer(f.ty, off + f.offset, items, false)?;
-                        }
-                    }
-                    idx = rec.after_field(idx);
-                    if rec.is_union && !braces {
-                        break;
-                    }
-                    if !self.is(",") || (!braces && idx >= rec.fields.len()) {
-                        break;
-                    }
-                    self.pos += 1;
+                if braces {
+                    self.reinit(ty, off, items, loc);
                 }
+                self.record_list(r, off, items, braces, 0, false)?;
                 if braces {
                     self.expect("}")?;
                 }
@@ -2554,8 +2444,216 @@ impl<'a> Parser<'a> {
                 .all(|(x, y)| x.name == y.name && x.offset == y.offset)
     }
 
-    /// The rest of a designation after its first designator: more designators, then `=` and
-    /// the initializer of the designated sub-object.
+    /// A brace-enclosed initializer (or a string literal) for the sub-object of type `ty` at
+    /// `off` initializes all of it (C11 6.7.9p19-21), whatever an earlier initializer of the
+    /// same list stored there: `{ .s = {1, 2, 3}, .s = {4} }` leaves `s` as `{4, 0, 0}`, as GCC
+    /// and clang do.  When an earlier item overlaps the sub-object, its bytes (padding apart,
+    /// which no initializer gives a value) are cleared first.  The earlier items stay, and are
+    /// still evaluated (an initializer that is overridden may or may not be evaluated,
+    /// 6.7.9p19 footnote: GCC evaluates it).
+    fn reinit(&mut self, ty: TypeId, off: u32, items: &mut Vec<(u32, Expr)>, loc: Loc) {
+        let Some(size) = self.prog.size_of(ty) else { return };
+        let p = &self.prog;
+        let end = off + size;
+        let overlaps = |(o, e): &(u32, Expr)| *o < end && off < o + p.size_of(e.ty).unwrap_or(0).max(1);
+        if !items.iter().any(overlaps) {
+            return;
+        }
+        let mut data = vec![true; size as usize];
+        for (o, n) in self.prog.padding(ty) {
+            data[o as usize..(o + n) as usize].fill(false);
+        }
+        for (i, _) in data.iter().enumerate().filter(|x| *x.1) {
+            items.push((off + i as u32, self.konst(0, UCHAR, loc)));
+        }
+    }
+
+    /// After an element of a list without its own braces (brace elision, or the elements
+    /// that follow a designation in the sub-aggregate it designates), at a `,`: the next
+    /// initializer is not this list's but its enclosing list's, if it is a designator (which
+    /// designates a member or element of the enclosing brace-enclosed list's object) or the
+    /// closing brace.
+    fn elided_list_ends(&self) -> bool {
+        let next = self.peek_at(1);
+        next.is_punct("}") || next.is_punct(".") || next.is_punct("[")
+    }
+
+    /// The initializers of the elements of an array of `len` elements of type `elem` at `off`,
+    /// from element `idx`: a whole brace-enclosed list when `braces`, else as many elements as
+    /// the list gives before the array is complete (or one, if its size is not known), it
+    /// reaches a designator or its end.  With `resumed`, element `idx - 1` has just been
+    /// initialized by a designation and the next initializer, if any, comes after a comma.
+    /// Returns one past the highest element initialized.
+    #[allow(clippy::too_many_arguments)]
+    fn array_list(
+        &mut self,
+        elem: TypeId,
+        len: Option<u32>,
+        off: u32,
+        items: &mut Vec<(u32, Expr)>,
+        braces: bool,
+        mut idx: u32,
+        resumed: bool,
+    ) -> Res<u32> {
+        let Some(esize) = self.prog.size_of(elem) else {
+            return err(self.loc(), "array of incomplete type");
+        };
+        let mut max = idx;
+        let mut first = !resumed;
+        loop {
+            if !first {
+                if !self.is(",") {
+                    break;
+                }
+                if !braces && (len.is_none_or(|n| idx >= n) || self.elided_list_ends()) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            first = false;
+            if braces && self.is("}") {
+                break;
+            }
+            if !braces && len.is_some_and(|n| idx >= n) {
+                break;
+            }
+            let mut last = None;
+            let mut designated = false;
+            if braces && self.eat("[") {
+                idx = self.const_expr()? as u32;
+                if self.eat("...") {
+                    // GNU range designator: the same initializer for every index.
+                    last = Some(self.const_expr()? as u32);
+                }
+                self.expect("]")?;
+                designated = true;
+            }
+            let last = last.unwrap_or(idx);
+            if last < idx || len.is_some_and(|n| last >= n) {
+                return err(self.loc(), "excess elements in array initializer");
+            }
+            let start = self.pos;
+            for i in idx..=last {
+                self.pos = start;
+                if designated {
+                    self.designated_rest(elem, off + i * esize, items)?;
+                } else {
+                    self.initializer(elem, off + i * esize, items, false)?;
+                }
+            }
+            idx = last + 1;
+            max = max.max(idx);
+        }
+        Ok(max)
+    }
+
+    /// The initializers of the members of structure or union `r` at `off`, from field `idx`
+    /// (of the flattened `fields`), as `array_list` for an array.  In a union, a list without
+    /// braces initializes one member.
+    fn record_list(
+        &mut self,
+        r: u32,
+        off: u32,
+        items: &mut Vec<(u32, Expr)>,
+        braces: bool,
+        mut idx: usize,
+        resumed: bool,
+    ) -> Res<()> {
+        let rec = self.prog.records[r as usize].clone();
+        let mut first = !resumed;
+        loop {
+            if !first {
+                if !self.is(",") {
+                    break;
+                }
+                if !braces && (rec.is_union || idx >= rec.fields.len() || self.elided_list_ends()) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            first = false;
+            if braces && self.is("}") {
+                break;
+            }
+            let mut designated = false;
+            if braces && self.is(".") {
+                self.pos += 1;
+                let name = self.ident()?;
+                match rec.fields.iter().position(|f| f.name == name) {
+                    Some(i) => idx = i,
+                    None => return err(self.loc(), format!("no member named {name}")),
+                }
+                if self.is(".") || self.is("[") {
+                    // Nested designator: `.a.b = x`, `.a[2] = x` (and the initializers after
+                    // it that are `a`'s).
+                    let f = rec.fields[idx].clone();
+                    if f.bits.is_some() {
+                        return err(self.loc(), "designator inside a bit-field");
+                    }
+                    self.designated_rest(f.ty, off + f.offset, items)?;
+                    idx = rec.after_field(idx);
+                    continue;
+                }
+                self.expect("=")?;
+                designated = true;
+            }
+            // An anonymous structure or union member is one member of this one, its
+            // members flattened into `fields`: without a designator it takes an
+            // initializer of its own (braced, or by brace elision: one for each
+            // member of a structure, one for the first of a union), as GCC does.
+            if !designated && let Some(g) = rec.anon_at(idx) {
+                let a = &rec.anon[g];
+                self.initializer(a.ty, off + a.offset, items, false)?;
+                idx = rec.after_anon(g);
+                continue;
+            }
+            let Some(f) = rec.fields.get(idx).cloned() else {
+                if braces {
+                    return err(self.loc(), "excess elements in struct initializer");
+                }
+                break;
+            };
+            self.member_init(&f, off, items)?;
+            idx = rec.after_field(idx);
+        }
+        Ok(())
+    }
+
+    /// The initializer of member `f` of the structure or union at `off`.
+    fn member_init(&mut self, f: &Field, off: u32, items: &mut Vec<(u32, Expr)>) -> Res<()> {
+        match f.bits {
+            Some((bit, w)) => {
+                let braces = self.eat("{");
+                let e = self.assign()?;
+                let e = self.conv(e, self.prog.unqual(f.ty));
+                if braces {
+                    self.eat(",");
+                    self.expect("}")?;
+                }
+                let (ty, loc) = (e.ty, e.loc);
+                items.push((
+                    off + f.offset,
+                    Expr {
+                        kind: EK::Bits(Box::new(e), bit, w),
+                        ty,
+                        loc,
+                    },
+                ));
+            }
+            None => {
+                self.initializer(f.ty, off + f.offset, items, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rest of a designation after its first designator, for the sub-object of type `ty`
+    /// at `off` that designator designates: more designators, then `=` and the initializer of
+    /// the designated sub-object.  A designator that reaches inside the sub-object makes it
+    /// the current object of the initializers that follow (C11 6.7.9p17, 6.7.9p20): they
+    /// initialize the next members (elements) of the sub-object, in order, until it is
+    /// complete or a designator or the end of the list is reached (`{ .s.b = 1, 2, 3 }` is `s.b
+    /// = 1, s.c = 2` and then the member after `s`), as GCC and clang read it.
     fn designated_rest(&mut self, ty: TypeId, off: u32, items: &mut Vec<(u32, Expr)>) -> Res<TypeId> {
         let loc = self.loc();
         if self.eat("[") {
@@ -2570,25 +2668,30 @@ impl<'a> Parser<'a> {
             if len.is_some_and(|n| idx >= n) {
                 return err(loc, "array designator out of range");
             }
-            return self.designated_rest(elem, off + idx * esize, items);
+            self.designated_rest(elem, off + idx * esize, items)?;
+            self.array_list(elem, len, off, items, false, idx + 1, true)?;
+            return Ok(ty);
         }
         if self.eat(".") {
             let Type::Record(r) = *self.prog.ty(ty) else {
                 return err(loc, "member designator for a non-structure");
             };
             let name = self.ident()?;
-            let Some(f) = self.prog.records[r as usize]
-                .fields
-                .iter()
-                .find(|f| f.name == name)
-                .cloned()
-            else {
+            let rec = &self.prog.records[r as usize];
+            let Some(idx) = rec.fields.iter().position(|f| f.name == name) else {
                 return err(loc, format!("no member named {name}"));
             };
+            let f = rec.fields[idx].clone();
+            let next = rec.after_field(idx);
             if f.bits.is_some() {
-                return err(loc, "nested designator for a bit-field");
+                // A bit-field (`.flags.a = x`): no designator can go further.
+                self.expect("=")?;
+                self.member_init(&f, off, items)?;
+            } else {
+                self.designated_rest(f.ty, off + f.offset, items)?;
             }
-            return self.designated_rest(f.ty, off + f.offset, items);
+            self.record_list(r, off, items, false, next, true)?;
+            return Ok(ty);
         }
         self.expect("=")?;
         self.initializer(ty, off, items, false)

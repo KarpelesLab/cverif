@@ -4037,3 +4037,52 @@ fn c23_attributes() {
         }
     }
 }
+
+/// Designators that reach a bit-field through its structure (`.flags.a = x`, issue #93), and
+/// the initializers after a designation that reaches inside a member, which continue in that
+/// member (C11 6.7.9p17), in automatic and static objects, are proved with GCC and clang; a
+/// brace-enclosed initializer of a member clears what an earlier one stored there.  Mutants
+/// that read an initializer as the next member's, keep an overridden value or swap two
+/// bit-fields are differences.
+#[test]
+fn designators_into_members() {
+    let src = corpus("designators.c");
+    for cc in [&GCC_M0, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 10, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            assert!(r.data_issues.is_empty(), "{what} {:?}", r.data_issues);
+            for (m, name) in [
+                (1, "advertise"),
+                (2, "cont"),
+                (3, "elements"),
+                (4, "in_union"),
+                (5, "rebrace"),
+            ] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                for f in &r.funcs {
+                    if f.name == name {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                    }
+                }
+            }
+            // The static table read the wrong way: its contents differ.
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=6"]), &src);
+            assert!(!r.data_issues.is_empty(), "{what} mutant 6\n{}", describe(&r));
+        }
+    }
+}
