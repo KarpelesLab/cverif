@@ -913,6 +913,9 @@ impl Preprocessor {
     fn load_text(&mut self, path: PathBuf, src: &str) -> Res<Vec<Token>> {
         let id = self.files.len() as u16;
         self.files.push(path);
+        // A UTF-8 byte-order mark at the very start of a file (and only there) is not part of
+        // its text: GCC, clang and the usual preprocessors skip it.
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         tokenize(src, id)
     }
 

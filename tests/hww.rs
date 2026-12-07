@@ -4681,3 +4681,51 @@ fn local_cleared_next_to_a_long_fill() {
         );
     }
 }
+
+/// A UTF-8 byte-order mark at the start of a source file and of a header it includes is
+/// skipped, as GCC and clang skip it (issue #103); one anywhere else is still a stray
+/// character.  A wrong binary is still a difference.
+#[test]
+fn byte_order_mark() {
+    let dir = unique("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bom = "\u{feff}";
+    std::fs::write(
+        dir.join("bom.h"),
+        format!("{bom}static inline int g(int x) {{ return x * 3; }}\n"),
+    )
+    .unwrap();
+    let src = dir.join("bom.c");
+    std::fs::write(
+        &src,
+        format!("{bom}#include \"bom.h\"\n#ifndef MUTANT\n#define MUTANT 0\n#endif\nint f(int x) {{ return g(x) + 1 + MUTANT; }}\n"),
+    )
+    .unwrap();
+    for cc in [&GCC_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let r = check(&build(cc, &src, &["-Os"]), &src);
+        assert_eq!(r.funcs.len(), 1, "{what}\n{}", describe(&r));
+        assert_eq!(func(&r, "f").status, Status::Proved, "{what}\n{}", describe(&r));
+        let r = check(&build(cc, &src, &["-Os", "-DMUTANT=1"]), &src);
+        assert!(
+            matches!(func(&r, "f").status, Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+    let inside = dir.join("inside.c");
+    std::fs::write(
+        &inside,
+        format!("int f(int x) {{ return x; }}\n{bom}int g(int x) {{ return x; }}\n"),
+    )
+    .unwrap();
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&inside), &cverif::c::Options::default()) else {
+        panic!("a byte-order mark after the start of the file was skipped");
+    };
+    assert!(e.contains("stray"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
