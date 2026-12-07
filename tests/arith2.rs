@@ -275,6 +275,7 @@ const MUTANTS: &[(u32, &str)] = &[
     (14, "a_ptrdiff"),   // wrong element size
     (15, "a_clz"),       // count off by one
     (16, "a_mul100"),    // multiplication by a nearby constant
+    (17, "a_quarter"),   // shift of a bounded sum by the wrong amount
 ];
 
 macro_rules! matrix {

@@ -152,3 +152,14 @@ unsigned a_mul100(unsigned x) {
     return x * 100;
 #endif
 }
+
+/* a quarter of a small sum taken with the wrong shift (the bound of the sum makes the
+   source's division and the machine's shift the same term) */
+unsigned a_quarter(unsigned x) {
+    unsigned n = (x & 31) + 1;
+#if MUTANT == 17
+    return n + n / 8;
+#else
+    return n + n / 4;
+#endif
+}

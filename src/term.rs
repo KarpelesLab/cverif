@@ -2692,6 +2692,27 @@ impl Terms {
         if let Some(r) = self.magic_extract(a, lo, w) {
             return r;
         }
+        // A field above bit 0 of a sum whose top bits are known to be zero (`ubound`): the
+        // field of the sum narrowed to the bits it can occupy, zero-extended, the form
+        // `udiv` gives a quotient by 2^lo of a sum (`(x + 1) / 4` with x <= 32 is
+        // `zext((x[5:0] + 1)[5:2])`), so that a shift right of the same sum (`lsr`) is the
+        // same term and no question has to prove the two equal.  Exact: the bits from
+        // `bl` up are zero, so bits [lo, lo + w) are bits [lo, bl) followed by zeros, and
+        // the low `bl` bits of a sum are the sum of its summands' low `bl` bits.  (The inner
+        // field has `lo + w' == bl`, so this does not apply to it again.  Not a sum of more
+        // than 32 bits: its fields go through its 32-bit words, see `extract_of_words`, which
+        // takes a field of the high word to be no simpler than the word.)
+        if lo > 0 && wa <= 32 && matches!(self.node(a), Node::Sum(..)) {
+            let bl = (64 - self.ubound(a, 0).leading_zeros()) as u8;
+            if (bl as u32) < lo as u32 + w as u32 {
+                if bl <= lo {
+                    return self.konst(w, 0);
+                }
+                let low = self.extract(a, 0, bl);
+                let f = self.extract(low, lo, bl - lo);
+                return self.zext(f, w);
+            }
+        }
         // A field of a very deep bitwise term, or the low bits of a very deep sum, is kept as
         // the field: pushing it into the operands would build a copy of the whole DAG at that
         // width (once per width: the state of a hash after many rounds, at each rotation's
@@ -4319,6 +4340,34 @@ mod tests {
             found += fast.is_some() as u32;
         }
         assert!(found > 100);
+    }
+
+    #[test]
+    fn shift_of_a_bounded_sum_is_its_quotient() {
+        // (32 / y + 1) >> 2 as a field (a machine's `lsr`) and as a division by 4 (the
+        // source's `/ 4`) are the same term, with the value of both.
+        let mut tm = Terms::new();
+        let y = tm.sym("y", 8);
+        let y32 = tm.zext(y, 32);
+        let k32 = tm.konst(32, 32);
+        let q = tm.udiv(k32, y32);
+        let s = tm.add_const(q, 1);
+        let f = tm.extract(s, 2, 30);
+        let shifted = tm.zext(f, 32);
+        let four = tm.konst(32, 4);
+        let divided = tm.udiv(s, four);
+        assert_eq!(shifted, divided, "{} vs {}", tm.show(shifted), tm.show(divided));
+        // A field wholly above the bits the sum can occupy is zero.
+        let hi = tm.extract(s, 8, 8);
+        assert_eq!(tm.as_const(hi), Some(0));
+        for v in 0..256u64 {
+            let env = Env {
+                syms: [(0, v)].into_iter().collect(),
+                ..Default::default()
+            };
+            let want = (32u64.checked_div(v).unwrap_or(0) + 1) >> 2;
+            assert_eq!(tm.eval(shifted, &env, &mut HashMap::new()), want, "y = {v}");
+        }
     }
 
     /// Signed division by 2^k is a shift of the dividend plus 2^k - 1 where it is negative:
