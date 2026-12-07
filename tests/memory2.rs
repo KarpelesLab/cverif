@@ -264,6 +264,8 @@ const MUTANTS: &[(u32, &str)] = &[
     (55, "mm_box_union"),
     (56, "mm_ins_sub"),
     (57, "mm_box_pair"),
+    (58, "mm_heap_mark_loop"),
+    (59, "mm_heap_two_loop"),
 ];
 
 fn all(tc: Toolchain) {

@@ -996,6 +996,11 @@ fn dead_back(body: &Body, b: usize, head: usize) -> bool {
     !taken
 }
 
+/// Does the body have a loop of its own?
+pub(super) fn has_loop(body: &Body) -> bool {
+    !c_loops(body).is_empty()
+}
+
 /// Natural loops of the control-flow graph, by head.
 fn c_loops(body: &Body) -> Vec<CLoop> {
     let n = body.blocks.len();

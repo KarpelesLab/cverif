@@ -7466,6 +7466,14 @@ fn verify_attempt(
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
     ctx.order = opts.order;
     ctx.contract = opts.contract;
+    // Paths are split on where a store through a pointer of unknown target lands
+    // (`Ctx::alias_split`) only in a function with a loop of its own.  Without a loop, a
+    // later read of the bytes holds the choice once per store the path made, a number the
+    // path bounds, and keeping the choice costs less than the up to `n + m` paths each split
+    // makes (MicroPython's `qstr_from_strn`: twice the paths).  In a loop, the choices nest
+    // once per iteration, which is what the split is for.  (Either way the reads are exact:
+    // the split only chooses how the same values are written.)
+    ctx.split_aliases &= f.body.as_ref().is_some_and(loops::has_loop);
     // (Each attempt assumes afresh which unnamed functions are which.)
     UNIFIED.with(|u| {
         if let Some(map) = u.borrow_mut().as_mut() {

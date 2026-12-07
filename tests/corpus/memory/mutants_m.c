@@ -596,6 +596,38 @@ unsigned mm_heap_two(unsigned i, unsigned j) {
     return mm_heap.used;
 }
 
+/* 58-59: 47 and 48 in a loop, where the path is split on where each store lands (in a
+ * function without a loop, the reads keep the choice instead). */
+unsigned mm_heap_mark_loop(unsigned i) {
+    for (unsigned k = 0; k < 2; k++) {
+#if MUTANT == 58
+        unsigned c = mm_heap.count;
+        mm_heap.table[i + k] |= 1;
+        mm_heap.count = c + 1;
+#else
+        mm_heap.table[i + k] |= 1;
+        mm_heap.count = mm_heap.count + 1;
+#endif
+    }
+    return mm_heap.used;
+}
+
+unsigned mm_heap_two_loop(unsigned i, unsigned j) {
+#if MUTANT == 59
+    unsigned char *t = mm_heap.table;
+    for (unsigned k = 0; k < 2; k++) {
+        t[i + k] = 2;
+        t[j + k] = 3;
+    }
+#else
+    for (unsigned k = 0; k < 2; k++) {
+        mm_heap.table[i + k] = 2;
+        mm_heap.table[j + k] = 3;
+    }
+#endif
+    return mm_heap.used;
+}
+
 /* 49-51: a `uint8_t` member of a structure read after stores through another pointer (issue
  * #54).  A `uint32_t` store does not change it (no `uint32_t` member covers it) but a binary
  * that is wrong where the two do not overlap is still wrong (49); a character store may
