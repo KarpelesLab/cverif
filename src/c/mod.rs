@@ -5,6 +5,7 @@ pub mod borrow;
 pub mod callers;
 pub mod ccdb;
 pub mod exec;
+pub mod idioms;
 pub mod lex;
 pub mod lower;
 pub mod parse;

@@ -32,6 +32,12 @@ link back.
   a pointer is compared, with null or with the pointer it was formed from; an
   integer sum (`(uintptr_t)p + 36`) is not pointer arithmetic and is not
   covered.
+- **Loops made library calls.** Only the `strlen` and `memset` loop shapes of
+  [Loops the compiler makes library calls of](how-it-works.md#loops-the-compiler-makes-library-calls-of)
+  are matched with a call the binary makes; a copy loop made `memcpy` or `memmove`, a loop
+  stepping its pointer down, or one whose test reads memory the loop stores to, still
+  differs from the call. Where the binary keeps one such loop and makes a call of another
+  in the same function, the function is not proved.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.

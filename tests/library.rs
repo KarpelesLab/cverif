@@ -457,3 +457,105 @@ fn absolute_values_called_by_a_freestanding_unit() {
         assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
     }
 }
+
+/// Loops GCC makes calls of `strlen` and `memset` of (loop-idiom recognition, on at `-O2` and
+/// `-Os`): ST's `USBD_GetLen` inlined into `USBD_GetString`, an index counted to the
+/// terminator, fills of bytes and of words.  The binaries are GCC 16's code (`idiom-*.S`),
+/// which makes the calls from the first byte (`-Os`) or from the second after testing the
+/// first (`-O2`).  A call on another pointer, of another count or value, a source loop that
+/// stops at another byte or after a bound, or fills with something else, is not proved.
+#[test]
+fn loops_the_binary_makes_library_calls_of() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |cpu: &str, file: &str, bad: u32| -> Option<PathBuf> {
+        let obj = dir.join(format!("{file}-{bad}-{}.o", std::process::id()));
+        run(Command::new("arm-none-eabi-gcc")
+            .args([&format!("-mcpu={cpu}"), "-mthumb", &format!("-DBAD={bad}"), "-c"])
+            .arg(corpus(file))
+            .arg("-o")
+            .arg(&obj))
+        .then_some(obj)
+    };
+    let check = |obj: &Path, mutant: u32, hosted: bool| -> Report {
+        let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.defines.push(("MUTANT".to_string(), mutant.to_string()));
+        copts.hosted = Some(hosted);
+        let prog = cverif::c::parse_files(&[corpus("idiom.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        verify(&prog, &image, &opts)
+    };
+    const ALL: [&str; 5] = ["USBD_GetString", "count", "span", "fill", "zero_words"];
+    for (cpu, file) in [("cortex-m33", "idiom-m33.S"), ("cortex-m0plus", "idiom-m0.S")] {
+        let Some(obj) = build(cpu, file, 0) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            continue;
+        };
+        let r = check(&obj, 0, true);
+        let d = describe(&r);
+        for f in ALL {
+            assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
+        }
+        // Freestanding, the library's strlen and memset are not the standard's: the results
+        // that rely on them say so.
+        let r = check(&obj, 0, false);
+        let d = describe(&r);
+        for (f, named) in [
+            (
+                "USBD_GetString",
+                "strlen returns the length of the string (freestanding)",
+            ),
+            ("count", "strlen returns the length of the string (freestanding)"),
+        ] {
+            assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
+            assert!(
+                func(&r, f).assumes.iter().any(|a| a.contains(named)),
+                "{cpu} {f}: {:?}",
+                func(&r, f).assumes
+            );
+        }
+        // The source's loop stops at '\n', or after 64 bytes; the fill stores 1, the index,
+        // one byte more; the words are filled with 1; the index counted is a byte.
+        for (mutant, f) in [
+            (1, "USBD_GetString"),
+            (2, "USBD_GetString"),
+            (3, "fill"),
+            (4, "fill"),
+            (5, "fill"),
+            (6, "zero_words"),
+            (7, "count"),
+        ] {
+            let r = check(&obj, mutant, true);
+            let d = describe(&r);
+            assert!(
+                matches!(func(&r, f).status, Status::Mismatch(_)),
+                "{cpu} MUTANT={mutant} {f}:\n{d}"
+            );
+            for g in ALL.iter().filter(|&&g| g != f) {
+                assert_eq!(func(&r, g).status, Status::Proved, "{cpu} MUTANT={mutant} {g}:\n{d}");
+            }
+        }
+    }
+    // The binary's strlen is of another pointer, or of the second byte without testing the
+    // first; its memset sets one byte more, stores zero, or sets half the words.
+    for (cpu, file, bad, f) in [
+        ("cortex-m33", "idiom-m33.S", 1, "USBD_GetString"),
+        ("cortex-m33", "idiom-m33.S", 2, "count"),
+        ("cortex-m0plus", "idiom-m0.S", 1, "USBD_GetString"),
+        ("cortex-m0plus", "idiom-m0.S", 6, "count"),
+        ("cortex-m0plus", "idiom-m0.S", 3, "fill"),
+        ("cortex-m0plus", "idiom-m0.S", 4, "fill"),
+        ("cortex-m0plus", "idiom-m0.S", 5, "zero_words"),
+    ] {
+        let Some(obj) = build(cpu, file, bad) else { continue };
+        let r = check(&obj, 0, true);
+        let d = describe(&r);
+        assert!(
+            matches!(func(&r, f).status, Status::Mismatch(_)),
+            "{cpu} BAD={bad} {f}:\n{d}"
+        );
+    }
+}

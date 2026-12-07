@@ -7635,9 +7635,198 @@ fn verify_ct(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options
     })
 }
 
+/// The library functions of `c::idioms::IDIOM_FUNCS` the binary's code for `fid` calls or
+/// jumps to.  (Only which rewriting of the source is tried depends on it, never a proof.)
+fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'static str> {
+    use crate::thumb::decode::{Op, decode};
+    let Some(s) = opts.at.or(env.func_addr[fid as usize]).and_then(|a| image.func_at(a)) else {
+        return Vec::new();
+    };
+    let named = |t: u32| -> Option<&'static str> {
+        let t = env.veneers.get(&(t & !1)).copied().unwrap_or(t & !1);
+        let name = (image.externals.get(&t).or_else(|| image.externals.get(&(t | 1))))
+            .map(String::as_str)
+            .or_else(|| image.func_at(t).filter(|f| f.addr == t).map(|f| f.name.as_str()))?;
+        crate::c::idioms::IDIOM_FUNCS.iter().copied().find(|&n| n == name)
+    };
+    let mut out = Vec::new();
+    let mut a = s.addr;
+    while a < s.addr + s.size {
+        let Some(insn) = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))
+        else {
+            a += 2;
+            continue;
+        };
+        if let Op::Bl { target } | Op::B { target, .. } = insn.op
+            && let Some(n) = named(target)
+            && !out.contains(&n)
+        {
+            out.push(n);
+        }
+        a += insn.len as u32;
+    }
+    out
+}
+
+/// A function whose binary calls a library function that a loop of the source computes
+/// (`c::idioms`) is verified against the source with such loops rewritten into the call,
+/// before it is verified against the source as it is.  The rewritten source means what the
+/// source means (see `c::idioms` for why), where the library function computes what the C
+/// standard says.  That is the standard's promise in a hosted program; in a freestanding one,
+/// the result rests on the code the image has under that name, verified against the
+/// function's text (`library::SPECS`, listed among what the result rests on as for any call
+/// of it), or, without code in the image, it names the assumption.
+///
+/// Returns the outcome (a proof, else a bound, if either rewriting gives one) and the effort
+/// spent on the attempts it does not come from (milliseconds, solver calls, conflicts, work);
+/// `None` if the binary calls none of those functions or the source has no such loop.
+fn idiom_attempt(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+) -> Option<(Option<FuncOutcome>, Effort)> {
+    let want = crate::c::idioms::rewritable(prog, &idiom_calls(image, env, fid, opts));
+    if want.is_empty() {
+        return None;
+    }
+    // The function and what it may follow: the functions it calls, and theirs.
+    let mut funcs = vec![fid];
+    let mut i = 0;
+    while i < funcs.len() && funcs.len() < 256 {
+        for g in direct_callees(prog, funcs[i]) {
+            if !funcs.contains(&g) {
+                funcs.push(g);
+            }
+        }
+        i += 1;
+    }
+    let mut spent = (0, 0, 0, 0);
+    let mut best: Option<FuncOutcome> = None;
+    let mut tried = false;
+    // The call made from the loop's first byte, or from its second after the first round.
+    for peel in [false, true] {
+        let Some(p2) = crate::c::idioms::loops_as_calls(prog, &want, peel, &funcs) else {
+            break;
+        };
+        let mut env2 = env.clone();
+        env2.prog = &p2;
+        grow_env(&mut env2, prog.funcs.len(), p2.funcs.len());
+        let o2 = verify_following(&p2, image, &env2, fid, opts, &[]);
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!("idioms {want:?} (peel {peel}): {:?}", o2.report.status);
+        }
+        tried = true;
+        let proved = o2.report.status == Status::Proved;
+        let other = if proved || (matches!(o2.report.status, Status::Bounded(_)) && best.is_none()) {
+            best.replace(o2)
+        } else {
+            Some(o2)
+        };
+        if let Some(r) = other.as_ref().map(|o| &o.report) {
+            spent = (
+                spent.0 + r.millis,
+                spent.1 + r.sat_calls,
+                spent.2 + r.conflicts,
+                spent.3 + r.work,
+            );
+        }
+        if proved {
+            break;
+        }
+    }
+    if !tried {
+        return None;
+    }
+    if let Some(o2) = &mut best
+        && !env.hosted
+    {
+        for name in &want {
+            if !library_code(image, env, name) {
+                o2.report.assumes.push(match *name {
+                    "strlen" => "the library's strlen returns the length of the string (freestanding)".into(),
+                    _ => format!("the library's {name} does what the C standard says (freestanding)"),
+                });
+            }
+        }
+    }
+    Some((best, spent))
+}
+
+/// Effort spent on a verification: milliseconds, solver calls, conflicts, work.
+type Effort = (u128, u64, u64, u64);
+
+/// `o` with the effort `a` and `b` (milliseconds, solver calls, conflicts, work) added to its own.
+fn with_spent(mut o: FuncOutcome, a: Effort, b: Effort) -> FuncOutcome {
+    let r = &mut o.report;
+    r.millis += a.0 + b.0;
+    r.sat_calls += a.1 + b.1;
+    r.conflicts += a.2 + b.2;
+    r.work += a.3 + b.3;
+    o
+}
+
+/// `env`, made for a program of `old` functions, for the same program with functions added
+/// up to `new` (declarations only, see `c::idioms`): nothing is known of the new ones.
+fn grow_env(env: &mut CEnv, old: usize, new: usize) {
+    if old == new {
+        return;
+    }
+    fn grow<T: Clone>(v: &mut Vec<T>, old: usize, new: usize, x: T) {
+        if v.len() == old {
+            v.resize(new, x);
+        }
+    }
+    grow(&mut env.func_addr, old, new, None);
+    grow(&mut env.callable, old, new, false);
+    grow(&mut env.library, old, new, false);
+    grow(&mut env.alias_of, old, new, None);
+    grow(&mut env.borrowed, old, new, Vec::new());
+    grow(&mut env.nonzero_result, old, new, false);
+    grow(&mut env.result_range, old, new, Default::default());
+    grow(&mut env.writes_nothing, old, new, false);
+    grow(&mut env.replaceable, old, new, false);
+    grow(&mut env.library_proved, old, new, false);
+    if env.same_code.len() == old {
+        env.same_code.extend(old as u32..new as u32);
+    }
+    let c = &mut env.callers;
+    grow(&mut c.given, old, new, Vec::new());
+    grow(&mut c.below, old, new, Vec::new());
+    grow(&mut c.private, old, new, false);
+    grow(&mut c.nonzero, old, new, Vec::new());
+    grow(&mut c.nonzero_address, old, new, Vec::new());
+    grow(&mut c.callers, old, new, Vec::new());
+    grow(&mut c.result_unused, old, new, false);
+    grow(&mut c.unused_params, old, new, Vec::new());
+}
+
 /// Verify one function: modularly, and for a recursive one by induction over the recursion.
 fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    let o = verify_following(prog, image, env, fid, opts, &[]);
+    // (With the loops the binary has as library calls made calls, then as they are: see
+    // `idiom_attempt`.  The second outcome is taken where the first does not prove, unless it
+    // finds a difference where the first does not.)
+    let first = idiom_attempt(prog, image, env, fid, opts);
+    let o = match first {
+        Some((Some(o), spent)) if o.report.status == Status::Proved => with_spent(o, spent, (0, 0, 0, 0)),
+        Some((first, spent)) => {
+            let o = verify_following(prog, image, env, fid, opts, &[]);
+            let own = (o.report.millis, o.report.sat_calls, o.report.conflicts, o.report.work);
+            match first {
+                Some(f) if matches!(o.report.status, Status::Mismatch(_)) => with_spent(f, spent, own),
+                Some(f) => {
+                    let r = &f.report;
+                    with_spent(o, spent, (r.millis, r.sat_calls, r.conflicts, r.work))
+                }
+                None => with_spent(o, spent, (0, 0, 0, 0)),
+            }
+        }
+        None => verify_following(prog, image, env, fid, opts, &[]),
+    };
     let f = &prog.funcs[fid as usize];
     if o.report.status == Status::Proved || f.opaque || !direct_callees(prog, fid).contains(&fid) {
         return o;

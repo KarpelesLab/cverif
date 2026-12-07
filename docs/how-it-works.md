@@ -648,6 +648,39 @@ statements, `&&`, `||`, `?:`, the comma operator, and a call's arguments
 before the call. Initialiser lists and the operands of subscripts are run
 left to right only.
 
+### Loops the compiler makes library calls of
+
+GCC turns some loops into calls of the C library (`-ftree-loop-distribute-patterns`, on at
+`-O2` and `-Os` unless the unit is built `-ffreestanding` or `-fno-builtin`): a loop that
+counts bytes up to the terminator (`while (*p != '\0') { len++; p++; }`, ST's
+`USBD_GetLen`) becomes `strlen`, a loop that fills an array (`for (i = 0; i < n; i++)
+d[i] = c;`) becomes `memset`. Where the binary of a function calls `strlen` or `memset`, the
+function is verified first against its source with such loops (in it and in the functions
+it calls) rewritten into the call, then against the source as written:
+
+- the `strlen` loop: a head that tests one byte, `*p`, `s[i]` or a comparison of it with
+  zero, and a body that only adds one to locals (each once per round) whose address is
+  never taken, among them the pointer tested (stepped by one byte) or the index (of 32 bits
+  or more). It is `t = strlen(p)` followed by `v += t` for each local `v` it steps (in
+  `v`'s type), or the same after a first round made as the loop makes it (GCC tests the
+  first byte, then calls `strlen` on the second);
+- the `memset` loop: a head that tests `i < n` (32-bit integers), a body that stores `v`
+  through `b[i]` (an integer of one byte, or of any size where `v` is zero) and then steps
+  locals as above, with `n`, `b` and `v` read from no memory and from no local whose
+  address is taken or that the loop steps. It is `if (i < n) { t = n - i; memset(&b[i], v,
+  t * size); v += t ... }`.
+
+Why the rewriting keeps the source's meaning is written where it is done (`src/c/idioms.rs`):
+in short, nothing the loop writes is read by its test, and the test reads consecutive bytes
+(or the stores fill consecutive elements) until the library function's own stopping point.
+A loop that stops at another byte, after a bound, or stores anything else is not
+rewritten, and the binary's call remains a difference. The calls are then the library's: in
+a hosted program, the C standard's; in a freestanding one the result rests on the image's
+routine (verified against its contract, see below) or, in an object file, says
+`(assuming the library's strlen returns the length of the string (freestanding))` (or that
+`memset` does what the C standard says). A program that defines `strlen` or `memset` itself
+has none of its loops rewritten into calls of it.
+
 ### A program's own `memcpy`, `memmove`, `memset` and `strlen`
 
 A program that defines `memcpy`, `memmove`, `memset` or `strlen` itself and is
