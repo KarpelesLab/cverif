@@ -7386,7 +7386,25 @@ impl Lazy {
         };
         let (b, pc) = (pair.block, pair.pc);
         let id = cuts.len() + self.cuts.len();
-        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]) else {
+        // What the size limit of objects says about the loop (`size_assumption`), assumed at
+        // the start of the step from every cut point of it added here, as the plans' cut
+        // points get it (see `prove_loops`).  A loop inside a followed callee gets its cut
+        // point only here (the copy loop of `mp_obj_new_tuple` inline, the binary comparing
+        // pointers where the source compares `i < n`).  It holds at every point of the loop
+        // in an execution without undefined behaviour, so assuming it is sound wherever the
+        // cut block is in the loop, which every pairing made here has.
+        let size = chains
+            .body(job.prog, l.head)
+            .and_then(|(_, body)| size_assumption(job.prog, body, &l.local()));
+        let sized = |mut c: Cut| {
+            if let Some(a) = &size
+                && l.inside.contains(&c.c_block)
+            {
+                c.assumed.push(a.clone());
+            }
+            c
+        };
+        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]).map(sized) else {
             if debug {
                 eprintln!("  no cut point at {block:x}: no relation at ({b:x}, {pc:#x})");
             }
@@ -7414,7 +7432,7 @@ impl Lazy {
                 if chains.alternates.borrow().len() < ALTERNATES {
                     chains.alternates.borrow_mut().push((ctx.seg, cut));
                 }
-                c
+                sized(c)
             }
             None => cut,
         };
@@ -7452,7 +7470,7 @@ impl Lazy {
                 eprintln!("  alternative cut point at ({b2:x}, {body_pc:#x}), the body of a loop entered there");
                 show_cut(ctx, &c);
             }
-            chains.alternates.borrow_mut().push((ctx.seg, c));
+            chains.alternates.borrow_mut().push((ctx.seg, sized(c)));
         }
         // The pairing the first arrivals favour may be the wrong one (the source's loop test
         // at the head where the binary tests at the bottom of the body and jumps back to its
@@ -7468,7 +7486,7 @@ impl Lazy {
             if debug {
                 eprintln!("  alternative cut point at ({:x}, {:#x})", alt.block, alt.pc);
             }
-            chains.alternates.borrow_mut().push((ctx.seg, c));
+            chains.alternates.borrow_mut().push((ctx.seg, sized(c)));
         }
         // Where the two pairings differ in both the block and the address, each may have
         // matched the source's test with the binary's body or the other way round: a loop
@@ -7496,7 +7514,7 @@ impl Lazy {
                     if debug {
                         eprintln!("  crossed alternative cut point at ({cb:x}, {cpc:#x})");
                     }
-                    chains.alternates.borrow_mut().push((ctx.seg, c));
+                    chains.alternates.borrow_mut().push((ctx.seg, sized(c)));
                 }
             }
         }
