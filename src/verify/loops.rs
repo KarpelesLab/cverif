@@ -6509,9 +6509,14 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     // only an arrival after the counter moved shows the sum.  Guessed at the arrival that
     // refutes the counter's invariant and checked from this arrival on like every fact (the
     // round is repeated with it, as with every location that grows the relation).
-    for &(i, _, _) in &m_moved {
+    // (Only a counter whose refuted invariant was a constant: one that held a term of the
+    // inputs moved from it is not a counter from 0, and sums with it are chance equalities
+    // of terms that the next round refutes, every guess a round more of every cut point,
+    // which cost gcc -O2's `mp_repl_continue_with_input` its proof within the budget.  Fewer
+    // guesses only ever prove less.)
+    for &(i, old, _) in &m_moved {
         let (x, l) = (mvals[i], &cut.m_locs[i]);
-        if l.width() != 32 || ctx.tm.width(x) != 32 {
+        if l.width() != 32 || ctx.tm.width(x) != 32 || ctx.tm.as_const(old).is_none() {
             continue;
         }
         for k in 0..cut.m_locs.len() {
