@@ -214,3 +214,60 @@ fn local_statics_of_one_name_and_size() {
         assert!(r.has_mismatch(), "{flags:?} mutant 4\n{}", describe(&r));
     }
 }
+
+/// Local statics of one name and size whose functions only take their address (issue #99:
+/// `static char version[16]` passed to a reader and returned, `version.0` and `version.1`
+/// in the binary): each is the object whose address its function's code forms, as long as
+/// no two of them are one object.
+#[test]
+fn local_statics_whose_address_is_taken() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("statics_addr.c");
+    let funcs = ["se1_get_version", "se2_get_version"];
+    for flags in [
+        ["-mcpu=cortex-m4", "-Os"],
+        ["-mcpu=cortex-m4", "-O2"],
+        ["-mcpu=cortex-m4", "-O0"],
+        ["-mcpu=cortex-m0plus", "-Os"],
+        ["-mcpu=cortex-m0plus", "-O2"],
+    ] {
+        // (GCC does not assemble the mutants' named objects at -O0: the source only.)
+        if flags[1] == "-O0" {
+            let r = check(&build(&src, &flags), &src);
+            for f in funcs {
+                assert_eq!(*status(&r, f), Status::Proved, "{flags:?}: {f}\n{}", describe(&r));
+            }
+            continue;
+        }
+        for mutant in [0, 1, 2] {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            for f in funcs {
+                assert_eq!(
+                    *status(&r, f),
+                    Status::Proved,
+                    "{flags:?} {mutant}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+            assert!(r.data_issues.is_empty(), "{flags:?} {mutant}: {:?}", r.data_issues);
+        }
+        // One object for both, or one function using both: neither is proved.
+        for (mutant, funcs) in [(3, &funcs[..]), (5, &funcs[..1])] {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            for f in funcs {
+                assert!(
+                    !matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+                    "{flags:?} mutant {mutant}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        // An object chosen this way has its initial contents compared.
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=4"]), &src);
+        assert!(r.has_mismatch(), "{flags:?} mutant 4\n{}", describe(&r));
+    }
+}
