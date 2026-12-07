@@ -260,10 +260,14 @@ fn constant_object_at_address_zero_mutants() {
     }
     let d = dir("vectors-mutants");
     let good = asm(&d, "twice", TWICE);
-    let reload = "\tldr\tr0, [r5, #4]\n";
-    assert!(good.contains(reload), "GCC's code changed:\n{good}");
+    // The read after the call, and the register that kept the read from before it: GCC 16
+    // keeps the pointer in r5 and the value in r4, GCC 14 the other way round.
+    let (reload, held) = [("\tldr\tr0, [r5, #4]\n", "r4"), ("\tldr\tr0, [r4, #4]\n", "r5")]
+        .into_iter()
+        .find(|(reload, _)| good.contains(reload))
+        .unwrap_or_else(|| panic!("GCC's code changed:\n{good}"));
     // The value from before the call, kept in a register.
-    let kept = good.replace(reload, "\tmovs\tr0, r4\n");
+    let kept = good.replace(reload, &format!("\tmovs\tr0, {held}\n"));
     let sources = [("vec.c", VECTORS), ("m.c", TWICE)];
     for (tag, text, want_proved) in [("good", &good, true), ("kept", &kept, false)] {
         let l = link(&d, tag, LD_VECTORS, &[("vec.c", VECTORS), ("m.s", text)]);
