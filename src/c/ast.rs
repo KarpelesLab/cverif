@@ -998,6 +998,20 @@ impl Program {
     /// to `void` and to anything, unprototyped functions and incomplete types all count as
     /// possibly compatible.
     pub fn may_be_compatible(&self, a: TypeId, b: TypeId, depth: u32) -> bool {
+        self.may_be_compatible_as(a, b, depth, true)
+    }
+
+    /// `may_be_compatible`, with `void_any` false: a pointer to `void` and a pointer to
+    /// another type are not compatible either (C11 6.7.6.1p2: two pointer types are
+    /// compatible only if they point to compatible types, and `void` is compatible with no
+    /// other type, 6.2.7p1).  What stays lenient is what the program's types do not tell
+    /// apart: integer types of one size (plain `char`, enumerations and their underlying
+    /// types), qualifiers other than `volatile`, unprototyped functions and incomplete types.
+    pub fn may_be_compatible_strict(&self, a: TypeId, b: TypeId, depth: u32) -> bool {
+        self.may_be_compatible_as(a, b, depth, false)
+    }
+
+    fn may_be_compatible_as(&self, a: TypeId, b: TypeId, depth: u32, void_any: bool) -> bool {
         let (a, b) = (self.unqual(a), self.unqual(b));
         if a == b || depth > 8 {
             return true;
@@ -1008,19 +1022,29 @@ impl Program {
             (Type::Float { size: x }, Type::Float { size: y }) => x == y,
             (Type::Ptr(x), Type::Ptr(y)) => {
                 let void = |t: TypeId| matches!(self.ty(self.unqual(t)), Type::Void);
-                void(*x) || void(*y) || self.may_be_compatible(*x, *y, depth + 1)
+                (void_any && (void(*x) || void(*y))) || self.may_be_compatible_as(*x, *y, depth + 1, void_any)
             }
             (Type::Array(x, n), Type::Array(y, m)) => {
-                (n.is_none() || m.is_none() || n == m) && self.may_be_compatible(*x, *y, depth + 1)
+                (n.is_none() || m.is_none() || n == m) && self.may_be_compatible_as(*x, *y, depth + 1, void_any)
             }
-            (Type::Func(x), Type::Func(y)) => self.funcs_may_be_compatible(x, y, depth + 1),
+            (Type::Func(x), Type::Func(y)) => self.funcs_may_be_compatible_as(x, y, depth + 1, void_any),
             (Type::Record(x), Type::Record(y)) => self.records_may_match(*x, *y),
             _ => false,
         }
     }
 
     pub fn funcs_may_be_compatible(&self, a: &FuncType, b: &FuncType, depth: u32) -> bool {
-        self.may_be_compatible(a.ret, b.ret, depth)
+        self.funcs_may_be_compatible_as(a, b, depth, true)
+    }
+
+    /// `funcs_may_be_compatible` by `may_be_compatible_strict`: what rules a function out as
+    /// the target of a call through a pointer of type `a` (C11 6.5.2.2p9).
+    pub fn funcs_may_be_compatible_strict(&self, a: &FuncType, b: &FuncType, depth: u32) -> bool {
+        self.funcs_may_be_compatible_as(a, b, depth, false)
+    }
+
+    fn funcs_may_be_compatible_as(&self, a: &FuncType, b: &FuncType, depth: u32, void_any: bool) -> bool {
+        self.may_be_compatible_as(a.ret, b.ret, depth, void_any)
             && (!a.proto
                 || !b.proto
                 || (a.variadic == b.variadic
@@ -1028,7 +1052,7 @@ impl Program {
                     && a.params
                         .iter()
                         .zip(&b.params)
-                        .all(|(&x, &y)| self.may_be_compatible(x, y, depth))))
+                        .all(|(&x, &y)| self.may_be_compatible_as(x, y, depth, void_any))))
     }
 
     pub fn is_signed(&self, t: TypeId) -> bool {

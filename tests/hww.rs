@@ -3441,3 +3441,70 @@ fn tables_of_pointers_to_volatile_registers() {
         }
     }
 }
+
+/// An error callback reached with a string literal (#83, libsecp256k1's `ARG_CHECK`): a
+/// function whose type is not the pointer's is no target of the call (calling it through the
+/// pointer is undefined, C11 6.5.2.2p9), and a path on which the callee writes into the
+/// literal is undefined (6.4.5p7): the linker placed an equal literal twice, as the tails of
+/// two longer ones, and the two sides may use either copy.  Proved comparing the calls and
+/// following every callee; the other literal passed, or another pointer for the callback's
+/// data, are differences.
+#[test]
+fn callback_with_a_string_literal() {
+    let src = corpus("callback_literal.c");
+    let run = |image: &Image, modular: bool| {
+        let srcs = [src.clone()];
+        let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = 2;
+        opts.modular = modular;
+        verify(&prog, image, &opts)
+    };
+    for cc in [&GCC_M0, &GCC_M3, &GCC_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let image = link(&[(cc, "callback_literal.c", &[opt])]);
+            for modular in [true, false] {
+                let r = run(&image, modular);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {:?} {opt} modular {modular}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [(&str, Edit); 2] = [
+        (
+            "the other literal",
+            Box::new(|t: &str| replace_nth(t, "\t.word\t.LC0\n\t.word\t.LC1", "\t.word\t.LC1\n\t.word\t.LC0", 0)),
+        ),
+        (
+            "the context for the callback's data",
+            Box::new(|t: &str| replace_nth(t, "\tldrd\tr3, r1, [r0]", "\tldr\tr3, [r0]\n\tmov\tr1, r0", 0)),
+        ),
+    ];
+    for (what, edit) in mutants {
+        let image = build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, "pubkey_parse", &edit));
+        for modular in [true, false] {
+            let r = run(&image, modular);
+            assert!(
+                matches!(func(&r, "pubkey_parse").status, Status::Mismatch(_)),
+                "{what}, modular {modular}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

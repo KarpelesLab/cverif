@@ -2318,6 +2318,15 @@ impl<'a> CEnv<'a> {
         None
     }
 
+    /// Does any of the `size` bytes at `addr` belong to `rom` (a string literal, an object the
+    /// source defines `const`, or a static object the program never writes and whose address
+    /// it never takes)?
+    fn in_rom(&self, addr: u32, size: u32) -> bool {
+        let (lo, hi) = (addr as u64, addr as u64 + size as u64);
+        let i = self.rom_cover.partition_point(|r| r.0 < hi);
+        i > 0 && self.rom_cover[i - 1].1 > lo
+    }
+
     /// The run of `rom` bytes (`rom_cover`, their union) that `addr` is one of, if any.
     fn rom_span(&self, addr: u32) -> Option<(u64, u64)> {
         let addr = addr as u64;
@@ -4828,7 +4837,9 @@ impl<'a> CExec<'a> {
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
-        self.not_const_object(ctx, addr, size);
+        if self.not_const_object(ctx, addr, size) {
+            return Err(Stop::Undefined);
+        }
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
         self.no_wrap(ctx, addr, size, root);
         self.whole_object_access(ctx, addr, size, ty, root)?;
@@ -4887,15 +4898,21 @@ impl<'a> CExec<'a> {
     /// Modifying an object defined `const`, or a string literal, is undefined (C11 6.7.3p6,
     /// 6.4.5p7): record that a store through a pointer does not land in one.  Compilers rely
     /// on it when they keep or reorder loads from constant tables across stores.
-    fn not_const_object(&mut self, ctx: &mut Ctx, addr: T, size: u32) {
+    ///
+    /// True when the store certainly lands in one: a constant address in the bytes of a string
+    /// literal or of an object the source defines `const` (`CEnv::rom`), as the binding placed
+    /// them.  The path is then undefined, and the caller drops it.  (Without this a call made
+    /// through a pointer, resolved to a function that writes through its argument, wrote into
+    /// the literal the source passed, at the copy of an equal literal the source's binding
+    /// chose, where the binary wrote into its own copy: #83.)
+    fn not_const_object(&mut self, ctx: &mut Ctx, addr: T, size: u32) -> bool {
         if ctx.region(addr).is_some() || size == 0 {
-            return;
+            return false;
         }
         let env = self.env;
         if let Some(a) = ctx.tm.as_const(addr) {
             // A constant address is either fine or wrong on every path; nothing to assume.
-            let _ = a;
-            return;
+            return env.in_rom(a as u32, size);
         }
         for &(lo, hi) in &env.no_store {
             // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
@@ -4916,6 +4933,7 @@ impl<'a> CExec<'a> {
                 }
             }
         }
+        false
     }
 
     /// Read memory as the C program sees it at this point.
@@ -7043,7 +7061,7 @@ impl<'a> CExec<'a> {
                         .filter(|&(id, &c)| c && !self.opaque[id] && !active.contains(&(id as u32)))
                     {
                         let Some(addr) = env.func_addr[id] else { continue };
-                        if ft.is_none_or(|ft| !p.funcs_may_be_compatible(ft, &p.funcs[id].ty, 0)) {
+                        if ft.is_none_or(|ft| !p.funcs_may_be_compatible_strict(ft, &p.funcs[id].ty, 0)) {
                             continue;
                         }
                         let k = ctx.tm.konst(32, (addr | 1) as u64);
@@ -7379,7 +7397,9 @@ impl<'a> CExec<'a> {
                         if &*f.name != "memset" {
                             self.range_in_object(ctx, vals[1].0, nk)?;
                         }
-                        self.not_const_object(ctx, dst, n as u32);
+                        if self.not_const_object(ctx, dst, n as u32) {
+                            return Err(Stop::Undefined);
+                        }
                         if self.env.hosted && ctx.tm.width(dst) == 32 && ctx.region(dst).is_none() {
                             let len = ctx.tm.konst(32, n);
                             self.sealed_apart(ctx, dst, len);
@@ -8031,7 +8051,10 @@ impl<'a> CExec<'a> {
         }
         let written = written as u32;
         if written > 0 {
-            self.not_const_object(ctx, dst, written);
+            if self.not_const_object(ctx, dst, written) {
+                // (Undefined: left to the call, which finds it as for any copy.)
+                return None;
+            }
             let _ = self.note_access(ctx, (dst, written), (UCHAR, None), UCHAR, true);
         }
         // (The binary may call either for it: see `verify::run_seg`.)
@@ -8289,9 +8312,13 @@ impl<'a> CExec<'a> {
             if ft.is_some_and(|ft| {
                 !self
                     .prog()
-                    .funcs_may_be_compatible(ft, &self.prog().funcs[id as usize].ty, 0)
+                    .funcs_may_be_compatible_strict(ft, &self.prog().funcs[id as usize].ty, 0)
             }) {
-                // Calling a function through a pointer to an incompatible type is undefined.
+                // Calling a function through a pointer to an incompatible type is undefined
+                // (C11 6.5.2.2p9): under the assumption that the source has none, the pointer
+                // is not this function.  (A pointer to `void` is no more compatible with a
+                // pointer to a structure here than anywhere else: see
+                // `Program::may_be_compatible_strict`; #83.)
                 let ne = ctx.tm.not(c);
                 ctx.assume(ne)?;
             } else {
