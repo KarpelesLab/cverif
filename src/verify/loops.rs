@@ -5404,7 +5404,28 @@ fn same_on_path(ctx: &mut Ctx, ex: &Explored, a: T, b: T) -> bool {
         return r;
     }
     let e = ctx.tm.eq(a, b);
-    let r = matches!(ctx.prove_in("same_on_path", &ex.known, e), crate::bv::Verdict::Proved);
+    // The question with what the path's facts say outright of one-bit terms put in (a sign
+    // the path decided makes `(x ^ s) - s` the `-x` the other side has, and the two
+    // quotients of it one term).  Sound: each replaced term has its constant's value
+    // wherever the facts hold, and the question is asked under them.
+    let mut bits: crate::fxhash::FxHashMap<T, T> = Default::default();
+    for &h in &ex.known {
+        if ctx.tm.width(h) != 1 || ctx.tm.as_const(h).is_some() {
+            continue;
+        }
+        let (t, v) = match *ctx.tm.node(h) {
+            crate::term::Node::Not(t) => (t, 0),
+            _ => (h, 1),
+        };
+        let k = ctx.tm.konst(1, v);
+        bits.insert(t, k);
+    }
+    let e = if bits.is_empty() {
+        e
+    } else {
+        ctx.tm.subst_with(e, &bits, &mut crate::fxhash::FxHashMap::default())
+    };
+    let r = ctx.tm.is_true(e) || matches!(ctx.prove_in("same_on_path", &ex.known, e), crate::bv::Verdict::Proved);
     ex.asked.borrow_mut().insert((a, b), r);
     r
 }
