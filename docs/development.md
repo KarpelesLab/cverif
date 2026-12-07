@@ -94,6 +94,14 @@ and every header it read, and shared by all test binaries across runs;
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
 of the whole suite.
+The SAT solver checks, in release builds too, that conflict analysis only meets states
+CDCL can reach; a failure is that function's internal error (INCONCLUSIVE, never a
+verdict) and its message describes the broken state. With `CVERIF_SAT_RECORD=<dir>` every
+solver records the calls made to it and writes them to `<dir>` when that check fails
+(with `CVERIF_SAT_RECORD_ALL` as well, every solver's record is written when it is
+dropped); `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a
+record with the solver's whole state checked at every step. The solver is deterministic
+given its calls: a failure the replay does not reproduce did not come from the calls.
 `tests/qemu_diff.rs` runs random Thumb
 instructions, IT blocks and short sequences on QEMU's Cortex-M0, M3, M4 and M33
 boards (`qemu-system-arm`) and compares registers, flags, memory and faults with

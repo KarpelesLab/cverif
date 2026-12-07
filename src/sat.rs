@@ -442,6 +442,129 @@ pub struct Solver {
     simp_next_props: u64,
     /// Compact the arena after every clause deletion (testing aid).
     always_gc: bool,
+    /// Debugging aid (`CVERIF_SAT_RECORD`): every call made to the solver, so that a broken
+    /// state can be replayed (see `Record`).
+    record: Option<Box<Record>>,
+    /// Check the state (`state_error`) at every conflict and decision (testing aid).
+    #[cfg(test)]
+    paranoid: bool,
+}
+
+/// Debugging aid: with `CVERIF_SAT_RECORD` set to a directory, every solver records the calls
+/// made to it, and a solver that finds its own state broken (conflict analysis, see
+/// `Solver::analyze`) writes them there before it panics: `Record::replay` then makes the
+/// same calls on a new solver, which reaches the same state.  (The solver is deterministic
+/// given its calls: a wall-clock deadline is the only input the record leaves out.)
+struct Record {
+    /// The calls: a tag, then its numbers (`op`).
+    ops: Vec<u32>,
+}
+
+impl Record {
+    const NEW_VAR: u32 = 0;
+    const ADD: u32 = 1;
+    const PIN: u32 = 2;
+    const SOLVE: u32 = 3;
+    const FOCUSED: u32 = 4;
+    const CHECKING: u32 = 5;
+    const PROOF: u32 = 6;
+
+    fn dir() -> Option<&'static std::path::Path> {
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD").map(Into::into))
+            .as_deref()
+    }
+
+    fn start() -> Option<Box<Record>> {
+        Self::dir().map(|_| Box::new(Record { ops: Vec::new() }))
+    }
+
+    /// Append a call: `tag`, the 64-bit `nums`, then the count of `items` and the items.
+    fn op(&mut self, tag: u32, nums: &[u64], items: impl IntoIterator<Item = u32>) {
+        self.ops.push(tag);
+        for &n in nums {
+            self.ops.push(n as u32);
+            self.ops.push((n >> 32) as u32);
+        }
+        let at = self.ops.len();
+        self.ops.push(0);
+        self.ops.extend(items);
+        self.ops[at] = (self.ops.len() - at - 1) as u32;
+    }
+
+    /// Write the record to a new file of the directory; its path.
+    fn save(&self) -> Option<std::path::PathBuf> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = Self::dir()?.join(format!("sat-{}-{n}.rec", std::process::id()));
+        let bytes: Vec<u8> = self.ops.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).ok()?;
+        Some(path)
+    }
+
+    /// Make the recorded calls (the words of a file `save` wrote) on a new solver, and return
+    /// it with the answers it gave.
+    #[cfg(test)]
+    fn replay(ops: &[u32], paranoid: bool) -> (Solver, Vec<SatResult>) {
+        let mut s = Solver::new();
+        s.record = None;
+        s.paranoid = paranoid;
+        let mut out = Vec::new();
+        let mut i = 0;
+        let num = |i: &mut usize| {
+            let n = ops[*i] as u64 | (ops[*i + 1] as u64) << 32;
+            *i += 2;
+            n
+        };
+        let items = |i: &mut usize| {
+            let n = ops[*i] as usize;
+            *i += 1 + n;
+            &ops[*i - n..*i]
+        };
+        let lits = |w: &[u32]| w.iter().map(|&x| Lit(x)).collect::<Vec<Lit>>();
+        while i < ops.len() {
+            let tag = ops[i];
+            i += 1;
+            match tag {
+                Self::NEW_VAR => {
+                    s.new_var();
+                }
+                Self::ADD => {
+                    let c = lits(items(&mut i));
+                    s.add_clause(&c);
+                }
+                Self::PIN => {
+                    let v = items(&mut i)[0];
+                    s.pin(v);
+                }
+                Self::SOLVE | Self::FOCUSED => {
+                    let max = num(&mut i);
+                    s.prop_limit = num(&mut i);
+                    let a = lits(items(&mut i));
+                    out.push(if tag == Self::SOLVE {
+                        s.solve(&a, max)
+                    } else {
+                        let vars = items(&mut i).to_vec();
+                        s.solve_focused(&a, max, &vars)
+                    });
+                }
+                Self::CHECKING => s.enable_checking(),
+                Self::PROOF => s.enable_proof(),
+                _ => panic!("bad record"),
+            }
+        }
+        (s, out)
+    }
+}
+
+/// With `CVERIF_SAT_RECORD_ALL` as well: every solver's record is written when it goes.
+impl Drop for Record {
+    fn drop(&mut self) {
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD_ALL").is_some()) {
+            self.save();
+        }
+    }
 }
 
 impl Default for Solver {
@@ -499,11 +622,21 @@ impl Solver {
             simp_trail: 0,
             simp_next_props: 0,
             always_gc: false,
+            record: Record::start(),
+            #[cfg(test)]
+            paranoid: false,
         }
     }
 
     /// Create a fresh variable and return its index.
     pub fn new_var(&mut self) -> u32 {
+        if let Some(r) = &mut self.record {
+            r.ops.push(Record::NEW_VAR);
+        }
+        self.add_var()
+    }
+
+    fn add_var(&mut self) -> u32 {
         let v = self.assigns.len() as u32;
         assert!(v < BIN, "too many variables");
         // (Saved phase: negative.)
@@ -556,7 +689,7 @@ impl Solver {
 
     fn ensure_var(&mut self, var: u32) {
         while self.num_vars() <= var {
-            self.new_var();
+            self.add_var();
         }
     }
 
@@ -576,6 +709,9 @@ impl Solver {
     /// now known to be unsatisfiable (and stays so forever).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
         debug_assert_eq!(self.decision_level(), 0);
+        if let Some(r) = &mut self.record {
+            r.op(Record::ADD, &[], lits.iter().map(|l| l.0));
+        }
         if lits.len() <= 3 && self.log.is_none() && self.proof.is_none() && self.ok {
             return self.add_short(lits);
         }
@@ -1073,6 +1209,55 @@ impl Solver {
         }
     }
 
+    /// With `CVERIF_SAT_RECORD`: write the record of the calls made (see `Record`).
+    #[cold]
+    fn save_record(&self) {
+        if let Some(path) = self.record.as_ref().and_then(|r| r.save()) {
+            eprintln!("sat: the calls made to the solver are recorded in {}", path.display());
+        }
+    }
+
+    /// What conflict analysis found broken, for its panic message: the literal it stopped at
+    /// and the literals of the level it still had to resolve, where they are on the trail
+    /// and at which level, and what `state_error` finds wrong.  (Tells a solver that reached
+    /// a state CDCL cannot reach from memory that changed under it: a value with one bit
+    /// flipped, a trail entry that is not where its level says.)
+    #[cold]
+    fn broken_analysis(&self, dl: u32, index: usize) -> String {
+        let at = |v: usize| self.trail.iter().position(|l| l.var() as usize == v);
+        let mut out = String::new();
+        if let Some(&l) = self.trail.get(index) {
+            let d = self.vardata[l.var() as usize];
+            out += &format!(
+                "stopped at {:?} (level {}, reason {}), level {dl} starts at {:?}",
+                l,
+                d.level,
+                d.reason,
+                self.trail_lim.get(dl as usize - 1)
+            );
+        }
+        let left: Vec<String> = (0..self.num_vars() as usize)
+            .filter(|&v| self.seen[v] != 0 && self.vardata[v].level >= dl)
+            .take(4)
+            .map(|v| {
+                let d = self.vardata[v];
+                format!(
+                    "variable {v} value {} level {} reason {} at {:?}",
+                    self.assigns[v],
+                    d.level,
+                    d.reason,
+                    at(v)
+                )
+            })
+            .collect();
+        out += &format!("; left: [{}]", left.join(", "));
+        out += &format!(
+            "; state: {}",
+            self.state_error(false).unwrap_or_else(|| "consistent".into())
+        );
+        out
+    }
+
     /// First-UIP conflict analysis. Leaves the learnt clause in
     /// `self.learnt_buf` (asserting literal first, a literal of the backjump
     /// level second) and returns `(backjump level, lbd)`.
@@ -1089,14 +1274,17 @@ impl Solver {
             // current level below: either failing means the solver's state is not one CDCL
             // can reach, and the message says which state, where an index out of bounds
             // would say nothing.  Both cost a predictable branch per resolution step.)
-            assert!(
-                confl != NO_REF,
-                "sat: conflict analysis reached a literal of the current level that has no reason \
-                 before the first UIP (level {dl}, {path_c} literal(s) of the level left, trail \
-                 position {index} of {}, focused {})",
-                self.trail.len(),
-                self.focused
-            );
+            if confl == NO_REF {
+                self.save_record();
+                panic!(
+                    "sat: conflict analysis reached a literal of the current level that has no reason \
+                     before the first UIP (level {dl}, {path_c} literal(s) of the level left, trail \
+                     position {index} of {}, focused {}; {})",
+                    self.trail.len(),
+                    self.focused,
+                    self.broken_analysis(dl, index)
+                );
+            }
             let c = confl as usize;
             let len = self.arena[c] as usize;
             if self.arena[c + 1] & F_LEARNT != 0 {
@@ -1121,14 +1309,17 @@ impl Solver {
                     }
                 }
             }
-            assert!(
-                path_c > 0,
-                "sat: a clause in conflict analysis has no literal of the current level left to \
-                 resolve on (level {dl}, clause of {len} literal(s), trail position {index} of {}, \
-                 focused {})",
-                self.trail.len(),
-                self.focused
-            );
+            if path_c == 0 {
+                self.save_record();
+                panic!(
+                    "sat: a clause in conflict analysis has no literal of the current level left to \
+                     resolve on (level {dl}, clause of {len} literal(s), trail position {index} of {}, \
+                     focused {}; {})",
+                    self.trail.len(),
+                    self.focused,
+                    self.broken_analysis(dl, index)
+                );
+            }
             loop {
                 index -= 1;
                 if self.seen[self.trail[index].var() as usize] != 0 {
@@ -1384,6 +1575,12 @@ impl Solver {
         let mut local_conflicts = 0u64;
         loop {
             let confl = self.propagate();
+            #[cfg(test)]
+            if self.paranoid
+                && let Some(e) = self.state_error(true)
+            {
+                panic!("sat state after propagation: {e}");
+            }
             if confl != NO_REF {
                 self.conflicts += 1;
                 local_conflicts += 1;
@@ -1476,6 +1673,9 @@ impl Solver {
     /// recorded as a [`Step`] (see [`crate::certify`]), and every `Unsat` answer names the
     /// clause that justifies it (`unsat_clause`).  Call before adding clauses.
     pub fn enable_proof(&mut self) {
+        if let Some(r) = &mut self.record {
+            r.ops.push(Record::PROOF);
+        }
         assert!(
             self.ok && self.trail.is_empty() && self.arena.is_empty(),
             "enable_proof after clauses were added"
@@ -1492,6 +1692,111 @@ impl Solver {
     /// negated assumptions (the empty clause when the clauses alone are unsatisfiable).
     pub fn unsat_clause(&self) -> Option<u64> {
         (self.final_id != 0).then_some(self.final_id as u64)
+    }
+
+    /// Debugging aid: check that the search state is one CDCL can reach, and say what is
+    /// wrong if it is not.  Every assigned variable is on the trail once, at the level its
+    /// position says; every reason is a live clause that holds the literal it implies, all
+    /// of whose other literals were false before it; the scratch marks are clear; every live
+    /// clause is watched by its first two literals; the heaps hold their variables where
+    /// the positions say.  Costs a walk over every clause.
+    pub(crate) fn state_error(&self, marks_clear: bool) -> Option<String> {
+        let n = self.num_vars() as usize;
+        let mut pos = vec![usize::MAX; n];
+        for (i, l) in self.trail.iter().enumerate() {
+            let v = l.var() as usize;
+            if pos[v] != usize::MAX {
+                return Some(format!("variable {v} is on the trail twice ({} and {i})", pos[v]));
+            }
+            pos[v] = i;
+            if self.val(*l) != V_TRUE {
+                return Some(format!("trail literal {:?} at {i} is not true", l));
+            }
+            let level = self.trail_lim.iter().filter(|&&lim| lim <= i).count() as u32;
+            if self.vardata[v].level != level {
+                return Some(format!(
+                    "trail literal {:?} at {i} has level {} where its position says {level}",
+                    l, self.vardata[v].level
+                ));
+            }
+        }
+        for w in self.trail_lim.windows(2) {
+            if w[0] > w[1] {
+                return Some(format!("decision levels out of order: {:?}", self.trail_lim));
+            }
+        }
+        if self.trail_lim.last().is_some_and(|&l| l > self.trail.len()) {
+            return Some("a decision level starts past the end of the trail".into());
+        }
+        for v in 0..n {
+            if self.assigns[v] < V_UNDEF && pos[v] == usize::MAX {
+                return Some(format!("variable {v} is assigned but not on the trail"));
+            }
+            if marks_clear && self.seen[v] != 0 {
+                return Some(format!("variable {v} is still marked seen"));
+            }
+        }
+        for (i, l) in self.trail.iter().enumerate() {
+            let v = l.var() as usize;
+            let r = self.vardata[v].reason;
+            if r == NO_REF {
+                continue;
+            }
+            let c = r as usize;
+            if c + 1 >= self.arena.len() || self.arena[c + 1] & F_DELETED != 0 {
+                return Some(format!("the reason of {:?} at {i} is not a live clause", l));
+            }
+            let lits = &self.arena[c + HDR..c + HDR + self.arena[c] as usize];
+            if !lits.contains(&l.0) {
+                return Some(format!("the reason of {:?} at {i} does not hold it", l));
+            }
+            for &q in lits {
+                let q = Lit(q);
+                if q == *l {
+                    continue;
+                }
+                let u = q.var() as usize;
+                if self.val(q) != V_FALSE || pos[u] >= i || self.vardata[u].level > self.vardata[v].level {
+                    return Some(format!(
+                        "the reason of {:?} at {i} (level {}) has {:?} not false before it (value {}, position {}, level {})",
+                        l,
+                        self.vardata[v].level,
+                        q,
+                        self.val(q),
+                        pos[u],
+                        self.vardata[u].level
+                    ));
+                }
+            }
+        }
+        for &cr in self.clauses.iter().chain(&self.learnts) {
+            let c = cr as usize;
+            if self.arena[c + 1] & F_DELETED != 0 {
+                return Some(format!("deleted clause {cr} is still listed"));
+            }
+            let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
+            for k in 0..2 {
+                let l = Lit(self.arena[c + HDR + k]);
+                if !self.watches[(!l).0 as usize].iter().any(|w| w.cref == tag) {
+                    return Some(format!("clause {cr} is not watched by its literal {k}"));
+                }
+            }
+        }
+        for (heap, main) in [(&self.heap, true), (&self.focus, false)] {
+            for (i, &(act, v)) in heap.heap.iter().enumerate() {
+                let va = self.vars[v as usize];
+                let p = if main { va.pos } else { va.fpos };
+                if p as usize != i || act != va.act {
+                    return Some(format!("heap entry {i} (variable {v}) disagrees with its position {p}"));
+                }
+            }
+        }
+        for v in 0..n {
+            if self.assigns[v] >= V_UNDEF && self.vars[v].pos == ABSENT {
+                return Some(format!("unassigned variable {v} is not in the heap"));
+            }
+        }
+        None
     }
 
     fn new_id(&mut self) -> u32 {
@@ -1667,6 +1972,9 @@ impl Solver {
     /// starts from those clauses with the opposite phase preference and none of the learnt
     /// clauses.  Call before adding clauses.  Roughly doubles the cost; meant for tests.
     pub fn enable_checking(&mut self) {
+        if let Some(r) = &mut self.record {
+            r.ops.push(Record::CHECKING);
+        }
         self.log.get_or_insert_with(Vec::new);
     }
 
@@ -1712,6 +2020,15 @@ impl Solver {
     /// solver permanently unsatisfiable.
     pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         debug_assert_eq!(self.decision_level(), 0);
+        if !self.focused
+            && let Some(r) = &mut self.record
+        {
+            r.op(
+                Record::SOLVE,
+                &[max_conflicts, self.prop_limit],
+                assumptions.iter().map(|l| l.0),
+            );
+        }
         self.final_id = 0;
         self.core.clear();
         if !self.ok {
@@ -1745,6 +2062,9 @@ impl Solver {
     /// The variable takes part in every focused solve (see `solve_focused`): for the
     /// variables of clauses added for no query in particular.
     pub fn pin(&mut self, var: u32) {
+        if let Some(r) = &mut self.record {
+            r.op(Record::PIN, &[], [var]);
+        }
         self.ensure_var(var);
         self.allow[var as usize] |= PINNED;
     }
@@ -1763,6 +2083,15 @@ impl Solver {
     pub fn solve_focused(&mut self, assumptions: &[Lit], max_conflicts: u64, vars: &[u32]) -> SatResult {
         if self.log.is_some() {
             return self.solve(assumptions, max_conflicts);
+        }
+        if let Some(r) = &mut self.record {
+            r.op(
+                Record::FOCUSED,
+                &[max_conflicts, self.prop_limit],
+                assumptions.iter().map(|l| l.0),
+            );
+            r.ops.push(vars.len() as u32);
+            r.ops.extend(vars.iter().copied());
         }
         if let Some(max) = assumptions.iter().max() {
             self.ensure_var(max.var());
@@ -2940,5 +3269,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `random_interleavings_of_budgets_focus_and_reuse` on circuits (gates over inputs, as
+    /// the prover blasts them) with many assumptions, so that the search goes tens of levels
+    /// deep, the state checked at every step (`paranoid`).  `CVERIF_SAT_FUZZ=<iterations>`
+    /// runs it longer, from seed `CVERIF_SAT_FUZZ_SEED`.
+    #[test]
+    fn random_circuits_with_many_assumptions() {
+        let iters: u64 = std::env::var("CVERIF_SAT_FUZZ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let seed0: u64 = std::env::var("CVERIF_SAT_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7);
+        for iter in 0..iters {
+            let seed = (seed0 << 32) ^ iter ^ 0x9e37_79b9_7f4a_7c15;
+            let mut rng = Rng(seed | 1);
+            let mut s = Solver::new();
+            s.paranoid = true;
+            if rng.below(2) == 0 {
+                s.reduce_first = 1 + rng.below(20);
+                s.reduce_inc = rng.below(5);
+                s.next_reduce = s.reduce_first;
+                s.always_gc = rng.below(2) == 0;
+            }
+            let mut clauses: Vec<Vec<Lit>> = Vec::new();
+            let add = |s: &mut Solver, clauses: &mut Vec<Vec<Lit>>, c: Vec<Lit>| {
+                s.add_clause(&c);
+                clauses.push(c);
+            };
+            let mut nvars = 0u32;
+            let mut gates: Vec<u32> = Vec::new();
+            let steps: u64 = std::env::var("CVERIF_SAT_FUZZ_STEPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(40);
+            for step in 0..steps {
+                let what = format!("seed {seed:#x} step {step}");
+                let op = rng.below(10);
+                if op < 3 || gates.len() < 8 {
+                    // New inputs and gates over what exists.
+                    for _ in 0..1 + rng.below(4) {
+                        let v = s.new_var();
+                        nvars = nvars.max(v + 1);
+                        gates.push(v);
+                    }
+                    for _ in 0..5 + rng.below(40) {
+                        let g = s.new_var();
+                        nvars = nvars.max(g + 1);
+                        let a = Lit::new(gates[rng.below(gates.len() as u64) as usize], rng.below(2) == 0);
+                        let b = Lit::new(gates[rng.below(gates.len() as u64) as usize], rng.below(2) == 0);
+                        let gl = Lit::new(g, false);
+                        if a.var() == b.var() {
+                            continue;
+                        }
+                        if rng.below(3) == 0 {
+                            // g = a xor b
+                            add(&mut s, &mut clauses, vec![!gl, a, b]);
+                            add(&mut s, &mut clauses, vec![!gl, !a, !b]);
+                            add(&mut s, &mut clauses, vec![gl, !a, b]);
+                            add(&mut s, &mut clauses, vec![gl, a, !b]);
+                        } else {
+                            // g = a and b
+                            add(&mut s, &mut clauses, vec![!gl, a]);
+                            add(&mut s, &mut clauses, vec![!gl, b]);
+                            add(&mut s, &mut clauses, vec![gl, !a, !b]);
+                        }
+                        gates.push(g);
+                    }
+                    if rng.below(4) == 0 {
+                        let c: Vec<Lit> = (0..1 + rng.below(4))
+                            .map(|_| Lit::new(gates[rng.below(gates.len() as u64) as usize], rng.below(2) == 0))
+                            .collect();
+                        add(&mut s, &mut clauses, c);
+                    }
+                    continue;
+                }
+                if op == 3 {
+                    s.pin(gates[rng.below(gates.len() as u64) as usize]);
+                    continue;
+                }
+                let pick = |rng: &mut Rng| Lit::new(gates[rng.below(gates.len() as u64) as usize], rng.below(2) == 0);
+                let nass = rng.below(80);
+                let assumptions: Vec<Lit> = (0..nass).map(|_| pick(&mut rng)).collect();
+                let focused = op < 7;
+                let vars: Vec<u32> = if focused {
+                    let keep = 1 + rng.below(4);
+                    (0..nvars).filter(|_| rng.below(keep + 1) != 0).collect()
+                } else {
+                    Vec::new()
+                };
+                let budget = if rng.below(2) == 0 {
+                    1 + rng.below(200)
+                } else {
+                    NO_LIMIT
+                };
+                if rng.below(3) == 0 {
+                    s.prop_limit = s.propagations + rng.below(4000);
+                }
+                let r = if focused {
+                    s.solve_focused(&assumptions, budget, &vars)
+                } else {
+                    s.solve(&assumptions, budget)
+                };
+                s.prop_limit = u64::MAX;
+                assert_eq!(s.decision_level(), 0, "{what}");
+                if let Some(e) = s.state_error(true) {
+                    panic!("{what}: {e}");
+                }
+                match r {
+                    SatResult::Unsat => assert!(!oracle(nvars, &clauses, &assumptions), "{what}: wrong UNSAT"),
+                    SatResult::Sat if !focused => assert!(model_ok(&s, &clauses, &assumptions), "{what}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A state conflict analysis cannot work from (here a reason lost, as memory that
+    /// changed under the solver would lose it) is reported with what is wrong in it, and the
+    /// state checker names the same defect.
+    #[test]
+    fn broken_state_is_described() {
+        let (a, b, c, d) = (0, 1, 2, 3);
+        let mut s = Solver::new();
+        s.add_clause(&[neg(a), pos(b)]);
+        s.add_clause(&[neg(a), pos(c)]);
+        s.add_clause(&[neg(b), neg(c), pos(d)]);
+        s.add_clause(&[neg(b), neg(c), neg(d)]);
+        s.trail_lim.push(s.trail.len());
+        s.enqueue(pos(a), NO_REF);
+        let confl = s.propagate();
+        assert_ne!(confl, NO_REF);
+        assert_eq!(s.state_error(true), None);
+        s.vardata[b as usize].reason = NO_REF;
+        let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.analyze(confl)))
+            .expect_err("analysis notices the lost reason");
+        let what = what.downcast_ref::<String>().expect("a message");
+        assert!(what.contains("no reason before the first UIP"), "{what}");
+        assert!(what.contains("left: [variable 0 value 0 level 1"), "{what}");
+    }
+
+    /// A record of the calls made to a solver, replayed, makes the same calls: the same
+    /// answers, with the same effort.
+    #[test]
+    fn records_replay() {
+        for seed in 1..40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut s = Solver::new();
+            s.record = Some(Box::new(Record { ops: Vec::new() }));
+            let nvars = 6 + rng.below(30) as u32;
+            let mut answers = Vec::new();
+            for _ in 0..30 {
+                match rng.below(6) {
+                    0 | 1 => {
+                        let c = random_clause(&mut rng, nvars, true);
+                        s.add_clause(&c);
+                    }
+                    2 => s.pin(rng.below(nvars as u64) as u32),
+                    3 => {
+                        s.new_var();
+                    }
+                    op => {
+                        let a: Vec<Lit> = (0..rng.below(4)).map(|_| rng.lit(nvars)).collect();
+                        s.prop_limit = if rng.below(2) == 0 {
+                            s.propagations + rng.below(30)
+                        } else {
+                            u64::MAX
+                        };
+                        answers.push(if op == 4 {
+                            s.solve(&a, 1 + rng.below(10))
+                        } else {
+                            let vars: Vec<u32> = (0..nvars).filter(|_| rng.below(2) == 0).collect();
+                            s.solve_focused(&a, 1 + rng.below(10), &vars)
+                        });
+                    }
+                }
+            }
+            let ops = std::mem::take(&mut s.record.as_mut().expect("recorded").ops);
+            let (r, replayed) = Record::replay(&ops, false);
+            assert_eq!(answers, replayed, "seed {seed}");
+            assert_eq!(s.stats(), r.stats(), "seed {seed}");
+        }
+    }
+
+    /// Replay the record `CVERIF_SAT_REPLAY` names (written by a solver run with
+    /// `CVERIF_SAT_RECORD`), with the state checked at every step; nothing without it.
+    #[test]
+    fn replay_a_record() {
+        let Some(path) = std::env::var_os("CVERIF_SAT_REPLAY") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read the record");
+        let ops: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let (_, answers) = Record::replay(&ops, true);
+        eprintln!("replayed {} solves: {answers:?}", answers.len());
     }
 }
