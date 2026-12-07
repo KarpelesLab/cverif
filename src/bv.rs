@@ -165,6 +165,9 @@ fn no_ranges() -> bool {
 /// work limit only counts terms and propagations.
 const CIRCUIT_CAP: usize = 3_000_000;
 
+/// Cores kept per goal (see `Prover::proved`).
+const MAX_CORES: usize = 16;
+
 /// The circuit of a sum (see `Prover::sum_base`): its bits, and the variables made for it.
 type SumCircuit = (Vec<Lit>, Box<[u32]>);
 /// The variables of a term's circuit, and the terms translated with it (see `Prover::circ`).
@@ -199,6 +202,27 @@ pub struct Prover {
     fps: Vec<FpApp>,
     rng: u64,
     cache: FxHashMap<(Vec<T>, T), Verdict>,
+    /// Goals the solver proved, each with the assumptions its proofs used (sorted; the
+    /// solver's core, see `Solver::core`), at most `MAX_CORES` per goal.  A later question
+    /// about the same goal whose assumptions include one of these sets is proved without
+    /// the solver.
+    ///
+    /// Sound: the solver's clauses are the definitions of the circuits of terms (and lemmas
+    /// true of every input: contents of read-only memory, floating-point refinements),
+    /// satisfiable by every assignment of the inputs; an `Unsat` answer under the core and
+    /// the negated goal says that no input satisfies the core without satisfying the goal.
+    /// More assumptions only take inputs away.  (Terms are hash-consed and never change, so
+    /// the same `T` is the same function of the inputs in both questions.)  Not kept when
+    /// answers are certified: a hit comes with no certificate.
+    ///
+    /// The questions a path asks about the same pair of accesses come back with more path
+    /// facts each time (the source's read, then the binary's), and paths that share a
+    /// prefix ask the same question with facts the proof does not use: MicroPython's
+    /// `qstr_from_strn` asked the same disjointness questions about its pool's stores
+    /// several times on most of its 78 paths.
+    proved: FxHashMap<T, Vec<Vec<T>>>,
+    /// The assumptions the last proof by the solver needed (sorted), where it said.
+    last_core: Option<Vec<T>>,
     /// Assumptions as read by the range reasoning tried before the solver (see `ranges`).
     ranges: crate::ranges::Cache,
     /// Queries the range reasoning decided.
@@ -215,6 +239,8 @@ pub struct Prover {
     cands: Vec<Candidate>,
     /// Queries answered by a candidate.
     pub cand_hits: u64,
+    /// Questions proved from an earlier proof's core (see `proved`).
+    pub core_hits: u64,
     probe_round: u32,
     probe_tries: u64,
     probe_hits: u64,
@@ -417,7 +443,7 @@ impl Prover {
             })*};
         }
         keep!(
-            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache, ne_cache
+            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache, ne_cache, proved
         );
         // (Its stamps are kept: a new epoch empties the set.)
         p.marks = old.marks;
@@ -457,6 +483,8 @@ impl Prover {
             fps: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
             cache: FxHashMap::default(),
+            proved: FxHashMap::default(),
+            last_core: None,
             ranges: Default::default(),
             range_hits: 0,
             rom: Vec::new(),
@@ -470,6 +498,7 @@ impl Prover {
                 })
                 .collect(),
             cand_hits: 0,
+            core_hits: 0,
             probe_round: 0,
             probe_tries: 0,
             probe_hits: 0,
@@ -1886,6 +1915,36 @@ impl Prover {
             return v.clone();
         }
         let (key, goal) = asked;
+        // A goal proved before from some of these assumptions (see `proved`).
+        let reuse = self.checker.is_none() && !self.scratch;
+        if reuse
+            && self
+                .proved
+                .get(&goal)
+                .is_some_and(|l| l.iter().any(|c| sorted_subset(c, &key)))
+        {
+            self.core_hits += 1;
+            self.cache.insert((key, goal), Verdict::Proved);
+            return Verdict::Proved;
+        }
+        self.last_core = None;
+        let v = self.decide(tm, key, goal);
+        if reuse
+            && matches!(v, Verdict::Proved)
+            && let Some(core) = self.last_core.take()
+        {
+            let l = self.proved.entry(goal).or_default();
+            if l.len() < MAX_CORES && !l.iter().any(|c| sorted_subset(c, &core)) {
+                l.retain(|c| !sorted_subset(&core, c));
+                l.push(core);
+            }
+        }
+        v
+    }
+
+    /// `prove_within_cap` for a question not answered before: `key` sorted, deduplicated,
+    /// without true terms.
+    fn decide(&mut self, tm: &mut Terms, key: Vec<T>, goal: T) -> Verdict {
         // Range reasoning on linear terms proves most questions about where a pointer can
         // point without a circuit (see `ranges`).  (Not when certifying: its answers come
         // with no proof for the checker.)
@@ -1937,6 +1996,7 @@ impl Prover {
             sub.sat.prop_limit = self.prop_limit.saturating_sub(spent);
             sub.sat.deadline = self.sat.deadline;
             let v = sub.prove(tm, &key, goal);
+            self.last_core = sub.last_core.take();
             self.rom = std::mem::take(&mut sub.rom);
             let (c, _, p) = sub.sat.stats();
             self.extra_conflicts += c;
@@ -1998,7 +2058,16 @@ impl Prover {
                         Verdict::Unknown
                     };
                 }
-                SatResult::Unsat => break Verdict::Proved,
+                SatResult::Unsat => {
+                    // The assumptions of `key` the solver used (`lits[i]` stands for `key[i]`).
+                    let core = self.sat.core();
+                    let used: Vec<T> = (0..key.len())
+                        .filter(|&i| core.contains(&lits[i]))
+                        .map(|i| key[i])
+                        .collect();
+                    self.last_core = Some(used);
+                    break Verdict::Proved;
+                }
                 SatResult::Unknown => break Verdict::Unknown,
                 SatResult::Sat => {
                     // A counterexample that misrepresents read-only memory is spurious:
@@ -2967,6 +3036,12 @@ impl Prover {
     }
 }
 
+/// Is every element of `a` in `b` (both sorted)?
+fn sorted_subset(a: &[T], b: &[T]) -> bool {
+    let mut rest = b.iter();
+    a.iter().all(|x| rest.by_ref().any(|y| y == x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3043,6 +3118,33 @@ mod tests {
     /// counterexample only where it satisfies every assumption: an object that can sit at the
     /// place is shown to, and one whose alignment or distance from another pointer rules the
     /// place out is still proved apart.
+    /// A proof is reused for a question with the assumptions it used among others, and only
+    /// then (`Prover::proved`).
+    #[test]
+    fn proofs_reused_from_their_cores() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let (x, y, z) = (tm.sym("x", 32), tm.sym("y", 32), tm.sym("z", 32));
+        let one = tm.konst(32, 1);
+        let zero = tm.konst(32, 0);
+        let xl = tm.and(x, one);
+        let a = tm.eq(xl, zero);
+        let xy = tm.mul(x, y);
+        let xyl = tm.and(xy, one);
+        let goal = tm.eq(xyl, zero);
+        let three = tm.konst(32, 3);
+        let b = tm.eq(z, three);
+        let nine = tm.konst(32, 9);
+        let c = tm.ult(z, nine);
+        assert!(matches!(p.prove(&mut tm, &[a, b], goal), Verdict::Proved));
+        let hits = p.core_hits;
+        assert!(matches!(p.prove(&mut tm, &[c, a], goal), Verdict::Proved));
+        assert_eq!(p.core_hits, hits + 1);
+        assert!(matches!(p.prove(&mut tm, &[b, c], goal), Verdict::Refuted(_)));
+        let odd = tm.not(a);
+        assert!(matches!(p.prove(&mut tm, &[odd, b], goal), Verdict::Refuted(_)));
+    }
+
     #[test]
     fn rebound_candidates() {
         let mut tm = Terms::new();

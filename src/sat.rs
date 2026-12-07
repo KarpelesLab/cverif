@@ -383,6 +383,8 @@ pub struct Solver {
     empty_id: u32,
     /// Identifier of the clause justifying the last `Unsat` answer (0: none).
     final_id: u32,
+    /// The assumptions the last `Unsat` answer rests on (see `core`).
+    core: Vec<Lit>,
     /// Stop with `Unknown` once the total number of propagations reaches this value
     /// (a deterministic effort bound across calls).
     pub prop_limit: u64,
@@ -492,6 +494,7 @@ impl Solver {
             unit_id: Vec::new(),
             empty_id: 0,
             final_id: 0,
+            core: Vec::new(),
             prop_limit: u64::MAX,
             deadline: None,
             next_reduce: REDUCE_FIRST,
@@ -1481,6 +1484,7 @@ impl Solver {
                             if self.proof.is_some() {
                                 self.refute_assumption(a);
                             }
+                            self.final_core(a);
                             return Some(SatResult::Unsat);
                         }
                         _ => {
@@ -1641,6 +1645,51 @@ impl Solver {
 
     /// Assumption `a` is false: log the clause made of `!a` and the negations of the
     /// assumptions it follows from.
+    /// The assumptions that `!a` follows from, with `a` itself: `self.core` once the
+    /// assumption `a` is found false.  The implication graph of `!a` is walked back to the
+    /// decisions it rests on (variables of level 0 are consequences of the clauses alone).
+    /// While assumptions are still being placed every decision is an assumption, so these
+    /// are assumptions, and since each step of the graph is a clause, the clauses imply
+    /// `!a` wherever they hold: the conjunction of the core is refuted by the clauses alone.
+    fn final_core(&mut self, a: Lit) {
+        self.core.clear();
+        self.core.push(a);
+        let v = a.var() as usize;
+        if self.vardata[v].level == 0 {
+            return;
+        }
+        self.seen[v] = 1;
+        let start = self.trail_lim.first().copied().unwrap_or(self.trail.len());
+        for i in (start..self.trail.len()).rev() {
+            let l = self.trail[i];
+            let x = l.var() as usize;
+            if self.seen[x] == 0 {
+                continue;
+            }
+            self.seen[x] = 0;
+            let r = self.vardata[x].reason;
+            if r == NO_REF {
+                self.core.push(l);
+                continue;
+            }
+            let c = r as usize;
+            for k in 0..self.arena[c] as usize {
+                let u = Lit(self.arena[c + HDR + k]).var() as usize;
+                if u != x && self.vardata[u].level > 0 {
+                    self.seen[u] = 1;
+                }
+            }
+        }
+    }
+
+    /// After an `Unsat` answer of `solve` (or `solve_focused`): a subset of its assumptions
+    /// whose conjunction the clauses alone refute (empty where the clauses are refuted
+    /// without any).  Learnt clauses are consequences of the others, so this holds of the
+    /// clauses as added.
+    pub fn core(&self) -> &[Lit] {
+        &self.core
+    }
+
     fn refute_assumption(&mut self, a: Lit) {
         let v = a.var() as usize;
         let (lits, hints) = if self.vardata[v].level == 0 {
@@ -1707,6 +1756,7 @@ impl Solver {
     pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         debug_assert_eq!(self.decision_level(), 0);
         self.final_id = 0;
+        self.core.clear();
         if !self.ok {
             self.final_id = self.empty_id;
             return SatResult::Unsat;
@@ -2108,8 +2158,19 @@ mod tests {
             assert!(model_ok(s, clauses, assumptions), "bad model: {what}");
         } else {
             assert_eq!(got, SatResult::Unsat, "{what}");
+            core_ok(s, nvars, clauses, assumptions, what);
         }
         assert_eq!(s.decision_level(), 0);
+    }
+
+    /// The core of an `Unsat` answer is made of the assumptions, and the clauses refute it.
+    fn core_ok(s: &Solver, nvars: u32, clauses: &[Vec<Lit>], assumptions: &[Lit], what: &str) {
+        let core = s.core().to_vec();
+        assert!(
+            core.iter().all(|l| assumptions.contains(l)),
+            "core {core:?} not among the assumptions: {what}"
+        );
+        assert!(!brute_force(nvars, clauses, &core), "core {core:?} satisfiable: {what}");
     }
 
     #[test]
@@ -2206,7 +2267,10 @@ mod tests {
                     })
                     .collect();
                 match s.solve_focused(&assumptions, NO_LIMIT, &vars) {
-                    SatResult::Unsat => assert!(!brute_force(nvars, &clauses, &assumptions), "{what}"),
+                    SatResult::Unsat => {
+                        assert!(!brute_force(nvars, &clauses, &assumptions), "{what}");
+                        core_ok(&s, nvars, &clauses, &assumptions, &what);
+                    }
                     SatResult::Sat => {
                         let t = |l: Lit| s.model_value(l.var()) != l.is_neg();
                         assert!(assumptions.iter().all(|&a| t(a)), "{what}");
