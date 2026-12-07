@@ -636,6 +636,14 @@ the operation its name says, with the barriers of the order it is given, and
 the result says `the library's atomic routines: the operation their name
 says`. 8-byte atomics are not modelled.
 
+An object of `_Atomic` type accessed as a plain lvalue (`x = v`, `return x`, `x++`,
+`x += v`, a member of an atomic structure) is an atomic, sequentially consistent access,
+a compound assignment one atomic read-modify-write: not modelled, the function is
+`UNSUPPORTED` (`access to an _Atomic object other than by an atomic built-in`). The
+same object accessed through `<stdatomic.h>` or the built-ins is. An atomic structure
+or union whose size is not its alignment (or not 1, 2, 4 or 8 bytes) is refused: GCC
+and clang give its atomic type another layout.
+
 ### Orders of evaluation the language leaves open
 
 The operands of a binary

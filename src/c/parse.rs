@@ -29,6 +29,7 @@ struct Spec {
     is_inline: bool,
     is_const: bool,
     is_volatile: bool,
+    is_atomic: bool,
 }
 
 struct Declarator {
@@ -426,7 +427,11 @@ fn atomic_text(name: &str) -> Option<(usize, String)> {
     };
     if let Some(rest) = name.strip_prefix("__c11_atomic_") {
         return Some(match rest {
-            "init" => (2, "({ *(__cv_arg0) = (__cv_arg1); (void)0; })".to_string()),
+            // (Not an atomic access: a store through the unqualified type.)
+            "init" => (
+                2,
+                "({ *(typeof_unqual(*(__cv_arg0)) *)(__cv_arg0) = (__cv_arg1); (void)0; })".to_string(),
+            ),
             "load" => (2, load(None, "__cv_arg1")),
             "store" => (3, store("(__cv_arg1)", "__cv_arg2")),
             "exchange" => (3, exchange("(__cv_arg1)", None, "__cv_arg2", false)),
@@ -1118,7 +1123,18 @@ impl<'a> Parser<'a> {
                 "const" => spec.is_const = true,
                 "volatile" => spec.is_volatile = true,
                 "_Noreturn" => self.noreturn_seen = true,
-                "restrict" | "register" | "auto" | "_Thread_local" | "_Atomic" => {}
+                "_Atomic" if self.peek_at(1).is_punct("(") => {
+                    // `_Atomic ( type-name )`, the atomic type specifier (C11 6.7.2.4).
+                    let loc = self.loc();
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let t = self.type_name()?;
+                    self.expect(")")?;
+                    base = Some(self.atomic_type(t, loc)?);
+                    continue;
+                }
+                "_Atomic" => spec.is_atomic = true,
+                "restrict" | "register" | "auto" | "_Thread_local" => {}
                 "void" => other = Some("void"),
                 "_Bool" => other = Some("_Bool"),
                 "float" => other = Some("float"),
@@ -1198,7 +1214,41 @@ impl<'a> Parser<'a> {
         } else {
             ty
         };
+        let ty = if spec.is_atomic {
+            self.atomic_type(ty, self.loc())?
+        } else {
+            ty
+        };
         Ok((ty, spec))
+    }
+
+    /// The `_Atomic`-qualified variant of `ty` (see `Program::atomic_of`).  An atomic
+    /// structure or union whose size is not its alignment, or not 1, 2, 4 or 8 bytes, is
+    /// refused: GCC raises the alignment of one of 2, 4, 8 or 16 bytes to its size and
+    /// leaves other sizes alone, clang rounds the size up to a power of two as well, so
+    /// its layout is not the unqualified type's, which is all the model has.  (A scalar's
+    /// alignment is its size on ARM: its atomic type has the same layout.)
+    fn atomic_type(&mut self, ty: TypeId, loc: Loc) -> Res<TypeId> {
+        let u = self.prog.unqual(ty);
+        match self.prog.ty(u) {
+            Type::Array(..) | Type::Func(_) | Type::Void => {
+                return err(loc, "_Atomic applied to an array, function or void type");
+            }
+            Type::Record(_) => {
+                let (size, align) = (self.prog.size_of(u), self.prog.align_of(u));
+                if !(matches!(size, Some(1 | 2 | 4 | 8)) && size == Some(align)) {
+                    return err(
+                        loc,
+                        format!(
+                            "_Atomic structure or union of {} bytes aligned to {align}: the compilers give its atomic type another layout (not modelled)",
+                            size.map_or("an unknown number of".to_string(), |s| s.to_string())
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(self.prog.atomic_of(ty))
     }
 
     fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
@@ -1661,7 +1711,12 @@ impl<'a> Parser<'a> {
                     // `int *volatile p`: the pointer itself is volatile (C11 6.7.6.1), as a
                     // local after a call that may return twice (C11 7.13.2.1p3).
                     ty = self.prog.volatile_of(ty);
-                } else if !self.eat_kw("_Atomic") {
+                } else if self.is_kw("_Atomic") && !self.peek_at(1).is_punct("(") {
+                    // `int *_Atomic p`: the pointer itself is atomic.
+                    let loc = self.loc();
+                    self.pos += 1;
+                    ty = self.atomic_type(ty, loc)?;
+                } else {
                     break;
                 }
             }
@@ -4826,6 +4881,13 @@ impl<'a> Parser<'a> {
                     self.prog.volatile_of(f.ty)
                 } else {
                     f.ty
+                };
+                // A member of an atomic structure: accessing it is undefined (C11
+                // 6.5.2.3p5), and so refused as an access to an atomic object is.
+                let fty = if self.prog.is_atomic(base.ty) {
+                    self.prog.atomic_of(fty)
+                } else {
+                    fty
                 };
                 e = Expr {
                     kind: match f.bits {

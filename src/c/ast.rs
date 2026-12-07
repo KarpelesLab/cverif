@@ -821,6 +821,10 @@ pub struct Program {
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,
+    /// `_Atomic`-qualified variants of types: type (possibly volatile) -> qualified id, and
+    /// qualified id -> its unqualified type.
+    atomic: HashMap<TypeId, TypeId>,
+    atomic_unqualified: HashMap<TypeId, TypeId>,
 }
 
 impl Program {
@@ -904,6 +908,11 @@ impl Program {
         if self.unqualified.contains_key(&t) {
             return t;
         }
+        // (`volatile` on an `_Atomic` type: the atomic variant of the volatile type.)
+        if let Some(&u) = self.atomic_unqualified.get(&t) {
+            let v = self.volatile_of(u);
+            return self.atomic_of(v);
+        }
         if let Some(&v) = self.volatile.get(&t) {
             return v;
         }
@@ -923,6 +932,41 @@ impl Program {
         self.unqualified.contains_key(&t)
     }
 
+    /// The `_Atomic`-qualified variant of `t` (C11 6.7.3): a distinct id with the same
+    /// structure, volatile if `t` is.  Only lvalues and pointees carry it, as `volatile`;
+    /// [`Program::unqual`] removes both.  An access to an object through it is an atomic
+    /// access (sequentially consistent, C11 6.2.6.1p9, 6.5.16.2p3), which `c::exec` does not
+    /// model and refuses; the atomic built-ins reach the object through the unqualified
+    /// type.  Its layout is the unqualified type's: where a compiler gives the atomic type
+    /// another (a structure whose size is not its alignment), the parser refuses it.
+    pub fn atomic_of(&mut self, t: TypeId) -> TypeId {
+        if self.atomic_unqualified.contains_key(&t) {
+            return t;
+        }
+        if let Some(&a) = self.atomic.get(&t) {
+            return a;
+        }
+        let ty = match self.ty(t).clone() {
+            // An array type is not atomic, its elements are (C11 6.7.3p9 for qualifiers).
+            Type::Array(e, n) => Type::Array(self.atomic_of(e), n),
+            other => other,
+        };
+        let base = self.unqual(t);
+        let id = self.types.len() as TypeId;
+        self.types.push(ty);
+        if self.is_volatile(t) {
+            self.unqualified.insert(id, base);
+        }
+        self.atomic.insert(t, id);
+        self.atomic_unqualified.insert(id, base);
+        id
+    }
+
+    /// Is `t` `_Atomic`-qualified (an array: its elements)?
+    pub fn is_atomic(&self, t: TypeId) -> bool {
+        self.atomic_unqualified.contains_key(&t)
+    }
+
     /// Is an object declared with type `t` itself volatile: `t`, or the element type of an
     /// array `t` (qualifying an array qualifies its elements, C11 6.7.3p9)?  Not a pointer to
     /// volatile: `volatile uint32_t *const regs[]` is a table of constant pointers, an ordinary
@@ -938,7 +982,10 @@ impl Program {
     }
 
     pub fn unqual(&self, t: TypeId) -> TypeId {
-        self.unqualified.get(&t).copied().unwrap_or(t)
+        (self.atomic_unqualified.get(&t))
+            .or_else(|| self.unqualified.get(&t))
+            .copied()
+            .unwrap_or(t)
     }
 
     /// Bits of an object of type `t` that hold a value (as opposed to padding): bit ranges

@@ -4373,3 +4373,45 @@ fn write_only_static() {
         }
     }
 }
+
+/// An `_Atomic` object accessed as a plain lvalue (a load, a store, `++`, `+=`, through an
+/// atomic pointer, the whole of an atomic structure or a member of one) is `UNSUPPORTED`:
+/// the access is atomic and sequentially consistent, which the model does not represent.
+/// It used to be read as a plain access, and the binary of the same code without `_Atomic`
+/// (no barriers, a torn read-modify-write) was proved.  The same objects accessed through
+/// the atomic built-ins are still proved.  An atomic structure whose atomic type the
+/// compilers lay out differently (4 bytes aligned to 2) refuses the unit.
+#[test]
+fn atomic_qualified_objects() {
+    let src = corpus("atomic_qual.c");
+    let plain = ["st", "ld", "inc", "add", "peek", "whole", "member"];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for flags in [&["-Os"][..], &["-Os", "-DPLAIN"]] {
+            let r = check(&build(cc, &src, flags), &src);
+            let what = format!("{} {:?} {flags:?}", cc.name, cc.flags);
+            assert_eq!(r.funcs.len(), 8, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                if plain.contains(&f.name.as_str()) {
+                    assert!(
+                        matches!(&f.status, Status::Unsupported(m) if m.contains("_Atomic")),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                }
+            }
+        }
+    }
+    let layout = unique("c");
+    std::fs::write(&layout, "struct two { short a, b; };\n_Atomic struct two pair;\n").unwrap();
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&layout), &cverif::c::Options::default()) else {
+        panic!("an atomic structure of 4 bytes aligned to 2 was read");
+    };
+    assert!(e.contains("layout"), "{e}");
+    let _ = std::fs::remove_file(&layout);
+}

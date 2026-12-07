@@ -5294,6 +5294,22 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// Refuse an access through `lv` to an `_Atomic` object (other than by an atomic
+    /// built-in, which reaches it through the unqualified type).  Such an access is atomic
+    /// and sequentially consistent (C11 5.1.2.4, 6.2.6.1p9): the compilers make it with
+    /// barriers, an exclusive-access loop or a call of the atomic library, and a compound
+    /// assignment is one atomic read-modify-write (6.5.16.2p3).  Read as a plain access, a
+    /// binary without the barriers or with a torn read-modify-write would be proved.
+    fn not_atomic(&self, lv: &Expr) -> R<()> {
+        if self.prog().is_atomic(lv.ty) {
+            return self.unsupported(
+                "access to an _Atomic object other than by an atomic built-in (an atomic access is not modelled)",
+                lv,
+            );
+        }
+        Ok(())
+    }
+
     /// Is `lv` the object of an atomic built-in (`*__cv_p` of `c::parse::atomic_text`)?
     fn atomic_object(&self, lv: &Expr) -> bool {
         let EK::Deref(ptr) = &lv.kind else {
@@ -6186,6 +6202,7 @@ impl<'a> CExec<'a> {
                 Ok(r?.0)
             }
             EK::Load(lv) => {
+                self.not_atomic(lv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
                     let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
@@ -6448,6 +6465,7 @@ impl<'a> CExec<'a> {
                 self.eval(ctx, b)
             }
             EK::Assign(lv, rv) => {
+                self.not_atomic(lv)?;
                 let seq0 = self.access_seq;
                 // Which object is assigned to and what is assigned are found in either
                 // order (C11 6.5.16p3).
@@ -6537,6 +6555,7 @@ impl<'a> CExec<'a> {
                 Ok(v)
             }
             EK::AssignOp(lv, newv, post) => {
+                self.not_atomic(lv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
                     let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
