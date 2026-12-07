@@ -243,6 +243,10 @@ pub struct Func {
     /// `-ftrivial-auto-var-init=zero` or `=pattern`, which the source does not (see
     /// `parse::parse_unit_filling`): the binary may fill each with a call of `memset`.
     pub auto_filled: Vec<u32>,
+    /// The GNU C nested functions defined in the body, by name: their calls are part of the
+    /// body (see `parse::NestedFn`), but a binary may have compiled one apart, as a function
+    /// of its own (`name.N`) reached through a static chain.
+    pub(crate) nested: Vec<Rc<str>>,
 }
 
 /// An inline assembly statement that the front end has no meaning for, but whose place in

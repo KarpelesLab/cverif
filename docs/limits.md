@@ -187,6 +187,12 @@ link back.
   clang order them); a binary that runs it at another point the C standard
   allows is reported as different, not proved. A `break` or `continue` out of
   one in the controlling expression of a loop or `switch` is `UNSUPPORTED`.
+- GNU C nested functions (a function defined inside a block) are read when they
+  are only called: each call runs the body in place, as a statement expression
+  would, on the enclosing function's objects. A nested function whose address is
+  taken (GCC builds a trampoline on the stack), one that calls itself, or one
+  the binary compiles as a function of its own reached through the static chain
+  (`name.N`, as at `-O0`) leaves the enclosing function `UNSUPPORTED`.
 - C23 attributes (`[[...]]`): the standard ones are read (`noreturn` as
   `_Noreturn`; the others change nothing the program does), `gnu::name` as
   `__attribute__((name))`, a few `clang::` ones that only concern diagnostics or

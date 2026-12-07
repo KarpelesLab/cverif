@@ -271,3 +271,56 @@ fn local_statics_whose_address_is_taken() {
         assert!(r.has_mismatch(), "{flags:?} mutant 4\n{}", describe(&r));
     }
 }
+
+/// GNU C nested functions whose address is never taken (issue #101): each call runs the
+/// body in place on the enclosing function's objects.  Compiled apart (`-O0`), reached
+/// through the static chain, or with their address taken, or recursive: not modelled.
+#[test]
+fn nested_functions() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("nested_fn.c");
+    let funcs = ["copy_bounded", "sum_sq", "twice", "scan2", "retry"];
+    // The function each mutant breaks.
+    let broken = [(1, "copy_bounded"), (2, "sum_sq"), (3, "twice"), (4, "scan2")];
+    for flags in [
+        ["-mcpu=cortex-m4", "-Os"],
+        ["-mcpu=cortex-m4", "-O2"],
+        ["-mcpu=cortex-m4", "-O1"],
+        ["-mcpu=cortex-m0plus", "-Os"],
+        ["-mcpu=cortex-m0plus", "-O2"],
+    ] {
+        let r = check(&build(&src, &flags), &src);
+        for f in funcs {
+            assert_eq!(*status(&r, f), Status::Proved, "{flags:?}: {f}\n{}", describe(&r));
+        }
+        for (mutant, f) in broken {
+            let m = format!("-DMUTANT={mutant}");
+            let r = check(&build(&src, &[flags[0], flags[1], &m]), &src);
+            assert!(
+                matches!(status(&r, f), Status::Mismatch(_)),
+                "{flags:?} mutant {mutant}: {f}\n{}",
+                describe(&r)
+            );
+        }
+    }
+    // At -O0 GCC calls them through the static chain.
+    let r = check(&build(&src, &["-mcpu=cortex-m4", "-O0"]), &src);
+    for f in funcs {
+        assert!(
+            matches!(status(&r, f), Status::Unsupported(w) if w.contains("static chain")),
+            "-O0: {f}\n{}",
+            describe(&r)
+        );
+    }
+    let src = corpus("nested_fn_unsup.c");
+    let r = check(&build(&src, &["-mcpu=cortex-m4", "-Os"]), &src);
+    for (f, why) in [("by_pointer", "trampoline"), ("recursive", "calls itself")] {
+        assert!(
+            matches!(status(&r, f), Status::Unsupported(w) if w.contains(why)),
+            "{f}\n{}",
+            describe(&r)
+        );
+    }
+}

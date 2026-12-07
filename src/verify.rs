@@ -7254,7 +7254,52 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    clock_labelled(|| verify_aligned(prog, image, env, fid, opts))
+    let mut o = clock_labelled(|| verify_aligned(prog, image, env, fid, opts));
+    if matches!(o.report.status, Status::Mismatch(_))
+        && let Some(name) = nested_out_of_line(prog, image, env, fid, opts)
+    {
+        o.report.status = Status::Unsupported(format!(
+            "the binary has nested function `{name}` as a function of its own, reached through a static chain: not modelled"
+        ));
+    }
+    o
+}
+
+/// A GNU C nested function of the source function that the binary's code calls as a
+/// function of its own (GCC's `name.N`, at `-O0` or where it is not inlined).  The source
+/// runs its body in place, which is its meaning; the binary's call, which reaches the
+/// enclosing frame through the static chain register, is not followed: a difference found
+/// then says nothing about the code.
+fn nested_out_of_line(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Option<String> {
+    use crate::thumb::decode::{Op, decode};
+    let nested = &prog.funcs[fid as usize].nested;
+    if nested.is_empty() {
+        return None;
+    }
+    let sym = (opts.at.or(env.func_addr[fid as usize])).and_then(|a| image.func_at(a))?;
+    let start = sym.addr & !1;
+    let end = start.saturating_add(sym.size.min(1 << 16));
+    let mut pc = start;
+    while pc < end {
+        let Some(bytes) = image.read(pc, 4).or_else(|| image.read(pc, 2)) else {
+            break;
+        };
+        let Some(insn) = decode(bytes, pc, false) else {
+            pc += 2;
+            continue;
+        };
+        pc += insn.len as u32;
+        if let Op::Bl { target } = insn.op
+            && let Some(callee) = image.func_at(target)
+            && let Some((stem, n)) = callee.name.rsplit_once('.')
+            && !n.is_empty()
+            && n.bytes().all(|c| c.is_ascii_digit())
+            && nested.iter().any(|x| **x == *stem)
+        {
+            return Some(stem.to_string());
+        }
+    }
+    None
 }
 
 /// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on

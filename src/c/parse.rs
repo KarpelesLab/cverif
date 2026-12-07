@@ -19,6 +19,24 @@ enum Sym {
     EnumConst(i64, TypeId),
     /// A variable-length array: the hidden local holding its address, and its type.
     Vla(u32, TypeId),
+    /// A GNU C nested function: its index in `Parser::nested` (see [`NestedFn`]).
+    Nested(u32),
+}
+
+/// A GNU C nested function (a function defined inside a block of another one), read as the
+/// statements of its body in the enclosing function: its parameters and locals are locals of
+/// the enclosing function, and the names it uses are those in scope where it is defined.
+/// Each call is replaced by a statement expression made of those statements (see
+/// `Parser::nested_call`).  `None` while its body is being read.
+#[derive(Clone)]
+struct NestedFn {
+    name: Rc<str>,
+    ft: Rc<FuncType>,
+    params: Vec<u32>,
+    body: Stmt,
+    /// The statement expressions with control flow inside the body, by the local of their
+    /// value (they stand in the body as that local): each call gets copies of its own.
+    inner: Vec<(u32, StmtExpr)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -168,6 +186,10 @@ pub struct Parser<'a> {
     /// An attribute saying the function may be entered from code the source does not show
     /// seen in the current external declaration (see `Parser::gnu_attr`).
     entered_seen: bool,
+    /// The nested functions of the function being parsed (see [`NestedFn`]).
+    nested: Vec<Option<NestedFn>>,
+    /// Number of calls of nested functions replaced so far (they name their labels).
+    nested_calls: u32,
 }
 
 /// Attributes that make an object visible to the linker or to code the unit does not show
@@ -597,6 +619,8 @@ pub(crate) fn parse_unit_filling(
         member_packed: false,
         alias_seen: false,
         entered_seen: false,
+        nested: Vec::new(),
+        nested_calls: 0,
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -2421,6 +2445,7 @@ impl<'a> Parser<'a> {
                     asm_blocks: Vec::new(),
                     naked: false,
                     auto_filled: Vec::new(),
+                    nested: Vec::new(),
                 });
                 id
             }
@@ -3014,6 +3039,7 @@ impl<'a> Parser<'a> {
         self.vla_live.clear();
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
         self.local_regs.clear();
+        self.nested.clear();
         self.cur_ret = ft.ret;
         self.cur_fn = id;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
@@ -3040,6 +3066,7 @@ impl<'a> Parser<'a> {
         f.nparams = ft.params.len();
         f.locals = std::mem::take(&mut self.locals);
         f.auto_filled = std::mem::take(&mut self.auto_filled);
+        f.nested = (self.nested.drain(..).flatten()).map(|n| n.name).collect();
         f.loc = d.loc;
         let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
         self.prog.funcs[id as usize].body = Some(cfg);
@@ -3051,6 +3078,223 @@ impl<'a> Parser<'a> {
         }
         defs[id as usize] = Some(unit);
         Ok(())
+    }
+
+    // ----- nested functions -------------------------------------------------
+
+    /// The definition of nested function `name` (a GNU C extension), at its body's `{`.
+    ///
+    /// Its semantics, when its address is never taken, are those of a block of statements
+    /// run on each call in a new activation for its parameters and locals, that uses the
+    /// objects of the enclosing activation by name.  This is what a call is replaced with
+    /// (see `nested_call`).  The activations of one nested function never overlap (it cannot
+    /// name itself, and the functions it calls are defined before it, so they cannot call it
+    /// either), which lets every call use the same locals for its parameters and locals.
+    fn nested_def(&mut self, name: Rc<str>, ft: Rc<FuncType>, d: &Declarator) -> Res<()> {
+        let loc = d.loc;
+        if ft.variadic {
+            return err(
+                loc,
+                format!("nested function {name} with variable arguments is not modelled"),
+            );
+        }
+        if matches!(self.scopes.last().and_then(|s| s.get(&name)), Some(Sym::Func(_))) {
+            return err(
+                loc,
+                format!("nested function {name} declared before its definition (`auto`) is not modelled"),
+            );
+        }
+        let k = self.nested.len() as u32;
+        self.nested.push(None);
+        self.declare(name.clone(), Sym::Nested(k));
+        let saved = (
+            self.cur_ret,
+            self.cur_fn_name.clone(),
+            self.loop_body,
+            self.sub_block,
+            self.vla_total,
+        );
+        self.cur_ret = ft.ret;
+        self.cur_fn_name = name.clone();
+        (self.loop_body, self.sub_block) = (false, false);
+        let first = self.locals.len() as u32;
+        self.enter();
+        let mut params = Vec::with_capacity(ft.params.len());
+        for (i, &pty) in ft.params.iter().enumerate() {
+            let pname: Rc<str> = d.params.get(i).cloned().flatten().unwrap_or_else(|| "".into());
+            let v = self.locals.len() as u32;
+            self.locals.push(Local {
+                name: pname.clone(),
+                ty: pty,
+            });
+            if !pname.is_empty() {
+                self.declare(pname, Sym::Local(v));
+            }
+            params.push(v);
+        }
+        let bloc = self.loc();
+        let body = self.block();
+        self.leave();
+        let vlas = self.vla_total != saved.4;
+        (self.cur_ret, self.cur_fn_name, self.loop_body, self.sub_block) = (saved.0, saved.1, saved.2, saved.3);
+        let body = Stmt { kind: body?, loc: bloc };
+        if vlas {
+            return err(
+                loc,
+                format!("variable-length array in nested function {name} is not modelled"),
+            );
+        }
+        let mut keys: Vec<u32> = (self.prog.stmt_exprs.keys().copied()).filter(|&t| t >= first).collect();
+        keys.sort_unstable();
+        let inner: Vec<(u32, StmtExpr)> = (keys.iter())
+            .map(|t| (*t, self.prog.stmt_exprs.remove(t).expect("listed")))
+            .collect();
+        // A `break` or `continue` outside a loop of its own would bind to the caller's loop;
+        // a label's address names a label of the enclosing function.
+        for s in std::iter::once(&body).chain(inner.iter().flat_map(|x| x.1.stmts.iter())) {
+            if let Some(at) = stray_jump(s, false, false) {
+                return err(
+                    at,
+                    format!("in nested function {name}: break, continue or label address not modelled"),
+                );
+            }
+        }
+        self.nested[k as usize] = Some(NestedFn {
+            name,
+            ft,
+            params,
+            body,
+            inner,
+        });
+        Ok(())
+    }
+
+    /// A call of nested function `k`, at its name: the statement expression
+    /// `({ T1 a1 = arg1; ...; P1 = a1; ...; body; <return>: ; })`, whose value is the local
+    /// its `return` statements assign before they jump to the end.  The arguments are
+    /// evaluated into locals of their own before any parameter is set (an argument may call
+    /// the function again: that call sets the parameters for itself, and must not overwrite
+    /// those of this one).  Labels inside get a name of their own for the call.  Any other
+    /// use of the name takes the function's address, for which GCC builds a trampoline on
+    /// the stack: not modelled.
+    fn nested_call(&mut self, k: u32, loc: Loc) -> Res<Expr> {
+        let Some(nf) = self.nested[k as usize].clone() else {
+            return err(loc, "a nested function that calls itself is not modelled");
+        };
+        let name = &nf.name;
+        if !self.eat("(") {
+            return err(
+                loc,
+                format!("the address of nested function {name} is taken (a trampoline on the stack): not modelled"),
+            );
+        }
+        let mut args = Vec::new();
+        while !self.eat(")") {
+            let a = self.assign()?;
+            let Some(&pt) = nf.ft.params.get(args.len()) else {
+                return err(loc, format!("too many arguments to nested function {name}"));
+            };
+            args.push(self.conv(a, pt));
+            if !self.eat(",") {
+                self.expect(")")?;
+                break;
+            }
+        }
+        if args.len() != nf.params.len() {
+            return err(loc, format!("too few arguments to nested function {name}"));
+        }
+        let n = self.nested_calls;
+        self.nested_calls += 1;
+        let suffix = format!("#{name}.{n}");
+        let ret = nf.ft.ret;
+        let void = ret == VOID;
+        let t = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<stmt-expr>".into(),
+            ty: if void { INT } else { ret },
+        });
+        let local = |v: u32, ty: TypeId| Expr {
+            kind: EK::Local(v),
+            ty,
+            loc,
+        };
+        let mut stmts = Vec::new();
+        let mut temps = Vec::new();
+        for a in args {
+            let v = self.locals.len() as u32;
+            self.locals.push(Local {
+                name: "<arg>".into(),
+                ty: a.ty,
+            });
+            temps.push((v, a.ty));
+            stmts.push(Stmt {
+                kind: SK::Init {
+                    var: v,
+                    zero: false,
+                    items: vec![(0, a)],
+                },
+                loc,
+            });
+        }
+        for (&p, (v, ty)) in nf.params.iter().zip(temps) {
+            stmts.push(Stmt {
+                kind: SK::Init {
+                    var: p,
+                    zero: false,
+                    items: vec![(
+                        0,
+                        Expr {
+                            kind: EK::Load(Box::new(local(v, ty))),
+                            ty,
+                            loc,
+                        },
+                    )],
+                },
+                loc,
+            });
+        }
+        // Fresh copies of the statement expressions inside.
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        for (old, _) in &nf.inner {
+            let v = self.locals.len() as u32;
+            self.locals.push(Local {
+                name: "<stmt-expr>".into(),
+                ty: self.locals[*old as usize].ty,
+            });
+            map.insert(*old, v);
+        }
+        let end: Rc<str> = format!("<return>{suffix}").into();
+        let rw = Rewrite {
+            map: &map,
+            suffix: &suffix,
+            end: &end,
+            ret: (!void).then_some((t, ret)),
+        };
+        for (old, se) in &nf.inner {
+            let stmts = se.stmts.iter().map(|s| rw.stmt(s)).collect();
+            self.prog.stmt_exprs.insert(map[old], StmtExpr { stmts, void: se.void });
+        }
+        stmts.push(rw.stmt(&nf.body));
+        stmts.push(Stmt {
+            kind: SK::Label(end.clone()),
+            loc,
+        });
+        stmts.push(Stmt { kind: SK::Empty, loc });
+        self.prog.stmt_exprs.insert(t, StmtExpr { stmts, void });
+        let read = Expr {
+            kind: EK::Load(Box::new(local(t, if void { INT } else { ret }))),
+            ty: if void { INT } else { ret },
+            loc,
+        };
+        Ok(if void {
+            Expr {
+                kind: EK::Cast(Box::new(read)),
+                ty: VOID,
+                loc,
+            }
+        } else {
+            read
+        })
     }
 
     // ----- statements -------------------------------------------------------
@@ -3303,6 +3547,11 @@ impl<'a> Parser<'a> {
             if spec.typedef {
                 self.typedef_aligned(&d)?;
                 self.declare(name, Sym::Typedef(d.ty));
+            } else if let Type::Func(ft) = self.prog.ty(d.ty).clone()
+                && self.is("{")
+                && !spec.is_extern
+            {
+                return self.nested_def(name, ft, &d);
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, None, ft, &spec, d.loc);
                 self.declare(name, Sym::Func(id));
@@ -5551,6 +5800,7 @@ impl<'a> Parser<'a> {
                         self.konst(v as u64 & mask, ty, loc)
                     }
                     Sym::Typedef(_) => return err(loc, format!("unexpected type name {name}")),
+                    Sym::Nested(k) => return self.nested_call(k, loc),
                 })
             }
             _ => err(loc, format!("expression expected, found '{}'", t.text())),
@@ -5999,5 +6249,190 @@ fn addressed_locals(e: &Expr, from: u32, under_addr: bool, out: &mut Vec<u32>) {
             .children()
             .into_iter()
             .for_each(|c| addressed_locals(c, from, under_addr, out)),
+    }
+}
+
+/// A `break` or `continue` of `s` outside a loop (or `switch`, for `break`) of `s`, or the
+/// address of a label: where it is.
+fn stray_jump(s: &Stmt, in_loop: bool, in_switch: bool) -> Option<Loc> {
+    fn label_addr(e: &Expr) -> bool {
+        matches!(e.kind, EK::LabelAddr(_)) || e.children().into_iter().any(label_addr)
+    }
+    let e = |x: &Expr| label_addr(x).then_some(x.loc);
+    match &s.kind {
+        SK::Break if !in_loop && !in_switch => Some(s.loc),
+        SK::Continue if !in_loop => Some(s.loc),
+        SK::Expr(x) | SK::Return(Some(x)) => e(x),
+        SK::Init { items, .. } => items.iter().find_map(|i| e(&i.1)),
+        SK::Block(v) => v.iter().find_map(|t| stray_jump(t, in_loop, in_switch)),
+        SK::If(c, a, b) => e(c)
+            .or_else(|| stray_jump(a, in_loop, in_switch))
+            .or_else(|| b.as_ref().and_then(|b| stray_jump(b, in_loop, in_switch))),
+        SK::While(c, b) | SK::DoWhile(b, c) => e(c).or_else(|| stray_jump(b, true, in_switch)),
+        SK::Switch(c, b) => e(c).or_else(|| stray_jump(b, in_loop, true)),
+        SK::For(i, c, n, b) => (i.as_ref())
+            .and_then(|i| stray_jump(i, in_loop, in_switch))
+            .or_else(|| c.iter().chain(n).find_map(e))
+            .or_else(|| stray_jump(b, true, in_switch)),
+        SK::Break
+        | SK::Continue
+        | SK::Case(..)
+        | SK::Default
+        | SK::Return(None)
+        | SK::Goto(_)
+        | SK::Label(_)
+        | SK::Empty => None,
+    }
+}
+
+/// The statements of a nested function as one call runs them (see `Parser::nested_call`):
+/// the statement expressions inside renamed by `map`, labels given `suffix`, and `return`
+/// an assignment of the value to `ret` (if the function has one) and a jump to `end`.
+struct Rewrite<'a> {
+    map: &'a HashMap<u32, u32>,
+    suffix: &'a str,
+    end: &'a Rc<str>,
+    ret: Option<(u32, TypeId)>,
+}
+
+impl Rewrite<'_> {
+    fn stmt(&self, s: &Stmt) -> Stmt {
+        let b = |x: &Stmt| Box::new(self.stmt(x));
+        let kind = match &s.kind {
+            SK::Expr(x) => SK::Expr(self.expr(x)),
+            SK::Init { var, zero, items } => SK::Init {
+                var: *var,
+                zero: *zero,
+                items: items.iter().map(|(o, x)| (*o, self.expr(x))).collect(),
+            },
+            SK::Block(v) => SK::Block(v.iter().map(|t| self.stmt(t)).collect()),
+            SK::If(c, x, y) => SK::If(self.expr(c), b(x), y.as_ref().map(|y| b(y))),
+            SK::While(c, x) => SK::While(self.expr(c), b(x)),
+            SK::DoWhile(x, c) => SK::DoWhile(b(x), self.expr(c)),
+            SK::Switch(c, x) => SK::Switch(self.expr(c), b(x)),
+            SK::For(i, c, n, x) => SK::For(
+                i.as_ref().map(|i| b(i)),
+                c.as_ref().map(|c| self.expr(c)),
+                n.as_ref().map(|n| self.expr(n)),
+                b(x),
+            ),
+            SK::Goto(l) => SK::Goto(format!("{l}{}", self.suffix).into()),
+            SK::Label(l) => SK::Label(format!("{l}{}", self.suffix).into()),
+            SK::Return(v) => {
+                let jump = Stmt {
+                    kind: SK::Goto(self.end.clone()),
+                    loc: s.loc,
+                };
+                let mut out = Vec::new();
+                match (v, self.ret) {
+                    (Some(x), Some((t, ty))) => {
+                        let x = self.expr(x);
+                        let loc = x.loc;
+                        out.push(Stmt {
+                            kind: SK::Expr(Expr {
+                                kind: EK::Assign(
+                                    Box::new(Expr {
+                                        kind: EK::Local(t),
+                                        ty,
+                                        loc,
+                                    }),
+                                    Box::new(x),
+                                ),
+                                ty,
+                                loc,
+                            }),
+                            loc: s.loc,
+                        });
+                    }
+                    (Some(x), None) => out.push(Stmt {
+                        kind: SK::Expr(self.expr(x)),
+                        loc: s.loc,
+                    }),
+                    (None, _) => {}
+                }
+                out.push(jump);
+                SK::Block(out)
+            }
+            k @ (SK::Case(..) | SK::Default | SK::Break | SK::Continue | SK::Empty) => k.clone(),
+        };
+        Stmt { kind, loc: s.loc }
+    }
+
+    fn expr(&self, e: &Expr) -> Expr {
+        let mut e = e.clone();
+        remap_locals(&mut e, self.map);
+        e
+    }
+}
+
+/// Rename the locals of `e` that `map` lists.
+fn remap_locals(e: &mut Expr, map: &HashMap<u32, u32>) {
+    if map.is_empty() {
+        return;
+    }
+    let r = |x: &mut Expr| remap_locals(x, map);
+    match &mut e.kind {
+        EK::Local(v) => {
+            if let Some(n) = map.get(v) {
+                *v = *n;
+            }
+        }
+        EK::Const(_)
+        | EK::FConst(_)
+        | EK::LabelAddr(_)
+        | EK::Str(_)
+        | EK::Global(_)
+        | EK::Func(_)
+        | EK::Prev
+        | EK::VlaLive(_)
+        | EK::ScopeEnd(_)
+        | EK::RoundEnd(_) => {}
+        EK::Asm(a) => {
+            let mut a2 = (**a).clone();
+            a2.outputs
+                .iter_mut()
+                .chain(a2.inputs.iter_mut())
+                .for_each(|o| remap_locals(&mut o.expr, map));
+            *a = Rc::new(a2);
+        }
+        EK::AsmBlock(a) => {
+            if let Some(x) = a.input.as_mut() {
+                r(x);
+            }
+        }
+        EK::Alloca(a, ..)
+        | EK::Deref(a)
+        | EK::Member(a, _)
+        | EK::BitField(a, ..)
+        | EK::Bits(a, ..)
+        | EK::Addr(a)
+        | EK::Load(a)
+        | EK::Cast(a)
+        | EK::Neg(a)
+        | EK::BitNot(a)
+        | EK::LogNot(a)
+        | EK::VaStart(a)
+        | EK::VaArg(a) => r(a),
+        EK::Bin(_, a, b)
+        | EK::PtrAdd(a, b, _)
+        | EK::PtrDiff(a, b, _)
+        | EK::LogAnd(a, b)
+        | EK::LogOr(a, b)
+        | EK::Comma(a, b)
+        | EK::Assign(a, b)
+        | EK::AssignOp(a, b, _) => {
+            r(a);
+            r(b);
+        }
+        EK::Cond(a, b, c) => {
+            r(a);
+            r(b);
+            r(c);
+        }
+        EK::Compound { items, .. } => items.iter_mut().for_each(|x| r(&mut x.1)),
+        EK::Call(f, args) => {
+            r(f);
+            args.iter_mut().for_each(r);
+        }
     }
 }

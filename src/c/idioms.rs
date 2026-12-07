@@ -530,6 +530,7 @@ fn library_function(
         asm_blocks: Vec::new(),
         naked: false,
         auto_filled: Vec::new(),
+        nested: Vec::new(),
     });
     p.func_unit.push(unit);
     Some(p.funcs.len() as u32 - 1)
