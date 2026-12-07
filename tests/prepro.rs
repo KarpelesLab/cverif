@@ -322,3 +322,58 @@ fn has_include_does_not_prove_the_branch_for_a_missing_header() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// Issue #100: conditional directives among the arguments of a function-like macro belong to
+/// the conditionals around the call, as GCC and clang process them: an `#if` opened there may
+/// close after the call.  The unit used to be skipped (`#endif without #if`).  Each branch,
+/// chosen with `-D`, is the one GCC compiled: its binary is proved and the other branch's
+/// is a difference.
+#[test]
+fn conditionals_among_macro_arguments() {
+    let src = corpus("args_cond.c");
+    let mut with_b = gcc();
+    with_b.defines = vec![("WITH_B".into(), "1".into())];
+    for o in [&gcc(), &with_b] {
+        cverif::c::parse_files(std::slice::from_ref(&src), o).expect("read");
+    }
+    // Unbalanced among the arguments: still an error, not a guess.
+    assert!(text("#define F(x) x\nint v = F(1\n#endif\n);\n", &gcc()).is_err());
+    assert!(text("#define F(x) x\n#if 1\nint v = F(1\n#else\n2);\n", &gcc()).is_err());
+    if !have_gcc() {
+        return;
+    }
+    let build = |flags: &[&str]| {
+        let obj = unique("o");
+        let out = cc_cache::output(
+            Command::new("arm-none-eabi-gcc")
+                .args(["-mthumb", "-mcpu=cortex-m4", "-Os", "-c"])
+                .args(flags)
+                .arg(&src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        obj
+    };
+    let (plain, b) = (build(&[]), build(&["-DWITH_B"]));
+    for (obj, read, same) in [
+        (&plain, gcc(), true),
+        (&b, with_b.clone(), true),
+        (&plain, with_b.clone(), false),
+        (&b, gcc(), false),
+    ] {
+        let r = check(&load(obj), &src, &read).unwrap();
+        for name in ["set", "set2"] {
+            let f = (r.funcs.iter().find(|f| f.name == name)).unwrap_or_else(|| panic!("{}", describe(&r)));
+            if same {
+                assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+            } else {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{}", describe(&r));
+            }
+        }
+    }
+    for f in [plain, b] {
+        let _ = std::fs::remove_file(f);
+    }
+}

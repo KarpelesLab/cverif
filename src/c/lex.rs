@@ -1061,7 +1061,14 @@ impl Preprocessor {
                 }
                 if !t.hidden(name)
                     && let Some(m) = self.macros.get(name).cloned()
-                    && self.expand_macro(&t, name.clone(), &m, &mut input)?
+                    && self.expand_macro(
+                        &t,
+                        name.clone(),
+                        &m,
+                        &mut input,
+                        directives.then_some(&mut conds),
+                        cur.as_deref(),
+                    )?
                 {
                     continue;
                 }
@@ -1074,8 +1081,18 @@ impl Preprocessor {
         Ok(out)
     }
 
-    /// Returns false if `t` names a function-like macro not followed by `(`.
-    fn expand_macro(&mut self, t: &Token, name: Rc<str>, m: &Macro, input: &mut VecDeque<Token>) -> Res<bool> {
+    /// Returns false if `t` names a function-like macro not followed by `(`.  `conds`: the
+    /// conditional directives open where the call is (None where directives are not
+    /// processed), which those between its arguments continue.
+    fn expand_macro(
+        &mut self,
+        t: &Token,
+        name: Rc<str>,
+        m: &Macro,
+        input: &mut VecDeque<Token>,
+        conds: Option<&mut Vec<Cond>>,
+        cur: Option<&Path>,
+    ) -> Res<bool> {
         let mut hide: Vec<Rc<str>> = t.hide.as_ref().map(|h| (**h).clone()).unwrap_or_default();
         hide.push(name.clone());
         let mut body: Vec<Token>;
@@ -1089,8 +1106,16 @@ impl Preprocessor {
             let mut args: Vec<Vec<Token>> = vec![Vec::new()];
             let mut depth = 0;
             // Conditional directives between the arguments of a call spanning several lines
-            // (as GCC and clang accept them): only the active lines are arguments.
-            let mut conds: Vec<Cond> = Vec::new();
+            // (C11 6.10.3p11 leaves them undefined; GCC and clang process them as they
+            // collect the arguments): only the active lines are arguments.  They belong to
+            // the conditionals of the text around the call, as GCC's do: an `#if` may open
+            // among the arguments and close after the call (`F(a |` / `#if X` / `b));` /
+            // `#else` / `0));` / `#endif`), or one opened before the call close among them.
+            let mut local: Vec<Cond> = Vec::new();
+            let conds = match conds {
+                Some(c) => c,
+                None => &mut local,
+            };
             let mut sink = Vec::new();
             loop {
                 let Some(a) = input.pop_front() else {
@@ -1101,7 +1126,11 @@ impl Preprocessor {
                     while input.front().is_some_and(|n| !n.bol) {
                         line.push(input.pop_front().unwrap());
                     }
-                    self.directive(a.loc, line, &mut conds, input, &mut sink, None)?;
+                    self.directive(a.loc, line, conds, input, &mut sink, cur)?;
+                    if !sink.is_empty() {
+                        // (Text a directive brings in, `#include`, is not modelled there.)
+                        return err(a.loc, format!("#include among the arguments of macro {name}"));
+                    }
                     continue;
                 }
                 if conds.last().is_some_and(|c| !c.active) {
