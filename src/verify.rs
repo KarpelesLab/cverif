@@ -5142,6 +5142,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
     };
     m.set_profile(job.image);
+    m.src_known = ctx.pc.len();
     m.cuts = if ctl.dyn_copies || (ctl.pass_on_return && c_cut.is_none() && !halted) {
         Vec::new()
     } else {

@@ -2266,6 +2266,12 @@ struct Pair {
 struct Explored {
     c: Vec<CutSnap>,
     m: Vec<MachSnap>,
+    /// The binary's conditional branches on the path, in order: condition and whether taken
+    /// (see `MachSnap::lits`); empty where not kept.
+    m_lits: Vec<(T, bool)>,
+    /// How many of `known`, from the start, are the source's decisions (the binary's come
+    /// after them); 0 where not kept.
+    c_known: usize,
     /// A model of the path's condition (where to read the values the facts about values of
     /// `VFact` are guessed from).
     env: Option<Box<crate::term::Env>>,
@@ -2711,6 +2717,8 @@ fn replay(
     Ok(Explored {
         c: end.cx.cut_snaps,
         m: end.m.cut_snaps,
+        c_known: end.m.src_known,
+        m_lits: end.m.branch_lits,
         env,
         back,
         known,
@@ -2915,6 +2923,8 @@ fn explore_prefix_paths(
         let ex = Explored {
             c: end.cx.cut_snaps,
             m: end.m.cut_snaps,
+            c_known: end.m.src_known,
+            m_lits: end.m.branch_lits,
             env: None,
             back: back.clone(),
             known,
@@ -6917,6 +6927,8 @@ impl Lazy {
                 Explored {
                     c: end.cx.cut_snaps.into_iter().rev().take(1).collect(),
                     m: end.m.cut_snaps.into_iter().rev().take(1).collect(),
+                    m_lits: Vec::new(),
+                    c_known: 0,
                     env: None,
                     back: vec![pc],
                     pc_len,
@@ -7014,6 +7026,8 @@ impl Lazy {
         let ex = Explored {
             c: end.cx.cut_snaps.into_iter().rev().take(1).collect(),
             m: end.m.cut_snaps.into_iter().rev().take(1).collect(),
+            m_lits: Vec::new(),
+            c_known: 0,
             env: None,
             back: vec![pc],
             pc_len,
@@ -7370,6 +7384,8 @@ fn explore_from(
             return Some(Explored {
                 c: end.cx.cut_snaps,
                 m: end.m.cut_snaps,
+                c_known: end.m.src_known,
+                m_lits: end.m.branch_lits,
                 env: None,
                 back,
                 known,
@@ -8690,6 +8706,9 @@ fn callee_with_loop<'p>(
 /// reached about as often on the explored path, best first.
 fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, stage: usize) -> Vec<Pair> {
     let mut pairs: Vec<(usize, Pair)> = Vec::new();
+    // (see `out_of_step`)
+    let mut prover = crate::bv::Prover::new();
+    prover.set_limits(OUT_OF_STEP_PROPS, None);
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         let c: Vec<(usize, u32)> = ex.c.iter().map(|s| (s.block, s.nev)).collect();
         let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
@@ -8737,6 +8756,7 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
                     // the wrong block of the loop, see `dyn_store_gap`.)
                     let mut score = (nc + 1 - lead).abs_diff(nm) * 4
                         + 8 * dyn_store_gap(ctx, ex, block, pc, lead)
+                        + 6 * usize::from(out_of_step(ctx, &mut prover, ex, (block, pc, lead)))
                         + order
                         + 3 * usize::from(!is_back)
                         + 8 * usize::from(nc < 2 || nm < 2);
@@ -8834,6 +8854,69 @@ fn dyn_store_gap(ctx: &mut Ctx, ex: &Explored, block: usize, pc: u32, lead: usiz
     }
     src.abs_diff(bin) as usize
 }
+
+/// Does the pairing of `block` with `pc` (with `lead`) put the two sides at different points
+/// of the iteration's decisions on the path explored?  Between the arrivals the pairing
+/// takes as one iteration (the source's `lead`-th and the next, the binary's first two), the
+/// source decided a condition that the binary's branches up to its arrival do not decide
+/// (the source's block lies past a test in the body that the binary makes after its
+/// address: gcc -O2's `dict_update` tests the key at the bottom of its loop and jumps back
+/// to the tests of the value and of the end, its loop head, which the source's block after
+/// all three decisions is paired with), or the binary branched on a condition that the
+/// source's decisions up to its arrival do not decide (the binary's address lies past its
+/// own loop test, the source's block before the source's: MicroPython's `mp_binary_op` -Os
+/// tests `i < tuple->len` at the address its loop jumps back to, which is paired with the
+/// body's first block as well as with the test's).  Where the binary arrives with a
+/// decision still to make, an execution that decides it the other way arrives at the
+/// binary's cut point without arriving at the source's (a loop run zero times, a raise from
+/// the body): the base case or the step fails there, after the paths before it.
+///
+/// Only the order in which pairings are tried.  The questions go to a prover of their own
+/// (`prover`, with a small budget of its own: an answer it does not find in time says
+/// nothing), so that they change nothing of what the function's own prover knows, nor its
+/// effort.  False where the path does not show both arrivals, or the binary's decisions
+/// were not kept.
+fn out_of_step(
+    ctx: &mut Ctx,
+    prover: &mut crate::bv::Prover,
+    ex: &Explored,
+    (block, pc, lead): (usize, u32, usize),
+) -> bool {
+    use crate::bv::Verdict;
+    let mut cs = ex.c.iter().filter(|s| s.block == block).skip(lead - 1);
+    let mut ms = ex.m.iter().filter(|s| s.pc == pc);
+    let (Some(c1), Some(c2), Some(m1), Some(m2)) = (cs.next(), cs.next(), ms.next(), ms.next()) else {
+        return false;
+    };
+    let (c1, c2) = (c1.known.0, c2.known.0);
+    if c2 > ex.c_known.min(ex.pc_len) || c1 > c2 || m2.lits > ex.m_lits.len() || m1.lits > m2.lits {
+        return false;
+    }
+    let ub = &ex.known[ex.pc_len..];
+    let lits: Vec<T> = (ex.m_lits[..m2.lits].iter())
+        .map(|&(c, taken)| if taken { c } else { ctx.tm.not(c) })
+        .collect();
+    // (a decision of the source's iteration that the binary's up to its arrival leave open)
+    let mut known: Vec<T> = ex.known[..c1].iter().chain(ub).chain(&lits).copied().collect();
+    for &x in &ex.known[c1..c2] {
+        if matches!(prover.prove(&mut ctx.tm, &known, x), Verdict::Refuted(_)) {
+            return true;
+        }
+    }
+    // (a decision of the binary's iteration that the source's up to its arrival leave open)
+    known.clear();
+    known.extend(ex.known[..c2].iter().chain(ub));
+    for &y in &lits[m1.lits..] {
+        if matches!(prover.prove(&mut ctx.tm, &known, y), Verdict::Refuted(_)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The effort (propagations) the prover of `out_of_step` may spend on the pairings of one
+/// path.
+const OUT_OF_STEP_PROPS: u64 = 2_000_000;
 
 /// Pairings of a cut block of loop `l` with two or three addresses of the binary together: the
 /// compiler made copies of the loop's head (jump threading, a loop rotated differently on each

@@ -267,6 +267,13 @@ pub struct Machine {
     need_made: Vec<bool>,
     /// The literals of the binary's conditional branches in the segment, once `need` is set.
     bin_lits: Vec<T>,
+    /// Every conditional branch the binary made in the segment, in order: its condition and
+    /// whether it was taken.  Where an arrival at a cut address stands among the decisions
+    /// of the path (see `MachSnap::lits` and `verify::loops::loop_pairs`).
+    pub branch_lits: Vec<(T, bool)>,
+    /// How many conditions of the path condition (`Ctx::pc`) the source's run of the
+    /// segment left: the binary's own decisions come after them.
+    pub src_known: usize,
     /// The segment ends at the first block the binary enters (by a branch or a jump) once it
     /// has made each of the source's decisions (`need`): an arrival at a copy of the loop
     /// head, by that way (see `verify::loops`, "Copies of a loop head entered by jumps").
@@ -444,6 +451,8 @@ pub struct MachSnap {
     pub mem: Mem,
     /// Events matched before this arrival.
     pub nev: u32,
+    /// Conditional branches made before this arrival (how many of `Machine::branch_lits`).
+    pub lits: usize,
 }
 
 pub use crate::c::exec::{INDIRECT, VolAccess};
@@ -616,6 +625,8 @@ impl Machine {
             need: Vec::new(),
             need_made: Vec::new(),
             bin_lits: Vec::new(),
+            branch_lits: Vec::new(),
+            src_known: 0,
             dyn_end: false,
             entered: false,
             first_back_pos: 0,
@@ -2861,6 +2872,7 @@ impl Machine {
                             fregs: self.fregs,
                             mem: self.mem.clone(),
                             nev: self.nev,
+                            lits: self.branch_lits.len(),
                         });
                     }
                     return Ok(Some(Exit::Cut(addr)));
@@ -3164,6 +3176,7 @@ impl Machine {
     /// on the same value decide (`c == 39` taken says `c != 0`; `c == 93` says `c < 94`, the
     /// binary halving the cases of a `switch` at other places than the source).
     fn note_made(&mut self, ctx: &mut Ctx, c: T, taken: bool) {
+        self.branch_lits.push((c, taken));
         if self.need.is_empty() {
             return;
         }
@@ -3296,6 +3309,7 @@ impl Machine {
                         fregs: self.fregs,
                         mem: self.mem.clone(),
                         nev: self.nev,
+                        lits: self.branch_lits.len(),
                     });
                     if self.cut_snaps.len() >= self.cut_stop {
                         return Ok(Exit::Cut(pc));
@@ -3310,6 +3324,7 @@ impl Machine {
                     fregs: self.fregs,
                     mem: self.mem.clone(),
                     nev: self.nev,
+                    lits: self.branch_lits.len(),
                 });
                 return Ok(Exit::Cut(pc));
             }

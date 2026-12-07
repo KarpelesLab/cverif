@@ -656,6 +656,8 @@ impl Sampling<'_> {
                         Explored {
                             c,
                             m,
+                            m_lits: Vec::new(),
+                            c_known: 0,
                             env: None,
                             back: Vec::new(),
                             known,
@@ -1708,6 +1710,8 @@ pub(super) fn join_cuts(
             let ex = Explored {
                 c: both.iter().map(|p| p.0.clone()).collect(),
                 m: both.iter().map(|p| p.1.clone()).collect(),
+                m_lits: Vec::new(),
+                c_known: 0,
                 env: None,
                 back: Vec::new(),
                 known: ex.known.clone(),
