@@ -10310,6 +10310,129 @@ fn plans_of(
     plans
 }
 
+/// The paths a plan's cut points are built from (see `prove_loops`): the path explored, the
+/// other part's best path when the plan is from it, and the paths that go round a loop the
+/// path explored does not reach (`side`, with the pairings by loop that say which).
+struct Sources<'a> {
+    ex: &'a Explored,
+    alt: Option<&'a Explored>,
+    side: &'a [(usize, Explored)],
+    by_loop: &'a [Vec<Pair>],
+}
+
+impl Sources<'_> {
+    /// The path the cut point of `pair` is built from.
+    fn of(&self, pair: &Pair) -> &Explored {
+        // (a pairing taken from another path is built from that path)
+        match self.alt {
+            Some(e) => e,
+            None => (self.side.iter())
+                .find(|(i, _)| self.by_loop[*i].contains(pair))
+                .map_or(self.ex, |(_, e)| e),
+        }
+    }
+}
+
+/// What the size limit of objects says about a loop (by index, see `size_assumption`).
+type LoopSize = (usize, (Expr, bool));
+
+/// One plan of `prove_loops`: its cut points built from the paths explored, and the attempt
+/// with them (again with what the size limit of objects says, see `size_assumption`).  On
+/// failure, the cut points as built, for an attempt resumed later.
+#[allow(clippy::too_many_arguments)]
+fn try_plan(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    (loops, sizes): (&[CLoop], &[LoopSize]),
+    deferred: &mut Vec<Vec<Cut>>,
+    plan: &[Pair],
+    from: &Sources,
+) -> Result<Proof, (Failure, Vec<Cut>)> {
+    let mut cuts = Vec::new();
+    for (id, &pair) in plan.iter().enumerate() {
+        let group: Vec<u32> = plan.iter().filter(|q| q.block == pair.block).map(|q| q.pc).collect();
+        let Some(cut) = build_cut(ctx, job, chains, from.of(&pair), id, pair, &group) else {
+            break;
+        };
+        cuts.push(cut);
+    }
+    if cuts.len() != plan.len() {
+        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            eprintln!("no relation can be set up at {plan:x?}");
+        }
+        let f = Failure::new(
+            "no-cut-pair",
+            "no relation can be set up at the candidate cut points",
+            3,
+        );
+        return Err((f, Vec::new()));
+    }
+    share_bounds(&mut cuts);
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        for cut in &cuts {
+            show_cut(ctx, cut);
+        }
+    }
+    let fresh = cuts.clone();
+    chains.returned.set(false);
+    chains.cut_short.set(false);
+    let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
+    // (A cut point the attempt went without because the budget ran out while it
+    // was set up: the attempt ran out of budget, whatever it then failed on.)
+    if r.is_err() && chains.cut_short.take() {
+        r = Err(Failure::new("budget", "work limit while setting up a cut point", 4));
+    }
+    // The binary leaves the function where the source goes round once more: a
+    // rotated loop's exit test before its head, which the source makes after it.
+    // Tried again at the end, letting the source run on (`retry_finishing`).
+    // (Also where such a path was given a copy of the loop head instead.)
+    if let Err(e) = &r
+        && ((e.code == "events"
+            && e.detail
+                .contains("the binary returns where the source reaches a loop head"))
+            || chains.returned.get())
+        && fresh.iter().all(|c| c.ratio == 1 && !c.sync)
+        && deferred.len() < 4
+    {
+        let mut again = fresh.clone();
+        for c in again.iter_mut() {
+            c.finish = true;
+        }
+        deferred.push(again);
+    }
+    if r.is_err() && !sizes.is_empty() {
+        // Once more with what the size limit of objects says about the loops
+        // the cut points are in.
+        cuts = fresh.clone();
+        let mut any = false;
+        for cut in cuts.iter_mut() {
+            for (l, a) in sizes {
+                if loops[*l].inside.contains(&cut.c_block) {
+                    cut.assumed.push(a.clone());
+                    any = true;
+                }
+            }
+        }
+        if any {
+            r = attempt(ctx, job, chains, pre, &mut cuts, 16);
+        }
+    }
+    crate::workprof::note(|| {
+        let at: Vec<String> = plan.iter().map(|p| format!("{:x}", p.pc & 0xffff)).collect();
+        let how = match &r {
+            Ok(_) => "ok".to_string(),
+            Err(e) => e.code.to_string(),
+        };
+        format!("a[{}]{how}@{}", at.join(","), ctx.work())
+    });
+    match r {
+        Ok(proof) => Ok(proof),
+        Err(e) => Err((e, fresh)),
+    }
+}
+
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
 fn prove_loops(
     ctx: &mut Ctx,
@@ -10321,7 +10444,7 @@ fn prove_loops(
     deferred: &mut Vec<Vec<Cut>>,
 ) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG").is_some();
-    let sizes: Vec<(usize, (Expr, bool))> = (0..loops.len())
+    let sizes: Vec<LoopSize> = (0..loops.len())
         .filter_map(|l| {
             let (_, body) = chains.body(job.prog, loops[l].head)?;
             Some((l, size_assumption(job.prog, body, &loops[l].local())?))
@@ -10348,6 +10471,9 @@ fn prove_loops(
         // The cut points of the last attempt that ran out of budget (not one that failed):
         // resumed first with the allowance of the stage that cuts at path prefixes.
         let mut starved: Option<Vec<Cut>> = None;
+        // The plans from a whole path not attempted when the budget ran out, with the paths
+        // their cut points are built from.
+        let mut leftover = None;
         for (stage, depths) in [&[3usize, 5, 8][..], &[12, 20][..]].into_iter().enumerate() {
             if spent {
                 break;
@@ -10513,105 +10639,31 @@ fn prove_loops(
                     spent = true;
                     break;
                 }
-                let mut cuts = Vec::new();
-                for (id, &pair) in plan.iter().enumerate() {
-                    let group: Vec<u32> = plan.iter().filter(|q| q.block == pair.block).map(|q| q.pc).collect();
-                    // (a pairing taken from another path is built from that path)
-                    let from = match &alt_ex {
-                        Some(e) if from_alt => e,
-                        _ => (side.iter())
-                            .find(|(i, _)| by_loop[*i].contains(&pair))
-                            .map_or(&ex, |(_, e)| e),
-                    };
-                    let Some(cut) = build_cut(ctx, job, chains, from, id, pair, &group) else {
-                        break;
-                    };
-                    cuts.push(cut);
-                }
-                if cuts.len() != plan.len() {
-                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
-                        eprintln!("no relation can be set up at {plan:x?}");
-                    }
-                    let f = Failure::new(
-                        "no-cut-pair",
-                        "no relation can be set up at the candidate cut points",
-                        3,
-                    );
-                    note(f, &mut worst);
-                    continue;
-                }
-                share_bounds(&mut cuts);
-                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
-                    for cut in &cuts {
-                        show_cut(ctx, cut);
-                    }
-                }
-                let fresh = cuts.clone();
-                chains.returned.set(false);
-                chains.cut_short.set(false);
-                let mut r = attempt(ctx, job, chains, pre, &mut cuts, 16);
-                // (A cut point the attempt went without because the budget ran out while it
-                // was set up: the attempt ran out of budget, whatever it then failed on.)
-                if r.is_err() && chains.cut_short.take() {
-                    r = Err(Failure::new("budget", "work limit while setting up a cut point", 4));
-                }
-                // The binary leaves the function where the source goes round once more: a
-                // rotated loop's exit test before its head, which the source makes after it.
-                // Tried again at the end, letting the source run on (`retry_finishing`).
-                // (Also where such a path was given a copy of the loop head instead.)
-                if let Err(e) = &r
-                    && ((e.code == "events"
-                        && e.detail
-                            .contains("the binary returns where the source reaches a loop head"))
-                        || chains.returned.get())
-                    && fresh.iter().all(|c| c.ratio == 1 && !c.sync)
-                    && deferred.len() < 4
-                {
-                    let mut again = fresh.clone();
-                    for c in again.iter_mut() {
-                        c.finish = true;
-                    }
-                    deferred.push(again);
-                }
-                if r.is_err() && !sizes.is_empty() {
-                    // Once more with what the size limit of objects says about the loops
-                    // the cut points are in.
-                    cuts = fresh.clone();
-                    let mut any = false;
-                    for cut in cuts.iter_mut() {
-                        for (l, a) in &sizes {
-                            if loops[*l].inside.contains(&cut.c_block) {
-                                cut.assumed.push(a.clone());
-                                any = true;
-                            }
-                        }
-                    }
-                    if any {
-                        r = attempt(ctx, job, chains, pre, &mut cuts, 16);
-                    }
-                }
-                crate::workprof::note(|| {
-                    let at: Vec<String> = plan.iter().map(|p| format!("{:x}", p.pc & 0xffff)).collect();
-                    let how = match &r {
-                        Ok(_) => "ok".to_string(),
-                        Err(e) => e.code.to_string(),
-                    };
-                    format!("a[{}]{how}@{}", at.join(","), ctx.work())
-                });
-                match r {
+                let from = Sources {
+                    ex: &ex,
+                    alt: alt_ex.as_ref().filter(|_| from_alt),
+                    side: &side,
+                    by_loop: &by_loop,
+                };
+                match try_plan(ctx, job, chains, pre, (&loops, &sizes), deferred, &plan, &from) {
                     Ok(proof) => return Some(proof),
-                    Err(e) => {
+                    Err((e, fresh)) => {
                         if debug {
                             eprintln!("loop proof with cuts {plan:x?} failed: {e:?}");
                         }
                         if e.code == "budget" {
-                            starved = Some(fresh.clone());
+                            starved = Some(fresh);
                         }
                         note(e, &mut worst);
                     }
                 }
             }
-            if plain {
+            if spent {
+                // (the plans not attempted, for after the attempt that ran out, see below)
+                let rest = plans.split_off(k.saturating_sub(1));
+                crate::workprof::note(|| format!("S{}", rest.len()));
+                leftover = Some((rest, ex, side, alt_ex, by_loop));
+            } else if plain {
                 kept = Some((ex, by_loop0));
             }
         }
@@ -10705,6 +10757,7 @@ fn prove_loops(
                     ctx.work()
                 )
             });
+            let resumed_out = r.as_ref().is_err_and(|e| e.code == "budget");
             match r {
                 Ok(proof) => return Some(proof),
                 Err(e) => {
@@ -10712,6 +10765,32 @@ fn prove_loops(
                         eprintln!("loop proof resumed failed: {e:?}");
                     }
                     note(e, &mut worst)
+                }
+            }
+            // The resumed attempt failed before its allowance ran out: the plans of the
+            // whole path that the first one left no budget for, in their order, with what is
+            // left of that allowance.  (Only which cut points are tried: each attempt is
+            // checked as every other.)
+            if !resumed_out && let Some((rest, ex, side, alt_ex, by_loop)) = leftover.take() {
+                for (plan, from_alt) in rest {
+                    if ctx.check_deadline().is_err() {
+                        break;
+                    }
+                    let from = Sources {
+                        ex: &ex,
+                        alt: alt_ex.as_ref().filter(|_| from_alt),
+                        side: &side,
+                        by_loop: &by_loop,
+                    };
+                    match try_plan(ctx, job, chains, pre, (&loops, &sizes), deferred, &plan, &from) {
+                        Ok(proof) => return Some(proof),
+                        Err((e, _)) => {
+                            if debug {
+                                eprintln!("loop proof with cuts {plan:x?} after the one resumed failed: {e:?}");
+                            }
+                            note(e, &mut worst);
+                        }
+                    }
                 }
             }
             allow(ctx);
