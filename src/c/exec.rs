@@ -8170,6 +8170,26 @@ impl<'a> CExec<'a> {
         // From the callee's return on, pointers of unknown origin may point into these objects.
         for e in &out {
             if !lent.contains(&e.base) && !self.mem.exposed.iter().any(|x| x.base == e.base) {
+                // The object is aligned as its type requires (C11 6.2.8), as every local is
+                // (see where locals are made: there it is said only of arrays and
+                // structures, to keep a fact per scalar off every question).  Said here too
+                // of an exposed scalar: a read through a pointer of unknown target that may
+                // land in it is then known to either coincide with it or miss it when the
+                // pointer is aligned for the same size, and is built as one word rather than
+                // byte by byte (`Ctx::read_log`), as the binary's is (its stack slots are
+                // aligned by the stack pointer).  The binary's placement of the object is
+                // checked against this alignment where the two are identified
+                // (`verify::aligned`), so the assumption is one the binary must meet.
+                if e.dynamic.is_none() && e.align > 1 && e.align.is_power_of_two() {
+                    let bits = e.align.clamp(1, 8).trailing_zeros() as u8;
+                    let low = ctx.tm.extract(e.base, 0, bits);
+                    let zero = ctx.tm.konst(bits, 0);
+                    let ok = ctx.tm.eq(low, zero);
+                    // (`base` is the object's own symbol, never a constant: `ok` is not false.)
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                }
                 self.mem.exposed.push(crate::sym::Exposed {
                     base: e.base,
                     size: e.size,

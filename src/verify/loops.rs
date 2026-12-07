@@ -6471,6 +6471,15 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         also.push(ctx.tm.ule(off, size));
     }
     for e in &cut.exposed {
+        // Aligned as its type requires (C11 6.2.8), as `CExec::escapes` says when it is handed
+        // out; where the binary keeps it is checked against the same alignment when the two
+        // are bound (at a call, or at the loop head: `verify::aligned`).
+        let bits = e.align.clamp(1, 8).trailing_zeros() as u8;
+        if bits > 0 && e.align.is_power_of_two() {
+            let low = ctx.tm.extract(e.base, 0, bits);
+            let zero = ctx.tm.konst(bits, 0);
+            also.push(ctx.tm.eq(low, zero));
+        }
         c_mem.exposed.push(Exposed {
             base: e.base,
             size: e.size,
