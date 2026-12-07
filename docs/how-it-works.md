@@ -793,6 +793,16 @@ of code (`''` in a quote scanner) or splits one over several. Where the source
 returns, no arrival of the binary at a cut point counts: it has to return too.
 Where that attempt fails, it is made again with the copies alone.
 
+gcc -O2 may also make one loop of the source into two of the binary: the
+iterations that only move on (an empty slot of a hash table, skipped) go round
+a small loop inside the one that handles the slots found, avoiding its head.
+A step from that head would go round the small loop without ever arriving, so
+where the binary's control flow (read from its instructions) has such a loop
+inside the one paired, the source's loop is paired first with an address that
+every cycle of the binary passes (the small loop's head), its relation guessed
+from a path that skips a slot between the two arrivals. This only chooses
+where to cut: every path still has to arrive with the relation holding.
+
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).
 A cut point inside a callee needs a call whose operation the step can finish

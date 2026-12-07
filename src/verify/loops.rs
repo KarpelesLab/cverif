@@ -117,6 +117,13 @@
 //! `build_cut`), from one explored path through several copies (`group_plans`) or from a
 //! second path that goes through another copy than the first.
 //!
+//! One loop of the source may also be two loops of the binary, one inside the other: gcc
+//! -O2 gives the iterations that only skip (an empty slot of a hash table) a small loop of
+//! their own that avoids the head of the loop around it.  A loop cut while an attempt runs
+//! is then paired first with an address every cycle of the binary passes, read from its
+//! control flow (see `flow` and `Lazy::through_every_cycle`), its relation guessed from a
+//! path that skips between the two arrivals; a choice of where to cut like the others.
+//!
 //! # Copies of a loop head entered by jumps
 //!
 //! gcc -O2 threads the jumps from the end of the arms of a loop's body into a copy of the
@@ -300,6 +307,7 @@ use crate::term::Node;
 use crate::thumb::exec::MachSnap;
 use std::collections::BTreeMap;
 
+mod flow;
 pub(super) mod joins;
 mod search;
 
@@ -3969,7 +3977,8 @@ fn build_cut_in(
                             && !single
                             && !pinned
                             && view == View::Same
-                            && !matches!((t2, &mv2), (Some(t2), Some(m2)) if t2 == m2[i] && t2 != t1))
+                            && !matches!((t2, &mv2), (Some(t2), Some(m2)) if t2 == m2[i] && t2 != t1)
+                            && !counts_on(ctx, t1, t2, mv1[i], mv2.as_ref().map(|m2| m2[i])))
                         || *n >= 64
                     {
                         continue;
@@ -4349,8 +4358,14 @@ fn build_cut_in(
                 // pointer to the element counted from an index that starts at a value the path
                 // pins, `i = x & 3` where `x` is known aligned)
                 if asks < 64 && !more.iter().any(|c| matches!(c, Cand::Lin2(_, _, _, Base::Expr(_), _))) {
-                    for (k, &ek) in ev1.iter().enumerate() {
-                        let Some(ek) = ek else { continue };
+                    // (those that are a part of the sum first: the rest is what the path
+                    // pins, `table + 8 * (flags & 2)` where the binary took the index from a
+                    // register it had cleared by a mask the path knows to give zero)
+                    let parts = ctx.tm.linear(b).0;
+                    let mut order: Vec<(usize, T)> =
+                        ev1.iter().enumerate().filter_map(|(k, e)| e.map(|e| (k, e))).collect();
+                    order.sort_by_key(|&(_, e)| !parts.contains(&(e, 1)));
+                    for (k, ek) in order {
                         if ctx.tm.width(ek) != 32
                             || ctx.tm.as_const(ek).is_some()
                             || ev2.as_ref().is_none_or(|e| e[k] != Some(ek))
@@ -7177,10 +7192,12 @@ impl Lazy {
         } else {
             vec![block, l.head]
         };
+        let mut used = block;
         for stop in stops {
             ctx.decisions = saved[..at].to_vec();
-            ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop);
+            ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop, &[]);
             if ex.is_some() {
+                used = stop;
                 break;
             }
         }
@@ -7233,6 +7250,28 @@ impl Lazy {
             eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
             show_cut(ctx, &cut);
         }
+        // An address some cycle of the binary's loop avoids (a smaller loop inside, see
+        // `flow`): the loop is paired with an address every cycle passes, if the path arrives
+        // there as often with the same calls made, and the pairing above is kept as an
+        // alternative.  (Only the order in which pairings are tried.)
+        let cut = match self.through_every_cycle(
+            ctx,
+            job,
+            chains,
+            pre,
+            (init, assume),
+            (l, at, used),
+            (first, pc, id),
+            cuts,
+        ) {
+            Some(c) => {
+                if chains.alternates.borrow().len() < ALTERNATES {
+                    chains.alternates.borrow_mut().push((ctx.seg, cut));
+                }
+                c
+            }
+            None => cut,
+        };
         // A loop the binary enters by jumping over its test to the body, which lies after the
         // test (`b body; test: ...; body: ...; bne test`): the body's first address, paired
         // with the first candidate block the source arrives at as often with the same calls
@@ -7321,6 +7360,140 @@ impl Lazy {
     }
 }
 
+impl Lazy {
+    /// Where the binary's loop at `pc` has a smaller loop inside that avoids `pc` (see
+    /// `flow`), and the source's loop `l` has none: the cut point at an address of the
+    /// binary's loop that every cycle passes, from the same path prefix watched there too.
+    #[allow(clippy::too_many_arguments)]
+    fn through_every_cycle(
+        &self,
+        ctx: &mut Ctx,
+        job: &Job,
+        chains: &Chains,
+        pre: &[T],
+        (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+        (l, at, stop): (&CLoop, usize, usize),
+        (first, pc, id): (&[usize], u32, usize),
+        cuts: &[Cut],
+    ) -> Option<Cut> {
+        if !innermost(job, chains, l) {
+            return None;
+        }
+        let heads = flow::cycle_cut(job.image, chains.range, pc);
+        if heads.is_empty() {
+            return None;
+        }
+        // The relation is guessed from two arrivals at the address.  Best where the binary
+        // went round its smaller loop between them, the source round its loop without an
+        // event (a slot skipped): then the variables the two loops move apart (the index, and
+        // the cursor that only a slot found moves) are told apart.  So the path prefix again
+        // with one of its last decisions the other way, a few times, until one does that; or
+        // failing that, one with two arrivals at the address at least.
+        let arrivals = |ex: &Explored| {
+            let m: Vec<u32> = ex.m.iter().filter(|s| heads.contains(&s.pc)).map(|s| s.nev).collect();
+            let skip = m.windows(2).any(|w| w[0] == w[1])
+                && first.iter().any(|&b| {
+                    let c: Vec<u32> = ex.c.iter().filter(|s| s.block == b).map(|s| s.nev).collect();
+                    c.windows(2).any(|w| w[0] == w[1])
+                });
+            (m.len() >= 2, skip)
+        };
+        let saved = std::mem::take(&mut ctx.decisions);
+        ctx.decisions = saved[..at].to_vec();
+        let mut ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop, &heads);
+        let path = ctx.decisions[..ctx.pos.min(ctx.decisions.len())].to_vec();
+        let mut best = ex.as_ref().map(arrivals);
+        for p in (0..path.len()).rev().take(FLIPS) {
+            if best.is_some_and(|b| b.1) || ctx.check_deadline().is_err() {
+                break;
+            }
+            ctx.decisions = path[..=p].to_vec();
+            ctx.decisions[p] = !path[p];
+            let ex2 = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop, &heads);
+            if let Some(ex2) = ex2 {
+                let a = arrivals(&ex2);
+                if best.is_none_or(|b| a > b) {
+                    best = Some(a);
+                    ex = Some(ex2);
+                }
+            }
+        }
+        ctx.decisions = saved;
+        let ex = ex?;
+        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            let c: Vec<(usize, u32)> = ex.c.iter().map(|s| (s.block, s.nev)).collect();
+            let m: Vec<(u32, u32)> = ex.m.iter().map(|s| (s.pc, s.nev)).collect();
+            eprintln!("  path prefix to {stop:x} watching {heads:x?}: source {c:x?}, binary {m:x?}");
+        }
+        let taken = |b: usize, a: u32| {
+            !heads.contains(&a) || (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == a)
+        };
+        // (The first candidate block in their order first, the block the source's test leads
+        // into: the binary's smaller loop goes round the body without the test.  The block
+        // the two sides arrive at soonest after, the head, is kept as an alternative.)
+        let (_, pair) = best_pair(&ex, first, 1, true, &taken)?;
+        let cut = build_cut(ctx, job, chains, &ex, id, pair, &[])?;
+        let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+        if debug {
+            eprintln!(
+                "  cut point {id} to add at ({:x}, {:#x}) instead, an address every cycle of the binary's loop passes",
+                pair.block, pair.pc
+            );
+            show_cut(ctx, &cut);
+        }
+        if let Some((_, alt)) = best_pair(&ex, first, 1, false, &taken)
+            && alt.block != pair.block
+            && chains.alternates.borrow().len() < ALTERNATES
+            && let Some(c) = build_cut(ctx, job, chains, &ex, id, alt, &[])
+        {
+            if debug {
+                eprintln!("  alternative cut point at ({:x}, {:#x})", alt.block, alt.pc);
+            }
+            chains.alternates.borrow_mut().push((ctx.seg, c));
+        }
+        Some(cut)
+    }
+}
+
+/// Is the source's loop `l` free of other loops: none of its function inside it, none of a
+/// function it calls that the source follows?
+fn innermost(job: &Job, chains: &Chains, l: &CLoop) -> bool {
+    let k = cut_chain(l.head);
+    let Some((_, body)) = chains.body(job.prog, l.head) else {
+        return false;
+    };
+    let local = l.local();
+    if c_loops(body)
+        .iter()
+        .any(|o| o.head != local.head && local.inside.contains(&o.head))
+    {
+        return false;
+    }
+    let Some(sites) = chains.sites.get(k) else {
+        return false;
+    };
+    !chains
+        .sites
+        .iter()
+        .any(|s| s.len() > sites.len() && s.starts_with(sites) && local.inside.contains(&s[sites.len()].block))
+}
+
+/// A source variable that is a constant at the first arrival seen and another at the second
+/// (a counter that starts at zero), where the binary's location is no constant at either but
+/// moves too: a term the path pins to the counter (gcc keeps the index of a loop in a
+/// register it had cleared for another purpose, `ands r4, r0, #3` whose result the path
+/// knows to be zero).  Worth asking whether the location is the variable at both arrivals.
+fn counts_on(ctx: &Ctx, t1: T, t2: Option<T>, m1: T, m2: Option<T>) -> bool {
+    let (Some(t2), Some(m2)) = (t2, m2) else {
+        return false;
+    };
+    ctx.tm.as_const(t2).is_some()
+        && t2 != t1
+        && m2 != m1
+        && ctx.tm.as_const(m1).is_none()
+        && ctx.tm.as_const(m2).is_none()
+}
+
 /// Is cut block `block` in a loop of the source whose blocks make two decisions or more (its
 /// test and the arms of its body)?
 fn branchy(job: &Job, chains: &Chains, block: usize) -> bool {
@@ -7380,6 +7553,10 @@ fn cut_edges(cuts: &[Cut]) -> Vec<(u32, Vec<u32>)> {
 /// Alternative cut points noted in one attempt (see `Chains::alternates`).
 const ALTERNATES: usize = 3;
 
+/// Decisions of a path prefix tried the other way for a pairing with an address every cycle
+/// of the binary's loop passes (see `Lazy::through_every_cycle`).
+const FLIPS: usize = 8;
+
 /// Does the source arrive at `block` on the path `ex`, each time with the same calls made as
 /// the binary on its arrivals at `pc`, in order?  (Only a guess at where to cut, as every
 /// pairing.)
@@ -7414,7 +7591,8 @@ fn falls_into(ctx: &mut Ctx, job: &Job, from: u32, to: u32) -> bool {
 /// arrives at `block` a second time and the machine code takes its first backward jump after
 /// the source's events (`SegCtl::prefix`), then again watching the targets of the backward
 /// jumps and the block boundaries the machine code passed, and the source's arrivals at the
-/// blocks of `watch`.  It proves nothing.
+/// blocks of `watch`, and the binary's at `extra` too.  It proves nothing.
+#[allow(clippy::too_many_arguments)]
 fn explore_from(
     ctx: &mut Ctx,
     job: &Job,
@@ -7423,6 +7601,7 @@ fn explore_from(
     (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
     watch: &[usize],
     block: usize,
+    extra: &[u32],
 ) -> Option<Explored> {
     let range = chains.range;
     let within = |a: &u32| range.contains(*a);
@@ -7476,7 +7655,7 @@ fn explore_from(
             return None;
         }
         targets = end.m.leaders.iter().copied().filter(within).collect();
-        for &a in back.iter().chain(end.m.call_returns.iter().filter(|a| within(a))) {
+        for &a in (back.iter().chain(end.m.call_returns.iter().filter(|a| within(a)))).chain(extra) {
             if !targets.contains(&a) {
                 targets.push(a);
             }
