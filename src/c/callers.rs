@@ -20,6 +20,25 @@
 //! evaluation.  The same argument as for the values applies: the caller's code is verified
 //! to pass what its source passes, which on that path is the tested value.
 //!
+//! A pointer parameter is known to be nonzero, too, when a call passes the address of an
+//! object (`&x`, an array that decays, a string literal, a function) or of a member at a
+//! constant offset other than zero into whatever a pointer points to (`&msg->field`, the
+//! array `msg->buf` that decays to a pointer to its first element, `&msg->tab[2]`): see
+//! [`address_nonzero`].  A null pointer compares unequal to a pointer to any object or
+//! function (C11 6.3.2.3p3), and `p->m` with `p` null designates no object (6.5.2.3p4,
+//! 6.5.3.2p4) while `p + k` that leaves an object, or would come back round to address zero,
+//! is undefined (6.5.6p8).  These are the reasons compilers give for treating the argument as
+//! nonzero (gcc drops the callee's `!value` test where the caller passes
+//! `msg->ibc_transfer.revision_height` of a `msg` it has read through, issue #79).  What
+//! cverif's own model of the caller computes for such an argument is the same value: the
+//! object's address, or `p + k` for `k` other than zero, which is zero only for the one value
+//! of `p` that puts the member at the end of the address space (an object there would wrap
+//! round past the last address, which no implementation allocates).  A member at offset zero
+//! (`&p->first`, which is `p` itself) counts only where `p` is known to be nonzero: compilers
+//! do not drop a null test for it, and code passing `&p->first` for a null `p` is common
+//! enough that assuming it away would hide a difference.  The verdict says so: `value != 0
+//! (an object's address)`.
+//!
 //! Soundness.  The claim made for the function is "for these argument values" and is
 //! reported as such.  It is the whole truth because the binary's callers are verified
 //! against the same source calls: a caller's proof shows that the binary passes what the
@@ -58,6 +77,9 @@ pub struct Callers {
     /// parameter of the caller that is itself nonzero.  Compilers use it like the listed
     /// values (gcc drops `level &&` from a loop's test in the callee).
     pub nonzero: Vec<Vec<bool>>,
+    /// Per parameter: `nonzero`, and some call passes the address of an object or of a member
+    /// of one (see [`address_nonzero`]), which is said in the verdict.
+    pub nonzero_address: Vec<Vec<bool>>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
     /// A `private` function none of whose calls uses the result: every call is an
@@ -117,12 +139,89 @@ enum Arg {
     Unknown,
 }
 
+/// What is known of an argument's value at a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nz {
+    Unknown,
+    /// Nonzero: a nonzero constant or a local tested against zero (`results::nonzero`).
+    Value,
+    /// Nonzero: the address of an object or of a member of one (`address_nonzero`).
+    Address,
+}
+
+/// Is `e`, a pointer, the address of an object or of a member of one, and so not null (see
+/// the module documentation)?  `facts`: the caller's locals known to be nonzero there.
+///
+/// Soundness of each case, for the value cverif's model of the source computes (which the
+/// caller's proof shows the binary passes):
+/// - `&x` of a local, a global, a string literal, a compound literal or a function: the
+///   address of an object or function, which is not null (C11 6.3.2.3p3);
+/// - a member, or an element at a constant index of at least zero, of such an object:
+///   inside it, so not null either;
+/// - a member at a total constant offset `k` other than zero into `*p`: the model computes
+///   `p + k`, zero only for `p == -k`, where the object `*p` would wrap round past the end of
+///   the address space; with offset zero, only if `p` is itself known to be nonzero;
+/// - a pointer conversion keeps the bits, so the address.
+///
+/// A constant base is worked out exactly (`&((T *)0x40000000)->reg`).
+pub(crate) fn address_nonzero(prog: &Program, e: &Expr, facts: &HashSet<u32>) -> bool {
+    pointer_nonzero(prog, e, 0, facts)
+}
+
+/// Offsets beyond this are not counted: they are offsets of nothing but huge objects, and a
+/// negative offset written as a huge one could reach zero.
+const MAX_OFFSET: u64 = 1 << 24;
+
+/// Is pointer `e` plus `off` bytes known to be nonzero?
+fn pointer_nonzero(prog: &Program, e: &Expr, off: u64, facts: &HashSet<u32>) -> bool {
+    if off >= MAX_OFFSET || !prog.is_ptr(e.ty) || prog.bits(e.ty) != 32 {
+        return false;
+    }
+    match &e.kind {
+        EK::Const(c) => (c.wrapping_add(off)) & 0xffff_ffff != 0,
+        EK::Addr(lv) => lvalue_nonzero(prog, lv, off, facts),
+        // A conversion from another pointer keeps the bits; one from an integer of the same
+        // width does too, for a constant.
+        EK::Cast(x) if prog.bits(x.ty) == 32 && (prog.is_ptr(x.ty) || matches!(x.kind, EK::Const(_))) => {
+            match &x.kind {
+                EK::Const(c) => (c.wrapping_add(off)) & 0xffff_ffff != 0,
+                _ => pointer_nonzero(prog, x, off, facts),
+            }
+        }
+        // `&a[i]` for a constant index of at least zero.
+        EK::PtrAdd(x, i, size) => match i.kind {
+            EK::Const(c) if (c as u32 as i32) >= 0 => pointer_nonzero(
+                prog,
+                x,
+                off.saturating_add((c as u32 as u64).saturating_mul(*size as u64)),
+                facts,
+            ),
+            _ => false,
+        },
+        // A pointer the caller knows to be nonzero (tested), not moved.
+        _ => off == 0 && super::results::nonzero(prog, e, facts),
+    }
+}
+
+/// Is the address of lvalue `lv` plus `off` bytes known to be nonzero?
+fn lvalue_nonzero(prog: &Program, lv: &Expr, off: u64, facts: &HashSet<u32>) -> bool {
+    if off >= MAX_OFFSET {
+        return false;
+    }
+    match &lv.kind {
+        EK::Local(_) | EK::Global(_) | EK::Str(_) | EK::Func(_) | EK::Compound { .. } => true,
+        EK::Member(x, k) => lvalue_nonzero(prog, x, off + *k as u64, facts),
+        EK::Deref(p) => off != 0 || pointer_nonzero(prog, p, 0, facts),
+        _ => false,
+    }
+}
+
 struct Scan<'a> {
     prog: &'a Program,
     /// Functions referred to other than as the callee of a direct call.
     taken: Vec<bool>,
     /// Direct calls: (caller, callee, arguments, which arguments are nonzero there).
-    calls: Vec<(u32, u32, Vec<Arg>, Vec<bool>)>,
+    calls: Vec<(u32, u32, Vec<Arg>, Vec<Nz>)>,
     /// The caller's locals known to be nonzero where the expression being visited is
     /// evaluated, whatever it assigns (see `results::nonzero_locals`).
     facts: HashSet<u32>,
@@ -370,12 +469,19 @@ impl Scan<'_> {
                         // one to `_Bool`, keeps a value nonzero.)
                         let nz = (args.iter().enumerate())
                             .map(|(i, a)| {
-                                params.get(i).is_some_and(|&t| {
-                                    p.is_scalar(t)
-                                        && !p.is_float(t)
-                                        && (matches!(p.ty(p.unqual(t)), Type::Bool) || p.bits(t) >= p.bits(a.ty))
-                                        && super::results::nonzero(p, a, &self.facts)
-                                })
+                                let Some(&t) = params.get(i) else { return Nz::Unknown };
+                                if !p.is_scalar(t)
+                                    || p.is_float(t)
+                                    || !(matches!(p.ty(p.unqual(t)), Type::Bool) || p.bits(t) >= p.bits(a.ty))
+                                {
+                                    Nz::Unknown
+                                } else if super::results::nonzero(p, a, &self.facts) {
+                                    Nz::Value
+                                } else if p.is_ptr(a.ty) && address_nonzero(p, a, &self.facts) {
+                                    Nz::Address
+                                } else {
+                                    Nz::Unknown
+                                }
                             })
                             .collect();
                         self.calls.push((self.caller, callee, vals, nz));
@@ -576,7 +682,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 if !nonzero[callee][k] {
                     continue;
                 }
-                let ok = nz.get(k).copied().unwrap_or(false)
+                let ok = nz.get(k).is_some_and(|z| *z != Nz::Unknown)
                     || match args.get(k) {
                         Some(Arg::Const(c)) => *c != 0,
                         Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
@@ -586,6 +692,35 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                     };
                 if !ok {
                     nonzero[callee][k] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Which of those rest on an address at some call, the same way (least fixpoint: an
+    // address at a call, or a parameter passed on that rests on one).
+    let mut nonzero_address: Vec<Vec<bool>> = (0..n).map(|i| vec![false; prog.funcs[i].ty.params.len()]).collect();
+    loop {
+        let mut changed = false;
+        for (caller, callee, args, nz) in &scan.calls {
+            let (caller, callee) = (*caller as usize, *callee as usize);
+            for k in 0..nonzero[callee].len() {
+                if !nonzero[callee][k] || nonzero_address[callee][k] {
+                    continue;
+                }
+                let addr = match nz.get(k) {
+                    Some(Nz::Address) => true,
+                    Some(Nz::Value) => false,
+                    _ => match args.get(k) {
+                        Some(Arg::Param(i)) => nonzero_address[caller].get(*i as usize).copied().unwrap_or(false),
+                        _ => false,
+                    },
+                };
+                if addr {
+                    nonzero_address[callee][k] = true;
                     changed = true;
                 }
             }
@@ -639,6 +774,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         given: sets,
         below,
         nonzero,
+        nonzero_address,
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         unused_params: (0..n)
             .map(|i| {

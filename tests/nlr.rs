@@ -330,6 +330,73 @@ fn internal_function_given_nonzero_values() {
     }
 }
 
+/// Internal functions whose callers pass the address of an object or of a member of one
+/// (`nonnull.c`, issue #79: `&msg->field`, an array member that decays): verified for
+/// nonzero values, which a binary that differs only at null passes; a difference at another
+/// value, at null for a function a caller may pass a null pointer to, for one whose address
+/// is taken, or for one passed a member at offset zero, is still found.
+#[test]
+fn internal_function_given_object_addresses() {
+    let src = corpus("nonnull.c");
+    for config in CONFIGS {
+        if !have(config[0]) {
+            continue;
+        }
+        let r = check(&build(&src, config, 0), &src);
+        for f in [
+            "decimal",
+            "check_msg",
+            "first",
+            "use_first",
+            "maybe",
+            "use_maybe",
+            "taken",
+            "use_taken",
+        ] {
+            assert_eq!(*status(&r, f), Status::Proved, "{config:?}: {f}\n{}", describe(&r));
+        }
+        let g = r.funcs.iter().find(|x| x.name == "decimal").unwrap();
+        assert!(
+            g.given
+                .as_deref()
+                .is_some_and(|g| g.contains("value != 0 (an object's address)")),
+            "{config:?}: {:?}",
+            g.given
+        );
+        for f in ["first", "maybe", "taken"] {
+            let g = r.funcs.iter().find(|x| x.name == f).unwrap();
+            assert!(
+                !g.given.as_deref().is_some_and(|g| g.contains("!= 0")),
+                "{config:?}: {f}: {:?}",
+                g.given
+            );
+        }
+        let r = check(&build(&src, config, 1), &src);
+        assert_eq!(
+            *status(&r, "decimal"),
+            Status::Proved,
+            "{config:?} mutant 1\n{}",
+            describe(&r)
+        );
+        // (gcc makes a clone of `first` that `use_first` calls, followed from it: the
+        // difference shows in one or the other; the other is proved modulo it.)
+        for (mutant, fs) in [
+            (2, &["decimal"][..]),
+            (3, &["first", "use_first"][..]),
+            (4, &["maybe"][..]),
+            (5, &["taken"][..]),
+        ] {
+            let r = check(&build(&src, config, mutant), &src);
+            let of = |f: &str| r.funcs.iter().find(|x| x.name == f).map(|x| &x.status);
+            assert!(
+                fs.iter().any(|f| matches!(of(f), Some(Status::Mismatch(_)))),
+                "{config:?} mutant {mutant}: {fs:?}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// Dispatch loops inside a region protected by a call that may return twice (`vmloop.c`, in
 /// the shape of MicroPython's `mp_execute_bytecode`): the outer loop re-arms the region after
 /// each jump back, and a volatile local read after the jump changes inside the loop.  Never

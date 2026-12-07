@@ -8086,7 +8086,15 @@ fn verify_attempt(
                 let z = ctx.tm.konst(ctx.tm.width(v), 0);
                 let eq = ctx.tm.eq(v, z);
                 pre.push(ctx.tm.not(eq));
-                said.push(format!("{} != 0", name()));
+                // (Nonzero because a call passes an address: the C rule that makes it so is
+                // named, see `c::callers::address_nonzero`.)
+                let address =
+                    (env.callers.nonzero_address.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
+                said.push(if address {
+                    format!("{} != 0 (an object's address)", name())
+                } else {
+                    format!("{} != 0", name())
+                });
             }
             let (Some(set), Some(&v)) = (set, args.get(i)) else {
                 continue;

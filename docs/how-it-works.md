@@ -302,7 +302,13 @@ gives, `PROVED (for n < 256: all callers)`: GCC tests such a parameter with
 other than zero (a nonzero constant, or a local the caller tested against zero on
 every way to the call and has not assigned since), for nonzero values,
 `PROVED (for level != 0: all callers)`: GCC then drops `level &&` from a loop's
-first test; its
+first test; where every call passes a pointer that cannot be null in C (the
+address of an object, a string literal or an array object, or of a member at a
+nonzero offset into what a pointer points to, `&msg->field` or the array
+`msg->buf`, since `msg->field` with `msg` null is undefined), for non-null
+pointers, `PROVED (for value != 0 (an object's address): all callers)`: GCC then
+drops the callee's `!value` test (a member at offset zero, `&p->first`, which is
+`p` itself, does not count unless `p` is known to be nonzero); its
 result is not compared when every call is an expression statement (the
 binary's callers then get an unknown value where the result would be); and
 when it still differs on its own it is verified again through its callers
