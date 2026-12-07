@@ -4729,3 +4729,40 @@ fn byte_order_mark() {
     assert!(e.contains("stray"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Parenthesised string literals initialising character arrays (issue #102), as KeepKey's
+/// X-macros write them: `= ("abc")`, `= ((("xy")))`, `{ ("abc") }`, `{"abc",}`, a wide one,
+/// a member of a structure in braces or by brace elision, and a positional initializer
+/// ending in a comma after such members.  They are the arrays' initializers (size and zero
+/// padding included), as with GCC and clang, and `("ab")[1]`, only the start of an
+/// expression, is not.  Binary data differing by one byte, or an array one byte longer, is
+/// a difference.
+#[test]
+fn parenthesised_string_initializers() {
+    let src = corpus("paren_string.c");
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 12, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            assert!(r.data_issues.is_empty(), "{what} {:?}", r.data_issues);
+            for m in 1..=3 {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                // One byte of a literal (1, 2) is a data difference; a longer array (3) is
+                // that too, and a different `sizeof`.
+                assert!(!r.data_issues.is_empty(), "{what} mutant {m}\n{}", describe(&r));
+                if m == 3 {
+                    let f = func(&r, "size_longer");
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{what}\n{}", describe(&r));
+                }
+            }
+        }
+    }
+}

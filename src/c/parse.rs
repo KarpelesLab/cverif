@@ -2626,12 +2626,18 @@ impl<'a> Parser<'a> {
                     None => return err(loc, "array of incomplete type"),
                 };
                 // String literal initialising a char array.
-                let braced_str = self.is("{") && matches!(self.peek_at(1).tok, Tok::Str(_)) && esize == 1;
-                if esize == 1 && (matches!(self.tok().tok, Tok::Str(_)) || braced_str) {
+                let narrow = |t: &Tok| matches!(t, Tok::Str(_));
+                let braced_str = esize == 1 && self.is("{") && self.string_init_at(1, narrow).is_some();
+                if esize == 1 && (self.string_init_at(0, narrow).is_some() || braced_str) {
                     if braced_str {
                         self.pos += 1;
                     }
+                    let parens = self.string_init_at(0, narrow).unwrap_or(0);
+                    self.pos += parens;
                     let s = self.string_literal();
+                    for _ in 0..parens {
+                        self.expect(")")?;
+                    }
                     if braced_str {
                         self.eat(",");
                         self.expect("}")?;
@@ -2656,15 +2662,14 @@ impl<'a> Parser<'a> {
                 }
                 // Wide string literal (`u"..."`, `U"..."`, `L"..."`) initialising an array of its
                 // code units (C11 6.7.9p15): optionally braced, adjacent literals concatenated.
-                let wide_at = |p: &Self, i: usize| match p.peek_at(i).tok {
-                    Tok::WStr(_, u) => Some(u as u32),
-                    _ => None,
-                };
-                let braced_w = self.is("{") && wide_at(self, 1) == Some(esize);
-                if braced_w || wide_at(self, 0) == Some(esize) {
+                let wide = |t: &Tok| matches!(t, Tok::WStr(_, u) if *u as u32 == esize);
+                let braced_w = self.is("{") && self.string_init_at(1, wide).is_some();
+                if braced_w || self.string_init_at(0, wide).is_some() {
                     if braced_w {
                         self.pos += 1;
                     }
+                    let parens = self.string_init_at(0, wide).unwrap_or(0);
+                    self.pos += parens;
                     let mut units = Vec::new();
                     while let Tok::WStr(b, u) = &self.tok().tok {
                         if *u as u32 != esize {
@@ -2675,6 +2680,9 @@ impl<'a> Parser<'a> {
                                 .map(|c| c.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64)),
                         );
                         self.pos += 1;
+                    }
+                    for _ in 0..parens {
+                        self.expect(")")?;
                     }
                     if braced_w {
                         self.eat(",");
@@ -2747,6 +2755,37 @@ impl<'a> Parser<'a> {
                 Ok(ty)
             }
         }
+    }
+
+    /// Whether the tokens `n` ahead are a string literal that is a whole initializer, made of
+    /// tokens `first` accepts: adjacent literals (concatenated), in any number of
+    /// parentheses, followed by the end of the initializer (`,`, `}` or `;`).  Returns the
+    /// number of parentheses around it.  A parenthesised string literal initialises a
+    /// character array as the bare literal does: GCC and clang both accept `char s[] =
+    /// ("abc");` and `{ ("abc") }` as an extension (GCC warns only under `-pedantic`), size
+    /// and zero padding included.  A literal that is only the start of an expression
+    /// (`("abc")[0]`, `"abc" + 1`) is not the initializer of the array, and is left to the
+    /// expression parser, as the compilers read it.
+    fn string_init_at(&self, n: usize, first: impl Fn(&Tok) -> bool) -> Option<usize> {
+        let mut i = n;
+        while self.peek_at(i).is_punct("(") {
+            i += 1;
+        }
+        let parens = i - n;
+        if !first(&self.peek_at(i).tok) {
+            return None;
+        }
+        while first(&self.peek_at(i).tok) {
+            i += 1;
+        }
+        for _ in 0..parens {
+            if !self.peek_at(i).is_punct(")") {
+                return None;
+            }
+            i += 1;
+        }
+        let end = self.peek_at(i);
+        (end.is_punct(",") || end.is_punct("}") || end.is_punct(";")).then_some(parens)
     }
 
     /// The same structure type, or the same structure as another translation unit declared
