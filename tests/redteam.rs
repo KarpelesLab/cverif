@@ -1840,6 +1840,26 @@ const CORE: &[(&str, &[&str], &str, &str, bool)] = &[
         ".inst.w 0xee000a10\n .inst.w 0xeeb01b40\n .inst.w 0xee110a10\n bx lr",
         false,
     ),
+    // cmp r0, #0; it ne; vmovne s0, r0: on a core without a floating-point unit the
+    // instruction faults where the condition passes, also when the two outcomes of the
+    // condition would otherwise be run at once (a merged IT block).
+    (
+        "m3-it-vmov",
+        M3,
+        IDENT,
+        "cmp r0, #0\n .inst.n 0xbf18\n .inst.w 0xee000a10\n bx lr",
+        false,
+    ),
+    (
+        "m4f-it-vmov",
+        M4F,
+        IDENT,
+        "cmp r0, #0\n .inst.n 0xbf18\n .inst.w 0xee000a10\n bx lr",
+        true,
+    ),
+    // vmov s16, r0: a callee-saved register of the floating-point unit changed at the
+    // return (compared where the core has the unit, not where it has none).
+    ("m4f-s16", M4F, IDENT, ".inst.w 0xee080a10\n bx lr", false),
 ];
 
 fn on_core(tag: &str, cpu: &[&str], source: &str, body: &str) -> (Image, PathBuf) {

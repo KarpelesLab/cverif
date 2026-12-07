@@ -106,6 +106,9 @@ impl Machine {
 
     /// Clobber the caller-saved floating-point state (s0-s15 and the FPSCR flags) at a call.
     pub(super) fn clobber_fp(&mut self, ctx: &mut Ctx, k: usize) {
+        if self.fp_absent {
+            return;
+        }
         for (i, r) in self.fregs.iter_mut().take(16).enumerate() {
             *r = ctx.event_sym(&format!("clob{k}.s{i}"), 32);
         }

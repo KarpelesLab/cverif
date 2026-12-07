@@ -4925,11 +4925,13 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
         }
     };
     let mut m = Machine::new(ctx, entry, regs);
-    m.set_profile(image);
+    m.set_core(ctx, image);
     // Nothing is passed in the floating-point registers (the arguments are integers): they
     // hold unknown values, not those the function itself was entered with.
-    for (i, f) in m.fregs.iter_mut().enumerate() {
-        *f = ctx.event_sym(&format!("clobmm{k}.s{i}"), 32);
+    if !m.fp_absent() {
+        for (i, f) in m.fregs.iter_mut().enumerate() {
+            *f = ctx.event_sym(&format!("clobmm{k}.s{i}"), 32);
+        }
     }
     m.sp0 = regs[13];
     let not_a_value = || cut_error("the binary's code for the function does more than compute a value");
@@ -5449,7 +5451,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
         Some(init) => {
             let mut m = Machine::new(ctx, init.m_pc, init.m_regs);
-            m.fregs = init.m_fregs;
+            m.set_core(ctx, job.image);
+            if !m.fp_absent() {
+                m.fregs = init.m_fregs;
+            }
             m.blocks = job.blocks.clone();
             m.mem = init.m_mem.clone();
             // The frame is measured from the stack pointer at function entry, not from the
@@ -5460,7 +5465,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             m
         }
     };
-    m.set_profile(job.image);
+    m.set_core(ctx, job.image);
     if let Some(a) = job.acyclic.get() {
         m.acyclic = a.clone();
     }
@@ -6558,7 +6563,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         &format!("callee-saved register {name} at return"),
                     )?;
                 }
-                for r in 16..32 {
+                // (A core without a floating-point unit has no s16-s31 for the caller to find
+                // changed: see `Machine::set_core`.)
+                for r in (16..32).filter(|_| !m.fp_absent()) {
                     prove_eq(
                         ctx,
                         job.fregs[r],

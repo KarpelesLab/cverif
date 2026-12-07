@@ -138,6 +138,10 @@ pub struct Machine {
     /// Floating-point registers s0-s31; d<n> is s<2n+1>:s<2n>.
     pub fregs: [T; 32],
     fpflags: fpu::FpFlags,
+    /// The core has no floating-point unit and the image passes nothing in its registers
+    /// (see [`Machine::set_core`]): the floating-point state is not part of what the code can
+    /// observe, and is left as constants instead of unknowns made at every call.
+    fp_absent: bool,
     /// The instructions the core has (see [`super::arch`]); an instruction it lacks traps.
     /// [`Profile::ANY`] unless set (see [`Machine::set_profile`]).
     pub profile: Profile,
@@ -1066,6 +1070,12 @@ fn load(ctx: &mut Ctx, image: &Image, mem: &Mem, dc: &mut Vec<(u32, u8)>, addr: 
     ctx.mem_read(mem, addr, size, &mut init)
 }
 
+/// The image's core has no floating-point unit and its calls follow the soft-float
+/// standard: the floating-point state is constant (see [`Machine::set_core`]).
+pub(crate) fn fp_absent(image: &Image) -> bool {
+    image.profile.allows(Need::Fp) == Some(false) && !image.hard_float
+}
+
 impl Machine {
     pub fn new(ctx: &mut Ctx, entry: u32, regs: [T; 16]) -> Machine {
         let n = ctx.named_sym("flag.n", 1);
@@ -1085,6 +1095,7 @@ impl Machine {
             regs,
             fregs,
             fpflags,
+            fp_absent: false,
             profile: Profile::ANY,
             trap_why: None,
             first_reads: std::cell::Cell::new(0),
@@ -1265,6 +1276,9 @@ impl Machine {
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));
+        if self.fp_absent {
+            return;
+        }
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.fpflag.{what}"), 1);
         self.fpflags = fpu::FpFlags::Nzcv(f("n"), f("z"), f("c"), f("v"));
     }
@@ -1272,6 +1286,36 @@ impl Machine {
     /// Execute for the core the image is for (its build attributes, or `--cpu` / `--fpu`).
     pub fn set_profile(&mut self, image: &Image) {
         self.profile = image.profile;
+    }
+
+    /// [`Machine::set_profile`], and where the core has no floating-point unit and the image
+    /// uses the base procedure call standard (soft float), the floating-point registers and
+    /// flags become constants that calls leave alone, rather than unknowns made afresh at
+    /// every call (twenty per call, which the loop analysis then carries as locations).
+    ///
+    /// Why that changes no verdict: the values of state nothing reads do not matter.  On such
+    /// a core every instruction of the floating-point unit traps (NOCP, or HardFault on
+    /// ARMv6-M) before it reads or writes anything: the executor refuses any instruction the
+    /// profile does not allow (`lacking`), merged IT-block instructions included (see `run`).
+    /// And with the soft-float standard no argument, result or callee-saved value lives in
+    /// those registers: the driver reads them only for the hard-float standard
+    /// (`hardfp`, `Job::hard`).  So no comparison, branch, address or value of the run can
+    /// depend on them, and constants are as good as unknowns.  (Nor are they compared at the
+    /// return as callee-saved registers: the core has no s16-s31 for a caller to find changed.)
+    pub(crate) fn set_core(&mut self, ctx: &mut Ctx, image: &Image) {
+        self.set_profile(image);
+        if fp_absent(image) {
+            self.fp_absent = true;
+            let zero = ctx.tm.konst(32, 0);
+            self.fregs = [zero; 32];
+            let f = ctx.tm.fals();
+            self.fpflags = fpu::FpFlags::Nzcv(f, f, f, f);
+        }
+    }
+
+    /// The floating-point state is constant (see [`Machine::set_core`]).
+    pub(crate) fn fp_absent(&self) -> bool {
+        self.fp_absent
     }
 
     /// An instruction the core lacks, whose condition passed: the core faults (UsageFault
@@ -1320,9 +1364,11 @@ impl Machine {
     pub fn enter_generalised(&mut self, ctx: &mut Ctx, pc: u32, regs: [T; 16], mem: Mem, tag: &str) {
         let mut f = |what: &str, w: u8| ctx.named_sym(&format!("{tag}.{what}"), w);
         self.flags = Flags::Nzcv(f("n", 1), f("z", 1), f("c", 1), f("v", 1));
-        self.fpflags = fpu::FpFlags::Nzcv(f("fpn", 1), f("fpz", 1), f("fpc", 1), f("fpv", 1));
-        for (i, r) in self.fregs.iter_mut().enumerate() {
-            *r = ctx.named_sym(&format!("{tag}.s{i}"), 32);
+        if !self.fp_absent {
+            self.fpflags = fpu::FpFlags::Nzcv(f("fpn", 1), f("fpz", 1), f("fpc", 1), f("fpv", 1));
+            for (i, r) in self.fregs.iter_mut().enumerate() {
+                *r = ctx.named_sym(&format!("{tag}.s{i}"), 32);
+            }
         }
         self.regs = regs;
         self.mem = mem;
@@ -4756,8 +4802,13 @@ impl Machine {
                     }
                     _ => None,
                 };
+                // An instruction the core lacks is not run under its condition as a select or
+                // a merge: where the condition passes it traps, which the fork below finds
+                // (the check after it), and it reads nothing of the state the core does not
+                // have (see `set_core`).
+                let runnable = self.profile.allows(need) == Some(true);
                 let select = match &self.ct {
-                    Some(_) if fatal.is_some() => false,
+                    Some(_) if fatal.is_some() || !runnable => false,
                     Some(ct) => ct.borrow_mut().it_condition(ctx, c, pc, &insn.op, &|| insn.to_string()),
                     None => false,
                 };
@@ -4766,7 +4817,7 @@ impl Machine {
                     self.pc = next;
                     continue;
                 }
-                if ctx.merge && self.ct.is_none() && self.merge_conditional(ctx, image, c, &insn)? {
+                if ctx.merge && self.ct.is_none() && runnable && self.merge_conditional(ctx, image, c, &insn)? {
                     self.pc = next;
                     continue;
                 }

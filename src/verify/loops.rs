@@ -3676,9 +3676,16 @@ fn build_cut_in(
         c_cover.add(&mut c_locs, *base, 0, 4 * words.len() as u32);
         c_full.insert(*base);
     }
+    // (Not the floating-point registers of a core that has none: constants that nothing
+    // changes or reads, see `Machine::set_core`, which every path starts with.)
+    let fregs = if crate::thumb::exec::fp_absent(job.image) {
+        0
+    } else {
+        32
+    };
     let mut m_locs: Vec<Loc> = (0..15)
         .map(Place::Reg)
-        .chain((0..32).map(Place::FReg))
+        .chain((0..fregs).map(Place::FReg))
         .map(|place| Loc {
             place,
             cands: Vec::new(),
