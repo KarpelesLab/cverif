@@ -3389,9 +3389,14 @@ pub struct CExec<'a> {
     /// arithmetic stays within an object that does not wrap around the end of the address
     /// space (C11 6.5.6p8, see `no_wrap`), so the result lies above the operand (a step of
     /// PTRDIFF_MAX bytes or more leaves every object, whatever is assumed of it); that is
-    /// assumed, as a condition for defined behaviour, only where a copy into the world needs
-    /// it (see `world_outside`), not at every step, where the solver would carry it.
+    /// assumed, as a condition for defined behaviour, only where a copy into the world or a
+    /// comparison needs it (see `world_outside`, `forward_compared`), not at every step,
+    /// where the solver would carry it.
     forward: Vec<(T, T)>,
+    /// Pointers formed on this path, as values, by pointer arithmetic on another (`p + 36`,
+    /// `p - 8`, `p + n`): (the operand, the result), the most recent `MAX_FORWARD`.  The
+    /// result is null exactly when the operand is (see `forward_compared`).
+    steps: Vec<(T, T)>,
     /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
     /// the memory effect they are, instead of events: (number of events made before it,
     /// name, length).
@@ -4165,6 +4170,7 @@ impl<'a> CExec<'a> {
             pending_pure: false,
             pending_world: None,
             forward: Vec::new(),
+            steps: Vec::new(),
             inline_mem: Vec::new(),
             folded: Vec::new(),
             rt_snaps: Vec::new(),
@@ -5857,6 +5863,14 @@ impl<'a> CExec<'a> {
                     // So does a step forward stay above it (see `forward`).
                     self.note_forward(pv, sum);
                 }
+                // A pointer formed as a value is null exactly when its operand is (see
+                // `steps`).  (Of a step of 0 the result is the operand: nothing to say.)
+                if forming && sum != pv && ctx.region(pv).is_none() && !self.steps.contains(&(pv, sum)) {
+                    if self.steps.len() >= MAX_FORWARD {
+                        self.steps.remove(0);
+                    }
+                    self.steps.push((pv, sum));
+                }
                 Ok((sum, bounds))
             }
             EK::Cast(x) if self.prog().is_ptr(x.ty) && self.prog().is_ptr(e.ty) => {
@@ -5968,9 +5982,20 @@ impl<'a> CExec<'a> {
             EK::Addr(lv) => {
                 let n = self.deref_roots.len();
                 self.forming = true;
+                self.access_root = None;
                 let r = self.lvalue(ctx, lv);
                 self.forming = false;
                 self.deref_roots.truncate(n);
+                // The address of a member of `*p` past its first lies above `p` (as in
+                // `pointer`, see `forward`): `&p->m` is not null.
+                if let (Ok((a, _)), Some((x, root))) = (&r, self.access_root.take())
+                    && *a == x
+                    && ctx.region(root).is_none()
+                    && ctx.tm.as_const(root).is_none()
+                    && ctx.tm.const_diff(*a, root).is_some_and(|d| (1..1 << 31).contains(&d))
+                {
+                    self.note_forward(root, *a);
+                }
                 Ok(r?.0)
             }
             EK::Load(lv) => {
@@ -6094,6 +6119,10 @@ impl<'a> CExec<'a> {
                 if matches!(op, BinOp::Eq | BinOp::Ne) && p.is_ptr(a.ty) {
                     self.distinct_objects(ctx, va, vb)?;
                     self.distinct_objects(ctx, vb, va)?;
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le) && p.is_ptr(a.ty) && p.is_ptr(b.ty) {
+                    self.forward_compared(ctx, va, vb);
+                    self.forward_compared(ctx, vb, va);
                 }
                 self.binop(ctx, *op, va, vb, p.is_signed(a.ty))
             }
@@ -6647,6 +6676,10 @@ impl<'a> CExec<'a> {
                 } as u64
             {
                 return ctx.tm.tru();
+            }
+            if self.prog().is_ptr(ty) {
+                let zero = ctx.tm.konst(32, 0);
+                self.forward_compared(ctx, v, zero);
             }
             ctx.tm.nonzero(v)
         }
@@ -8793,6 +8826,61 @@ impl<'a> CExec<'a> {
         out
     }
 
+    /// A pointer `x` is compared with `y` (or tested for null, `y` then 0): if `x` was
+    /// formed on this path by a step forward from a pointer `from` (see `forward`) and `y`
+    /// is null or `from` itself, assume, as a condition for defined behaviour, that `x`
+    /// lies above `from`.
+    ///
+    /// Sound because the step was taken on this path: `from + k` (k > 0, less than
+    /// PTRDIFF_MAX bytes) is defined only when `from` points into an object and the sum
+    /// into the same object or one past its end (C11 6.5.6p8), and no object wraps around
+    /// the end of the address space (see `no_wrap`), so `from <= from + k` on every
+    /// execution without undefined behaviour.  That also makes `from + k` not null: it
+    /// would be 0 only by wrapping.  (A null `from` points to no object: the step on it is
+    /// undefined too.)  GCC relies on it and deletes `if ((T *)(buf + 36) == NULL)`.  A step
+    /// of 0 (`p + 0`) is not remembered, so a pointer that may be null keeps its test.
+    /// Assumed only where a comparison needs it, as the copies of `forward` are, not at every
+    /// step, where the solver would carry it on every path.
+    ///
+    /// And a pointer formed by pointer arithmetic (`from + n`, `from - k`, see `steps`)
+    /// compared with null is null exactly when `from` is, assumed as a condition for defined
+    /// behaviour too.  If `from` is null, it points to no object and the arithmetic is defined
+    /// only for a step of 0 (C11 6.5.6p8 leaves even that undefined; C2y and both compilers
+    /// define it, giving null), so the result is null.  If not, `from` points into an object
+    /// or one past its end and so does the result (6.5.6p8): one into an object compares
+    /// unequal to a null pointer (6.3.2.3p3), and one past its end is null only if the
+    /// object ends at the top of the address space, which no object does (`no_wrap`).  GCC
+    /// deletes `if ((T *)(buf - 8) == NULL)`, and clang tests `p + n == NULL` as `p == NULL`.
+    /// A step of 0 (`p + 0`) gives `from` itself, of which nothing is assumed: a pointer that
+    /// may be null keeps its test.
+    fn forward_compared(&mut self, ctx: &mut Ctx, x: T, y: T) {
+        if self.forward.is_empty() && self.steps.is_empty() {
+            return;
+        }
+        let null = ctx.tm.as_const(y) == Some(0);
+        let found: Vec<T> = (self.forward.iter())
+            .filter(|f| f.1 == x && (null || f.0 == y))
+            .map(|f| f.0)
+            .collect();
+        for from in found {
+            let ok = ctx.tm.ule(from, x);
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+        }
+        if null {
+            let found: Vec<T> = (self.steps.iter()).filter(|f| f.1 == x).map(|f| f.0).collect();
+            for from in found {
+                let a = ctx.tm.eq(from, y);
+                let b = ctx.tm.eq(x, y);
+                let ok = ctx.tm.eq(a, b);
+                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
+            }
+        }
+    }
+
     /// Remember that `to` was formed from `from` by a step forward (see `forward`).
     fn note_forward(&mut self, from: T, to: T) {
         if self.forward.contains(&(from, to)) {
@@ -9811,6 +9899,10 @@ impl<'a> CExec<'a> {
         // named again is recorded again, with what it implies then).
         self.named.retain(|x| a.named.contains(x));
         self.unknown_derefs.retain(|x| a.unknown_derefs.contains(x));
+        // And a step forward taken on one side only: what it implies (`forward_compared`)
+        // is a condition of that side's behaviour, not of the other's.
+        self.forward.retain(|x| a.forward.contains(x));
+        self.steps.retain(|x| a.steps.contains(x));
         // (The root of the last pointer evaluated is set by each evaluation before it is read.)
         if self.ptr_root != a.ptr_root {
             self.ptr_root = None;

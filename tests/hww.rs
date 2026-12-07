@@ -1317,6 +1317,64 @@ fn store_kept_across_a_copy_after_it() {
     }
 }
 
+/// Issue #85: a pointer formed by a step forward of a constant (`(struct str *)(buf + 36)`,
+/// `&p->data`) is not null, nor at or below its base, one formed by a step back is not null,
+/// and `p + n` is null exactly when `p` is: GCC deletes the tests (MicroPython's
+/// `mp_obj_new_exception_msg`), clang tests `p == NULL` for `p + n == NULL`.  Proved; a binary
+/// that drops the null test of a plain pointer, of a step of 0, of a step of a count that may
+/// be 0, of an integer sum, or of a pointer formed on one arm of a branch only is a difference.
+#[test]
+fn null_test_after_a_constant_step() {
+    let src = corpus("null_after_step.c");
+    let all = [
+        "new_msg",
+        "new_msg_not",
+        "member_addr",
+        "above_base",
+        "plain",
+        "step_zero",
+        "step_back",
+        "var_step",
+        "int_sum",
+        "one_arm",
+    ];
+    let mutants = [
+        (1, "plain"),
+        (2, "step_zero"),
+        (3, "var_step"),
+        (4, "int_sum"),
+        (5, "one_arm"),
+    ];
+    for cc in [&GCC_M33, &GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=0"]), &src);
+            for name in all {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {opt} {name}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {opt} mutant {n}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Issue #84: `strcpy`, `strncpy`, `strcat`, `strncat`, `sprintf` and `snprintf` into a local
 /// write nothing outside it, so a global loaded before them is the same after them (KeepKey's
 /// `dsConfirm` tests `dschainId` twice around `strncat` into a local; GCC loads it once).

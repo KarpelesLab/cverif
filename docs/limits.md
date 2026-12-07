@@ -23,6 +23,15 @@ link back.
   `for (e = table, top = &table[used]; e < top; e++)` for `used != 0`.
   `p + (int)u` with `u` above `INT_MAX` is a step back, as GCC and clang
   convert it.
+  A pointer formed by pointer arithmetic and compared with null is null
+  exactly when the pointer it was formed from is (arithmetic on a null pointer
+  is defined only for a step of 0, and a pointer into an object or one past it
+  is not null), and one formed by a step forward of a constant (`buf + 36`,
+  `&p->m`) lies above it: GCC deletes `if ((T *)(buf + 36) == NULL)` and
+  clang tests `p + n == NULL` as `p == NULL`. This is assumed only where such
+  a pointer is compared, with null or with the pointer it was formed from; an
+  integer sum (`(uintptr_t)p + 36`) is not pointer arithmetic and is not
+  covered.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.
