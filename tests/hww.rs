@@ -510,7 +510,7 @@ fn static_function_fitted_to_array_lengths() {
             let given = func(&r, "erase_areas").given.clone();
             assert_eq!(
                 given.as_deref(),
-                Some("for area_count in {2, 4}: all callers"),
+                Some("for areas != 0 (an object's address), area_count in {2, 4}: all callers"),
                 "{what}"
             );
             for (m, victim) in [(1, "erase_device"), (2, "erase_areas")] {
