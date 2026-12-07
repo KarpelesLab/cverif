@@ -327,6 +327,12 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             used.join(",")
         );
     }
+    for (k, (name, meaning)) in r.source_assumptions.iter().enumerate() {
+        if r.no_snan || k > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "{{\"name\":{},\"meaning\":{}}}", json_str(name), json_str(meaning));
+    }
     o.push_str("],\n");
     if let Some(sb) = image.static_base {
         let _ = writeln!(o, "  \"static_base\": {sb},");

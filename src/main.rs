@@ -72,6 +72,17 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
+    --compiler <CC>        The compiler that built the image, gcc-X.Y.Z or clang-X.Y.Z (as
+                           --version prints it): its predefined macros (__GNUC__...) and
+                           answers to __has_builtin() are the source's.  Default: what the
+                           image records; where it records none (a raw image), an #if that
+                           depends on the compiler refuses its unit.  An assumption the
+                           results name
+    --include-paths-complete
+                           The -I directories are all the compiler searched (its own among
+                           them): __has_include() of a header not found there is 0 (by
+                           default such an #if refuses its unit).  An assumption the results
+                           name
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
@@ -477,6 +488,15 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let d = it.next().ok_or("-D needs a macro")?;
                 a.copts.defines.push(split_define(&d));
             }
+            "--compiler" => {
+                let v = it
+                    .next()
+                    .ok_or("--compiler needs a compiler: gcc-X.Y.Z or clang-X.Y.Z")?;
+                a.copts.compiler = Some(cverif::c::target::Compiler::parse(&v).ok_or_else(|| {
+                    format!("--compiler {v}: gcc-X.Y.Z or clang-X.Y.Z expected (as --version prints)")
+                })?);
+            }
+            "--include-paths-complete" => a.copts.include_paths_complete = true,
             "-fshort-enums" => a.copts.short_enums = Some(true),
             "-fno-short-enums" => a.copts.short_enums = Some(false),
             "-U" => a.copts.undefines.push(it.next().ok_or("-U needs a macro name")?),
@@ -803,6 +823,8 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .iter()
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
+    report.source_assumptions = a.copts.assumptions(&image);
+    report.source_read_as = Some(copts.target.describe());
     cverif::timing::mark("report: start");
     print_report(&report, &image, a.verbose, a.explain_flags);
     cverif::timing::mark("report: text");
@@ -1249,8 +1271,11 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     print!("{}", flags.render(explain_flags));
     println!(
         "source read as:  {} (taken from the image's records; -D and -U override)",
-        cverif::c::target::Target::for_image(image).describe()
+        (r.source_read_as.clone()).unwrap_or_else(|| cverif::c::target::Target::for_image(image).describe())
     );
+    for (name, meaning) in &r.source_assumptions {
+        println!("assumptions:     {name} ({meaning})");
+    }
     println!(
         "aliasing:        {}",
         match r.aliasing {

@@ -65,9 +65,10 @@ fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            // The enum ABI comes from the binary's build attributes, as in the CLI.
+            // The enum ABI comes from the binary's build attributes, and the compiler's
+            // predefined macros from its records, as in the CLI.
             let copts = {
-                let mut built = copts;
+                let mut built = copts.with_target(&image);
                 built.short_enums = image.short_enums;
                 built
             };
@@ -189,6 +190,8 @@ fn preprocessor_agrees_with_compilers() {
             built.defines = vec![("FE_DROP".into(), "1".into()), ("FE_KEEP".into(), "5".into())];
             built.undefines = vec!["FE_DROP".into()];
             built.forced_includes = vec![forced.clone()];
+            // (No directory of the compilers' has `no_such_header_anywhere.h`.)
+            built.include_paths_complete = true;
             built
         };
         let r = check(&obj, std::slice::from_ref(&src), copts);

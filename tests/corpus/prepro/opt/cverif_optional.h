@@ -1,0 +1,1 @@
+#define OPTIONAL_SCALE 5

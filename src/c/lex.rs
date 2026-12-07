@@ -423,7 +423,71 @@ pub struct Preprocessor {
     line_named: Vec<u16>,
     /// The compiler whose answers `__has_builtin(x)` and the like give (see `c::has`).
     queries: super::target::Target,
+    /// Names a `#define` or `#undef` has decided (in the predefined text, by `-D` or `-U`,
+    /// or in the source): of these it is known whether they are defined, whatever the
+    /// compiler (see [`COMPILER_MACROS`]).
+    settled: std::collections::HashSet<Rc<str>>,
+    /// The include directories are all the compiler had: a header `__has_include` does
+    /// not find in them does not exist (see [`Preprocessor::set_include_paths_complete`]).
+    include_paths_complete: bool,
 }
+
+/// Macros whose definition depends on which compiler built the unit (`__GNUC__`,
+/// `__clang__`, `__ARMCC_VERSION`, `__IAR_SYSTEMS_ICC__`...), or on options that only the
+/// compiler's records tell (`__OPTIMIZE__`, `__STRICT_ANSI__`).
+///
+/// Code chooses between implementations with them (`#ifdef __GNUC__` a built-in, `#else` a
+/// portable fallback).  Where the image identifies the compiler, the predefined macros are
+/// that compiler's and each of these is known to be defined or not.  Where it does not (a
+/// raw image, an ELF file without debug information or `.comment`), reading the source as
+/// if none were defined would verify the binary against a branch the compiler may not have
+/// taken (an ARM binary is almost always GCC's or clang's, which define `__GNUC__`), and a
+/// binary of that other branch could be proved although it is not what was compiled.  So of
+/// an unidentified compiler, whether any of these is defined is unknown: an `#ifdef`, a
+/// `defined()` or a use in an `#if` whose value depends on it refuses the unit (`X || 1`
+/// does not), unless the source, `-D` or `-U` decided the name first or `--compiler` names
+/// the compiler.
+const COMPILER_MACROS: &[&str] = &[
+    "__GNUC__",
+    "__GNUC_MINOR__",
+    "__GNUC_PATCHLEVEL__",
+    "__GNUC_STDC_INLINE__",
+    "__GNUC_GNU_INLINE__",
+    "__GNUG__",
+    "__VERSION__",
+    "__clang__",
+    "__clang_major__",
+    "__clang_minor__",
+    "__clang_patchlevel__",
+    "__clang_version__",
+    "__llvm__",
+    "__ARMCC_VERSION",
+    "__ARMCOMPILER_VERSION",
+    "__CC_ARM",
+    "__IAR_SYSTEMS_ICC__",
+    "__ICCARM__",
+    "__VER__",
+    "__TASKING__",
+    "__TI_ARM__",
+    "__TI_COMPILER_VERSION__",
+    "__ti__",
+    "__CSMC__",
+    "__GHS__",
+    "__ghs__",
+    "__COMPCERT__",
+    "__TINYC__",
+    "__SDCC",
+    "__CROSSWORKS_ARM",
+    "__MWERKS__",
+    "__CC_NORCROFT",
+    "__INTEL_COMPILER",
+    "_MSC_VER",
+    "__OPTIMIZE__",
+    "__OPTIMIZE_SIZE__",
+    "__NO_INLINE__",
+    "__STRICT_ANSI__",
+    "__FILE_NAME__",
+];
 
 /// What `__FILE__` says of a file cverif reads: the name the compiler was given, which a
 /// build need not have spelt as cverif finds the file (a build run from `core/` with
@@ -706,6 +770,8 @@ impl Preprocessor {
             names: FileNames::default(),
             line_named: Vec::new(),
             queries: super::target::Target::default(),
+            settled: Default::default(),
+            include_paths_complete: false,
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -733,6 +799,14 @@ impl Preprocessor {
     /// compiler, which has none of them and whose queries are refused.
     pub fn set_target_queries(&mut self, target: &super::target::Target) {
         self.queries = target.clone();
+    }
+
+    /// The include directories are all the compiler searched (its own system directories
+    /// among them): `__has_include(<x>)` of a header not found in them is 0.  By default it
+    /// is not known (a build's include path holds directories nobody told cverif of), and an
+    /// `#if` whose value depends on such a query is refused.
+    pub fn set_include_paths_complete(&mut self, on: bool) {
+        self.include_paths_complete = on;
     }
 
     /// Take relative file names (the source, `-I` directories, `#include`d files) from `dir`.
@@ -1255,7 +1329,7 @@ impl Preprocessor {
                         return err(loc, "macro name expected");
                     };
                     let Some(d) = self.is_defined(id) else {
-                        return err(loc, format!("cverif does not know whether the compiler defines {id}"));
+                        return err(loc, format!("cverif does not know whether {}", self.why_undecided(id)));
                     };
                     d == (&*name == "ifdef")
                 };
@@ -1326,11 +1400,13 @@ impl Preprocessor {
                     }
                 }
                 m.body = rest[i..].to_vec();
+                self.settled.insert(id.clone());
                 self.macros.insert(id, Rc::new(m));
             }
             "undef" => {
                 if let Some(id) = rest.first().and_then(|t| t.ident()) {
                     self.macros.remove(id);
+                    self.settled.insert(id.clone());
                 }
             }
             "include" | "include_next" | "import" => {
@@ -1416,12 +1492,38 @@ impl Preprocessor {
         if super::has::is_query(id) {
             return self.queries.has_defined(id);
         }
+        if self.compiler_dependent(id) {
+            return None;
+        }
         Some(
             matches!(
                 id,
                 "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"
             ) || (id == "__FILE_NAME__" && self.file_name_macro),
         )
+    }
+
+    /// `id` is not defined here, but whether the compiler would define it is not known: it
+    /// is one of the [`COMPILER_MACROS`], the compiler is not identified, and nothing decided
+    /// the name.
+    fn compiler_dependent(&self, id: &str) -> bool {
+        self.queries.compiler == super::target::Compiler::Unknown
+            && COMPILER_MACROS.contains(&id)
+            && !self.macros.contains_key(id)
+            && !self.settled.contains(id)
+    }
+
+    /// Why whether `id` is defined is not known (to complete "cverif does not know whether").
+    fn why_undecided(&self, id: &str) -> String {
+        if self.queries.compiler == super::target::Compiler::Unknown
+            && (super::has::is_query(id) || self.compiler_dependent(id))
+        {
+            return format!(
+                "the compiler defines {id}: the image does not identify the compiler (name it with \
+                 --compiler gcc-X.Y.Z or clang-X.Y.Z, or decide {id} with -D or -U)"
+            );
+        }
+        format!("the compiler defines {id}")
     }
 
     /// Could a macro expansion have made the identifier `a` out of another one?  Some
@@ -1518,7 +1620,8 @@ impl Preprocessor {
                     Some(d) => num(d, t),
                     None => {
                         whys.push(format!(
-                            "defined({id}): cverif does not know whether the compiler defines it"
+                            "defined({id}): cverif does not know whether {}",
+                            self.why_undecided(id)
                         ));
                         unknown(t)
                     }
@@ -1547,10 +1650,24 @@ impl Preprocessor {
                     ),
                     _ => return err(loc, "bad __has_include"),
                 };
-                pre.push(num(
-                    self.has_include(&fname, angled, &**which == "__has_include_next", cur),
-                    t,
-                ));
+                // A header found is one the compiler finds too (it is read from there when
+                // included).  One not found may be in a directory of the compiler's that
+                // cverif was not given (the toolchain's own, a -I of the build): that it does
+                // not exist is known only where the include paths are declared complete, and
+                // otherwise the #if is refused unless its value does not depend on it.
+                if self.has_include(&fname, angled, &**which == "__has_include_next", cur) {
+                    pre.push(num(true, t));
+                } else if self.include_paths_complete {
+                    pre.push(num(false, t));
+                } else {
+                    let (o, c) = if angled { ('<', '>') } else { ('"', '"') };
+                    whys.push(format!(
+                        "{which}({o}{fname}{c}): not found in cverif's include directories, which may not be all \
+                         the compiler's: add the directory that holds it (-I), or give --include-paths-complete \
+                         if they are all the compiler's and it has no such header"
+                    ));
+                    pre.push(unknown(t));
+                }
                 i = (end + 1).min(toks.len());
             } else if let Some(which) = t
                 .ident()
@@ -1588,6 +1705,12 @@ impl Preprocessor {
                 };
                 post.push(q);
                 i = (end + 1).min(exp.len());
+            } else if let Some(id) = t.ident().filter(|s| self.compiler_dependent(s)) {
+                // (An identifier left after expansion is 0 if it is not a macro: whether
+                // `__GNUC__` is one is not known.)
+                whys.push(format!("{id}: cverif does not know whether {}", self.why_undecided(id)));
+                post.push(unknown(t));
+                i += 1;
             } else {
                 post.push(t.clone());
                 i += 1;

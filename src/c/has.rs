@@ -354,12 +354,17 @@ pub fn is_query(name: &str) -> bool {
 
 impl Target {
     /// Whether the compiler defines the query operator `op` (`#ifdef __has_builtin`): None
-    /// when cverif does not know.  An unidentified compiler is read as one that has none
-    /// but `__has_include` (as it is read as one that does not define `__GNUC__`): code
-    /// takes the fallback it has for such a compiler, and an unguarded query is refused.
+    /// when cverif does not know.  Of an unidentified compiler nothing is known (GCC before
+    /// 10 has no `__has_builtin`, clang has had it for long): code that tests for one is
+    /// refused, as code that tests `__GNUC__` is (see `lex::COMPILER_MACROS`), unless
+    /// `--compiler` names the compiler.
     pub fn has_defined(&self, op: &str) -> Option<bool> {
+        if self.compiler == Compiler::Unknown {
+            return None;
+        }
         if matches!(op, "__has_include" | "__has_include_next") {
-            return Some(true);
+            // (GCC from 5; clang has always had them.)
+            return Some(!matches!(self.compiler, Compiler::Gcc(a, ..) if a < 5));
         }
         let (gcc_from, clang) = match op {
             "__has_attribute" | "__has_cpp_attribute" => (5, Some(true)),
@@ -392,6 +397,9 @@ impl Target {
     /// single identifier between the parentheses (None: anything else).
     pub fn has_query(&self, op: &str, arg: Option<&str>) -> Answer {
         let unknown = |why: &str| Answer::Unknown(format!("{op}({}): {why}", arg.unwrap_or("...")));
+        if self.compiler == Compiler::Unknown {
+            return unknown("the image does not identify the compiler (name it with --compiler)");
+        }
         if self.has_defined(op) != Some(true) {
             return unknown(&format!(
                 "{} does not define {op}, or cverif does not know whether it does",
@@ -550,7 +558,10 @@ mod tests {
             Answer::Unknown(_)
         ));
         assert_eq!(gcc(13).has_defined("__has_feature"), Some(false));
-        assert_eq!(Target::default().has_defined("__has_builtin"), Some(false));
+        assert_eq!(Target::default().has_defined("__has_builtin"), None);
+        assert_eq!(Target::default().has_defined("__has_include"), None);
+        assert_eq!(gcc(4).has_defined("__has_include"), Some(false));
+        assert_eq!(gcc(5).has_defined("__has_include"), Some(true));
         assert!(matches!(
             Target::default().has_query("__has_builtin", Some("__builtin_popcount")),
             Answer::Unknown(_)

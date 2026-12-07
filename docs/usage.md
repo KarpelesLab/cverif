@@ -123,9 +123,30 @@ built-in or attribute those have is taken to stay). A query cverif cannot answer
 name not in its tables, a library function's plain name, which `-fno-builtin` changes,
 a sanitizer feature where no options are recorded, an operand that is itself a macro,
 any query of a compiler not identified) refuses the unit, unless the `#if` does not
-depend on it (`X || 1`). A compiler not identified is read as one without the query
-operators, as it is read as one without `__GNUC__`: guarded code
-(`#ifndef __has_builtin`) takes its own fallback; `-D` gives the answers.
+depend on it (`X || 1`).
+**A compiler the image does not identify** (a raw image, an ELF file without debug
+information or `.comment`): of the macros that say which compiler built the code or
+with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,
+`__ARMCC_VERSION`, `__CC_ARM`, `__IAR_SYSTEMS_ICC__`, `__ICCARM__`, `__TASKING__`,
+`__OPTIMIZE__`, `__STRICT_ANSI__`, `__FILE_NAME__`... and the
+query operators themselves, `defined(__has_builtin)`), nothing is assumed: an
+`#ifdef`, `defined()` or `#if` whose value depends on one refuses the unit, unless the
+source, `-D` or `-U` decided it first. Reading `#ifdef __GNUC__` as false would verify
+the binary (almost certainly GCC's or clang's) against a fallback that was not
+compiled. `--compiler gcc-X.Y.Z` or `--compiler clang-X.Y.Z` (the version
+`--version` prints) names the compiler: the source is then read with its predefined
+macros and its answers to the queries, as for an image that records it (also in place
+of what an image records), and the results name the assumption (`assumptions:
+compiler`, and in the JSON `assumptions`).
+**`__has_include(<x>)`** (and `__has_include_next`) is 1 when cverif finds the header in
+its include directories (`-I`, a compilation database's, the file's own directory) or
+among its built-in ones (`stdint.h`, `stdbool.h`...). A header not found may still be in
+a directory of the compiler's that cverif was not given (the toolchain's own headers, a
+`-I` of the build): an `#if` whose value depends on such a query refuses the unit
+(`include file not found` already does for `#include`). Give the directory that holds
+the header with `-I`, or `--include-paths-complete` to say that the directories given
+are all the compiler searched, so a header not found there does not exist (an
+assumption the results name, `include-paths-complete`).
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
@@ -324,7 +345,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse`, `--compiler`, `--include-paths-complete` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |

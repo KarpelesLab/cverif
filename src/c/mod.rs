@@ -52,6 +52,15 @@ pub struct Options {
     /// `-ffp-contract=` given to cverif: for every unit, in place of what the image records
     /// (a unit's own options in `per_file` still come first).
     pub fp_contract: Option<FpContract>,
+    /// The compiler that built the image, as the user names it (`--compiler`): in place of
+    /// the one the image records, or of none where it records none (whose predefined macros,
+    /// `__GNUC__` among them, are then not known, see `lex::COMPILER_MACROS`).  An
+    /// assumption the results name.
+    pub compiler: Option<target::Compiler>,
+    /// The include directories (`include_dirs`, and a unit's own) are all the compiler
+    /// searched: a header `__has_include` does not find there does not exist.  Otherwise an
+    /// `#if` whose value depends on such a query is refused.  An assumption the results name.
+    pub include_paths_complete: bool,
 }
 
 /// Whether the compiler may contract a floating-point expression, `a * b + c` into a fused
@@ -158,12 +167,43 @@ impl Options {
         }
     }
 
+    /// What the results rest on that these options assume of the build, as (name, meaning):
+    /// the compiler `--compiler` names, include directories declared complete.
+    pub fn assumptions(&self, image: &crate::image::Image) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        if let Some(c) = self.compiler {
+            let recorded = target::Target::for_image(image).compiler;
+            v.push((
+                "compiler".to_string(),
+                format!(
+                    "the image was built by {} (--compiler; {})",
+                    c.name(),
+                    match recorded {
+                        target::Compiler::Unknown => "the image does not say".to_string(),
+                        r if r == c => "as the image records".to_string(),
+                        r => format!("the image records {}", r.name()),
+                    }
+                ),
+            ));
+        }
+        if self.include_paths_complete {
+            v.push((
+                "include-paths-complete".to_string(),
+                "the include directories given are all the compiler searched: a header __has_include does not find there does not exist".to_string(),
+            ));
+        }
+        v
+    }
+
     /// These options for the target `image` was built for: its predefined macros (CMSIS
     /// headers select their intrinsics with the `__ARM_ARCH_*` ones) and ABI variant; what
     /// the options already say about enumerations takes precedence.
     pub fn with_target(&self, image: &crate::image::Image) -> Options {
         let mut o = self.clone();
         o.target = target::Target::for_image(image);
+        if let Some(c) = self.compiler {
+            o.target.compiler = c;
+        }
         o.units = image.units.clone();
         if o.short_enums.is_none() {
             o.short_enums = image.short_enums;
@@ -206,6 +246,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
     pp.set_file_name_macro(opts.target.has_file_name_macro());
     pp.set_target_queries(&opts.target);
+    pp.set_include_paths_complete(opts.include_paths_complete);
     let toks = pp
         .preprocess_text(Path::new(name), src)
         .map_err(|e| fmt_err(&pp.files, &e))?;
@@ -322,6 +363,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro());
         pp.set_target_queries(&target);
+        pp.set_include_paths_complete(opts.include_paths_complete);
         pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
         if let Some(d) = &unit.directory {

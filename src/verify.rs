@@ -322,6 +322,12 @@ pub struct Report {
     pub asm_lints: Vec<AsmLint>,
     /// The `no-snan` assumption was in force.
     pub no_snan: bool,
+    /// What the reading of the source assumes of the build, as (name, meaning): see
+    /// `c::Options::assumptions` (filled in by the caller that parsed the sources).
+    pub source_assumptions: Vec<(String, String)>,
+    /// What the source was read as (`c::target::Target::describe`), where the caller knows
+    /// (filled in by the caller that parsed the sources).
+    pub source_read_as: Option<String>,
 }
 
 /// One source coverage point and whether a proved path goes through it.

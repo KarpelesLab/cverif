@@ -234,9 +234,9 @@ fn built_in_or_fallback() {
 }
 
 /// A query cverif cannot answer (a name its tables do not have; any query of a compiler not
-/// identified) refuses the unit rather than read as 0; a guarded one (`#ifndef
-/// __has_builtin`) takes the fallback for a compiler not identified, as `#ifdef __GNUC__`
-/// does.
+/// identified) refuses the unit rather than read as 0; so does a guarded one (`#ifndef
+/// __has_builtin`) of a compiler not identified, as `#ifdef __GNUC__` does: whether the
+/// compiler has the operator is not known either.
 #[test]
 fn unknown_queries_refuse_the_unit() {
     let mut gcc = cverif::c::Options::default();
@@ -251,7 +251,10 @@ fn unknown_queries_refuse_the_unit() {
         panic!("read")
     };
     assert!(e.contains("__has_builtin"), "{e}");
-    cverif::c::parse_files(&[corpus("builtin.c")], &unknown).expect("guarded queries");
+    let Err(e) = cverif::c::parse_files(&[corpus("builtin.c")], &unknown) else {
+        panic!("guarded queries of an unidentified compiler")
+    };
+    assert!(e.contains("--compiler"), "{e}");
     // `X || 1` does not depend on X; `X && 1` does; a nonzero value of a version whose
     // exact value is not known decides `#if X` but not `#if X == 1`.
     let text = |s: &str, o: &cverif::c::Options| cverif::c::parse_text("t.c", s, o);
@@ -286,7 +289,7 @@ fn unknown_queries_refuse_the_unit() {
 /// The C library's and the compiler's own headers (newlib's `<sys/cdefs.h>` asks
 /// `__has_extension(c_atomic)`, `__has_attribute(__argument_with_type_tag__)`,
 /// `__has_builtin(__builtin_is_aligned)`...) are read for every compiler cverif knows the
-/// answers of, and for one not identified.
+/// answers of; for one not identified they are refused (newlib tests `__GNUC__`).
 #[test]
 fn library_headers_are_read() {
     let newlib = Path::new("/usr/arm-none-eabi/include");
@@ -330,8 +333,10 @@ fn library_headers_are_read() {
                 o.defines.push(("_FORTIFY_SOURCE".into(), f.into()));
                 o.defines.push(("__OPTIMIZE__".into(), "1".into()));
             }
-            if let Err(e) = cverif::c::parse_files(std::slice::from_ref(&src), &o) {
-                panic!("{compiler:?} {std:?} fortify {fortify:?}: {e}");
+            match cverif::c::parse_files(std::slice::from_ref(&src), &o) {
+                Err(e) if compiler == Compiler::Unknown => assert!(e.contains("--compiler"), "{e}"),
+                Err(e) => panic!("{compiler:?} {std:?} fortify {fortify:?}: {e}"),
+                Ok(_) => assert_ne!(compiler, Compiler::Unknown, "read with an unidentified compiler"),
             }
         }
     }

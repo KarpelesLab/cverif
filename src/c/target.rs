@@ -17,6 +17,34 @@ pub enum Compiler {
     Clang(u32, u32, u32),
 }
 
+impl Compiler {
+    /// The compiler named by `--compiler`: `gcc-MAJOR.MINOR.PATCH` or
+    /// `clang-MAJOR.MINOR.PATCH` (the version `--version` prints; `__GNUC_MINOR__` and the
+    /// like are its parts, so all three are needed).
+    pub fn parse(s: &str) -> Option<Compiler> {
+        let (family, v) = s.split_once('-')?;
+        let mut it = v.split('.').map(|p| p.parse::<u32>().ok());
+        let (a, b, c) = (it.next()??, it.next()??, it.next()??);
+        if it.next().is_some() {
+            return None;
+        }
+        match family {
+            "gcc" => Some(Compiler::Gcc(a, b, c)),
+            "clang" => Some(Compiler::Clang(a, b, c)),
+            _ => None,
+        }
+    }
+
+    /// As people name it: "GCC 13.2.1".
+    pub fn name(&self) -> String {
+        match self {
+            Compiler::Unknown => "an unidentified compiler".to_string(),
+            Compiler::Gcc(a, b, c) => format!("GCC {a}.{b}.{c}"),
+            Compiler::Clang(a, b, c) => format!("clang {a}.{b}.{c}"),
+        }
+    }
+}
+
 /// Target description for the preprocessor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -57,9 +85,10 @@ impl Target {
     /// `#ifdef __clang__` and the like are verified.  Those records are not authenticated.
     pub fn describe(&self) -> String {
         let compiler = match self.compiler {
-            Compiler::Unknown => "an unidentified compiler (GCC's macros)".to_string(),
-            Compiler::Gcc(a, b, c) => format!("GCC {a}.{b}.{c}"),
-            Compiler::Clang(a, b, c) => format!("clang {a}.{b}.{c}"),
+            Compiler::Unknown => {
+                "an unidentified compiler (an #if that depends on which one is refused: --compiler)".to_string()
+            }
+            c => c.name(),
         };
         let mut s = format!(
             "{compiler}, {}",

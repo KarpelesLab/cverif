@@ -265,6 +265,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(assuming the 2 addresses named foo are one function)` | [One name at several addresses](how-it-works.md#one-name-at-several-addresses) |
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
+| `compiler`, `include-paths-complete` (`--compiler`, `--include-paths-complete`: how the source was preprocessed; in the JSON `assumptions` without a `functions` list, as they apply to every function) | [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |
 | `sp-aligned`, `ret32`, `caller-stack`, `void-r0`, `ext-arity` (`--compare`) | [compare.md](compare.md) |
 | `[constant time ...]` notes | [Constant-time results](constant-time.md#results) |
 | `library trusted: ...` | [Library routines without source](how-it-works.md#library-routines-without-source) |
