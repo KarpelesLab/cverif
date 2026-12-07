@@ -34,7 +34,11 @@ fn corpus(name: &str) -> PathBuf {
 fn compile(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("determinism");
     std::fs::create_dir_all(&dir).unwrap();
-    let obj = dir.join(format!("{}.o", name.trim_end_matches(".c")));
+    // Each call gets its own object: the tests run in parallel and compile the same files,
+    // and one test reading an object another is still writing fails with "not an ELF file".
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let obj = dir.join(format!("{}-{}-{n}.o", name.trim_end_matches(".c"), std::process::id()));
     let out = cc_cache::output(
         Command::new(GCC)
             .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-Os", "-c"])
