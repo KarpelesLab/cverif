@@ -1289,6 +1289,10 @@ impl Terms {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.konst(w, x.checked_div(y).unwrap_or(0));
         }
+        // 0 / b is 0 for every b (x / 0 is 0 here).
+        if self.as_const(a) == Some(0) {
+            return a;
+        }
         if let Some(c) = self.as_const(b) {
             if c == 1 {
                 return a;
@@ -1563,6 +1567,10 @@ impl Terms {
             let r = if y == 0 { 0 } else { x.wrapping_div(y) };
             return self.konst(w, r as u64);
         }
+        // 0 / b is 0 for every b (x / 0 is 0 here).
+        if self.as_const(a) == Some(0) {
+            return a;
+        }
         // Non-negative operands divide the same way signed and unsigned (and x / 0 is 0 in both).
         if self.srange(a, 0).0 >= 0 && self.srange(b, 0).0 >= 0 {
             return self.udiv(a, b);
@@ -1624,6 +1632,25 @@ impl Terms {
                 (self.neg(qn), qp)
             };
             return self.ite(below, when_neg, when_pos);
+        }
+        // By a power of two 2^k (0 < k < w - 1), as compilers divide: the dividend plus
+        // 2^k - 1 where it is negative, shifted right arithmetically by k,
+        //     x / 2^k == (x + (x < 0 ? 2^k - 1 : 0)) >>s k
+        // For x >= 0 this is floor(x / 2^k), the truncated quotient.  For x < 0 the sum does
+        // not wrap (x + 2^k - 1 < 2^k - 1 <= 2^(w-1) - 1, and > x), and floor((x + 2^k - 1) / 2^k)
+        // is ceil(x / 2^k), the quotient truncated toward zero, as C and the divide
+        // instruction have it.  (x >>s (w-1)) >>u (w-k) is 2^k - 1 where x < 0 and 0 elsewhere.
+        // The division circuit relates the two forms only through a long search.
+        if let Some(c) = self.as_const(b)
+            && c.is_power_of_two()
+            && c.trailing_zeros() >= 1
+            && c.trailing_zeros() + 1 < w as u32
+        {
+            let k = c.trailing_zeros();
+            let sign = self.ashr_c(a, w as u32 - 1);
+            let bias = self.lshr_c(sign, w as u32 - k);
+            let s = self.add(a, bias);
+            return self.ashr_c(s, k);
         }
         self.intern(Node::SDiv(a, b), w)
     }
@@ -4194,5 +4221,34 @@ mod tests {
             found += fast.is_some() as u32;
         }
         assert!(found > 100);
+    }
+
+    /// Signed division by 2^k is a shift of the dividend plus 2^k - 1 where it is negative:
+    /// the C quotient, truncated toward zero, for every 6-bit dividend; and 0 / b is 0.
+    #[test]
+    fn signed_division_by_powers_of_two() {
+        let mut tm = Terms::new();
+        let z = tm.sym("z", 6);
+        for k in 1..5u32 {
+            let d = tm.konst(6, 1 << k);
+            let q = tm.sdiv(z, d);
+            assert!(!matches!(tm.node(q), Node::SDiv(..)), "{}", tm.show(q));
+            let r = tm.srem(z, d);
+            for v in 0..64u64 {
+                let env = Env {
+                    syms: [(0, v)].into_iter().collect(),
+                    ..Default::default()
+                };
+                let sv = sext64(v, 6);
+                let want_q = (sv / (1i64 << k)) as u64 & 63;
+                let want_r = (sv % (1i64 << k)) as u64 & 63;
+                assert_eq!(tm.eval(q, &env, &mut HashMap::new()), want_q, "{v} / 2^{k}");
+                assert_eq!(tm.eval(r, &env, &mut HashMap::new()), want_r, "{v} % 2^{k}");
+            }
+        }
+        let y = tm.sym("y", 6);
+        let zero = tm.konst(6, 0);
+        assert_eq!(tm.udiv(zero, y), zero);
+        assert_eq!(tm.sdiv(zero, y), zero);
     }
 }
