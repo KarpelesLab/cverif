@@ -3778,19 +3778,32 @@ fn mergeable(e: &Expr) -> bool {
     ) && e.children().into_iter().all(mergeable)
 }
 
-/// The block at which the two sides of the conditional branch ending block `b` meet again,
-/// if what lies between is a few blocks without loops, calls or `switch`:
-/// `Some(usize::MAX)` when every way through it returns from the function.
+/// The block at which the sides of the conditional branch or `switch` ending block `b` meet
+/// again, if what lies between is a few blocks (for a `switch`, a few more than it has
+/// targets) without loops, calls or another `switch`: `Some(usize::MAX)` when every way
+/// through it returns from the function.
 fn region_join(body: &Body, b: usize) -> Option<usize> {
     region_join_of(body, b, &mergeable)
 }
 
+/// Most cases of a `switch` merged as one region.
+const MAX_SWITCH_TARGETS: usize = 64;
+
 /// `region_join` with `fits` deciding which expressions an arm may contain.
 fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option<usize> {
     const EXIT: usize = usize::MAX;
-    let Term::Br(_, t, f) = &body.blocks[b].term else {
-        return None;
+    let mut starts: Vec<usize> = match &body.blocks[b].term {
+        Term::Br(_, t, f) => vec![*t, *f],
+        Term::Switch(_, cases, d) => cases.iter().map(|c| c.2).chain([*d]).collect(),
+        _ => return None,
     };
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.len() > MAX_SWITCH_TARGETS + 1 {
+        return None;
+    }
+    // (Each target of a `switch` may be a block of its own on top of those of a conditional.)
+    let max_blocks = MAX_REGION_BLOCKS + starts.len().saturating_sub(2);
     let succs = |x: usize| -> Vec<usize> {
         match &body.blocks[x].term {
             Term::Jump(t) => vec![*t],
@@ -3804,7 +3817,7 @@ fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option
     // that is all of them (the search gives up beyond a few).
     let reach = |stop: usize, cap: usize| -> (Vec<usize>, bool) {
         let mut seen: Vec<usize> = Vec::new();
-        let mut queue: std::collections::VecDeque<usize> = [*t, *f].into();
+        let mut queue: std::collections::VecDeque<usize> = starts.iter().copied().collect();
         while let Some(x) = queue.pop_front() {
             if x == stop || x == EXIT || seen.contains(&x) {
                 continue;
@@ -3819,10 +3832,10 @@ fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option
     };
     // The meeting point is the nearest block every way from the branch passes: one without
     // which nothing that leaves the function is left.
-    let (near, whole) = reach(EXIT, 3 * MAX_REGION_BLOCKS);
+    let (near, whole) = reach(EXIT, 3 * max_blocks);
     let mut found: Option<(usize, Vec<usize>)> = None;
     for &j in &near {
-        let (region, all) = reach(j, MAX_REGION_BLOCKS);
+        let (region, all) = reach(j, max_blocks);
         if !all || region.iter().any(|&x| succs(x).contains(&EXIT)) {
             continue;
         }
@@ -3832,7 +3845,7 @@ fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option
     }
     let (join, region) = match found {
         Some(r) => r,
-        None if whole && near.len() <= MAX_REGION_BLOCKS => (EXIT, near),
+        None if whole && near.len() <= max_blocks => (EXIT, near),
         None => return None,
     };
     if region.contains(&b) {
@@ -3862,8 +3875,9 @@ fn region_join_of(body: &Body, b: usize, fits: &dyn Fn(&Expr) -> bool) -> Option
         order.insert(x, d + 1);
         Some(d + 1)
     }
-    depth(*t, join, &succs, &mut order)?;
-    depth(*f, join, &succs, &mut order)?;
+    for &s in &starts {
+        depth(s, join, &succs, &mut order)?;
+    }
     for &x in &region {
         let blk = &body.blocks[x];
         let ops = blk.ops.iter().all(|op| match &op.kind {
@@ -9030,6 +9044,16 @@ impl<'a> CExec<'a> {
         if ctx.probe(cond) != Open::Both {
             return Ok(None);
         }
+        self.merge_open_arms(ctx, cond, arm)
+    }
+
+    /// `merge_arms` where the path is known to allow both sides of `cond`.
+    fn merge_open_arms(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        arm: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> R<ArmEnd>,
+    ) -> R<Option<ArmEnd>> {
         ctx.check_deadline()?;
         let base = self.clone();
         let outer = ctx.guard();
@@ -9286,6 +9310,69 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// Run the source from block `from` as an arm of a region that ends at block `until`
+    /// (or by returning, when None).
+    fn run_arm(&mut self, ctx: &mut Ctx, body: &Body, ret_ty: TypeId, from: usize, until: Option<usize>) -> R<ArmEnd> {
+        match self.run_body(ctx, body, ret_ty, from, false, until)? {
+            BodyEnd::Join => Ok(ArmEnd::Join),
+            BodyEnd::Ret(v) => Ok(ArmEnd::Ret(v)),
+            BodyEnd::Cut(_) => Err(Stop::Truncated(crate::sym::NO_FORK.into())),
+        }
+    }
+
+    /// Merge the cases of a `switch` whose region ends at `until` (see `region_join`): the
+    /// value selects the case of the first of `conds` (condition, block) that holds, or
+    /// `default`.  The cases are merged one at a time, as the conditional "the first case,
+    /// or else the switch of the rest": a chain of choices (`merge_arms`), so that the
+    /// values the cases leave become choices on the switch's value and the source goes on
+    /// as one path, however many cases there are.
+    ///
+    /// Sound because it is the same `switch`: the value selects the block of the first
+    /// condition that holds (the cases of a C `switch` have distinct values, and GNU ranges
+    /// do not overlap; the exploration path by path also takes the first), and the default
+    /// exactly where none does; each conditional of the chain is merged by `merge_arms`,
+    /// which joins its two sides exactly (every value they leave differently becomes a
+    /// choice on the condition, what each side must not do is assumed where it is taken)
+    /// or refuses.
+    ///
+    /// Ok(end) if merged; `Err(Some(block))` when the path decides, without forking, that
+    /// the value selects that block (the state then is untouched); `Err(None)` when the
+    /// cases cannot be merged (the state is untouched, and the caller decides the `switch`
+    /// path by path).
+    fn merge_switch(
+        &mut self,
+        ctx: &mut Ctx,
+        body: &Body,
+        ret_ty: TypeId,
+        conds: &[(T, usize)],
+        default: usize,
+        until: Option<usize>,
+    ) -> R<Result<ArmEnd, Option<usize>>> {
+        for (i, &(c, blk)) in conds.iter().enumerate() {
+            match ctx.probe(c) {
+                Open::Known(true) => return Ok(Err(Some(blk))),
+                Open::Known(false) => continue,
+                Open::Unsure => return Ok(Err(None)),
+                Open::Both => {}
+            }
+            let rest = &conds[i + 1..];
+            let mut arm = |s: &mut Self, ctx: &mut Ctx, taken: bool| -> R<ArmEnd> {
+                let to = if taken {
+                    blk
+                } else {
+                    match s.merge_switch(ctx, body, ret_ty, rest, default, until)? {
+                        Ok(end) => return Ok(end),
+                        Err(Some(to)) => to,
+                        Err(None) => return Err(Stop::Truncated(crate::sym::NO_FORK.into())),
+                    }
+                };
+                s.run_arm(ctx, body, ret_ty, to, until)
+            };
+            return Ok(self.merge_open_arms(ctx, c, &mut arm)?.ok_or(None));
+        }
+        Ok(Err(Some(default)))
+    }
+
     fn run_body(
         &mut self,
         ctx: &mut Ctx,
@@ -9513,6 +9600,60 @@ impl<'a> CExec<'a> {
                     let v = self.eval(ctx, e)?;
                     self.resumed()?;
                     let w = ctx.tm.width(v);
+                    // (The condition under which the value selects each case, in the order of
+                    // the cases.)
+                    let case_conds = |ctx: &mut Ctx| -> Vec<(T, usize)> {
+                        (cases.iter())
+                            .map(|&(lo, hi, blk)| {
+                                let k = ctx.tm.konst(w, lo);
+                                let c = if lo == hi {
+                                    ctx.tm.eq(v, k)
+                                } else {
+                                    let d = ctx.tm.sub(v, k);
+                                    let span = ctx.tm.konst(w, hi.wrapping_sub(lo));
+                                    ctx.tm.ule(d, span)
+                                };
+                                (c, blk)
+                            })
+                            .collect()
+                    };
+                    let key = (body as *const Body as usize, b);
+                    let join = match ctx.src_joins.get(&key) {
+                        Some(j) => *j,
+                        None => {
+                            let j = region_join(body, b);
+                            ctx.src_joins.insert(key, j);
+                            j
+                        }
+                    };
+                    if ctx.merge
+                        && let Some(j) = join
+                        && !cases.is_empty()
+                    {
+                        let until = (j != usize::MAX).then_some(j);
+                        let conds = case_conds(ctx);
+                        match self.merge_switch(ctx, body, ret_ty, &conds, *default, until)? {
+                            Ok(ArmEnd::Join) => {
+                                b = j;
+                                continue;
+                            }
+                            Ok(ArmEnd::Ret(v)) => return Ok(BodyEnd::Ret(v)),
+                            Ok(ArmEnd::Val(_)) => unreachable!("a switch arm ends at a block"),
+                            Err(Some(to)) => {
+                                b = to;
+                                continue;
+                            }
+                            Err(None) => {}
+                        }
+                    }
+                    // (For `verify::verify_function`: is this a region merging could join?)
+                    let why = if ctx.merge {
+                        ctx.profile.then_some("tried")
+                    } else if join.is_some() {
+                        Some(MERGEABLE)
+                    } else {
+                        ctx.profile.then(|| region_obstacle(body, b))
+                    };
                     let mut target = *default;
                     // The cases by value, when none of them wraps round as an unsigned range:
                     // a large `switch` is then decided by halving (a dozen decisions for a
@@ -9543,6 +9684,7 @@ impl<'a> CExec<'a> {
                         let k = ctx.tm.konst(w, rest[mid].0);
                         let below = ctx.tm.ult(v, k);
                         ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        ctx.fork_why = why;
                         ctx.steer = match (in_case(&rest[..mid]), in_case(&rest[mid..])) {
                             (Some(true), Some(false)) => Some(true),
                             (Some(false), Some(true)) => Some(false),
@@ -9561,6 +9703,7 @@ impl<'a> CExec<'a> {
                             ctx.tm.ule(d, span)
                         };
                         ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 4 };
+                        ctx.fork_why = why;
                         ctx.steer = want.map(|w| w == *blk);
                         if ctx.branch(c)? {
                             target = *blk;
