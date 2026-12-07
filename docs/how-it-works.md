@@ -74,7 +74,9 @@ value. A `memcpy`, `memmove` or `memset` writes only its destination range, whic
 is inside one object: one into memory of the world leaves a `static` whose
 address does not escape as it was, and a local that its destination cannot point
 into (the destination was computed before the local's address was given away).
-No object wraps around the end of the address space or ends with its last byte
+After a `memset` the bytes of its destination range hold the fill byte, however
+long the range (one longer than 64 KiB is a call on both sides, matched as one,
+not expanded into stores). No object wraps around the end of the address space or ends with its last byte
 (a pointer one past it compares greater than its elements): an access through a
 pointer, and the bytes from the pointer it was computed from to the access, stay
 below address 0xffffffff.

@@ -2916,11 +2916,47 @@ pub const MAX_MEM_INLINE: u64 = 1024;
 /// are the same stores.
 pub const MAX_MEM_FIXED: u64 = 1 << 16;
 
+/// The address `off` bytes after `base`, made directly as the constant it is where `base` is
+/// one (`add_const` would make the constant `off` too).
+pub(crate) fn const_at(ctx: &mut Ctx, base: T, off: u32) -> T {
+    match ctx.tm.as_const(base) {
+        Some(c) => {
+            let w = ctx.tm.width(base);
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            ctx.tm.konst(w, c.wrapping_add(off as u64) & mask)
+        }
+        None => ctx.tm.add_const(base, off as u64),
+    }
+}
+
 /// Fill `n` bytes at `dst` with `byte` (an 8-bit term).
 pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     let b2 = ctx.tm.concat(byte, byte);
     let b4 = ctx.tm.concat(b2, b2);
     let mut off = 0;
+    // (A block at a fixed address, as long as `MAX_MEM_FIXED`: its stores made at once,
+    // in time linear in its length, #97.)
+    if ctx.tm.as_const(dst).is_some() {
+        // (In words of eight bytes, at addresses made as the constants they are: one term
+        // for each eight bytes.)
+        let b8 = ctx.tm.concat(b4, b4);
+        let mut writes = Vec::with_capacity(n.div_ceil(8) as usize);
+        while off < n {
+            let (sz, v) = if n - off >= 8 {
+                (8, b8)
+            } else if n - off >= 4 {
+                (4, b4)
+            } else if n - off >= 2 {
+                (2, b2)
+            } else {
+                (1, byte)
+            };
+            writes.push((const_at(ctx, dst, off), sz, v));
+            off += sz as u32;
+        }
+        ctx.mem_write_consts(mem, &writes);
+        return;
+    }
     while off < n {
         let (sz, v) = if n - off >= 4 {
             (4, b4)
@@ -5693,17 +5729,33 @@ impl<'a> CExec<'a> {
         let _ = self.note_access(ctx, (dst, size), (UCHAR, None), UCHAR, true);
         let mut off = 0;
         let mut chunks = Vec::new();
+        // (From a fixed address to one: in words of eight bytes, see `mem_fill`.)
+        let fixed = ctx.tm.as_const(dst).is_some() && ctx.tm.as_const(src).is_some();
         while off < size {
-            let n = if size - off >= 4 {
+            let n = if fixed && size - off >= 8 {
+                8
+            } else if size - off >= 4 {
                 4
             } else if size - off >= 2 {
                 2
             } else {
                 1
             };
-            let a = ctx.tm.add_const(src, off as u64);
+            let a = if fixed {
+                const_at(ctx, src, off)
+            } else {
+                ctx.tm.add_const(src, off as u64)
+            };
             chunks.push((off, n, self.read(ctx, a, n as u8)));
             off += n;
+        }
+        // (To a fixed address: the stores made at once, see `Ctx::mem_write_consts`.)
+        if ctx.tm.as_const(dst).is_some() {
+            let writes: Vec<(T, u8, T)> = (chunks.into_iter())
+                .map(|(off, n, v)| (const_at(ctx, dst, off), n as u8, v))
+                .collect();
+            ctx.mem_write_consts(&mut self.mem, &writes);
+            return;
         }
         for (off, n, v) in chunks {
             let a = ctx.tm.add_const(dst, off as u64);
@@ -6899,6 +6951,7 @@ impl<'a> CExec<'a> {
                         keeps_world: false,
                         kept: Vec::new(),
                         outside: Vec::new(),
+                        fill: None,
                     });
                     ret.map(|r| r.0)
                 };
@@ -6951,6 +7004,7 @@ impl<'a> CExec<'a> {
                 keeps_world: false,
                 kept: Vec::new(),
                 outside: Vec::new(),
+                fill: None,
             });
             ret.map(|r| r.0)
         };
@@ -8869,6 +8923,9 @@ impl<'a> CExec<'a> {
             None => Vec::new(),
         };
         let dst_n = self.pending_world;
+        // A fill: what world memory after the call holds in the range (see `Ctx::filled`).
+        let fill = (dst_n.filter(|_| name == "memset" && args.len() == 3))
+            .map(|(dst, n)| (dst, n, ctx.tm.trunc(args[1].0, 8)));
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.pending_world = None;
         // A library function that writes only a local, or nothing at all: world memory is
@@ -8896,10 +8953,12 @@ impl<'a> CExec<'a> {
             keeps_world,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
+            fill: fill.filter(|_| !keeps_world),
         });
         if !keeps_world {
             // The callee may have changed any world memory.
             self.mem.epoch += 1;
+            self.mem.fill = fill.map(|(d, n, b)| (self.mem.epoch, d, n, b));
             // But for the bytes outside the range a copy or fill writes.
             if let Some((dst, n)) = dst_n {
                 let loads = self.loads;

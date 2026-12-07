@@ -101,6 +101,46 @@ pub struct Mem {
     pub stores: u64,
     /// The same per private object (writes and havocs), by region.
     pub private_stores: HashMap<T, u64>,
+    /// World memory at snapshot `epoch` is that after a call of the library's `memset`
+    /// (`Event::fill`): (epoch, destination, length, byte).  Each byte in [destination,
+    /// destination + length) of that snapshot is the byte, the others are unknown as in any
+    /// snapshot (see `Ctx::filled`).  Only for the snapshot it names: another epoch reads as
+    /// any snapshot does.
+    pub fill: Option<(u32, T, T, T)>,
+}
+
+/// Where the entries of a write log at constant addresses are, for reads at constant
+/// addresses (`Ctx::read_world_indexed`): a log of a block filled or copied at a fixed
+/// address has thousands, and each read would otherwise look at every newer one (#97).
+///
+/// Sound because it changes only where a read starts: `read_log` passes by every entry at
+/// a constant address that shares no byte with a read at a constant address (their
+/// difference is known, and apart), and nothing else, so a read that starts at the newest
+/// entry that may matter (the newest at a constant address that shares a byte with it, where
+/// no entry newer than that one is at an address that is not a constant) yields what the
+/// read of the whole log yields.
+#[derive(Default)]
+pub(crate) struct LogIndex {
+    /// (constant address, size) -> index of the newest entry with them.
+    at: FxHashMap<(u64, u8), usize>,
+    /// Index of the newest entry that is not at a constant 32-bit address (or is a
+    /// havocked range, or may land in another object).
+    unplaced: Option<usize>,
+}
+
+impl LogIndex {
+    pub(crate) fn new(tm: &Terms, log: &[Write]) -> LogIndex {
+        let mut idx = LogIndex::default();
+        for (i, w) in log.iter().enumerate() {
+            match tm.as_const(w.addr) {
+                Some(c) if w.havoc.is_none() && w.guard.is_none() && tm.width(w.addr) == 32 => {
+                    idx.at.insert((c, w.size), i);
+                }
+                _ => idx.unplaced = Some(i),
+            }
+        }
+        idx
+    }
 }
 
 /// Times `read_log` asks whether two accesses are apart before it takes them as overlapping
@@ -2580,6 +2620,76 @@ impl Ctx {
         });
     }
 
+    /// `mem_write` of each of `writes` (address, size, value) in turn, in time linear in the
+    /// length of the log and of `writes` rather than in their product, where every address
+    /// is a constant of world memory and the writes lie apart, in increasing order (a fill
+    /// or copy of a block at a fixed address, start-up code's whole sections, #97).
+    /// Otherwise it is those calls.
+    ///
+    /// The same log results: such a write drops exactly the older entries at a constant
+    /// address that it covers (`mem_write`'s `const_diff` of a constant and a term that is
+    /// not one is unknown, and a havocked range is kept), no write of the batch covers or
+    /// drops another (they share no byte), and none lands in an exposed private object
+    /// (checked, as `mem_write` does, for each; where one may, the calls are made).  So the
+    /// older entries that remain are those no write of the batch covers, in their order,
+    /// followed by the batch in its order.
+    pub fn mem_write_consts(&mut self, mem: &mut Mem, writes: &[(T, u8, T)]) {
+        let mut at = Vec::with_capacity(writes.len());
+        let mut end = 0u64;
+        let mut ok = true;
+        for &(a, size, val) in writes {
+            let c = self
+                .tm
+                .as_const(a)
+                .filter(|_| self.tm.width(a) == 32 && self.region(a).is_none());
+            match c {
+                Some(c)
+                    if c >= end
+                        && c + size as u64 <= 1 << 32
+                        && (1..=8).contains(&size)
+                        && self.tm.width(val) == size * 8
+                        && !mem.exposed.iter().any(|e| self.may_point_into(a, e)) =>
+                {
+                    at.push(c);
+                    end = c + size as u64;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || writes.len() < 2 {
+            for &(a, size, val) in writes {
+                self.mem_write(mem, a, size, val);
+            }
+            return;
+        }
+        // Is the old entry of `size` bytes at the constant `c` covered by a write of the batch?
+        let covered = |c: u64, size: u8| {
+            let i = at.partition_point(|&x| x <= c);
+            i > 0 && c + size as u64 <= at[i - 1] + writes[i - 1].1 as u64
+        };
+        self.log_scans += mem.world.len() as u64;
+        let tm = &self.tm;
+        mem.world.retain(|e| {
+            e.havoc.is_some()
+                || match tm.as_const(e.addr) {
+                    Some(c) => !covered(c, e.size),
+                    None => true,
+                }
+        });
+        mem.stores += writes.len() as u64;
+        mem.world.extend(writes.iter().map(|&(addr, size, val)| Write {
+            addr,
+            size,
+            val,
+            guard: None,
+            havoc: None,
+            float: false,
+        }));
+    }
+
     /// The value that is `a` where `cond` holds and `b` elsewhere.  None when either may be
     /// the address of a private object: which object an address belongs to is read off its
     /// term, and a choice between two addresses would hide it.
@@ -2836,7 +2946,18 @@ impl Ctx {
     fn mem_read_unchecked(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
         static EMPTY: Vec<Write> = Vec::new();
         let Some(r) = self.region(addr) else {
-            let mut v = self.read_log(&mem.world, mem.world.len(), addr, size, init);
+            let mut v = match mem.fill {
+                // (What the log does not settle is memory of the snapshot, filled where the
+                // call wrote.)
+                Some(f) if f.0 == mem.epoch => {
+                    let mut init = |ctx: &mut Ctx, a: T, s: u8| {
+                        let raw = init(ctx, a, s);
+                        ctx.filled(f, a, s, raw)
+                    };
+                    self.read_log(&mem.world, mem.world.len(), addr, size, &mut init)
+                }
+                _ => self.read_log(&mem.world, mem.world.len(), addr, size, init),
+            };
             // A load through a pointer of unknown target may read an exposed private object.
             for e in &mem.exposed {
                 if !self.may_point_into(addr, e) {
@@ -2926,6 +3047,27 @@ impl Ctx {
         };
         let log = mem.private.get(&r).unwrap_or(&EMPTY);
         self.read_log(log, log.len(), addr, size, init)
+    }
+
+    /// What `size` bytes at `addr` of the snapshot of world memory after a call of the
+    /// library's `memset` (`Mem::fill`) hold, where `raw` is what any snapshot holds there
+    /// (an unknown, or the constant contents of read-only memory): the fill byte where the
+    /// byte is in the range the call wrote, `raw` elsewhere (#97).
+    ///
+    /// Sound because `memset(d, c, n)` stores `(unsigned char)c` in each of the `n` bytes
+    /// from `d` and nothing else (C11 7.24.6.1), and calls no function of the program; the
+    /// test of each byte against the range is exact for every value of `d` and `n`.  The
+    /// snapshot is the memory right after the call on both sides: the source's call is the
+    /// library's (`CExec::pending_world`), and the binary's is matched with it as that call,
+    /// its arguments compared with the source's.  Bytes outside the range read the
+    /// snapshot's unknown contents, which both sides share, as before.
+    pub fn filled(&mut self, (_, dst, n, byte): (u32, T, T, T), addr: T, size: u8, raw: T) -> T {
+        let b = self.tm.trunc(byte, 8);
+        let mut after = b;
+        for _ in 1..size {
+            after = self.tm.concat(b, after);
+        }
+        crate::c::exec::outside_value(self, addr, size, raw, after, dst, n)
     }
 
     /// The constant the path condition pins a store address to, if a split did (see
@@ -3139,6 +3281,68 @@ impl Ctx {
             .collect();
         let mut uninit = |ctx: &mut Ctx, a: T, s: u8| ctx.tm.load(UNINIT_EPOCH, a, s);
         Some(self.read_log(&log, log.len(), addr, size, &mut uninit))
+    }
+
+    /// Where in `log` a read of `size` bytes at a constant address `addr` starts to matter
+    /// (see `LogIndex`): Some(n) where the read of the whole log is the read of its first
+    /// `n` entries, None where that is not known.
+    pub(crate) fn log_start(&self, idx: &LogIndex, addr: T, size: u8) -> Option<usize> {
+        // (Not one that may meet an entry across the end of the address space.)
+        let a = (self.tm.as_const(addr))
+            .filter(|&a| self.tm.width(addr) == 32 && a >= 8 && a + 8 + size as u64 <= 1 << 32)?;
+        // The newest entry at a constant address that shares a byte with the read.
+        let mut newest: Option<usize> = None;
+        for b in a - 7..a + size as u64 {
+            for s in 1..=8u8 {
+                if let Some(&i) = idx.at.get(&(b, s))
+                    && b + s as u64 > a
+                    && newest.is_none_or(|j| i > j)
+                {
+                    newest = Some(i);
+                }
+            }
+        }
+        match (newest, idx.unplaced) {
+            (_, Some(u)) if newest.is_none_or(|j| u > j) => None,
+            (Some(j), _) => Some(j + 1),
+            (None, _) => Some(0),
+        }
+    }
+
+    /// Read from an explicit write log (newest entry last), as `read_world` does, with an
+    /// index of it (`LogIndex::new(log)`) that settles a read at a constant address without
+    /// looking at each newer entry at another constant address (#97).
+    pub(crate) fn read_world_indexed(
+        &mut self,
+        log: &[Write],
+        idx: &LogIndex,
+        addr: T,
+        size: u8,
+        init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
+    ) -> T {
+        let n = self.log_start(idx, addr, size).unwrap_or(log.len());
+        self.read_log(log, n, addr, size, init)
+    }
+
+    /// `alias_split` of `log`, with an index of it (`LogIndex::new(log)`): nothing to do,
+    /// without looking at each entry, where every entry is a plain store at a constant
+    /// address (`alias_split` passes by or stops at each of those), or where the newest
+    /// entry that shares a byte with the read covers it and no newer one is at an address
+    /// that is not a constant (`alias_split` passes by the newer ones and stops there).
+    pub(crate) fn alias_split_indexed(&mut self, log: &[Write], idx: &LogIndex, addr: T, size: u8) -> R<()> {
+        if idx.unplaced.is_none() {
+            return Ok(());
+        }
+        if let Some(n) = self.log_start(idx, addr, size)
+            && let Some(e) = n.checked_sub(1).map(|j| &log[j])
+            && let Some(d) = self.tm.const_diff(addr, e.addr)
+        {
+            let d = d as u32 as i32 as i64;
+            if d >= 0 && d + size as i64 <= e.size as i64 {
+                return Ok(());
+            }
+        }
+        self.alias_split(log, addr, size)
     }
 
     /// Read from an explicit write log (newest entry last).
@@ -3868,6 +4072,10 @@ pub struct Event {
     /// is in the destination range [`args[0]`, `args[0]` + `args[2]`), where it reads memory
     /// after the call.
     pub outside: Vec<(T, u8)>,
+    /// A call of the library's `memset` into memory of the world: (destination, length,
+    /// byte), what the world memory after the call holds in the range it writes (see
+    /// `Mem::fill`).
+    pub fill: Option<(T, T, T)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

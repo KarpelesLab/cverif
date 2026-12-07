@@ -8,7 +8,7 @@ use crate::c::exec::{CEnv, CExec, KeepsMemo};
 use crate::c::exec::{INDIRECT, NONSECURE};
 use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
-use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
+use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, LogIndex, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
 use crate::thumb::exec::{Callee, Exit, Machine, image_init};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2134,6 +2134,9 @@ fn compare_world_besides(
         .chain(m.mem.world.iter())
         .map(|w| (w.addr, w.size))
         .collect();
+    // (Reads at constant addresses settled without a look at every entry: a block filled at
+    // a fixed address leaves thousands, see `sym::LogIndex`.)
+    let (c_idx, m_idx) = (LogIndex::new(&ctx.tm, c_log), LogIndex::new(&ctx.tm, &m.mem.world));
     for (addr, size) in entries {
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
@@ -2171,29 +2174,31 @@ fn compare_world_besides(
         }
         // (Where each side's stores through pointers of unknown target land, if they may
         // land here: see `Ctx::alias_split`.)
-        ctx.alias_split(c_log, addr, size)?;
-        ctx.alias_split(&m.mem.world, addr, size)?;
+        ctx.alias_split_indexed(c_log, &c_idx, addr, size)?;
+        ctx.alias_split_indexed(&m.mem.world, &m_idx, addr, size)?;
         let env = job.env;
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
-        let cv = ctx.read_world(c_log, addr, size, &mut c_init);
+        let cv = ctx.read_world_indexed(c_log, &c_idx, addr, size, &mut c_init);
         let mut b_init = image_init(job.image, m.mem.epoch, None);
-        let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
+        let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init);
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
         }
         // The source's last store there was through a floating-point lvalue (and nothing it
         // stored since overlaps it): compared modulo NaN.
-        let float = c_log
-            .iter()
-            .rev()
-            .find(|w| match ctx.tm.const_diff(w.addr, addr) {
+        // (The index says which that is where it knows: every newer entry is at a constant
+        // address apart from the cell.)
+        let newest = match ctx.log_start(&c_idx, addr, size) {
+            Some(n) => n.checked_sub(1).map(|j| &c_log[j]),
+            None => c_log.iter().rev().find(|w| match ctx.tm.const_diff(w.addr, addr) {
                 Some(d) => {
                     let d = d as u32 as i32 as i64;
                     d < size as i64 && d + w.size as i64 > 0
                 }
                 None => true,
-            })
-            .is_some_and(|w| w.float && w.addr == addr && w.size == size);
+            }),
+        };
+        let float = newest.is_some_and(|w| w.float && w.addr == addr && w.size == size);
         let mut eq = |ctx: &mut Ctx, c: T, b: T, what: &str| {
             if float {
                 prove_eq_as(ctx, c, b, what, true)
@@ -3856,6 +3861,34 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     {
         return Ok(false);
     }
+    // A copy that is not `memmove`'s is modelled only where its blocks are the same or
+    // apart on every input of the path: the routine's result where they overlap otherwise
+    // is the library's to choose (C11 7.24.2.1p2, 7.24.2.3p2), and the model below, which
+    // reads the whole source before it writes, is `memmove`'s.  (The same block: GCC's
+    // structure assignment, `*p = *q` with `p` possibly `q`, which every implementation
+    // copies to itself.)  Otherwise the call is matched as the call it is.
+    // (Nor where one block is in a private object, the function's frame, and the other is
+    // not and cannot point into it: memory of the world and private memory are apart in the
+    // whole model, see `sym::Mem`, which reads and writes them as such.)
+    let parted = |ctx: &Ctx, a: T, b: T| {
+        let r = ctx.region(a);
+        r.is_some()
+            && ctx.region(b).is_none()
+            && !(m.mem.exposed.iter()).any(|e| ctx.region(e.base) == r && ctx.may_point_into(b, e))
+    };
+    if !fill && !name.contains("memmove") && n > 0 && dst != arg && !parted(ctx, dst, arg) && !parted(ctx, arg, dst) {
+        let nk = ctx.tm.konst(32, n);
+        let up = ctx.tm.sub(arg, dst);
+        let down = ctx.tm.sub(dst, arg);
+        let above = ctx.tm.ule(nk, up);
+        let below = ctx.tm.ule(nk, down);
+        let apart = ctx.tm.and(above, below);
+        let same = ctx.tm.eq(dst, arg);
+        let ok = ctx.tm.or(same, apart);
+        if !ctx.tm.is_true(ok) && ctx.check(ok).is_err() {
+            return Ok(false);
+        }
+    }
     let n = n as u32;
     if let Some(ct) = &job.ct {
         // (Bytes that depend on the secrets copied out of the function's frame: see `ct::Checker::stored`.)
@@ -3890,16 +3923,36 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     } else {
         let mut chunks = Vec::new();
         let mut off = 0;
+        // (From a fixed address to one: in words of eight bytes, see `c::exec::mem_fill`.)
+        let fixed = ctx.tm.as_const(dst).is_some() && ctx.tm.as_const(arg).is_some();
         while off < n {
-            let sz = if n - off >= 4 { 4u8 } else { 1 };
-            let a = ctx.tm.add_const(arg, off as u64);
+            let sz = if fixed && n - off >= 8 {
+                8u8
+            } else if n - off >= 4 {
+                4
+            } else {
+                1
+            };
+            let a = if fixed {
+                crate::c::exec::const_at(ctx, arg, off)
+            } else {
+                ctx.tm.add_const(arg, off as u64)
+            };
             let mut init = image_init(job.image, m.mem.epoch, None);
             chunks.push((off, sz, ctx.mem_read(&m.mem, a, sz, &mut init)));
             off += sz as u32;
         }
-        for (off, sz, v) in chunks {
-            let a = ctx.tm.add_const(dst, off as u64);
-            ctx.mem_write(&mut m.mem, a, sz, v);
+        if ctx.tm.as_const(dst).is_some() {
+            // (To a fixed address: the stores made at once, see `Ctx::mem_write_consts`.)
+            let writes: Vec<(T, u8, T)> = (chunks.into_iter())
+                .map(|(off, sz, v)| (crate::c::exec::const_at(ctx, dst, off), sz, v))
+                .collect();
+            ctx.mem_write_consts(&mut m.mem, &writes);
+        } else {
+            for (off, sz, v) in chunks {
+                let a = ctx.tm.add_const(dst, off as u64);
+                ctx.mem_write(&mut m.mem, a, sz, v);
+            }
         }
     }
     *count += 1;
@@ -3907,6 +3960,28 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
     let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
     m.finish_call(ctx, 1000 + *count, ret, None);
     Ok(true)
+}
+
+/// The source calls `memmove` where the binary calls `memcpy` (GCC's, where it knows the two
+/// blocks to be apart, as two distinct objects are), and the blocks the binary's call is
+/// given are apart, or empty, on every input of the path: the call then does what
+/// `memmove` does (C11 7.24.2.1-2 differ only where the blocks overlap), and is matched
+/// with the source's as that call.  Its arguments are compared with the source's as any
+/// call's are (#97: a copy longer than `MAX_MEM_FIXED` is such a call).
+fn copy_apart(ctx: &mut Ctx, source: &str, binary: &str, m: &Machine) -> bool {
+    if source != "memmove" || binary != "memcpy" {
+        return false;
+    }
+    let (d, s, n) = (m.regs[0], m.regs[1], m.regs[2]);
+    let zero = ctx.tm.konst(32, 0);
+    let empty = ctx.tm.eq(n, zero);
+    let up = ctx.tm.sub(s, d);
+    let down = ctx.tm.sub(d, s);
+    let above = ctx.tm.ule(n, up);
+    let below = ctx.tm.ule(n, down);
+    let apart = ctx.tm.and(above, below);
+    let ok = ctx.tm.or(empty, apart);
+    ctx.check(ok).is_ok()
 }
 
 /// The program defines a function of this name: its calls are what its body says.
@@ -6335,7 +6410,22 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         _ if aeabi_fill => ctx.unique_value(m.regs[1])?,
                         _ => ctx.unique_value(m.regs[2])?,
                     };
-                    (cx.inline_mem.iter().enumerate()).position(|(i, x)| candidate(i, x) && x.2 == n)
+                    (cx.inline_mem.iter().enumerate())
+                        .position(|(i, x)| candidate(i, x) && x.2 == n)
+                        // (Or a clear of part of the object, into the binary's frame: GCC
+                        // clears only the members an initialiser does not name, `{ .a = x }`,
+                        // and stores the named ones itself (#97).  As above, the routine's
+                        // effect is applied to the binary whichever call it is taken for, and
+                        // the object's contents are compared as the source gives them.)
+                        .or_else(|| {
+                            (n > 0 && ctx.region(m.regs[0]).is_some())
+                                .then(|| {
+                                    (cx.inline_mem.iter().enumerate()).position(|(i, x)| {
+                                        candidate(i, x) && crate::c::exec::is_local_fill(x.1) && n < x.2
+                                    })
+                                })
+                                .flatten()
+                        })
                 })
                 .flatten();
                 if let Some(i) = inlined
@@ -6422,7 +6512,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
                     same?;
-                } else if ev.name != name || ev.asm.is_some() {
+                } else if (ev.name != name && !(ev.asm.is_none() && copy_apart(ctx, &ev.name, &name, &m)))
+                    || ev.asm.is_some()
+                {
                     if !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
@@ -6551,6 +6643,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     m.mem.world.clear();
                     m.mem.epoch = ev.epoch + 1;
+                    // (After a fill, the range holds its byte: the binary's call is the one
+                    // matched with the source's, its arguments compared, see `Ctx::filled`.)
+                    m.mem.fill = ev.fill.map(|(d, n, b)| (m.mem.epoch, d, n, b));
                     if let [(dst, _), _, (len, _), ..] = ev.args[..] {
                         for (a, n, v) in outside {
                             let mut init = image_init(job.image, m.mem.epoch, None);

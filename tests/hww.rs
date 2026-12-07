@@ -4554,3 +4554,130 @@ fn subscript_of_an_inner_array() {
         }
     }
 }
+
+/// `check` of `src` read with `N` defined as `n`.
+fn check_n(image: &Image, src: &Path, n: u32) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.defines.push(("N".into(), n.to_string()));
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// Issue #97: a local GCC clears in part with a call of `memset` for its initialiser
+/// (`{ .total = x }`: the members it does not name), next to a `memset` of a global of more
+/// than 64 KiB, was UNSUPPORTED ("the address of a local object escapes"): the source makes
+/// so long a call a call, and the clear was taken for it.  With 64 KiB it was proved in
+/// seconds, the cost growing with the square of the length.  Every length is now proved, in
+/// milliseconds; a long `memmove` GCC makes a `memcpy` of two distinct objects is that call;
+/// and what a long fill leaves is known after it (GCC folds the reads back to constants).
+/// A fill one byte short, of another byte, over the local or short of it, a clear that misses
+/// a member or runs past the local, a folded value that is not the fill's, and a `memcpy` for
+/// a `memmove` of overlapping blocks (of any length: one the source expands was proved,
+/// modelled as `memmove`) are not proved.
+#[test]
+fn local_cleared_next_to_a_long_fill() {
+    let src = corpus("big_fill.c");
+    let cc = &GCC_M4;
+    if !have(cc) {
+        eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+        return;
+    }
+    for n in [1u32, 4096, 65536, 65537, 1 << 20] {
+        let def = format!("-DN={n}");
+        let t = std::time::Instant::now();
+        let r = check_n(&build(cc, &src, &["-Os", &def]), &src, n);
+        let what = format!("N={n}");
+        assert_eq!(r.funcs.len(), if n > 65536 { 6 } else { 5 }, "{what}\n{}", describe(&r));
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+        }
+        // (Milliseconds each, where 64 KiB took seconds: a generous bound for a loaded machine.)
+        assert!(t.elapsed().as_secs() < 30, "{what}: {:?}", t.elapsed());
+    }
+    let mutants: [(u32, &str, &str, Edit); 11] = [
+        (
+            65537,
+            "run",
+            "the fill is a byte short",
+            Box::new(|f| replace_nth(f, "mov\tr2, #65537", "mov\tr2, #65536", 0)),
+        ),
+        (
+            65537,
+            "run",
+            "the fill is of another byte",
+            Box::new(|f| replace_nth(f, "movs\tr1, #255", "movs\tr1, #254", 0)),
+        ),
+        (
+            65537,
+            "run",
+            "the fill is made over the local",
+            Box::new(|f| replace_nth(f, "ldr\tr0, .L", "add\tr0, sp, #4 @", 0)),
+        ),
+        (
+            4096,
+            "run",
+            "the fill is made over the local",
+            Box::new(|f| replace_nth(f, "ldr\tr0, .L", "add\tr0, sp, #4 @", 0)),
+        ),
+        (
+            65537,
+            "run",
+            "the clear misses the last member",
+            Box::new(|f| replace_nth(f, "movs\tr2, #72", "movs\tr2, #68", 0)),
+        ),
+        (
+            65537,
+            "run",
+            "the clear runs past the local",
+            Box::new(|f| replace_nth(f, "add\tr0, sp, #8", "add\tr0, sp, #12", 0)),
+        ),
+        (
+            65537,
+            "fill_read",
+            "the folded value is not the fill's",
+            Box::new(|f| replace_nth(f, "mov\tr0, #510", "mov\tr0, #508", 0)),
+        ),
+        (
+            65537,
+            "fill_read",
+            "the fill is of another byte than the folded value says",
+            Box::new(|f| replace_nth(f, "movs\tr1, #255", "movs\tr1, #254", 0)),
+        ),
+        (
+            1 << 20,
+            "fill_var",
+            "the folded value is not the fill's",
+            Box::new(|f| replace_nth(f, "movcc\tr0, #171", "movcc\tr0, #170", 0)),
+        ),
+        (
+            65537,
+            "shift",
+            "a memcpy of overlapping blocks",
+            Box::new(|f| replace_nth(f, "memmove", "memcpy", 0)),
+        ),
+        (
+            64,
+            "shift",
+            "a memcpy of overlapping blocks",
+            Box::new(|f| replace_nth(f, "memmove", "memcpy", 0)),
+        ),
+    ];
+    for (n, victim, what, edit) in &mutants {
+        let def = format!("-DN={n}");
+        let image = build_edited(cc, &src, &["-Os", &def], |t| in_function(t, victim, edit));
+        let r = check_n(&image, &src, *n);
+        let f = func(&r, victim);
+        // (A fill over the local hands its address to the library where the source does
+        // not: refused as such, not proved.)
+        let over = what.contains("over the local");
+        assert!(
+            matches!(f.status, Status::Mismatch(_)) || (over && matches!(f.status, Status::Unsupported(_))),
+            "N={n} {victim}: {what}\n{}",
+            describe(&r)
+        );
+    }
+}
