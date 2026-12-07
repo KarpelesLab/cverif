@@ -1711,6 +1711,63 @@ fn pure_call_made_again_before_another() {
     }
 }
 
+/// A pure call the source makes at every round of a loop, which the binary makes once before
+/// it and keeps in a register (issue #76's own reproduction: GCC computes the bound of
+/// `check()`'s loop, which stores nothing, once): the loop relation says the register holds
+/// the value the source's call has.  Proved with GCC (clang walks the string with a pointer
+/// that does not wrap with the `uint8_t` index, which only the loop's termination makes
+/// right, and is not proved).  The bound computed once before a loop that writes a null
+/// character into the string, calls a function that may change it, or stores through a
+/// pointer that may point into it, or the length of another string, or the length less one,
+/// are differences.
+#[test]
+fn pure_call_kept_across_a_loop() {
+    let src = corpus("pin_hoist.c");
+    let mutated = [(1, "count"), (2, "scan"), (3, "req"), (4, "req"), (5, "clear")];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let gcc = cc.name.contains("gcc");
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            // (clang's `count` and `clear` are not checked here: clang tests the first byte
+            // where the source's first round calls `strlen`, and its call after the first
+            // store is compared with that first call of the source, a false difference of
+            // another kind.)
+            let proved: &[&str] = if gcc {
+                &["req", "count", "scan", "clear"]
+            } else {
+                &["scan"]
+            };
+            for name in proved {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {what}\n{}",
+                    describe(&r)
+                );
+            }
+            assert!(
+                !matches!(func(&r, "req").status, Status::Mismatch(_)),
+                "{what}\n{}",
+                describe(&r)
+            );
+            for (n, name) in mutated {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, name).status, Status::Mismatch(_)),
+                    "{name}: {what} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// A `uint8_t` index that gcc -Os keeps in a register it increments without wrapping, using
 /// its low byte (`uxtb`) where it indexes the string: the register's low byte is the index,
 /// its other bits are related to nothing.  Proved; the same code indexing by the whole

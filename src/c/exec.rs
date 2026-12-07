@@ -3378,6 +3378,11 @@ pub struct CExec<'a> {
     /// index of the event and the counts of stores to memory when it returned (world memory,
     /// private objects).
     pure_calls: Vec<(usize, u64, HashMap<T, u64>)>,
+    /// Values of calls of the C library's pure functions this segment starts with (see
+    /// `carry_pure`): name, arguments, value, and the counts of stores to memory when the
+    /// segment started.
+    #[allow(clippy::type_complexity)]
+    pure_carried: Vec<(String, Vec<T>, T, u64, HashMap<T, u64>)>,
     /// The next event is a call of a library function that writes only this range of a local
     /// (see `Event::keeps_world`): (destination, length), with no length for one that writes
     /// from the destination on to at most the end of the local (see `string_into_local`).
@@ -3736,6 +3741,9 @@ pub struct CutSnap {
     /// How many conditions the path condition and the assumptions of the path held at this
     /// arrival (`Ctx::pc`, `Ctx::ub`).
     pub known: (usize, usize),
+    /// The calls of the C library's pure functions whose value a call with the same arguments
+    /// would have here (name, arguments, value): see `CExec::pure_values`.
+    pub pure: Vec<(String, Vec<T>, T)>,
 }
 
 /// An object of dynamic size (a variable-length array, an `alloca` block) of the outermost
@@ -4171,6 +4179,7 @@ impl<'a> CExec<'a> {
             rt_probe: false,
             rt_dirty: Vec::new(),
             pure_calls: Vec::new(),
+            pure_carried: Vec::new(),
             pending_range: None,
             pending_pure: false,
             pending_world: None,
@@ -8011,11 +8020,6 @@ impl<'a> CExec<'a> {
     /// exposed: a pointer to them may be in memory).  No valid pointer to another local can
     /// be formed from the arguments.
     fn pure_again(&self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<T> {
-        let &(last, ..) = self.pure_calls.last()?;
-        // (No other event since the latest pure call, nor between the pure calls searched.)
-        if last + 1 != self.events.len() {
-            return None;
-        }
         let mut read: Vec<T> = self.escaped.clone();
         read.extend(self.mem.exposed.iter().map(|e| e.base));
         for v in vals {
@@ -8025,6 +8029,7 @@ impl<'a> CExec<'a> {
         regions.sort_unstable();
         regions.dedup();
         let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
+        // (No other event since the latest pure call, nor between the pure calls searched.)
         let mut next = self.events.len();
         for (j, stores, private) in self.pure_calls.iter().rev() {
             if j + 1 != next {
@@ -8044,7 +8049,71 @@ impl<'a> CExec<'a> {
                 return ev.ret.map(|r| r.0);
             }
         }
-        None
+        // Every event of the segment is such a call: the values it started with (see
+        // `carry_pure`) on the same terms.
+        if next != 0 {
+            return None;
+        }
+        (self.pure_carried.iter().rev())
+            .find(|(n, args, _, stores, private)| {
+                *stores == self.mem.stores
+                    && regions
+                        .iter()
+                        .all(|r| count(private, r) == count(&self.mem.private_stores, r))
+                    && n == name
+                    && args.len() == vals.len()
+                    && args.iter().zip(vals).all(|(a, b)| *a == b.0)
+            })
+            .map(|c| c.2)
+    }
+
+    /// The value a call of the pure library function `name` with arguments `args` would
+    /// have now, as an earlier call's (see `pure_again`), if there is one.
+    pub(crate) fn pure_now(&self, ctx: &mut Ctx, name: &str, args: &[T]) -> Option<T> {
+        let vals: Vec<(T, bool)> = args.iter().map(|&a| (a, false)).collect();
+        self.pure_again(ctx, name, &vals)
+    }
+
+    /// The calls of pure library functions whose value a call with the same arguments
+    /// would have now (see `pure_again`): name, arguments, value.
+    pub(crate) fn pure_values(&self, ctx: &mut Ctx) -> Vec<(String, Vec<T>, T)> {
+        let mut out: Vec<(String, Vec<T>, T)> = Vec::new();
+        let mut next = self.events.len();
+        let mut calls: Vec<(String, Vec<T>)> = Vec::new();
+        for &(j, ..) in self.pure_calls.iter().rev() {
+            if j + 1 != next {
+                break;
+            }
+            next = j;
+            let ev = &self.events[j];
+            if ev.asm.is_none() {
+                calls.push((ev.name.clone(), ev.args.iter().map(|a| a.0).collect()));
+            }
+        }
+        if next == 0 {
+            calls.extend(self.pure_carried.iter().map(|c| (c.0.clone(), c.1.clone())));
+        }
+        for (name, args) in calls {
+            if out.iter().any(|o| o.0 == name && o.1 == args) {
+                continue;
+            }
+            if let Some(r) = self.pure_now(ctx, &name, &args) {
+                out.push((name, args, r));
+            }
+        }
+        out
+    }
+
+    /// Start the segment knowing that a call of the pure library function `name` with
+    /// arguments `args` over the memory as it is now has the value `ret`: a call the source
+    /// makes with the same arguments before anything it can read is stored to, and with no
+    /// other event before it, is given that value (see `pure_again`).  For the start of a
+    /// loop's step, whose relation says so of the source's state (`verify::loops`, where the
+    /// relation is proved on every arrival, and why that is sound).
+    pub(crate) fn carry_pure(&mut self, name: &str, args: Vec<T>, ret: T) {
+        let counts = (self.mem.stores, self.mem.private_stores.clone());
+        self.pure_carried
+            .push((name.to_string(), args, ret, counts.0, counts.1));
     }
 
     /// Make the event `j` come before the events `k..j`, which then each come one later:
@@ -10017,6 +10086,11 @@ impl<'a> CExec<'a> {
         // (the branch that led here, if it was one of this activation's)
         let depth = self.frames.len();
         let last_br = self.last_br.filter(|_| self.last_br_depth == depth);
+        let pure = if self.pure_calls.is_empty() && self.pure_carried.is_empty() {
+            Vec::new()
+        } else {
+            self.pure_values(ctx)
+        };
         self.cut_snaps.push(CutSnap {
             block: at,
             from: self.came_from,
@@ -10025,6 +10099,7 @@ impl<'a> CExec<'a> {
             nev: self.events.len() as u32,
             dyns,
             known: (ctx.pc.len(), ctx.ub.len()),
+            pure,
         });
         if let Some(st) = &mut self.steer {
             let nev = self.events.len() as u32;

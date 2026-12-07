@@ -723,6 +723,56 @@ impl Chains {
     }
 }
 
+/// A machine location holds the value a call of one of the C library's pure functions
+/// (`c::exec::PURE_LIBRARY`) with these arguments has in the source's state: GCC computes
+/// `strlen(p->pin)` once, before a loop whose source calls it at every round's test
+/// (`for (i = 0; i < strlen(p->pin); i++)` in a loop that stores nothing: KeepKey's
+/// `check_pin_input`), and keeps it in a register.
+///
+/// What the fact says of the source's state is that the function, called there with these
+/// arguments, returns the location's value.  At an arrival it is checked as the source
+/// knows it: the source has a call of the function with these arguments (the same terms)
+/// whose value it would give a call made now (`CExec::pure_now`: nothing the function can
+/// read stored to since, no other event since; the rule by which the source reuses such a
+/// value anywhere, see `c::exec::PURE_LIBRARY`), and that value is the location's.  So at
+/// every arrival of the base case and of every step the call would return the location's
+/// value.  The step starts with the source knowing that the call has that value over the
+/// memory it starts with (`CExec::carry_pure`), which every state the relation admits
+/// satisfies, and reuses it on the same terms as any value of an earlier call: a store to
+/// what the call can read, or another event, ends it, and the source then makes the call.
+/// The arguments are terms that do not move (as an invariant's value), the same at every
+/// arrival, checked as terms.  Like every fact, a guess that the base case and the step must
+/// prove, dropped when an arrival refutes it.  (A binary that computes the value once before
+/// a loop that changes the string is refuted at the arrival after the store: the source's
+/// value is gone, and so is the fact; the loop is not proved, or the binary differs.)
+///
+/// Why this is sound: the relation says of the source's state that the call returns the
+/// location's value.  Every arrival is shown to satisfy it by what the source knows there,
+/// which is sound for the reason any reuse of a pure call's value is (`PURE_LIBRARY`: the
+/// value of an earlier call over memory nothing has been stored to since, as far as the
+/// function can read it, is what the call returns now).  A step's start state satisfies it
+/// by construction, and what the step does with it is only the source's reuse, on the same
+/// terms, of a value the call has in that state; a step's start state in which the call
+/// would return something else is not one the relation admits, and the step need not cover
+/// it.
+///
+/// The binary is given the value too, as a call it made itself (`verify::pure_repeat`: a
+/// call of the function with the same arguments, before it stores anything or models
+/// another routine, returns it), only for arguments that point into world memory (no local
+/// of either side), and only where the two sides' world memories are one at the start of
+/// the step: compared at every arrival with no cell of the binary's left free (the step
+/// starts both from the same unknown memory), or kept as the first arrival's on both sides
+/// where the two were the same writes over the same memory.  Then the binary's call reads
+/// the same bytes as the source's would, and returns the same value: GCC calls
+/// `strlen(p->pin)` again at the head of a second loop, after the first kept it.
+#[derive(Clone, Debug, PartialEq)]
+struct PureFact {
+    name: String,
+    args: Vec<T>,
+    /// The machine location (index into `Cut::m_locs`).
+    m: usize,
+}
+
 #[derive(Clone)]
 struct Cut {
     id: usize,
@@ -773,6 +823,10 @@ struct Cut {
     /// of the compilers' model of the language (`Ctx::model`).
     inputs: Vec<(T, bool)>,
     fail_inputs: BTreeSet<usize>,
+    /// Values of pure library calls the source would reuse, held by machine locations (see
+    /// `PureFact`).
+    pures: Vec<PureFact>,
+    fail_pures: BTreeSet<usize>,
     /// The base case stops the source at the first of its arrivals that agrees with the
     /// machine's first arrival in the value of an induction variable, not after `lead` arrivals.
     sync: bool,
@@ -879,6 +933,7 @@ impl Cut {
             || !self.fail_facts.is_empty()
             || !self.fail_vfacts.is_empty()
             || !self.fail_inputs.is_empty()
+            || !self.fail_pures.is_empty()
             || self.fail_pred
             || self.fail_world
             || self.grew
@@ -895,6 +950,7 @@ impl Cut {
             facts: self.fail_facts.clone(),
             vfacts: self.fail_vfacts.clone(),
             inputs: self.fail_inputs.clone(),
+            pures: self.fail_pures.clone(),
             pred: self.fail_pred,
             world: self.fail_world,
             ct_c: self.ct_fail_c.clone(),
@@ -910,6 +966,7 @@ impl Cut {
             || self.fail_facts.len() > r.facts.len()
             || self.fail_vfacts.len() > r.vfacts.len()
             || self.fail_inputs.len() > r.inputs.len()
+            || self.fail_pures.len() > r.pures.len()
             || self.fail_pred != r.pred
             || self.fail_world != r.world
             || self.ct_fail_c.len() > r.ct_c.len()
@@ -925,6 +982,7 @@ impl Cut {
         self.fail_facts = r.facts;
         self.fail_vfacts = r.vfacts;
         self.fail_inputs = r.inputs;
+        self.fail_pures = r.pures;
         self.fail_pred = r.pred;
         self.fail_world = r.world;
         self.ct_fail_c = r.ct_c;
@@ -941,6 +999,7 @@ struct Refutations {
     facts: BTreeSet<usize>,
     vfacts: BTreeSet<usize>,
     inputs: BTreeSet<usize>,
+    pures: BTreeSet<usize>,
     pred: bool,
     world: bool,
     ct_c: BTreeSet<usize>,
@@ -5039,6 +5098,25 @@ fn build_cut_in(
             .collect(),
         None => vec![false; cv1.len()],
     };
+    // Values of pure calls the source would reuse at both arrivals that a machine location
+    // holds at both (see `PureFact`): the same call, made before the loop or again in it.
+    let mut pures = Vec::new();
+    if let (Some((c2, _)), Some(mv2), None) = (second, &mv2, &job.ct) {
+        for (name, args, r) in &c1.pure {
+            let Some(r2) = c2.pure.iter().find(|x| x.0 == *name && x.1 == *args).map(|x| x.2) else {
+                continue;
+            };
+            for (i, l) in m_locs.iter().enumerate() {
+                if mv1[i] == *r && mv2[i] == r2 && l.width() == ctx.tm.width(*r) && pures.len() < 4 {
+                    pures.push(PureFact {
+                        name: name.clone(),
+                        args: args.clone(),
+                        m: i,
+                    });
+                }
+            }
+        }
+    }
     let world_same = second.is_none_or(|(c2, m2)| {
         same_log(&c1.mem.world, &c2.mem.world)
             && same_log(&m1.mem.world, &m2.mem.world)
@@ -5077,6 +5155,8 @@ fn build_cut_in(
         fail_vfacts: BTreeSet::new(),
         inputs: input_facts(ctx, job, ex, c1),
         fail_inputs: BTreeSet::new(),
+        pures,
+        fail_pures: BTreeSet::new(),
         sync: plan.sync,
         c_steps,
         finish: false,
@@ -6744,6 +6824,23 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.fail_vfacts.insert(k);
         }
     }
+    // (The value the source would give the call here, as it reuses one: see `PureFact`.)
+    for k in 0..cut.pures.len() {
+        if cut.fail_pures.contains(&k) {
+            continue;
+        }
+        let f = &cut.pures[k];
+        let ok = match end.cx.pure_now(ctx, &f.name, &f.args) {
+            Some(v) => (mvals.get(f.m)).is_some_and(|&got| ctx.tm.width(got) == ctx.tm.width(v) && holds(ctx, got, v)),
+            None => false,
+        };
+        if !ok {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    pure {k} refuted: {}", f.name);
+            }
+            cut.fail_pures.insert(k);
+        }
+    }
     for k in 0..cut.inputs.len() {
         let f = cut.inputs[k].0;
         if cut.fail_inputs.contains(&k) {
@@ -7331,6 +7428,28 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             }
         }
     }
+    // The source knows the values of the pure calls the relation gives (see `PureFact`).
+    let pures = (cut.pures.iter())
+        .map(|f| Some((f.name.clone(), f.args.clone(), *mvals.get(f.m)?)))
+        .collect::<Option<Vec<_>>>()?;
+    // And so does the binary, for a call on world memory where the two sides' world memories
+    // are one: where the relation compares them at every arrival and leaves no cell of the
+    // binary's free (the step starts both with the same unknown), or where it keeps the first
+    // arrival's on both sides and the two were the same writes over the same memory there
+    // (see `PureFact`).
+    let one_world = if cut.world_same {
+        same_log(&cut.c_world, &cut.m_world) && cut.c_epoch == cut.m_epoch
+    } else {
+        cut.held.is_empty() && !cut.ct_world
+    };
+    let m_pures = if one_world {
+        (pures.iter())
+            .filter(|f| (f.1.iter()).all(|&a| ctx.address_bases(a).into_iter().all(|b| ctx.region(b).is_none())))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     // The facts about values in force hold in the start state too.
     for &f in &cut.vfacts {
         let c = vfact_cond(ctx, f, &cvals, &mvals);
@@ -7369,6 +7488,8 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 }
             })
             .collect(),
+        pures,
+        m_pures,
     })
 }
 
@@ -9274,6 +9395,15 @@ fn rounds(
                 });
                 changed = true;
             }
+            let dead = std::mem::take(&mut cut.fail_pures);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.pures.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
+                changed = true;
+            }
             let dead = std::mem::take(&mut cut.fail_facts);
             if !dead.is_empty() {
                 let mut k = 0;
@@ -10306,6 +10436,10 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
     }
     for &(f, model) in &cut.inputs {
         eprintln!("  input{} {}", if model { " (model)" } else { "" }, ctx.tm.show(f));
+    }
+    for f in &cut.pures {
+        let args: Vec<String> = f.args.iter().map(|&a| ctx.tm.show(a)).collect();
+        eprintln!("  pure machine {} = {}({})", f.m, f.name, args.join(", "));
     }
 }
 

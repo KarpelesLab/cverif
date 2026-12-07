@@ -5253,6 +5253,11 @@ struct SegInit {
     old: Vec<T>,
     /// Objects of dynamic size live at the start (see `loops::DynCut`).
     dyns: Vec<DynStart>,
+    /// Calls of pure library functions whose values the source knows at the start (name,
+    /// arguments, value: see `loops::PureFact`).
+    pures: Vec<(String, Vec<T>, T)>,
+    /// Those of them the binary knows too (see `loops::PureFact`).
+    m_pures: Vec<(String, Vec<T>, T)>,
 }
 
 /// An object of dynamic size a segment starts with: the source's object, the address of the
@@ -5477,6 +5482,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             let dyn_out = init.dyns.iter().filter(|d| d.exposed).map(|d| d.obj.base);
             cx.set_escaped(init.exposed.iter().map(|e| e.base).chain(dyn_out).collect());
             cx.set_start_dyns(init.dyns.iter().map(|d| d.obj.clone()).collect());
+            for (name, args, r) in &init.pures {
+                cx.carry_pure(name, args.clone(), *r);
+            }
             cx.run_segment(ctx, job.fid, None, init.c_block, &ctl.assume)
         }
     };
@@ -5651,6 +5659,22 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     // Calls of the C library's pure functions the binary made, as matched with the source's
     // (see `pure_repeat`).
     let mut pure_seen: Vec<PureSeen> = Vec::new();
+    // A step starts with the values of pure calls its relation gives (see `loops::PureFact`):
+    // a call the binary makes with the same arguments over the same memory, before any other
+    // routine, returns that value, as one it made itself (see `pure_repeat`).
+    if let Some(init) = ctl.init {
+        for (name, args, r) in &init.m_pures {
+            pure_seen.push(PureSeen {
+                name: name.clone(),
+                args: args.clone(),
+                ret: *r,
+                next: 0,
+                helpers: 0,
+                stores: m.mem.stores,
+                private: m.mem.private_stores.clone(),
+            });
+        }
+    }
     // The source's memory calls (`CExec::inline_mem`) the binary's calls were taken for.
     let mut inline_taken: Vec<usize> = Vec::new();
     let mut esc = Escapes::default();

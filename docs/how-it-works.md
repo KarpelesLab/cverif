@@ -410,9 +410,11 @@ calls does not count), as often as it calls again: GCC turns
 same function with other arguments: GCC calls `strlen(p->pin)` again at the
 head of a loop where the source, having reused the value, calls
 `strlen(matrix)` next (KeepKey's `pin_request`). A binary that computes such a
-value once before a loop whose source reads it at every round (the loop does
-not change the string) is not followed: the remembered value is not carried
-across the loop head, and the function is `BOUNDED`. The first call is compared as a call
+value once before a loop whose source calls it at every round (the loop does
+not change the string: `for (i = 0; i < strlen(p->pin); i++)` in KeepKey's
+`check_pin_input`) is followed as well, by a fact of the loop's relation (see
+[Loops and recursion](#loops-and-recursion)): a register holds the value the
+call would have in the source's state. The first call is compared as a call
 as always; the result then says `the library's strlen: the same length for
 the same unchanged string` among what it rests on. Nothing of the kind is done
 for a function the program defines itself, nor where a store or another call
@@ -797,7 +799,19 @@ binary computes a round ahead in a scratch register, and the value in memory
 of a member the function stores to, which the binary reads again after each
 store through a pointer that may point at it (an emitter's pass and offset,
 after each byte it writes into its buffer).
-Also guessed: an 8- or 16-bit variable held in the low bits of a register whose
+Also guessed: a register that holds the value a call of a pure library
+function (`strlen(p->pin)`, see [Pure library functions called
+again](#pure-library-functions-called-again)) would have in the source's state,
+where the binary computes it once before a loop whose source calls it at every
+round. At every arrival the source must have the call's value at hand, as it
+reuses one anywhere (the same arguments, nothing the function reads stored to
+since, no other event since), and it must be the register's; the step starts
+with the source knowing that value, and reusing it on the same terms, so a
+store into the string or another call in the loop ends it and the source calls
+again. A binary that keeps the length across a loop that writes a null
+character into the string, calls a function that may change it, or stores
+through a pointer that may point into it, is refuted at the arrival after the
+change. Also: an 8- or 16-bit variable held in the low bits of a register whose
 other bits are related to nothing (gcc keeps a `uint8_t` index in a register it
 increments without wrapping, and takes its low byte where it indexes), and,
 where the path explored has no model, a value of at most a byte that the path
