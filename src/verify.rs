@@ -4453,6 +4453,38 @@ fn same_call(ctx: &mut Ctx, m: &Machine, ev: &Event) -> bool {
     ctx.implied_briefly(all)
 }
 
+/// Does world memory as the binary has it now provably differ from the memory the source's
+/// call `ev` sees, at one of the last places the source stored to before it?  Then the call
+/// the binary makes now cannot be compared as the source's `ev`, and where it is one the
+/// binary makes again over unchanged memory, it is taken as that earlier call's value
+/// (`pure_repeat`, sound whatever the source does next) although the arguments are the same:
+/// clang calls `strlen` at the end of every round of `for (i = 0; i < strlen(s); i++)`, also
+/// of those that stored nothing, where the source, which takes those calls as the value of
+/// the one before, makes its next call after a round that stores into the string.  This only
+/// chooses which reading is tried, and only where the other cannot succeed.
+fn not_its_memory(ctx: &mut Ctx, job: &Job, m: &Machine, ev: &Event) -> bool {
+    let env = job.env;
+    let epoch = ev.epoch;
+    if m.mem.epoch != epoch {
+        return false;
+    }
+    let from = ev.writes.len().saturating_sub(16);
+    for w in &ev.writes[from..] {
+        if w.havoc.is_some() || w.guard.is_some() || ctx.region(w.addr).is_some() {
+            continue;
+        }
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let theirs = ctx.read_world(&ev.writes, w.addr, w.size, &mut c_init);
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let ours = ctx.read_world(&m.mem.world, w.addr, w.size, &mut b_init);
+        let other = ctx.tm.ne(theirs, ours);
+        if ctx.implied_briefly(other) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The earlier call whose value a call of `name` the binary makes now is (see `pure_repeat`),
 /// with `helpers` routines modelled so far that were no such call.
 fn pure_repeat_of<'s>(
@@ -4517,6 +4549,81 @@ fn skippable(job: &Job, ev: &Event) -> bool {
         && !ev.returns_twice
         && pure_library(job, &ev.name)
         && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name)
+}
+
+/// Where the binary calls `name` and the source's next event `k` is a call of the same pure
+/// library function that the binary may leave out (see `skippable`), followed (after other
+/// such calls only) by another call of it, `j`, between which the source stored to world
+/// memory: `j` if the binary's world memory is provably the source's at `j` but not at `k`
+/// (every store the source made between the two holds in the binary's memory now, one of them
+/// a value that is not provably what the source's memory held there at `k`); `k` otherwise.
+///
+/// clang makes the first round of `for (i = 0; i < strlen(s); i++)` test `s[0] != 0` instead
+/// of calling `strlen` (the C standard's `strlen(s) > 0`), and makes its first call at the end
+/// of that round, after the round's stores: the call is the source's second one.  Matched with
+/// the first, the memory compared differs, a false difference.  Leaving the first out is
+/// sound for the reason any such call is (`skippable`: the result the source uses is
+/// constrained only by what the standard says of it, and the binary must compute what the
+/// source does for every such value); matching the binary's call with `j` is then the usual
+/// comparison of a call, arguments and memory included.  The choice only decides which of
+/// the two sound readings is tried, and it is made only where the other one cannot succeed
+/// (the memory the source's call at `k` sees is not provably the binary's).  (`expanded`: the
+/// call may be something else, see `skip_pure`.)
+fn skip_stale_pure(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &Machine,
+    events: &[Event],
+    k: usize,
+    name: &str,
+    expanded: bool,
+) -> usize {
+    let Some(ev) = events.get(k) else { return k };
+    if expanded || ev.name != name || !skippable(job, ev) {
+        return k;
+    }
+    let mut j = k + 1;
+    while let Some(e) = events.get(j)
+        && e.name != name
+        && skippable(job, e)
+    {
+        j += 1;
+    }
+    let Some(later) = events.get(j).filter(|e| e.name == name) else {
+        return k;
+    };
+    // The source's log at `j` is the one at `k` with the stores made in between after it.
+    let n = ev.writes.len();
+    if later.epoch != ev.epoch
+        || later.writes.len() <= n
+        || later.writes.len() - n > 16
+        || (ev.writes.iter().zip(&later.writes)).any(|(a, b)| (a.addr, a.size, a.val) != (b.addr, b.size, b.val))
+    {
+        return k;
+    }
+    let env = job.env;
+    let epoch = ev.epoch;
+    let mut differs = false;
+    for w in &later.writes[n..] {
+        if w.havoc.is_some() || w.guard.is_some() || ctx.region(w.addr).is_some() {
+            return k;
+        }
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let before = ctx.read_world(&ev.writes, w.addr, w.size, &mut c_init);
+        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        let after = ctx.read_world(&later.writes, w.addr, w.size, &mut c_init);
+        let mut b_init = image_init(job.image, m.mem.epoch, None);
+        let now = ctx.read_world(&m.mem.world, w.addr, w.size, &mut b_init);
+        let held = ctx.tm.eq(now, after);
+        if !ctx.implied_briefly(held) {
+            return k;
+        }
+        if !differs {
+            let same = ctx.tm.eq(before, after);
+            differs = !ctx.tm.is_true(same) && !ctx.implied_briefly(same);
+        }
+    }
+    if differs { j } else { k }
 }
 
 /// Where the binary calls `name` and the source's next events, from `k`, are calls of pure
@@ -5977,6 +6084,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         .any(|x| x.0 == k && !crate::c::exec::is_local_fill(x.1))
                         || name.starts_with("__")
                         || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
+                    k = skip_stale_pure(ctx, job, &m, &cx.events, k, &name, repeat || expanded);
                     k = skip_pure(job, &cx.events, k, &name, repeat, expanded);
                     // Calls of pure library functions the binary makes in another order (see
                     // `commute_target`).
@@ -6160,7 +6268,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             helper_calls - pure_repeats,
                         ))
                         .is_some()
-                            && !same_call(ctx, &m, ev)
+                            && (!same_call(ctx, &m, ev) || not_its_memory(ctx, job, &m, ev))
                     }
                     _ => true,
                 };
@@ -6590,6 +6698,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         };
                         b = next;
                     }
+                }
+                // (Calls of pure library functions the binary leaves out: see `skippable`.)
+                while cx.events.get(k).is_some_and(|ev| skippable(job, ev)) {
+                    k += 1;
                 }
                 if k != cx.events.len() {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {

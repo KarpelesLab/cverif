@@ -465,6 +465,17 @@ next calls. Not across a store the source makes between them, a call that
 reaches a local, or anything else the path records in between; a binary that
 takes one result for the other is a `MISMATCH`.
 
+The binary may leave out the first of two calls with the same arguments
+between which the source stores into memory: clang tests `s[0] != 0` where the
+first round of `for (i = 0; i < strlen(s); i++)` calls `strlen(s)`, and makes
+its first call at the end of that round, after the round's stores. The binary's
+call is then compared with the source's second call (when the binary's memory
+holds what the source stored between the two, and not provably what the first
+call saw), and the first is left out as above: what the binary computes must be
+what the source computes for every result its facts allow. Likewise a call
+the binary makes again at the end of a round that stored nothing is the value
+of its call before, not the source's next call, whose memory provably differs.
+
 None of these functions writes memory either, and the compiler relies on that
 too: a value it loaded before `strlen(url)` (the pointer `url` itself, read
 from a global) is used after the call, where the source reads it again. A call

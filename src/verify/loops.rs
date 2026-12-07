@@ -9994,6 +9994,31 @@ fn loop_pairs_scored(
                     pairs.push((score + 2 * (lead - 1), pair));
                     break;
                 }
+                // The binary's first arrival one event short of the source's, every other with
+                // the same events: the source's first round makes a call the binary leaves out
+                // (clang tests `s[0] != 0` where the first round of `for (i = 0; i <
+                // strlen(s); i++)` calls `strlen`, see `verify::skippable`).  Only an order of
+                // trial: the segments check that what is left out may be.
+                if !pairs.last().is_some_and(|p| p.1.block == block && p.1.pc == pc)
+                    && nc >= 2
+                    && m_ev.len() >= 2
+                    && c_ev[0] == m_ev[0] + 1
+                    && c_ev[1..].iter().zip(&m_ev[1..]).all(|(a, b)| a == b)
+                {
+                    let pair = Pair {
+                        block,
+                        pc,
+                        lead: 1,
+                        ratio: 1,
+                        sync: false,
+                    };
+                    let score = nc.abs_diff(nm) * 4
+                        + 6 * usize::from(out_of_step(ctx, &mut prover, ex, (block, pc, 1)))
+                        + order
+                        + 3 * usize::from(!is_back)
+                        + 12;
+                    pairs.push((score, pair));
+                }
             }
             // (At the target of a backward jump only, as for the other unrolled pairings: a
             // block boundary inside the unrolled body passes the same counts and would crowd

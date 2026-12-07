@@ -1847,6 +1847,11 @@ fn pure_call_made_again_before_another() {
 /// character into the string, calls a function that may change it, or stores through a
 /// pointer that may point into it, or the length of another string, or the length less one,
 /// are differences.
+///
+/// clang tests `s[0] != 0` where the source's first round calls `strlen(s)`, and makes its
+/// first call at the end of the first round, after its stores: the source's call left out,
+/// the binary's is the source's second, and `count` and `clear` are proved.  The same code
+/// testing `s[1]`, or leaving out the call of `touch` (not a pure function), is not.
 #[test]
 fn pure_call_kept_across_a_loop() {
     let src = corpus("pin_hoist.c");
@@ -1860,14 +1865,10 @@ fn pure_call_kept_across_a_loop() {
         for opt in ["-Os", "-O2"] {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = check(&build(cc, &src, &[opt]), &src);
-            // (clang's `count` and `clear` are not checked here: clang tests the first byte
-            // where the source's first round calls `strlen`, and its call after the first
-            // store is compared with that first call of the source, a false difference of
-            // another kind.)
             let proved: &[&str] = if gcc {
                 &["req", "count", "scan", "clear"]
             } else {
-                &["scan"]
+                &["count", "scan", "clear"]
             };
             for name in proved {
                 assert_eq!(
@@ -1890,6 +1891,28 @@ fn pure_call_kept_across_a_loop() {
                     "{name}: {what} mutant {n}\n{}",
                     describe(&r)
                 );
+            }
+            if !gcc {
+                // (clang's text of a function runs from its label to `.Lfunc_end`.)
+                let in_fn = |t: &str, name: &str, from: &str, to: &str| {
+                    let start = t.find(&format!("\n{name}:")).expect("function") + 1;
+                    let end = start + t[start..].find(".Lfunc_end").expect("end of function");
+                    let body = t[start..end].replacen(from, to, 1);
+                    format!("{}{body}{}", &t[..start], &t[end..])
+                };
+                let edits = [
+                    ("count", "\tldrb\tr0, [r0]\n", "\tldrb\tr0, [r0, #1]\n"),
+                    ("scan", "\tbl\ttouch\n", "\tmov\tr8, r8\n"),
+                ];
+                for (name, from, to) in edits {
+                    let image = build_edited(cc, &src, &[opt], |t| in_fn(t, name, from, to));
+                    let r = check(&image, &src);
+                    assert!(
+                        matches!(func(&r, name).status, Status::Mismatch(_)),
+                        "{name}: {what} edited\n{}",
+                        describe(&r)
+                    );
+                }
             }
         }
     }
