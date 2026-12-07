@@ -3228,6 +3228,37 @@ fn esc_name(k: usize, name: &str, off: u32, n: u8) -> String {
     }
 }
 
+/// Most steps forward `CExec::forward` remembers.
+const MAX_FORWARD: usize = 16;
+
+/// Most pieces of world memory `CExec::world_outside` keeps across a copy into the world.
+const MAX_OUTSIDE: usize = 32;
+
+/// What the `size` bytes at `a` hold after a call of `memcpy`, `memmove` or `memset` that
+/// writes the range [dst, dst + n), given what they held before it (`before`) and what
+/// memory after the call holds there (`after`): each byte the range covers is `after`'s,
+/// every other one `before`'s.  The test is exact for every value of the operands (none is
+/// assumed): the byte at `x` is in the range when `x - dst < n`, addresses taken modulo 2^32
+/// as the range is (an empty range covers nothing).  See `CExec::world_outside`.
+pub(crate) fn outside_value(ctx: &mut Ctx, a: T, size: u8, before: T, after: T, dst: T, n: T) -> T {
+    let dst = ctx.tm.resize(dst, 32, false);
+    let n = ctx.tm.resize(n, 32, false);
+    let mut v: Option<T> = None;
+    for i in 0..size {
+        let x = ctx.tm.add_const(a, i as u64);
+        let d = ctx.tm.sub(x, dst);
+        let hit = ctx.tm.ult(d, n);
+        let b0 = ctx.tm.extract(before, i * 8, 8);
+        let b1 = ctx.tm.extract(after, i * 8, 8);
+        let b = ctx.tm.ite(hit, b1, b0);
+        v = Some(match v {
+            None => b,
+            Some(lo) => ctx.tm.concat(b, lo),
+        });
+    }
+    v.expect("a piece of at least one byte")
+}
+
 /// Accesses remembered per path for the aliasing rules.
 const MAX_ACCESSES: usize = 96;
 
@@ -3294,6 +3325,14 @@ pub struct CExec<'a> {
     /// The next event is a call of `memcpy`, `memmove` or `memset` whose destination is
     /// not in a local (see `world_copy`): (destination, length).
     pending_world: Option<(T, T)>,
+    /// Pointers formed on this path by a step forward of a constant from another (`p + 3`,
+    /// `&p->m`): (the operand, the result), the most recent `MAX_FORWARD`.  Pointer
+    /// arithmetic stays within an object that does not wrap around the end of the address
+    /// space (C11 6.5.6p8, see `no_wrap`), so the result lies above the operand (a step of
+    /// PTRDIFF_MAX bytes or more leaves every object, whatever is assumed of it); that is
+    /// assumed, as a condition for defined behaviour, only where a copy into the world needs
+    /// it (see `world_outside`), not at every step, where the solver would carry it.
+    forward: Vec<(T, T)>,
     /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
     /// the memory effect they are, instead of events: (number of events made before it,
     /// name, length).
@@ -4049,6 +4088,7 @@ impl<'a> CExec<'a> {
             pending_range: None,
             pending_pure: false,
             pending_world: None,
+            forward: Vec::new(),
             inline_mem: Vec::new(),
             rt_snaps: Vec::new(),
             rt_locals: Vec::new(),
@@ -5469,6 +5509,16 @@ impl<'a> CExec<'a> {
                     (Ok((a, _)), Some((x, root))) if *a == x => Some(root),
                     _ => None,
                 };
+                // The member lies at or above `p`, in its object or one past its end
+                // (C11 6.7.2.1p15: members are at increasing addresses from the start of the
+                // structure; see `forward`).
+                if let (Ok((a, _)), Some(root)) = (&r, root)
+                    && ctx.region(root).is_none()
+                    && ctx.tm.as_const(root).is_none()
+                    && ctx.tm.const_diff(*a, root).is_some_and(|d| (1..1 << 31).contains(&d))
+                {
+                    self.note_forward(root, *a);
+                }
                 (self.ptr_root, self.access_root) = (root, None);
                 r
             }
@@ -5581,12 +5631,18 @@ impl<'a> CExec<'a> {
                     && (c as u32 as i32) < 0
                 {
                     // A step back stays below the pointer: `--s` does not pass address zero
-                    // and come out above `s`.  (The same holds of a step forward, which is
-                    // left out: it is everywhere, and nothing was seen to need it.)
+                    // and come out above `s`.
                     let ok = ctx.tm.ule(sum, pv);
                     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                         ctx.ub.push(ok);
                     }
+                } else if forming
+                    && let Some(c) = ctx.tm.as_const(iv)
+                    && ctx.region(pv).is_none()
+                    && (c as u32 as i32) > 0
+                {
+                    // So does a step forward stay above it (see `forward`).
+                    self.note_forward(pv, sum);
                 }
                 Ok((sum, bounds))
             }
@@ -6300,6 +6356,7 @@ impl<'a> CExec<'a> {
                         fp: Default::default(),
                         keeps_world: false,
                         kept: Vec::new(),
+                        outside: Vec::new(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -6351,6 +6408,7 @@ impl<'a> CExec<'a> {
                 fp: Default::default(),
                 keeps_world: false,
                 kept: Vec::new(),
+                outside: Vec::new(),
             });
             ret.map(|r| r.0)
         };
@@ -7393,6 +7451,16 @@ impl<'a> CExec<'a> {
                     // Into memory of the world: what it cannot reach keeps its value (see
                     // `world_copy`).
                     self.pending_world = Some((vals[0].0, vals[2].0));
+                    // A destination formed by a step forward lies above its operand (see
+                    // `forward`): `memcpy(p + 3, s, n)` cannot reach `p[0]`.
+                    let dst = vals[0].0;
+                    let found: Vec<T> = (self.forward.iter()).filter(|f| f.1 == dst).map(|f| f.0).collect();
+                    for root in found {
+                        let ok = ctx.tm.ule(root, dst);
+                        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                            ctx.ub.push(ok);
+                        }
+                    }
                 }
                 // Of a character argument the C library converts, only the byte it is
                 // converted to is compared (see `byte_arg`).
@@ -8080,6 +8148,13 @@ impl<'a> CExec<'a> {
             Some((dst, n)) => self.world_copy(ctx, dst, n),
             None => Vec::new(),
         };
+        // And what this path stored in world memory, with its values now (see
+        // `world_outside`).
+        let outside = match self.pending_world {
+            Some(_) => self.world_outside(ctx),
+            None => Vec::new(),
+        };
+        let dst_n = self.pending_world;
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.pending_world = None;
         // A library function that writes only a local, or nothing at all: world memory is
@@ -8106,10 +8181,21 @@ impl<'a> CExec<'a> {
             fp: std::mem::take(&mut self.pending_fp),
             keeps_world,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
+            outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
         });
         if !keeps_world {
             // The callee may have changed any world memory.
             self.mem.epoch += 1;
+            // But for the bytes outside the range a copy or fill writes.
+            if let Some((dst, n)) = dst_n {
+                let loads = self.loads;
+                for (a, size, v, float) in outside {
+                    let after = self.read(ctx, a, size);
+                    let v = outside_value(ctx, a, size, v, after, dst, n);
+                    ctx.mem_write_typed(&mut self.mem, a, size, v, float);
+                }
+                self.loads = loads;
+            }
             // But for what it cannot reach.
             for (a, n, v) in kept {
                 ctx.mem_write(&mut self.mem, a, n, v);
@@ -8443,6 +8529,60 @@ impl<'a> CExec<'a> {
                 }
             }
         }
+        out
+    }
+
+    /// Remember that `to` was formed from `from` by a step forward (see `forward`).
+    fn note_forward(&mut self, from: T, to: T) {
+        if self.forward.contains(&(from, to)) {
+            return;
+        }
+        if self.forward.len() >= MAX_FORWARD {
+            self.forward.remove(0);
+        }
+        self.forward.push((from, to));
+    }
+
+    /// The pieces of world memory this path stored to since the last call that may have
+    /// changed all of it, before a call of `memcpy`, `memmove` or `memset` into memory of
+    /// the world (see `pending_world`), with their values now: (address, size, value,
+    /// stored as a floating-point type).  After the call, each byte of them holds that value
+    /// unless it is in the destination range (see `outside_value`).
+    ///
+    /// Sound because these functions write exactly the bytes [dst, dst + n) (C11 7.24.2.1,
+    /// 7.24.2.2, 7.24.6.1) and call no function of the program (`pending_world` is set for
+    /// the library's functions of a hosted program only): every other byte of memory holds
+    /// after the call what it held before it.  The test of overlap is exact for every value
+    /// of `dst` and `n` (none is assumed): a byte that may be in the range for some of
+    /// them reads, for those, memory after the call, an unknown both sides share, as every
+    /// byte did before this rule.  The binary keeps its own contents of the same pieces
+    /// under the same test (`verify`), which is as true of its call as of the source's.
+    /// Only plain stores of world memory are kept (not one through a pointer that may
+    /// point into a local made reachable from outside: the local's bytes are what `escapes`
+    /// says), and at most `MAX_OUTSIDE` of them, the most recent: the others are read from
+    /// memory after the call, which is never wrong.
+    fn world_outside(&mut self, ctx: &mut Ctx) -> Vec<(T, u8, T, bool)> {
+        let mut pieces: Vec<(T, u8, bool)> = Vec::new();
+        for w in self.mem.world.iter().rev() {
+            if pieces.len() >= MAX_OUTSIDE {
+                break;
+            }
+            if w.havoc.is_some()
+                || w.guard.is_some()
+                || ctx.region(w.addr).is_some()
+                || pieces.iter().any(|p| p.0 == w.addr && p.1 == w.size)
+                || self.mem.exposed.iter().any(|e| ctx.may_point_into(w.addr, e))
+            {
+                continue;
+            }
+            pieces.push((w.addr, w.size, w.float));
+        }
+        pieces.reverse();
+        let loads = self.loads;
+        let out = (pieces.into_iter())
+            .map(|(a, size, float)| (a, size, self.read(ctx, a, size), float))
+            .collect();
+        self.loads = loads;
         out
     }
 

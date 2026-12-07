@@ -459,6 +459,18 @@ GCC drops a store to them (`b[4] = 0` before `strncpy(b + 4, s, 8)`); for a
 constant offset and length only, and not for `memmove`, which may read them. A
 byte next to the range is compared as before.
 
+Where the destination is in memory of the world, what the function stored
+there before the call keeps its value after it byte by byte, but for the bytes
+the range `[dst, dst + n)` covers, which become memory after the call; the
+test is made for every value of `dst` and `n`, not assumed. Pointer arithmetic
+stays within an object that does not wrap around the end of the address space,
+so `p + 3` and `&p->data` lie above `p`: a header stored before its payload is
+copied after it (`u->len = 3 + n; memcpy(u->url, s, n)`, KeepKey's
+`webusb_control_vendor_request`) keeps its bytes, which the compiler holds in a
+register. A copy that may reach the stored byte (from it, below it, through
+another pointer) leaves it unknown, and a binary that keeps it is a
+`MISMATCH`.
+
 A string literal copied, or formatted alone, is the memory effect it is in a
 hosted program, as a `memcpy` of a known length is: `strcpy(d, "abc")`,
 `sprintf(d, "%s", "abc")` and `snprintf(d, n, "abc")` with a constant `n` write

@@ -6233,8 +6233,29 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             ctx.mem_read(&m.mem, a, n, &mut init)
                         })
                         .collect();
+                    // So do the bytes the source stored outside the range a copy or fill
+                    // writes (see `CExec::world_outside`): the binary's own contents there,
+                    // under the same test of overlap, which its call obeys as the source's
+                    // does.  (Not where the store may land in a local the binary exposed:
+                    // memory after the call is read there, which is never wrong.)
+                    let mut outside: Vec<(T, u8, T)> = Vec::new();
+                    for &(a, n) in &ev.outside {
+                        if m.mem.exposed.iter().any(|e| ctx.may_point_into(a, e)) {
+                            continue;
+                        }
+                        let mut init = image_init(job.image, m.mem.epoch, None);
+                        outside.push((a, n, ctx.mem_read(&m.mem, a, n, &mut init)));
+                    }
                     m.mem.world.clear();
                     m.mem.epoch = ev.epoch + 1;
+                    if let [(dst, _), _, (len, _), ..] = ev.args[..] {
+                        for (a, n, v) in outside {
+                            let mut init = image_init(job.image, m.mem.epoch, None);
+                            let after = ctx.mem_read(&m.mem, a, n, &mut init);
+                            let v = crate::c::exec::outside_value(ctx, a, n, v, after, dst, len);
+                            ctx.mem_write(&mut m.mem, a, n, v);
+                        }
+                    }
                     for (&(a, n), v) in ev.kept.iter().zip(kept) {
                         ctx.mem_write(&mut m.mem, a, n, v);
                     }

@@ -1252,6 +1252,71 @@ fn copy_into_part_of_a_local() {
     }
 }
 
+/// Issue #77: a store into an object, then a `memcpy` or `memset` into a later part of it,
+/// into another object, or over part of a stored word, then a read of the stored bytes: the
+/// copy writes its destination range only, and the compiler keeps the stored value in a
+/// register (KeepKey's `webusb_control_vendor_request` fills a header, then copies its
+/// payload after it).  Proved; a binary that loses the store (returns the byte from before
+/// it, or 0), keeps a value across a copy that may overwrite it (one that starts at it,
+/// below it, anywhere, or covers it), or returns another byte of the word is a difference.
+#[test]
+fn store_kept_across_a_copy_after_it() {
+    let src = corpus("copy_after_store.c");
+    let all = [
+        "cp_above",
+        "cp_other",
+        "set_above",
+        "hdr",
+        "cp_at",
+        "cp_below",
+        "cp_anywhere",
+        "set_below",
+        "cp_fixed",
+        "cp_covers",
+        "cp_word",
+    ];
+    let mutants = [
+        (1, "cp_above"),
+        (2, "set_above"),
+        (3, "hdr"),
+        (4, "hdr"),
+        (5, "cp_at"),
+        (6, "cp_below"),
+        (7, "cp_anywhere"),
+        (8, "set_below"),
+        (9, "cp_covers"),
+        (10, "cp_word"),
+    ];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=0"]), &src);
+            for name in all {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {opt} {name}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {opt} mutant {n}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// trezor-crypto's bn_is_less (-O3, the stack protector): a comparison computed as a value
 /// per limb, which GCC makes predicated moves, one path each way for each of them, when
 /// merging the predicated instructions joins them all.  A wrong comparison is not proved.

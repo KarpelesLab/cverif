@@ -3859,6 +3859,12 @@ pub struct Event {
     /// address is never taken): (address, size) of each piece, which both sides hold after
     /// the call as they did before it.
     pub kept: Vec<(T, u8)>,
+    /// World memory the source stored to before a call of `memcpy`, `memmove` or `memset`
+    /// into memory of the world (see `CExec::world_outside`): (address, size) of each piece,
+    /// every byte of which each side holds after the call as it did before it unless the byte
+    /// is in the destination range [`args[0]`, `args[0]` + `args[2]`), where it reads memory
+    /// after the call.
+    pub outside: Vec<(T, u8)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.
