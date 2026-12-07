@@ -3582,6 +3582,9 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
             align: align.clamp(1, 8),
             name,
         };
+        if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+            eprintln!("    pointed: source {i} at frame {at} by machine {mi}");
+        }
         cut.pointed.push((e, mi, i));
     }
 }
@@ -6003,13 +6006,22 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     // (carried as visible to external code from now on, the machine location
                     // paired again: see `note_pointed`)
                     let (e, mi, ci) = cut.pointed.remove(k);
-                    let rel = Cand::Rel(ci, View::Same);
-                    if !cut.m_locs[mi]
-                        .cands
-                        .iter()
-                        .any(|c| matches!(c, Cand::Rel(j, View::Same) if *j == ci))
-                    {
-                        cut.m_locs[mi].cands.push(rel);
+                    // (and every other location of the source that holds the same address
+                    // here and that nothing ties to the binary either: the copy a function
+                    // the source follows inline was passed, `needle` of `find_subbytes` for
+                    // `needle` of its caller.  Guesses like the first, checked at every
+                    // arrival.)
+                    let same: Vec<usize> = (0..cut.c_locs.len())
+                        .filter(|&j| j == ci || (cvals[j] == cvals[ci] && cut.c_locs[j].cands.is_empty()))
+                        .collect();
+                    for j in same {
+                        if !cut.m_locs[mi]
+                            .cands
+                            .iter()
+                            .any(|c| matches!(c, Cand::Rel(x, View::Same) if *x == j))
+                        {
+                            cut.m_locs[mi].cands.push(Cand::Rel(j, View::Same));
+                        }
                     }
                     expose_at_arrival(cut, job.regs[13], e);
                     return Ok(());
