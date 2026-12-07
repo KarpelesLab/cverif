@@ -4302,8 +4302,12 @@ fn write_only_static() {
     let keep = |t: &str| t.to_string();
     let unlocated = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Unsupported(m) if m.contains("could not be located"));
     for cc in [&GCC_M0, &GCC_M4, &CLANG_M0] {
-        if !have(cc) {
-            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+        // Every build is linked with arm-none-eabi-gcc (and its libgcc), clang's too.
+        if !have(cc) || !have(&GCC_M0) {
+            eprintln!(
+                "skipping {} {:?}: not available, or no arm-none-eabi-gcc to link with",
+                cc.name, cc.flags
+            );
             continue;
         }
         let clang = cc.name == "clang";
