@@ -256,8 +256,8 @@ The cost is CPU time, not the outcome: the work budget counts the same units wit
 and without certification, so the statuses are the same. Over the test suites
 `e2e`, `realworld`, `loops`, `bindiff` and `float`, certification adds about 12%
 CPU time (2% to 19% per suite), split between writing the proof in the solver
-and checking it; the worst single function seen, a path-heavy loop whose queries
-are decided in throw-away solvers, takes about 20% more.
+and checking it; the worst single function seen, a path-heavy loop, takes about
+20% more.
 
 ## Keeping proofs between runs: `--cache`
 

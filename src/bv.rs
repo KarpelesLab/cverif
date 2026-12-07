@@ -251,8 +251,6 @@ pub struct Prover {
     /// The remainder bits and the divisor-is-not-zero literal of each quotient translated
     /// (see `udiv_rem`, `quotient_times_divisor`).
     rems: FxHashMap<T, (Vec<Lit>, Lit)>,
-    /// A throw-away prover for one query (never delegates further).
-    scratch: bool,
     /// Skip the candidate shortcut (`CVERIF_NO_CANDIDATES`; for measurements).
     no_candidates: bool,
     checked: bool,
@@ -261,14 +259,14 @@ pub struct Prover {
     checker: Option<Box<crate::certify::Checker>>,
     /// Certification statistics and the first failure.
     pub cert: CertStats,
-    /// Limit on all propagations, scratch solvers included.
+    /// Limit on all propagations, those of provers used in this one's place included (see
+    /// `absorb`).
     prop_limit: u64,
-    /// Queries decided in a scratch solver, and the effort spent there.
+    /// Always 0: queries are no longer decided in scratch solvers (see `decide`).
     pub scratch_queries: u64,
+    /// The effort of provers used for a while in this one's place (see `absorb`).
     extra_conflicts: u64,
     extra_props: u64,
-    /// The last scratch prover, kept for its memory (see `Prover::rebuilt`).
-    spare: Option<Box<Prover>>,
     /// The terms visited by the walk in progress (see `Marks`).
     marks: Marks,
     /// Where the bytes of `rom` are (see `RomIndex`).
@@ -428,34 +426,6 @@ impl Prover {
         Self::build_on(Solver::new(), checked, certify)
     }
 
-    /// A prover in the state of `build(checked, certify)`, made from `old`'s memory: its
-    /// solver's buffers and its tables are emptied and kept with their capacity (see
-    /// `Solver::recycled`).  Nothing else is carried over: what it answers, and the effort
-    /// it counts, are those of a new prover.  (The tables are only looked up, never walked
-    /// in an order that their capacity could change.)
-    fn rebuilt(old: Prover, checked: bool, certify: bool) -> Prover {
-        let mut p = Self::build_on(Solver::recycled(old.sat), checked, certify);
-        macro_rules! keep {
-            ($($f:ident),*) => {$({
-                let mut v = old.$f;
-                v.clear();
-                p.$f = v;
-            })*};
-        }
-        keep!(
-            bits, and_cache, xor_cache, sum_cache, circ, rec, syms, load_index, fps, cache, ne_cache, proved
-        );
-        // (Its stamps are kept: a new epoch empties the set.)
-        p.marks = old.marks;
-        p.ranges = old.ranges;
-        p.ranges.clear();
-        let (mut vars, mut terms) = old.rec_spare;
-        vars.clear();
-        terms.clear();
-        p.rec_spare = (vars, terms);
-        p
-    }
-
     fn build_on(mut sat: Solver, checked: bool, certify: bool) -> Prover {
         if checked {
             sat.enable_checking();
@@ -507,7 +477,6 @@ impl Prover {
             pinning: false,
             fixing: false,
             rems: FxHashMap::default(),
-            scratch: false,
             no_candidates: env_flag(&NO_CANDIDATES, "CVERIF_NO_CANDIDATES"),
             checked,
             checker: certify.then(Default::default),
@@ -517,7 +486,6 @@ impl Prover {
             extra_conflicts: 0,
             extra_props: 0,
             sat_calls: 0,
-            spare: None,
             marks: Marks::default(),
             rom_index: RomIndex::default(),
         }
@@ -1920,7 +1888,7 @@ impl Prover {
         }
         let (key, goal) = asked;
         // A goal proved before from some of these assumptions (see `proved`).
-        let reuse = self.checker.is_none() && !self.scratch;
+        let reuse = self.checker.is_none();
         if reuse
             && self
                 .proved
@@ -1968,53 +1936,24 @@ impl Prover {
                 return Verdict::Proved;
             }
         }
-        let mut cone = 0usize;
-        if !self.scratch
-            && !self.no_candidates
-            && let Some(env) = self.try_candidates(tm, &key, goal, &mut cone)
+        if !self.no_candidates
+            && let Some(env) = self.try_candidates(tm, &key, goal)
         {
             self.cand_hits += 1;
             let v = Verdict::Refuted(Box::new(env));
             self.cache.insert((key, goal), v.clone());
             return v;
         }
-        if !self.scratch
-            && let Some(v) = self.pinned_hard_inputs(tm, &key, goal)
-        {
+        if let Some(v) = self.pinned_hard_inputs(tm, &key, goal) {
             self.cache.insert((key, goal), v.clone());
             return v;
         }
-        // The solver holds the circuits of every term blasted so far, and a query pays for
-        // propagating through all of them.  When this query's cone is a small part of that,
-        // decide it in a scratch solver holding the cone alone.
-        let vars = self.sat.num_vars() as usize;
-        if !self.scratch && vars > 20_000 && cone.saturating_mul(3) < vars {
-            let mut sub = match self.spare.take() {
-                Some(old) => Box::new(Prover::rebuilt(*old, self.checked, self.checker.is_some())),
-                None => Box::new(Prover::build(self.checked, self.checker.is_some())),
-            };
-            sub.scratch = true;
-            sub.rom = std::mem::take(&mut self.rom);
-            sub.budget = self.budget;
-            let spent = self.counters().3;
-            sub.sat.prop_limit = self.prop_limit.saturating_sub(spent);
-            sub.sat.deadline = self.sat.deadline;
-            let v = sub.prove(tm, &key, goal);
-            self.last_core = sub.last_core.take();
-            self.rom = std::mem::take(&mut sub.rom);
-            let (c, _, p) = sub.sat.stats();
-            self.extra_conflicts += c;
-            self.extra_props += p;
-            self.sat_calls += sub.sat_calls;
-            self.cert.add(&sub.cert);
-            self.scratch_queries += 1;
-            self.spare = Some(sub);
-            if let Verdict::Refuted(env) = &v {
-                self.remember((**env).clone());
-            }
-            self.cache.insert((key, goal), v.clone());
-            return v;
-        }
+        // (Every query is decided in this solver, on the circuits of its own terms (see
+        // `focus_vars` below), not in a solver of its own holding them alone: the clauses
+        // learnt about circuits shared with earlier queries are kept and serve again.  A
+        // throw-away solver per query, used where a query's cone was a small part of the
+        // solver, had to find again by conflicts what this one had learnt, six times as many
+        // on the satisfiable ones; MicroPython's qstr_from_strn took a third more work.)
         let mut lits = Vec::with_capacity(key.len() + 1);
         for &a in &key {
             lits.push(self.blast_lit(tm, a));
@@ -2030,10 +1969,8 @@ impl Prover {
         }
         let t0 = std::time::Instant::now();
         let c0 = self.sat.stats();
-        if !self.scratch {
-            // The main solver's share of the budget is what the scratch solvers left.
-            self.sat.prop_limit = self.prop_limit.saturating_sub(self.extra_props);
-        }
+        // (The share of the budget left by provers used in this one's place.)
+        self.sat.prop_limit = self.prop_limit.saturating_sub(self.extra_props);
         let mut rounds = 0;
         let mut fp_rounds = 0;
         // Solve on the circuits of the query's own terms (see `focus_vars`) when they are a
@@ -2043,7 +1980,7 @@ impl Prover {
         // proof (`Solver::solve_focused`); a model is partial, and a counterexample only
         // once evaluation confirms it (see `genuine`), otherwise the query is decided again
         // on every clause.
-        let mut focus = if self.scratch || no_focus() {
+        let mut focus = if no_focus() {
             None
         } else {
             self.focus_vars(tm, &key, goal)
@@ -2560,7 +2497,7 @@ impl Prover {
     /// not.  Such an assignment is a genuine counterexample: terms are evaluated with their
     /// exact semantics, memory is a function of (snapshot, address) by construction, and
     /// bytes read from read-only memory are forced to the image's contents.
-    fn try_candidates(&mut self, tm: &Terms, assumptions: &[T], goal: T, cone: &mut usize) -> Option<Env> {
+    fn try_candidates(&mut self, tm: &Terms, assumptions: &[T], goal: T) -> Option<Env> {
         // Symbols and loads in the cone of the query.
         self.marks.start(tm.len());
         let mut seen = 0usize;
@@ -2568,37 +2505,25 @@ impl Prover {
         stack.push(goal);
         let mut syms: Vec<(u32, u8)> = Vec::new();
         let mut loads: Vec<(T, u32, T)> = Vec::new();
-        let mut size = 0usize;
         let mut hard = 0usize;
         while let Some(t) = stack.pop() {
             if !self.marks.insert(t) {
                 continue;
             }
             seen += 1;
-            let w = tm.width(t) as usize;
             match tm.node(t) {
                 Node::Sym(id) => syms.push((*id, tm.width(t))),
                 Node::Load(m, a) => loads.push((t, *m, *a)),
                 _ => {}
             }
-            // Rough number of solver variables this term's circuit takes.
             if matches!(tm.node(t), Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..)) {
                 hard += 1;
             }
-            size += match tm.node(t) {
-                Node::Mul(..) | Node::UDiv(..) | Node::SDiv(..) => 2 * w * w,
-                Node::Shl(..) | Node::LShr(..) | Node::AShr(..) => 6 * w,
-                Node::Sum(ts, _) => 2 * w * ts.len(),
-                Node::Load(..) => 16 * w,
-                _ => w,
-            };
             Self::push_children(tm.node(t), &mut stack);
             if seen > 200_000 {
-                *cone = usize::MAX;
                 return None;
             }
         }
-        *cone = size;
         let rom = std::mem::take(&mut self.rom);
         self.rom_index.refresh(&rom);
         let index = &self.rom_index;
@@ -3002,7 +2927,6 @@ impl Prover {
         fresh.cache.retain(|_, v| !matches!(v, Verdict::Unknown));
         fresh.absorb(self);
         fresh.set_limits(self.prop_limit, self.sat.deadline);
-        fresh.spare = self.spare.take();
         *self = fresh;
     }
 

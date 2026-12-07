@@ -151,25 +151,24 @@ impl std::ops::DerefMut for WatchList {
 }
 
 impl WatchList {
-    /// Add `w` at the end.  A list that outgrows its inline room moves to a buffer of
-    /// `spare` (empty buffers of earlier lists, see `Solver::recycled`) if there is one.
+    /// Add `w` at the end.  A list that outgrows its inline room moves to the heap.
     #[inline(always)]
-    fn push(&mut self, w: Watcher, spare: &mut Vec<Vec<Watcher>>) {
+    fn push(&mut self, w: Watcher) {
         match self {
             WatchList::Inline(n, a) if (*n as usize) < INLINE_WATCHERS => {
                 a[*n as usize] = w;
                 *n += 1;
             }
             WatchList::Heap(v) => v.push(w),
-            WatchList::Inline(..) => self.spill(w, spare),
+            WatchList::Inline(..) => self.spill(w),
         }
     }
 
     /// `push` to a full inline list.
     #[inline(never)]
-    fn spill(&mut self, w: Watcher, spare: &mut Vec<Vec<Watcher>>) {
+    fn spill(&mut self, w: Watcher) {
         if let WatchList::Inline(_, a) = self {
-            let mut v = spare.pop().unwrap_or_else(|| Vec::with_capacity(2 * INLINE_WATCHERS));
+            let mut v = Vec::with_capacity(2 * INLINE_WATCHERS);
             v.extend_from_slice(a);
             v.push(w);
             *self = WatchList::Heap(v);
@@ -419,9 +418,6 @@ pub struct Solver {
     learnt_buf: Vec<Lit>,
     stack: Vec<Lit>,
     toclear: Vec<Lit>,
-    /// Empty buffers of watch lists, kept from an earlier solver (see `recycled`) for the
-    /// lists that outgrow their inline room.
-    spare_lists: Vec<Vec<Watcher>>,
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
     model: Vec<bool>,
@@ -477,7 +473,6 @@ impl Solver {
             learnt_buf: Vec::new(),
             stack: Vec::new(),
             toclear: Vec::new(),
-            spare_lists: Vec::new(),
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
             model: Vec::new(),
@@ -505,42 +500,6 @@ impl Solver {
             simp_next_props: 0,
             always_gc: false,
         }
-    }
-
-    /// A solver in the state of `Solver::new()`, made from `old`'s memory: its buffers are
-    /// emptied and kept with their capacity, so that a solver built again and again (one per
-    /// query) does not allocate and grow them every time.  Every other field is that of a new
-    /// solver, so the answers and the effort counts are those of `Solver::new()`.
-    pub(crate) fn recycled(old: Solver) -> Solver {
-        let mut s = Solver::new();
-        macro_rules! keep {
-            ($($f:ident),*) => {$({
-                let mut v = old.$f;
-                v.clear();
-                s.$f = v;
-            })*};
-        }
-        // (The buffers of the watch lists are kept for the lists of the new solver: emptied,
-        // they hold nothing a list of the new solver would see.)
-        let mut spare = old.spare_lists;
-        let mut watches = old.watches;
-        for list in watches.drain(..) {
-            if let WatchList::Heap(mut v) = list {
-                v.clear();
-                spare.push(v);
-            }
-        }
-        s.watches = watches;
-        s.spare_lists = spare;
-        keep!(
-            arena, clauses, learnts, assigns, vardata, vars, trail, trail_lim, seen, learnt_buf, stack, toclear,
-            lbd_stamp, model, model_open, allow, unit_id
-        );
-        for (new, mut old) in [(&mut s.heap, old.heap), (&mut s.focus, old.focus)] {
-            old.heap.clear();
-            *new = old;
-        }
-        s
     }
 
     /// Create a fresh variable and return its index.
@@ -797,9 +756,8 @@ impl Solver {
         let l0 = Lit(self.arena[c + HDR]);
         let l1 = Lit(self.arena[c + HDR + 1]);
         let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
-        let spare = &mut self.spare_lists;
-        self.watches[(!l0).0 as usize].push(Watcher { cref: tag, blocker: l1 }, spare);
-        self.watches[(!l1).0 as usize].push(Watcher { cref: tag, blocker: l0 }, spare);
+        self.watches[(!l0).0 as usize].push(Watcher { cref: tag, blocker: l1 });
+        self.watches[(!l1).0 as usize].push(Watcher { cref: tag, blocker: l0 });
     }
 
     #[inline]
@@ -846,7 +804,6 @@ impl Solver {
             watches,
             qhead,
             propagations,
-            spare_lists,
             focused,
             allow,
             ..
@@ -939,7 +896,7 @@ impl Solver {
                         } else {
                             &mut after[q - before.len() - 1]
                         };
-                        other.push(nw, spare_lists);
+                        other.push(nw);
                         found = true;
                         break;
                     }
@@ -1026,7 +983,7 @@ impl Solver {
                     let lk = Lit(lits[k]);
                     if lit_val(&self.assigns, lk) != V_FALSE {
                         lits.swap(1, k);
-                        self.watches[(!lk).0 as usize].push(nw, &mut self.spare_lists);
+                        self.watches[(!lk).0 as usize].push(nw);
                         moved = true;
                         break;
                     }
@@ -2900,9 +2857,8 @@ mod tests {
         f.solve(assumptions, NO_LIMIT) == SatResult::Sat
     }
 
-    /// The ways the prover drives a solver, interleaved at random on one solver and on
-    /// solvers made from the memory of the previous one (`recycled`): clauses added between
-    /// calls, pinned variables, focused and ordinary solves under assumptions (on variables
+    /// The ways the prover drives a solver, interleaved at random on one solver: clauses
+    /// added between calls, pinned variables, focused and ordinary solves under assumptions (on variables
     /// inside or outside the focus), stopped by a conflict budget, by the propagation limit,
     /// or by a deadline already past (as on a loaded machine, at the conflict where it is
     /// checked), with aggressive clause-database reduction and compaction.  No call may
@@ -2916,17 +2872,13 @@ mod tests {
             (0x5eed_0056_0056_0056, 300, true),
         ] {
             let mut rng = Rng(seed);
-            let mut spare: Option<Solver> = None;
             for iter in 0..iters {
                 let nvars = if big {
                     20 + rng.below(60) as u32
                 } else {
                     4 + rng.below(11) as u32
                 };
-                let mut s = match spare.take() {
-                    Some(old) if rng.below(2) == 0 => Solver::recycled(old),
-                    _ => Solver::new(),
-                };
+                let mut s = Solver::new();
                 if rng.below(3) == 0 {
                     s.reduce_first = 1 + rng.below(3);
                     s.reduce_inc = rng.below(2);
@@ -2986,7 +2938,6 @@ mod tests {
                     SatResult::Sat => assert!(expect && model_ok(&s, &clauses, &[]), "{what}"),
                     r => assert!(r == SatResult::Unsat && !expect, "{what}"),
                 }
-                spare = Some(s);
             }
         }
     }

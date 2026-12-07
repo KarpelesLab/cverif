@@ -562,12 +562,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Forget everything read, keeping the tables' memory.
-    pub fn clear(&mut self) {
-        self.read.clear();
-        self.states.clear();
-    }
-
     fn get(&mut self, tm: &Terms, t: T) -> Option<Arc<Conj>> {
         self.read
             .entry(t)
