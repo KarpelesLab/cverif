@@ -530,7 +530,8 @@ pub struct Ctx {
     /// Symbols that come into existence during execution (results of calls, contents of memory
     /// a callee may have written): the world-memory snapshot from which they exist.
     births: HashMap<T, u32>,
-    named: HashMap<String, T>,
+    /// The named symbols, by name: one per width (see `named_sym`).
+    named: HashMap<String, Vec<T>>,
     /// Split a path on where a store through a pointer of unknown target lands before a read
     /// of a fixed address goes through it (see `alias_split`).  On by default; off with
     /// `CVERIF_NO_ALIAS_SPLIT` (a measurement aid).
@@ -657,19 +658,27 @@ impl Ctx {
         }
     }
 
-    /// A symbol identified by name: the same name gives the same symbol on every path.
     /// Names of the named symbols created so far.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.named.keys().map(|k| k.as_str())
     }
 
+    /// A symbol identified by name: the same name gives the same symbol on every path.
+    ///
+    /// The width is part of the identity: a name given at two widths is two symbols.  The
+    /// same event name can stand for values of different types on different paths: the
+    /// source's `k`-th event is `ret{k}:<indirect call>` whatever the callee returns, so one
+    /// path's `k`-th call through a pointer may return a `uint8_t` and another path's a
+    /// pointer.  The two results are unrelated values (they exist on different paths), so
+    /// two symbols assume nothing that one would not; handing the first path's 8-bit symbol
+    /// to the second path built a 32-bit object out of 8 bits (an ill-formed store, issue
+    /// #71).
     pub fn named_sym(&mut self, name: &str, w: u8) -> T {
-        if let Some(&t) = self.named.get(name) {
-            debug_assert_eq!(self.tm.width(t), w);
+        if let Some(&t) = (self.named.get(name)).and_then(|ts| ts.iter().find(|&&t| self.tm.width(t) == w)) {
             return t;
         }
         let t = self.tm.sym(name, w);
-        self.named.insert(name.to_string(), t);
+        self.named.entry(name.to_string()).or_default().push(t);
         if let Some(b) = Self::birth_of(name) {
             self.births.insert(t, b);
         }

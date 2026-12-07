@@ -2820,3 +2820,52 @@ fn register_addresses_in_static_tables() {
         }
     }
 }
+
+/// Calls through function pointers that return values of different widths on different
+/// paths (ST's `USBD_StdDevReq` with its descriptor callbacks inlined, issue #71): proved,
+/// where the `uint8_t` result of the first path's call was handed to the second path as the
+/// pointer its call returns (an internal error).  The pointer stored or passed in part, or
+/// off by one, a length read as a byte, and the byte result stored in padding are differences.
+#[test]
+fn indirect_calls_of_different_widths() {
+    let src = corpus("indirect_widths.c");
+    for cc in ALL.iter().copied().chain([&GCC_M33]) {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let mut flags = vec![opt];
+            if cc.flags.contains(&"-mcpu=cortex-m33") {
+                flags.push("-mcmse");
+            }
+            let r = check(&build(cc, &src, &flags), &src);
+            assert_eq!(
+                func(&r, "request").status,
+                Status::Proved,
+                "{} {:?} {opt}\n{}",
+                cc.name,
+                cc.flags,
+                describe(&r)
+            );
+        }
+    }
+    if !have(&GCC_M33) {
+        return;
+    }
+    let mutants: [Edit; 4] = [
+        Box::new(|t: &str| replace_nth(t, "\tstr\tr0, [r4, #4]", "\tstrb\tr0, [r4, #4]", 0)),
+        Box::new(|t: &str| replace_nth(t, "\tmov\tr1, r0", "\tadds\tr1, r0, #1", 0)),
+        Box::new(|t: &str| replace_nth(t, "\tldrh\tr2, [sp, #6]", "\tldrb\tr2, [sp, #6]", 0)),
+        Box::new(|t: &str| replace_nth(t, "\tstrb\tr0, [r4, #8]", "\tstrb\tr0, [r4, #9]", 0)),
+    ];
+    for (i, edit) in mutants.iter().enumerate() {
+        let image = build_edited(&GCC_M33, &src, &["-Os", "-mcmse"], |t| in_function(t, "request", edit));
+        let r = check(&image, &src);
+        assert!(
+            matches!(func(&r, "request").status, Status::Mismatch(_)),
+            "mutant {i}\n{}",
+            describe(&r)
+        );
+    }
+}
