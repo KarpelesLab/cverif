@@ -6092,6 +6092,24 @@ fn dyn_room(ctx: &mut Ctx, job: &Job, cut: &Cut, at: T, size: T) -> Vec<T> {
     vec![ctx.tm.ule(pos, lim), ctx.tm.ule(size, room)]
 }
 
+/// The block at `at` of an object of dynamic size aligned `align` sits at a distance from the
+/// entry stack pointer that is a multiple of the alignment (at most 8, which the entry stack
+/// pointer has): checked of the block at every arrival (`arrive_dyns`), whether the object
+/// was bound there or on the way, and so assumed of it at the start of the step
+/// (`start_state`), whether its place is the same term at every arrival or an unknown.  (A
+/// place that is the same term at every arrival may be one of an earlier cut point's step,
+/// whose own facts this step does not have.)
+fn dyn_aligned(ctx: &mut Ctx, job: &Job, at: T, align: u32) -> Option<T> {
+    let bits = align.clamp(1, 8).trailing_zeros() as u8;
+    if bits == 0 {
+        return None;
+    }
+    let delta = ctx.tm.sub(at, job.regs[13]);
+    let low = ctx.tm.extract(delta, 0, bits);
+    let zero = ctx.tm.konst(bits, 0);
+    Some(ctx.tm.eq(low, zero))
+}
+
 /// The objects of dynamic size live at an arrival: each is the one the relation of `cut`
 /// describes (see `DynCut`), bound to its place in the binary's frame (here, if no call has
 /// bound it yet), with the same contents on both sides.  Returns, for each, the object's
@@ -6197,11 +6215,13 @@ fn arrive_dyns(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd) -> R<Vec<(
             ctx.bound.insert(base);
             ctx.bound.insert(sp0);
         }
-        // Inside the live part of the frame, below its cells that the relation has, and apart
-        // from the locals external code can reach and from the other objects of dynamic size.
+        // Inside the live part of the frame, below its cells that the relation has, aligned,
+        // and apart from the locals external code can reach and from the other objects of
+        // dynamic size.
         let pos = super::frame_pos(ctx, job, at);
         let psp = super::frame_pos(ctx, job, sp);
         let mut ok = dyn_room(ctx, job, cut, at, o.size);
+        ok.extend(dyn_aligned(ctx, job, at, d.obj.align));
         ok.push(ctx.tm.ule(psp, pos));
         for e in &cut.exposed {
             let p2 = ctx.tm.konst(32, (super::FRAME_SPAN as i64 + e.at) as u64);
@@ -6450,15 +6470,8 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 old: Vec::new(),
             });
         }
-        if !d.at_inv {
-            let bits = d.obj.align.clamp(1, 8).trailing_zeros() as u8;
-            if bits > 0 {
-                let delta = ctx.tm.sub(at, sp0);
-                let low = ctx.tm.extract(delta, 0, bits);
-                let zero = ctx.tm.konst(bits, 0);
-                also.push(ctx.tm.eq(low, zero));
-            }
-        }
+        // (aligned as at every arrival, see `dyn_aligned`)
+        also.extend(dyn_aligned(ctx, job, at, d.obj.align));
         also.extend(dyn_room(ctx, job, cut, at, size));
         for &(at2, size2) in &dyns {
             let (p1, p2) = (super::frame_pos(ctx, job, at), super::frame_pos(ctx, job, at2));

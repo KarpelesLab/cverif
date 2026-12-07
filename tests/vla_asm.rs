@@ -133,6 +133,10 @@ fn check(obj: &Path, src: &Path) -> Report {
 }
 
 fn check_with(obj: &Path, src: &Path, strict_stack: bool) -> Report {
+    check_limit(obj, src, strict_stack, 30_000)
+}
+
+fn check_limit(obj: &Path, src: &Path, strict_stack: bool, work_limit: u64) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
@@ -142,7 +146,7 @@ fn check_with(obj: &Path, src: &Path, strict_stack: bool) -> Report {
             let mut opts = {
                 let mut built = Options::default();
                 built.jobs = 2;
-                built.work_limit = 30_000;
+                built.work_limit = work_limit;
                 built.time_limit = Duration::from_secs(900);
                 built
             };
@@ -406,6 +410,33 @@ fn rounded_array_addresses() {
             matches!(st, Status::Mismatch(_)),
             "rounding mutant {n} was not detected: {st:?}"
         );
+    }
+}
+
+/// An alloca block live at the heads of two loops, the relation of the second guessed from a
+/// step of the first (MicroPython's do_import_name at gcc -O2): proved, with the block's
+/// alignment carried from one loop head to the next; a block that may be misaligned or too
+/// short is a difference.
+#[test]
+fn alloca_live_across_two_loops() {
+    let (c, s) = (corpus("vla_import.c"), corpus("vla_import.S"));
+    let tc = GCC_M4;
+    if !toolchain::available(tc.cc, tc.flags, tc.name) {
+        return;
+    }
+    // (more work than the other tests here allow: three loops, the last two cut while the
+    // attempt runs)
+    let check = |obj: &Path| check_limit(obj, &c, false, 120_000);
+    let r = check(&tc.compile(&s, "-O2", &["-DMUTANT=0"]));
+    assert_eq!(*status(&r, "import_name"), Status::Proved, "{}", describe(&r));
+    for (n, why) in [(1, "not aligned"), (2, "")] {
+        let r = check(&tc.compile(&s, "-O2", &[&format!("-DMUTANT={n}")]));
+        let st = status(&r, "import_name");
+        assert!(
+            matches!(st, Status::Mismatch(_)),
+            "alloca mutant {n} was not detected: {st:?}"
+        );
+        assert!(st.detail().contains(why), "alloca mutant {n}: {}", st.detail());
     }
 }
 
