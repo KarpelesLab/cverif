@@ -118,8 +118,8 @@ fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
     image
 }
 
-/// Compile to assembly, let `edit` change the text, and assemble.
-fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> String) -> Image {
+/// The assembly the compiler makes of `src`.
+fn assembly(cc: &Cc, src: &Path, flags: &[&str]) -> String {
     let asm = unique("s");
     let out = Command::new(cc.name)
         .args(cc.flags)
@@ -132,6 +132,14 @@ fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> Stri
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = std::fs::read_to_string(&asm).unwrap();
+    let _ = std::fs::remove_file(&asm);
+    text
+}
+
+/// Compile to assembly, let `edit` change the text, and assemble.
+fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> String) -> Image {
+    let asm = unique("s");
+    let text = assembly(cc, src, flags);
     let edited = edit(&text);
     assert_ne!(text, edited, "the edit changed nothing");
     std::fs::write(&asm, edited).unwrap();
@@ -151,10 +159,21 @@ fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> Stri
     image
 }
 
-/// The text of function `func` in GCC's assembly output changed by `edit`.
-fn in_function(text: &str, func: &str, edit: impl Fn(&str) -> String) -> String {
+/// The text of function `func` in GCC's assembly output.
+fn function_text<'a>(text: &'a str, func: &str) -> &'a str {
+    let (start, end) = function_span(text, func);
+    &text[start..end]
+}
+
+fn function_span(text: &str, func: &str) -> (usize, usize) {
     let start = text.find(&format!("\n{func}:\n")).expect("function in the assembly") + 1;
     let end = start + text[start..].find("\t.size\t").expect("end of function");
+    (start, end)
+}
+
+/// The text of function `func` in GCC's assembly output changed by `edit`.
+fn in_function(text: &str, func: &str, edit: impl Fn(&str) -> String) -> String {
+    let (start, end) = function_span(text, func);
     format!("{}{}{}", &text[..start], edit(&text[start..end]), &text[end..])
 }
 
@@ -165,6 +184,16 @@ fn replace_nth(text: &str, from: &str, to: &str, nth: usize) -> String {
         .nth(nth)
         .unwrap_or_else(|| panic!("no {from:?} #{nth} in\n{text}"));
     format!("{}{to}{}", &text[..at], &text[at + from.len()..])
+}
+
+/// The register of the `str` to `addr` (e.g. `[r0, #20]`) in `text`: GCC 14 and GCC 16 pick
+/// different registers for the same store.
+fn stored_reg(text: &str, addr: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("\tstr\t") && l.ends_with(&format!(", {addr}")))
+        .unwrap_or_else(|| panic!("no str to {addr} in\n{text}"));
+    line["\tstr\t".len()..line.len() - addr.len() - 2].to_string()
 }
 
 fn check(image: &Image, src: &Path) -> Report {
@@ -248,6 +277,9 @@ fn stack_protector() {
         }
     }
 }
+
+/// A replacement of a text (`from`, `to`).
+type Replace = (&'static str, &'static str);
 
 /// A change to the text of a function.
 type Edit = Box<dyn Fn(&str) -> String>;
@@ -2435,30 +2467,27 @@ fn volatile_store_ordinary_read() {
     if !have(&GCC_M3) {
         return;
     }
+    let asm = assembly(&GCC_M3, &src, &["-Os"]);
     // The read back folded into the value stored, as GCC does in Trezor One's
     // `flash_write_byte`.  (GCC 16 at -Os: `write_word` reads the word back with
     // `ldr r0, [r0, r1, lsl #2]`, r3 holding the value stored and r4 the word read before;
-    // `flash_write_byte` with `ldrb r0, [r5, r4]`, r6 holding the byte stored.)
-    let folds: [(&str, Edit); 2] = [
-        (
-            "write_word",
-            Box::new(|t| {
-                in_function(t, "write_word", |f| {
-                    replace_nth(f, "ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r3", 0)
-                })
-            }),
-        ),
-        (
-            "flash_write_byte",
-            Box::new(|t| {
-                in_function(t, "flash_write_byte", |f| {
-                    replace_nth(f, "ldrb\tr0, [r5, r4]", "mov\tr0, r6", 0)
-                })
-            }),
-        ),
+    // `flash_write_byte` with `ldrb r0, [r5, r4]`, r6 holding the byte stored.  GCC 14 folds
+    // both reads back itself, and its build is proved above.)
+    let folds = [
+        ("write_word", "ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r3"),
+        ("flash_write_byte", "ldrb\tr0, [r5, r4]", "mov\tr0, r6"),
     ];
-    for (name, fold) in folds {
-        let r = check(&build_edited(&GCC_M3, &src, &["-Os"], fold), &src);
+    for (name, from, to) in folds {
+        if !function_text(&asm, name).contains(from) {
+            eprintln!("skipping the fold in {name}: the compiler folded the read back itself");
+            continue;
+        }
+        let r = check(
+            &build_edited(&GCC_M3, &src, &["-Os"], |t| {
+                in_function(t, name, |f| replace_nth(f, from, to, 0))
+            }),
+            &src,
+        );
         assert_eq!(
             func(&r, name).status,
             Status::Proved,
@@ -2466,100 +2495,91 @@ fn volatile_store_ordinary_read() {
             describe(&r)
         );
     }
-    let mutants: [(&str, &str, Edit); 9] = [
+    // Each mutant is the first of its edits whose text the function holds: GCC 16's code,
+    // then GCC 14's, which returns 1 where GCC 16 reads back and compares.
+    let mutants: [(&str, &str, &[Replace]); 9] = [
         (
             "the read back folded into another value than the one stored",
             "flash_write_byte",
-            Box::new(|t| {
-                in_function(t, "flash_write_byte", |f| {
-                    replace_nth(f, "ldrb\tr0, [r5, r4]", "adds\tr0, r6, #1", 0)
-                })
-            }),
+            &[
+                ("ldrb\tr0, [r5, r4]", "adds\tr0, r6, #1"),
+                (
+                    "movs\tr0, #1\n\tstrb\tr6, [r5, r4]\n",
+                    "strb\tr6, [r5, r4]\n\tadds\tr0, r6, #1\n\tsubs\tr3, r0, r6\n\trsbs\tr0, r3, #0\n\tadcs\tr0, r0, r3\n",
+                ),
+            ],
         ),
         (
             "no volatile store",
             "check_then_write",
-            Box::new(|t| {
-                in_function(t, "check_then_write", |f| {
-                    replace_nth(f, "strbeq\tr2, [r0]", "moveq\tr2, r2", 0)
-                })
-            }),
+            &[("strbeq\tr2, [r0]", "moveq\tr2, r2")],
         ),
         (
             "another value stored",
             "check_then_write",
-            Box::new(|t| {
-                in_function(t, "check_then_write", |f| {
-                    replace_nth(f, "strbeq\tr2, [r0]", "strbeq\tr3, [r0]", 0)
-                })
-            }),
+            &[("strbeq\tr2, [r0]", "strbeq\tr3, [r0]")],
         ),
         (
             "the volatile store made twice",
             "write_then_check",
-            Box::new(|t| {
-                in_function(t, "write_then_check", |f| {
-                    replace_nth(f, "strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]", 0)
-                })
-            }),
+            &[("strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]")],
         ),
         (
             "the read made before the store",
             "write_then_check",
-            Box::new(|t| {
-                in_function(t, "write_then_check", |f| {
-                    replace_nth(
-                        f,
-                        "strb\tr1, [r0]\n\tldrb\tr0, [r0]",
-                        "ldrb\tr2, [r0]\n\tstrb\tr1, [r0]\n\tmov\tr0, r2",
-                        0,
-                    )
-                })
-            }),
+            &[
+                (
+                    "strb\tr1, [r0]\n\tldrb\tr0, [r0]",
+                    "ldrb\tr2, [r0]\n\tstrb\tr1, [r0]\n\tmov\tr0, r2",
+                ),
+                (
+                    "strb\tr1, [r0]\n\tmovs\tr0, #1",
+                    "ldrb\tr2, [r0]\n\tstrb\tr1, [r0]\n\tsubs\tr3, r2, r1\n\trsbs\tr0, r3, #0\n\tadcs\tr0, r0, r3",
+                ),
+            ],
         ),
         (
             "the read back taken as the word read before",
             "write_word",
-            Box::new(|t| {
-                in_function(t, "write_word", |f| {
-                    replace_nth(f, "ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r4", 0)
-                })
-            }),
+            &[
+                ("ldr\tr0, [r0, r1, lsl #2]", "mov\tr0, r4"),
+                (
+                    "itet\teq\n\tstreq\tr4, [r0, r1, lsl #2]\n\tmovne\tr0, #0\n\tmoveq\tr0, #1\n",
+                    "bne\t1f\n\tstr\tr4, [r0, r1, lsl #2]\n\tsubs\tr3, r3, r4\n\trsbs\tr0, r3, #0\n\tadcs\tr0, r0, r3\n\tpop\t{r4, pc}\n1:\n\tmovs\tr0, #0\n",
+                ),
+            ],
         ),
         (
             "the word stored at the next index",
             "write_word",
-            Box::new(|t| {
-                in_function(t, "write_word", |f| {
-                    replace_nth(
-                        f,
-                        "str\tr3, [r0, r1, lsl #2]",
-                        "adds\tr2, r0, #4\n\tstr\tr3, [r2, r1, lsl #2]",
-                        0,
-                    )
-                })
-            }),
+            &[
+                (
+                    "str\tr3, [r0, r1, lsl #2]",
+                    "adds\tr2, r0, #4\n\tstr\tr3, [r2, r1, lsl #2]",
+                ),
+                (
+                    "itet\teq\n\tstreq\tr4, [r0, r1, lsl #2]",
+                    "addw\tr0, r0, #4\n\titet\teq\n\tstreq\tr4, [r0, r1, lsl #2]",
+                ),
+            ],
         ),
         (
             "a read between two volatile stores",
             "twice",
-            Box::new(|t| {
-                in_function(t, "twice", |f| {
-                    replace_nth(f, "adds\tr1, r1, #1", "ldrb\tr2, [r0]\n\tadds\tr1, r1, #1", 0)
-                })
-            }),
+            &[("adds\tr1, r1, #1", "ldrb\tr2, [r0]\n\tadds\tr1, r1, #1")],
         ),
         (
             "the first volatile store made twice",
             "twice",
-            Box::new(|t| {
-                in_function(t, "twice", |f| {
-                    replace_nth(f, "strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]", 0)
-                })
-            }),
+            &[("strb\tr1, [r0]", "strb\tr1, [r0]\n\tstrb\tr1, [r0]")],
         ),
     ];
-    for (what, name, edit) in mutants {
+    for (what, name, edits) in mutants {
+        let text = function_text(&asm, name);
+        let &(from, to) = (edits.iter())
+            .find(|(from, _)| text.contains(from))
+            .unwrap_or_else(|| panic!("{what}: none of {edits:?} in\n{text}"));
+        let edit = |t: &str| in_function(t, name, |f| replace_nth(f, from, to, 0));
         let r = check(&build_edited(&GCC_M3, &src, &["-Os"], edit), &src);
         assert!(
             matches!(func(&r, name).status, Status::Mismatch(_)),
@@ -2662,17 +2682,23 @@ fn volatile_64_bit() {
         (
             "the low word alone written",
             "systick_set",
-            Box::new(|t| in_function(t, "systick_set", |f| replace_nth(f, "\tstr\tr3, [r0, #20]\n", "", 0))),
+            Box::new(|t| {
+                in_function(t, "systick_set", |f| {
+                    let hi = stored_reg(f, "[r0, #20]");
+                    replace_nth(f, &format!("\tstr\t{hi}, [r0, #20]\n"), "", 0)
+                })
+            }),
         ),
         (
             "the halves written swapped",
             "systick_set",
             Box::new(|t| {
                 in_function(t, "systick_set", |f| {
+                    let (lo, hi) = (stored_reg(f, "[r0, #16]"), stored_reg(f, "[r0, #20]"));
                     replace_nth(
                         f,
-                        "str\tr2, [r0, #16]\n\tstr\tr3, [r0, #20]",
-                        "str\tr3, [r0, #16]\n\tstr\tr2, [r0, #20]",
+                        &format!("str\t{lo}, [r0, #16]\n\tstr\t{hi}, [r0, #20]"),
+                        &format!("str\t{hi}, [r0, #16]\n\tstr\t{lo}, [r0, #20]"),
                         0,
                     )
                 })
@@ -2683,7 +2709,8 @@ fn volatile_64_bit() {
             "systick_set",
             Box::new(|t| {
                 in_function(t, "systick_set", |f| {
-                    replace_nth(f, "str\tr3, [r0, #20]", "ldr\tr3, [r0, #20]", 0)
+                    let hi = stored_reg(f, "[r0, #20]");
+                    replace_nth(f, &format!("str\t{hi}, [r0, #20]"), &format!("ldr\t{hi}, [r0, #20]"), 0)
                 })
             }),
         ),
@@ -2787,10 +2814,11 @@ fn volatile_64_bit() {
     if have(&GCC_M0) {
         let edit = |t: &str| {
             in_function(t, "systick_set", |f| {
+                let (lo, hi) = (stored_reg(f, "[r0, #16]"), stored_reg(f, "[r0, #20]"));
                 replace_nth(
                     f,
-                    "str\tr2, [r0, #16]\n\tstr\tr3, [r0, #20]",
-                    "str\tr3, [r0, #20]\n\tstr\tr2, [r0, #16]",
+                    &format!("str\t{lo}, [r0, #16]\n\tstr\t{hi}, [r0, #20]"),
+                    &format!("str\t{hi}, [r0, #20]\n\tstr\t{lo}, [r0, #16]"),
                     0,
                 )
             })
