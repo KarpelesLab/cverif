@@ -218,6 +218,13 @@ pub struct Machine {
     pub at_start: bool,
     /// Targets of backward jumps taken so far.
     pub back_targets: Vec<u32>,
+    /// The instructions of the function's code that lie on no cycle of it, in order (see
+    /// `verify::loops::flow::acyclic`): a jump backwards from one of them to another goes
+    /// round no loop, and does not end a path prefix at its first backward jump
+    /// (`halt_back`).  (It is still noted as a jump back otherwise: as the target of one, the
+    /// address is a candidate for a pairing like every other.)  Empty: every jump backwards
+    /// ends a path prefix.
+    pub acyclic: std::sync::Arc<Vec<u32>>,
     /// Addresses at which a basic block was entered so far: jump targets and what follows a
     /// conditional branch.
     pub leaders: Vec<u32>,
@@ -565,7 +572,7 @@ fn region_join_with(image: &Image, starts: &[u32], cap: usize, back: bool) -> Op
 /// `tbh [pc, rm, lsl #1]`), the table taken to end where the first code it jumps to
 /// begins.  (For finding regions only, see `region_step`: what the instruction does when
 /// it is executed is read off the table as the index selects.)
-fn table_targets(image: &Image, a: u32, half: bool) -> Option<Vec<u32>> {
+pub(crate) fn table_targets(image: &Image, a: u32, half: bool) -> Option<Vec<u32>> {
     let base = a.wrapping_add(4);
     let esize = if half { 2u32 } else { 1 };
     let mut end = u32::MAX;
@@ -1114,6 +1121,7 @@ impl Machine {
             cut_snaps: Vec::new(),
             at_start: false,
             back_targets: Vec::new(),
+            acyclic: Default::default(),
             leaders: Vec::new(),
             call_returns: Vec::new(),
             nev: 0,
@@ -3639,13 +3647,17 @@ impl Machine {
         match callee {
             Callee::Piece { .. } => unreachable!("a piece is decided above"),
             Callee::Internal => {
-                if addr <= self.pc && ret_to.is_none() && !self.back_targets.contains(&addr) {
+                let back = addr <= self.pc && ret_to.is_none();
+                // (A jump from code on no cycle to code on no cycle goes round no loop: see
+                // `acyclic`.)
+                let round = back
+                    && !(self.acyclic.binary_search(&addr).is_ok() && self.acyclic.binary_search(&self.pc).is_ok());
+                if back && !self.back_targets.contains(&addr) {
                     self.back_targets.push(addr);
                 }
                 if ret_to.is_none() {
                     self.leader(addr);
                 }
-                let back = addr <= self.pc && ret_to.is_none();
                 if back && self.first_back.is_none() && self.watch_back == Some(self.nev) {
                     self.first_back = Some(addr);
                     self.first_back_from = self.pc;
@@ -3658,7 +3670,7 @@ impl Machine {
                     self.cond_hit = Some((self.pc, addr, ctx.pos));
                 }
                 self.pc = addr;
-                if back && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {
+                if round && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {
                     if self.cuts.contains(&addr) {
                         self.cut_snaps.push(MachSnap {
                             pc: addr,

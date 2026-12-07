@@ -28,8 +28,12 @@ const MAX_PART: usize = 512;
 /// The function's instructions reachable from its entry, each with the instructions it may
 /// go to next (a call goes on after it; a return, or a jump the code does not name, goes
 /// nowhere), and the addresses its branches go to.  None where the code cannot be followed.
+/// With `whole`, every way the code may go is in the graph, or None: an indirect call goes
+/// on after it, a table branch after the instruction (`tbb [pc, rm]`) to the addresses of
+/// its table, and any other jump the code does not name (to a register, a load of the pc
+/// that is not a return) gives None.
 #[allow(clippy::type_complexity)]
-fn graph(image: &Image, range: Code) -> Option<(BTreeMap<u32, Vec<u32>>, BTreeSet<u32>)> {
+fn graph(image: &Image, range: Code, whole: bool) -> Option<(BTreeMap<u32, Vec<u32>>, BTreeSet<u32>)> {
     let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut targets: BTreeSet<u32> = BTreeSet::new();
     // (an address, and how many instructions of an IT block it still is in)
@@ -47,6 +51,12 @@ fn graph(image: &Image, range: Code) -> Option<(BTreeMap<u32, Vec<u32>>, BTreeSe
             .and_then(|b| decode(b, a, it > 0))?;
         let next = a.wrapping_add(u32::from(insn.len));
         let mut succ: Vec<u32> = match insn.op {
+            Op::Blx { .. } if whole => vec![next],
+            Op::Bx { rm: 14 } => Vec::new(),
+            Op::TableBranch { rn: 15, half, .. } if whole => crate::thumb::exec::table_targets(image, a, half)?,
+            Op::Bx { .. } | Op::TableBranch { .. } | Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } if whole => {
+                return None;
+            }
             Op::It { mask, .. } => {
                 let n = 4 - (mask & 15).trailing_zeros().min(3) as u8;
                 work.push((next, n));
@@ -116,6 +126,100 @@ fn cycle_without(g: &BTreeMap<u32, Vec<u32>>, part: &BTreeSet<u32>, without: u32
     peeled < nodes.len()
 }
 
+/// The instructions of the function's code that lie on no cycle of it, in order.  A jump
+/// backwards from one of them to another goes round no loop (`Machine::acyclic`).  gcc -Os
+/// places code shared by several arms (the tail that boxes a result and returns, in
+/// MicroPython's `mp_binary_op`) or the preheader of a loop tested once before it is entered
+/// (`while (rhs_val > 0)`, where the binary's loop tests only at its bottom) before the code
+/// that jumps there, so that a jump backwards may go from code outside every loop to code
+/// outside every loop.  Taken for the binary going round, such a jump ended the path prefix
+/// a cut point is guessed from (`explore_prefix`, `Lazy::add`) before the binary's loop was
+/// reached, its target was paired with the source's loop head, and every attempt with that
+/// cut point failed: no execution arrives there again.  Such a jump no longer ends a path
+/// prefix.  (A jump that leaves a loop backwards still does: the paths that halt there are
+/// the ones that have gone round.  And the target of such a jump is still noted as one for
+/// the pairings, which rank it as before: an exit of a rotated loop is paired there.)
+///
+/// The cycles are those of the whole graph read from the instructions (`graph`), with every
+/// way the code may go: an instruction on no cycle of it is on no cycle of the code.  Where
+/// the code cannot be followed so (a jump to a register, say), nothing is returned, and every
+/// jump backwards counts.  Only a choice of where to cut (see the module comment): no cut
+/// point is assumed, and a wrong graph costs a proof at most.
+pub(super) fn acyclic(image: &Image, range: Code) -> Vec<u32> {
+    let Some((g, _)) = graph(image, range, true) else {
+        return Vec::new();
+    };
+    let cyclic = on_cycles(&g);
+    g.keys().copied().filter(|a| !cyclic.contains(a)).collect()
+}
+
+/// The instructions of `g` that lie on a cycle: those of its strongly connected parts with
+/// more than one instruction, or with an instruction that goes to itself (Tarjan's algorithm,
+/// without recursion).
+fn on_cycles(g: &BTreeMap<u32, Vec<u32>>) -> BTreeSet<u32> {
+    let mut index: BTreeMap<u32, (usize, usize)> = BTreeMap::new(); // (index, lowlink)
+    let mut stack: Vec<u32> = Vec::new();
+    let mut on_stack: BTreeSet<u32> = BTreeSet::new();
+    let mut out: BTreeSet<u32> = BTreeSet::new();
+    let mut next = 0usize;
+    let succ = |a: u32| -> Vec<u32> {
+        (g.get(&a).into_iter().flatten())
+            .copied()
+            .filter(|s| g.contains_key(s))
+            .collect()
+    };
+    for &root in g.keys() {
+        if index.contains_key(&root) {
+            continue;
+        }
+        // (an instruction, its successors, and how many of them were visited)
+        let mut work: Vec<(u32, Vec<u32>, usize)> = vec![(root, succ(root), 0)];
+        index.insert(root, (next, next));
+        next += 1;
+        stack.push(root);
+        on_stack.insert(root);
+        while let Some((a, ss, i)) = work.last_mut() {
+            let a = *a;
+            if let Some(&s) = ss.get(*i) {
+                *i += 1;
+                if let Some(&(si, _)) = index.get(&s) {
+                    if on_stack.contains(&s) {
+                        let e = index.get_mut(&a).expect("visited");
+                        e.1 = e.1.min(si);
+                    }
+                } else {
+                    index.insert(s, (next, next));
+                    next += 1;
+                    stack.push(s);
+                    on_stack.insert(s);
+                    work.push((s, succ(s), 0));
+                }
+                continue;
+            }
+            work.pop();
+            let (ai, al) = index[&a];
+            if let Some((p, _, _)) = work.last() {
+                let e = index.get_mut(p).expect("visited");
+                e.1 = e.1.min(al);
+            }
+            if al == ai {
+                let mut part = Vec::new();
+                while let Some(x) = stack.pop() {
+                    on_stack.remove(&x);
+                    part.push(x);
+                    if x == a {
+                        break;
+                    }
+                }
+                if part.len() > 1 || succ(a).contains(&a) {
+                    out.extend(part);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Where `pc` is on a cycle of the binary that some other cycle through the same part of the
 /// code avoids (the binary's loop at `pc` has a smaller loop inside that does not pass `pc`):
 /// the addresses of that part that every one of its cycles passes, that a branch of the code
@@ -123,7 +227,7 @@ fn cycle_without(g: &BTreeMap<u32, Vec<u32>>, part: &BTreeSet<u32>, without: u32
 /// by every cycle (two loops of the source, one inside the other), or where the code cannot
 /// be followed.  Only a choice of where to cut (see the module comment).
 pub(super) fn cycle_cut(image: &Image, range: Code, pc: u32) -> Vec<u32> {
-    let Some((g, targets)) = graph(image, range) else {
+    let Some((g, targets)) = graph(image, range, false) else {
         return Vec::new();
     };
     if !g.contains_key(&pc) {

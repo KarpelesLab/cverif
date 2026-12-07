@@ -803,6 +803,14 @@ every cycle of the binary passes (the small loop's head), its relation guessed
 from a path that skips a slot between the two arrivals. This only chooses
 where to cut: every path still has to arrive with the relation holding.
 
+A path prefix that a cut point is guessed from ends at the binary's first jump
+backwards, except a jump from code on no cycle of its control flow to code on
+no cycle: gcc -Os places a
+loop's preheader, or the tail several arms share, before the code that jumps
+there, and such a jump goes round nothing (the preheader of
+`while (rhs_val > 0)`, which the binary tests once before entering a loop
+tested only at its bottom). This too only chooses where to cut.
+
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).
 A cut point inside a callee needs a call whose operation the step can finish

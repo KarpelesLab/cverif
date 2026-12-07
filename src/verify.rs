@@ -494,6 +494,9 @@ struct Job<'a> {
     body_by_name: std::cell::RefCell<HashMap<String, Option<usize>>>,
     /// `frame_depth(image, entry)`, once computed (it reads the function's code).
     frame_depth: std::cell::OnceCell<i64>,
+    /// The instructions of the function's code on no cycle of it (`Machine::acyclic`), set by
+    /// `loops::prove`.
+    acyclic: std::cell::OnceCell<std::sync::Arc<Vec<u32>>>,
     /// By name: whether the program has a function of that name (as found the first time).
     has_func: std::cell::RefCell<HashMap<String, bool>>,
     /// Library routines the image has code for and no source, whose meaning some path relied
@@ -5454,6 +5457,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
     };
     m.set_profile(job.image);
+    if let Some(a) = job.acyclic.get() {
+        m.acyclic = a.clone();
+    }
     m.src_known = ctx.pc.len();
     m.cuts = if ctl.dyn_copies || (ctl.pass_on_return && c_cut.is_none() && !halted) {
         Vec::new()
@@ -8163,6 +8169,7 @@ fn verify_attempt(
         one_name_used: Default::default(),
         body_by_name: Default::default(),
         frame_depth: Default::default(),
+        acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
         call_map: Default::default(),

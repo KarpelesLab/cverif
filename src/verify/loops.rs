@@ -9329,6 +9329,10 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
 
 /// Prove the whole function by induction over its loops.  None if no proof was found.
 pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
+    // (A jump backwards between instructions on no cycle goes round no loop: see
+    // `flow::acyclic`.)
+    job.acyclic
+        .get_or_init(|| std::sync::Arc::new(flow::acyclic(job.image, range)));
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
     // (What the report names as the obstacle when there is no loop to cut.)
