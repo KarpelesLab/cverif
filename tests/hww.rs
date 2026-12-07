@@ -4086,3 +4086,63 @@ fn designators_into_members() {
         }
     }
 }
+
+/// GNU statement expressions with control flow inside (issue #92): Trezor's retry macro (a
+/// loop with `break` and `continue`), a selection, a `break` and `continue` of the loop the
+/// expression is in, a `return` and a `goto` out of it, one of type `void`, and one in each
+/// kind of operand (next to calls, which are made first when they come first), are proved
+/// with GCC and clang.  A wrong value in a branch, a loop that
+/// runs once less or once more, `break` and `continue` exchanged, `||` for `&&` and a wrong
+/// value computed are differences.  A `break` out of one in a loop's condition, and one in an
+/// initializer that uses the object, are `UNSUPPORTED`.
+#[test]
+fn statement_expressions_with_control_flow() {
+    let src = corpus("stmt_expr_flow.c");
+    let unsupported = corpus("stmt_expr_flow_unsupported.c");
+    for cc in [&GCC_M0, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 13, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (m, names) in [
+                (1, &["first"][..]),
+                (2, &["retry", "retry_cond"][..]),
+                (3, &["outer_loop"][..]),
+                (4, &["operands"][..]),
+                (5, &["leave"][..]),
+                (6, &["nested"][..]),
+                (7, &["args"][..]),
+            ] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                for f in &r.funcs {
+                    if names.contains(&&*f.name) {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                    }
+                }
+            }
+            let r = check(&build(cc, &unsupported, &[opt]), &unsupported);
+            assert_eq!(r.funcs.len(), 2, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(m)
+                        if m.contains("not modelled") || m.contains("used in its own initializer")),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

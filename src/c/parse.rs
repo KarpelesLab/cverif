@@ -2704,6 +2704,7 @@ impl<'a> Parser<'a> {
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
         self.auto_filled.clear();
+        self.prog.stmt_exprs.clear();
         self.literal_locals.clear();
         self.vla_sizes.clear();
         self.vla_live.clear();
@@ -3083,6 +3084,14 @@ impl<'a> Parser<'a> {
                             self_use(p, var, *off, e).or_else(|| (assigning(e) && overlap(i).is_some()).then_some(e))
                         })
                         .map(|e| e.loc);
+                    // A statement expression with control flow in the initializer is placed
+                    // before the initialization (see `StmtExpr`): it must not use the object.
+                    let used = used.or_else(|| {
+                        (self.prog.stmt_exprs.iter())
+                            .filter(|(t, _)| **t > var)
+                            .find(|(_, se)| se.stmts.iter().any(|s| stmt_mentions_local(s, var)))
+                            .map(|_| d.loc)
+                    });
                     if let Some(loc) = used {
                         return err(
                             loc,
@@ -3180,6 +3189,11 @@ impl<'a> Parser<'a> {
         // only keeps them reachable by callees for longer than they are).
         let mut dead = Vec::new();
         addressed_locals_stmt(&s, first, &mut dead);
+        // (And inside the statement expressions with control flow of the statement, which
+        // stand in it as the local of their value.)
+        for se in (self.prog.stmt_exprs.iter()).filter(|(t, _)| **t >= first).map(|x| x.1) {
+            se.stmts.iter().for_each(|t| addressed_locals_stmt(t, first, &mut dead));
+        }
         dead.retain(|l| !self.vla_sizes.contains_key(l));
         // (A compound literal of an expression statement lives on after it, until its block
         // ends: `p = (int[]){1};` then `f(p);`.  Nested blocks ended theirs already.)
@@ -3802,6 +3816,83 @@ impl<'a> Parser<'a> {
             ty,
             loc,
         }
+    }
+
+    /// A GNU statement expression whose statements `stmts` include control flow (see
+    /// [`StmtExpr`]).  Its value is that of its last statement if that is an expression
+    /// statement (GCC's rule), else it has type `void`.  The value is assigned to a new hidden
+    /// local at the end of the statements, and the expression reads that local; `lower` places
+    /// the statements where the expression is evaluated.  Control flow inside is that of
+    /// ordinary statements of the function: a `break` or `continue` outside a loop or `switch`
+    /// of its own binds to the loop or `switch` the expression is in, a `return` returns from
+    /// the function, a `goto` may leave the expression.
+    fn stmt_expr(&mut self, mut stmts: Vec<Stmt>, loc: Loc) -> Res<Expr> {
+        if self.scopes.len() < 2 {
+            return err(loc, "statement expression outside a function");
+        }
+        let t = self.locals.len() as u32;
+        // The value: the last statement, an expression statement, maybe followed by the
+        // markers `stmt` adds when it ends the scope of what the statement declared.
+        let marker = |s: &Stmt| matches!(&s.kind, SK::Expr(e) if matches!(e.kind, EK::VlaLive(_) | EK::ScopeEnd(_) | EK::RoundEnd(_)));
+        let value: Option<&mut Stmt> = match stmts.last_mut() {
+            Some(s) if matches!(&s.kind, SK::Expr(e) if e.ty != VOID) && !marker(s) => Some(s),
+            Some(Stmt { kind: SK::Block(v), .. })
+                if v.len() > 1
+                    && matches!(&v[0].kind, SK::Expr(e) if e.ty != VOID)
+                    && !marker(&v[0])
+                    && v[1..].iter().all(marker) =>
+            {
+                Some(&mut v[0])
+            }
+            _ => None,
+        };
+        let Some(value) = value else {
+            self.locals.push(Local {
+                name: "<stmt-expr>".into(),
+                ty: INT,
+            });
+            self.prog.stmt_exprs.insert(t, StmtExpr { stmts, void: true });
+            let read = Expr {
+                kind: EK::Load(Box::new(Expr {
+                    kind: EK::Local(t),
+                    ty: INT,
+                    loc,
+                })),
+                ty: INT,
+                loc,
+            };
+            return Ok(Expr {
+                kind: EK::Cast(Box::new(read)),
+                ty: VOID,
+                loc,
+            });
+        };
+        let SK::Expr(e) = std::mem::replace(&mut value.kind, SK::Empty) else {
+            return err(loc, "unexpected statement in a statement expression");
+        };
+        let e = self.rval(e);
+        let ty = e.ty;
+        self.locals.push(Local {
+            name: "<stmt-expr>".into(),
+            ty,
+        });
+        let local = Expr {
+            kind: EK::Local(t),
+            ty,
+            loc,
+        };
+        let vloc = e.loc;
+        value.kind = SK::Expr(Expr {
+            kind: EK::Assign(Box::new(local.clone()), Box::new(e)),
+            ty,
+            loc: vloc,
+        });
+        self.prog.stmt_exprs.insert(t, StmtExpr { stmts, void: false });
+        Ok(Expr {
+            kind: EK::Load(Box::new(local)),
+            ty,
+            loc,
+        })
     }
 
     fn konst(&self, v: u64, ty: TypeId, loc: Loc) -> Expr {
@@ -4516,9 +4607,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 if self.is("{") {
                     // GNU statement expression.  Declarations and expression statements
-                    // become a comma chain; control flow inside one is not modelled.
+                    // become a comma chain; with control flow inside, see `StmtExpr`.
                     self.pos += 1;
                     self.enter();
+                    let vla_total = self.vla_total;
                     let mut stmts = Vec::new();
                     while !self.eat("}") {
                         if matches!(self.tok().tok, Tok::Eof) {
@@ -4528,6 +4620,18 @@ impl<'a> Parser<'a> {
                     }
                     self.leave();
                     self.expect(")")?;
+                    if !stmts
+                        .iter()
+                        .all(|s| matches!(s.kind, SK::Expr(_) | SK::Empty | SK::Init { .. }))
+                    {
+                        if self.vla_total != vla_total {
+                            return err(
+                                loc,
+                                "a variable-length array declared in a statement expression with control flow is not modelled",
+                            );
+                        }
+                        return self.stmt_expr(stmts, loc);
+                    }
                     let mut acc: Option<Expr> = None;
                     for st in stmts {
                         let e = match st.kind {
@@ -4547,7 +4651,7 @@ impl<'a> Parser<'a> {
                                     loc: st.loc,
                                 }
                             }
-                            _ => return err(st.loc, "control flow inside a statement expression is not modelled"),
+                            _ => return err(st.loc, "unexpected statement in a statement expression"),
                         };
                         acc = Some(match acc {
                             None => e,
@@ -5411,6 +5515,41 @@ pub fn asm_operand(text: &str, reg: &str) -> String {
         }
     }
     out
+}
+
+/// Whether statement `s` (with the statements inside it) names local `var`.
+fn stmt_mentions_local(s: &Stmt, var: u32) -> bool {
+    fn mentions(e: &Expr, var: u32) -> bool {
+        match &e.kind {
+            EK::Local(k) | EK::Compound { var: k, .. } if *k == var => true,
+            EK::Alloca(_, _, Some(k)) if *k == var => true,
+            _ => e.children().into_iter().any(|c| mentions(c, var)),
+        }
+    }
+    let e = |x: &Expr| mentions(x, var);
+    match &s.kind {
+        SK::Expr(x) => e(x),
+        SK::Init { var: k, items, .. } => *k == var || items.iter().any(|i| e(&i.1)),
+        SK::Block(v) => v.iter().any(|t| stmt_mentions_local(t, var)),
+        SK::If(c, a, b) => {
+            e(c) || stmt_mentions_local(a, var) || b.as_ref().is_some_and(|b| stmt_mentions_local(b, var))
+        }
+        SK::While(c, b) | SK::DoWhile(b, c) | SK::Switch(c, b) => e(c) || stmt_mentions_local(b, var),
+        SK::For(i, c, n, b) => {
+            i.as_ref().is_some_and(|i| stmt_mentions_local(i, var))
+                || c.iter().chain(n).any(e)
+                || stmt_mentions_local(b, var)
+        }
+        SK::Return(Some(x)) => e(x),
+        SK::Case(..)
+        | SK::Default
+        | SK::Break
+        | SK::Continue
+        | SK::Return(None)
+        | SK::Goto(_)
+        | SK::Label(_)
+        | SK::Empty => false,
+    }
 }
 
 /// The locals numbered `from` on whose address `s` takes (also by array decay).

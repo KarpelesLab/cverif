@@ -213,7 +213,8 @@ fn unsupported_constructs_are_local() {
         ("asm_sp", Some("uses sp, lr or pc")),
         ("asm_after", None),
         ("computed_goto", Some("computed goto")),
-        ("stmt_expr_loop", Some("control flow inside a statement expression")),
+        // (A statement expression with a loop inside is modelled since issue #92.)
+        ("stmt_expr_loop", None),
         ("use_alloca", Some("alloca: an alignment above 8 bytes is not modelled")),
         // The call is compared as a call: the callee's body does not matter to the caller.
         ("calls_vla", None),

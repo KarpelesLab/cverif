@@ -175,6 +175,12 @@ link back.
   aliasing rules, as both GCC and clang treat it (and `int32_t` is the
   compiler's: `long` for GCC); when it names none, `int` and `long` are
   assumed to alias.
+- A GNU statement expression `({ ... })` may contain any statement. One with
+  control flow inside is evaluated, statements first, before the rest of the
+  expression it is in (after the operands with calls to its left, as GCC and
+  clang order them); a binary that runs it at another point the C standard
+  allows is reported as different, not proved. A `break` or `continue` out of
+  one in the controlling expression of a loop or `switch` is `UNSUPPORTED`.
 - C23 attributes (`[[...]]`): the standard ones are read (`noreturn` as
   `_Noreturn`; the others change nothing the program does), `gnu::name` as
   `__attribute__((name))`, a few `clang::` ones that only concern diagnostics or

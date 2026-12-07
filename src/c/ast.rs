@@ -621,6 +621,19 @@ impl Program {
     }
 }
 
+/// A GNU statement expression `({ ... })` whose statements include control flow (a
+/// selection, an iteration or a jump statement): in an expression, it stands as the hidden
+/// local that holds its value (`EK::Load` of `EK::Local`, the key in
+/// `Program::stmt_exprs`), or, if its value is `void`, as that local's (unused) value
+/// converted to `void`.  The statements end with the assignment of the value of the last
+/// expression statement to that local.  `lower` places the statements in the control-flow
+/// graph where the expression is evaluated (see `lower::Lower::hoist`).
+#[derive(Clone, Debug)]
+pub(crate) struct StmtExpr {
+    pub(crate) stmts: Vec<Stmt>,
+    pub(crate) void: bool,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Stmt {
@@ -759,6 +772,9 @@ pub struct Program {
     pub(crate) weak_defs: std::collections::HashSet<u32>,
     /// Coverage points of a weak definition a strong one replaced: no code exists for them.
     pub(crate) cov_dropped: std::collections::HashSet<u32>,
+    /// While a function is parsed: its GNU statement expressions with control flow inside,
+    /// by the hidden local that holds the value (see [`StmtExpr`]).
+    pub(crate) stmt_exprs: HashMap<u32, StmtExpr>,
     /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.
