@@ -6794,9 +6794,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         }
         let (npc, nub) = (ctx.pc.len(), ctx.ub.len());
         let v = end.cx.eval_in(ctx, *at, e);
-        let clean = ctx.pc.len() == npc && ctx.ub.len() == nub;
+        // The evaluation is clean when it assumed nothing the path does not already imply: a
+        // condition it adds that holds anyway (as `p <= p + 1` for a step the path took, see
+        // `forward_compared` in the C executor) does not change the fact's value.
+        let added: Vec<T> = ctx.pc[npc..].iter().chain(&ctx.ub[nub..]).copied().collect();
         ctx.pc.truncate(npc);
         ctx.ub.truncate(nub);
+        let clean = added.into_iter().all(|c| ctx.tm.is_true(c) || ctx.implied(c));
         let ok = match v {
             Ok(v) if clean => {
                 let nz = ctx.tm.nonzero(v);
