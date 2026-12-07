@@ -180,13 +180,15 @@ impl<'g> Guide<'g> {
     /// others in turn, two more times than at the one before, up to two times four more (the
     /// pairing of loops with the binary's goes by how often each side arrives: loops gone
     /// round as often are not told apart).  None if one of them is not a block the steering
-    /// can go to.
-    fn steer(&mut self, blocks: &[usize], rounds: usize, whole: bool) -> Option<Steer> {
+    /// can go to.  With `even`, `rounds` times at each of them: loops that go round as often
+    /// as one another (the same count `n` for each, one after the other) cannot be gone round
+    /// two more times each than the one before.
+    fn steer(&mut self, blocks: &[usize], rounds: usize, whole: bool, even: bool) -> Option<Steer> {
         let mut goals = Vec::new();
         let mut inner = Vec::new();
         for (j, &b) in blocks.iter().enumerate() {
             let (g, m) = self.goal(b)?;
-            for _ in 0..rounds + 2 * (j % 3) {
+            for _ in 0..rounds + if even { 0 } else { 2 * (j % 3) } {
                 goals.push(g.clone());
                 inner.push(m.clone());
             }
@@ -366,7 +368,8 @@ pub(super) fn steered<'a>(
     }
     let rounds = if long { 3 } else { 2 };
     // (all the loops one after the other, as far as each is reached from the one before)
-    let mut sets: Vec<Vec<usize>> = Vec::new();
+    // (and whether each is gone round as often as the others)
+    let mut sets: Vec<(Vec<usize>, bool)> = Vec::new();
     let mut chain = Vec::new();
     let mut prev = 0;
     for &(_, own, id) in &all {
@@ -378,9 +381,20 @@ pub(super) fn steered<'a>(
             prev = own;
         }
     }
-    sets.push(chain);
+    // Loops one after the other that count to the same bound (`for (j = n - 1; j >= 0; j--)`
+    // several times over) are gone round as often as one another: no input takes the path
+    // round each two more times than the one before, and a path steered to one of them alone
+    // leaves the loops before it at their first test (with `n` zero, which leaves it at its
+    // first test too).  Then the chain again with each loop gone round `rounds` times.  (Only
+    // which path is explored: the pairings it shows are guesses the proof checks.)
+    if chain.len() > 1 {
+        sets.push((chain.clone(), false));
+        sets.push((chain, true));
+    } else {
+        sets.push((chain, false));
+    }
     if all.len() > 1 {
-        sets.extend(all.iter().map(|x| vec![x.2]));
+        sets.extend(all.iter().map(|x| (vec![x.2], false)));
     }
     let share = ctx.work_limit.saturating_sub(ctx.work()) / 2;
     let w0 = ctx.work();
@@ -390,9 +404,9 @@ pub(super) fn steered<'a>(
         visits: long,
         ..Default::default()
     };
-    for blocks in sets {
+    for (blocks, even) in sets {
         let left = share.saturating_sub(ctx.work() - w0);
-        let Some(steer) = guide.steer(&blocks, rounds, true) else {
+        let Some(steer) = guide.steer(&blocks, rounds, true, even) else {
             continue;
         };
         // (one path at most a third of the share)
@@ -417,7 +431,7 @@ pub(super) fn steered_prefix<'a>(
     consider: &mut dyn FnMut(&mut Ctx, &SegEnd<'a>, u64) -> bool,
 ) -> Option<bool> {
     let mut guide = Guide::new(job.prog, chains, job.fid)?;
-    let steer = guide.steer(&[target], 2, false)?;
+    let steer = guide.steer(&[target], 2, false, false)?;
     let share = ctx.work_limit.saturating_sub(ctx.work()) / 4;
     match steer_runs(ctx, job, pre, &steer, ctl, (share, share / 2), consider) {
         Ok(Ended::Done) => Some(true),
