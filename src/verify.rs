@@ -4383,6 +4383,37 @@ fn pure_repeat(
     true
 }
 
+/// Does the binary pass the arguments of the source's next event `ev`, a call of the function
+/// it calls now: the same terms in the argument registers, or values the path condition
+/// makes equal?  Where it does not and the call is one the binary makes again over unchanged
+/// memory, the call is taken as the earlier call's value (`pure_repeat`) even though the
+/// source's next call is to the same function: the source, having read the call as that
+/// value, goes on to another call of the function, with other arguments (`strlen(p->pin)`
+/// made again at a loop head where the source reused it and calls `strlen(matrix)` next:
+/// KeepKey's `pin_request`, issue #76).  Taking the call so is sound whatever the source does
+/// next (`pure_repeat` says why: the value is the one the call returns); this only chooses
+/// which of two sound readings is tried, and the source's call, left for a later call of the
+/// binary, must still be matched by one.  Where the arguments are the same, the call is the
+/// source's, as it always was.  (An argument that is not one register is taken as the same.)
+fn same_call(ctx: &mut Ctx, m: &Machine, ev: &Event) -> bool {
+    if ev.args.len() > 4 || ev.args.iter().any(|&(a, _)| ctx.tm.width(a) > 32) {
+        return true;
+    }
+    let pairs: Vec<(T, T)> = (ev.args.iter().enumerate())
+        .map(|(i, &(a, signed))| (ctx.tm.resize(a, 32, signed), m.regs[i]))
+        .filter(|(a, r)| a != r)
+        .collect();
+    if pairs.is_empty() {
+        return true;
+    }
+    let mut all = ctx.tm.konst(1, 1);
+    for (a, r) in pairs {
+        let e = ctx.tm.eq(a, r);
+        all = ctx.tm.and(all, e);
+    }
+    ctx.implied_briefly(all)
+}
+
 /// The earlier call whose value a call of `name` the binary makes now is (see `pure_repeat`),
 /// with `helpers` routines modelled so far that were no such call.
 fn pure_repeat_of<'s>(
@@ -5960,7 +5991,23 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     continue;
                 }
-                if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                let other = match cx.events.get(k) {
+                    Some(ev) if ev.name == name => {
+                        (pure_repeat_of(
+                            ctx,
+                            job,
+                            &m,
+                            &name,
+                            (k, &cx.events),
+                            &pure_seen,
+                            helper_calls - pure_repeats,
+                        ))
+                        .is_some()
+                            && !same_call(ctx, &m, ev)
+                    }
+                    _ => true,
+                };
+                if other
                     && pure_repeat(
                         ctx,
                         job,

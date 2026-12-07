@@ -1414,6 +1414,51 @@ fn library_calls_folded() {
     }
 }
 
+/// A pure call the source reuses over unchanged memory, which the binary makes again at the
+/// head of a loop where the source goes on to another call of the same function (issue #76:
+/// GCC calls `strlen(p->pin)` again where the source calls `strlen(matrix)` next): the
+/// binary's call is the earlier value, and the source's call is matched by the binary's next
+/// one.  Proved; the issue's own `check()`, whose loop GCC gives a bound computed once before
+/// it, is no longer a difference.  A loop bound computed once before the stores that change
+/// it (a stale length), another string's length as the bound, or a second call on another
+/// string are differences.
+#[test]
+fn pure_call_made_again_before_another() {
+    let src = corpus("pin_decode.c");
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(
+                func(&r, "pin_request").status,
+                Status::Proved,
+                "{what}\n{}",
+                describe(&r)
+            );
+            assert!(
+                !matches!(func(&r, "pin_request_all").status, Status::Mismatch(_)),
+                "{what}\n{}",
+                describe(&r)
+            );
+            for n in 1..=3 {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                for name in ["pin_request", "pin_request_all"] {
+                    assert!(
+                        matches!(func(&r, name).status, Status::Mismatch(_)),
+                        "{name}: {what} mutant {n}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The same `sprintf` and `snprintf` calls built with `-fno-builtin`: the binary calls the
 /// library, which formats a string constant as the source copies it (issue #39).  Another
 /// bound is a difference.

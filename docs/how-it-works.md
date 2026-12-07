@@ -386,7 +386,13 @@ same terms (nothing stored since to world memory or to the part of its frame
 an argument points into or that it handed out; a register spilled between the
 calls does not count), as often as it calls again: GCC turns
 `nem_mosaicCompare`'s recursion on swapped arguments into a loop that calls
-`strlen` again on both. The first call is compared as a call
+`strlen` again on both. This holds also where the source's next call is to the
+same function with other arguments: GCC calls `strlen(p->pin)` again at the
+head of a loop where the source, having reused the value, calls
+`strlen(matrix)` next (KeepKey's `pin_request`). A binary that computes such a
+value once before a loop whose source reads it at every round (the loop does
+not change the string) is not followed: the remembered value is not carried
+across the loop head, and the function is `BOUNDED`. The first call is compared as a call
 as always; the result then says `the library's strlen: the same length for
 the same unchanged string` among what it rests on. Nothing of the kind is done
 for a function the program defines itself, nor where a store or another call
